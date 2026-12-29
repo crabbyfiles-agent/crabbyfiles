@@ -21326,12 +21326,56 @@ fn make_typed(kind: TypedKind, buffer: Value, offset: usize, length: usize) -> V
     ])
 }
 
+/// A stored view offset/length, validated as the exact
+/// non-negative integer the constructors write. The hidden
+/// `__crabby_*` properties are ordinary own properties a page
+/// script can overwrite, so a bare `as usize` cast here let
+/// `view.__crabby_length = 1e308` (or `Infinity`) saturate to
+/// `usize::MAX` and drive unbounded `with_capacity`/loops and
+/// wrapping offset arithmetic in every view consumer.
+fn stored_view_index(value: &Value, name: &str) -> Option<usize> {
+    let n = object_get_own(value, name)?.to_number();
+    if !n.is_finite() || n < 0.0 || n.fract() != 0.0 || n > usize::MAX as f64 {
+        return None;
+    }
+    Some(n as usize)
+}
+
+/// Byte length of a buffer's hidden storage, without copying
+/// it. `None` when the storage is missing or not an array
+/// (forged state), which invalidates any view over it.
+fn buffer_byte_len(buffer: &Value) -> Option<usize> {
+    Some(shared_bytes(buffer)?.borrow().len())
+}
+
 fn typed_parts(value: &Value) -> Option<(TypedKind, Value, usize, usize)> {
     let kind = TypedKind::from_name(&webapi_type(value)?)?;
     let buffer = object_get_own(value, "__crabby_buffer")?;
-    let offset = object_get_own(value, "__crabby_offset")?.to_number() as usize;
-    let length = object_get_own(value, "__crabby_length")?.to_number() as usize;
+    let offset = stored_view_index(value, "__crabby_offset")?;
+    let length = stored_view_index(value, "__crabby_length")?;
+    // Refuse (do not clamp) a view that does not fit its
+    // backing buffer: constructors only create fitting views,
+    // so a non-fitting one is forged hidden state or a buffer
+    // shrunk under the view. Every consumer (values, writes,
+    // fill/set/subarray, encodeInto, getRandomValues) then
+    // sees either a fitting view or no view at all.
+    let byte_len = length.checked_mul(kind.bytes_per_element())?;
+    if offset.checked_add(byte_len)? > buffer_byte_len(&buffer)? {
+        return None;
+    }
     Some((kind, buffer, offset, length))
+}
+
+/// The DataView counterpart of [`typed_parts`]: validated
+/// offset/byte-length that must fit the backing buffer.
+fn data_view_parts(value: &Value) -> Option<(Value, usize, usize)> {
+    let buffer = object_get_own(value, "__crabby_buffer")?;
+    let offset = stored_view_index(value, "__crabby_offset")?;
+    let length = stored_view_index(value, "__crabby_length")?;
+    if offset.checked_add(length)? > buffer_byte_len(&buffer)? {
+        return None;
+    }
+    Some((buffer, offset, length))
 }
 
 fn typed_values(value: &Value) -> Option<Vec<f64>> {
@@ -21340,11 +21384,13 @@ fn typed_values(value: &Value) -> Option<Vec<f64>> {
     let step = kind.bytes_per_element();
     let mut out = Vec::with_capacity(length);
     for i in 0..length {
-        let start = offset + i * step;
-        if start + step <= bytes.len() {
-            out.push(kind.read_le(&bytes[start..start + step]));
-        } else {
-            out.push(0.0);
+        // `typed_parts` already proved the view fits, but keep
+        // the arithmetic checked so this stays panic-free even
+        // if the buffer shrinks between the two reads.
+        let start = offset.saturating_add(i.saturating_mul(step));
+        match bytes.get(start..start.saturating_add(step)) {
+            Some(slice) if slice.len() == step => out.push(kind.read_le(slice)),
+            _ => out.push(0.0),
         }
     }
     Some(out)
@@ -21361,7 +21407,9 @@ fn typed_write(value: &Value, index: usize, number: f64) {
         let encoded = kind.write_le(number);
         let mut storage = storage.borrow_mut();
         for (i, byte) in encoded.into_iter().enumerate() {
-            let at = offset + index * kind.bytes_per_element() + i;
+            let at = offset
+                .saturating_add(index.saturating_mul(kind.bytes_per_element()))
+                .saturating_add(i);
             if at < storage.len() {
                 storage[at] = Value::Num(byte as f64);
             }
@@ -21377,9 +21425,7 @@ fn view_bytes(value: &Value) -> Option<Vec<u8>> {
             Some(value_bytes(&object_get_own(value, "__crabby_bytes")?))
         }
         Some("DataView") => {
-            let buffer = object_get_own(value, "__crabby_buffer")?;
-            let offset = object_get_own(value, "__crabby_offset")?.to_number() as usize;
-            let length = object_get_own(value, "__crabby_length")?.to_number() as usize;
+            let (buffer, offset, length) = data_view_parts(value)?;
             let bytes = value_bytes(&object_get_own(&buffer, "__crabby_bytes")?);
             Some(
                 bytes
@@ -21391,7 +21437,7 @@ fn view_bytes(value: &Value) -> Option<Vec<u8>> {
         Some(name) if TypedKind::from_name(name).is_some() => {
             let (kind, buffer, offset, length) = typed_parts(value)?;
             let bytes = value_bytes(&object_get_own(&buffer, "__crabby_bytes")?);
-            let end = offset + length * kind.bytes_per_element();
+            let end = offset.saturating_add(length.saturating_mul(kind.bytes_per_element()));
             Some(bytes.get(offset..end).unwrap_or(&[]).to_vec())
         }
         _ => None,
@@ -22078,7 +22124,10 @@ fn webapi_prop(_interp: &mut Interp, object: &Value, name: &str) -> Option<JsRes
     let num = |n: f64| Some(Ok(Value::Num(n)));
     // Typed-array indices and shared view properties.
     if let Some(kind) = TypedKind::from_name(&kind_name) {
-        let (_, buffer, offset, length) = typed_parts(object)?;
+        // A forged view (see `typed_parts`) reports no length
+        // and no elements, but its methods still dispatch so
+        // they refuse/empty instead of vanishing.
+        let parts = typed_parts(object);
         if let Ok(index) = name.parse::<usize>() {
             if name == index.to_string() {
                 return Some(Ok(
@@ -22090,10 +22139,12 @@ fn webapi_prop(_interp: &mut Interp, object: &Value, name: &str) -> Option<JsRes
             }
         }
         return Some(Ok(match name {
-            "length" => Value::Num(length as f64),
-            "byteLength" => Value::Num((length * kind.bytes_per_element()) as f64),
-            "byteOffset" => Value::Num(offset as f64),
-            "buffer" => buffer,
+            "length" => parts.map_or(Value::Undefined, |p| Value::Num(p.3 as f64)),
+            "byteLength" => parts.map_or(Value::Undefined, |p| {
+                Value::Num((p.3 * kind.bytes_per_element()) as f64)
+            }),
+            "byteOffset" => parts.map_or(Value::Undefined, |p| Value::Num(p.2 as f64)),
+            "buffer" => object_get_own(object, "__crabby_buffer")?,
             "BYTES_PER_ELEMENT" => Value::Num(kind.bytes_per_element() as f64),
             "constructor" => return None,
             _ => return typed_method(kind, this, name),
@@ -22142,12 +22193,8 @@ fn webapi_prop(_interp: &mut Interp, object: &Value, name: &str) -> Option<JsRes
             Ok(make_array_buffer(out))
         }),
         ("DataView", "buffer") => object_get_own(object, "__crabby_buffer")?,
-        ("DataView", "byteOffset") => {
-            return num(object_get_own(object, "__crabby_offset")?.to_number())
-        }
-        ("DataView", "byteLength") => {
-            return num(object_get_own(object, "__crabby_length")?.to_number())
-        }
+        ("DataView", "byteOffset") => return num(data_view_parts(object)?.1 as f64),
+        ("DataView", "byteLength") => return num(data_view_parts(object)?.2 as f64),
         ("DataView", _) => return data_view_method(this, name),
         ("Blob" | "File", "size") => {
             return num(view_bytes(object).map(|b| b.len()).unwrap_or(0) as f64)
@@ -22638,7 +22685,9 @@ fn typed_method(kind: TypedKind, this: Value, name: &str) -> Option<JsResult<Val
                     .collect()
             };
             let length = typed_parts(&this).map(|p| p.3).unwrap_or(0);
-            if offset + incoming.len() > length {
+            // Checked: a saturating-cast huge offset wrapped
+            // `offset + incoming.len()` back under `length`.
+            if offset.checked_add(incoming.len()).is_none_or(|end| end > length) {
                 return Err(throw_error("RangeError", "source array is too long".into()));
             }
             for (i, value) in incoming.into_iter().enumerate() {
@@ -22985,15 +23034,22 @@ fn data_view_method(this: Value, name: &str) -> Option<JsResult<Value>> {
         _ => return None,
     };
     Some(Ok(Value::native(name, move |_i, _t, args| {
-        let buffer = object_get_own(&this, "__crabby_buffer").unwrap_or(Value::Undefined);
-        let view_offset = object_get_own(&this, "__crabby_offset")
-            .map(|v| v.to_number() as usize)
-            .unwrap_or(0);
-        let view_length = object_get_own(&this, "__crabby_length")
-            .map(|v| v.to_number() as usize)
-            .unwrap_or(0);
+        // A forged/shrunk view is refused, never sliced into:
+        // the unchecked `bytes[at..at + kind.bytes()]` below
+        // panicked when the stored length outgrew the buffer.
+        let Some((buffer, view_offset, view_length)) = data_view_parts(&this) else {
+            return Err(throw_error(
+                "RangeError",
+                "offset is outside the bounds of the DataView".into(),
+            ));
+        };
         let at = to_length_arg(args.first());
-        if at < 0.0 || at as usize + kind.bytes() > view_length {
+        // Compare in f64 before casting: a huge `at` saturates
+        // `as usize` and the addition then wraps.
+        if at < 0.0
+            || view_length < kind.bytes()
+            || at > (view_length - kind.bytes()) as f64
+        {
             return Err(throw_error(
                 "RangeError",
                 "offset is outside the bounds of the DataView".into(),
@@ -23020,9 +23076,16 @@ fn data_view_method(this: Value, name: &str) -> Option<JsResult<Value>> {
         } else {
             let bytes =
                 value_bytes(&object_get_own(&buffer, "__crabby_bytes").unwrap_or(Value::Undefined));
-            Ok(Value::Num(
-                kind.read(&bytes[at..at + kind.bytes()], little_endian),
-            ))
+            let slice = bytes
+                .get(at..at.saturating_add(kind.bytes()))
+                .filter(|s| s.len() == kind.bytes())
+                .ok_or_else(|| {
+                    throw_error(
+                        "RangeError",
+                        "offset is outside the bounds of the DataView".into(),
+                    )
+                })?;
+            Ok(Value::Num(kind.read(slice, little_endian)))
         }
     })))
 }
@@ -28415,6 +28478,58 @@ mod tests {
         let fetched = crate::engine::fetch(&format!("{base}/plain.html")).unwrap();
         assert_eq!(fetched.body, "plain-network");
         assert_eq!(hits.lock().unwrap().len(), before + 1);
+    }
+
+    #[test]
+    fn forged_view_hidden_state_is_refused_not_panicking() {
+        // The hidden __crabby_* view properties are writable
+        // own properties; overwriting them used to saturate
+        // `as usize` casts and drive unbounded allocation,
+        // wrapping arithmetic, and an out-of-bounds DataView
+        // slice panic. Forged views must now be refused.
+        let (doc, report) = run(&page(
+            r#"
+            const out = [];
+            const u8 = new Uint8Array([1, 2, 3, 4]);
+            u8.__crabby_length = 1e308;
+            out.push("len=" + u8.length, "join=" + u8.join(","));
+            try { u8.fill(9); out.push("fill=ok"); } catch (e) { out.push("fill=" + e.name); }
+            try { u8.set([1], 1e308); out.push("set=ok"); } catch (e) { out.push("set=" + e.name); }
+            try { crypto.getRandomValues(u8); out.push("rand=ok"); }
+            catch (e) { out.push("rand=" + e.name); }
+            try { new TextEncoder().encodeInto("hello", u8); out.push("enc=ok"); }
+            catch (e) { out.push("enc=" + e.name); }
+            const f64 = new Float64Array(new ArrayBuffer(16));
+            f64.__crabby_offset = Infinity;
+            out.push("f64len=" + f64.length);
+            const dv = new DataView(new ArrayBuffer(4));
+            dv.setUint8(0, 65);
+            out.push("dv=" + dv.getUint8(0) + "/" + dv.byteLength);
+            dv.__crabby_length = 1000000;
+            out.push("dvlen=" + dv.byteLength);
+            try { out.push("dvget=" + dv.getUint8(500)); }
+            catch (e) { out.push("dvget=" + e.name); }
+            try { dv.setUint32(500, 1); out.push("dvset=ok"); }
+            catch (e) { out.push("dvset=" + e.name); }
+            const shrunk = new DataView(new ArrayBuffer(8));
+            shrunk.__crabby_buffer.__crabby_bytes.length = 0;
+            try { out.push("shrunk=" + shrunk.getUint8(0)); }
+            catch (e) { out.push("shrunk=" + e.name); }
+            const ok = new Uint8Array([7, 8]);
+            out.push("ok=" + ok.length + "/" + ok.join(","));
+            document.getElementById("h").textContent = out.join(" ");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "len=undefined join= fill=ok set=RangeError rand=TypeError enc=TypeError \
+                 f64len=undefined dv=65/4 dvlen=undefined dvget=RangeError \
+                 dvset=RangeError shrunk=RangeError ok=2/7,8"
+            ),
+            "{text}"
+        );
     }
 
     #[test]
