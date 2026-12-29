@@ -1291,8 +1291,21 @@ pub fn plan_transfer(
                             }
                             let candidate_rel = rename_suffixed(&candidate.rel, n);
                             let candidate_key = dest_key(&candidate_rel);
+                            // The resolved destination must also
+                            // not be a folder the plan or the
+                            // snapshot proves exists: a claimed
+                            // or existing descendant under
+                            // `a (1).txt/` makes `a (1).txt` a
+                            // directory, so landing the renamed
+                            // file there can never execute.
+                            // Skip to the next suffix instead.
+                            // Both ancestor sets only grow, so a
+                            // suffix skipped here stays taken and
+                            // the family hint stays sound.
                             if !existing_by_key.contains_key(&candidate_key)
                                 && !claimed.contains(&candidate_key)
+                                && !claimed_ancestors.contains(&candidate_key)
+                                && !existing_ancestors.contains(&candidate_key)
                             {
                                 claimed.insert(candidate_key.clone());
                                 claimed_files.insert(candidate_key);
@@ -2511,6 +2524,88 @@ mod chief2211_tests {
         assert_eq!(report.summary.actionable, 1);
         assert!(report.can_execute());
         assert!(report.dirs_to_create.contains(&PathBuf::from("/dest/x")));
+    }
+    #[test]
+    fn remy_2495_rename_suffix_skips_ancestor_destinations() {
+        // Claimed descendant: `a (1).txt/sub` proves
+        // `a (1).txt` must be a folder, so renaming the
+        // colliding `a.txt` must skip to `a (2).txt` instead
+        // of landing on the folder the plan creates.
+        let mut o = TransferOptions::new(PathBuf::from("/dest"));
+        o.conflict = TransferConflict::RenameSuffix;
+        o.existing = vec![ExistingDest::new(PathBuf::from("a.txt"), 1)];
+        let report = plan_transfer(&[cand("a (1).txt/sub", 1), cand("a.txt", 2)], &o);
+        assert_eq!(report.summary.blocked, 0, "{:?}", report.entries);
+        assert!(report.can_execute(), "{:?}", report.entries);
+        assert!(
+            report
+                .dirs_to_create
+                .contains(&PathBuf::from("/dest/a (1).txt")),
+            "{:?}",
+            report.dirs_to_create
+        );
+        let renamed = report
+            .entries
+            .iter()
+            .find(|e| e.rel == PathBuf::from("a.txt"))
+            .expect("a.txt entry");
+        assert_eq!(
+            renamed.action,
+            TransferAction::RenameTo {
+                dest: PathBuf::from("a (2).txt")
+            },
+            "{:?}",
+            report.entries
+        );
+        // Existing descendant: snapshot rows `a.txt` plus
+        // `a (1).txt/sub` prove the same folder exists.
+        let mut o = TransferOptions::new(PathBuf::from("/dest"));
+        o.conflict = TransferConflict::RenameSuffix;
+        o.existing = vec![
+            ExistingDest::new(PathBuf::from("a.txt"), 1),
+            ExistingDest::new(PathBuf::from("a (1).txt/sub"), 1),
+        ];
+        let report = plan_transfer(&[cand("a.txt", 2)], &o);
+        assert_eq!(report.summary.blocked, 0, "{:?}", report.entries);
+        assert!(report.can_execute(), "{:?}", report.entries);
+        assert_eq!(
+            report.entries[0].action,
+            TransferAction::RenameTo {
+                dest: PathBuf::from("a (2).txt")
+            },
+            "{:?}",
+            report.entries
+        );
+        // Both suffixes proven folders: skip both.
+        let mut o = TransferOptions::new(PathBuf::from("/dest"));
+        o.conflict = TransferConflict::RenameSuffix;
+        o.existing = vec![
+            ExistingDest::new(PathBuf::from("a.txt"), 1),
+            ExistingDest::new(PathBuf::from("a (1).txt/sub"), 1),
+            ExistingDest::new(PathBuf::from("a (2).txt/sub"), 1),
+        ];
+        let report = plan_transfer(&[cand("a.txt", 2)], &o);
+        assert_eq!(
+            report.entries[0].action,
+            TransferAction::RenameTo {
+                dest: PathBuf::from("a (3).txt")
+            },
+            "{:?}",
+            report.entries
+        );
+        // Benign: a free `a (1).txt` still resolves there.
+        let mut o = TransferOptions::new(PathBuf::from("/dest"));
+        o.conflict = TransferConflict::RenameSuffix;
+        o.existing = vec![ExistingDest::new(PathBuf::from("a.txt"), 1)];
+        let report = plan_transfer(&[cand("a.txt", 2)], &o);
+        assert_eq!(
+            report.entries[0].action,
+            TransferAction::RenameTo {
+                dest: PathBuf::from("a (1).txt")
+            },
+            "{:?}",
+            report.entries
+        );
     }
     #[test]
     fn chief2211_snapshot_dot_and_dotdot_spellings_collide() {
