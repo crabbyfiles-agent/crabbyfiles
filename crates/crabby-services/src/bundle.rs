@@ -250,8 +250,21 @@ pub(crate) fn is_format_char(c: char) -> bool {
         )
 }
 
+/// Raw chars scanned while collecting `cap` cleaned chars.
+/// Format/control padding is stripped, so without a raw
+/// budget a megabyte of zero-width chars before the first
+/// retained char is scanned whole on every display sink.
+/// Past the budget the collected prefix stands (a credential
+/// beyond it is not retained either, so nothing leaks); the
+/// budget is generous enough that real padding (thousands of
+/// format chars in the pinned corpus) still strip-joins.
+fn raw_scan_budget(cap: usize) -> usize {
+    cap.saturating_mul(8).saturating_add(65_536)
+}
+
 pub(crate) fn sanitize_text(s: &str, cap: usize) -> String {
     s.chars()
+        .take(raw_scan_budget(cap))
         .filter(|c| !c.is_control() && !is_format_char(*c))
         .take(cap)
         .collect()
@@ -280,6 +293,7 @@ pub(crate) const REDACTED_MARKER: &str = "[redacted]";
 /// retained region out of the scan window ("sanitize-wide").
 fn sanitize_wide(text: &str, cap: usize) -> String {
     text.chars()
+        .take(raw_scan_budget(cap))
         .filter_map(|c| {
             if matches!(c, '\t' | '\n' | '\r') {
                 Some(' ')
@@ -647,10 +661,29 @@ fn marker_residue(text: &str) -> bool {
 }
 
 fn placeholder_for(text: &str) -> String {
-    let mut p = "zxqplaceholderqxz".to_string();
-    while text.contains(&p) {
-        p.push('x');
+    // Single pass for the longest `x` run after the base:
+    // growing the candidate one `x` at a time and rescanning
+    // the whole text per step is quadratic on a planted
+    // `zxqplaceholderqxzxxxx…` window.
+    const BASE: &str = "zxqplaceholderqxz";
+    let mut longest = 0usize;
+    let mut found = false;
+    let mut rest = text;
+    while let Some(pos) = rest.find(BASE) {
+        found = true;
+        let after = &rest[pos + BASE.len()..];
+        let run = after.bytes().take_while(|b| *b == b'x').count();
+        longest = longest.max(run);
+        // Advance past this occurrence (not past the run, so
+        // an overlapping later base is still seen).
+        rest = &rest[pos + BASE.len()..];
     }
+    if !found {
+        return BASE.to_string();
+    }
+    let mut p = String::with_capacity(BASE.len() + longest + 1);
+    p.push_str(BASE);
+    p.extend(std::iter::repeat_n('x', longest + 1));
     p
 }
 
@@ -677,7 +710,10 @@ fn sanitize_wide_sentinel(text: &str, cap: usize) -> String {
     let mut out = String::new();
     let mut cleaned = 0usize;
     let mut in_format_run = false;
-    for c in text.chars() {
+    // Raw budget as in sanitize_wide: a format run collapses
+    // to one sentinel without advancing `cleaned`, so an
+    // unbounded run was scanned whole.
+    for c in text.chars().take(raw_scan_budget(cap)) {
         if cleaned >= cap {
             break;
         }
@@ -1050,7 +1086,11 @@ fn probe_reasons(text: &str) -> ProbeReasons {
     let tokens: Vec<&str> = scrubbed.split_whitespace().collect();
     // Pass-through shields: probe the shielded argument(s)
     // standalone, where the shield cannot cover them.
-    for (idx, tok) in tokens.iter().enumerate() {
+    // Both reasons are plain booleans: once one is proven,
+    // probing every remaining shield/hint token (each a full
+    // supplement+redactor fragment scan) is pure CPU
+    // amplification on a window full of `api api api …`.
+    'shields: for (idx, tok) in tokens.iter().enumerate() {
         let norm = tok
             .trim_matches(|c| matches!(c, '"' | '\'' | '{' | '}' | ',' | ';'))
             .to_ascii_lowercase();
@@ -1073,6 +1113,7 @@ fn probe_reasons(text: &str) -> ProbeReasons {
             };
             if fragment_consumes_secret(&window.join(" "), &placeholder) {
                 reasons.shield = true;
+                break 'shields;
             }
         }
     }
@@ -1135,6 +1176,7 @@ fn probe_reasons(text: &str) -> ProbeReasons {
             || (tok.contains('=') && lower.contains("key"));
         if hint && fragment_consumes_secret(tok, &placeholder) {
             reasons.hint = true;
+            break;
         }
     }
     reasons
@@ -1868,6 +1910,12 @@ fn prefs_parent_chain_ok(path: &std::path::Path) -> bool {
         return false;
     };
     let mut cur = std::path::PathBuf::new();
+    // Depth cap: an env-supplied path of thousands of
+    // one-char components must not turn into thousands of
+    // stat calls per load/save.
+    if parent.components().count() > 256 {
+        return false;
+    }
     for comp in parent.components() {
         cur.push(comp.as_os_str());
         if let Ok(md) = std::fs::symlink_metadata(&cur) {
@@ -2015,6 +2063,7 @@ fn csv_field(s: &str) -> String {
     // exported CSV cannot inject escapes when viewed in a terminal.
     let cleaned: String = s
         .chars()
+        .take(raw_scan_budget(4096))
         .filter(|c| matches!(c, '\t' | '\r' | '\n') || (!c.is_control() && !is_format_char(*c)))
         .take(4096)
         .collect();
@@ -2093,6 +2142,7 @@ pub fn export_csv(services: &[Service]) -> String {
             }
             let retained: String = text
                 .chars()
+                .take(raw_scan_budget(4096))
                 .filter(|c| {
                     matches!(c, '\t' | '\r' | '\n') || (!c.is_control() && !is_format_char(*c))
                 })
@@ -3103,5 +3153,31 @@ mod remy_1910_bundle_tests {
             redact_display_text("theme/[redacted] news", 512),
             "theme/[redacted] news"
         );
+    }
+
+    #[test]
+    fn hostile_format_padding_and_placeholder_runs_bounded() {
+        // Padding far past the raw budget: the credential
+        // beyond it is not retained, so it cannot leak, and
+        // the scan does not walk the whole padding run.
+        let padded = format!("{}password=hunter2", "\u{200b}".repeat(500_000));
+        let out = redact_display_text(&padded, 300);
+        assert!(!out.contains("hunter2"), "{out:?}");
+        assert!(out.chars().count() <= 300);
+        assert_eq!(sanitize_text(&padded, 16), "");
+        // Padding inside the budget still strip-joins and
+        // the credential is judged (and redacted) whole.
+        let near = format!("{}password=hunter2", "\u{200b}".repeat(6_000));
+        assert!(!redact_display_text(&near, 300).contains("hunter2"));
+        // Placeholder: absent base stays exact; a planted
+        // base + long x-run yields a placeholder absent
+        // from the text in one pass.
+        assert_eq!(placeholder_for("plain text"), "zxqplaceholderqxz");
+        let planted = format!("zxqplaceholderqxz{}", "x".repeat(5_000));
+        let ph = placeholder_for(&planted);
+        assert!(!planted.contains(&ph));
+        assert_eq!(ph.len(), "zxqplaceholderqxz".len() + 5_001);
+        let twice = "zxqplaceholderqxzxx zxqplaceholderqxzxxxx";
+        assert!(!twice.contains(&placeholder_for(twice)));
     }
 }

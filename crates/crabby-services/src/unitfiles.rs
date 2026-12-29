@@ -167,6 +167,14 @@ impl UnitFile {
         } else {
             ""
         };
+        // Truncate hand-built values before formatting them
+        // into a probe string: formatting a megabyte value
+        // whole, only for the redactor to cap its scan, is
+        // the allocation the caps exist to stop. The window
+        // keeps the redactor's scan-past-cap margin.
+        fn probe_value(v: &str) -> String {
+            v.chars().take(256 + 8192).collect()
+        }
         let summary = match self.kind() {
             UnitKind::Socket => format!(
                 "listens on {} -> {}",
@@ -187,14 +195,17 @@ impl UnitFile {
                     .timer_on_calendar
                     .iter()
                     .take(64)
-                    .map(|c| redact_display_capped(&format!("OnCalendar={c}"), 256, false))
+                    .map(|c| {
+                        redact_display_capped(&format!("OnCalendar={}", probe_value(c)), 256, false)
+                    })
                     .collect();
-                when.extend(
-                    self.timer_monotonic
-                        .iter()
-                        .take(64)
-                        .map(|(k, v)| redact_display_capped(&format!("{k}={v}"), 256, false)),
-                );
+                when.extend(self.timer_monotonic.iter().take(64).map(|(k, v)| {
+                    redact_display_capped(
+                        &format!("{}={}", probe_value(k), probe_value(v)),
+                        256,
+                        false,
+                    )
+                }));
                 format!(
                     "{} -> {}{}",
                     if when.is_empty() {
@@ -218,7 +229,13 @@ impl UnitFile {
                     self.path_triggers
                         .iter()
                         .take(64)
-                        .map(|(k, v)| redact_display_capped(&format!("{k}={v}"), 256, false))
+                        .map(|(k, v)| {
+                            redact_display_capped(
+                                &format!("{}={}", probe_value(k), probe_value(v)),
+                                256,
+                                false,
+                            )
+                        })
                         .collect::<Vec<_>>()
                         .join(", ")
                 },
@@ -280,8 +297,8 @@ impl UnitFile {
                 if out.len() >= MAX_DEPS {
                     break;
                 }
-                if dep.contains('.')
-                    && crate::validate_service_id(dep).is_ok()
+                if crate::validate_service_id(dep).is_ok()
+                    && dep.contains('.')
                     && !out.contains(dep)
                 {
                     out.push(dep.clone());
@@ -341,7 +358,7 @@ fn split_list(v: &str) -> (Vec<String>, bool) {
         if s.is_empty() {
             continue;
         }
-        if !s.contains('.') || crate::validate_service_id(s).is_err() {
+        if crate::validate_service_id(s).is_err() || !s.contains('.') {
             incomplete = true;
             continue;
         }
@@ -374,6 +391,10 @@ fn split_list(v: &str) -> (Vec<String>, bool) {
 /// separators / key letters (`%252F`, `mys%2569d`) judge as
 /// their decoded form, matching the single-encoded shapes.
 pub fn decode_percent_rounds(s: &str, rounds: usize) -> String {
+    // Rounds capped: callers judge double-encoding (2); an
+    // unbounded round count on a hostile string is repeated
+    // whole-string allocation for no judgement gain.
+    let rounds = rounds.min(8);
     let mut cur = s.to_string();
     for _ in 0..rounds {
         if !cur.contains('%') {
@@ -626,9 +647,23 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
     // unique suffix per token: no 26-token collision and a
     // literal placeholder-shaped token in the input is never
     // rewritten by the restore pass.
+    // Single pass for the longest x-run after `examplezxq`:
+    // growing the base one x at a time and rescanning the
+    // whole window per step is quadratic on a planted
+    // `examplezxqxxxx…` token.
     let mut ph_base = "zxq".to_string();
-    while exec.contains(&format!("example{ph_base}")) {
-        ph_base.push('x');
+    {
+        let mut longest: Option<usize> = None;
+        let mut rest = exec;
+        while let Some(pos) = rest.find("examplezxq") {
+            let after = &rest[pos + "examplezxq".len()..];
+            let run = after.bytes().take_while(|b| *b == b'x').count();
+            longest = Some(longest.map_or(run, |l: usize| l.max(run)));
+            rest = &rest[pos + "examplezxq".len()..];
+        }
+        if let Some(run) = longest {
+            ph_base.extend(std::iter::repeat_n('x', run + 1));
+        }
     }
     let protect = |tok: &str, protected: &mut Vec<String>| -> String {
         // Letters-only suffix: a digit makes the placeholder
@@ -731,6 +766,160 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                 k.contains(w)
             }
         })
+    };
+    // Exact / compound credential key for an in-token `=`
+    // assignment, judged on the normalised key (separators
+    // stripped, percent-decoded): `api_key`, `x-api-key`,
+    // `db_password`, `response`, `nonce`. Deliberately not
+    // `secret_word`: its substring rule would eat benign
+    // neighbours (`author=alice` contains `auth`), and not
+    // identity prose keys (`username=` stands outside a
+    // Digest exchange; the supplement judges it there).
+    // Numbered/plural forms judge as their base key.
+    let exact_secret_key = |k: &str| -> bool {
+        let dec = decode_percent_rounds(k, 2);
+        let norm: String = dec
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        if norm.is_empty()
+            || matches!(
+                norm.as_str(),
+                "monkey"
+                    | "hotkey"
+                    | "donkey"
+                    | "turkey"
+                    | "hockey"
+                    | "jockey"
+                    | "lowkey"
+                    | "highkey"
+                    | "turnkey"
+            )
+        {
+            return false;
+        }
+        const EXACT: &[&str] = &[
+            "password",
+            "passwd",
+            "passphrase",
+            "passcode",
+            "pwd",
+            "pw",
+            "psk",
+            "pass",
+            "secret",
+            "token",
+            "apikey",
+            "accesstoken",
+            "refreshtoken",
+            "idtoken",
+            "authtoken",
+            "sessiontoken",
+            "clientsecret",
+            "privatekey",
+            "secretkey",
+            "accesskey",
+            "xapikey",
+            "awssecretaccesskey",
+            "credential",
+            "credentials",
+            "session",
+            "sessionid",
+            "auth",
+            "signature",
+            "sig",
+            "response",
+            "key",
+            "csrf",
+            "csrftoken",
+            "sid",
+            "jwt",
+            "nonce",
+            "cnonce",
+            "nextnonce",
+            "rspauth",
+            "opaque",
+            "sshkey",
+            "signingkey",
+            "encryptionkey",
+            "masterkey",
+            "connectsid",
+            "phpsessid",
+            "jsessionid",
+            "authkey",
+            "sessionkey",
+            "passwordhash",
+            "passworddigest",
+            "passwordsalt",
+            "xsrf",
+            "xsrftoken",
+            "totp",
+            "user",
+            "clientid",
+            "privatekeyid",
+            "accesskeyid",
+            "mfa",
+            "twofactor",
+            "pin",
+            "otp",
+            "code",
+            "authcode",
+            "verificationcode",
+            "onetimecode",
+            "backupcode",
+            "recoverycode",
+            "securitycode",
+            "pincode",
+            "private",
+            "refresh",
+            "bearer",
+            "basic",
+            "digest",
+            "authorization",
+            "proxyauthorization",
+            "cookie",
+            "setcookie",
+        ];
+        let base = norm.trim_end_matches(|c: char| c.is_ascii_digit());
+        let base = base.strip_suffix('s').unwrap_or(base);
+        let base = base.trim_end_matches(|c: char| c.is_ascii_digit());
+        if EXACT.contains(&norm.as_str()) || EXACT.contains(&base) {
+            return true;
+        }
+        // Compound suffix (`dbpassword`, `mytoken`,
+        // `vaultkey`): a real qualifier prefix, never the
+        // bare suffix (exact above) and never a benign
+        // `*key` word (excluded above).
+        [
+            "password",
+            "passphrase",
+            "passcode",
+            "privatekey",
+            "apikey",
+            "credentials",
+            "credential",
+            "signature",
+            "session",
+            "secret",
+            "token",
+            "cookie",
+            "authorization",
+            "response",
+            "nonce",
+            "opaque",
+            "csrf",
+            "xsrf",
+            "totp",
+            "auth",
+            "psk",
+            "pwd",
+            "otp",
+            "pin",
+            "key",
+        ]
+        .iter()
+        .any(|suffix| norm.len() > suffix.len() && norm.ends_with(suffix))
     };
     let benign = |tok: &str| -> bool {
         let core = tok.trim_matches(|c: char| {
@@ -1199,13 +1388,13 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                 folded
             };
             // Glued-compound assignment (`mysid=`, `dbpass=`,
-            // `appcode=`, query/percent/colon forms) and the
-            // slash / percent-separator forms (`mysid/hunter2`,
-            // `mysid%3Ahunter2`, `mysid%2Fhunter2`, exact keys
-            // included there): the foundation does not know
-            // these keys, so repair the value here. Only the
-            // glued segment is
-            // placeholder-protected; surrounding segments
+            // `appcode=`, query/percent/colon forms), exact-key
+            // `=` assignment (see the fusion note below), and
+            // the slash / percent-separator forms
+            // (`mysid/hunter2`, `mysid%3Ahunter2`,
+            // `mysid%2Fhunter2`, exact keys included there):
+            // repair the value here. Only the repaired segment
+            // is placeholder-protected; surrounding segments
             // stay staged for the foundation to judge, so a
             // second credential in the same token cannot
             // ride through inside the protected segment.
@@ -1301,12 +1490,28 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                         })
                         .next()
                         .unwrap_or(trimmed);
-                    // Literal `=`/`:`: glued only, the foundation
-                    // knows exact keys there. Slash / percent
-                    // separators: exact keys too, nothing else
-                    // judges them.
-                    let key_secret = if matches!(sep_kind, b'=' | b':') {
-                        glued_secret_key(key_seg)
+                    // Literal `:`: glued only, the foundation
+                    // knows exact keys there and a header /
+                    // scheme colon takes its value from the
+                    // next token. Literal `=`: glued plus exact
+                    // keys. The foundation alone strands an
+                    // exact-key `=` value when a following
+                    // credential phrase fuses into its key
+                    // phrase (`--api_key=VALUE --private-key
+                    // VALUE2` parses on the fused private-key
+                    // tail; Digest `response="VALUE",
+                    // nonce="VALUE2"` on the fused nonce tail
+                    // via the extra key), leaving VALUE standing
+                    // as key material. Repairing the segment
+                    // here placeholder-protects it before that
+                    // parse. Slash / percent separators: exact
+                    // keys too, nothing else judges them.
+                    let glued_key = glued_secret_key(key_seg);
+                    let exact_assignment = sep_kind == b'=' && exact_secret_key(key_seg);
+                    let key_secret = if sep_kind == b'=' {
+                        glued_key || exact_assignment
+                    } else if sep_kind == b':' {
+                        glued_key
                     } else {
                         slash_secret_key(key_seg)
                     };
@@ -1317,7 +1522,6 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                     let seg_start = trimmed
                         .rfind(['&', ';', ',', '|', '#', '?', '/', '\\'])
                         .map_or(plain_start, |p| window_start + p + 1);
-                    pieces.push_str(&folded[plain_start..seg_start]);
                     let after = &folded[sep_pos + sep_len..];
                     let value_len = if let Some(quote) =
                         after.chars().next().filter(|c| matches!(c, '"' | '\''))
@@ -1392,9 +1596,51 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                             })
                             .unwrap_or(r.len());
                     }
+                    // An exact-key `=` with no in-token value
+                    // (`password=` + next token, `password:=`)
+                    // keeps the existing next-token handling;
+                    // repairing it here would double the marker.
+                    if exact_assignment
+                        && !glued_key
+                        && !after[..value_len]
+                            .chars()
+                            .any(|c| c.is_ascii_alphanumeric())
+                    {
+                        scan = sep_pos + sep_len;
+                        continue;
+                    }
+                    pieces.push_str(&folded[plain_start..seg_start]);
                     let repaired_seg =
                         format!("{}[redacted]", &folded[seg_start..sep_pos + sep_len]);
-                    pieces.push_str(&protect(&repaired_seg, &mut protected));
+                    if exact_assignment
+                        && !glued_key
+                        && !folded[seg_start..sep_pos].contains('=')
+                        && !folded[..seg_start].contains('?')
+                    {
+                        // Stage `key=<placeholder>` (the
+                        // placeholder restores to `[redacted]`):
+                        // the foundation must still see the
+                        // credential key with a value in place so
+                        // its passphrase / list-tail consumption
+                        // eats a following tail (`--password=
+                        // "VALUE tail"`, `--password=VALUE;tail`)
+                        // and its benign-tail handling matches
+                        // the unrepaired parse, while the real
+                        // value is already gone so phrase fusion
+                        // can no longer strand it. A nested
+                        // segment (`--env=PASSWORD=VALUE`) is
+                        // placeholder-protected whole below: the
+                        // foundation would otherwise eat the
+                        // outer assignment with the inner key,
+                        // as is a query segment (`?a=1&token=
+                        // VALUE&y=2`): staging the key there
+                        // lets the foundation eat the whole URL
+                        // with the query credential.
+                        pieces.push_str(&folded[seg_start..sep_pos + sep_len]);
+                        pieces.push_str(&protect("[redacted]", &mut protected));
+                    } else {
+                        pieces.push_str(&protect(&repaired_seg, &mut protected));
+                    }
                     any = true;
                     plain_start = sep_pos + sep_len + value_len;
                     scan = plain_start;
@@ -1588,6 +1834,9 @@ fn strip_exec_prefixes(value: &str) -> Option<&str> {
 /// 0/no/n/false/f/off, case-insensitive. Missing on/off/y/n/t/f
 /// left the previous verdict standing for a real assignment.
 fn systemd_bool(value: &str) -> Option<bool> {
+    if value.len() > 5 {
+        return None;
+    }
     match value.to_ascii_lowercase().as_str() {
         "1" | "yes" | "y" | "true" | "t" | "on" => Some(true),
         "0" | "no" | "n" | "false" | "f" | "off" => Some(false),
@@ -1603,7 +1852,10 @@ fn systemd_bool(value: &str) -> Option<bool> {
 /// oneshot\u{200b}` must not mint `oneshot`, and a 65-char
 /// `User=` must not truncate into a 64-char user.
 fn clean_identity(value: &str, cap: usize, allow_space: bool) -> Option<String> {
-    if value.chars().count() > cap
+    // Bounded count first (short-circuit): counting a
+    // hostile megabyte value whole to learn it exceeds the
+    // cap, then scanning it again, is wasted work.
+    if value.chars().take(cap + 1).count() > cap
         || value.chars().any(|c| {
             c.is_control()
                 || crate::bundle::is_format_char(c)
@@ -1643,7 +1895,7 @@ fn clean_user(value: &str) -> Option<String> {
 /// an explicit non-service kind, a bare template, or a
 /// colon/backslash name refuses. Instances are fine.
 fn normalize_triggered_unit(value: &str) -> Option<String> {
-    if value.contains(':') || value.contains('\\') {
+    if value.len() > 255 || value.contains(':') || value.contains('\\') {
         return None;
     }
     const KINDS: [&str; 10] = [
@@ -1685,7 +1937,10 @@ fn normalize_triggered_unit(value: &str) -> Option<String> {
 /// Continuation lines (`\` at EOL) and comments are handled.
 fn new_unit_file(id: &str, path: &str) -> UnitFile {
     let id_ok = crate::validate_service_id(id).is_ok();
-    let path_ok = path.chars().count() <= 1024
+    // Byte-length gate before any char scan: 1024 chars is at
+    // most 4096 bytes, so a longer path refuses unscanned.
+    let path_ok = path.len() <= 4096
+        && path.chars().take(1025).count() <= 1024
         && !path
             .chars()
             .any(|c| c.is_control() || crate::bundle::is_format_char(c));
@@ -1694,16 +1949,8 @@ fn new_unit_file(id: &str, path: &str) -> UnitFile {
         // Identity judged whole: an over-long or format-spoofed
         // id/path refuses (empty) instead of truncating or
         // sanitizing into a different unit/file.
-        id: if crate::validate_service_id(id).is_ok() {
-            id.to_string()
-        } else {
-            String::new()
-        },
-        path: if path.chars().count() <= 1024
-            && !path
-                .chars()
-                .any(|c| c.is_control() || crate::bundle::is_format_char(c))
-        {
+        id: if id_ok { id.to_string() } else { String::new() },
+        path: if path_ok {
             path.to_string()
         } else {
             String::new()
@@ -1772,6 +2019,12 @@ fn finalize_unit_file(u: &mut UnitFile, exec: &ExecParseState) {
 /// Runtime specifiers (`%u`, `%H`, …) return `None`: the binary
 /// identity is unproven, never the literal `%u` path.
 fn expand_unit_specifiers(token: &str, id: &str) -> Option<String> {
+    // Callers keep at most a 512-char binary/argv0 identity;
+    // copying a hostile megabyte token whole (only to refuse
+    // it on length afterwards) is the allocation to avoid.
+    if token.len() > 1024 {
+        return None;
+    }
     if !token.contains('%') {
         return Some(token.to_string());
     }
@@ -1812,7 +2065,12 @@ fn parse_unit_text_into(u: &mut UnitFile, text: &str, exec: &mut ExecParseState)
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let joined = text.replace("\\\r\n", " ").replace("\\\n", " ");
     let mut section = String::new();
-    for raw in joined.lines() {
+    // Line cap: Description/ExecStart lines each run the
+    // redaction pipeline, so a 256 KiB file of short lines
+    // was over a hundred thousand pipeline runs. Past the
+    // cap the unit is incomplete, never silently complete.
+    let mut lines = joined.lines();
+    for raw in lines.by_ref().take(8192) {
         // ASCII trim only: Unicode trim would strip an NBSP
         // glued to a key/section and mint a directive systemd
         // never saw (`\u{a0}ExecStart=…`).
@@ -2218,6 +2476,9 @@ fn parse_unit_text_into(u: &mut UnitFile, text: &str, exec: &mut ExecParseState)
             }
             _ => {}
         }
+    }
+    if lines.next().is_some() {
+        u.incomplete = true;
     }
 }
 
@@ -2898,43 +3159,73 @@ pub fn enumerate_unit_files_report_in_kinds(
     // parsing the link content as its own unit; one that
     // cannot even be read (cycle, dangling) is a tombstone,
     // never a silently vanished unit.
-    let mut alias_target: HashMap<String, String> = HashMap::new();
-    let mut pending_aliases = alias_links;
-    loop {
-        let mut progressed = false;
-        let mut still: Vec<(String, String, PathBuf)> = Vec::new();
-        for (alias, target, path) in pending_aliases {
-            let real = if seen.contains_key(&target) {
-                Some(target.clone())
-            } else {
-                alias_target.get(&target).cloned()
+    // Memoized chain resolution: the pass-until-no-progress
+    // loop resolved one link per pass on a reversed chain,
+    // quadratic in the alias count. Walk each chain once,
+    // with cycle detection; unresolved/cyclic aliases keep
+    // the fallback below.
+    let mut link_map: HashMap<&str, &str> = HashMap::new();
+    for (alias, target, _) in &alias_links {
+        link_map.entry(alias.as_str()).or_insert(target.as_str());
+    }
+    let mut resolved: HashMap<String, Option<String>> = HashMap::new();
+    for (alias, _, _) in &alias_links {
+        if resolved.contains_key(alias) {
+            continue;
+        }
+        let mut path: Vec<String> = Vec::new();
+        let mut visiting: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut cur: &str = alias.as_str();
+        let outcome: Option<String> = loop {
+            if let Some(done) = resolved.get(cur) {
+                break done.clone();
+            }
+            if !visiting.insert(cur) {
+                break None; // cycle
+            }
+            path.push(cur.to_string());
+            let Some(target) = link_map.get(cur) else {
+                break None;
             };
-            match real {
-                Some(real) => {
-                    progressed = true;
-                    alias_target.insert(alias.clone(), real.clone());
-                    if let Some(u) = seen.get_mut(&real) {
-                        if !u.aliases.contains(&alias) {
-                            u.aliases.push(alias.clone());
-                        }
-                        let enables = link_enables(
-                            &enabled,
-                            &real,
-                            std::slice::from_ref(&alias),
-                            &u.wanted_by,
-                            &u.required_by,
-                        );
-                        if enables {
-                            u.enabled_link = true;
-                        }
+            if seen.contains_key(*target) {
+                break Some((*target).to_string());
+            }
+            if !link_map.contains_key(target) {
+                break None; // target never enumerated
+            }
+            cur = target;
+        };
+        for step in path {
+            resolved.insert(step, outcome.clone());
+        }
+    }
+    // (unit, alias) pairs already present, so appending many
+    // aliases to one unit is not a quadratic contains scan.
+    let mut alias_present: std::collections::HashSet<(String, String)> = seen
+        .iter()
+        .flat_map(|(unit, u)| u.aliases.iter().map(move |a| (unit.clone(), a.clone())))
+        .collect();
+    let mut pending_aliases: Vec<(String, String, PathBuf)> = Vec::new();
+    for (alias, target, path) in alias_links {
+        match resolved.get(&alias).cloned().flatten() {
+            Some(real) => {
+                if let Some(u) = seen.get_mut(&real) {
+                    if alias_present.insert((real.clone(), alias.clone())) {
+                        u.aliases.push(alias.clone());
+                    }
+                    let enables = link_enables(
+                        &enabled,
+                        &real,
+                        std::slice::from_ref(&alias),
+                        &u.wanted_by,
+                        &u.required_by,
+                    );
+                    if enables {
+                        u.enabled_link = true;
                     }
                 }
-                None => still.push((alias, target, path)),
             }
-        }
-        pending_aliases = still;
-        if !progressed {
-            break;
+            None => pending_aliases.push((alias, target, path)),
         }
     }
     for (alias, _target, path) in pending_aliases {
@@ -3056,7 +3347,11 @@ pub fn enumerate_unit_files() -> Vec<UnitFile> {
 
 /// argv from a `/proc/<pid>/cmdline` blob (NUL-separated).
 pub fn parse_proc_cmdline(bytes: &[u8]) -> Vec<String> {
-    if bytes.is_empty() {
+    // Oversized blob refuses whole (as the /proc scan does):
+    // splitting/filtering megabytes of NUL padding to find
+    // 64 args is unbounded work, and a truncated prefix
+    // must not mint argv evidence.
+    if bytes.is_empty() || bytes.len() > 64 * 1024 {
         return Vec::new();
     }
     bytes
@@ -3136,13 +3431,26 @@ impl std::fmt::Debug for ProcEvidence {
             .field(
                 "argv",
                 &redact_display_capped(
-                    &self
-                        .argv
-                        .iter()
-                        .take(64)
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join(" "),
+                    &{
+                        // Bounded join: cloning/joining 64
+                        // hostile megabyte args whole, only
+                        // for the redactor to cap at 512, is
+                        // the allocation to avoid. Keep the
+                        // scan-past-cap window so a split
+                        // credential is still judged together.
+                        let mut joined = String::new();
+                        for arg in self.argv.iter().take(64) {
+                            if joined.len() >= 512 + 8192 {
+                                break;
+                            }
+                            if !joined.is_empty() {
+                                joined.push(' ');
+                            }
+                            let room = (512usize + 8192).saturating_sub(joined.len());
+                            joined.extend(arg.chars().take(room));
+                        }
+                        joined
+                    },
                     512,
                     true,
                 ),
@@ -3208,10 +3516,18 @@ pub fn apply_proc_evidence(
     if procs.len() > 8192
         || units.len() > 16_384
         || services.len() > 16_384
-        || units.iter().any(|u| u.exec_binaries.len() > 64)
-        || procs
-            .iter()
-            .any(|p| p.argv.len() > 64 || p.argv.first().is_some_and(|a| a.len() > 512))
+        || units.iter().any(|u| {
+            u.exec_binaries.len() > 64
+                || u.id.len() > 1024
+                || u.exec_argv0.len() > 4096
+                || u.exec_binaries.iter().any(|b| b.len() > 4096)
+        })
+        || services.iter().any(|s| s.id.len() > 1024)
+        || procs.iter().any(|p| {
+            p.argv.len() > 64
+                || p.argv.first().is_some_and(|a| a.len() > 512)
+                || p.exe.as_ref().is_some_and(|e| e.len() > 4096)
+        })
     {
         return 0;
     }
@@ -3329,16 +3645,26 @@ pub fn apply_proc_evidence(
         }
         if let Some(exe) = p.exe.as_deref() {
             let exe = exe.strip_suffix(" (deleted)").unwrap_or(exe);
-            proc_groups
-                .entry(basename(exe).to_string())
-                .or_default()
-                .push(idx);
+            // A >1024-byte exe cannot equal/merge-equivalent a
+            // <=512-byte binary; grouping it only clones a
+            // hostile basename into the index.
+            if exe.len() <= 1024 {
+                proc_groups
+                    .entry(basename(exe).to_string())
+                    .or_default()
+                    .push(idx);
+            }
         }
         if let Some(argv1) = p.argv.get(1) {
-            proc_groups
-                .entry(format!("\0argv1\0{argv1}"))
-                .or_default()
-                .push(idx);
+            // Only an argv1 that could equal a binary path
+            // (<=512 bytes) can match; a longer one must not
+            // be cloned whole into a group key.
+            if argv1.len() <= 512 {
+                proc_groups
+                    .entry(format!("\0argv1\0{argv1}"))
+                    .or_default()
+                    .push(idx);
+            }
         }
     }
 
@@ -3379,7 +3705,8 @@ pub fn apply_proc_evidence(
             let mut proc_idx: Vec<usize> = Vec::new();
             for key in [
                 Some(base.to_string()),
-                (!u.exec_argv0.is_empty()).then(|| basename(&u.exec_argv0).to_string()),
+                (!u.exec_argv0.is_empty() && u.exec_argv0.len() <= 512)
+                    .then(|| basename(&u.exec_argv0).to_string()),
                 Some(format!("\0argv1\0{bin}")),
             ]
             .into_iter()
@@ -5887,5 +6214,34 @@ mod remy_1910_unitfiles_tests {
         let big = format!("/bin/x {}", "a%3D".repeat(4000));
         let out = redact_exec_capped(&big, 20000);
         assert!(out.chars().count() <= 20000);
+    }
+
+    #[test]
+    fn hostile_unit_text_and_proc_bounds() {
+        // Line flood marks incomplete instead of running the
+        // pipeline per line unbounded.
+        let text = format!("[Unit]\n{}", "Description=x\n".repeat(10_000));
+        let u = parse_unit_file("foo.service", "/x/foo.service", &text);
+        assert!(u.incomplete);
+        let ok = parse_unit_file("foo.service", "/x/foo.service", "[Unit]\nDescription=x\n");
+        assert!(!ok.incomplete);
+        // Oversized cmdline blob refuses whole.
+        assert!(parse_proc_cmdline(&vec![0u8; 200_000]).is_empty());
+        assert_eq!(parse_proc_cmdline(b"/bin/x\0-y\0"), vec!["/bin/x", "-y"]);
+        // Decode rounds capped, judgement unchanged.
+        assert_eq!(decode_percent_rounds("%252F", usize::MAX), "/");
+        // Planted placeholder x-run: URL still protected,
+        // credential still redacted.
+        let exec = format!(
+            "/bin/x examplezxq{} https://host/theme/dark password=hunter2",
+            "x".repeat(200)
+        );
+        let out = redact_exec(&exec);
+        assert!(!out.contains("hunter2"), "{out}");
+        assert!(out.contains("theme/dark"), "{out}");
+        // Hand-built huge timer value: summary stays capped.
+        let mut timer = parse_unit_file("foo.timer", "/x/foo.timer", "[Timer]\nOnCalendar=daily\n");
+        timer.timer_on_calendar = vec!["x".repeat(200_000)];
+        assert!(timer.activation_summary().chars().count() <= 512);
     }
 }

@@ -176,22 +176,23 @@ fn confirm_text_fits(pending: &PendingAction, w: f32, width: &dyn Fn(&str, f32) 
         return false;
     }
     // Bounded measurement: hostile field lengths fail closed
-    // instead of being measured whole on every frame.
-    if [
-        &pending.service_id,
-        &pending.command,
-        &pending.consequence,
-        &pending.undo_note,
-    ]
-    .iter()
-    .any(|t| t.chars().any(|c| c.is_control() || is_format_char(c)))
-    {
-        return false;
-    }
-    if pending.service_id.chars().count() > 512
-        || pending.command.chars().count() > 2048
-        || pending.consequence.chars().count() > 2048
-        || pending.undo_note.chars().count() > 1024
+    // instead of being scanned/counted whole on every frame.
+    // Each field is examined only up to its cap (+1 to prove
+    // overflow); past the cap it refuses either way.
+    let field_ok = |t: &str, cap: usize| {
+        let mut n = 0usize;
+        for c in t.chars() {
+            n += 1;
+            if n > cap || c.is_control() || is_format_char(c) {
+                return false;
+            }
+        }
+        true
+    };
+    if !field_ok(&pending.service_id, 512)
+        || !field_ok(&pending.command, 2048)
+        || !field_ok(&pending.consequence, 2048)
+        || !field_ok(&pending.undo_note, 1024)
     {
         return false;
     }
@@ -362,8 +363,15 @@ fn confirm_dialog_fits_rendered(pending: &PendingAction, w: f32, h: f32, text: &
 /// (invisible reordering, line spoofing), so exact-text
 /// confirmation is impossible and it is cancel-only too.
 fn pending_has_secret(pending: &PendingAction) -> bool {
-    let unshowable =
-        |t: &str| contains_secret(t) || t.chars().any(|c| c.is_control() || is_format_char(c));
+    // Over-long fields are unshowable outright: running the
+    // secret scan (whole-string lowercase + decode) over a
+    // hostile megabyte field per frame is the amplification,
+    // and such a field can never be shown exactly anyway.
+    let unshowable = |t: &str| {
+        t.len() > 8192
+            || contains_secret(t)
+            || t.chars().any(|c| c.is_control() || is_format_char(c))
+    };
     unshowable(&pending.service_id)
         || unshowable(&pending.command)
         || unshowable(&pending.consequence)
@@ -531,6 +539,12 @@ fn emit_stdout(text: &str) -> Option<i32> {
 /// Bare ids without `/`/`:` or a marker prefix pass through.
 fn encode_selected_for_prefs(selected: Option<&str>) -> Option<String> {
     let selected = selected?;
+    // Length first: nothing over the 255-byte prefs cap can
+    // persist in either form, so don't secret-scan a hostile
+    // megabyte selection to learn that.
+    if selected.len() > 255 {
+        return None;
+    }
     if selected.is_empty()
         || contains_secret(selected)
         || selected
@@ -567,6 +581,12 @@ fn encode_selected_for_prefs(selected: Option<&str>) -> Option<String> {
 
 fn decode_selected_from_prefs(selected: Option<&str>) -> Option<String> {
     let selected = selected?;
+    // Prefs grammar caps stored ids at 255 bytes; a longer
+    // value is not one this writer produced, and decoding
+    // it whole only allocates a hostile string.
+    if selected.len() > 512 {
+        return None;
+    }
     if selected.is_empty() {
         // An empty selection is no selection: Some("") blocked
         // the first-row auto-select and matched no service.
@@ -692,6 +712,11 @@ fn validate_mode_args(args: &Args, env_render: bool) -> Result<(), String> {
 /// partial/state-unknown list), as opposed to an authoritative
 /// listing that merely happens to be empty.
 fn discovery_failure(source_note: &str) -> Option<&str> {
+    // Over-long note is degraded evidence, fail closed
+    // without lower-casing it whole.
+    if source_note.len() > 4096 {
+        return Some(source_note);
+    }
     let lower = source_note.to_ascii_lowercase();
     ["failed", "unavailable", "not wired up", "partial listing"]
         .iter()
@@ -884,17 +909,23 @@ fn redact_secrets_prefix(text: &str, max_chars: usize) -> (String, bool) {
 
 fn contains_secret(text: &str) -> bool {
     // Valid service/launchd identity keys are not secrets.
+    // Lowercase hoisted once: per-word lower-casing allocated
+    // a fresh copy of the whole text for every denylisted
+    // word checked.
     if !text.contains(['=', '@', ' '])
         && text
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '\\'))
-        && !crabby_services::unitfiles::SLASH_SECRET_KEYS
+    {
+        let lower = text.to_ascii_lowercase();
+        if !crabby_services::unitfiles::SLASH_SECRET_KEYS
             .iter()
             .chain(["ghp_", "gho_", "github_pat_", "sk-", "akia"].iter())
-            .any(|w| text.to_ascii_lowercase().contains(w))
-        && !crabby_services::unitfiles::glued_secret_key(text)
-    {
-        return false;
+            .any(|w| lower.contains(w))
+            && !crabby_services::unitfiles::glued_secret_key(text)
+        {
+            return false;
+        }
     }
     // Foundation gate (total on multibyte hostile input;
     // planted-marker shielding included), plus bare Digest.
@@ -1066,7 +1097,11 @@ fn is_format_char(c: char) -> bool {
 /// make the displayed query differ from the matched query
 /// (and persist into prefs). Keep only printable text.
 fn sanitize_query_text(s: &str, room: usize) -> String {
+    // Raw-scan budget: a paste of megabytes of format chars
+    // before the first printable must not be walked whole
+    // per keystroke; past the budget the prefix stands.
     s.chars()
+        .take(room.saturating_mul(8).saturating_add(65_536))
         .filter(|c| !c.is_control() && !is_format_char(*c))
         .take(room)
         .collect()
@@ -6346,5 +6381,46 @@ mod remy_1910_main_tests {
         ] {
             assert!(!contains_secret(input), "benign contains {input:?}");
         }
+    }
+
+    #[test]
+    fn hostile_pending_and_prefs_bounds() {
+        let mk = |command: String| PendingAction {
+            backend: Backend::Systemd,
+            launchd_domain: None,
+            action: Action::Stop,
+            service_id: "cron.service".into(),
+            command,
+            consequence: "cron.service will stop now.".into(),
+            undo_note: "Undo: start cron.service".into(),
+            armed_state: ServiceState::Running,
+            armed_startup: Startup::Automatic,
+            armed_main_pid: Some(42),
+        };
+        let width = |s: &str, size: f32| s.chars().count() as f32 * size * 0.5;
+        // Huge command: confirm gate refuses, secret gate
+        // treats it as unshowable (cancel-only).
+        let huge = mk("x".repeat(200_000));
+        assert!(!confirm_text_fits(&huge, 1180.0, &width));
+        assert!(pending_has_secret(&huge));
+        let ok = mk("systemctl stop cron.service".into());
+        assert!(confirm_text_fits(&ok, 1180.0, &width));
+        assert!(!pending_has_secret(&ok));
+        // Prefs selection caps bite before scanning/decoding.
+        assert_eq!(encode_selected_for_prefs(Some(&"x".repeat(200_000))), None);
+        assert_eq!(decode_selected_from_prefs(Some(&"x".repeat(200_000))), None);
+        assert_eq!(
+            decode_selected_from_prefs(
+                encode_selected_for_prefs(Some("gui/501/com.example")).as_deref()
+            ),
+            Some("gui/501/com.example".to_string())
+        );
+        // Over-long source note is a failure, not a listing.
+        assert!(discovery_failure(&"x".repeat(200_000)).is_some());
+        assert!(discovery_failure("systemd via systemctl").is_none());
+        // Query sanitize raw budget: padding flood yields the
+        // bounded prefix, normal text unchanged.
+        assert_eq!(sanitize_query_text(&"\u{200b}".repeat(500_000), 16), "");
+        assert_eq!(sanitize_query_text("cron", 16), "cron");
     }
 }

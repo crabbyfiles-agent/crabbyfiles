@@ -211,6 +211,11 @@ fn cat_row_h() -> f32 {
     row_pitch_token(row_pitch::CATEGORY)
 }
 fn parse_render_size(v: &str) -> Option<(u32, u32)> {
+    // Canonical WxH is short; never hand a mega-digit env value
+    // to the integer parser.
+    if v.len() > 16 {
+        return None;
+    }
     let (a, b) = v.split_once('x')?;
     let (w, h): (u32, u32) = (a.parse().ok()?, b.parse().ok()?);
     ((900..=3840).contains(&w) && (600..=2160).contains(&h)).then_some((w, h))
@@ -355,9 +360,12 @@ fn count_label(
 /// the process may actually do (a setuid/dropped-privilege process
 /// must not be labelled by its real UID).
 fn parse_effective_uid(status: &str) -> Option<u32> {
-    for line in status.lines() {
+    // Bounded scan: the caller reads at most 64KiB, but a
+    // hostile status text must not be walked whole for one line.
+    for line in status.lines().take(1024) {
         if let Some(rest) = line.strip_prefix("Uid:") {
-            return rest.split_whitespace().nth(1)?.parse().ok();
+            let field = rest.split_whitespace().nth(1)?;
+            return (field.len() <= 10).then(|| field.parse().ok()).flatten();
         }
     }
     None
@@ -429,7 +437,19 @@ impl DeviceSnapshot {
         }
     }
     fn matches(&self, d: &Device) -> bool {
-        *self == Self::of(d)
+        // Field-wise compare, no clone: Self::of(d) cloned the
+        // whole property set (serials included) on every confirm
+        // attempt just to compare it.
+        self.id == d.id
+            && self.name == d.name
+            && self.location == d.location
+            && self.bus == d.bus
+            && self.status == d.status
+            && self.driver == d.driver
+            && self.category == d.category
+            && self.manufacturer == d.manufacturer
+            && self.sysfs_path == d.sysfs_path
+            && self.properties == d.properties
     }
 }
 
@@ -916,17 +936,23 @@ impl Text {
                 return *w;
             }
         }
-        let key = s.to_string();
+        // Measure only a bounded prefix (display text is capped
+        // far below this at every call site) and never retain a
+        // mega-string as a cache key: 4096 entries x a hostile
+        // field was unbounded retention per frame.
+        let bounded: String = s.chars().take(1024).collect();
         let w = self
             .font
             .as_ref()
-            .map(|f| f.measure(s, size))
-            .unwrap_or(s.len() as f32 * size * 0.55);
-        let mut widths = self.widths.borrow_mut();
-        if widths.len() >= 4096 {
-            widths.clear();
+            .map(|f| f.measure(&bounded, size))
+            .unwrap_or(bounded.len() as f32 * size * 0.55);
+        if s.len() <= 512 {
+            let mut widths = self.widths.borrow_mut();
+            if widths.len() >= 4096 {
+                widths.clear();
+            }
+            widths.insert(s.to_string(), (size.to_bits(), w));
         }
-        widths.insert(key, (size.to_bits(), w));
         w
     }
     fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
@@ -935,7 +961,9 @@ impl Text {
         let k = p.scale();
         let ds = size * k;
         let mut pen = x;
-        for ch in s.chars() {
+        // Bounded glyph run: callers fit/sanitize first, but a
+        // hostile field must not rasterize unbounded glyphs.
+        for ch in s.chars().take(4096) {
             let key = (ch, (ds * 16.0).round() as u32);
             let mut cache = self.cache.borrow_mut();
             if cache.len() >= 4096 && !cache.contains_key(&key) {
@@ -976,7 +1004,11 @@ impl Text {
                 return f.clone();
             }
         }
-        let key = s.to_string();
+        // Fit only a bounded prefix: the prefix-width loop is
+        // quadratic in input length, and the cache retained the
+        // whole input as its key.
+        let bounded: String = s.chars().take(512).collect();
+        let s = bounded.as_str();
         let out = if self.width(s, size) <= max {
             s.to_string()
         } else {
@@ -990,20 +1022,25 @@ impl Text {
             out.push('…');
             out
         };
-        let mut fits = self.fits.borrow_mut();
-        if fits.len() >= 2048 {
-            fits.clear();
+        if s.len() <= 512 {
+            let mut fits = self.fits.borrow_mut();
+            if fits.len() >= 2048 {
+                fits.clear();
+            }
+            fits.insert(s.to_string(), (size.to_bits(), max.to_bits(), out.clone()));
         }
-        fits.insert(key, (size.to_bits(), max.to_bits(), out.clone()));
         out
     }
     /// Greedy word wrap into at most `max_lines` fitted lines.
     fn wrap(&self, s: &str, size: f32, max: f32, max_lines: usize) -> Vec<String> {
         let mut lines: Vec<String> = Vec::new();
         let mut cur = String::new();
-        for word in s.split_whitespace() {
+        // Bounded word scan: a mega-word was cloned into every
+        // candidate line and measured whole per word.
+        for word in s.split_whitespace().take(256) {
+            let word: String = word.chars().take(512).collect();
             let cand = if cur.is_empty() {
-                word.to_string()
+                word.clone()
             } else {
                 format!("{cur} {word}")
             };
@@ -1011,7 +1048,7 @@ impl Text {
                 cur = cand;
             } else {
                 lines.push(cur);
-                cur = word.to_string();
+                cur = word;
                 if lines.len() == max_lines {
                     break;
                 }
@@ -1127,8 +1164,11 @@ impl App {
         let (permission, permission_note) = local_permission();
         // An over-cap initial query (CLI/prefs) is refused whole,
         // not silently truncated into a different search.
+        // Bounded collect (the sanitizer's own scan bound): a
+        // mega initial query was copied whole before capping.
         let query: String = query
             .chars()
+            .take((SEARCH_MAX_CHARS + 1) * 8 + 1024)
             .map(|c| if c.is_control() { ' ' } else { c })
             .collect();
         let query = sanitize_terminal(&query, SEARCH_MAX_CHARS + 1);
@@ -1317,6 +1357,10 @@ impl App {
             self.set_status("Export failed: HOME is not set".into());
             return;
         };
+        if home.len() > 4096 {
+            self.set_status("Export failed: HOME is oversized".into());
+            return;
+        }
         let dir = std::path::PathBuf::from(home);
         if !dir.is_absolute() {
             self.set_status("Export failed: HOME is not an absolute path".into());
@@ -3744,7 +3788,16 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
 }
 
 fn env_var(name: &str) -> Option<Result<String, ()>> {
-    std::env::var_os(name).map(|v| v.into_string().map_err(|_| ()))
+    // Bounded env read: every variable read here is a short
+    // token or a render path; a mega-value is refused whole
+    // instead of cloned into mode validation.
+    std::env::var_os(name).map(|v| {
+        if v.len() > 8192 {
+            Err(())
+        } else {
+            v.into_string().map_err(|_| ())
+        }
+    })
 }
 
 fn main() {
@@ -5235,5 +5288,60 @@ mod reapply_tests {
         // Sidebar rows: 4px gap likewise.
         assert_eq!(row_at(40.0, 44.0, 40.0), None);
         assert_eq!(row_at(44.0, 44.0, 40.0), Some(1));
+    }
+}
+
+#[cfg(test)]
+mod devmgr0707_tests {
+    use super::*;
+
+    #[test]
+    fn devmgr0707_render_size_and_uid_mega_values_refused() {
+        assert_eq!(
+            parse_render_size(&format!("{}x600", "9".repeat(100_000))),
+            None
+        );
+        assert_eq!(parse_render_size("1240x780"), Some((1240, 780)));
+        assert_eq!(
+            parse_effective_uid(&format!("Uid:\t0\t{}\t0\t0\n", "9".repeat(100_000))),
+            None
+        );
+        assert_eq!(
+            parse_effective_uid("Uid:\t1000\t1000\t1000\t1000\n"),
+            Some(1000)
+        );
+    }
+
+    #[test]
+    fn devmgr0707_snapshot_matches_without_clone_semantics() {
+        let d = Device {
+            id: "pci:1".into(),
+            name: "Widget".into(),
+            category: Category::Network,
+            status: Status::Working,
+            manufacturer: None,
+            driver: None,
+            bus: "pci".into(),
+            location: "slot 1".into(),
+            sysfs_path: None,
+            properties: vec![("Serial".into(), "SECRET123".into())],
+        };
+        let snap = DeviceSnapshot::of(&d);
+        assert!(snap.matches(&d));
+        let mut changed = d.clone();
+        changed.properties[0].1 = "OTHER456".into();
+        assert!(!snap.matches(&changed));
+    }
+
+    #[test]
+    fn devmgr0707_text_fit_wrap_mega_input_bounded() {
+        let text = Text::load_hermetic();
+        let mega = "word ".repeat(50_000);
+        let fitted = text.fit(&mega, 12.0, 200.0);
+        assert!(fitted.chars().count() <= 513, "{}", fitted.len());
+        let lines = text.wrap(&mega, 12.0, 200.0, 3);
+        assert!(lines.len() <= 3);
+        assert!(lines.iter().all(|l| l.chars().count() <= 513));
+        assert!(text.width(&mega, 12.0).is_finite());
     }
 }

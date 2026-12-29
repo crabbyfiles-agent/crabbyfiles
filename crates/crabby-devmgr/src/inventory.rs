@@ -339,14 +339,28 @@ pub fn find_duplicates(devices: &[Device]) -> Vec<DuplicateGroup> {
     // Exact ids only: case/control/truncation variants are
     // different identities to every action path, so grouping them
     // here would flag distinct devices (and hide which records).
-    let mut by_id: BTreeMap<&str, usize> = BTreeMap::new();
-    for d in devices {
+    // Group by length+128-bit hash, never by the raw id: a
+    // BTreeMap keyed on mega-ids with a long common prefix made
+    // every comparison scan the prefix (quadratic), and retained
+    // the raw serial as a map key.
+    fn id_key(id: &str) -> String {
+        let (mut h1, mut h2) = (0xcbf2_9ce4_8422_2325u64, 0x8422_2325_cbf2_9ce4u64);
+        for b in id.bytes() {
+            h1 = (h1 ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+            h2 = (h2 ^ u64::from(b).rotate_left(23)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        format!("\u{0}id-{}-{h1:016x}{h2:016x}", id.len())
+    }
+    let mut by_id: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    for (i, d) in devices.iter().enumerate() {
         if !d.id.is_empty() {
-            *by_id.entry(d.id.as_str()).or_default() += 1;
+            let e = by_id.entry(id_key(&d.id)).or_insert((i, 0));
+            e.1 += 1;
         }
     }
-    for (id, n) in by_id {
+    for (_key, (first, n)) in by_id {
         if n > 1 {
+            let id = &devices[first].id;
             out.push(DuplicateGroup {
                 reason: format!(
                     "device id {} enumerated {n} times",
@@ -369,15 +383,17 @@ pub fn find_duplicates(devices: &[Device]) -> Vec<DuplicateGroup> {
         }
     }
     for (path, claimants) in by_path {
-        let mut raw: Vec<&str> = claimants.iter().map(|d| d.id.as_str()).collect();
-        raw.sort();
-        raw.dedup();
-        if raw.len() > 1 {
+        let raw_len = claimants
+            .iter()
+            .map(|d| id_key(&d.id))
+            .collect::<std::collections::HashSet<_>>()
+            .len();
+        if raw_len > 1 {
             out.push(DuplicateGroup {
                 reason: format!(
                     "same sysfs path {} claimed by {} devices",
                     clean(&batch.redact(&path)),
-                    raw.len()
+                    raw_len
                 ),
                 device_ids: claimants
                     .iter()
@@ -408,26 +424,37 @@ pub fn find_duplicates(devices: &[Device]) -> Vec<DuplicateGroup> {
             .or_default()
             .push(d);
     }
-    for ((name, category, bus, location, _path), claimants) in by_name {
-        let mut raw: Vec<&str> = claimants.iter().map(|d| d.id.as_str()).collect();
-        raw.sort();
-        raw.dedup();
+    for ((_name, category, _bus, location, _path), claimants) in by_name {
+        // Unique-claimant count by hashed id, not a sort of raw
+        // mega-ids with a common prefix.
+        let raw_len = claimants
+            .iter()
+            .map(|d| id_key(&d.id))
+            .collect::<std::collections::HashSet<_>>()
+            .len();
         let unique: Vec<String> = claimants
             .iter()
             .map(|d| clean(&batch.redact_id(&d.id)))
             .collect();
-        if raw.len() > 1 {
+        if raw_len > 1 {
+            // Display from a claimant's original fields through a
+            // 2048-char scan window: the normalized grouping keys
+            // are truncated at 512 before redaction, so a serial
+            // straddling that cap leaked its prefix into the
+            // reason (redact-before-cap).
+            let first = claimants[0];
+            let shown = |v: &str| clean(&batch.redact(&crate::sanitize_untrusted(v, 2048)));
             out.push(DuplicateGroup {
                 reason: format!(
                     "{} devices named {:?} in {} on bus {}{}",
-                    raw.len(),
-                    clean(&batch.redact(&name)),
+                    raw_len,
+                    shown(&first.name),
                     category.label(),
-                    clean(&batch.redact(&bus)),
+                    shown(&first.bus),
                     if location.is_empty() {
                         String::new()
                     } else {
-                        format!(" at {}", clean(&batch.redact(&location)))
+                        format!(" at {}", shown(&first.location))
                     }
                 ),
                 device_ids: unique,
@@ -528,6 +555,12 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 
 /// Parse a driver date (`YYYY-MM-DD` or `MM/DD/YYYY`) to epoch days.
 pub fn parse_driver_date(text: &str) -> Option<i64> {
+    // Canonical forms are exactly 10 bytes; refuse before the
+    // split-collect below can materialize a vec per separator in
+    // a hostile mega-value.
+    if text.len() != 10 {
+        return None;
+    }
     let t = text;
     // Canonical fields only: YYYY-MM-DD or MM/DD/YYYY, zero-padded,
     // no signs, and a real calendar day (Feb 31 is not a date).
@@ -1080,13 +1113,33 @@ fn secret_assignment_ranges(field: &str) -> Vec<(usize, usize)> {
     ];
     let bytes = field.as_bytes();
     let mut ranges = Vec::new();
+    // Lazily built run-end table (alphanumeric/`_`/`-` runs): a
+    // key-suffix scan per key start was quadratic on
+    // `token_token_token_...` (each start rescanned the run to
+    // EOF). One reverse pass makes every suffix/scheme scan O(1).
+    let mut run_end: Option<Vec<usize>> = None;
+    let run_end_of = |run_end: &mut Option<Vec<usize>>, from: usize| -> usize {
+        let table = run_end.get_or_insert_with(|| {
+            let mut t = vec![0usize; bytes.len() + 1];
+            for k in (0..bytes.len()).rev() {
+                t[k] = if bytes[k].is_ascii_alphanumeric() || matches!(bytes[k], b'_' | b'-') {
+                    t[k + 1].max(k + 1)
+                } else {
+                    k
+                };
+            }
+            t[bytes.len()] = bytes.len();
+            t
+        });
+        table[from.min(bytes.len())]
+    };
     let mut i = 0usize;
     while i < bytes.len() {
         if !field.is_char_boundary(i) || (i > 0 && bytes[i - 1].is_ascii_alphanumeric()) {
             i += 1;
             continue;
         }
-        let mut matched = false;
+        let mut matched: Option<usize> = None;
         for key in KEYS {
             let Some(head) = field[i..].get(..key.len()) else {
                 continue;
@@ -1100,11 +1153,7 @@ fn secret_assignment_ranges(field: &str) -> Vec<(usize, usize)> {
             // different word (`tokens`, `secretary`), not a key.
             match bytes.get(j) {
                 Some(b'_' | b'-') | Some(b'A'..=b'Z') => {
-                    while j < bytes.len()
-                        && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'_' | b'-'))
-                    {
-                        j += 1;
-                    }
+                    j = run_end_of(&mut run_end, j);
                 }
                 Some(b) if b.is_ascii_alphanumeric() => continue,
                 _ => {}
@@ -1155,11 +1204,7 @@ fn secret_assignment_ranges(field: &str) -> Vec<(usize, usize)> {
             let mut mask_to_eol = false;
             if *key == "authorization" {
                 let scheme_start = j;
-                while j < bytes.len()
-                    && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'-' | b'_'))
-                {
-                    j += 1;
-                }
+                j = run_end_of(&mut run_end, j);
                 let scheme = &field[scheme_start..j];
                 let mut k = j;
                 while matches!(bytes.get(k), Some(b' ' | b'\t')) {
@@ -1242,12 +1287,17 @@ fn secret_assignment_ranges(field: &str) -> Vec<(usize, usize)> {
             };
             if end > start && &field[start..end] != "[redacted]" {
                 ranges.push((start, end));
+                // Skip the masked value whole: rescanning inside
+                // it made `password=password=password=...`
+                // quadratic (each inner key rescanned to EOF),
+                // and its contents are already masked.
+                matched = Some(end);
+            } else {
+                matched = Some(i + 1);
             }
-            matched = true;
             break;
         }
-        let _ = matched;
-        i += 1;
+        i = matched.unwrap_or(i + 1).max(i + 1);
     }
     ranges
 }
@@ -1615,6 +1665,30 @@ impl FieldRedactor {
         }
         self.redact(id)
     }
+    /// True when a *complete* needle (folded, or an exact
+    /// un-foldable value) appears in `field`, ignoring the
+    /// boundary-partial masking `redact` also applies. Lets
+    /// callers distinguish a key quoting a whole serial from
+    /// one merely sharing a prefix with it, in one AC pass
+    /// instead of a per-needle substring scan (quadratic).
+    pub(crate) fn contains_full_needle(&self, field: &str) -> bool {
+        if self.exact_overflow {
+            return true;
+        }
+        if self.exact.iter().any(|seg| field.contains(seg.as_str())) {
+            return true;
+        }
+        let mut state = 0usize;
+        for c in field.chars() {
+            if let Some(f) = fold_alnum(c) {
+                state = self.ac.step(state, f);
+                if self.ac.nodes[state].out_len > 0 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 fn redact_exact_value(seg: &str, field: &str) -> String {
@@ -1624,28 +1698,60 @@ fn redact_exact_value(seg: &str, field: &str) -> String {
     // prefix/suffix String per length (quadratic in segment
     // length, repeated for every exported field), and never try
     // a partial longer than the field it must fit inside.
-    let seg_chars = seg.chars().count();
-    let max_k = seg_chars
-        .saturating_sub(1)
-        .min(out.chars().take(seg_chars).count());
-    if seg_chars >= 4 && max_k >= 3 {
-        // Only the boundary windows a partial can occupy:
-        // prefix bounds for k <= max_k, suffix starts likewise.
-        let prefix_bounds: Vec<usize> =
-            seg.char_indices().map(|(i, _)| i).take(max_k + 1).collect();
-        let suffix_starts: Vec<usize> = seg
-            .char_indices()
-            .map(|(i, _)| i)
-            .skip(seg_chars - max_k)
-            .collect();
-        for k in (3..=max_k).rev() {
-            if let Some(head) = out.strip_suffix(&seg[..prefix_bounds[k]]) {
-                out = format!("{head}[redacted]");
-                break;
+    // Longest prefix of `seg` that is a suffix of `out`, and
+    // longest suffix of `seg` that is a prefix of `out`, each in
+    // one KMP pass: trying every length with strip_suffix/
+    // strip_prefix was quadratic when the boundary text shared
+    // a long run with the segment (`!!!!...` exact needles).
+    fn longest_overlap(pattern: &[char], text: &[char], cap: usize) -> usize {
+        // Longest prefix of `pattern` (<= cap) ending at the end
+        // of `text`.
+        if pattern.is_empty() || text.is_empty() || cap == 0 {
+            return 0;
+        }
+        let pat = &pattern[..pattern.len().min(cap)];
+        let mut lps = vec![0usize; pat.len()];
+        let mut len = 0usize;
+        let mut i = 1usize;
+        while i < pat.len() {
+            if pat[i] == pat[len] {
+                len += 1;
+                lps[i] = len;
+                i += 1;
+            } else if len > 0 {
+                len = lps[len - 1];
+            } else {
+                i += 1;
             }
-            if let Some(tail) = out.strip_prefix(&seg[suffix_starts[max_k - k]..]) {
-                out = format!("[redacted]{tail}");
-                break;
+        }
+        let mut matched = 0usize;
+        for &c in text {
+            while matched > 0 && (matched >= pat.len() || pat[matched] != c) {
+                matched = lps[matched - 1];
+            }
+            if matched < pat.len() && pat[matched] == c {
+                matched += 1;
+            }
+        }
+        matched.min(cap)
+    }
+    let seg_chars: Vec<char> = seg.chars().collect();
+    if seg_chars.len() >= 4 {
+        let out_chars: Vec<char> = out.chars().collect();
+        let max_k = (seg_chars.len() - 1).min(out_chars.len());
+        if max_k >= 3 {
+            // Prefix-of-seg at the end of out wins ties, as the
+            // old longest-first loop checked it first.
+            let head_k = longest_overlap(&seg_chars, &out_chars, max_k);
+            let rev_seg: Vec<char> = seg_chars.iter().rev().copied().collect();
+            let rev_out: Vec<char> = out_chars.iter().rev().copied().collect();
+            let tail_k = longest_overlap(&rev_seg, &rev_out, max_k);
+            if head_k >= 3 && head_k >= tail_k {
+                let keep: String = out_chars[..out_chars.len() - head_k].iter().collect();
+                out = format!("{keep}[redacted]");
+            } else if tail_k >= 3 {
+                let keep: String = out_chars[tail_k..].iter().collect();
+                out = format!("[redacted]{keep}");
             }
         }
     }
@@ -2621,5 +2727,84 @@ mod reapply_tests {
         assert!(!r.redact("456 hub").contains("456"));
         // Split respelling still folds.
         assert!(!r.redact("hub SEC RET-123 456 here").contains("RET"));
+    }
+}
+
+#[cfg(test)]
+mod devmgr0707_tests {
+    use super::*;
+
+    fn dev(id: &str, name: String) -> Device {
+        Device {
+            id: id.into(),
+            name,
+            category: Category::Network,
+            status: Status::Working,
+            manufacturer: None,
+            driver: None,
+            bus: "pci".into(),
+            location: "slot 1".into(),
+            sysfs_path: None,
+            properties: vec![],
+        }
+    }
+
+    #[test]
+    fn devmgr0707_driver_date_mega_separators_refused() {
+        assert_eq!(parse_driver_date(&"-".repeat(100_000)), None);
+        assert_eq!(parse_driver_date(&"/".repeat(100_000)), None);
+        assert!(parse_driver_date("2024-02-29").is_some());
+    }
+
+    #[test]
+    fn devmgr0707_secret_assignment_nested_and_suffixed_keys_still_mask() {
+        // Nested assignment inside a masked value, suffixed keys,
+        // and a bearer scheme nested in a suffixed key: the
+        // linear-scan rewrite must not unmask any of them.
+        for field in [
+            "password=password=hunter2secret",
+            "token_token_token=abc123secret",
+            "token_bearer abc123secret",
+            "password=foo;token=bar123secret",
+            "authorization: Bearer abc123secret",
+        ] {
+            let out = redact_secret_shapes(field);
+            assert!(!out.contains("hunter2secret"), "{field} -> {out}");
+            assert!(!out.contains("abc123secret"), "{field} -> {out}");
+            assert!(!out.contains("bar123secret"), "{field} -> {out}");
+        }
+        // Long suffix run with no separator is not an assignment.
+        let field = "token_".repeat(1_000);
+        assert_eq!(redact_secret_shapes(&field), field);
+    }
+
+    #[test]
+    fn devmgr0707_exact_needle_boundary_partials() {
+        let r = FieldRedactor::from_values(std::iter::once("!!!!????"));
+        assert_eq!(r.redact("xx!!!!"), "xx[redacted]");
+        assert_eq!(r.redact("????yy"), "[redacted]yy");
+        assert_eq!(r.redact("xx!!yy"), "xx!!yy");
+    }
+
+    #[test]
+    fn devmgr0707_contains_full_needle_ignores_partials() {
+        let r = FieldRedactor::from_values(std::iter::once("SECRET123456"));
+        assert!(r.contains_full_needle("hub SECRET-123456 here"));
+        assert!(!r.contains_full_needle("hub SECRET12 here"));
+        assert!(!r.contains_full_needle("Serial Number"));
+    }
+
+    #[test]
+    fn devmgr0707_duplicate_reason_serial_straddling_normalize_cap() {
+        let serial = "S".repeat(300);
+        let name = format!("{}{}{}", "x".repeat(240), serial, "y".repeat(400));
+        let mut a = dev("pci:1", name.clone());
+        a.properties = vec![("Serial".into(), serial)];
+        let b = dev("pci:2", name);
+        let groups = find_duplicates(&[a, b]);
+        assert!(!groups.is_empty());
+        for g in &groups {
+            assert!(!g.reason.contains("SSSS"), "{}", g.reason);
+        }
     }
 }
