@@ -22,7 +22,7 @@
 
 use crate::filter_rules::message_size_bytes;
 use crate::{FolderKind, MailStore, Message};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const MAX_FOCUS_ROWS: usize = 500;
 pub const MAX_SNOOZES: usize = 10_000;
@@ -75,13 +75,25 @@ impl FocusRow {
 /// Lowercased recipients of every Sent message, built once
 /// per queue: rescanning (and re-lowercasing) the whole
 /// store for every scored message was quadratic.
+/// Folder ids whose kind resolves to Sent. Duplicate
+/// folder ids resolve first-match, exactly as
+/// `store.folder(id)` does: a later folder reusing an
+/// inbox id while claiming Sent does not turn that id's
+/// mail into Sent mail.
+fn sent_folder_ids(store: &MailStore) -> HashSet<&str> {
+    let mut kind_by_id: HashMap<&str, FolderKind> = HashMap::new();
+    for folder in &store.folders {
+        kind_by_id.entry(folder.id.as_str()).or_insert(folder.kind);
+    }
+    kind_by_id
+        .into_iter()
+        .filter(|(_, kind)| *kind == FolderKind::Sent)
+        .map(|(id, _)| id)
+        .collect()
+}
+
 fn known_correspondents(store: &MailStore) -> HashSet<String> {
-    let sent_ids: HashSet<&str> = store
-        .folders
-        .iter()
-        .filter(|f| f.kind == FolderKind::Sent)
-        .map(|f| f.id.as_str())
-        .collect();
+    let sent_ids = sent_folder_ids(store);
     store
         .messages
         .iter()
@@ -101,12 +113,7 @@ fn known_correspondents(store: &MailStore) -> HashSet<String> {
 /// remains quadratic in the worst case — use
 /// [`focus_queue`], which builds the set once, for that.
 pub fn focus_score(store: &MailStore, msg: &Message, now: i64) -> (i64, Vec<String>) {
-    let sent_ids: HashSet<&str> = store
-        .folders
-        .iter()
-        .filter(|f| f.kind == FolderKind::Sent)
-        .map(|f| f.id.as_str())
-        .collect();
+    let sent_ids = sent_folder_ids(store);
     let known = store
         .messages
         .iter()
@@ -808,6 +815,36 @@ mod tests {
         let queue = focus_queue(&store, now, 10);
         let queued_known = queue.iter().find(|r| r.message_id == "k").unwrap();
         assert_eq!(queued_known.score, known_score);
+    }
+
+    #[test]
+    fn focus_duplicate_folder_id_resolves_first_match_kind() {
+        let now = 1_800_000_000;
+        let mut store = demo_mailbox(now);
+        let inbox = store
+            .system_folder(&store.accounts[0].id.clone(), FolderKind::Inbox)
+            .unwrap()
+            .clone();
+        // A second folder reusing the inbox id but claiming
+        // Sent: folder(id) resolves first-match to Inbox, so
+        // mail in that id is not Sent and its recipients are
+        // not known correspondents.
+        let mut impostor = inbox.clone();
+        impostor.kind = FolderKind::Sent;
+        store.folders.push(impostor);
+        let mut in_inbox = msg("s", &inbox.id, "Hi", now);
+        in_inbox.to = vec![crate::Address::new(None, "alice@example.com")];
+        let mut from_alice = msg("k", &inbox.id, "Re: Hi", now);
+        from_alice.from = crate::Address::new(None, "alice@example.com");
+        store.messages = vec![in_inbox, from_alice.clone()];
+        let (_, reasons) = focus_score(&store, &from_alice, now);
+        assert!(!reasons.iter().any(|r| r.contains("known correspondent")));
+        let queue = focus_queue(&store, now, 10);
+        let queued = queue.iter().find(|r| r.message_id == "k").unwrap();
+        assert!(!queued
+            .reasons
+            .iter()
+            .any(|r| r.contains("known correspondent")));
     }
 
     #[test]
