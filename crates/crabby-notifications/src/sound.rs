@@ -1079,10 +1079,15 @@ where
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
+        // Release the in-flight count only on the path
+        // that actually reclaimed the pair, so the
+        // counter stays correct even if a spawn
+        // implementation ran the job and still
+        // reported failure.
         if let Some((child, plan)) = taken {
             let _ = finish_plan(child, plan);
+            SOUND_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
         }
-        SOUND_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
     });
     match spawn(job) {
         Ok(()) => Ok(()),
@@ -1094,8 +1099,8 @@ where
             if let Some((mut child, plan)) = taken {
                 let _ = child.kill();
                 let _ = finish_plan(child, plan);
+                SOUND_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
             }
-            SOUND_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
             Err(format!("could not start sound reaper thread: {e}"))
         }
     }

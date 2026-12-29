@@ -1705,165 +1705,556 @@ pub fn looks_sensitive(text: &str) -> bool {
             from = start;
         }
     }
-    // Assignment keys judged generatively by segment, not
-    // by enumerated spelling: for every `=`/`:` with a
-    // value, take the bounded key text before it, split it
-    // into segments on any separator (punctuation,
-    // whitespace, quotes/brackets) and on camel-case
-    // transitions, and judge each segment against the
-    // credential-noun category. Respelling the separator
-    // (`api.key=`, `api/key=`, `api+key=`), compounding
-    // (`private-key=`, `apiKey=`, `x-api-key=`), or using a
-    // neighbouring noun (`passwd=`, `passphrase=`,
-    // `credential=`, `auth=`) therefore cannot evade,
-    // while glued benign words stay benign because the
-    // noun must be a whole segment (or a compound's tail):
-    // `monkey=`, `tokenizer=`, `secretary=`, `author=` and
-    // token-economy prose stand. The key walk-back is
-    // capped, so hostile text full of `=` stays linear.
-    const CREDENTIAL_NOUNS: &[&str] = &[
+    // Assignment keys judged category-generatively, in
+    // one pass over an escape-decoded copy, not by
+    // enumerated spelling and not by a bounded walk-back
+    // window (a window silently drops the credential
+    // segment when filler pushes it out; this scan has
+    // no window to shield behind). The scan accumulates
+    // key segments since the last assignment character:
+    // every other character that is not a letter is a
+    // segment separator inside the key (punctuation,
+    // clause separators, whitespace of every kind,
+    // non-ASCII separators, quotes/brackets), camel-case
+    // transitions split segments, digits are dropped
+    // (`token1x`, `password2fa`), and accented letters
+    // fold to their base letter. Each completed segment
+    // is judged against the credential-noun category
+    // (exact/plural, noun+generic-tail, glued tail,
+    // glued medial); when an `=`/`:` with a value
+    // arrives, any credential segment in the current
+    // key context judges the assignment, and the
+    // context resets. Respelling the separator, gluing
+    // compounds, pluralising, splicing digits/accents,
+    // shielding with clause separators or filler, or
+    // encoding the separator/assignment therefore
+    // cannot evade, while glued benign words stand
+    // because a noun must be a whole segment, a
+    // compound head with a generic tail, or a compound
+    // tail (`monkey=`, `tokenizer=`, `secretary=`,
+    // `author=`, `keyboard=`, `keyring=`, `obsession=`,
+    // `sortkey=`, `publickey=` and token-economy prose
+    // stand). Segment storage is capped head+tail, so
+    // hostile text stays linear with bounded memory.
+    const STRONG_NOUNS: &[&str] = &[
         "password",
         "passwd",
         "passphrase",
+        "passcode",
+        "passkey",
         "secret",
         "token",
         "credential",
-        "credentials",
         "auth",
         "oauth",
+        "authorization",
+        "authentication",
+        "authenticator",
+        "apikey",
+        "privatekey",
+    ];
+    // Exact/plural and noun+generic-tail judge; a glued
+    // tail judges only behind a credential-ish prefix,
+    // so `obsession=` stands while `mysession=` judges.
+    const MEDIUM_NOUNS: &[&str] = &["session", "cookie", "bearer"];
+    // `key` also takes a generic tail (`keyvalue=`),
+    // but `keyboard=`/`keyring=` stand; the short
+    // nouns are exact/plural only.
+    const WEAK_NOUNS: &[&str] = &["key", "otp", "totp", "pwd", "jwt", "pin", "mfa"];
+    // Generic compound tails: a credential noun glued
+    // to one of these is still the credential
+    // (`passwordhash=`, `sessionid=`, `authcode=`,
+    // `tokenvalue=`), where a derivational ending is a
+    // different word (`secretary=`, `tokenizer=`).
+    const GENERIC_TAILS: &[&str] = &[
+        "value",
+        "hash",
+        "code",
+        "header",
+        "id",
+        "key",
+        "data",
+        "info",
+        "text",
+        "string",
+        "field",
+        "store",
+        "name",
+        "type",
+        "fa",
+        "mfa",
+        "salt",
+        "seed",
+        "signature",
+        "cert",
+        "certificate",
+        "token",
+        "secret",
+        "password",
+        "credential",
+        "auth",
         "session",
         "cookie",
         "bearer",
-        "apikey",
-        "privatekey",
-        "key",
-        "pwd",
-        "jwt",
+        "passcode",
+        "passkey",
     ];
-    fn segment_is_credential(segment: &str) -> bool {
-        // `token2`/`password123`: trailing digits are a
-        // respelling, not a different word.
-        let segment = segment.trim_end_matches(|c: char| c.is_ascii_digit());
-        if segment.is_empty() {
-            return false;
+    // Prefixes that make a glued medium/weak noun a
+    // credential compound (`secretkey=`, `accesskey=`,
+    // `sshkey=`, `mysession=`); `sortkey=` and
+    // `publickey=` stand because their prefixes are
+    // not in this category.
+    const COMPOUND_PREFIXES: &[&str] = &[
+        "my",
+        "client",
+        "user",
+        "account",
+        "login",
+        "access",
+        "auth",
+        "secret",
+        "session",
+        "cookie",
+        "master",
+        "ssh",
+        "signing",
+        "encryption",
+        "api",
+        "private",
+        "pass",
+        "security",
+        "secure",
+        "shared",
+        "host",
+        "server",
+        "app",
+        "application",
+        "service",
+        "consumer",
+        "developer",
+        "license",
+        "activation",
+        "recovery",
+        "reset",
+        "verification",
+        "otp",
+        "totp",
+        "pin",
+        "certificate",
+        "cert",
+        "bearer",
+        "token",
+        "credential",
+        "password",
+    ];
+
+    /// One key segment with capped storage: the first
+    /// and last 48 folded letters, the full length, and
+    /// whether a strong noun occurred glued medially
+    /// (tracked streaming, so filler of any length on
+    /// either side cannot shield it).
+    #[derive(Default)]
+    struct KeySegment {
+        head: String,
+        tail: String,
+        len: usize,
+        medial_credential: bool,
+        pending_medial: bool,
+    }
+    impl KeySegment {
+        fn push(&mut self, c: char) {
+            if self.pending_medial {
+                self.medial_credential = true;
+                self.pending_medial = false;
+            }
+            if self.head.len() < 48 {
+                self.head.push(c);
+            }
+            self.tail.push(c);
+            if self.tail.len() > 48 {
+                self.tail.remove(0);
+            }
+            self.len += 1;
+            // A strong noun ending here, with letters
+            // before it, is medial if another letter
+            // follows; at the segment end it is the
+            // tail case, judged separately. A noun at
+            // the very start (`secretary=`) never arms.
+            if STRONG_NOUNS
+                .iter()
+                .any(|noun| self.len > noun.len() && self.tail.ends_with(noun))
+            {
+                self.pending_medial = true;
+            }
         }
-        // Plural respelling (`tokens=`, `secrets=`).
-        let singular = segment.strip_suffix('s').unwrap_or(segment);
-        CREDENTIAL_NOUNS.iter().any(|noun| {
-            segment == *noun
-                || singular == *noun
-                // Glued compound tail (`mytoken=`,
-                // `clientsecret=`, `xauth=`). Short nouns
-                // are exact-only so `monkey=` stands, and
-                // session/cookie/bearer are exact-only so
-                // `obsession=` stands.
-                || (noun.len() >= 4
-                    && !matches!(*noun, "session" | "cookie" | "bearer")
-                    && segment.len() > noun.len()
-                    && segment.ends_with(noun))
-                // Glued medial long noun (`xpasswordx=`).
-                // A noun at the very start is a different
-                // word (`secretary=`, `tokenizer=`), so
-                // both sides must be non-empty.
-                || (noun.len() >= 6
-                    && segment.len() > noun.len() + 1
-                    && segment[1..segment.len() - 1].contains(noun))
+        fn clear(&mut self) {
+            self.head.clear();
+            self.tail.clear();
+            self.len = 0;
+            self.medial_credential = false;
+            self.pending_medial = false;
+        }
+        fn is_exact(&self, word: &str) -> bool {
+            self.len == word.len() && self.head == word
+        }
+        /// Tail segment of a split `pass-…` compound
+        /// (`pass-word=`, `pass-code=`): neither half
+        /// judges alone, the compound does.
+        fn is_pass_tail(&self) -> bool {
+            ["word", "code", "key", "phrase"]
+                .iter()
+                .any(|tail| self.is_exact(tail))
+        }
+        fn is_credential(&self) -> bool {
+            if self.len == 0 {
+                return false;
+            }
+            if self.medial_credential {
+                return true;
+            }
+            // Judge the segment and its plural-stripped
+            // form (`mytokens=` -> `mytoken`,
+            // `sessionids=` -> `sessionid`).
+            if self.view_is_credential(self.len, &self.tail) {
+                return true;
+            }
+            self.len > 3
+                && self.tail.ends_with('s')
+                && self.view_is_credential(self.len - 1, &self.tail[..self.tail.len() - 1])
+        }
+        fn view_is_credential(&self, len: usize, tail: &str) -> bool {
+            let head = if self.head.len() >= len {
+                &self.head[..len]
+            } else {
+                &self.head
+            };
+            for noun in STRONG_NOUNS.iter().chain(MEDIUM_NOUNS).chain(WEAK_NOUNS) {
+                // Exact segment.
+                if len == noun.len() && head == *noun {
+                    return true;
+                }
+                // Noun head with a generic tail
+                // (`passwordhash=`, `cookievalue=`,
+                // `keyvalue=`), a one-letter respelling
+                // tail (`tokenx=`), or filler-length
+                // tail shielding a strong noun
+                // (`password<130 letters>=` is not a
+                // word). Short nouns stay exact-only
+                // here (`otpcode=` judges via `code`).
+                if len > noun.len() && head.starts_with(noun) {
+                    let rest = &head[noun.len()..];
+                    let rest = rest.strip_prefix('s').unwrap_or(rest);
+                    if rest.len() == 1
+                        || GENERIC_TAILS
+                            .iter()
+                            .any(|tail_word| rest.starts_with(tail_word))
+                        || (len > 32 && STRONG_NOUNS.contains(noun))
+                    {
+                        return true;
+                    }
+                }
+                // Glued tail (`mytoken=`, `clientsecret=`).
+                if len > noun.len() && tail.ends_with(noun) {
+                    if STRONG_NOUNS.contains(noun) {
+                        return true;
+                    }
+                    // Medium/weak tails need a
+                    // credential-ish prefix
+                    // (`secretkey=`, `mysession=`), or a
+                    // filler-length prefix shielding the
+                    // noun; `monkey=`, `sortkey=`,
+                    // `publickey=`, `obsession=` stand.
+                    if len > 32
+                        || COMPOUND_PREFIXES
+                            .iter()
+                            .any(|prefix| tail[..tail.len() - noun.len()].ends_with(prefix))
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+    }
+
+    /// Fold an accented Latin letter to its base
+    /// letter(s); `None` for anything else.
+    fn fold_accent(c: char) -> Option<&'static str> {
+        Some(match c {
+            'à'..='å' | 'À'..='Å' | 'ā'..='ą' | 'Ā'..='Ą' => "a",
+            'æ' | 'Æ' => "ae",
+            'ç' | 'Ç' | 'ć'..='č' | 'Ć'..='Č' => "c",
+            'ď'..='đ' | 'Ď'..='Đ' | 'ð' | 'Ð' => "d",
+            'è'..='ë' | 'È'..='Ë' | 'ē'..='ě' | 'Ē'..='Ě' => "e",
+            'ĝ'..='ģ' | 'Ĝ'..='Ģ' => "g",
+            'ĥ'..='ħ' | 'Ĥ'..='Ħ' => "h",
+            'ì'..='ï' | 'Ì'..='Ï' | 'ĩ'..='ı' | 'Ĩ'..='İ' => "i",
+            'ĵ' | 'Ĵ' => "j",
+            'ķ'..='ĸ' | 'Ķ' => "k",
+            'ĺ'..='ł' | 'Ĺ'..='Ł' => "l",
+            'ñ' | 'Ñ' | 'ń'..='ŋ' | 'Ń'..='Ŋ' => "n",
+            'ò'..='ö' | 'ø' | 'Ò'..='Ö' | 'Ø' | 'ō'..='ő' | 'Ō'..='Ő' => "o",
+            'œ' | 'Œ' => "oe",
+            'ŕ'..='ř' | 'Ŕ'..='Ř' => "r",
+            'ś'..='š' | 'Ś'..='Š' | 'ſ' => "s",
+            'ß' => "ss",
+            'ţ'..='ŧ' | 'Ţ'..='Ŧ' | 'þ' | 'Þ' => "t",
+            'ù'..='ü' | 'Ù'..='Ü' | 'ũ'..='ű' | 'Ũ'..='Ű' => "u",
+            'ŵ' | 'Ŵ' => "w",
+            'ý' | 'ÿ' | 'Ý' | 'ŷ'..='Ÿ' => "y",
+            'ź'..='ž' | 'Ź'..='Ž' => "z",
+            // Cyrillic/Greek homoglyphs of Latin letters.
+            '\u{430}' | '\u{410}' | '\u{3b1}' | '\u{391}' => "a",
+            '\u{435}' | '\u{415}' | '\u{3b5}' | '\u{395}' => "e",
+            '\u{43e}' | '\u{41e}' | '\u{3bf}' | '\u{39f}' => "o",
+            '\u{440}' | '\u{420}' | '\u{3c1}' | '\u{3a1}' => "p",
+            '\u{441}' | '\u{421}' => "c",
+            '\u{443}' | '\u{423}' | '\u{3c5}' | '\u{3a5}' => "y",
+            '\u{445}' | '\u{425}' | '\u{3c7}' | '\u{3a7}' => "x",
+            '\u{456}' | '\u{406}' | '\u{3b9}' | '\u{399}' => "i",
+            '\u{458}' | '\u{408}' => "j",
+            '\u{455}' | '\u{405}' => "s",
+            '\u{4bb}' | '\u{4ba}' => "h",
+            '\u{3c4}' | '\u{3a4}' => "t",
+            '\u{3ba}' | '\u{39a}' => "k",
+            '\u{3bd}' | '\u{39d}' => "v",
+            _ => return None,
         })
     }
-    {
-        let bytes = t.as_bytes();
-        for (i, &b) in bytes.iter().enumerate() {
-            if b != b'=' && b != b':' {
-                continue;
+
+    /// Decode percent escapes, `\uXXXX`/`\xXX` literal
+    /// escapes, and HTML entities (numeric and the
+    /// separator names), so an encoded separator or
+    /// assignment (`api%5fkey=`, `password%3d…`,
+    /// `pass\u0077ord=`, `pass&#119;ord=`) is judged
+    /// on its revealed form. Bounded passes for
+    /// multiply-encoded text; every pass only shrinks
+    /// or keeps the text. `None` when nothing decoded.
+    fn decode_escapes(text: &str) -> Option<String> {
+        fn hex_val(b: u8) -> Option<u32> {
+            match b {
+                b'0'..=b'9' => Some(u32::from(b - b'0')),
+                b'a'..=b'f' => Some(u32::from(b - b'a' + 10)),
+                b'A'..=b'F' => Some(u32::from(b - b'A' + 10)),
+                _ => None,
             }
-            // A value must follow: a bare `password:`
-            // reveals nothing.
-            let value = t[i + 1..].trim_start_matches([' ', '\t', '"', '\'']);
-            if !value.chars().next().is_some_and(|c| !c.is_whitespace()) {
-                continue;
-            }
-            // Bounded key walk-back. Clause separators
-            // (`;`, `,`, `&`, `?`, and the assignment
-            // chars themselves) end the key; every other
-            // punctuation is a segment separator inside it.
-            let mut start = i;
-            while start > 0 && i - start < 128 {
-                let c = bytes[start - 1];
-                if c.is_ascii_alphanumeric()
-                    || matches!(
-                        c,
-                        b'-' | b'_'
-                            | b'.'
-                            | b'/'
-                            | b'+'
-                            | b'~'
-                            | b'|'
-                            | b'@'
-                            | b'#'
-                            | b'%'
-                            | b'*'
-                            | b'\\'
-                            | b' '
-                            | b'\t'
-                            | b'\n'
-                            | b'\r'
-                            | b'"'
-                            | b'\''
-                            | b'('
-                            | b')'
-                            | b'['
-                            | b']'
-                            | b'{'
-                            | b'}'
-                            | b'<'
-                            | b'>'
-                            | b'`'
-                            | b'!'
-                            | b'$'
-                            | b'^'
-                    )
-                {
-                    start -= 1;
-                } else {
-                    break;
-                }
-            }
-            // Split the key into segments: separators and
-            // camel-case transitions (`apiKey`, `APIKey`,
-            // `OAuthToken`) are boundaries.
-            let key: Vec<char> = t[start..i].chars().collect();
-            let mut segment = String::new();
-            let judge_segment = |segment: &mut String| {
-                let hit = segment_is_credential(segment);
-                segment.clear();
-                hit
-            };
-            let mut hit = false;
-            for (idx, &c) in key.iter().enumerate() {
-                if !c.is_ascii_alphanumeric() {
-                    if judge_segment(&mut segment) {
-                        hit = true;
-                        break;
+        }
+        fn one_pass(text: &str) -> Option<String> {
+            let bytes = text.as_bytes();
+            let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+            let mut changed = false;
+            let mut i = 0;
+            while i < bytes.len() {
+                let b = bytes[i];
+                // Percent escape: `%5f`, `%3d`.
+                if b == b'%' && i + 2 < bytes.len() {
+                    if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                        out.push((hi * 16 + lo) as u8);
+                        i += 3;
+                        changed = true;
+                        continue;
                     }
+                }
+                // Literal `\uXXXX` / `\xXX` escape.
+                if b == b'\\' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'u' | b'x') {
+                    let digits = if bytes[i + 1] == b'u' { 4 } else { 2 };
+                    let value = if i + 2 + digits <= bytes.len() {
+                        bytes[i + 2..i + 2 + digits]
+                            .iter()
+                            .try_fold(0u32, |acc, &d| hex_val(d).map(|v| acc * 16 + v))
+                            .and_then(char::from_u32)
+                    } else {
+                        None
+                    };
+                    if let Some(c) = value {
+                        let mut buf = [0u8; 4];
+                        out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                        i += 2 + digits;
+                        changed = true;
+                        continue;
+                    }
+                }
+                // HTML entity: `&#119;`, `&#x77;`, or a
+                // named separator (`&equals;`).
+                let semi = if b == b'&' {
+                    bytes[i + 1..]
+                        .iter()
+                        .take(10)
+                        .position(|&c| c == b';')
+                        .map(|p| i + 1 + p)
+                } else {
+                    None
+                };
+                if let Some(semi) = semi {
+                    let body = &text[i + 1..semi];
+                    let decoded = if let Some(num) = body.strip_prefix('#') {
+                        let value = if let Some(hex) =
+                            num.strip_prefix('x').or_else(|| num.strip_prefix('X'))
+                        {
+                            u32::from_str_radix(hex, 16).ok()
+                        } else {
+                            num.parse::<u32>().ok()
+                        };
+                        value.and_then(char::from_u32)
+                    } else {
+                        match body {
+                            "equals" => Some('='),
+                            "colon" => Some(':'),
+                            "lowbar" => Some('_'),
+                            "hyphen" | "dash" => Some('-'),
+                            "period" => Some('.'),
+                            "sol" => Some('/'),
+                            "plus" => Some('+'),
+                            "commat" => Some('@'),
+                            "num" => Some('#'),
+                            "percnt" => Some('%'),
+                            "ast" => Some('*'),
+                            "bsol" => Some('\\'),
+                            "verbar" => Some('|'),
+                            "tilde" => Some('~'),
+                            "grave" => Some('`'),
+                            "excl" => Some('!'),
+                            "dollar" => Some('$'),
+                            "Hat" => Some('^'),
+                            "lpar" => Some('('),
+                            "rpar" => Some(')'),
+                            "lsqb" => Some('['),
+                            "rsqb" => Some(']'),
+                            "lcub" => Some('{'),
+                            "rcub" => Some('}'),
+                            "lt" => Some('<'),
+                            "gt" => Some('>'),
+                            "quot" => Some('"'),
+                            "apos" => Some('\''),
+                            "amp" => Some('&'),
+                            "semi" => Some(';'),
+                            "comma" => Some(','),
+                            "quest" => Some('?'),
+                            _ => None,
+                        }
+                    };
+                    if let Some(c) = decoded {
+                        let mut buf = [0u8; 4];
+                        out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                        i = semi + 1;
+                        changed = true;
+                        continue;
+                    }
+                }
+                out.push(b);
+                i += 1;
+            }
+            changed.then(|| String::from_utf8_lossy(&out).into_owned())
+        }
+        let mut current = one_pass(text)?;
+        for _ in 0..2 {
+            match one_pass(&current) {
+                Some(next) => current = next,
+                None => break,
+            }
+        }
+        Some(current)
+    }
+
+    {
+        // Only pay for decoding/scanning when an
+        // assignment or an escape marker is present.
+        let decoded;
+        let scan_text: &str = if t.contains(['%', '\\', '&']) {
+            match decode_escapes(t) {
+                Some(d) => {
+                    decoded = d;
+                    &decoded
+                }
+                None => t,
+            }
+        } else {
+            t
+        };
+        if scan_text.contains(['=', ':']) {
+            let chars: Vec<char> = scan_text.chars().collect();
+            // Last position holding a value character,
+            // so each assignment's value check is O(1)
+            // even on `=`-flood text.
+            let last_value_pos = chars
+                .iter()
+                .rposition(|v| !v.is_whitespace() && !matches!(v, '"' | '\'' | '`'));
+            let mut segment = KeySegment::default();
+            let mut context_credential = false;
+            let mut prev_segment_pass = false;
+            let mut prev: Option<char> = None;
+            for (idx, &c) in chars.iter().enumerate() {
+                if c == '=' || c == ':' {
+                    // A value must follow, past any
+                    // whitespace (space, tab, LF, CR, VT,
+                    // FF, …) and quotes: a bare
+                    // `password:` reveals nothing, but
+                    // `password=<LF>abc123` is an
+                    // assignment.
+                    let has_value = last_value_pos.is_some_and(|pos| pos > idx);
+                    if has_value
+                        && (context_credential
+                            || segment.is_credential()
+                            || (prev_segment_pass && segment.is_pass_tail()))
+                    {
+                        return true;
+                    }
+                    // Assignment characters are the only
+                    // context reset; clause separators
+                    // before them cannot shield the key.
+                    segment.clear();
+                    context_credential = false;
+                    prev_segment_pass = false;
+                    prev = Some(c);
                     continue;
                 }
-                let prev = idx.checked_sub(1).map(|p| key[p]);
-                let next = key.get(idx + 1).copied();
-                let camel_boundary = c.is_ascii_uppercase()
-                    && prev.is_some_and(|p| {
-                        p.is_ascii_lowercase()
-                            || p.is_ascii_digit()
-                            || (p.is_ascii_uppercase()
-                                && next.is_some_and(|n| n.is_ascii_lowercase()))
-                    });
-                if camel_boundary && judge_segment(&mut segment) {
-                    hit = true;
-                    break;
+                if c.is_ascii_digit() {
+                    // Digits are dropped, not separators:
+                    // `token1x=` and `password2fa=` judge
+                    // as their letter skeleton. They still
+                    // count for camel transitions.
+                    prev = Some(c);
+                    continue;
                 }
-                segment.push(c.to_ascii_lowercase());
-            }
-            if hit || judge_segment(&mut segment) {
-                return true;
+                let folded: Option<&str> = if c.is_ascii_alphabetic() {
+                    None
+                } else {
+                    fold_accent(c)
+                };
+                if c.is_ascii_alphabetic() || folded.is_some() {
+                    // Camel-case transition splits the
+                    // segment (`apiKey`, `APIKey`,
+                    // `OAuthToken`).
+                    let next = chars.get(idx + 1).copied();
+                    let camel_boundary = c.is_uppercase()
+                        && prev.is_some_and(|p| {
+                            p.is_lowercase()
+                                || p.is_ascii_digit()
+                                || (p.is_uppercase() && next.is_some_and(|n| n.is_lowercase()))
+                        });
+                    if camel_boundary {
+                        context_credential |= segment.is_credential()
+                            || (prev_segment_pass && segment.is_pass_tail());
+                        prev_segment_pass = segment.is_exact("pass");
+                        segment.clear();
+                    }
+                    match folded {
+                        Some(base) => {
+                            for f in base.chars() {
+                                segment.push(f);
+                            }
+                        }
+                        None => segment.push(c.to_ascii_lowercase()),
+                    }
+                } else {
+                    // Any other character is a segment
+                    // separator inside the key context.
+                    context_credential |=
+                        segment.is_credential() || (prev_segment_pass && segment.is_pass_tail());
+                    prev_segment_pass = segment.is_exact("pass");
+                    segment.clear();
+                }
+                prev = Some(c);
             }
         }
     }
@@ -2386,6 +2777,77 @@ mod tests {
             "\"api_key\": \"abc123\"",
             "token2=abc123",
             "session_id=abc123",
+            // Glued prefix compounds.
+            "secretkey=abc123",
+            "accesskey=abc123",
+            "authkey=abc123",
+            "sessionkey=abc123",
+            "masterkey=abc123",
+            "sshkey=abc123",
+            "signingkey=abc123",
+            "encryptionkey=abc123",
+            "PASSWORDHASH=abc123",
+            "passwordhash=abc123",
+            "sessionid=abc123",
+            "SESSIONID=abc123",
+            "tokenvalue=abc123",
+            "credentialvalue=abc123",
+            "cookievalue=abc123",
+            "authcode=abc123",
+            "authheader=abc123",
+            // Neighbouring credential nouns.
+            "passcode=abc123",
+            "passkey=abc123",
+            "passkeys=abc123",
+            "otp=abc123",
+            "totp=abc123",
+            "authorization=abc123",
+            "authentication=abc123",
+            "authenticator=abc123",
+            // Plural with a glued tail.
+            "mytokens=abc123",
+            "authtokens=abc123",
+            "accesstokens=abc123",
+            "myauths=abc123",
+            "sessionids=abc123",
+            // Digit-spliced respellings.
+            "token1x=abc123",
+            "password123x=abc123",
+            "password2fa=abc123",
+            // Accented kin fold to the base letter.
+            "p\u{e4}ssword=abc123",
+            "passw\u{f6}rd=abc123",
+            "t\u{f6}ken=abc123",
+            // Separator shielding: clause and non-ASCII
+            // separators stay inside the key context.
+            "token\u{2022}value=abc123",
+            "password,hash=abc123",
+            "password;hash=abc123",
+            "password&hash=abc123",
+            "password?hash=abc123",
+            "password\u{b}hash=abc123",
+            "password\u{b}=abc123",
+            "password\u{c}=abc123",
+            // Value past any whitespace still counts.
+            "password=\nabc123",
+            "password=\rabc123",
+            "password=\u{b}abc123",
+            "password=\u{c}abc123",
+            // Encoded separators, assignment, and letters.
+            "api%5fkey=abc123",
+            "api%2ekey=abc123",
+            "password%3dabc123",
+            "pass\\u0077ord=abc123",
+            "pass&#119;ord=abc123",
+            "pass&#x77;ord=abc123",
+            "password%253dabc123",
+            "api%255fkey=abc123",
+            "password&equals;abc123",
+            "pass-word=abc123",
+            "pass.code=abc123",
+            "pin=abc123",
+            "mfa=abc123",
+            "p\u{430}ssword=abc123",
         ] {
             assert!(looks_sensitive(t), "{t}");
         }
@@ -2403,9 +2865,28 @@ mod tests {
             "the token economy grew",
             "token-economy growth report",
             "economy=token",
+            "sortkey=abc123",
+            "publickey=abc123",
         ] {
             assert!(!looks_sensitive(t), "{t}");
         }
+    }
+
+    #[test]
+    fn remy_2586_assignment_window_shielding() {
+        // Filler of any length cannot push the
+        // credential segment out of judgement: there
+        // is no walk-back window to shield behind.
+        let filler = "a".repeat(130);
+        assert!(looks_sensitive(&format!("password-{filler}=abc123")));
+        assert!(looks_sensitive(&format!(
+            "{}password=abc123",
+            "a".repeat(121)
+        )));
+        assert!(looks_sensitive(&format!("password{filler}=abc123")));
+        assert!(looks_sensitive(&format!("{filler}password=abc123")));
+        assert!(looks_sensitive(&format!("{filler}session=abc123")));
+        assert!(!looks_sensitive(&format!("{filler}=abc123")));
     }
 
     #[test]
