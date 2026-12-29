@@ -156,16 +156,7 @@ fn scaled_prod_div23(numerators: &[f64], denominators: &[f64]) -> f64 {
 #[allow(dead_code)]
 /// (mantissa in [1, 2), exponent) for finite nonzero.
 fn decompose23(value: f64) -> (f64, i32) {
-    let mut value = value;
-    let mut adjust = 0i32;
-    if value.abs() < f64::MIN_POSITIVE {
-        value *= 1.844_674_407_370_955_2e19; // 2^64, exact
-        adjust = -64;
-    }
-    let bits = value.abs().to_bits();
-    let exponent = ((bits >> 52) & 0x7ff) as i32 - 1023 + adjust;
-    let mantissa = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | (1023u64 << 52));
-    (mantissa, exponent)
+    foundation::checksum::decompose_f64(value)
 }
 
 fn scaled_prod_div_exp23(numerators: &[f64], denominators: &[f64], exp_offset: i32) -> f64 {
