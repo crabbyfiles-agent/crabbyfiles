@@ -1889,5 +1889,13 @@ mod lane3_1511_tests {
         let huge = "x".repeat(1_000_000);
         assert!(sanitize_display_text(&huge, usize::MAX).chars().count() <= 8192);
         assert!(!is_clean_label(&huge, usize::MAX));
+        // Exactly at the 8,192-char cap: kept whole, no ellipsis.
+        let exact = "x".repeat(8192);
+        assert_eq!(sanitize_display_text(&exact, usize::MAX), exact);
+        assert!(is_clean_label(&exact, usize::MAX));
+        // One past: truncated to the cap with an ellipsis.
+        let over = sanitize_display_text(&"x".repeat(8193), usize::MAX);
+        assert_eq!(over.chars().count(), 8192);
+        assert!(over.ends_with('…'));
     }
 }

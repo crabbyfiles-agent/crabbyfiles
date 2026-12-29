@@ -2605,5 +2605,9 @@ mod lane3_1511_tests {
         let wm = demo_wm();
         assert!(!alt_tab_filter(&wm, "").is_empty());
         assert!(alt_tab_filter(&wm, &" ".repeat(1_000_000)).is_empty());
+        // Exact blank-probe boundary: 4,097 spaces is blank
+        // (lists MRU), 4,098 spaces matches nothing.
+        assert!(!alt_tab_filter(&wm, &" ".repeat(4097)).is_empty());
+        assert!(alt_tab_filter(&wm, &" ".repeat(4098)).is_empty());
     }
 }

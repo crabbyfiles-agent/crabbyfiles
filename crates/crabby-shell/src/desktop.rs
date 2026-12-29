@@ -204,8 +204,12 @@ pub fn sort_entries(entries: &mut [DesktopEntry], mode: SortMode) {
 /// the whole directory: a Desktop with 100k files previously
 /// allocated and sorted 100k entries to display 120. The heap
 /// keeps the smallest 120 by (sort key, scan index), which is
-/// exactly stable-sort-then-truncate output. (Metadata is
-/// still read per entry: folder/size/date ordering needs it.)
+/// exactly stable-sort-then-truncate output within the scanned
+/// prefix: at most the first 65,536 directory entries are
+/// scanned (error entries count against that budget), so a
+/// larger directory is truncated to that prefix, not sorted
+/// whole. (Metadata is still read per entry: folder/size/date
+/// ordering needs it.)
 pub fn scan_desktop(dir: &Path, mode: SortMode) -> Vec<DesktopEntry> {
     const MAX_DESKTOP_ENTRIES: usize = 120;
     struct HeapItem {

@@ -262,22 +262,32 @@ pub fn discover_apps() -> Vec<DesktopApp> {
     discover_apps_in(&app_dirs())
 }
 
-/// Bounded discovery: at most 64 dirs scanned, 2,000 apps kept,
-/// each entry file read with a 256 KiB cap enforced while
-/// reading (a planted multi-GB .desktop cannot OOM startup),
-/// hash-set dedup instead of a quadratic scan.
+/// Bounded discovery: at most 64 dirs scanned, 8,192 directory
+/// entries scanned in total across all dirs (error entries
+/// count against the budget, as in `scan_desktop`, so a dir
+/// full of invalid or duplicate-name .desktop files that never
+/// reaches the kept cap still stops), 2,000 apps kept, each
+/// entry file read with a 256 KiB cap enforced while reading
+/// (a planted multi-GB .desktop cannot OOM startup), hash-set
+/// dedup instead of a quadratic scan.
 pub fn discover_apps_in(dirs: &[PathBuf]) -> Vec<DesktopApp> {
     const MAX_APPS: usize = 2000;
+    const MAX_SCANNED_ENTRIES: usize = 8192;
     let mut apps: Vec<DesktopApp> = Vec::new();
     let mut seen: std::collections::HashSet<String> = Default::default();
+    let mut scanned = 0usize;
     'outer: for dir in dirs.iter().take(64) {
         let Ok(rd) = std::fs::read_dir(dir) else {
             continue;
         };
-        for e in rd.flatten() {
-            if apps.len() >= MAX_APPS {
+        for e in rd {
+            if apps.len() >= MAX_APPS || scanned >= MAX_SCANNED_ENTRIES {
                 break 'outer;
             }
+            scanned += 1;
+            let Ok(e) = e else {
+                continue;
+            };
             let p = e.path();
             if p.extension().is_some_and(|x| x == "desktop") {
                 let text = crate::core::read_text_bounded(&p, 256 * 1024);
@@ -361,7 +371,8 @@ pub fn list_processes() -> Vec<ProcInfo> {
     let Ok(rd) = std::fs::read_dir("/proc") else {
         return out;
     };
-    for e in rd.flatten() {
+    // Bounded scan, error entries included in the budget.
+    for e in rd.take(65_536).flatten() {
         let name = e.file_name();
         let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
             continue;
@@ -424,7 +435,8 @@ pub fn sys_info() -> SysInfo {
 pub fn net_interfaces() -> Vec<(String, String)> {
     let mut out = Vec::new();
     if let Ok(rd) = std::fs::read_dir("/sys/class/net") {
-        for e in rd.flatten() {
+        // Bounded scan, error entries included in the budget.
+        for e in rd.take(4096).flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             if name == "lo" {
                 continue;
@@ -2360,6 +2372,38 @@ mod lane3_1511_tests {
         assert_eq!(filter_apps(&apps, "file").len(), 1);
         assert!(filter_apps(&apps, &"x".repeat(1_000_000)).is_empty());
         assert!(exec_argv(&"x".repeat(8193)).is_empty());
+        // Exactly at the 8,192-byte cap: parsed, not refused.
+        assert_eq!(exec_argv(&"x".repeat(8192)), vec!["x".repeat(8192)]);
         assert_eq!(exec_argv("files %U"), vec!["files".to_string()]);
+    }
+
+    #[test]
+    fn discover_apps_scan_budget_stops() {
+        let base =
+            std::env::temp_dir().join(format!("crabby-discover-budget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let flooded = base.join("flooded");
+        let valid = base.join("valid");
+        std::fs::create_dir_all(&flooded).unwrap();
+        std::fs::create_dir_all(&valid).unwrap();
+        // More invalid entries than the 8,192 total scan budget.
+        for i in 0..8193 {
+            std::fs::write(
+                flooded.join(format!("bad{i}.desktop")),
+                "not a desktop entry",
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            valid.join("good.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Good\nExec=good\n",
+        )
+        .unwrap();
+        // The valid entry is discoverable on its own...
+        assert_eq!(discover_apps_in(std::slice::from_ref(&valid)).len(), 1);
+        // ...but the flooded first dir exhausts the budget, so
+        // the scan stops before ever reaching the second dir.
+        assert!(discover_apps_in(&[flooded, valid]).is_empty());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
