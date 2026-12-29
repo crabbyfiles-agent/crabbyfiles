@@ -2762,8 +2762,7 @@ pub fn active_pill(accent: Color) -> Color {
 
 /// Begin a rounded card: fill, then clip contents to the
 /// corner radius so rows/fields can never paint square
-/// corners over the card edge. Pair with the app's
-/// `end_card` (pop the clip, stroke the hairline border).
+/// corners over the card edge. Pair with `end_card`.
 /// (Previously byte-identical copies in the calculator,
 /// clipboard, clock, paint, terminal and text-editor
 /// chrome modules.)
@@ -2774,6 +2773,16 @@ pub fn begin_card(p: &mut Painter, r: Rect, radius: f32, fill: Color, glass: boo
         p.rounded_rect(r, radius, fill);
     }
     p.push_rounded_clip(r, render::CornerRadii::uniform(radius));
+}
+
+/// End a rounded card begun with `begin_card`: pop the
+/// clip, then stroke the hairline border.
+/// (Previously byte-identical copies in the calculator,
+/// clipboard, clock, paint, terminal and text-editor
+/// chrome modules.)
+pub fn end_card(p: &mut Painter, r: Rect, radius: f32, border: Color) {
+    p.pop_clip();
+    p.border(r, radius, 1.0, border);
 }
 
 /// Symlink-safe headless-render destination checks + write:
@@ -3007,6 +3016,32 @@ mod tests {
         assert_ne!(px(20, 20), 0, "card interior not painted");
         assert_eq!(px(4, 4), 0, "clip leaked into the square corner");
         assert_eq!(px(0, 0), 0, "painted outside the card");
+    }
+
+    #[test]
+    fn end_card_pops_clip_and_strokes_border() {
+        let mut fb = Framebuffer::new(40, 40);
+        {
+            let mut p = Painter::new(&mut fb);
+            begin_card(
+                &mut p,
+                Rect::new(4.0, 4.0, 32.0, 32.0),
+                12.0,
+                Color::rgb(200, 30, 30),
+                false,
+            );
+            end_card(
+                &mut p,
+                Rect::new(4.0, 4.0, 32.0, 32.0),
+                12.0,
+                Color::rgb(30, 200, 30),
+            );
+            // Clip popped: painting outside the card lands.
+            p.fill_rect(Rect::new(0.0, 0.0, 2.0, 2.0), Color::rgb(30, 30, 200));
+        }
+        let px = |x: u32, y: u32| fb.pixels()[(y * 40 + x) as usize];
+        assert_ne!(px(0, 0), 0, "clip not popped by end_card");
+        assert_ne!(px(20, 4), 0, "border not stroked");
     }
 
     #[test]
