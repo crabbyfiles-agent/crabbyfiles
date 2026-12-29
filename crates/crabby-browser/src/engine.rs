@@ -17966,12 +17966,45 @@ fn tcp_connect(host: &str, port: u16) -> FetchResult<TcpStream> {
     })))
 }
 
+/// Authority form for a Host header / CONNECT target:
+/// IPv6 literals are bracketed (`[::1]:8443`). The stored
+/// host is unbracketed, so interpolating it raw produced
+/// `Host: ::1:8443`, which no recipient can split into
+/// host and port the way this client meant it.
+fn authority(host: &str, port: Option<u16>) -> String {
+    let host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    match port {
+        Some(p) => format!("{host}:{p}"),
+        None => host,
+    }
+}
+
+/// A value that may be interpolated into a request header
+/// line: non-empty, bounded, no controls/DEL (CR/LF/NUL
+/// above all). Obs-text bytes pass (cookie/ETag values may
+/// carry them); anything else is dropped by callers rather
+/// than escaped, matching `sanitized_custom_headers`.
+fn header_value_safe(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 8192
+        && value
+            .bytes()
+            .all(|b| b == b'\t' || (0x20..0x7f).contains(&b) || b >= 0x80)
+}
+
 /// Open a CONNECT tunnel through `proxy` to host:port.
 fn proxy_tunnel(proxy: &Proxy, host: &str, port: u16) -> FetchResult<TcpStream> {
     let mut stream = tcp_connect(&proxy.host, proxy.port)?;
-    let mut request = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n");
+    let target = authority(host, Some(port));
+    let mut request = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n");
     if let Some(auth) = &proxy.authorization {
-        request.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
+        if header_value_safe(auth) {
+            request.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
+        }
     }
     request.push_str("\r\n");
     stream.write_all(request.as_bytes()).map_err(io_err)?;
@@ -18344,6 +18377,19 @@ fn fetch_http_via_ctx(
     if redirects > MAX_REDIRECTS {
         return Err(FetchError::Unsupported("too many redirects".into()));
     }
+    // The method is interpolated into the request line.
+    // Script callers normalize it, but this layer must not
+    // trust that: a method with a space or CR/LF would
+    // split the request head (request smuggling).
+    if request.method.is_empty()
+        || request.method.len() > 64
+        || !request.method.bytes().all(is_tchar)
+    {
+        return Err(FetchError::Unsupported(format!(
+            "invalid HTTP method: {:?}",
+            request.method.chars().take(80).collect::<String>()
+        )));
+    }
     // HSTS rewrite per hop: a redirect to http on a pinned
     // host is upgraded before the request is built (the
     // first hop was already rewritten in fetch_kind; this
@@ -18420,10 +18466,7 @@ fn fetch_http_via_ctx(
     // Credentials never enter the cache layer: Cookie is not
     // computed here and Authorization is filtered out, matching
     // netstate's refusal to key variants by either.
-    let host_header = match parsed.port {
-        Some(p) => format!("{}:{p}", parsed.host),
-        None => parsed.host.clone(),
-    };
+    let host_header = authority(&parsed.host, parsed.port);
     let accept = match kind {
         FetchKind::Document => "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.1",
         FetchKind::Subresource => "text/css,text/javascript,application/javascript,application/json,text/plain;q=0.9,*/*;q=0.1",
@@ -18561,7 +18604,16 @@ fn fetch_http_via_ctx(
         path.push_str(q);
     }
     let target = if !secure && proxy.is_some() {
-        url.to_string() // absolute-form for HTTP proxies
+        // Absolute-form for HTTP proxies, rebuilt from the
+        // parsed URL: the caller's string may carry
+        // userinfo credentials or a fragment, neither of
+        // which may go on the wire to a proxy.
+        format!(
+            "{}://{}{}",
+            parsed.scheme,
+            authority(&parsed.host, parsed.port),
+            path
+        )
     } else {
         path.clone()
     };
@@ -18569,6 +18621,7 @@ fn fetch_http_via_ctx(
         (false, Some(p)) => p
             .authorization
             .as_ref()
+            .filter(|a| header_value_safe(a))
             .map(|a| format!("Proxy-Authorization: {a}\r\n"))
             .unwrap_or_default(),
         _ => String::new(),
@@ -18628,19 +18681,34 @@ fn fetch_http_via_ctx(
         head.push_str(&format!("{name}: {value}\r\n"));
     }
     if let Some(cookie) = &cookie_header {
-        head.push_str(&format!("Cookie: {cookie}\r\n"));
+        if header_value_safe(cookie) {
+            head.push_str(&format!("Cookie: {cookie}\r\n"));
+        }
     }
     if let Some(stale) = &stale_entry {
+        // Validators come from a previous response (or a
+        // crafted cache file): re-validate before they are
+        // interpolated into a new request head.
         if let Some(etag) = &stale.etag {
-            head.push_str(&format!("If-None-Match: {etag}\r\n"));
+            if header_value_safe(etag) {
+                head.push_str(&format!("If-None-Match: {etag}\r\n"));
+            }
         }
         if let Some(lm) = &stale.last_modified {
-            head.push_str(&format!("If-Modified-Since: {lm}\r\n"));
+            if header_value_safe(lm) {
+                head.push_str(&format!("If-Modified-Since: {lm}\r\n"));
+            }
         }
     }
     if !request.is_get_or_head() || !request.body.is_empty() {
+        // The typed content_type bypasses the custom-header
+        // sanitizer (a Blob type or explicit header upstream
+        // owns it), so the wire layer re-checks it: a value
+        // with CR/LF is omitted, never split into headers.
         if let Some(ct) = &request.content_type {
-            head.push_str(&format!("Content-Type: {ct}\r\n"));
+            if header_value_safe(ct) {
+                head.push_str(&format!("Content-Type: {ct}\r\n"));
+            }
         }
         head.push_str(&format!("Content-Length: {}\r\n", request.body.len()));
     }
@@ -18908,11 +18976,16 @@ fn read_capped(stream: &mut dyn Read, kind: FetchKind) -> FetchResult<(Vec<u8>, 
     };
     let mut raw = Vec::new();
     let mut buf = [0u8; 16384];
+    // Incremental framing state: re-walking the whole
+    // response after every 16 KiB read is quadratic on a
+    // hostile body (millions of tiny chunks, or a huge
+    // head), so each byte is examined once.
+    let mut progress = ResponseProgress::new();
     loop {
         // Stop as soon as the response is complete per its
         // framing, instead of waiting for EOF: keep-alive servers
         // may hold the socket open despite Connection: close.
-        if response_complete(&raw) {
+        if progress.check(&raw) {
             break;
         }
         let n = stream.read(&mut buf).map_err(io_err)?;
@@ -19099,6 +19172,17 @@ fn transfer_framing<'a>(values: impl Iterator<Item = &'a str>) -> TransferFramin
     }
 }
 
+/// Response head bounds: a head (status line + fields) or
+/// a single field/trailer line past these is malformed,
+/// however the body is framed. Without them a hostile
+/// server spends the whole read cap on header bytes the
+/// parser then materializes as thousands of field strings.
+const MAX_RESPONSE_HEAD_BYTES: usize = 256 * 1024;
+const MAX_RESPONSE_HEADERS: usize = 1024;
+const MAX_FIELD_LINE_BYTES: usize = 64 * 1024;
+/// Chunk-size line bound (size + extensions).
+const MAX_CHUNK_SIZE_LINE_BYTES: usize = 8192;
+
 /// Verdict on a chunked trailer section (the field lines
 /// after the terminal zero chunk, RFC 9112 section 7.1).
 enum TrailerVerdict {
@@ -19129,7 +19213,7 @@ enum TrailerVerdict {
 /// shape where a downstream reader merges it into the
 /// head this client already framed by, so it is rejected
 /// rather than ignored. Shared by `decode_chunked` and
-/// `chunked_body_complete` so the read loop stops on
+/// the read-progress checker so the read loop stops on
 /// exactly the sections the parser accepts or rejects,
 /// and waits only on a section that is merely truncated
 /// (a partial line that could still complete validly).
@@ -19146,6 +19230,9 @@ fn validate_trailer_section(rest: &[u8]) -> TrailerVerdict {
     let mut pos = 0;
     loop {
         let Some(line_end) = rest[pos..].windows(2).position(|w| w == b"\r\n") else {
+            if rest.len() - pos > MAX_FIELD_LINE_BYTES {
+                return TrailerVerdict::Invalid("chunk trailer line too long");
+            }
             // Partial line: truncated unless the bytes
             // already contradict the grammar -- a bare LF,
             // a CR that is not half of a split CRLF, an
@@ -19186,6 +19273,9 @@ fn validate_trailer_section(rest: &[u8]) -> TrailerVerdict {
             return TrailerVerdict::Truncated;
         };
         let line = &rest[pos..pos + line_end];
+        if line.len() > MAX_FIELD_LINE_BYTES {
+            return TrailerVerdict::Invalid("chunk trailer line too long");
+        }
         if line.is_empty() {
             return TrailerVerdict::Complete { consumed: pos + 2 };
         }
@@ -19200,68 +19290,6 @@ fn validate_trailer_section(rest: &[u8]) -> TrailerVerdict {
             return TrailerVerdict::Invalid("framing field in chunk trailer");
         }
         pos += line_end + 2;
-    }
-}
-
-/// Has a chunked body (RFC 9112 section 7.1) fully arrived?
-/// Walks the same framing `decode_chunked` accepts -- chunk
-/// sizes with optional extensions, data plus CRLF, a terminal
-/// zero chunk, then a trailer section ending in an empty
-/// line -- instead of substring-searching for a terminator:
-/// "\r\n0\r\n" inside chunk *data* is payload, and a terminal
-/// chunk spelled `00` or `0; ext`, or followed directly by
-/// trailers, is still terminal. Bytes that already contradict
-/// the framing count as complete so the parser can reject
-/// them promptly rather than the read waiting for EOF on a
-/// keep-alive connection; merely truncated framing waits.
-fn chunked_body_complete(data: &[u8]) -> bool {
-    let mut pos = 0;
-    loop {
-        let Some(line_end) = data[pos..].windows(2).position(|w| w == b"\r\n") else {
-            return false;
-        };
-        let line = &data[pos..pos + line_end];
-        let size_text = line.split(|b| *b == b';').next().unwrap_or(b"");
-        let size_text = size_text.trim_ascii();
-        if size_text.is_empty() || !size_text.iter().all(|b| b.is_ascii_hexdigit()) {
-            return true;
-        }
-        let Ok(size) = usize::from_str_radix(
-            std::str::from_utf8(size_text).expect("hex digits are ASCII"),
-            16,
-        ) else {
-            return true;
-        };
-        pos += line_end + 2;
-        if size == 0 {
-            // Same trailer validation as the parser: a
-            // complete or already-invalid section is
-            // decided (stop reading; the parser accepts or
-            // rejects it), a merely truncated one waits.
-            // Substring-searching CRLFCRLF here would stop
-            // the read inside a trailer value and hand the
-            // parser a section it must reject as truncated.
-            return !matches!(
-                validate_trailer_section(&data[pos..]),
-                TrailerVerdict::Truncated
-            );
-        }
-        let Some(end) = pos.checked_add(size) else {
-            return true;
-        };
-        if data.len() <= end {
-            return false;
-        }
-        if data[end] != b'\r' {
-            return true;
-        }
-        if data.len() == end + 1 {
-            return false;
-        }
-        if data[end + 1] != b'\n' {
-            return true;
-        }
-        pos = end + 2;
     }
 }
 
@@ -19344,104 +19372,315 @@ fn duplicate_singleton_header<'a>(fields: impl Iterator<Item = &'a str>) -> Opti
     None
 }
 
-/// Is `raw` a complete HTTP response (headers plus a body that
-/// satisfies Content-Length or the chunked terminator)?
+/// Incremental response-framing checker for the read loop.
+///
+/// `check` is called with the whole buffer-so-far after
+/// each read, but resumes where the last call stopped:
+/// interim heads are skipped once, the final head is
+/// parsed once, and chunked framing resumes at the first
+/// incomplete chunk. Re-walking from byte zero per read
+/// was quadratic on hostile bodies (millions of tiny
+/// chunks, a near-cap head) inside the read cap.
+///
+/// Semantics match `parse_http_response` exactly: bytes
+/// that already contradict the framing count as complete
+/// so the parser can reject them promptly instead of the
+/// read waiting for EOF on a keep-alive connection;
+/// merely truncated framing waits.
+struct ResponseProgress {
+    /// Start of the head currently being scanned (advances
+    /// past interim 1xx heads).
+    head_start: usize,
+    /// Resume offset for the head-terminator search.
+    search_from: usize,
+    /// Final head decided: (body_start, framing).
+    framing: Option<(usize, ProgressFraming)>,
+    /// Chunked: start of the current chunk-size line, or
+    /// of the trailer's first incomplete line.
+    chunk_pos: usize,
+    /// Chunked: resume offset for the size-line CRLF search.
+    chunk_search_from: usize,
+    /// Chunked: data end of a chunk whose size line is
+    /// already parsed but whose data has not all arrived.
+    pending_chunk_end: Option<usize>,
+    in_trailer: bool,
+    done: bool,
+}
+
+enum ProgressFraming {
+    Length(Option<usize>),
+    Chunked,
+}
+
+impl ResponseProgress {
+    fn new() -> Self {
+        ResponseProgress {
+            head_start: 0,
+            search_from: 0,
+            framing: None,
+            chunk_pos: 0,
+            chunk_search_from: 0,
+            pending_chunk_end: None,
+            in_trailer: false,
+            done: false,
+        }
+    }
+
+    fn finish(&mut self) -> bool {
+        self.done = true;
+        true
+    }
+
+    fn check(&mut self, raw: &[u8]) -> bool {
+        if self.done {
+            return true;
+        }
+        if self.framing.is_none() && !self.scan_head(raw) {
+            return self.done;
+        }
+        if self.done {
+            return true;
+        }
+        let (body_start, length) = match self.framing.as_ref().unwrap() {
+            (body_start, ProgressFraming::Length(len)) => (*body_start, Some(*len)),
+            (body_start, ProgressFraming::Chunked) => (*body_start, None),
+        };
+        match length {
+            Some(len) => len.is_some_and(|len| raw.len() - body_start >= len),
+            None => self.check_chunked(raw),
+        }
+    }
+
+    /// Scan for the final head. Returns true when framing
+    /// is decided (or `done` is set), false to wait for
+    /// more bytes.
+    fn scan_head(&mut self, raw: &[u8]) -> bool {
+        loop {
+            // Skip interim heads iteratively: a hostile
+            // server can stack thousands of tiny 1xx heads
+            // inside the read cap, so this must neither
+            // stop at the first one (the final response has
+            // not arrived yet) nor recurse per head.
+            let Some(rel) = raw[self.search_from..]
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+            else {
+                self.search_from = raw.len().saturating_sub(3).max(self.head_start);
+                if raw.len() - self.head_start > MAX_RESPONSE_HEAD_BYTES {
+                    return self.finish();
+                }
+                return false;
+            };
+            let split = self.search_from + rel;
+            if split - self.head_start > MAX_RESPONSE_HEAD_BYTES {
+                return self.finish();
+            }
+            let head_bytes = &raw[self.head_start..split];
+            // Not lowercased: the status line's `HTTP` name
+            // is case-sensitive, and the field-name checks
+            // below are already case-insensitive.
+            if head_has_bare_line_ending(head_bytes) {
+                return self.finish();
+            }
+            let head = String::from_utf8_lossy(head_bytes).into_owned();
+            // A malformed status line is decided by the
+            // head alone, like a malformed field line
+            // below: stop reading so `parse_http_response`
+            // can reject it instead of waiting for a body
+            // framed under a status (`0204`, `+103`,
+            // `GARBAGE 200`) it will not honour.
+            let Some(status) = head_status(&head) else {
+                return self.finish();
+            };
+            if is_interim_status(status) {
+                self.head_start = split + 4;
+                self.search_from = self.head_start;
+                continue;
+            }
+            // Field lines only, never the status line: a
+            // version token spelled like a framing field
+            // (`Transfer-Encoding:chunked 200 OK`) is not a
+            // field the parser sees, so it must not frame
+            // the read either. A malformed field line
+            // (obs-fold, whitespace before the colon, no
+            // colon, control bytes) is decided by the head
+            // alone, exactly like an unsupported coding
+            // below: stop reading so `parse_http_response`
+            // can reject it instead of waiting for a body
+            // framed by a field it will not honour, or for
+            // EOF on a keep-alive socket.
+            let mut fields: Vec<(&str, &str)> = Vec::new();
+            for line in head.lines().skip(1) {
+                match parse_field_line(line) {
+                    Some(field) => fields.push(field),
+                    None => return self.finish(),
+                }
+                if fields.len() > MAX_RESPONSE_HEADERS {
+                    return self.finish();
+                }
+            }
+            // A duplicate singleton field is decided by the
+            // head alone, like a malformed field line: stop
+            // reading so the parser rejects it instead of
+            // waiting for a body.
+            if duplicate_singleton_header(fields.iter().map(|(name, _)| *name)).is_some() {
+                return self.finish();
+            }
+            // Same Content-Length validation as the parser,
+            // even beside chunked Transfer-Encoding or a
+            // bodyless status (the parser validates the
+            // length it then ignores): an invalid or
+            // conflicting length is decided by the head
+            // alone, so stop reading for the rejection
+            // instead of waiting on framing that means
+            // nothing.
+            let content_length =
+                match validated_content_length(fields.iter().filter_map(|(name, value)| {
+                    name.eq_ignore_ascii_case("content-length")
+                        .then_some(*value)
+                })) {
+                    Ok(len) => len,
+                    Err(_) => return self.finish(),
+                };
+            // 101/204/304 end at the empty line whatever
+            // framing headers claim (RFC 9112 section 6.3);
+            // a 304's Content-Length is the would-be
+            // length, not wire bytes.
+            if status == 101 || status == 204 || status == 304 {
+                return self.finish();
+            }
+            let body_start = split + 4;
+            // Same token classification as
+            // `parse_http_response`, over the actual
+            // Transfer-Encoding fields: "chunked" inside
+            // some other field's value is not framing, and
+            // a lookalike coding (`chunked2`) is not
+            // chunked either.
+            let framing = transfer_framing(fields.iter().filter_map(|(name, value)| {
+                name.eq_ignore_ascii_case("transfer-encoding")
+                    .then_some(*value)
+            }));
+            match framing {
+                TransferFraming::Chunked => {
+                    self.chunk_pos = body_start;
+                    self.chunk_search_from = body_start;
+                    self.framing = Some((body_start, ProgressFraming::Chunked));
+                }
+                // The head alone decides this response is
+                // rejected; stop reading so the parser can
+                // say so instead of waiting for EOF or a
+                // terminator that means nothing under an
+                // unsupported coding.
+                TransferFraming::Unsupported(_) => return self.finish(),
+                // No transfer coding: the validated
+                // Content-Length frames the body, and with
+                // no framing headers only EOF completes the
+                // response.
+                TransferFraming::Absent => {
+                    self.framing =
+                        Some((body_start, ProgressFraming::Length(content_length)));
+                }
+            }
+            return true;
+        }
+    }
+
+    /// Chunked framing, resumed at the first incomplete
+    /// chunk: walks the same framing `decode_chunked`
+    /// accepts -- chunk sizes with optional extensions,
+    /// data plus CRLF, a terminal zero chunk, then a
+    /// trailer section ending in an empty line -- instead
+    /// of substring-searching for a terminator:
+    /// "\r\n0\r\n" inside chunk *data* is payload, and a
+    /// terminal chunk spelled `00` or `0; ext`, or
+    /// followed directly by trailers, is still terminal.
+    fn check_chunked(&mut self, raw: &[u8]) -> bool {
+        loop {
+            if self.in_trailer {
+                // Same trailer validation as the parser: a
+                // complete or already-invalid section is
+                // decided (stop reading; the parser accepts
+                // or rejects it), a merely truncated one
+                // waits. Resume at the first incomplete
+                // line: complete lines already validated
+                // are not re-walked per read.
+                match validate_trailer_section(&raw[self.chunk_pos..]) {
+                    TrailerVerdict::Truncated => {
+                        let slice = &raw[self.chunk_pos..];
+                        if let Some(rel) =
+                            slice.windows(2).rposition(|w| w == b"\r\n")
+                        {
+                            self.chunk_pos += rel + 2;
+                        }
+                        return false;
+                    }
+                    _ => return self.finish(),
+                }
+            }
+            if let Some(end) = self.pending_chunk_end {
+                if raw.len() <= end {
+                    return false;
+                }
+                if raw[end] != b'\r' {
+                    return self.finish();
+                }
+                if raw.len() == end + 1 {
+                    return false;
+                }
+                if raw[end + 1] != b'\n' {
+                    return self.finish();
+                }
+                self.chunk_pos = end + 2;
+                self.chunk_search_from = self.chunk_pos;
+                self.pending_chunk_end = None;
+                continue;
+            }
+            let Some(rel) = raw[self.chunk_search_from..]
+                .windows(2)
+                .position(|w| w == b"\r\n")
+            else {
+                if raw.len() - self.chunk_pos > MAX_CHUNK_SIZE_LINE_BYTES {
+                    return self.finish();
+                }
+                self.chunk_search_from =
+                    raw.len().saturating_sub(1).max(self.chunk_pos);
+                return false;
+            };
+            let line_end = self.chunk_search_from + rel;
+            let line = &raw[self.chunk_pos..line_end];
+            if line.len() > MAX_CHUNK_SIZE_LINE_BYTES {
+                return self.finish();
+            }
+            let size_text = line.split(|b| *b == b';').next().unwrap_or(b"");
+            let size_text = size_text.trim_ascii();
+            if size_text.is_empty() || !size_text.iter().all(|b| b.is_ascii_hexdigit()) {
+                return self.finish();
+            }
+            let Ok(size) = usize::from_str_radix(
+                std::str::from_utf8(size_text).expect("hex digits are ASCII"),
+                16,
+            ) else {
+                return self.finish();
+            };
+            let data_start = line_end + 2;
+            if size == 0 {
+                self.in_trailer = true;
+                self.chunk_pos = data_start;
+                continue;
+            }
+            let Some(end) = data_start.checked_add(size) else {
+                return self.finish();
+            };
+            self.pending_chunk_end = Some(end);
+        }
+    }
+}
+
+/// Is `raw` a complete HTTP response (headers plus a body
+/// that satisfies Content-Length or the chunked
+/// terminator)? One-shot form of [`ResponseProgress`].
 fn response_complete(raw: &[u8]) -> bool {
-    // Skip interim heads iteratively: a hostile server can
-    // stack thousands of tiny 1xx heads inside the read cap,
-    // so this must neither stop at the first one (the final
-    // response has not arrived yet) nor recurse per head.
-    let mut raw = raw;
-    let (split, head, status) = loop {
-        let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
-            return false;
-        };
-        // Not lowercased: the status line's `HTTP` name is
-        // case-sensitive, and the field-name checks below are
-        // already case-insensitive.
-        if head_has_bare_line_ending(&raw[..split]) {
-            return true;
-        }
-        let head = String::from_utf8_lossy(&raw[..split]).into_owned();
-        // A malformed status line is decided by the head
-        // alone, like a malformed field line below: stop
-        // reading so `parse_http_response` can reject it
-        // instead of waiting for a body framed under a status
-        // (`0204`, `+103`, `GARBAGE 200`) it will not honour.
-        let Some(status) = head_status(&head) else {
-            return true;
-        };
-        if is_interim_status(status) {
-            raw = &raw[split + 4..];
-            continue;
-        }
-        break (split, head, status);
-    };
-    // Field lines only, never the status line: a version
-    // token spelled like a framing field
-    // (`Transfer-Encoding:chunked 200 OK`) is not a field
-    // the parser sees, so it must not frame the read either.
-    // A malformed field line (obs-fold, whitespace before
-    // the colon, no colon, control bytes) is decided by the
-    // head alone, exactly like an unsupported coding below:
-    // stop reading so `parse_http_response` can reject it
-    // instead of waiting for a body framed by a field it
-    // will not honour, or for EOF on a keep-alive socket.
-    let mut fields: Vec<(&str, &str)> = Vec::new();
-    for line in head.lines().skip(1) {
-        match parse_field_line(line) {
-            Some(field) => fields.push(field),
-            None => return true,
-        }
-    }
-    // A duplicate singleton field is decided by the head
-    // alone, like a malformed field line: stop reading so
-    // the parser rejects it instead of waiting for a body.
-    if duplicate_singleton_header(fields.iter().map(|(name, _)| *name)).is_some() {
-        return true;
-    }
-    // Same Content-Length validation as the parser, even
-    // beside chunked Transfer-Encoding or a bodyless
-    // status (the parser validates the length it then
-    // ignores): an invalid or conflicting length is
-    // decided by the head alone, so stop reading for the
-    // rejection instead of waiting on framing that means
-    // nothing.
-    let content_length =
-        match validated_content_length(fields.iter().filter_map(|(name, value)| {
-            name.eq_ignore_ascii_case("content-length")
-                .then_some(*value)
-        })) {
-            Ok(len) => len,
-            Err(_) => return true,
-        };
-    // 101/204/304 end at the empty line whatever framing
-    // headers claim (RFC 9112 section 6.3); a 304's
-    // Content-Length is the would-be length, not wire bytes.
-    if status == 101 || status == 204 || status == 304 {
-        return true;
-    }
-    let body_len = raw.len() - (split + 4);
-    // Same token classification as `parse_http_response`,
-    // over the actual Transfer-Encoding fields: "chunked"
-    // inside some other field's value is not framing, and a
-    // lookalike coding (`chunked2`) is not chunked either.
-    let framing = transfer_framing(fields.iter().filter_map(|(name, value)| {
-        name.eq_ignore_ascii_case("transfer-encoding")
-            .then_some(*value)
-    }));
-    match framing {
-        TransferFraming::Chunked => chunked_body_complete(&raw[split + 4..]),
-        // The head alone decides this response is rejected;
-        // stop reading so the parser can say so instead of
-        // waiting for EOF or a terminator that means nothing
-        // under an unsupported coding.
-        TransferFraming::Unsupported(_) => true,
-        // No transfer coding: the validated Content-Length
-        // frames the body, and with no framing headers only
-        // EOF completes the response.
-        TransferFraming::Absent => content_length.is_some_and(|len| body_len >= len),
-    }
+    ResponseProgress::new().check(raw)
 }
 
 #[derive(Debug)]
@@ -19480,6 +19719,11 @@ fn parse_http_response_inner(raw: &[u8], allow_short_body: bool) -> FetchResult<
         let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
             break;
         };
+        if split > MAX_RESPONSE_HEAD_BYTES {
+            return Err(FetchError::Io(
+                "malformed HTTP response (head too large)".into(),
+            ));
+        }
         if head_has_bare_line_ending(&raw[..split]) {
             return Err(FetchError::Io(
                 "malformed HTTP response (bare line ending in head)".into(),
@@ -19497,6 +19741,11 @@ fn parse_http_response_inner(raw: &[u8], allow_short_body: bool) -> FetchResult<
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .ok_or_else(|| FetchError::Io("malformed HTTP response (no header end)".into()))?;
+    if split > MAX_RESPONSE_HEAD_BYTES {
+        return Err(FetchError::Io(
+            "malformed HTTP response (head too large)".into(),
+        ));
+    }
     let head = String::from_utf8_lossy(&raw[..split]).into_owned();
     let mut lines = head.lines();
     let status_line = lines.next().unwrap_or("");
@@ -19517,6 +19766,11 @@ fn parse_http_response_inner(raw: &[u8], allow_short_body: bool) -> FetchResult<
             ))
         })?;
         headers.push((name.to_string(), value.to_string()));
+        if headers.len() > MAX_RESPONSE_HEADERS {
+            return Err(FetchError::Io(
+                "malformed HTTP response (too many headers)".into(),
+            ));
+        }
     }
     if let Some(name) = duplicate_singleton_header(headers.iter().map(|(name, _)| name.as_str())) {
         return Err(FetchError::Io(format!("duplicate {name} response header")));
@@ -19581,6 +19835,9 @@ pub fn decode_chunked(data: &[u8]) -> FetchResult<Vec<u8>> {
             .position(|w| w == b"\r\n")
             .ok_or_else(|| FetchError::Io("truncated chunk header".into()))?;
         let line = &data[pos..pos + line_end];
+        if line.len() > MAX_CHUNK_SIZE_LINE_BYTES {
+            return Err(FetchError::Io("chunk size line too long".into()));
+        }
         // Chunk size is 1*HEXDIG (RFC 9112 7.1), optionally
         // followed by chunk extensions. `from_str_radix` alone
         // would also accept a leading `+`, so gate the grammar
@@ -20762,6 +21019,119 @@ mod tests {
             resp.header("content-type"),
             Some("text/html; charset=utf-8")
         );
+    }
+
+    #[test]
+    fn authority_brackets_ipv6_and_header_values_are_checked() {
+        assert_eq!(authority("::1", Some(8443)), "[::1]:8443");
+        assert_eq!(authority("::ffff:127.0.0.1", None), "[::ffff:127.0.0.1]");
+        assert_eq!(authority("example.com", Some(8080)), "example.com:8080");
+        assert_eq!(authority("example.com", None), "example.com");
+        assert!(header_value_safe("text/plain; charset=utf-8"));
+        assert!(!header_value_safe("text/plain\r\nInjected: 1"));
+        assert!(!header_value_safe("a\0b"));
+        assert!(!header_value_safe(""));
+        assert!(!header_value_safe(&"x".repeat(8193)));
+    }
+
+    #[test]
+    fn response_progress_incremental_matches_one_shot() {
+        // Feed every prefix: the incremental checker must
+        // agree with the one-shot verdict at each length,
+        // for chunked-with-trailer, Content-Length, and
+        // stacked interim heads.
+        let cases: Vec<&[u8]> = vec![
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-T: 1\r\n\r\n",
+            b"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5; ext=1\r\nhello\r\n0\r\n\r\n",
+            b"HTTP/1.1 204 No Content\r\nContent-Length: 99\r\n\r\n",
+        ];
+        for raw in cases {
+            let mut progress = ResponseProgress::new();
+            for end in 0..=raw.len() {
+                assert_eq!(
+                    progress.check(&raw[..end]),
+                    response_complete(&raw[..end]),
+                    "prefix {end} of {:?}",
+                    String::from_utf8_lossy(raw)
+                );
+            }
+            assert!(progress.check(raw));
+        }
+        // Many tiny chunks complete, and a hostile chunk
+        // size line is decided without waiting for EOF.
+        let mut raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        for _ in 0..5000 {
+            raw.extend_from_slice(b"1\r\nx\r\n");
+        }
+        raw.extend_from_slice(b"0\r\n\r\n");
+        let mut progress = ResponseProgress::new();
+        let mut at = 0;
+        while at < raw.len() {
+            at = (at + 16384).min(raw.len());
+            let done = progress.check(&raw[..at]);
+            assert_eq!(done, at == raw.len());
+        }
+        let hostile = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{}",
+            "f".repeat(MAX_CHUNK_SIZE_LINE_BYTES + 1)
+        );
+        assert!(response_complete(hostile.as_bytes()));
+        assert!(decode_chunked(
+            format!("{};x\r\n0\r\n\r\n", "f".repeat(MAX_CHUNK_SIZE_LINE_BYTES)).as_bytes()
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn response_head_and_header_count_caps() {
+        let mut raw = String::from("HTTP/1.1 200 OK\r\n");
+        for i in 0..=MAX_RESPONSE_HEADERS {
+            raw.push_str(&format!("X-H{i}: v\r\n"));
+        }
+        raw.push_str("Content-Length: 0\r\n\r\n");
+        assert!(parse_http_response(raw.as_bytes()).is_err());
+        assert!(response_complete(raw.as_bytes()));
+        let big_value = "x".repeat(MAX_RESPONSE_HEAD_BYTES);
+        let raw = format!("HTTP/1.1 200 OK\r\nX-Big: {big_value}\r\n\r\n");
+        assert!(parse_http_response(raw.as_bytes()).is_err());
+        assert!(response_complete(raw.as_bytes()));
+        // A head that never terminates is decided at the cap.
+        let raw = format!("HTTP/1.1 200 OK\r\nX-Big: {big_value}");
+        assert!(response_complete(raw.as_bytes()));
+    }
+
+    #[test]
+    fn wire_head_refuses_method_and_content_type_injection() {
+        // Invalid method: refused before any connection.
+        let mut request = HttpRequest::get();
+        request.method = "GET /evil HTTP/1.1\r\nInjected: 1".into();
+        assert!(fetch_api("http://127.0.0.1:1/", "http://127.0.0.1/", &request).is_err());
+        // Content-Type with CRLF is omitted, not split.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut stream = accept_timeout(&listener).unwrap();
+            let mut buf = [0u8; 8192];
+            let n = stream.read(&mut buf).unwrap();
+            let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok",
+            );
+            request
+        });
+        let mut request = HttpRequest::post("text/plain\r\nInjected: 1", b"hi".to_vec());
+        request.method = "POST".into();
+        let fetched = fetch_api(
+            &format!("http://127.0.0.1:{port}/submit"),
+            &format!("http://127.0.0.1:{port}/"),
+            &request,
+        )
+        .unwrap();
+        assert_eq!(fetched.body, "ok");
+        let wire = server.join().unwrap();
+        assert!(!wire.contains("Injected"), "{wire}");
+        assert!(wire.contains(&format!("Host: 127.0.0.1:{port}")), "{wire}");
     }
 
     #[test]

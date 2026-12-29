@@ -504,7 +504,12 @@ pub fn plan_fill(
                 .autocomplete
                 .split_whitespace()
                 .any(|t| t.eq_ignore_ascii_case("off"));
-            let decision = if field.hidden {
+            // The type is authoritative even if the caller
+            // forgot the flag: a type=hidden field is the
+            // classic exfiltration trap either way.
+            let hidden = field.hidden
+                || field.input_type.trim().eq_ignore_ascii_case("hidden");
+            let decision = if hidden {
                 FillDecision::RefusedHidden
             } else if kind.is_sensitive() {
                 FillDecision::RefusedSensitive
@@ -715,5 +720,17 @@ mod tests {
             AutofillProfile::default().masked_preview(),
             "No autofill profile saved"
         );
+    }
+
+    #[test]
+    fn hidden_input_type_refused_even_without_hidden_flag() {
+        let mut field = FieldInfo::new("email", "hidden");
+        field.autocomplete = "email".into();
+        assert!(!field.hidden);
+        let plan = plan_fill(&[field], &profile(), "https://example.com/");
+        assert_eq!(plan[0].decision, FillDecision::RefusedHidden);
+        let field = FieldInfo::new("email", " HIDDEN ");
+        let plan = plan_fill(&[field], &profile(), "https://example.com/");
+        assert_eq!(plan[0].decision, FillDecision::RefusedHidden);
     }
 }

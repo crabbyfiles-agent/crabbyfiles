@@ -1716,8 +1716,10 @@ pub fn sanitize_filename(name: &str) -> String {
         })
         .collect();
     let trimmed = cleaned.trim().trim_matches(['.', ' ']).trim();
-    // A leading dash reads as a flag to tools that open the file.
-    let trimmed = trimmed.strip_prefix('-').unwrap_or(trimmed).trim_start();
+    // Leading dashes read as flags to tools that open the
+    // file; strip the whole run (`--force` must not survive
+    // as `-force`).
+    let trimmed = trimmed.trim_start_matches('-').trim_start();
     if trimmed.is_empty() {
         return "download".to_string();
     }
@@ -1788,6 +1790,15 @@ pub fn sanitize_filename(name: &str) -> String {
         }
         name.truncate(cut);
         name.push_str(&ext);
+        // Truncation can leave trailing dots/spaces the
+        // pre-cap trim never saw; Windows strips those, so
+        // the saved name would differ from the shown one.
+        while name.ends_with(['.', ' ']) {
+            name.pop();
+        }
+        if name.is_empty() {
+            return "download".to_string();
+        }
     }
     name
 }
@@ -2628,6 +2639,13 @@ mod tests {
         assert_eq!(sanitize_filename("COM\u{b9}.txt"), "_COM\u{b9}.txt");
         assert!(!sanitize_filename("report\u{202e}fdp.exe").contains('\u{202e}'));
         assert_eq!(sanitize_filename("name.txt. ."), "name.txt");
+        assert_eq!(sanitize_filename("--force.txt"), "force.txt");
+        assert_eq!(sanitize_filename("---"), "download");
+        // A name truncated at the byte cap must not end in
+        // dots/spaces Windows would strip after saving.
+        let dotted = format!("{}. . . .{}", "a".repeat(196), "b".repeat(30));
+        let clean = sanitize_filename(&dotted);
+        assert!(clean.len() <= 200 && !clean.ends_with(['.', ' ']), "{clean}");
     }
 
     #[test]

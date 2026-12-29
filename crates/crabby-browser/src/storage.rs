@@ -43,6 +43,13 @@ struct Store {
     /// origin per new-key insert (quadratic toward the cap
     /// after a hostile load).
     entry_count: usize,
+    /// Running byte totals (all origins, and per origin),
+    /// maintained on load/set/remove/clear. Recomputing
+    /// them by rescanning every entry on each `storage_set`
+    /// made filling storage quadratic: a page setting
+    /// 100k small keys paid ~5e9 entry visits.
+    total_bytes: usize,
+    origin_bytes: std::collections::HashMap<String, usize>,
     dir: Option<PathBuf>,
 }
 
@@ -74,6 +81,8 @@ pub fn open_web_storage(dir: &Path) -> std::io::Result<()> {
     let mut loaded = Store {
         origins: BTreeMap::new(),
         entry_count: 0,
+        total_bytes: 0,
+        origin_bytes: std::collections::HashMap::new(),
         dir: Some(dir.to_path_buf()),
     };
     let read = (|| -> std::io::Result<String> {
@@ -111,7 +120,13 @@ pub fn open_web_storage(dir: &Path) -> std::io::Result<()> {
                     let origin = unescape(fields[0]);
                     let key = unescape(fields[1]);
                     let value = unescape(fields[2]);
-                    if origin.is_empty() {
+                    // Only canonical origins this browser
+                    // itself mints (`origin_for_url` output)
+                    // may load: a crafted file must not plant
+                    // entries under spellings no page can
+                    // reach, or unbounded origin strings the
+                    // byte quotas never charge for.
+                    if !is_canonical_origin(&origin) {
                         continue;
                     }
                     let entry_bytes = key.len() + value.len();
@@ -146,6 +161,8 @@ pub fn open_web_storage(dir: &Path) -> std::io::Result<()> {
                 }
             }
             loaded.entry_count = entry_count;
+            loaded.total_bytes = total;
+            loaded.origin_bytes = origin_totals;
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
@@ -219,12 +236,10 @@ impl Store {
         }
     }
 
-    fn origin_bytes(&self, origin: &str) -> usize {
-        self.origins
-            .get(origin)
-            .map(|entries| entries.iter().map(|(k, v)| k.len() + v.len()).sum())
-            .unwrap_or(0)
-    }
+}
+
+fn is_canonical_origin(origin: &str) -> bool {
+    origin == "file://" || origin_for_url(origin).as_deref() == Some(origin)
 }
 
 pub fn storage_get(origin: &str, key: &str) -> Option<String> {
@@ -237,6 +252,9 @@ pub fn storage_get(origin: &str, key: &str) -> Option<String> {
 /// Set one entry. Err is the quota message the JS layer
 /// surfaces as a `QuotaExceededError`.
 pub fn storage_set(origin: &str, key: &str, value: &str) -> Result<(), String> {
+    if !is_canonical_origin(origin) {
+        return Err("localStorage origin is not a canonical origin".to_string());
+    }
     let mut store = lock();
     let replaced = store
         .origins
@@ -244,19 +262,14 @@ pub fn storage_set(origin: &str, key: &str, value: &str) -> Result<(), String> {
         .and_then(|entries| entries.get(key))
         .map(|old| key.len() + old.len())
         .unwrap_or(0);
-    let projected = store.origin_bytes(origin) - replaced + key.len() + value.len();
+    let origin_total = store.origin_bytes.get(origin).copied().unwrap_or(0);
+    let projected = origin_total - replaced + key.len() + value.len();
     if projected > MAX_STORAGE_BYTES_PER_ORIGIN {
         return Err(format!(
             "localStorage quota exceeded for {origin} (5 MiB per origin)"
         ));
     }
-    let total: usize = store
-        .origins
-        .values()
-        .flat_map(|entries| entries.iter())
-        .map(|(k, v)| k.len() + v.len())
-        .sum();
-    if total - replaced + key.len() + value.len() > MAX_STORAGE_BYTES_TOTAL {
+    if store.total_bytes - replaced + key.len() + value.len() > MAX_STORAGE_BYTES_TOTAL {
         return Err("localStorage total quota exceeded (64 MiB)".to_string());
     }
     let is_new = !store
@@ -271,6 +284,8 @@ pub fn storage_set(origin: &str, key: &str, value: &str) -> Result<(), String> {
         .entry(origin.to_string())
         .or_default()
         .insert(key.to_string(), value.to_string());
+    store.total_bytes = store.total_bytes - replaced + key.len() + value.len();
+    store.origin_bytes.insert(origin.to_string(), projected);
     if is_new {
         store.entry_count += 1;
     }
@@ -281,12 +296,17 @@ pub fn storage_set(origin: &str, key: &str, value: &str) -> Result<(), String> {
 pub fn storage_remove(origin: &str, key: &str) {
     let mut store = lock();
     let existed = store.origins.contains_key(origin);
-    let removed = store
+    let removed_value = store
         .origins
         .get_mut(origin)
-        .is_some_and(|entries| entries.remove(key).is_some());
-    if removed {
+        .and_then(|entries| entries.remove(key));
+    if let Some(old) = &removed_value {
         store.entry_count = store.entry_count.saturating_sub(1);
+        let freed = key.len() + old.len();
+        store.total_bytes = store.total_bytes.saturating_sub(freed);
+        if let Some(total) = store.origin_bytes.get_mut(origin) {
+            *total = total.saturating_sub(freed);
+        }
     }
     if store
         .origins
@@ -294,6 +314,7 @@ pub fn storage_remove(origin: &str, key: &str) {
         .is_some_and(|entries| entries.is_empty())
     {
         store.origins.remove(origin);
+        store.origin_bytes.remove(origin);
     }
     if existed {
         store.save();
@@ -304,6 +325,8 @@ pub fn storage_clear_origin(origin: &str) {
     let mut store = lock();
     if let Some(entries) = store.origins.remove(origin) {
         store.entry_count = store.entry_count.saturating_sub(entries.len());
+        let freed = store.origin_bytes.remove(origin).unwrap_or(0);
+        store.total_bytes = store.total_bytes.saturating_sub(freed);
         store.save();
     }
 }
@@ -329,6 +352,8 @@ pub fn clear_web_storage() -> usize {
     let removed = store.entry_count;
     store.origins.clear();
     store.entry_count = 0;
+    store.total_bytes = 0;
+    store.origin_bytes.clear();
     store.save();
     removed
 }
@@ -436,5 +461,39 @@ mod tests {
         storage_set(origin, "a", "1").unwrap();
         storage_clear_origin(origin);
         assert!(storage_keys(origin).is_empty());
+    }
+
+    #[test]
+    fn noncanonical_origins_refused_on_set_and_load() {
+        for origin in [
+            "https://example.com/",
+            "https://EXAMPLE.com",
+            "https://example.com:443",
+            "null",
+            "",
+            "https://example.com.evil.example@attacker.example",
+        ] {
+            assert!(storage_set(origin, "k", "v").is_err(), "{origin}");
+            assert_eq!(storage_get(origin, "k"), None);
+        }
+        // Canonical spellings still work, incl. file + IPv6.
+        storage_set("file://", "k", "v").unwrap();
+        storage_remove("file://", "k");
+        storage_set("http://[::1]:8080", "k", "v").unwrap();
+        storage_clear_origin("http://[::1]:8080");
+        // A crafted file cannot plant non-canonical origins.
+        let dir = std::env::temp_dir().join(format!("storage-origin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(STORAGE_FILE),
+            "https://EXAMPLE.com\tk\tv\nnull\tk\tv\nhttps://ok.example\tk\tv\n",
+        )
+        .unwrap();
+        open_web_storage(&dir).unwrap();
+        assert_eq!(storage_get("https://ok.example", "k").as_deref(), Some("v"));
+        assert_eq!(storage_counts(), (1, 1));
+        storage_clear_origin("https://ok.example");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -362,6 +362,20 @@ pub fn is_executable_name(filename: &str) -> bool {
             | "action"
             | "command"
             | "terminal"
+            | "desktop"
+            | "msix"
+            | "appx"
+            | "xpi"
+            | "crx"
+            | "dylib"
+            | "ko"
+            | "jnlp"
+            | "application"
+            | "xbap"
+            | "search-ms"
+            | "library-ms"
+            | "settingcontent-ms"
+            | "diagcab"
     ) {
         return true;
     }
@@ -1314,5 +1328,15 @@ mod tests {
             assert!(is_executable_name(name), "{name}");
         }
         assert!(!is_executable_name("setup.pdf."));
+        for name in [
+            "launcher.desktop",
+            "app.msix",
+            "addon.xpi",
+            "ext.crx",
+            "lib.dylib",
+            "search.search-ms",
+        ] {
+            assert!(is_executable_name(name), "{name}");
+        }
     }
 }
