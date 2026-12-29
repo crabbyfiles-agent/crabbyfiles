@@ -3041,7 +3041,7 @@ mod tests {
         }
         let px = |x: u32, y: u32| fb.pixels()[(y * 40 + x) as usize];
         assert_ne!(px(0, 0), 0, "clip not popped by end_card");
-        assert_ne!(px(20, 4), 0, "border not stroked");
+        assert_eq!(px(20, 4), 0xff1e_c81e, "border not stroked");
     }
 
     #[test]
