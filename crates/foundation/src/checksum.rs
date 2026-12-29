@@ -163,11 +163,41 @@ pub fn der_wrap(tag: u8, content: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Split finite nonzero `value` into (mantissa in [1, 2),
+/// exponent), matching the identical clock `decompose`
+/// copies this replaces. Sign is dropped via `abs`.
+pub fn decompose_f64(value: f64) -> (f64, i32) {
+    // (mantissa in [1, 2), exponent) for finite nonzero.
+    let mut value = value;
+    let mut adjust = 0i32;
+    if value.abs() < f64::MIN_POSITIVE {
+        value *= 1.844_674_407_370_955_2e19; // 2^64, exact
+        adjust = -64;
+    }
+    let bits = value.abs().to_bits();
+    let exponent = ((bits >> 52) & 0x7ff) as i32 - 1023 + adjust;
+    let mantissa = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | (1023u64 << 52));
+    (mantissa, exponent)
+}
+
+/// Normalize degrees into [0, 360) via remainder, matching
+/// the identical clock `norm360` copies this replaces
+/// (the `rem_euclid` variants stay local).
+pub fn norm360(deg: f64) -> f64 {
+    let d = deg % 360.0;
+    if d < 0.0 {
+        d + 360.0
+    } else {
+        d
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        adler32, adler32_chunked, below_max1, below_with, crc32, der_len, der_wrap, lit_code,
-        png_chunk, union_find, unit_f64, xorshift64_below, xorshift64_next, xorshift64star_next,
+        adler32, adler32_chunked, below_max1, below_with, crc32, decompose_f64, der_len, der_wrap,
+        lit_code, norm360, png_chunk, union_find, unit_f64, xorshift64_below, xorshift64_next,
+        xorshift64star_next,
     };
 
     #[test]
@@ -321,5 +351,26 @@ mod tests {
         let wrapped = der_wrap(0x04, &big);
         assert_eq!(&wrapped[..4], &[0x04, 0x82, 0x01, 0x00]);
         assert_eq!(&wrapped[4..], &big[..]);
+    }
+
+    #[test]
+    fn decompose_f64_and_norm360_pin_clock_copies() {
+        assert_eq!(decompose_f64(1.0), (1.0, 0));
+        assert_eq!(decompose_f64(1.5), (1.5, 0));
+        assert_eq!(decompose_f64(12.0), (1.5, 3));
+        // Sign dropped via abs, as in the local copies.
+        assert_eq!(decompose_f64(-12.0), (1.5, 3));
+        assert_eq!(decompose_f64(0.5), (1.0, -1));
+        // Smallest subnormal scales by 2^64 exactly.
+        assert_eq!(decompose_f64(f64::from_bits(1)), (1.0, -1074));
+        assert_eq!(norm360(0.0), 0.0);
+        assert_eq!(norm360(359.5), 359.5);
+        assert_eq!(norm360(360.0), 0.0);
+        assert_eq!(norm360(720.5), 0.5);
+        assert_eq!(norm360(-90.0), 270.0);
+        // Remainder form keeps -0.0, unlike rem_euclid copies.
+        assert_eq!(norm360(-360.0).to_bits(), (-0.0f64).to_bits());
+        assert!(norm360(f64::NAN).is_nan());
+        assert!(norm360(f64::INFINITY).is_nan());
     }
 }
