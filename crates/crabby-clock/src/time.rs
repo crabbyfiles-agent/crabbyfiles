@@ -59,6 +59,19 @@ pub const MIN_OFFSET_MIN: i32 = -12 * 60;
 /// Largest real UTC offset, in minutes (UTC+14:00).
 pub const MAX_OFFSET_MIN: i32 = 14 * 60;
 
+/// Whether `offset_min` is a real UTC offset, in minutes.
+pub(crate) fn valid_offset_min(offset_min: i32) -> bool {
+    (MIN_OFFSET_MIN..=MAX_OFFSET_MIN).contains(&offset_min)
+}
+
+/// A `CivilDate` built through its public fields can be
+/// forged (year `i64::MAX`, month 13, 30 February); every
+/// entry point taking one re-validates it before doing
+/// year arithmetic on it.
+pub(crate) fn valid_civil_date(date: crate::planner::CivilDate) -> bool {
+    crate::planner::CivilDate::new(date.year, date.month, date.day) == Some(date)
+}
+
 fn clamp_i64(v: i128) -> i64 {
     v.clamp(i64::MIN as i128, i64::MAX as i128) as i64
 }
@@ -694,6 +707,36 @@ pub fn format_relative_secs(delta_secs: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn valid_offset_min_and_civil_date_bounds() {
+        assert!(valid_offset_min(MIN_OFFSET_MIN));
+        assert!(valid_offset_min(0));
+        assert!(valid_offset_min(MAX_OFFSET_MIN));
+        assert!(!valid_offset_min(MIN_OFFSET_MIN - 1));
+        assert!(!valid_offset_min(MAX_OFFSET_MIN + 1));
+        let ok = crate::planner::CivilDate::new(2024, 2, 29).unwrap();
+        assert!(valid_civil_date(ok));
+        for forged in [
+            crate::planner::CivilDate {
+                year: 2023,
+                month: 2,
+                day: 29,
+            },
+            crate::planner::CivilDate {
+                year: 2024,
+                month: 13,
+                day: 1,
+            },
+            crate::planner::CivilDate {
+                year: i64::MAX,
+                month: 1,
+                day: 1,
+            },
+        ] {
+            assert!(!valid_civil_date(forged), "{forged:?}");
+        }
+    }
 
     #[test]
     fn relative_secs_future_past_and_extremes() {
