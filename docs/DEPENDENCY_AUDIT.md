@@ -44,7 +44,10 @@ so there is no build that silently prefers hand-rolled crypto:
   signature equality + rejection cases). The duplicate hand-rolled
   SHA-256 in `crabby-core` was removed; it delegates to
   `foundation::crypto` now.
-- Full tree: 62 external crates in `Cargo.lock` (61 before the
+- Full tree: 197 external crates in `Cargo.lock` since the
+  optional off-by-default Boa/html5ever browser tree landed
+  (see `docs/DEPS_AUDIT.md`; 62 in the default shipped tree
+  before it, 61 before the
   2026-12-16 `sha1` addition for WinZip AES; 56 before the
   2026-12-16 Argon2id addition: `argon2` direct, `blake2`/
   `base64ct` built transitive, `password-hash`/`phc` lockfile
@@ -139,27 +142,35 @@ version is yanked in the local registry index cache.
 
 Findings:
 
-- **62 external crates** in `Cargo.lock` (112 packages total, 50
+- **197 external crates** in `Cargo.lock` (248 packages total, 51
   workspace crates), all from crates.io with checksums, all named
   at exact versions in the CI allowlist — verified set-equal, no
-  stale or missing entries. **60 are built** on at least one
-  target; `password-hash`/`phc` are lockfile-only
-  optional-feature metadata of `argon2`, never built (confirmed
-  in the `--target all` tree).
-- **12 direct dependencies**, all exact-pinned (`=x.y.z`) with
-  `default-features = false`: 11 in `crates/foundation`
+  stale or missing entries. 135 of them are the optional,
+  off-by-default Boa/html5ever tree of `crates/crabby-browser`
+  (`docs/DEPS_AUDIT.md`), resolved into the lockfile but not in
+  the default shipped binaries; of the remaining 62,
+  `password-hash`/`phc` are lockfile-only optional-feature
+  metadata of `argon2`, never built (confirmed in the
+  `--target all` tree).
+- **14 direct dependencies**, all exact-pinned (`=x.y.z`): 12 with
+  `default-features = false` in the shipped tree — 11 in `crates/foundation`
   (sha2, sha1, hmac, hkdf, aes-gcm, chacha20poly1305,
   x25519-dalek, ed25519-dalek, curve25519-dalek, aes, p256) and
-  `argon2` in `crates/crabby-security`. No other workspace crate
-  — and no dev- or build-dependency anywhere in the shipped
-  workspace — depends on an external crate. The other 50 are
+  `argon2` in `crates/crabby-security` — plus the optional
+  `boa_engine`/`html5ever` in `crates/crabby-browser`
+  (off by default, `docs/DEPS_AUDIT.md`). No dev- or
+  build-dependency anywhere in the shipped workspace depends
+  on an external crate. The other 183 are transitive; 50 of
+  them are the shipped tree's
   transitive RustCrypto/dalek trait/backend crates, proc-macro
   support (syn/quote/proc-macro2/unicode-ident via
   curve25519-dalek-derive), and cfg probes.
-- **No duplicates**: no crate name appears at two versions in
-  the shipped lockfile. (The quarantined tls-rustls lockfile
-  does carry two `getrandom` and two `syn` versions; it is not
-  shipped, see Step 2 status.)
+- **Duplicates**: `syn` and `hashbrown` each appear at two
+  versions once the optional Boa/html5ever tree is included;
+  the default shipped tree has none. Dedup is owed before
+  either optional feature becomes default. (The quarantined
+  tls-rustls lockfile also carries two `getrandom` and two
+  `syn` versions; it is not shipped, see Step 2 status.)
 - **No C linkage**: no crate declares `links`, and no crate
   ships `.c`/`.h`/`.cpp`/assembly/object files. Six crates have
   build scripts — cpufeatures, curve25519-dalek, libc,
