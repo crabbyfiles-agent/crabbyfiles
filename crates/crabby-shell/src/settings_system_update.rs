@@ -103,11 +103,7 @@ impl ValidationError {
 }
 
 fn on_off(b: bool) -> &'static str {
-    if b {
-        "on"
-    } else {
-        "off"
-    }
+    foundation::text::on_off(b)
 }
 
 // ---------- About: device specs (real Linux readout) ----------
