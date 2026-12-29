@@ -32,6 +32,15 @@ AI-assisted. No new dependencies; CI off.
   inject lines/components or overwrite modelled fields,
   modelled-field CR is refused rather than dropped into a
   merged identity, and tab round-trips as parse accepts it;
+  an empty/whitespace attendee CN is treated as absent
+  (falling back to the address) instead of merging into
+  the empty identity, a name-only CN that sanitisation
+  would alter (control/quote/edge-whitespace/`@`) is
+  refused whole, filter-altered addresses are
+  refused/dropped like over-long ones, PARTICIPANT
+  edge-whitespace modelled values are refused rather
+  than trimmed into a merge, and an internal tab in a
+  preserved participant type round-trips;
   import apply reports truncation and counts excess items
   as skipped.
 - Regression tests pin each hostile input above.

@@ -22,6 +22,7 @@ pub enum ParticipantError {
     TooMany,
     FieldTooLarge,
     ControlCharacter,
+    EdgeWhitespace,
     InvalidExtraLine,
     MissingUid,
     UnterminatedComponent,
@@ -44,6 +45,9 @@ impl fmt::Display for ParticipantError {
             }
             ParticipantError::ControlCharacter => {
                 write!(f, "participant input contains control characters")
+            }
+            ParticipantError::EdgeWhitespace => {
+                write!(f, "participant field has edge whitespace parse would trim")
             }
             ParticipantError::InvalidExtraLine => {
                 write!(f, "participant extra line is not a safe unknown property")
@@ -305,6 +309,12 @@ pub fn parse_participants(raw: &str) -> ParticipantResult<Vec<Participant>> {
             continue;
         }
         let Some(p) = current.as_mut() else { continue };
+        // A CR that survived unfold is bare (not a line
+        // ending): storing it would produce a value write
+        // refuses, so refuse it here instead.
+        if line.contains('\r') {
+            return Err(ParticipantError::ControlCharacter);
+        }
         // The whole-line cap was enforced in unfold, before
         // any copying or uppercasing (the property name
         // below is bounded by it).
@@ -325,7 +335,20 @@ pub fn parse_participants(raw: &str) -> ParticipantResult<Vec<Participant>> {
         let text = unescape_text(value.trim());
         match name.as_str() {
             "UID" => p.uid = text,
-            "PARTICIPANT-TYPE" => p.participant_type = Some(ParticipantType::parse(&text)),
+            "PARTICIPANT-TYPE" => {
+                // Unescaping can manufacture controls or
+                // separators (`X\nY`, `X\;Y`) that write
+                // refuses raw; refuse at parse so
+                // parse-then-write holds. Internal tab is
+                // accepted and round-trips.
+                if text
+                    .chars()
+                    .any(|c| (c.is_control() && c != '\t') || matches!(c, ':' | ';'))
+                {
+                    return Err(ParticipantError::ControlCharacter);
+                }
+                p.participant_type = Some(ParticipantType::parse(&text));
+            }
             "CALENDAR-ADDRESS" => p.calendar_address = Some(text),
             "EMAIL" => p.email = Some(text),
             "NAME" => p.name = Some(text),
@@ -447,9 +470,12 @@ pub fn write_participant(p: &Participant) -> ParticipantResult<String> {
         ("DTSTAMP", p.dtstamp.as_deref()),
         ("LAST-MODIFIED", p.last_modified.as_deref()),
     ];
+    let type_text = p.participant_type.as_ref().map(|t| t.as_str());
     if fields.into_iter().any(|(name, value)| {
         value.is_some_and(|v| name.len() + 1 + escaped_len(v) > MAX_PARTICIPANT_FIELD_BYTES)
-    }) || p.extra.len() > 64
+    }) || type_text
+        .is_some_and(|t| "PARTICIPANT-TYPE".len() + 1 + t.len() > MAX_PARTICIPANT_FIELD_BYTES)
+        || p.extra.len() > 64
         || p.extra
             .iter()
             .any(|e| e.len() > MAX_PARTICIPANT_FIELD_BYTES)
@@ -459,15 +485,50 @@ pub fn write_participant(p: &Participant) -> ParticipantResult<String> {
     if p.extra.iter().any(|e| !valid_extra_line(e)) {
         return Err(ParticipantError::InvalidExtraLine);
     }
+    // Parse trims each modelled value, so edge whitespace
+    // (space/tab/unicode) would silently merge "\tp-1"
+    // into "p-1" on round-trip; refuse it on write. Edge
+    // LF is exempt: it is escaped, so parse never trims
+    // it and it round-trips.
+    fn edge_whitespace(v: &str) -> bool {
+        let mut chars = v.chars();
+        let first = chars.next();
+        let last = v.chars().next_back();
+        [first, last]
+            .into_iter()
+            .flatten()
+            .any(|c| c.is_whitespace() && c != '\n')
+    }
+    if fields
+        .into_iter()
+        .any(|(_, value)| value.is_some_and(edge_whitespace))
+        || type_text.is_some_and(edge_whitespace)
+    {
+        return Err(ParticipantError::EdgeWhitespace);
+    }
     // Modelled values are escaped, but a raw control
     // character (or one inside a preserved participant
     // type) would emit a line parse refuses; refuse here.
     // CR is refused too: escape_text would drop it, so
     // "p-1\rX" and "p-1X" would merge into one identity.
-    // Tab and LF survive (tab raw, LF escaped), as parse
-    // accepts both, so they round-trip.
-    let type_text = p.participant_type.as_ref().map(|t| t.as_str());
-    if type_text.is_some_and(|t| t.chars().any(|c| c.is_control() || matches!(c, ':' | ';')))
+    // Internal tab and LF survive (tab raw, LF escaped),
+    // as parse accepts both, so they round-trip — in a
+    // preserved participant type as well as modelled
+    // fields. A preserved type must also be canonical:
+    // parse uppercases and maps known names, so a
+    // hand-built Other("x-custom")/Other("ACTIVE") would
+    // re-read as a different variant.
+    let type_noncanonical = match &p.participant_type {
+        Some(ParticipantType::Other(s)) => {
+            ParticipantType::parse(s) != ParticipantType::Other(s.clone())
+        }
+        _ => false,
+    };
+    if type_noncanonical
+        || type_text.is_some_and(|t| {
+            t.chars()
+                .any(|c| (c.is_control() && c != '\t') || matches!(c, ':' | ';'))
+        })
         || fields.into_iter().any(|(_, value)| {
             value.is_some_and(|v| {
                 v.chars()
@@ -862,6 +923,87 @@ mod tests {
         .unwrap();
         let rewritten = write_participant(&parsed[0]).unwrap();
         assert_eq!(parse_participants(&rewritten).unwrap(), parsed);
+    }
+
+    #[test]
+    fn edge_whitespace_and_tab_type_round_trip() {
+        let base = Participant {
+            uid: "p-1".into(),
+            ..Default::default()
+        };
+        // Edge tab/space in modelled values would be
+        // trimmed by parse, merging "\tp-1" into "p-1";
+        // write refuses instead, uid and name alike.
+        for p in [
+            Participant {
+                uid: "\tp-1".into(),
+                ..base.clone()
+            },
+            Participant {
+                uid: "p-1\t".into(),
+                ..base.clone()
+            },
+            Participant {
+                uid: " p-1".into(),
+                ..base.clone()
+            },
+            Participant {
+                name: Some("\tAda".into()),
+                ..base.clone()
+            },
+            Participant {
+                name: Some("Ada ".into()),
+                ..base.clone()
+            },
+            Participant {
+                name: Some(" ".into()),
+                ..base.clone()
+            },
+        ] {
+            assert_eq!(
+                write_participant(&p),
+                Err(ParticipantError::EdgeWhitespace),
+                "{p:?}"
+            );
+        }
+        // Internal tab in a preserved participant type
+        // round-trips, parse-then-write included.
+        let parsed = parse_participants(
+            "BEGIN:PARTICIPANT\r\nUID:p-1\r\nPARTICIPANT-TYPE:X\tY\r\nEND:PARTICIPANT\r\n",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed[0].participant_type,
+            Some(ParticipantType::Other("X\tY".into()))
+        );
+        let rewritten = write_participant(&parsed[0]).unwrap();
+        assert_eq!(parse_participants(&rewritten).unwrap(), parsed);
+        // Bare CR inside a component is refused at parse,
+        // in the type and in a modelled field alike, not
+        // stored for write to refuse later.
+        for raw in [
+            "BEGIN:PARTICIPANT\r\nUID:p-1\r\nPARTICIPANT-TYPE:X\rY\r\nEND:PARTICIPANT\r\n",
+            "BEGIN:PARTICIPANT\r\nUID:p-1\rX\r\nEND:PARTICIPANT\r\n",
+        ] {
+            assert_eq!(
+                parse_participants(raw),
+                Err(ParticipantError::ControlCharacter),
+                "{raw:?}"
+            );
+        }
+        // A non-canonical preserved type would re-read as
+        // a different variant; write refuses it.
+        for t in ["x-custom", "ACTIVE"] {
+            let p = Participant {
+                participant_type: Some(ParticipantType::Other(t.into())),
+                ..base.clone()
+            };
+            assert_eq!(
+                write_participant(&p),
+                Err(ParticipantError::ControlCharacter),
+                "{t:?}"
+            );
+        }
     }
 
     #[test]
