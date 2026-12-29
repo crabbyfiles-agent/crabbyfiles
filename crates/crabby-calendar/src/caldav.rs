@@ -653,17 +653,35 @@ fn local_name(tag: &str) -> &str {
 /// calendar-data/status text plus resourcetype/calendar presence.
 /// CDATA is unwrapped; entities are decoded (calendar-data arrives
 /// entity-escaped from most servers).
+/// Length of a comment/CDATA section starting at `tail`
+/// (which begins with `<`), or `None` when `tail` is not
+/// one. `Some(usize::MAX)` marks an unterminated section:
+/// scanning stops rather than treating its content as
+/// markup. Markup inside CDATA/comments is data, not
+/// structure — a calendar-data CDATA carrying
+/// `DESCRIPTION:x><href>/evil.ics</href>` must not spoof
+/// the resource href/etag/status.
+fn noise_section_len(tail: &str) -> Option<usize> {
+    if let Some(rest) = tail.strip_prefix("<!--") {
+        return Some(rest.find("-->").map_or(usize::MAX, |end| end + 7));
+    }
+    if let Some(rest) = tail.strip_prefix("<![CDATA[") {
+        return Some(rest.find("]]>").map_or(usize::MAX, |end| end + 12));
+    }
+    None
+}
+
 fn element_texts(xml: &str, want: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = xml;
     loop {
         let Some(lt) = rest.find('<') else { break };
         let tail = &rest[lt..];
-        if tail.starts_with("<!--") {
-            match tail.find("-->") {
-                Some(end) => rest = &tail[end + 3..],
-                None => break,
+        if let Some(skip) = noise_section_len(tail) {
+            if skip == usize::MAX || skip > tail.len() {
+                break;
             }
+            rest = &tail[skip..];
             continue;
         }
         let Some(gt) = tail.find('>') else { break };
@@ -720,6 +738,13 @@ fn parse_supported_components(chunk: &str) -> Vec<String> {
     let mut rest = chunk;
     while let Some(lt) = rest.find('<') {
         let tail = &rest[lt..];
+        if let Some(skip) = noise_section_len(tail) {
+            if skip == usize::MAX || skip > tail.len() {
+                break;
+            }
+            rest = &tail[skip..];
+            continue;
+        }
         let Some(gt) = tail.find('>') else { break };
         let inner = tail[1..gt].trim().trim_end_matches('/');
         let name = local_name(inner.split_whitespace().next().unwrap_or(""));
@@ -853,6 +878,14 @@ fn find_open_tag(xml: &str, local: &str) -> Option<usize> {
     loop {
         let lt = rest.find('<')?;
         let tail = &rest[lt..];
+        if let Some(skip) = noise_section_len(tail) {
+            if skip == usize::MAX || skip > tail.len() {
+                return None;
+            }
+            offset += lt + skip;
+            rest = &rest[lt + skip..];
+            continue;
+        }
         let gt = tail.find('>')?;
         let inner = tail[1..gt].trim();
         if !inner.starts_with('/') && !inner.starts_with('?') && !inner.starts_with('!') {
@@ -876,12 +909,21 @@ fn find_close_tag(xml: &str, local: &str) -> Option<usize> {
     let mut rest = xml;
     let mut offset = 0;
     loop {
-        let lt = rest.find("</")?;
+        let lt = rest.find('<')?;
         let tail = &rest[lt..];
+        if let Some(skip) = noise_section_len(tail) {
+            if skip == usize::MAX || skip > tail.len() {
+                return None;
+            }
+            offset += lt + skip;
+            rest = &rest[lt + skip..];
+            continue;
+        }
         let gt = tail.find('>')?;
-        let name = local_name(tail[2..gt].trim());
-        if name == local {
-            return Some(offset + lt + gt + 1);
+        if let Some(inner) = tail[1..gt].strip_prefix('/') {
+            if local_name(inner.trim()) == local {
+                return Some(offset + lt + gt + 1);
+            }
         }
         offset += lt + gt + 1;
         rest = &rest[lt + gt + 1..];
@@ -1101,6 +1143,31 @@ mod tests {
             "https://dav.example.com/dav/cal/a.ics"
         );
         assert!(base.resolve_href("https://evil.example/a.ics").is_err());
+    }
+
+    #[test]
+    fn cdata_markup_cannot_spoof_href_or_truncate_response() {
+        // calendar-data in CDATA carrying fake structural
+        // markup before the real href/status.
+        let xml = r#"<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+  <d:response><c:calendar-data><![CDATA[BEGIN:VCALENDAR
+DESCRIPTION:x><href>/evil.ics</href></d:response><status>HTTP/1.1 404 Not Found</status>
+END:VCALENDAR]]></c:calendar-data>
+    <d:href>/dav/cal/real.ics</d:href>
+    <d:getetag>"e-real"</d:getetag>
+    <d:status>HTTP/1.1 200 OK</d:status>
+  </d:response>
+</d:multistatus>"#;
+        let parsed = parse_multistatus(xml).unwrap();
+        assert_eq!(parsed.resources.len(), 1);
+        assert_eq!(parsed.resources[0].href, "/dav/cal/real.ics");
+        assert_eq!(parsed.resources[0].etag.as_deref(), Some("\"e-real\""));
+        assert!(!parsed.resources[0].deleted);
+        assert!(parsed.resources[0]
+            .calendar_data
+            .as_deref()
+            .unwrap()
+            .contains("/evil.ics"));
     }
 
     #[test]

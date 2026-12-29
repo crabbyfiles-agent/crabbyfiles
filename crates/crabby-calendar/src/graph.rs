@@ -41,8 +41,10 @@
 //! single occurrence Graph returned, labelled in the report
 //! warnings rather than silently approximated.
 
-use crate::datetime::{Date, DateTime, TimeOfDay, TimeZone};
-use crate::model::{CalendarStore, Event, EventStatus, Frequency, RecurrenceRule, Reminder};
+use crate::datetime::{Date, DateTime, TimeOfDay, TimeZone, Weekday};
+use crate::model::{
+    CalendarStore, Event, EventStatus, Frequency, RecurrenceRule, Reminder, WeekdayRule,
+};
 
 pub const GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0";
 pub const GRAPH_CALENDAR_SCOPE: &str = "https://graph.microsoft.com/Calendars.ReadWrite";
@@ -51,6 +53,13 @@ pub const GRAPH_CALENDAR_SCOPE: &str = "https://graph.microsoft.com/Calendars.Re
 pub const MAX_GRAPH_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_GRAPH_PAGES: usize = 50;
 pub const MAX_GRAPH_EVENTS: usize = 5_000;
+/// Tombstones retained across all pages of one fetch.
+/// Without this the event cap never trips on a page
+/// stream of `@removed` items alone.
+pub const MAX_GRAPH_REMOVED: usize = 50_000;
+/// Per-event list caps, matching the ICS import path.
+pub const MAX_GRAPH_ATTENDEES: usize = 5_000;
+pub const MAX_GRAPH_CATEGORIES: usize = 256;
 
 // ---------------------------------------------------------------- JSON
 
@@ -516,22 +525,24 @@ fn parse_graph_datetime(value: Option<&Json>) -> Option<(DateTime, TimeZone)> {
         d.next()?.parse().ok()?,
         d.next()?.parse().ok()?,
     )?;
+    if d.next().is_some() {
+        return None;
+    }
     let time_clean = time_part.trim_end_matches('Z');
     let mut t = time_clean.split(':');
     let hour: u32 = t.next()?.parse().ok()?;
     let minute: u32 = t.next()?.parse().ok()?;
-    let second: u32 = t
-        .next()
-        .map(|s| s.split('.').next().unwrap_or("0").parse().unwrap_or(0))
-        .unwrap_or(0);
-    let dt = DateTime::new(
-        date,
-        TimeOfDay {
-            hour,
-            minute,
-            second,
-        },
-    );
+    // Seconds: fractional part allowed, value must parse
+    // and be in range (99:99:99 used to import verbatim
+    // through a struct literal bypassing TimeOfDay::new).
+    let second: u32 = match t.next() {
+        Some(s) => s.split('.').next()?.parse().ok()?,
+        None => 0,
+    };
+    if t.next().is_some() {
+        return None;
+    }
+    let dt = DateTime::new(date, TimeOfDay::new(hour, minute, second)?);
     let zone = if zone_name.eq_ignore_ascii_case("UTC") {
         TimeZone::utc()
     } else {
@@ -570,7 +581,25 @@ pub fn graph_event_to_local(
     }
     let graph_id = item.get("id")?.as_str()?;
     let (start, zone) = parse_graph_datetime(item.get("start"))?;
-    let (end, _) = parse_graph_datetime(item.get("end")).unwrap_or((start, zone.clone()));
+    let (end, end_zone) = parse_graph_datetime(item.get("end")).unwrap_or((start, zone.clone()));
+    // An end in a different zone is converted into the
+    // start frame; discarding its zone stored the wall
+    // time in the wrong frame. Unconvertible pairs keep
+    // the written end and say so.
+    let end = if end_zone.id == zone.id {
+        end
+    } else {
+        match end_zone.convert_wall(end, &zone) {
+            Some(converted) => converted,
+            None => {
+                warnings.push(format!(
+                    "Graph event end zone {} cannot be related to start zone {}; end kept as written",
+                    end_zone.id, zone.id
+                ));
+                end
+            }
+        }
+    };
     let all_day = item
         .get("isAllDay")
         .and_then(Json::as_bool)
@@ -613,7 +642,7 @@ pub fn graph_event_to_local(
         EventStatus::Confirmed
     };
     if let Some(attendees) = item.get("attendees").and_then(Json::as_arr) {
-        for attendee in attendees {
+        for attendee in attendees.iter().take(MAX_GRAPH_ATTENDEES) {
             if let Some(address) = attendee
                 .get("emailAddress")
                 .and_then(|e| e.get("address"))
@@ -647,6 +676,7 @@ pub fn graph_event_to_local(
     if let Some(categories) = item.get("categories").and_then(Json::as_arr) {
         event.categories = categories
             .iter()
+            .take(MAX_GRAPH_CATEGORIES)
             .filter_map(|c| c.as_str().map(str::to_string))
             .collect();
     }
@@ -690,6 +720,66 @@ fn map_recurrence(recurrence: &Json) -> Option<RecurrenceRule> {
         _ => return None,
     };
     let mut rule = RecurrenceRule::every(frequency, interval);
+    // Pattern fields Graph actually sends: daysOfWeek
+    // (weekly, and relative monthly/yearly with `index`),
+    // dayOfMonth (absolute monthly/yearly), month
+    // (yearly). Ignoring them silently approximated the
+    // pattern (a Mon/Wed weekly imported as bare weekly).
+    let pattern_type = pattern.get("type").and_then(Json::as_str).unwrap_or("");
+    let ordinal = match pattern.get("index").and_then(Json::as_str) {
+        Some("first") => Some(1),
+        Some("second") => Some(2),
+        Some("third") => Some(3),
+        Some("fourth") => Some(4),
+        Some("last") => Some(-1),
+        _ => None,
+    };
+    if let Some(days) = pattern.get("daysOfWeek").and_then(Json::as_arr) {
+        for day in days.iter().take(7) {
+            let weekday = match day.as_str() {
+                Some("monday") => Weekday::Mon,
+                Some("tuesday") => Weekday::Tue,
+                Some("wednesday") => Weekday::Wed,
+                Some("thursday") => Weekday::Thu,
+                Some("friday") => Weekday::Fri,
+                Some("saturday") => Weekday::Sat,
+                Some("sunday") => Weekday::Sun,
+                _ => return None,
+            };
+            let entry = match (pattern_type, ordinal) {
+                ("relativeMonthly" | "relativeYearly", Some(n)) => WeekdayRule::nth(n, weekday),
+                ("relativeMonthly" | "relativeYearly", None) => return None,
+                _ => WeekdayRule::every(weekday),
+            };
+            if !rule.by_weekday.contains(&entry) {
+                rule.by_weekday.push(entry);
+            }
+        }
+    }
+    if let Some(day) = pattern.get("dayOfMonth").and_then(Json::as_i64) {
+        if !(1..=31).contains(&day) {
+            return None;
+        }
+        rule.by_month_day = vec![day as i8];
+    }
+    if let Some(first) = pattern.get("firstDayOfWeek").and_then(Json::as_str) {
+        rule.week_start = Some(match first {
+            "monday" => Weekday::Mon,
+            "tuesday" => Weekday::Tue,
+            "wednesday" => Weekday::Wed,
+            "thursday" => Weekday::Thu,
+            "friday" => Weekday::Fri,
+            "saturday" => Weekday::Sat,
+            "sunday" => Weekday::Sun,
+            _ => return None,
+        });
+    }
+    if let Some(month) = pattern.get("month").and_then(Json::as_i64) {
+        if !(1..=12).contains(&month) {
+            return None;
+        }
+        rule.by_month = vec![month as u8];
+    }
     if let Some(range) = recurrence.get("range") {
         match range.get("type").and_then(Json::as_str) {
             Some("numbered") => {
@@ -718,9 +808,110 @@ fn map_recurrence(recurrence: &Json) -> Option<RecurrenceRule> {
     Some(rule)
 }
 
+/// Graph `recurrence` object for a local rule, when the
+/// shape is one Graph patterns can carry exactly (the
+/// inverse of `map_recurrence`). `None` for shapes Graph
+/// cannot express; those are omitted rather than
+/// approximated, and the create/update caller must not
+/// claim the series was written whole.
+fn graph_recurrence_json(event: &Event) -> Option<String> {
+    let rule = event.recurrence.as_ref()?;
+    if !rule.by_year_day.is_empty()
+        || !rule.by_week_no.is_empty()
+        || !rule.by_set_pos.is_empty()
+        || !rule.by_hour.is_empty()
+        || !rule.by_minute.is_empty()
+        || !rule.by_second.is_empty()
+        || rule.by_month_day.len() > 1
+        || rule.by_month_day.first().is_some_and(|d| *d < 1)
+        || rule.by_month.len() > 1
+    {
+        return None;
+    }
+    let ordinals: Vec<Option<i8>> = rule.by_weekday.iter().map(|w| w.ordinal).collect();
+    let relative = ordinals.first().copied().flatten();
+    if ordinals.iter().any(|o| *o != relative) {
+        return None;
+    }
+    let pattern_type = match (rule.freq, relative) {
+        (Frequency::Daily, None) => "daily",
+        (Frequency::Weekly, None) => "weekly",
+        (Frequency::Monthly, None) => "absoluteMonthly",
+        (Frequency::Monthly, Some(_)) => "relativeMonthly",
+        (Frequency::Yearly, None) => "absoluteYearly",
+        (Frequency::Yearly, Some(_)) => "relativeYearly",
+        _ => return None,
+    };
+    if relative.is_some() && rule.by_weekday.is_empty() {
+        return None;
+    }
+    let day_name = |d: Weekday| match d {
+        Weekday::Mon => "monday",
+        Weekday::Tue => "tuesday",
+        Weekday::Wed => "wednesday",
+        Weekday::Thu => "thursday",
+        Weekday::Fri => "friday",
+        Weekday::Sat => "saturday",
+        Weekday::Sun => "sunday",
+    };
+    let mut pattern = format!(
+        "{{\"type\":\"{pattern_type}\",\"interval\":{}",
+        rule.interval.max(1)
+    );
+    if !rule.by_weekday.is_empty() {
+        let days: Vec<String> = rule
+            .by_weekday
+            .iter()
+            .map(|w| format!("\"{}\"", day_name(w.weekday)))
+            .collect();
+        pattern += &format!(",\"daysOfWeek\":[{}]", days.join(","));
+    }
+    if let Some(index) = relative {
+        let index = match index {
+            1 => "first",
+            2 => "second",
+            3 => "third",
+            4 => "fourth",
+            -1 => "last",
+            _ => return None,
+        };
+        pattern += &format!(",\"index\":\"{index}\"");
+    }
+    if let Some(day) = rule.by_month_day.first() {
+        pattern += &format!(",\"dayOfMonth\":{day}");
+    }
+    if let Some(month) = rule.by_month.first() {
+        pattern += &format!(",\"month\":{month}");
+    }
+    if let Some(first) = rule.week_start {
+        pattern += &format!(",\"firstDayOfWeek\":\"{}\"", day_name(first));
+    }
+    pattern.push('}');
+    let start_date = format!(
+        "{:04}-{:02}-{:02}",
+        event.start.date.year, event.start.date.month, event.start.date.day
+    );
+    let range = if let Some(count) = rule.count {
+        format!(
+            "{{\"type\":\"numbered\",\"startDate\":\"{start_date}\",\"numberOfOccurrences\":{count}}}"
+        )
+    } else if let Some(until) = rule.until {
+        format!(
+            "{{\"type\":\"endDate\",\"startDate\":\"{start_date}\",\"endDate\":\"{:04}-{:02}-{:02}\"}}",
+            until.date.year, until.date.month, until.date.day
+        )
+    } else {
+        format!("{{\"type\":\"noEnd\",\"startDate\":\"{start_date}\"}}")
+    };
+    Some(format!(
+        ",\"recurrence\":{{\"pattern\":{pattern},\"range\":{range}}}"
+    ))
+}
+
 /// Serialize a local event as a Graph event JSON body
-/// (create/update). Recurrence is written only for the
-/// mapped shapes; the caller surfaces that limit.
+/// (create/update). Recurrence is written for the mapped
+/// shapes (`graph_recurrence_json`); unmappable rules are
+/// omitted, never approximated.
 pub fn local_event_to_graph_json(event: &Event) -> String {
     let zone = if event.timezone.id.contains('/') {
         event.timezone.id.clone()
@@ -747,7 +938,7 @@ pub fn local_event_to_graph_json(event: &Event) -> String {
          \"start\":{{\"dateTime\":\"{}\",\"timeZone\":\"{}\"}},\
          \"end\":{{\"dateTime\":\"{}\",\"timeZone\":\"{}\"}},\
          \"isAllDay\":{},\"location\":{{\"displayName\":\"{}\"}},\
-         \"attendees\":[{}],\"categories\":[{}],\"showAs\":\"{}\"}}",
+         \"attendees\":[{}],\"categories\":[{}],\"showAs\":\"{}\"{}}}",
         json_escape(&event.title),
         json_escape(&event.description),
         format_graph_datetime(event.start),
@@ -759,6 +950,7 @@ pub fn local_event_to_graph_json(event: &Event) -> String {
         attendees.join(","),
         categories.join(","),
         if event.busy { "busy" } else { "free" },
+        graph_recurrence_json(event).unwrap_or_default(),
     )
 }
 
@@ -884,6 +1076,12 @@ fn fetch_graph_pages(
         {
             for item in items {
                 if item.get("@removed").is_some() {
+                    if fetch.removed_graph_ids.len() >= MAX_GRAPH_REMOVED {
+                        fetch
+                            .warnings
+                            .push("Graph tombstone cap reached; window import is partial".into());
+                        return Ok(fetch);
+                    }
                     if let Some(id) = item.get("id").and_then(Json::as_str) {
                         fetch.removed_graph_ids.push(id.to_string());
                     }
@@ -1852,6 +2050,35 @@ mod tests {
                 .as_str(),
             Some("2026-12-19T15:00:00")
         );
+    }
+
+    #[test]
+    fn invalid_wall_time_refused_and_pattern_fields_mapped() {
+        let bad = parse_json(
+            r#"{"id":"x","subject":"s","start":{"dateTime":"2026-12-19T99:99:99","timeZone":"UTC"},"end":{"dateTime":"2026-12-19T16:00:00","timeZone":"UTC"}}"#,
+        )
+        .unwrap();
+        let mut warnings = Vec::new();
+        assert!(graph_event_to_local(&bad, "personal", &mut warnings).is_none());
+
+        let item = parse_json(
+            r#"{"id":"y","subject":"s","start":{"dateTime":"2026-12-21T09:00:00","timeZone":"UTC"},"end":{"dateTime":"2026-12-21T16:00:00","timeZone":"America/New_York"},"recurrence":{"pattern":{"type":"weekly","interval":1,"daysOfWeek":["monday","wednesday"],"firstDayOfWeek":"sunday"},"range":{"type":"noEnd"}}}"#,
+        )
+        .unwrap();
+        let mut warnings = Vec::new();
+        let event = graph_event_to_local(&item, "personal", &mut warnings).unwrap();
+        // 16:00 New York (EST, UTC-5) is 21:00 UTC, not 16:00.
+        assert_eq!(event.end.time.hour, 21);
+        let rule = event.recurrence.as_ref().unwrap();
+        assert_eq!(rule.by_weekday.len(), 2);
+        assert_eq!(rule.week_start, Some(Weekday::Sun));
+        // Recurrence is written back, not silently dropped.
+        let body = local_event_to_graph_json(&event);
+        assert!(
+            body.contains("\"daysOfWeek\":[\"monday\",\"wednesday\"]"),
+            "{body}"
+        );
+        assert!(body.contains("\"type\":\"weekly\""), "{body}");
     }
 
     #[test]

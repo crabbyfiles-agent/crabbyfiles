@@ -56,7 +56,7 @@ use crate::model::{
 };
 use crate::persist::{
     has_multiple_links, import_into_indexed, open_regular, safe_attachment_rel, ImportIndexes,
-    ImportedAttachment, ImportedNote,
+    ImportedAttachment, ImportedNote, MAX_ATTACHMENTS_TOTAL, MAX_NOTES,
 };
 
 /// Largest ENEX document accepted in one parse.
@@ -1475,8 +1475,12 @@ pub fn parse_enex(text: &str) -> Result<EnexImport, EnexError> {
         }
         let title = trunc_bytes(raw_title, MAX_TITLE_BYTES);
         let title_warn = warn_snippet(&title);
+        // Cap before collecting: millions of <tag> elements
+        // built every String before truncation. One sentinel
+        // past the cap keeps the warning below accurate.
         let mut tags: Vec<String> = note
             .child_elems("tag")
+            .take(MAX_TAGS_PER_NOTE + 1)
             .map(|n| normalize_tag(&n.text()))
             .filter(|t| !t.is_empty())
             .collect();
@@ -1764,6 +1768,30 @@ pub fn import_enex_to_dir(
     now: i64,
 ) -> Result<EnexImportReport, EnexError> {
     let parsed = parse_enex(text)?;
+    // Aggregate store-fit preflight before writing any
+    // file: per-note resource caps compose past the store
+    // attachment cap (10k notes x 256 empty resources),
+    // which used to write ~400k files and only fail at
+    // save time.
+    let existing_attachments: usize = store
+        .notes
+        .iter()
+        .map(|n| n.attachments.len())
+        .sum::<usize>()
+        + store
+            .revisions
+            .iter()
+            .map(|r| r.attachments.len())
+            .sum::<usize>();
+    let incoming_resources: usize = parsed.notes.iter().map(|n| n.resources.len()).sum();
+    if store.notes.len() + parsed.notes.len() > MAX_NOTES
+        || existing_attachments + incoming_resources > MAX_ATTACHMENTS_TOTAL
+    {
+        return Err(EnexError::TooLarge(format!(
+            "import of {} notes / {incoming_resources} resources would exceed store caps; nothing imported",
+            parsed.notes.len()
+        )));
+    }
     std::fs::create_dir_all(attachment_dir)
         .map_err(|e| EnexError::Io(format!("create {}: {e}", attachment_dir.display())))?;
     let mut taken = FileNameDeduper::from_taken(taken_attachment_names(

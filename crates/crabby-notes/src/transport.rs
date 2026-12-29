@@ -34,7 +34,10 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::model::{Attachment, Note, Store};
-use crate::persist::{place_attachment_dest, read_attachment_source, safe_attachment_rel};
+use crate::persist::{
+    place_attachment_dest, read_attachment_source, safe_attachment_rel, MAX_ATTACHMENTS_TOTAL,
+    MAX_NOTEBOOKS, MAX_NOTES,
+};
 use crate::sync::{
     apply_merge_plan, build_manifest, mint_sync_id, note_content_hash, parse_manifest, plan_merge,
     serialize_manifest, valid_device_id, valid_sync_id, ApplyReport, MergeAction, SyncError,
@@ -197,7 +200,7 @@ pub fn parse_state(text: &str) -> Result<SyncState> {
             }
             continue;
         }
-        let parts: Vec<&str> = line.split('\t').collect();
+        let parts: Vec<&str> = line.splitn(4, '\t').collect();
         match parts.as_slice() {
             ["device", id] => {
                 if !state.device_id.is_empty() {
@@ -446,7 +449,9 @@ pub fn parse_blob(text: &str) -> Result<(Note, Option<String>)> {
         }
     };
     for line in lines {
-        let parts: Vec<&str> = line.split('\t').collect();
+        // Blob records carry at most 6 fields; sentinel cap
+        // against tab-flood lines (see persist).
+        let parts: Vec<&str> = line.splitn(7, '\t').collect();
         match parts.as_slice() {
             ["title", v] => {
                 if seen_title {
@@ -763,6 +768,42 @@ pub fn sync_with_folder(
                     remote_notes.insert(sync_id.clone(), note);
                 }
             }
+        }
+    }
+    // Projected store-fit preflight: a remote folder can
+    // carry 100k notes in 100k distinct notebooks (or
+    // millions of attachment records) inside the byte
+    // caps; applying first and failing at save left an
+    // unsavable store with the manifest already published.
+    {
+        let existing_notebooks: HashSet<String> = store
+            .notebooks
+            .iter()
+            .map(|n| n.name.to_ascii_lowercase())
+            .collect();
+        let new_notebooks: HashSet<String> = remote_notebooks
+            .values()
+            .map(|n| n.to_ascii_lowercase())
+            .filter(|n| !existing_notebooks.contains(n))
+            .collect();
+        let existing_attachments: usize = store
+            .notes
+            .iter()
+            .map(|n| n.attachments.len())
+            .sum::<usize>()
+            + store
+                .revisions
+                .iter()
+                .map(|r| r.attachments.len())
+                .sum::<usize>();
+        let incoming_attachments: usize = remote_notes.values().map(|n| n.attachments.len()).sum();
+        if store.notebooks.len() + new_notebooks.len() > MAX_NOTEBOOKS
+            || store.notes.len() + remote_notes.len() > MAX_NOTES
+            || existing_attachments + incoming_attachments > MAX_ATTACHMENTS_TOTAL
+        {
+            return Err(err(
+                "sync would exceed store caps (notebooks/notes/attachments); refusing before applying anything",
+            ));
         }
     }
     let apply = apply_merge_plan(

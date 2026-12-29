@@ -330,9 +330,48 @@ pub(crate) fn scrub(text: &str, secret: Option<&Secret>) -> String {
             if b64.len() >= 4 {
                 out = out.replace(&b64, "<redacted>");
             }
+            out = redact_base64_carrying(&out, s.0.as_bytes());
         }
     }
     out.chars().take(300).collect()
+}
+
+/// Redact any base64 token in `text` whose decoding contains
+/// `secret` as a substring. SASL initial responses are
+/// composite (`base64("\\0user\\0password")`,
+/// `base64("user=..\\x01auth=Bearer <token>\\x01\\x01")`), so
+/// neither the raw secret nor `base64(secret)` appears in a
+/// server echo of one; decoding candidate tokens is the only
+/// way to catch the echo without knowing the username.
+fn redact_base64_carrying(text: &str, secret: &[u8]) -> String {
+    fn is_b64(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if is_b64(bytes[i]) {
+            let start = i;
+            while i < bytes.len() && is_b64(bytes[i]) {
+                i += 1;
+            }
+            let token = &text[start..i];
+            // Only tokens long enough to carry the secret
+            // are worth decoding; the text is error-sized.
+            let carries = token.len() >= 8
+                && crate::base64_decode(token)
+                    .is_some_and(|decoded| decoded.windows(secret.len()).any(|w| w == secret));
+            out.push_str(if carries { "<redacted>" } else { token });
+        } else {
+            // Copy one char (UTF-8 safe: token bytes are
+            // ASCII, everything else passes through whole).
+            let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
+            out.push_str(&text[i..i + ch_len]);
+            i += ch_len;
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------- errors / state
@@ -1826,12 +1865,25 @@ impl<T: Transport> ImapClient<T> {
         // but attach by name afterwards so ordering (and a
         // STATUS for a folder the LIST omitted) cannot
         // misattribute counts.
+        // Index by name first (first folder wins, as the
+        // linear find did): a hostile LIST-STATUS reply
+        // with 50k folders + 50k statuses was quadratic.
+        let mut by_name: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::with_capacity(out.len());
+        for (i, folder) in out.iter().enumerate() {
+            by_name.entry(folder.name.clone()).or_insert(i);
+            if folder.name.eq_ignore_ascii_case("INBOX") {
+                by_name.entry("INBOX".to_string()).or_insert(i);
+            }
+        }
         for (name, status) in statuses {
-            if let Some(folder) = out.iter_mut().find(|f| {
-                f.name == name
-                    || (name.eq_ignore_ascii_case("INBOX") && f.name.eq_ignore_ascii_case("INBOX"))
-            }) {
-                folder.status = Some(status);
+            let key = if name.eq_ignore_ascii_case("INBOX") {
+                "INBOX"
+            } else {
+                name.as_str()
+            };
+            if let Some(&i) = by_name.get(key) {
+                out[i].status = Some(status);
             }
         }
         Ok(out)
@@ -5061,9 +5113,17 @@ fn folder_kind(name: &str, attributes: &[String]) -> FolderKind {
 /// of the same exact name and its kind recomputed; a special
 /// folder the plain listing omitted is appended.
 fn merge_special_use(folders: &mut Vec<RemoteFolder>, special: Vec<RemoteFolder>) {
+    // Name index (first wins, as the linear find did):
+    // two 100k-folder listings merged quadratically.
+    let mut by_name: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::with_capacity(folders.len());
+    for (i, folder) in folders.iter().enumerate() {
+        by_name.entry(folder.name.clone()).or_insert(i);
+    }
     for sp in special {
-        match folders.iter_mut().find(|f| f.name == sp.name) {
-            Some(existing) => {
+        match by_name.get(&sp.name).copied() {
+            Some(idx) => {
+                let existing = &mut folders[idx];
                 for attr in sp.attributes {
                     if !existing
                         .attributes
@@ -5078,7 +5138,10 @@ fn merge_special_use(folders: &mut Vec<RemoteFolder>, special: Vec<RemoteFolder>
                     existing.status = sp.status;
                 }
             }
-            None => folders.push(sp),
+            None => {
+                by_name.insert(sp.name.clone(), folders.len());
+                folders.push(sp);
+            }
         }
     }
 }
@@ -10996,6 +11059,24 @@ mod tests {
             "error leaked secret: {err}"
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn scrub_redacts_composite_sasl_base64_echo() {
+        // A server echoing the SASL initial response back:
+        // neither the raw secret nor base64(secret) appears
+        // in base64("\0user\0password") or the XOAUTH2 form.
+        let secret = Secret::new("hunter2-secret");
+        let plain = crate::base64_encode(b"\0maya\0hunter2-secret");
+        let xoauth = crate::base64_encode(b"user=maya\x01auth=Bearer hunter2-secret\x01\x01");
+        for echo in [plain, xoauth] {
+            let out = scrub(&format!("NO {echo} refused"), Some(&secret));
+            assert!(!out.contains("hunter2"), "{out}");
+            assert!(out.contains("<redacted>"), "{out}");
+        }
+        // Ordinary base64-looking words survive.
+        let out = scrub("NO mailbox unavailable", Some(&secret));
+        assert_eq!(out, "NO mailbox unavailable");
     }
 
     #[test]

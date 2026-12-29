@@ -1028,7 +1028,11 @@ impl ThreadParser<'_> {
                     break;
                 }
                 Some(b'(') => {
-                    branches.push(self.member(depth + 1)?);
+                    // Branches hang off the last chain number,
+                    // so their depth includes the whole chain:
+                    // a flat (1 1 1 ...) chain is deep even
+                    // though its parenthesis nesting is 1.
+                    branches.push(self.member(depth + chain.len() + 1)?);
                 }
                 Some(b) if b.is_ascii_digit() => {
                     if !branches.is_empty() {
@@ -1041,6 +1045,9 @@ impl ThreadParser<'_> {
                     let token = std::str::from_utf8(&self.bytes[start..self.pos])
                         .map_err(|_| MailError::Protocol("bad THREAD number".into()))?;
                     chain.push(parse_number(token, "THREAD id", false)?);
+                    if depth + chain.len() > MAX_IMAP_THREAD_DEPTH {
+                        return proto("THREAD reply nested too deeply");
+                    }
                     self.nodes += 1;
                     if self.nodes > MAX_THREAD_NODES {
                         return proto("too many nodes in THREAD reply");
@@ -1482,6 +1489,24 @@ mod tests {
                 bytes[i] = original;
             }
         }
+    }
+
+    #[test]
+    fn thread_number_chain_depth_capped() {
+        // A flat chain folds into a deep tree: parenthesis
+        // depth is 1, tree depth is the chain length. The
+        // derived Clone/Debug/PartialEq recurse, so the
+        // parser cap must count the chain.
+        let chain = |n: usize| {
+            let nums: Vec<String> = (1..=n).map(|i| i.to_string()).collect();
+            format!("* THREAD ({})", nums.join(" "))
+        };
+        assert!(parse_thread_line(&chain(10)).unwrap().is_some());
+        assert!(parse_thread_line(&chain(30_000)).is_err());
+        // Branches under a long chain count it too.
+        let nums: Vec<String> = (1..=60).map(|i| i.to_string()).collect();
+        let deep_branch = format!("* THREAD ({} (61 (62 (63 (64 (65))))))", nums.join(" "));
+        assert!(parse_thread_line(&deep_branch).is_err());
     }
 
     #[test]

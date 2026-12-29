@@ -199,7 +199,7 @@ impl ReminderLedger {
                 return Err("reminder-ledger line too long".into());
             }
             if let Some(rest) = line.strip_prefix("fired\t") {
-                let f: Vec<&str> = rest.split('\t').collect();
+                let f: Vec<&str> = rest.splitn(5, '\t').collect();
                 if f.len() != 4 {
                     return Err(format!("malformed fired line {line:?}"));
                 }

@@ -1224,6 +1224,14 @@ pub fn event_from_jscalendar(j: &JVal, calendar_id: &str) -> JsCalResult<(Event,
             if secs < 0 {
                 return Err(JsCalError::Malformed("event duration is negative".into()));
             }
+            // Same magnitude cap as the ICS duration parser:
+            // P100000000000D imported an end in year
+            // 273,792,727 that no exporter could round-trip.
+            if secs > crate::ics::MAX_ICS_DURATION_SECONDS {
+                return Err(JsCalError::Malformed(
+                    "event duration exceeds the 100-year cap".into(),
+                ));
+            }
             Some(secs)
         }
         None => None,
@@ -1927,6 +1935,16 @@ mod tests {
         assert_eq!(format_duration(90_000), "P1DT1H");
         assert_eq!(format_duration(-900), "-PT15M");
         assert_eq!(format_duration(0), "PT0S");
+    }
+
+    #[test]
+    fn event_duration_magnitude_capped() {
+        let doc = r#"{"@type":"Event","uid":"u1","title":"t","start":"2026-12-18T09:00:00","duration":"P100000000000D"}"#;
+        let value = parse_json(doc).unwrap();
+        assert!(event_from_jscalendar(&value, "cal1").is_err());
+        let doc = r#"{"@type":"Event","uid":"u1","title":"t","start":"2026-12-18T09:00:00","duration":"P30D"}"#;
+        let value = parse_json(doc).unwrap();
+        assert!(event_from_jscalendar(&value, "cal1").is_ok());
     }
 
     #[test]

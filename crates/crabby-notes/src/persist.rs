@@ -60,15 +60,15 @@ fn fmt_err(msg: impl Into<String>) -> StoreError {
 // a named error / reported miss, never a partial silent apply.
 pub const MAX_STORE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_STORE_RECORDS: usize = 2_000_000;
-const MAX_NOTEBOOKS: usize = 10_000;
-const MAX_NOTES: usize = 200_000;
+pub(crate) const MAX_NOTEBOOKS: usize = 10_000;
+pub(crate) const MAX_NOTES: usize = 200_000;
 const MAX_REVISIONS: usize = 500_000;
-const MAX_ATTACHMENTS_TOTAL: usize = 200_000;
+pub(crate) const MAX_ATTACHMENTS_TOTAL: usize = 200_000;
 pub(crate) const MAX_ATTACHMENTS_PER_NOTE: usize = 1_000;
 pub(crate) const MAX_TAGS_PER_RECORD: usize = 256;
 pub(crate) const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const MAX_SHORT_FIELD_BYTES: usize = 4_096;
-const MAX_ATTACHMENT_SIZE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+pub(crate) const MAX_ATTACHMENT_SIZE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_IMPORT_FILES: usize = 10_000;
 const MAX_IMPORT_DIR_ENTRIES: usize = 50_000;
 const MAX_IMPORT_MD_BYTES: u64 = 16 * 1024 * 1024;
@@ -87,11 +87,11 @@ fn check_len(what: &str, value: &str, max: usize) -> Result<()> {
     Ok(())
 }
 
-fn valid_sha256_hex(s: &str) -> bool {
+pub(crate) fn valid_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn valid_mime(s: &str) -> bool {
+pub(crate) fn valid_mime(s: &str) -> bool {
     s.len() <= 128
         && s.split_once('/').is_some_and(|(a, b)| {
             !a.is_empty()
@@ -106,7 +106,7 @@ fn valid_mime(s: &str) -> bool {
 /// every platform: no absolute/drive paths, no `..` component
 /// under either separator, no controls. (The copy helpers also
 /// symlink-check each component on disk.)
-fn valid_recorded_rel_path(path: &str) -> bool {
+pub(crate) fn valid_recorded_rel_path(path: &str) -> bool {
     if path.is_empty() || path.len() > MAX_SHORT_FIELD_BYTES {
         return false;
     }
@@ -124,7 +124,7 @@ fn valid_recorded_rel_path(path: &str) -> bool {
         .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
-fn valid_file_name(name: &str) -> bool {
+pub(crate) fn valid_file_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_SHORT_FIELD_BYTES
         && name != "."
@@ -491,7 +491,11 @@ pub fn deserialize_store(text: &str) -> Result<Store> {
                 "store exceeds {MAX_STORE_RECORDS} records"
             )));
         }
-        let fields: Vec<&str> = line.split('\t').collect();
+        // splitn with a sentinel field: collecting every
+        // tab-separated field first turned one 128 MiB line
+        // of tabs into a ~2 GiB Vec before arity was checked.
+        // No record carries more than 10 fields.
+        let fields: Vec<&str> = line.splitn(11, '\t').collect();
         let at = |msg: String| fmt_err(format!("line {}: {msg}", lineno + 2));
         let claim_id = |id: Id, seen: &mut HashSet<Id>| -> Result<()> {
             if id == 0 || id > u64::MAX - 1_000_000 || !seen.insert(id) {
@@ -1273,6 +1277,10 @@ fn yaml_unquote(s: &str) -> String {
 /// contain commas/brackets). Backslash escapes inside quotes are
 /// kept verbatim for `yaml_unquote`.
 fn split_flow_items(inner: &str) -> Vec<String> {
+    // Cap items as they are produced: a front-matter line
+    // of millions of `a,a,a,...` built every tag String
+    // before the 256-tag truncation ran. One sentinel past
+    // the cap keeps truncation detectable by callers.
     let mut items = Vec::new();
     let mut cur = String::new();
     let mut in_quotes = false;
@@ -1289,7 +1297,12 @@ fn split_flow_items(inner: &str) -> Vec<String> {
                 in_quotes = !in_quotes;
                 cur.push(ch);
             }
-            ',' if !in_quotes => items.push(std::mem::take(&mut cur)),
+            ',' if !in_quotes => {
+                items.push(std::mem::take(&mut cur));
+                if items.len() > MAX_TAGS_PER_RECORD {
+                    return items;
+                }
+            }
             c => cur.push(c),
         }
     }
@@ -1996,6 +2009,13 @@ fn copy_attachment_export(root: &Path, dir: &Path, rel: &Path) -> bool {
     let Ok(mut src) = open_regular(&src_path, false) else {
         return false;
     };
+    // A hardlink inside the store pointing outside it is
+    // not a symlink and component checks cannot see it;
+    // refuse multi-link sources (same invariant as ENEX
+    // export).
+    if has_multiple_links(&src) {
+        return false;
+    }
     // Create destination parents as real directories only.
     if std::fs::create_dir_all(dir).is_err() {
         return false;
@@ -2106,15 +2126,22 @@ fn export_notes_with_attachments<'a>(
             // cannot copy unbounded attachment bytes; over-budget
             // files are reported missing, never silently dropped.
             attachment_count += 1;
+            // Budget by actual bytes, not the recorded size:
+            // records claiming 0 for 256 MiB files composed
+            // into an unbounded export.
+            let actual_bytes = std::fs::symlink_metadata(root.join(&rel))
+                .map(|m| m.len())
+                .unwrap_or(att.size_bytes);
+            let budget_bytes = att.size_bytes.max(actual_bytes);
             if attachment_count > MAX_EXPORT_ATTACHMENTS_TOTAL
-                || att.size_bytes > MAX_EXPORT_ATTACHMENT_BYTES
-                || attachment_total_bytes.saturating_add(att.size_bytes)
+                || budget_bytes > MAX_EXPORT_ATTACHMENT_BYTES
+                || attachment_total_bytes.saturating_add(budget_bytes)
                     > MAX_EXPORT_ATTACHMENT_TOTAL_BYTES
             {
                 report.attachments_missing.push(att.relative_path.clone());
                 continue;
             }
-            attachment_total_bytes = attachment_total_bytes.saturating_add(att.size_bytes);
+            attachment_total_bytes = attachment_total_bytes.saturating_add(budget_bytes);
             let dest = dir.join(&rel);
             let copied_ok = copy_attachment_export(root, dir, &rel);
             if copied_ok {
@@ -2415,6 +2442,9 @@ pub(crate) fn read_attachment_source(root: &Path, rel: &Path, size: u64) -> Opti
         }
     }
     let file = open_regular(&cur, false).ok()?;
+    if has_multiple_links(&file) {
+        return None;
+    }
     let mut buf = Vec::new();
     file.take(size.saturating_add(1))
         .read_to_end(&mut buf)

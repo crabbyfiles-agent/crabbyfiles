@@ -206,6 +206,25 @@ fn note_content_hash_titled(note: &Note, title: &str, notebook_name: Option<&str
         .collect();
     atts.sort_unstable();
     field(atts.join("\u{1f}").as_bytes());
+    // Hashless (legacy) attachments enter by metadata:
+    // they were invisible to change detection, so adding
+    // one never propagated. Only hashless records add a
+    // field, so notes without them keep their old hash.
+    let mut hashless: Vec<String> = note
+        .attachments
+        .iter()
+        .filter(|a| a.sha256_hex.is_none())
+        .map(|a| {
+            format!(
+                "hashless-att:{}:{}:{}:{}",
+                a.file_name, a.mime, a.size_bytes, a.relative_path
+            )
+        })
+        .collect();
+    if !hashless.is_empty() {
+        hashless.sort();
+        field(hashless.join("\u{1f}").as_bytes());
+    }
     sha256(&buf).iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -425,7 +444,9 @@ pub fn parse_manifest(text: &str) -> Result<SyncManifest> {
         if line.is_empty() {
             continue;
         }
-        let fields: Vec<&str> = line.split('\t').collect();
+        // Sentinel-capped split (see persist): a tab-flood
+        // line must not materialise a field per tab.
+        let fields: Vec<&str> = line.splitn(8, '\t').collect();
         match fields.first().copied() {
             Some("device") if fields.len() == 3 => {
                 if seen_device {
