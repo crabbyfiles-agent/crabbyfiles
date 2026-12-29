@@ -194,9 +194,18 @@ impl Attendee {
             if sanitize_addr(&self.address).is_none() {
                 return None;
             }
-        } else if self.address.chars().take(MAX_TEXT + 1).count() > MAX_TEXT {
-            // Name-only identity: CN truncation would merge
-            // distinct long names sharing a prefix.
+        } else if self.address.chars().take(MAX_TEXT + 1).count() > MAX_TEXT
+            || self
+                .display_name
+                .as_deref()
+                .is_some_and(|name| name.chars().take(MAX_TEXT + 1).count() > MAX_TEXT)
+        {
+            // Name-only identity: parse recovers the person
+            // from CN (the display name when present, else
+            // the address), so CN truncation would merge
+            // distinct long names sharing a prefix. Refuse
+            // whole; for an email attendee CN is display
+            // only and truncation stays.
             return None;
         }
         let mut line = String::from("ATTENDEE");
@@ -1062,6 +1071,37 @@ mod tests {
         );
         let line = Attendee::new(exact.clone()).to_ics_line().unwrap();
         assert_eq!(parse_attendee_line(&line).unwrap().address, exact);
+        // Name-only identity lives in CN: an over-long
+        // display name must refuse whole, not truncate
+        // into a merged identity, whether the bare
+        // addresses differ or match.
+        for address in ["alice", "bob"] {
+            let mut a = Attendee::new(address);
+            a.display_name = Some(format!("{}A", "x".repeat(600)));
+            let mut b = Attendee::new(address);
+            b.display_name = Some(format!("{}B", "x".repeat(600)));
+            assert!(a.to_ics_line().is_none() && b.to_ics_line().is_none());
+        }
+        // Exactly at the cap, a name-only CN writes and
+        // round-trips as the recovered identity; one past
+        // refuses. An email attendee's over-long CN is
+        // display-only and still writes (truncated).
+        let mut named = Attendee::new("alice");
+        named.display_name = Some("n".repeat(MAX_TEXT));
+        let line = named.to_ics_line().unwrap();
+        assert_eq!(
+            parse_attendee_line(&line).unwrap().address,
+            "n".repeat(MAX_TEXT)
+        );
+        named.display_name = Some("n".repeat(MAX_TEXT + 1));
+        assert!(named.to_ics_line().is_none());
+        let mut emailed = Attendee::new("alice@example.com");
+        emailed.display_name = Some("n".repeat(MAX_TEXT + 100));
+        let line = emailed.to_ics_line().unwrap();
+        assert_eq!(
+            parse_attendee_line(&line).unwrap().address,
+            "alice@example.com"
+        );
         // Over-long delegate is dropped, attendee kept.
         let mut attendee = Attendee::new("me@example.com");
         attendee.delegated_to = Some(format!("{}@example.com", "d".repeat(600)));

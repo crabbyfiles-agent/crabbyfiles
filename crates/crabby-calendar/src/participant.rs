@@ -381,12 +381,19 @@ const MODELLED_PROPERTIES: [&str; 19] = [
 ];
 
 /// An `extra` line is emitted raw, so it must be exactly one
-/// unknown property line: no CR/LF/control characters (line
-/// injection), no leading whitespace (continuation), a
+/// unknown property line: no CR/LF/control characters other
+/// than tab (line injection), no leading whitespace
+/// (continuation), a
 /// `NAME[;PARAMS]:value` shape with a token name, and not a
 /// modelled or structural name in any case.
 fn valid_extra_line(extra: &str) -> bool {
-    if extra.is_empty() || extra.starts_with([' ', '\t']) || extra.chars().any(|c| c.is_control()) {
+    // Tab is allowed inside the line, as parse allows it;
+    // a leading tab is a continuation and CR/LF/other
+    // controls would inject or break the component.
+    if extra.is_empty()
+        || extra.starts_with([' ', '\t'])
+        || extra.chars().any(|c| c.is_control() && c != '\t')
+    {
         return false;
     }
     let Some((name_params, _value)) = extra.split_once(':') else {
@@ -455,12 +462,16 @@ pub fn write_participant(p: &Participant) -> ParticipantResult<String> {
     // Modelled values are escaped, but a raw control
     // character (or one inside a preserved participant
     // type) would emit a line parse refuses; refuse here.
+    // CR is refused too: escape_text would drop it, so
+    // "p-1\rX" and "p-1X" would merge into one identity.
+    // Tab and LF survive (tab raw, LF escaped), as parse
+    // accepts both, so they round-trip.
     let type_text = p.participant_type.as_ref().map(|t| t.as_str());
     if type_text.is_some_and(|t| t.chars().any(|c| c.is_control() || matches!(c, ':' | ';')))
         || fields.into_iter().any(|(_, value)| {
             value.is_some_and(|v| {
                 v.chars()
-                    .any(|c| c.is_control() && !matches!(c, '\n' | '\r'))
+                    .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
             })
         })
     {
@@ -808,12 +819,49 @@ mod tests {
         );
         let p = Participant {
             participant_type: Some(ParticipantType::Other("X\r\nUID:p-2".into())),
-            ..base
+            ..base.clone()
         };
         assert_eq!(
             write_participant(&p),
             Err(ParticipantError::ControlCharacter)
         );
+        // CR in a modelled field is refused, not dropped:
+        // "p-1\rX" must not serialize byte-identical to
+        // "p-1X" (silent identity merge), in uid or name.
+        for p in [
+            Participant {
+                uid: "p-1\rX".into(),
+                ..base.clone()
+            },
+            Participant {
+                name: Some("Ada\rL".into()),
+                ..base.clone()
+            },
+        ] {
+            assert_eq!(
+                write_participant(&p),
+                Err(ParticipantError::ControlCharacter)
+            );
+        }
+        // Tab is accepted by parse, so write keeps it and
+        // it round-trips, in modelled fields and in an
+        // extra value alike.
+        let p = Participant {
+            name: Some("Ada\tL".into()),
+            extra: vec!["X-NOTE:one\ttwo".into()],
+            ..base
+        };
+        let written = write_participant(&p).unwrap();
+        let back = parse_participants(&written).unwrap();
+        assert_eq!(back[0].name.as_deref(), Some("Ada\tL"));
+        assert_eq!(back[0].extra, p.extra);
+        // Parse-then-write with a tab also round-trips.
+        let parsed = parse_participants(
+            "BEGIN:PARTICIPANT\r\nUID:p-1\r\nNAME:Ada\tL\r\nEND:PARTICIPANT\r\n",
+        )
+        .unwrap();
+        let rewritten = write_participant(&parsed[0]).unwrap();
+        assert_eq!(parse_participants(&rewritten).unwrap(), parsed);
     }
 
     #[test]

@@ -25,9 +25,13 @@ AI-assisted. No new dependencies; CI off.
   attendee addresses are refused and over-long delegates
   dropped instead of truncated into a different identity,
   on write as well as parse (`Attendee::to_ics_line` is
-  fallible; over-long organizers are omitted); PARTICIPANT
+  fallible; over-long organizers are omitted; a name-only
+  attendee whose CN identity exceeds the cap is likewise
+  refused whole); PARTICIPANT
   `extra` lines are validated on write so they cannot
-  inject lines/components or overwrite modelled fields;
+  inject lines/components or overwrite modelled fields,
+  modelled-field CR is refused rather than dropped into a
+  merged identity, and tab round-trips as parse accepts it;
   import apply reports truncation and counts excess items
   as skipped.
 - Regression tests pin each hostile input above.
