@@ -1078,18 +1078,60 @@ fn expand_template(template: &str, exp: &Expansion, rename: bool) -> String {
     out
 }
 
-/// `stem (n).ext` for the smallest n >= `first` whose key is
-/// free. `taken` only grows during collision resolution, so
-/// callers pass a per-(parent, name) hint and the smallest
-/// free suffix is monotonic -- restarting at 1 for every move
-/// sharing a taken name was quadratic in the batch. The stem
-/// (and a pathological extension) is shortened on a char
-/// boundary so the candidate always fits the 255-byte
-/// component limit: a 255-byte name colliding under
-/// rename-suffix used to probe 100k invalid candidates and
-/// land on an invalid `(overflow)` name instead of a valid
-/// truncated one.
-fn suffixed_name(name: &str, parent: &Path, taken: &HashSet<String>, first: u64) -> (String, u64) {
+/// Fitted `(stem, extension)` for a rename-suffix candidate
+/// whose counter ` (n)` is `counter_len` bytes: the extension
+/// (and then the stem) is shortened on a char boundary so the
+/// candidate always fits the 255-byte component limit, never
+/// leaving a trailing dot/space Windows would strip, a leading
+/// space name validation rejects, or an empty stem. The fit
+/// depends only on the counter's digit width, which is what
+/// makes the family key below well-defined per width.
+fn fitted_suffix_parts(stem: &str, ext: &str, counter_len: usize) -> (String, String) {
+    let ext_budget = 255usize.saturating_sub(counter_len + 1);
+    let mut ext_fit = ext;
+    while ext_fit.len() > ext_budget {
+        ext_fit = &ext_fit[..ext_fit.len() - 1];
+        while !ext_fit.is_empty() && !ext.is_char_boundary(ext_fit.len()) {
+            ext_fit = &ext_fit[..ext_fit.len() - 1];
+        }
+    }
+    let ext_fit = ext_fit.trim_end_matches(['.', ' ']);
+    let budget = 255usize.saturating_sub(counter_len + ext_fit.len());
+    let mut stem_fit = stem;
+    while stem_fit.len() > budget {
+        stem_fit = &stem_fit[..stem_fit.len() - 1];
+        while !stem_fit.is_empty() && !stem.is_char_boundary(stem_fit.len()) {
+            stem_fit = &stem_fit[..stem_fit.len() - 1];
+        }
+    }
+    let mut stem_fit = stem_fit.trim_start_matches(' ');
+    while stem_fit.ends_with(['.', ' ']) {
+        stem_fit = &stem_fit[..stem_fit.len() - 1];
+    }
+    let stem_fit = if stem_fit.is_empty() {
+        &"item"[..budget.min(4)]
+    } else {
+        stem_fit
+    };
+    (stem_fit.to_string(), ext_fit.to_string())
+}
+
+/// `stem (n).ext` for the smallest free n. `taken` only grows
+/// during collision resolution, so `hints` records the smallest
+/// suffix not yet known taken per fitted candidate family (one
+/// family per counter digit width, since the fitted stem
+/// shrinks as the counter widens). Distinct long names whose
+/// stems truncate to the same fitted candidate share a family
+/// even though their original destinations differ; keying the
+/// hint by the original destination restarted probing at
+/// suffix 1 for every such name, which is quadratic in the
+/// batch (each probe also rebuilt the destination key).
+fn suffixed_name(
+    name: &str,
+    parent: &Path,
+    taken: &HashSet<String>,
+    hints: &mut HashMap<String, u64>,
+) -> String {
     let stem = stem_of(name);
     let ext = extension_of(name);
     let original_ext = if ext.is_empty() {
@@ -1097,41 +1139,55 @@ fn suffixed_name(name: &str, parent: &Path, taken: &HashSet<String>, first: u64)
     } else {
         format!(".{}", name.rsplit('.').next().unwrap_or(&ext))
     };
-    for n in first..=100_000u64 {
+    let parent_key = path_key(parent);
+    let families: Vec<String> = (1..=6usize)
+        .map(|width| {
+            let (stem_fit, ext_fit) = fitted_suffix_parts(&stem, &original_ext, width + 3);
+            format!(
+                "{parent_key}\u{1}{}\u{1}{}",
+                crate::unicode_norm::equivalence_key(&stem_fit),
+                crate::unicode_norm::equivalence_key(&ext_fit)
+            )
+        })
+        .collect();
+    let mut n = 1u64;
+    while n <= 100_000 {
+        let width = n.to_string().len();
+        if let Some(&hint) = hints.get(&families[width - 1]) {
+            if hint > n {
+                n = hint;
+                continue;
+            }
+        }
         let counter = format!(" ({n})");
-        let ext_budget = 255usize.saturating_sub(counter.len() + 1);
-        let mut ext_fit = original_ext.as_str();
-        while ext_fit.len() > ext_budget {
-            ext_fit = &ext_fit[..ext_fit.len() - 1];
-            while !ext_fit.is_empty() && !original_ext.is_char_boundary(ext_fit.len()) {
-                ext_fit = &ext_fit[..ext_fit.len() - 1];
-            }
-        }
-        let ext_fit = ext_fit.trim_end_matches(['.', ' ']);
-        let suffix = format!("{counter}{ext_fit}");
-        let budget = 255usize.saturating_sub(suffix.len());
-        let mut stem_fit = stem.as_str();
-        while stem_fit.len() > budget {
-            stem_fit = &stem_fit[..stem_fit.len() - 1];
-            while !stem_fit.is_empty() && !stem.is_char_boundary(stem_fit.len()) {
-                stem_fit = &stem_fit[..stem_fit.len() - 1];
-            }
-        }
-        let stem_fit = stem_fit.trim_end_matches(['.', ' ']);
-        let stem_fit = if stem_fit.is_empty() {
-            &"item"[..budget.min(4)]
-        } else {
-            stem_fit
-        };
-        let candidate = format!("{stem_fit}{suffix}");
+        let (stem_fit, ext_fit) = fitted_suffix_parts(&stem, &original_ext, counter.len());
+        let candidate = format!("{stem_fit}{counter}{ext_fit}");
         if validate_new_name(&candidate).is_ok()
             && !taken.contains(&path_key(&parent.join(&candidate)))
         {
-            return (candidate, n.saturating_add(1));
+            // Every suffix below the claim in each width band
+            // was probed taken/invalid or jumped over a hint
+            // proving it taken, so record that for the next
+            // family member instead of reprobing the band.
+            for (i, family) in families.iter().enumerate() {
+                let band_end = 10u64.pow(i as u32 + 1);
+                let next = band_end.min(n.saturating_add(1));
+                let hint = hints.entry(family.clone()).or_insert(1);
+                *hint = (*hint).max(next);
+            }
+            return candidate;
         }
+        n += 1;
+    }
+    // Exhaustion is a family verdict: later members jump
+    // straight past each band instead of rescanning.
+    for (i, family) in families.iter().enumerate() {
+        let band_end = 10u64.pow(i as u32 + 1);
+        let hint = hints.entry(family.clone()).or_insert(1);
+        *hint = (*hint).max(band_end);
     }
     // Unreachable in practice; validation downstream blocks it.
-    (format!("{stem} (overflow)"), 100_001)
+    format!("{stem} (overflow)")
 }
 
 /// Plan an organize run. Pure and deterministic: candidates are
@@ -1675,10 +1731,7 @@ fn resolve_collisions(
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_default();
-                    let hint_key = format!("{}\u{1}{}", path_key(&parent), to_keys[i]);
-                    let first = suffix_hints.get(&hint_key).copied().unwrap_or(1);
-                    let (resolved, next) = suffixed_name(&name, &parent, &taken, first);
-                    suffix_hints.insert(hint_key, next);
+                    let resolved = suffixed_name(&name, &parent, &taken, &mut suffix_hints);
                     moves[i].to = parent.join(resolved);
                     moves[i].renamed_for_collision = true;
                     to_keys[i] = path_key(&moves[i].to);
@@ -2515,5 +2568,38 @@ mod chief2211_tests {
             )
         };
         assert_ne!(mk(0xff).confirmation_token(), mk(0xfe).confirmation_token());
+    }
+
+    #[test]
+    fn chief2211_truncation_family_flood_resolves() {
+        // Distinct 255-byte names whose stems truncate to one
+        // fitted candidate family, each colliding with an
+        // existing entry. Hinting by the original destination
+        // restarted probing at suffix 1 per name (quadratic:
+        // ~51s at this size in debug); the family hint keeps
+        // resolution linear.
+        let n = 800usize;
+        let name = |i: usize| format!("{}{i:04}.txt", "x".repeat(247));
+        let rule = OrganizeRuleSpec::new("docs", "Docs").with_extensions(&["txt"]);
+        let mut o = opts();
+        o.collision = OrganizeCollision::RenameSuffix;
+        o.existing_dirs = vec![PathBuf::from("/base/Docs")];
+        o.existing_paths = (0..n)
+            .map(|i| PathBuf::from(format!("/base/Docs/{}", name(i))))
+            .collect();
+        let candidates: Vec<_> = (0..n)
+            .map(|i| OrganizeCandidate::new(PathBuf::from(format!("/base/{}", name(i))), 1))
+            .collect();
+        let plan = plan_organize_rules(&candidates, &[rule], &o);
+        assert_eq!(plan.summary.ready, n, "{:?}", plan.summary);
+        assert_eq!(plan.summary.blocked, 0);
+        assert!(plan.can_execute());
+        let dests: std::collections::HashSet<_> = plan.moves.iter().map(|m| m.to.clone()).collect();
+        assert_eq!(dests.len(), n, "resolved destinations must be distinct");
+        for m in &plan.moves {
+            let file = m.to.file_name().unwrap().to_string_lossy();
+            assert!(file.len() <= 255, "{file}");
+            assert!(validate_new_name(&file).is_ok(), "{file:?}");
+        }
     }
 }

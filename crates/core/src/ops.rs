@@ -272,7 +272,14 @@ pub fn unique_destination(dest: &Path) -> PathBuf {
                 stem_fit = &stem_fit[..stem_fit.len() - 1];
             }
         }
-        let stem_fit = stem_fit.trim_end_matches(['.', ' ']);
+        // Trim leading spaces too: a minted ` report (1).txt`
+        // is a name `validate_new_name` rejects, so keep-both
+        // must not produce one from an existing leading-space
+        // file.
+        let mut stem_fit = stem_fit.trim_start_matches(' ');
+        while stem_fit.ends_with(['.', ' ']) {
+            stem_fit = &stem_fit[..stem_fit.len() - 1];
+        }
         let stem_fit = if stem_fit.is_empty() {
             // Budget is at least 1 by construction; never let the
             // fallback itself push the name past 255 bytes.
@@ -4196,5 +4203,13 @@ mod chief2211_tests {
             name3.len() <= 255 && !name3.ends_with(['.', ' ']),
             "{name3:?}"
         );
+    }
+
+    #[test]
+    fn chief2211_unique_destination_trims_leading_space() {
+        let dir = TempDir::new("chief2211-unique-leading");
+        let dest = dir.write(" report.txt", b"x");
+        let cand = unique_destination(&dest);
+        assert_eq!(cand, dir.path().join("report (1).txt"), "{cand:?}");
     }
 }
