@@ -152,12 +152,7 @@ fn mean_scaled14(values: &[f64]) -> f64 {
 }
 
 fn norm360(deg: f64) -> f64 {
-    let d = deg % 360.0;
-    if d < 0.0 {
-        d + 360.0
-    } else {
-        d
-    }
+    foundation::checksum::norm360(deg)
 }
 
 /// Signed smallest angular difference `a - b`, -180..180.
