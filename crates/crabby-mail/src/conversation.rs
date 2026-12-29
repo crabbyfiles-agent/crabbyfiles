@@ -20,6 +20,17 @@ use crate::{group_threads, MailStore, Message, MessageId, Thread};
 use std::collections::{HashMap, HashSet};
 
 pub const MAX_MUTED_THREADS: usize = 4_096;
+/// Examination budget for [`MuteList::deserialize`]: junk
+/// lines are filtered during the scan, so they cannot evict
+/// valid mutes the way taking the first `MAX_MUTED_THREADS`
+/// lines before filtering did — but the scan itself is
+/// capped, so a hostile store string is never walked whole.
+/// Tradeoff, stated plainly: valid mutes past this budget
+/// (16x the kept cap in lines, 16 MiB in bytes; a full
+/// legitimately-serialized list is ~7.5 MiB) are not
+/// recovered.
+pub const MAX_MUTE_EXAMINED_LINES: usize = 65_536;
+pub const MAX_MUTE_EXAMINED_BYTES: usize = 16 * 1024 * 1024;
 /// Longest a mute may run (a year; renew it if still noisy).
 pub const MAX_MUTE_SECS: i64 = 366 * 86_400;
 
@@ -170,7 +181,30 @@ impl MuteList {
     pub fn deserialize(text: &str) -> MuteList {
         let mut list = MuteList::new();
         let mut seen: HashSet<String> = HashSet::new();
-        for line in text.lines().take(MAX_MUTED_THREADS) {
+        // Examine-then-filter within the stated budget:
+        // slice the byte budget first (dropping a partial
+        // final line rather than inventing a mute from a
+        // truncated record), then filter junk/duplicates
+        // during the scan and stop once the kept cap fills.
+        // Floor the cut to a char boundary on the
+        // original string before slicing: slicing at the
+        // raw budget first panics when a multibyte char
+        // straddles it.
+        let mut cut = text.len().min(MAX_MUTE_EXAMINED_BYTES);
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let mut examined = &text[..cut];
+        if examined.len() < text.len() {
+            examined = match examined.rfind('\n') {
+                Some(at) => &examined[..at],
+                None => "",
+            };
+        }
+        for line in examined.lines().take(MAX_MUTE_EXAMINED_LINES) {
+            if list.items.len() >= MAX_MUTED_THREADS {
+                break;
+            }
             // Refuse over-long lines before splitn scans
             // them: a valid line is key (<=1024) + deadline
             // + subject (kept to 200 chars).
@@ -711,6 +745,47 @@ mod tests {
         assert_eq!(summaries.len(), 4_000);
         assert!(summaries.iter().all(|s| s.message_count == 1));
         assert!(summaries.iter().all(|s| !s.muted));
+    }
+
+    #[test]
+    fn mute_deserialize_junk_does_not_evict_valid_within_budget() {
+        // More junk lines than the kept cap, then a valid
+        // mute: filter-during-scan must still recover it.
+        let mut text = "junk\n".repeat(MAX_MUTED_THREADS + 1_000);
+        text.push_str("ok\t\tsubject");
+        let restored = MuteList::deserialize(&text);
+        assert_eq!(restored.len(), 1);
+        assert!(restored.is_muted("ok", 0));
+        // Duplicates likewise do not consume kept slots.
+        let mut text = "dup\t\ts\n".repeat(MAX_MUTED_THREADS + 1_000);
+        text.push_str("ok\t\tsubject");
+        let restored = MuteList::deserialize(&text);
+        assert_eq!(restored.len(), 2);
+        assert!(restored.is_muted("ok", 0));
+        // Past the examined-line budget the scan stops
+        // (documented tradeoff): the valid line is not read.
+        let mut text = "junk\n".repeat(MAX_MUTE_EXAMINED_LINES);
+        text.push_str("ok\t\tsubject");
+        assert!(MuteList::deserialize(&text).is_empty());
+        // One giant junk line past the byte budget: the
+        // valid line after it is outside the budget too.
+        let text = format!("{}\nok\t\tsubject", "x".repeat(MAX_MUTE_EXAMINED_BYTES));
+        assert!(MuteList::deserialize(&text).is_empty());
+    }
+
+    #[test]
+    fn mute_deserialize_multibyte_straddling_byte_budget_does_not_panic() {
+        // A multibyte char straddling the examined-byte
+        // budget: the cut must floor to a char boundary
+        // before slicing, dropping the partial final line
+        // rather than panicking inside the char.
+        let prefix = "ok\t\tsubject\n";
+        let filler = "x".repeat(MAX_MUTE_EXAMINED_BYTES - prefix.len() - 1);
+        let text = format!("{prefix}{filler}\u{e9}\nlate\t\tsubject");
+        let restored = MuteList::deserialize(&text);
+        assert_eq!(restored.len(), 1);
+        assert!(restored.is_muted("ok", 0));
+        assert!(!restored.is_muted("late", 0));
     }
 
     #[test]

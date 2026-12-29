@@ -219,9 +219,11 @@ mod token_tests {
             assert_ne!(pal.accent_ink, pal.on_accent, "{kind:?} Pal");
             assert_ne!(app.accent_ink, app.on_accent, "{kind:?} AppPalette");
             // OsTokens: accent_ink is the legacy on_accent alias
-            // (opposite meaning) and matches Pal::on_accent.
+            // (opposite meaning). Its on_accent is contrast-
+            // chosen against the raw accent (proof2211), while
+            // Pal deepens the accent so white clears AA there.
             assert_eq!(os.accent_ink, os.on_accent, "{kind:?} OsTokens alias");
-            assert_eq!(os.on_accent, pal.on_accent, "{kind:?} on-accent agrees");
+            assert!(os.on_accent.contrast_ratio(os.accent) >= 4.5, "{kind:?} AA");
             assert_ne!(os.accent_ink, pal.accent_ink, "{kind:?} opposite meanings");
         }
     }

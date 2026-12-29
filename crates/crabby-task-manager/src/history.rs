@@ -538,10 +538,7 @@ impl UsageHistory {
 }
 
 fn escape(s: &str) -> String {
-    s.replace('%', "%25")
-        .replace('\t', "%09")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_percent_field(s)
 }
 
 fn unescape(s: &str) -> String {

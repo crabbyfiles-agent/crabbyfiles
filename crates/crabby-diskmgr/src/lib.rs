@@ -3823,11 +3823,15 @@ pub fn assemble_snapshot(
     for (i, v) in mounts.iter().enumerate() {
         last_on_point.insert(v.mount_point.as_str(), i);
     }
+    // Membership set beside the ordered list: a Vec scan per
+    // mount is quadratic on a crafted mount list (8,192 records
+    // with long shared-prefix points).
     let mut shadowed_mount_points: Vec<String> = Vec::new();
+    let mut shadowed_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (i, v) in mounts.iter().enumerate() {
         if is_block_like_source(&v.source)
             && last_on_point.get(v.mount_point.as_str()).copied() != Some(i)
-            && !shadowed_mount_points.contains(&v.mount_point)
+            && shadowed_seen.insert(v.mount_point.clone())
         {
             shadowed_mount_points.push(v.mount_point.clone());
         }
@@ -11592,5 +11596,34 @@ mod redact_before_cap_tests {
         ] {
             assert_eq!(redact_display_text(innocent, 1024), innocent, "{innocent}");
         }
+    }
+}
+
+#[cfg(test)]
+mod overnight1228_tests {
+    use super::*;
+
+    #[test]
+    fn shadowed_mount_points_deduped_in_order_at_scale() {
+        // 2,000 stacked points, each shadowed twice over: the
+        // ordered list must hold each point once, in first-
+        // shadowed order, without a per-mount linear scan.
+        let mut text = String::new();
+        for i in 0..2_000 {
+            text.push_str(&format!("/dev/sda1 /mnt/p{i} ext4 rw 0 0\n"));
+            text.push_str(&format!("/dev/sdb1 /mnt/p{i} ext4 rw 0 0\n"));
+            text.push_str(&format!("tmpfs /mnt/p{i} tmpfs rw 0 0\n"));
+        }
+        let mounts = parse_proc_mounts(&text);
+        let snap = assemble_snapshot(
+            Vec::new(),
+            mounts,
+            &HashMap::new(),
+            &HashMap::new(),
+            &|_| None,
+        );
+        assert_eq!(snap.shadowed_mount_points.len(), 2_000);
+        assert_eq!(snap.shadowed_mount_points[0], "/mnt/p0");
+        assert_eq!(snap.shadowed_mount_points[1_999], "/mnt/p1999");
     }
 }

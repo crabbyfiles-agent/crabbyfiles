@@ -94,6 +94,30 @@ pub fn escape_colon_equals_field(s: &str) -> String {
         .replace('\n', "%0A")
 }
 
+/// Escape a field for a tab-separated line format: `%`, tab,
+/// newline, and carriage return become `%25`, `%09`, `%0A`,
+/// and `%0D`; every other character passes through. Percent
+/// is escaped first so an existing `%09` in the raw field
+/// cannot be mistaken for an escaped tab.
+pub fn escape_percent_field(s: &str) -> String {
+    s.replace('%', "%25")
+        .replace('\t', "%09")
+        .replace('\n', "%0A")
+        .replace('\r', "%0D")
+}
+
+/// Last line of command output for an error message, trimmed;
+/// `"no output"` when the text is empty or whitespace only,
+/// exactly as the local copies behaved.
+pub fn last_line_or_no_output(text: &str) -> String {
+    text.trim()
+        .lines()
+        .last()
+        .unwrap_or("no output")
+        .trim()
+        .to_string()
+}
+
 /// Lowercase hex encoding, two digits per byte.
 pub fn hex_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -687,9 +711,30 @@ pub fn url_encode(s: &str) -> String {
     out
 }
 
+/// `Some(value)` when `value` is finite, `None` otherwise: the
+/// finite-or-None guard computed results pass through so an
+/// overflow to infinity or NaN is refused, never returned.
+pub fn finite_or_none(value: f64) -> Option<f64> {
+    if value.is_finite() {
+        Some(value)
+    } else {
+        None
+    }
+}
+
 /// Whether `value` is finite and inside `[lo, hi]`.
 pub fn finite_in(value: f64, lo: f64, hi: f64) -> bool {
     value.is_finite() && value >= lo && value <= hi
+}
+
+/// Whether `value` is finite and inside `[f64::MIN_POSITIVE, hi]`.
+pub fn positive(value: f64, hi: f64) -> bool {
+    finite_in(value, f64::MIN_POSITIVE, hi)
+}
+
+/// Whether `value` is finite and inside `[0.0, hi]`.
+pub fn nonnegative(value: f64, hi: f64) -> bool {
+    finite_in(value, 0.0, hi)
 }
 
 /// Pad `buf` with zero bytes until its length is a multiple of `align`.
@@ -838,14 +883,15 @@ mod tests {
         argb_channels, bounded_field, bounded_join, canonical_i32_option, canonical_i64_option,
         canonical_u32_option, canonical_u64_len20_option, canonical_u64_option,
         canonical_usize_option, clamp_boundary, clean_line, escape_colon_equals_field,
-        escape_field, escape_field_replace_chain, escape_pipe_comma_field, escape_pipe_field,
-        find_bytes, finite_clamp, finite_in, fold_line, hex_encode, hex_val, is_format_char,
-        is_word_char, json_quote, money, on_off, one_of_field, pad_align, parse_bool,
-        parse_canonical_u64_field, parse_trimmed_canonical_i64_field,
-        parse_trimmed_canonical_u64_field, parse_u64_field, plain_uint, reject_duplicate, skip_ws,
-        truncate_bytes, truncate_bytes_string, unescape_field, unhex, url_encode, utf8_len,
-        valid_object_path, valid_record_text, valid_record_text_short, valid_store_text,
-        valid_store_text_short, wide, write_json_string, yes_no_field,
+        escape_field, escape_field_replace_chain, escape_percent_field, escape_pipe_comma_field,
+        escape_pipe_field, find_bytes, finite_clamp, finite_in, finite_or_none, fold_line,
+        hex_encode, hex_val, is_format_char, is_word_char, json_quote, last_line_or_no_output,
+        money, nonnegative, on_off, one_of_field, pad_align, parse_bool, parse_canonical_u64_field,
+        parse_trimmed_canonical_i64_field, parse_trimmed_canonical_u64_field, parse_u64_field,
+        plain_uint, positive, reject_duplicate, skip_ws, truncate_bytes, truncate_bytes_string,
+        unescape_field, unhex, url_encode, utf8_len, valid_object_path, valid_record_text,
+        valid_record_text_short, valid_store_text, valid_store_text_short, wide, write_json_string,
+        yes_no_field,
     };
 
     #[test]
@@ -1325,6 +1371,41 @@ mod tests {
     }
 
     #[test]
+    fn positive_and_nonnegative_pin_lower_bounds() {
+        assert!(positive(f64::MIN_POSITIVE, 1.0));
+        assert!(positive(1.0, 1.0));
+        // Subnormals below MIN_POSITIVE are rejected, as in the copies.
+        assert!(!positive(f64::MIN_POSITIVE / 2.0, 1.0));
+        assert!(!positive(0.0, 1.0));
+        assert!(!positive(-0.0, 1.0));
+        assert!(!positive(1.5, 1.0));
+        assert!(!positive(f64::NAN, 1.0));
+        assert!(!positive(f64::INFINITY, 1.0));
+        assert!(nonnegative(0.0, 1.0));
+        assert!(nonnegative(-0.0, 1.0));
+        assert!(nonnegative(f64::MIN_POSITIVE / 2.0, 1.0));
+        assert!(nonnegative(1.0, 1.0));
+        assert!(!nonnegative(-0.5, 1.0));
+        assert!(!nonnegative(1.5, 1.0));
+        assert!(!nonnegative(f64::NAN, 1.0));
+        assert!(!nonnegative(f64::INFINITY, 1.0));
+    }
+
+    #[test]
+    fn finite_or_none_passes_finite_and_refuses_non_finite() {
+        assert_eq!(finite_or_none(0.0), Some(0.0));
+        assert_eq!(finite_or_none(-0.0), Some(-0.0));
+        assert_eq!(
+            finite_or_none(f64::MIN_POSITIVE / 2.0),
+            Some(f64::MIN_POSITIVE / 2.0)
+        );
+        assert_eq!(finite_or_none(f64::MAX), Some(f64::MAX));
+        assert_eq!(finite_or_none(f64::NAN), None);
+        assert_eq!(finite_or_none(f64::INFINITY), None);
+        assert_eq!(finite_or_none(f64::NEG_INFINITY), None);
+    }
+
+    #[test]
     fn finite_clamp_clamps_finite_and_falls_back_otherwise() {
         assert_eq!(finite_clamp(0.5, 0.0, 1.0, 0.25), 0.5);
         assert_eq!(finite_clamp(-1.0, 0.0, 1.0, 0.25), 0.0);
@@ -1468,6 +1549,29 @@ mod tests {
         assert_eq!(escape_colon_equals_field("%3A"), "%253A");
         assert_eq!(escape_colon_equals_field("a\nb"), "a%0Ab");
         assert_eq!(escape_colon_equals_field("a\tb\rc"), "a\tb\rc");
+    }
+
+    #[test]
+    fn escape_percent_field_pins_percent_first() {
+        assert_eq!(escape_percent_field(""), "");
+        assert_eq!(escape_percent_field("plain"), "plain");
+        assert_eq!(escape_percent_field("a\tb\nc\rd"), "a%09b%0Ac%0Dd");
+        assert_eq!(escape_percent_field("100%"), "100%25");
+        assert_eq!(escape_percent_field("%09"), "%2509");
+        assert_eq!(escape_percent_field("a:b=c|d,e"), "a:b=c|d,e");
+    }
+
+    #[test]
+    fn last_line_or_no_output_pins_trim_and_fallback() {
+        assert_eq!(last_line_or_no_output(""), "no output");
+        assert_eq!(last_line_or_no_output("  \n\t \n"), "no output");
+        assert_eq!(last_line_or_no_output("only"), "only");
+        assert_eq!(last_line_or_no_output("first\n  last  \n"), "last");
+        assert_eq!(last_line_or_no_output("first\r\nsecond\r\n"), "second");
+        assert_eq!(
+            last_line_or_no_output("\n\n  spaced line \n\n"),
+            "spaced line"
+        );
     }
 
     #[test]

@@ -263,6 +263,55 @@ impl WidgetConfig {
         self
     }
 
+    /// Borrowed form of [`Self::sanitised_for_kind`]: builds
+    /// the capped config from `&self` without cloning a
+    /// forged megabyte title/note/to-do list first (the
+    /// cleaners scan a bounded prefix and cap output).
+    pub(crate) fn sanitised_borrowed(&self, kind: WidgetKind) -> Self {
+        let mut kept: Vec<TodoItem> = Vec::new();
+        if kind == WidgetKind::Notes {
+            for t in &self.todos {
+                let text = sanitised_todo_text(&t.text);
+                if !text.is_empty() {
+                    kept.push(TodoItem { text, done: t.done });
+                    if kept.len() >= MAX_TODOS {
+                        break;
+                    }
+                }
+            }
+        }
+        let defaults = WidgetConfig::for_kind(kind);
+        Self {
+            title: clean_line_capped(&self.title, MAX_TITLE_CHARS),
+            hour12: if kind == WidgetKind::Clock {
+                self.hour12
+            } else {
+                defaults.hour12
+            },
+            show_seconds: if kind == WidgetKind::Clock {
+                self.show_seconds
+            } else {
+                defaults.show_seconds
+            },
+            location: if kind == WidgetKind::Weather {
+                clean_line_capped(&self.location, MAX_LOCATION_CHARS)
+            } else {
+                defaults.location
+            },
+            units_celsius: if kind == WidgetKind::Weather {
+                self.units_celsius
+            } else {
+                defaults.units_celsius
+            },
+            note: if kind == WidgetKind::Notes {
+                clean_note_capped(&self.note, MAX_NOTE_CHARS)
+            } else {
+                defaults.note
+            },
+            todos: kept,
+        }
+    }
+
     /// Sanitised with kind relevance: fields a kind cannot
     /// display (to-dos on a Clock, location on Notes) are
     /// reset to defaults instead of being planted invisibly.

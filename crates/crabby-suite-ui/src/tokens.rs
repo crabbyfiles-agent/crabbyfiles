@@ -365,6 +365,22 @@ pub fn breakpoint_token(nominal: f32) -> f32 {
     nominal
 }
 
+/// Resolve a token-plus-offset length, failing closed on a
+/// forged `Metrics` token: fields are pub, so NaN/inf/
+/// negative/astronomical tokens must not mint non-finite or
+/// negative geometry (real density metrics are < 1000px).
+fn resolve_token(token: f32, base: f32, nominal: f32) -> f32 {
+    if !token.is_finite() || !(0.0..=100_000.0).contains(&token) {
+        return 0.0;
+    }
+    let resolved = token + (nominal - base) * (token / base);
+    if resolved.is_finite() && resolved >= 0.0 {
+        resolved
+    } else {
+        0.0
+    }
+}
+
 /// `space.*` token-plus-offset helper: resolve a nominal
 /// spacing length to a density-scaled token, preserving its
 /// offset from the band base. App spacing sits between and
@@ -398,7 +414,7 @@ pub fn space_token_with(m: Metrics, nominal: f32) -> f32 {
     } else {
         (m.space_xs, 4.0)
     };
-    (token + (nominal - base) * (token / base)).max(0.0)
+    resolve_token(token, base, nominal)
 }
 
 /// `control.height.*` token-plus-offset helper: resolve a
@@ -440,7 +456,7 @@ pub fn control_token_with(m: Metrics, nominal: f32) -> f32 {
     } else {
         (m.chip_h, 26.0)
     };
-    (token + (nominal - base) * (token / base)).max(0.0)
+    resolve_token(token, base, nominal)
 }
 
 /// `type.*` token-plus-offset helper: name a nominal font
@@ -483,7 +499,12 @@ pub fn type_token_with(scale: f32, nominal: f32) -> f32 {
     } else {
         type_scale::MICRO
     };
-    (base + (nominal - base)) * scale
+    let resolved = (base + (nominal - base)) * scale;
+    if resolved.is_finite() && resolved >= 0.0 {
+        resolved
+    } else {
+        0.0
+    }
 }
 
 /// `icon.*` token-plus-offset helper: resolve a nominal
@@ -518,7 +539,7 @@ pub fn icon_token_with(m: Metrics, nominal: f32) -> f32 {
     } else {
         (m.icon, 20.0)
     };
-    (token + (nominal - base) * (token / base)).max(0.0)
+    resolve_token(token, base, nominal)
 }
 
 /// `sidebar.width.*` token-plus-offset helper: resolve a
@@ -549,7 +570,7 @@ pub fn sidebar_token_with(m: Metrics, nominal: f32) -> f32 {
     if !nominal.is_finite() || nominal <= 0.0 {
         return 0.0;
     }
-    (m.sidebar_w + (nominal - 232.0) * (m.sidebar_w / 232.0)).max(0.0)
+    resolve_token(m.sidebar_w, 232.0, nominal)
 }
 
 /// One `elevation.*` shadow level: the nominal vertical
@@ -991,7 +1012,15 @@ pub fn row_pitch_token_with(m: Metrics, nominal: f32) -> f32 {
     if !nominal.is_finite() || nominal <= 0.0 {
         return 0.0;
     }
-    nominal / 40.0 * m.row_h
+    if !m.row_h.is_finite() || !(0.0..=100_000.0).contains(&m.row_h) {
+        return 0.0;
+    }
+    let resolved = nominal / 40.0 * m.row_h;
+    if resolved.is_finite() && resolved >= 0.0 {
+        resolved
+    } else {
+        0.0
+    }
 }
 
 #[cfg(test)]
@@ -1596,5 +1625,38 @@ mod tests {
         set_current(UiDensity::default());
         assert_eq!(row_pitch_token(row_pitch::POINT), 46.0);
         set_current(UiDensity::default());
+    }
+
+    #[test]
+    fn proof2211_forged_metrics_fail_closed() {
+        // Metrics fields are pub: a forged NaN/inf/negative/
+        // astronomical token must not mint non-finite or
+        // negative geometry through the *_with helpers.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -10.0, 1.0e38] {
+            let mut m = UiDensity::default().metrics();
+            m.space_xl = bad;
+            m.chip_h = bad;
+            m.icon = bad;
+            m.sidebar_w = bad;
+            m.row_h = bad;
+            m.radius_sm = bad;
+            for got in [
+                space_token_with(m, 24.0),
+                control_token_with(m, 26.0),
+                icon_token_with(m, 20.0),
+                sidebar_token_with(m, 232.0),
+                row_pitch_token_with(m, 46.0),
+                crate::density::radius_token_with(m, 4.0),
+            ] {
+                assert_eq!(got, 0.0, "bad={bad} got={got}");
+            }
+        }
+        // Finite inputs whose product overflows also fail
+        // closed instead of returning infinity.
+        assert_eq!(type_token_with(1.0e38, 1.0e38), 0.0);
+        assert_eq!(type_token_with(2.0, 14.0), 28.0);
+        let m = UiDensity::default().metrics();
+        assert_eq!(space_token_with(m, 18.0), 18.0);
+        assert_eq!(row_pitch_token_with(m, 46.0), 46.0);
     }
 }

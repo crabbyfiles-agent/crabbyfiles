@@ -172,6 +172,10 @@ pub fn source_counts(events: &[Event]) -> Vec<(String, usize)> {
 /// counted in the returned second value so nothing vanishes quietly.
 /// At most 4,096 buckets are returned (the oldest ones); events
 /// in later buckets are likewise counted in the excluded total.
+/// Only the last 200,000 events in input order are examined
+/// (the analysis cap shared with `provider_counts`); events
+/// past the cap are counted in the excluded total, so the
+/// distinct-bucket map cannot grow with an unbounded slice.
 pub fn time_histogram(events: &[Event], bucket_secs: i64) -> (Vec<(i64, usize)>, usize) {
     // A non-positive width has no honest buckets; silently using
     // 1-second buckets would fabricate a histogram. Everything
@@ -181,8 +185,9 @@ pub fn time_histogram(events: &[Event], bucket_secs: i64) -> (Vec<(i64, usize)>,
     }
     let width = bucket_secs;
     let mut map: HashMap<i64, usize> = HashMap::new();
-    let mut untimed = 0usize;
-    for e in events {
+    let dropped = events.len().saturating_sub(200_000);
+    let mut untimed = dropped;
+    for e in &events[dropped..] {
         if e.sort_key <= 0 {
             untimed += 1;
             continue;
@@ -981,5 +986,32 @@ mod depth2_tests {
         displays.sort_unstable();
         displays.dedup();
         assert_eq!(displays.len(), 5, "{sources:?}");
+    }
+}
+
+#[cfg(test)]
+mod overnight1228_tests {
+    use super::*;
+
+    #[test]
+    fn histogram_examined_cap_counts_dropped_as_excluded() {
+        let mk = |id: u64, sort_key: i64| Event {
+            id,
+            time: String::new(),
+            sort_key,
+            level: Level::Info,
+            source: "journal".into(),
+            provider: "svc".into(),
+            pid: None,
+            message: String::new(),
+            raw: String::new(),
+        };
+        // 5 events past the cap, all in a bucket no examined
+        // event shares: they must be excluded, not bucketed.
+        let mut events: Vec<Event> = (0..5).map(|i| mk(i, 3_600)).collect();
+        events.extend((0..200_000u64).map(|i| mk(100 + i, 7_200)));
+        let (buckets, excluded) = time_histogram(&events, 3_600);
+        assert_eq!(buckets, [(7_200, 200_000)]);
+        assert_eq!(excluded, 5);
     }
 }

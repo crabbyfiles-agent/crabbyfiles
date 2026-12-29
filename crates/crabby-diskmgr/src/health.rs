@@ -1076,7 +1076,9 @@ fn gpt_entry_structural_problems(
 ) -> Vec<String> {
     let mut problems = Vec::new();
     let mut ranges: Vec<(u32, u64, u64)> = Vec::new();
-    let mut guids: Vec<String> = Vec::new();
+    // Set membership: a Vec scan per entry is quadratic at the
+    // 4,096-entry shape cap.
+    let mut guids: std::collections::HashSet<String> = std::collections::HashSet::new();
     for i in 0..num {
         if entry_size > 128 {
             if let Some(tail) = entries.get(i * entry_size + 128..(i + 1) * entry_size) {
@@ -1160,7 +1162,7 @@ fn gpt_entry_structural_problems(
                 i + 1
             ));
         } else {
-            guids.push(guid);
+            guids.insert(guid);
         }
         if last_lba >= first_lba {
             ranges.push((i as u32 + 1, first_lba, last_lba));

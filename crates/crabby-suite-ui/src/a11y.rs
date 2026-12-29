@@ -407,8 +407,27 @@ impl SuiteA11y {
         self.surface.text_scale_pct()
     }
 
+    /// High-contrast theme resolved from settings + system
+    /// (explicit theme, or system HC under `ContrastMode::System`).
+    pub fn high_contrast_resolved(&self) -> Option<ui::HighContrastTheme> {
+        self.surface.settings.high_contrast(&self.surface.system)
+    }
+
+    /// Reduced transparency resolved from settings + system.
+    pub fn transparency_reduced_resolved(&self) -> bool {
+        self.surface
+            .settings
+            .transparency_reduced(&self.surface.system)
+    }
+
     pub fn announce(&mut self, text: impl Into<String>, politeness: LiveRegion, at_ms: u64) {
-        self.surface.announce(text, politeness, at_ms);
+        // Bound AT text at this boundary like labels/titles:
+        // the downstream queue scanned unbounded junk
+        // prefixes before its own cap.
+        let text = crate::chrome::sanitize_at_text(&text.into());
+        if !text.is_empty() {
+            self.surface.announce(text, politeness, at_ms);
+        }
     }
 
     /// Semantics tree for the synced controls under a window
@@ -421,11 +440,15 @@ impl SuiteA11y {
         // linear-find as sync_hits had, per publish).
         let mut group_index: std::collections::HashMap<&str, usize> =
             std::collections::HashMap::new();
+        // Hoist focus lookup: is_focused rescans the focus
+        // registry linearly, so per-control calls made tree
+        // building quadratic at the 16,384-hit cap.
+        let focused_id = self.focused_id();
         for (rect, id, meta) in &self.controls {
             let mut node = SemanticNode::new(meta.role, meta.label.clone(), *rect)
                 .action_id(id.clone())
                 .state(A11yState {
-                    focused: self.is_focused(id),
+                    focused: focused_id == Some(id.as_str()),
                     checked: meta.checked,
                     selected: meta.selected,
                     expanded: meta.expanded.unwrap_or(false),
@@ -709,6 +732,25 @@ mod tests {
             HitMeta::button("Delete").disabled(true),
         );
         h
+    }
+
+    #[test]
+    fn proof2211_announce_bounded_and_focus_single() {
+        let mut a = SuiteA11y::default();
+        // 1M format chars announce nothing (sanitized empty).
+        a.announce("\u{202e}".repeat(1_000_000), ui::LiveRegion::Polite, 0);
+        a.announce("Saved", ui::LiveRegion::Polite, 1);
+        let mut h = Hits::default();
+        for i in 0..100 {
+            h.push(
+                Rect::new(0.0, i as f32 * 40.0, 100.0, 36.0),
+                format!("c:{i}"),
+            );
+        }
+        a.sync_hits(&h);
+        let tree = a.semantic_tree("T", Rect::new(0.0, 0.0, 800.0, 600.0));
+        let focused = tree.children.iter().filter(|n| n.state.focused).count();
+        assert!(focused <= 1, "focused nodes {focused}");
     }
 
     #[test]

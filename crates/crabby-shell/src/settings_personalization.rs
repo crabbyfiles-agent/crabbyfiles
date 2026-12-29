@@ -4640,12 +4640,7 @@ fn run_argv(
 }
 
 fn last_line(text: &str) -> String {
-    text.trim()
-        .lines()
-        .last()
-        .unwrap_or("no output")
-        .trim()
-        .to_string()
+    foundation::text::last_line_or_no_output(text)
 }
 
 /// A path safe to hand to a desktop tool: absolute, bounded, no

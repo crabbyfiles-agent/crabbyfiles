@@ -66,10 +66,7 @@ fn clean_label(label: &str, max: usize) -> Option<String> {
 }
 
 fn esc(s: &str) -> String {
-    s.replace('%', "%25")
-        .replace('\t', "%09")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_percent_field(s)
 }
 
 /// Strict inverse of `esc`: only %25/%09/%0A/%0D decode. A
