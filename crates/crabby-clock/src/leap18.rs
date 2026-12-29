@@ -115,17 +115,8 @@ fn positive18(value: f64, hi: f64) -> bool {
 /// (proof 36). A non-finite total keeps the plain sum's
 /// overflow behaviour instead of poisoning the
 /// compensation with NaN.
-fn compensated_add18((sum, compensation): (f64, f64), x: f64) -> (f64, f64) {
-    let total = sum + x;
-    if !total.is_finite() {
-        return (total, 0.0);
-    }
-    let error = if sum.abs() >= x.abs() {
-        (sum - total) + x
-    } else {
-        (x - total) + sum
-    };
-    (total, compensation + error)
+fn compensated_add18(pair: (f64, f64), x: f64) -> (f64, f64) {
+    foundation::checksum::compensated_add_finite(pair, x)
 }
 
 /// Compensated sum of an iterator of terms (proof 36).
