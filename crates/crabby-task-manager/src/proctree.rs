@@ -154,17 +154,39 @@ pub fn protected_reason(row: &ProcRow, self_pid: u32) -> Option<&'static str> {
     // the basename, with invisible format characters
     // removed *throughout* (not only at the ends, so
     // `lsass\u{200b}.exe` is `lsass.exe`), tag characters
-    // decoded, compatibility/fullwidth spellings folded,
-    // any alternate-data-stream suffix cut (`lsass.exe::$DATA`
+    // decoded, compatibility/fullwidth/math/small-cap/
+    // accented/homoglyph spellings folded, any
+    // alternate-data-stream suffix cut (`lsass.exe::$DATA`
     // and `lsass::$DATA` name the same file), trailing
-    // dots/spaces (stripped by Windows path rules) removed,
-    // and the `.exe` suffix matched case-insensitively
-    // (`lsass.Exe`, `LSASS.EXE`, or no suffix at all). A
-    // critical process under any of these spellings is
-    // still the critical process; a user process borrowing
-    // the name only protects itself, as before.
-    let normalized = crate::bounded::normalize_key(&p.name);
-    let base = normalized.rsplit(['\\', '/']).next().unwrap_or(&normalized);
+    // separators/dots/spaces (stripped by Windows path
+    // rules, so `lsass.exe/` and `lsass.exe\\` name the
+    // same file) removed, and the `.exe` suffix matched
+    // case-insensitively (`lsass.Exe`, `LSASS.EXE`, or no
+    // suffix at all). A critical process under any of
+    // these spellings is still the critical process; a
+    // user process borrowing the name only protects
+    // itself, as before.
+    //
+    // The name is bounded *before* normalisation: a hostile
+    // megabyte name must not make classification allocate
+    // or decode without limit, but a long *path* to a
+    // critical basename (`C:\\…\\lsass.exe`) must still
+    // classify as protected. So the candidate is the
+    // basename (trailing separators/dots/spaces/format
+    // characters trimmed first, ADS suffix cut), reduced
+    // to its last `MAX_NAME_CHARS` significant characters —
+    // format/combining characters dropped, tag characters
+    // decoded — which is where a critical stem, however
+    // encoded or padded with invisible characters, sits.
+    // Normalisation then runs on that bounded candidate,
+    // and its basename is taken again for encoded
+    // separators (`C:%5Clsass.exe`).
+    let candidate = bounded_name_candidate(&p.name);
+    let normalized = crate::bounded::normalize_key(&candidate);
+    let normalized = normalized.trim_end_matches(|c: char| {
+        matches!(c, '/' | '\\' | '.' | ' ' | '\t') || crate::bounded::is_format_char(c)
+    });
+    let base = normalized.rsplit(['\\', '/']).next().unwrap_or(normalized);
     // Cut an ADS suffix at the first colon, but keep a
     // drive-relative name (`C:lsass.exe`) whole.
     let base = match base.split_once(':') {
@@ -192,6 +214,62 @@ pub fn protected_reason(row: &ProcRow, self_pid: u32) -> Option<&'static str> {
         return Some("critical system process");
     }
     None
+}
+
+/// The bounded candidate [`protected_reason`] normalises:
+/// see its comment. Scanning the hostile name is linear
+/// with no allocation proportional to it; the candidate
+/// itself is capped.
+fn bounded_name_candidate(name: &str) -> String {
+    let trimmed = name.trim_end_matches(|c: char| {
+        matches!(c, '/' | '\\' | '.' | ' ' | '\t') || crate::bounded::is_format_char(c)
+    });
+    let base = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
+    // Cut an ADS suffix before bounding, so a long stream
+    // name cannot push the stem out of the candidate; keep
+    // a drive-relative name (`C:lsass.exe`) whole.
+    let base = match base.split_once(':') {
+        Some((drive, rest))
+            if drive.len() == 1 && drive.chars().all(|c| c.is_ascii_alphabetic()) =>
+        {
+            rest
+        }
+        Some((stem, _stream)) => stem,
+        None => base,
+    };
+    let mut candidate = String::new();
+    let mut candidate_chars = 0usize;
+    for c in base.chars() {
+        if crate::bounded::is_combining_mark(c) {
+            continue;
+        }
+        if let Some(decoded) = crate::bounded::decode_format_char(c) {
+            candidate.push(decoded);
+            candidate_chars += 1;
+        }
+        // Keep only the tail: a critical stem is short, and
+        // whatever precedes it in an over-long basename is
+        // padding or an encoded path prefix, whose last
+        // separator normalisation will find again.
+        if candidate_chars > crate::bounded::MAX_NAME_CHARS * 2 {
+            let keep_from = candidate
+                .char_indices()
+                .nth(candidate_chars - crate::bounded::MAX_NAME_CHARS)
+                .map(|(at, _)| at)
+                .unwrap_or(0);
+            candidate.drain(..keep_from);
+            candidate_chars = crate::bounded::MAX_NAME_CHARS;
+        }
+    }
+    if candidate_chars > crate::bounded::MAX_NAME_CHARS {
+        let keep_from = candidate
+            .char_indices()
+            .nth(candidate_chars - crate::bounded::MAX_NAME_CHARS)
+            .map(|(at, _)| at)
+            .unwrap_or(0);
+        candidate.drain(..keep_from);
+    }
+    candidate
 }
 
 #[cfg(test)]
@@ -744,6 +822,85 @@ mod tests {
             "systemd",
             "registry-editor",
             "lsass.exe.txt",
+        ] {
+            assert!(
+                protected_reason(&row(4242, 1, name), 999).is_none(),
+                "{name:?} is not a critical process"
+            );
+        }
+        // Second-round must-fixes. (4) The name is bounded
+        // before normalisation, and a long path to a
+        // critical basename still classifies protected,
+        // while a long benign path/name stands.
+        let long_dir = "a".repeat(100_000);
+        for name in [
+            format!("C:\\{long_dir}\\lsass.exe"),
+            format!("/{long_dir}/lsass.exe"),
+            format!("C:%5C{long_dir}%5Clsass.exe"),
+            format!("lsass.exe{}", ".".repeat(100_000)),
+            format!("lsass.exe{}", " ".repeat(100_000)),
+            format!("lsass{}.exe", "\u{200b}".repeat(100_000)),
+            format!("lsass.exe::$DATA{}", "x".repeat(100_000)),
+        ] {
+            assert!(
+                protected_reason(&row(4242, 1, &name), 999).is_some(),
+                "long protected name must classify: {}…",
+                &name[..name.len().min(40)]
+            );
+        }
+        for name in [
+            format!("C:\\{long_dir}\\editor.exe"),
+            format!("/{long_dir}/lsass-helper.exe"),
+            "a".repeat(100_000),
+            format!("my-lsass-helper{}", "x".repeat(100_000)),
+        ] {
+            assert!(
+                protected_reason(&row(4242, 1, &name), 999).is_none(),
+                "long benign name must stand: {}…",
+                &name[..name.len().min(40)]
+            );
+        }
+        // (5) Critical-name spelling through the format/
+        // combining/fold classes, and trailing separators.
+        for name in [
+            "ls\u{600}ass.exe",
+            "ls\u{6dd}ass.exe",
+            "ls\u{70f}ass.exe",
+            "ls\u{890}ass.exe",
+            "ls\u{8e2}ass.exe",
+            "ls\u{fff9}ass.exe",
+            "ls\u{110bd}ass.exe",
+            "ls\u{13430}ass.exe",
+            "lsa\u{301}ss.exe",
+            // Mathematical bold, small-cap, accented and
+            // Cyrillic-homoglyph spellings of `lsass`.
+            "\u{1d425}\u{1d42c}\u{1d41a}\u{1d42c}\u{1d42c}.exe",
+            "\u{29f}\u{a731}\u{1d00}\u{a731}\u{a731}.exe",
+            "ls\u{e4}ss.exe",
+            "winlog\u{f6}n.exe",
+            "ls\u{430}ss.exe",
+            "lsass.exe/",
+            "lsass.exe\\",
+            "C:\\Windows\\System32\\lsass.exe\\",
+            "C:\\Windows\\System32\\lsass.exe/",
+            "services.exe/",
+        ] {
+            assert!(
+                protected_reason(&row(4242, 1, name), 999).is_some(),
+                "{name:?} must be protected"
+            );
+        }
+        for name in [
+            "lsass-helper",
+            "my-lsass.exe",
+            "services",
+            "services/",
+            "editor.exe/",
+            "editor.exe\\",
+            "lsass.exe.txt",
+            "ls\u{e4}ss-helper.exe",
+            "author.exe",
+            "tokenizer.exe",
         ] {
             assert!(
                 protected_reason(&row(4242, 1, name), 999).is_none(),

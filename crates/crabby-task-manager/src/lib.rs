@@ -6217,5 +6217,35 @@ mod tests {
         };
         assert_eq!(plan.descendant_names(6), "lsp, editor");
         assert_eq!(plan.descendant_names(1), "lsp, +1 more");
+        // Second-round must-fixes, end to end: a long path
+        // to a critical basename and a folded critical
+        // spelling refuse an end-tree plan (the name is
+        // bounded before normalisation, not truncated away
+        // from its basename), a long benign path plans
+        // normally, and digit-tail/PEM-glued credentials
+        // mask at cmdline ingestion.
+        let long_dir = "a".repeat(100_000);
+        for name in [
+            format!("C:\\{long_dir}\\lsass.exe"),
+            "ls\u{430}ss.exe".to_string(),
+            "lsass.exe/".to_string(),
+        ] {
+            let mut root = row(4242, &name, 0.0, 0);
+            root.proc.ppid = 1;
+            assert!(
+                end_tree_plan(&[root], 4242, 999).is_err(),
+                "protected root must refuse: {}…",
+                &name[..name.len().min(40)]
+            );
+        }
+        let mut root = row(4242, &format!("C:\\{long_dir}\\editor.exe"), 0.0, 0);
+        root.proc.ppid = 1;
+        assert!(end_tree_plan(&[root], 4242, 999).is_ok());
+        let cmd = parse_cmdline(
+            b"app\0password1=hunter2\0-----BEGIN-PRIVATE-KEY-hunter2-----\0run\0",
+            "app",
+        );
+        assert!(!cmd.contains("hunter2"), "{cmd}");
+        assert!(cmd.contains("run"), "{cmd}");
     }
 }
