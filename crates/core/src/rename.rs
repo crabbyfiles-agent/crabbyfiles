@@ -16,6 +16,32 @@ use std::path::{Path, PathBuf};
 use crate::entry::format_date_utc;
 use crate::ops::{rename_path, OpError, OpResult};
 
+/// Hard cap on one expanded/planned name. A legal name is at most
+/// 255 bytes (see [`validate_new_name`]); the cap is generous for
+/// preview display while stopping pattern/find-replace
+/// amplification (`{name}` repeated, or a one-char find replaced
+/// by a huge string) from allocating unbounded memory per row
+/// before validation ever runs. Output past the cap is cut, so
+/// the result stays >255 bytes and validation still rejects it
+/// instead of a truncated name silently becoming usable.
+const MAX_EXPANDED_NAME_BYTES: usize = 4096;
+
+fn push_capped(out: &mut String, s: &str) {
+    if out.len() >= MAX_EXPANDED_NAME_BYTES {
+        return;
+    }
+    let room = MAX_EXPANDED_NAME_BYTES - out.len();
+    if s.len() <= room {
+        out.push_str(s);
+    } else {
+        let mut end = room;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.push_str(&s[..end]);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RenameSpec {
     /// e.g. `"{name} ({n})"` or `"IMG_{n:04}.{ext}"`. Empty = keep name.
@@ -69,7 +95,7 @@ fn expand_pattern(
         if c == '{' {
             if chars.peek() == Some(&'{') {
                 chars.next();
-                out.push('{');
+                push_capped(&mut out, "{");
                 continue;
             }
             let mut token = String::new();
@@ -82,8 +108,8 @@ fn expand_pattern(
                 token.push(inner);
             }
             if !closed {
-                out.push('{');
-                out.push_str(&token);
+                push_capped(&mut out, "{");
+                push_capped(&mut out, &token);
                 break;
             }
             let (key, arg) = match token.split_once(':') {
@@ -91,29 +117,29 @@ fn expand_pattern(
                 None => (token.as_str(), None),
             };
             match key {
-                "name" => out.push_str(stem),
-                "ext" => out.push_str(ext),
-                "fullname" => out.push_str(fullname),
-                "parent" => out.push_str(parent),
-                "date" => out.push_str(&format_date_utc(modified_unix)),
+                "name" => push_capped(&mut out, stem),
+                "ext" => push_capped(&mut out, ext),
+                "fullname" => push_capped(&mut out, fullname),
+                "parent" => push_capped(&mut out, parent),
+                "date" => push_capped(&mut out, &format_date_utc(modified_unix)),
                 "n" => {
                     let width = arg
                         .and_then(|a| a.parse::<usize>().ok())
                         .unwrap_or(0)
                         .min(32);
-                    out.push_str(&format!("{n:0width$}"));
+                    push_capped(&mut out, &format!("{n:0width$}"));
                 }
                 _ => {
                     // Unknown placeholder: keep literally so mistakes are visible.
-                    out.push('{');
-                    out.push_str(&token);
-                    out.push('}');
+                    push_capped(&mut out, "{");
+                    push_capped(&mut out, &token);
+                    push_capped(&mut out, "}");
                 }
             }
         } else if c == '}' && chars.peek() == Some(&'}') {
             chars.next();
-            out.push('}');
-        } else {
+            push_capped(&mut out, "}");
+        } else if out.len() < MAX_EXPANDED_NAME_BYTES {
             out.push(c);
         }
     }
@@ -125,7 +151,21 @@ fn replace_plain(haystack: &str, find: &str, replace: &str, case_sensitive: bool
         return haystack.to_string();
     }
     if case_sensitive {
-        return haystack.replace(find, replace);
+        // Capped manual scan: `str::replace` would materialize
+        // the full amplified result (one-char find, huge
+        // replacement, many matches) before any bound applies.
+        let mut out = String::new();
+        let mut rest = haystack;
+        while let Some(at) = rest.find(find) {
+            push_capped(&mut out, &rest[..at]);
+            push_capped(&mut out, replace);
+            rest = &rest[at + find.len()..];
+            if out.len() >= MAX_EXPANDED_NAME_BYTES {
+                return out;
+            }
+        }
+        push_capped(&mut out, rest);
+        return out;
     }
     // Lowercasing can change byte lengths and char counts
     // (U+0130 -> i + combining dot), so offsets in the lowered
@@ -168,10 +208,13 @@ fn replace_plain(haystack: &str, find: &str, replace: &str, case_sensitive: bool
             .map(|i| &map[i]);
         match (start_entry, end_entry) {
             (Some(se), Some(ee)) if se.2 >= orig_cursor => {
-                out.push_str(&haystack[orig_cursor..se.2]);
-                out.push_str(replace);
+                push_capped(&mut out, &haystack[orig_cursor..se.2]);
+                push_capped(&mut out, replace);
                 orig_cursor = ee.3;
                 lower_cursor = end;
+                if out.len() >= MAX_EXPANDED_NAME_BYTES {
+                    return out;
+                }
             }
             _ => {
                 // Unaligned (match starts/ends inside one char's
@@ -185,7 +228,7 @@ fn replace_plain(haystack: &str, find: &str, replace: &str, case_sensitive: bool
             }
         }
     }
-    out.push_str(&haystack[orig_cursor..]);
+    push_capped(&mut out, &haystack[orig_cursor..]);
     out
 }
 
@@ -208,11 +251,19 @@ pub fn new_name_for(path: &Path, spec: &RenameSpec, n: u64) -> String {
         .and_then(|p| p.file_name())
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let modified = std::fs::metadata(path)
+    // The link itself, not its target: renaming a symlink must
+    // date-stamp from the link the user selected, and a dangling
+    // link still has its own mtime. Pre-epoch times keep their
+    // sign instead of collapsing to 1970.
+    let modified = std::fs::symlink_metadata(path)
         .ok()
         .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
+        .map(|t| match t.duration_since(std::time::UNIX_EPOCH) {
+            Ok(d) => i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+            Err(e) => i64::try_from(e.duration().as_secs())
+                .map(|s| -s)
+                .unwrap_or(i64::MIN),
+        })
         .unwrap_or(0);
 
     let mut name = if spec.pattern.is_empty() {
@@ -435,6 +486,19 @@ pub fn batch_rename(paths: &[PathBuf], spec: &RenameSpec) -> OpResult<Vec<PathBu
         // name must not fail (or worse, be clobbered by) the batch.
         let mut attempt = 0u32;
         let temp_name = loop {
+            // Bounded probing: a folder squatted with temp names
+            // must fail the batch, not spin (and eventually wrap
+            // the counter) forever.
+            if attempt > 10_000 {
+                for (done, plan) in temps.iter().zip(plans.iter()) {
+                    if done != &plan.from {
+                        if let Some(orig) = plan.from.file_name() {
+                            let _ = rename_path(done, &orig.to_string_lossy());
+                        }
+                    }
+                }
+                return Err(OpError::Conflict(plan.from.clone()));
+            }
             let candidate = if attempt == 0 {
                 format!(".crabby-rename-{}-{i}", std::process::id())
             } else {
@@ -1213,5 +1277,51 @@ mod chief2211_tests {
     fn chief2211_validate_rejects_leading_space() {
         assert!(validate_new_name(" report.txt").is_err());
         assert!(validate_new_name("report.txt").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod chief1511_tests {
+    use super::*;
+
+    #[test]
+    fn pattern_and_replace_amplification_capped() {
+        let path = PathBuf::from("/tmp/some-reasonably-long-stem-name.txt");
+        let spec = RenameSpec {
+            pattern: "{name}".repeat(100_000),
+            ..Default::default()
+        };
+        let name = new_name_for(&path, &spec, 1);
+        assert!(name.len() <= MAX_EXPANDED_NAME_BYTES, "{}", name.len());
+        assert!(
+            validate_new_name(&name).is_err(),
+            "still rejected, not truncated-valid"
+        );
+
+        // One-char find, huge replacement, many matches.
+        let spec = RenameSpec {
+            pattern: "aaaaaaaaaaaaaaaaaaaa.txt".into(),
+            find: "a".into(),
+            replace: "x".repeat(100_000),
+            ..Default::default()
+        };
+        let name = new_name_for(&path, &spec, 1);
+        assert!(name.len() <= MAX_EXPANDED_NAME_BYTES + 4, "{}", name.len());
+        // Case-insensitive path is capped too.
+        let spec = RenameSpec {
+            case_sensitive: false,
+            ..spec
+        };
+        let name = new_name_for(&path, &spec, 1);
+        assert!(name.len() <= MAX_EXPANDED_NAME_BYTES + 4, "{}", name.len());
+        // Ordinary renames are untouched.
+        let spec = RenameSpec {
+            pattern: "{name} ({n})".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            new_name_for(&path, &spec, 2),
+            "some-reasonably-long-stem-name (2)"
+        );
     }
 }

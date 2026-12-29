@@ -741,18 +741,40 @@ pub fn decode_text(data: &[u8], encoding: TextEncoding) -> String {
     }
 }
 
+/// Per-line cap for preview display: one hostile line (a
+/// minified/blob file with no newline in the read head) must not
+/// be retained or handed to the UI whole.
+const MAX_PREVIEW_LINE_CHARS: usize = 4096;
+
+fn cap_preview_line(line: &str) -> (String, bool) {
+    if line.chars().count() <= MAX_PREVIEW_LINE_CHARS {
+        (line.to_string(), false)
+    } else {
+        (line.chars().take(MAX_PREVIEW_LINE_CHARS).collect(), true)
+    }
+}
+
 /// First `max_lines` lines of a text file's leading bytes.
 pub fn preview_text(data: &[u8], max_lines: usize) -> TextPreview {
     let encoding = detect_encoding(data);
     let text = decode_text(data, encoding);
-    let mut lines: Vec<String> = text
-        .lines()
-        .take(max_lines)
-        .map(|l| l.to_string())
-        .collect();
-    let truncated = text.lines().count() > max_lines;
+    // Single pass: counting all lines first would rescan (and
+    // the retained lines are capped per line, above).
+    let mut lines: Vec<String> = Vec::new();
+    let mut truncated = false;
+    for line in text.lines() {
+        if lines.len() >= max_lines {
+            truncated = true;
+            break;
+        }
+        let (line, clipped) = cap_preview_line(line);
+        truncated |= clipped;
+        lines.push(line);
+    }
     if lines.is_empty() && !text.is_empty() {
-        lines.push(text);
+        let (line, clipped) = cap_preview_line(&text);
+        truncated |= clipped;
+        lines.push(line);
     }
     TextPreview {
         encoding,
@@ -914,7 +936,10 @@ impl PreviewDocument {
     }
     fn field(&mut self, label: &str, value: impl Into<String>) {
         let value = value.into();
-        let value = value.trim().trim_matches('\0').trim().to_string();
+        let value = value.trim().trim_matches('\0').trim();
+        // Metadata values come from hostile files (EXIF, tags,
+        // headers): cap what is retained/displayed per field.
+        let (value, _) = cap_preview_line(value);
         if !value.is_empty() && !self.fields.iter().any(|(l, _)| l == label) {
             self.fields.push((label.to_string(), value));
         }
@@ -926,7 +951,15 @@ impl PreviewDocument {
     }
     fn set_lines(&mut self, lines: Vec<String>, max_lines: usize) {
         self.truncated = lines.len() > max_lines;
-        self.lines = lines.into_iter().take(max_lines).collect();
+        self.lines = lines
+            .into_iter()
+            .take(max_lines)
+            .map(|l| {
+                let (l, clipped) = cap_preview_line(&l);
+                self.truncated |= clipped;
+                l
+            })
+            .collect();
     }
 }
 
@@ -4700,5 +4733,34 @@ mod tests {
         assert!(xml_tag_text(&xml, "title").is_none());
         let xml = "<a".repeat(50_000);
         assert!(xml_tag_text(&xml, "title").is_none());
+    }
+}
+
+#[cfg(test)]
+mod chief1511_tests {
+    use super::*;
+
+    #[test]
+    fn preview_lines_and_fields_capped() {
+        let blob = vec![b'x'; 300_000];
+        let preview = preview_text(&blob, 10);
+        assert_eq!(preview.lines.len(), 1);
+        assert!(preview.lines[0].chars().count() <= MAX_PREVIEW_LINE_CHARS);
+        assert!(preview.truncated);
+
+        let many = b"one\ntwo\nthree\n";
+        let preview = preview_text(many, 2);
+        assert_eq!(preview.lines, vec!["one".to_string(), "two".to_string()]);
+        assert!(preview.truncated);
+        let preview = preview_text(many, 10);
+        assert_eq!(preview.lines.len(), 3);
+        assert!(!preview.truncated);
+
+        let mut doc = PreviewDocument::new(PreviewHandlerKind::Text);
+        doc.field("Title", "y".repeat(100_000));
+        assert!(doc.fields[0].1.chars().count() <= MAX_PREVIEW_LINE_CHARS);
+        doc.set_lines(vec!["z".repeat(100_000)], 5);
+        assert!(doc.lines[0].chars().count() <= MAX_PREVIEW_LINE_CHARS);
+        assert!(doc.truncated);
     }
 }

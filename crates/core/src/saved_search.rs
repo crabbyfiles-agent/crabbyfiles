@@ -38,6 +38,38 @@ use crate::library::Collection;
 use crate::search::SearchIndex;
 use crate::xattr::bplist;
 
+/// Input cap for every saved-search/library parser entry point.
+/// These files are small XML/plist documents; the app already
+/// bounds its read at the same size, and the parsers enforce it
+/// themselves so no caller can hand them an unbounded buffer to
+/// lossy-decode, scan, and retain as element text.
+const MAX_SAVED_SEARCH_BYTES: usize = 16 * 1024 * 1024;
+
+fn check_input_len(data: &[u8]) -> Result<(), String> {
+    if data.len() > MAX_SAVED_SEARCH_BYTES {
+        return Err("saved search file too large".into());
+    }
+    Ok(())
+}
+
+/// Bounded echo of hostile text for error messages: errors are
+/// shown in the status bar and may be logged, so a megabyte-long
+/// element/attribute/key name must not be copied into them whole
+/// (nor its control/bidi characters raw). Short names pass
+/// through unchanged.
+fn echo(s: &str) -> String {
+    const MAX_ECHO_CHARS: usize = 80;
+    let mut out: String = s
+        .chars()
+        .take(MAX_ECHO_CHARS)
+        .map(|c| if c.is_control() { '\u{fffd}' } else { c })
+        .collect();
+    if s.chars().count() > MAX_ECHO_CHARS {
+        out.push_str("...");
+    }
+    out
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SavedSearchFormat {
     WindowsSearchMs,
@@ -114,6 +146,7 @@ impl SavedSearch {
 /// (saved searches carry their display name in the file name on
 /// both platforms).
 pub fn parse_saved_search(name_hint: &str, data: &[u8]) -> Result<SavedSearch, String> {
+    check_input_len(data)?;
     let lower = name_hint.to_ascii_lowercase();
     if lower.ends_with(".search-ms") || data.windows(14).any(|w| w == b"persistedQuery") {
         parse_search_ms(strip_ext(name_hint), data)
@@ -579,6 +612,7 @@ fn spotlight_date_to_query(op: &str, value: &str) -> Option<String> {
 // ---- Bounded mini-XML ------------------------------------------------
 
 pub mod xml {
+    use super::echo;
     use std::collections::BTreeMap;
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -797,7 +831,7 @@ pub mod xml {
                     .chars()
                     .any(|c| matches!(c, '/' | '=' | '<' | '>' | '"' | '\'') || c.is_control())
             {
-                return Err(format!("invalid element name {name:?}"));
+                return Err(format!("invalid element name {:?}", echo(&name)));
             }
             let attrs = parse_attrs(parts.next().unwrap_or(""))?;
             self.bump(tag_end + 1);
@@ -813,15 +847,16 @@ pub mod xml {
             loop {
                 let rest = self.rest();
                 if rest.is_empty() {
-                    return Err(format!("unterminated element <{}>", element.name));
+                    return Err(format!("unterminated element <{}>", echo(&element.name)));
                 }
                 if let Some(stripped) = rest.strip_prefix("</") {
                     let end = stripped.find('>').ok_or("unterminated closing tag")?;
                     let closing = stripped[..end].trim_end();
                     if closing != element.name {
                         return Err(format!(
-                            "mismatched closing tag </{closing}> for <{}>",
-                            element.name
+                            "mismatched closing tag </{}> for <{}>",
+                            echo(closing),
+                            echo(&element.name)
                         ));
                     }
                     self.bump(2 + end + 1);
@@ -888,7 +923,7 @@ pub mod xml {
             first = false;
             rest = trimmed;
             let Some(eq) = rest.find('=') else {
-                return Err(format!("malformed attribute near {rest:?}"));
+                return Err(format!("malformed attribute near {:?}", echo(rest)));
             };
             let name = rest[..eq].trim_end();
             if name.is_empty()
@@ -896,21 +931,21 @@ pub mod xml {
                     .chars()
                     .any(|c| c.is_whitespace() || matches!(c, '/' | '<' | '>' | '"' | '\''))
             {
-                return Err(format!("invalid attribute name {name:?}"));
+                return Err(format!("invalid attribute name {:?}", echo(name)));
             }
             rest = rest[eq + 1..].trim_start();
             let Some(quote) = rest.chars().next().filter(|c| *c == '"' || *c == '\'') else {
-                return Err(format!("attribute {name} value must be quoted"));
+                return Err(format!("attribute {} value must be quoted", echo(name)));
             };
             rest = &rest[1..];
             let Some(end) = rest.find(quote) else {
-                return Err(format!("unterminated attribute {name}"));
+                return Err(format!("unterminated attribute {}", echo(name)));
             };
             if attrs
                 .insert(name.to_string(), decode_entities(&rest[..end]))
                 .is_some()
             {
-                return Err(format!("duplicate attribute {name}"));
+                return Err(format!("duplicate attribute {}", echo(name)));
             }
             rest = &rest[end + 1..];
         }
@@ -951,12 +986,13 @@ fn valid_iso_date(value: &str) -> bool {
 
 /// Parse a `.search-ms` persistedQuery document.
 pub fn parse_search_ms(name: &str, data: &[u8]) -> Result<SavedSearch, String> {
+    check_input_len(data)?;
     let text = decode_xml_text(data);
     let root = xml::parse(&text)?;
     if root.name != "persistedQuery" {
         return Err(format!(
             "root element is <{}>, not <persistedQuery>",
-            root.name
+            echo(&root.name)
         ));
     }
     let mut scopes = Vec::new();
@@ -1135,6 +1171,7 @@ fn decode_xml_text(data: &[u8]) -> String {
 
 /// Parse an XML plist into the shared [`bplist::Value`] model.
 pub fn parse_plist_xml(text: &str) -> Result<bplist::Value, String> {
+    check_input_len(text.as_bytes())?;
     let root = xml::parse(text)?;
     let dict = if root.name == "plist" {
         root.children.first().ok_or("empty plist")?
@@ -1154,7 +1191,10 @@ fn plist_value(el: &xml::Element, depth: usize) -> Result<bplist::Value, String>
             let mut children = el.children.iter();
             while let Some(key) = children.next() {
                 if key.name != "key" {
-                    return Err(format!("expected <key> in dict, found <{}>", key.name));
+                    return Err(format!(
+                        "expected <key> in dict, found <{}>",
+                        echo(&key.name)
+                    ));
                 }
                 let value = children.next().ok_or("dict key without value")?;
                 // Duplicate keys poison the dict: last-wins would
@@ -1163,7 +1203,7 @@ fn plist_value(el: &xml::Element, depth: usize) -> Result<bplist::Value, String>
                     .insert(key.text.clone(), plist_value(value, depth + 1)?)
                     .is_some()
                 {
-                    return Err(format!("duplicate plist key {:?}", key.text));
+                    return Err(format!("duplicate plist key {:?}", echo(&key.text)));
                 }
             }
             bplist::Value::Dict(map)
@@ -1184,7 +1224,7 @@ fn plist_value(el: &xml::Element, depth: usize) -> Result<bplist::Value, String>
             let cleaned: String = el.text.chars().filter(|c| !c.is_whitespace()).collect();
             bplist::Value::Data(base64_decode(&cleaned).ok_or("bad base64 data")?)
         }
-        other => return Err(format!("unknown plist element <{other}>")),
+        other => return Err(format!("unknown plist element <{}>", echo(other))),
     })
 }
 
@@ -1197,10 +1237,10 @@ fn parse_plist_integer(text: &str) -> Result<i64, String> {
         || (digits.len() > 1 && digits.starts_with('0'))
         || text == "-0"
     {
-        return Err(format!("bad plist integer {text:?}"));
+        return Err(format!("bad plist integer {:?}", echo(text)));
     }
     text.parse()
-        .map_err(|_| format!("bad plist integer {text:?}"))
+        .map_err(|_| format!("bad plist integer {:?}", echo(text)))
 }
 
 /// Canonical plist real: a finite decimal, or Apple's exact
@@ -1231,12 +1271,12 @@ fn parse_plist_real(text: &str) -> Result<f64, String> {
             !e.is_empty() && e.bytes().all(|b| b.is_ascii_digit())
         });
     if !canonical {
-        return Err(format!("bad plist real {text:?}"));
+        return Err(format!("bad plist real {:?}", echo(text)));
     }
     text.parse::<f64>()
         .ok()
         .filter(|v| v.is_finite())
-        .ok_or_else(|| format!("bad plist real {text:?}"))
+        .ok_or_else(|| format!("bad plist real {:?}", echo(text)))
 }
 
 fn base64_decode(s: &str) -> Option<Vec<u8>> {
@@ -1299,6 +1339,14 @@ pub fn write_plist_xml(root: &bplist::Value) -> String {
 }
 
 fn plist_write(v: &bplist::Value, depth: usize, out: &mut String) {
+    // A programmatically built (or foreign-parsed) value nested
+    // arbitrarily deep must not overflow the stack or emit
+    // quadratic indentation; past the parser's own depth cap the
+    // subtree is written as an empty string.
+    if depth > 64 {
+        out.push_str("<string></string>\n");
+        return;
+    }
     let pad = "\t".repeat(depth);
     match v {
         bplist::Value::Dict(map) => {
@@ -1361,6 +1409,7 @@ fn base64_encode(data: &[u8]) -> String {
 
 /// Parse a `.savedSearch` (XML plist or bplist).
 pub fn parse_saved_search_plist(name: &str, data: &[u8]) -> Result<SavedSearch, String> {
+    check_input_len(data)?;
     let root = if data.starts_with(b"bplist00") {
         bplist::parse(data)?
     } else {
@@ -1526,12 +1575,13 @@ pub fn known_folder_name(guid: &str) -> Option<&'static str> {
 }
 
 pub fn parse_library_ms(name: &str, data: &[u8]) -> Result<WindowsLibrary, String> {
+    check_input_len(data)?;
     let text = decode_xml_text(data);
     let root = xml::parse(&text)?;
     if root.name != "libraryDescription" {
         return Err(format!(
             "root element is <{}>, not <libraryDescription>",
-            root.name
+            echo(&root.name)
         ));
     }
     let lib_name = root
@@ -2097,5 +2147,50 @@ mod tests {
             spotlight_date_to_query(">", "2026-01-02").as_deref(),
             Some("dm:>2026-01-02")
         );
+    }
+}
+
+#[cfg(test)]
+mod chief1511_tests {
+    use super::*;
+
+    #[test]
+    fn oversize_input_refused_at_every_entry_point() {
+        let big = vec![b'x'; MAX_SAVED_SEARCH_BYTES + 1];
+        assert!(parse_saved_search("x.search-ms", &big).is_err());
+        assert!(parse_search_ms("x", &big).is_err());
+        assert!(parse_saved_search_plist("x", &big).is_err());
+        assert!(parse_library_ms("x", &big).is_err());
+        let big_text = "x".repeat(MAX_SAVED_SEARCH_BYTES + 1);
+        assert!(parse_plist_xml(&big_text).is_err());
+    }
+
+    #[test]
+    fn hostile_names_bounded_in_errors() {
+        let long = "a".repeat(100_000);
+        let xml = format!("<{long} attr=\"1\" attr=\"2\"/>");
+        // Duplicate-attribute error names the attribute, not the tag;
+        // use an invalid element name for the long echo instead.
+        let xml2 = format!("<{}=bad/>", long);
+        for doc in [xml, xml2] {
+            let err = parse_plist_xml(&doc).unwrap_err();
+            assert!(err.len() < 300, "{} bytes: {err:.80}", err.len());
+        }
+        let err = parse_search_ms("x", format!("<{long}/>").as_bytes()).unwrap_err();
+        assert!(err.len() < 300, "{} bytes", err.len());
+        assert_eq!(echo("short"), "short");
+    }
+
+    #[test]
+    fn deeply_nested_value_writes_without_recursing_forever() {
+        let mut v = bplist::Value::Str("leaf".into());
+        for _ in 0..10_000 {
+            v = bplist::Value::Array(vec![v]);
+        }
+        let out = write_plist_xml(&v);
+        assert!(out.len() < 100_000, "{}", out.len());
+        // Dropping the deep value is the caller's concern; leak it
+        // here so the test does not exercise recursive Drop.
+        std::mem::forget(v);
     }
 }
