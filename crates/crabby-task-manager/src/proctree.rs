@@ -56,10 +56,16 @@ pub fn parent_link_plausible(child: &ProcInfo, parent: &ProcInfo) -> bool {
 /// The canonical rows of a snapshot: first row per pid, pid 0
 /// dropped, input order preserved.
 pub fn canonical_refs<'a>(rows: &[&'a ProcRow]) -> Vec<&'a ProcRow> {
+    // Capped at one sampler snapshot, like every other
+    // consumer: an injected slice of a million distinct pids
+    // must not make the tree/rollup/health model allocate
+    // for all of them. `take` stops pulling once the cap is
+    // met, so the seen-set stays bounded too.
     let mut seen: HashSet<u32> = HashSet::new();
     rows.iter()
         .copied()
         .filter(|r| r.proc.pid != 0 && seen.insert(r.proc.pid))
+        .take(crate::bounded::MAX_PROCESSES)
         .collect()
 }
 
@@ -132,18 +138,38 @@ pub fn protected_reason(row: &ProcRow, self_pid: u32) -> Option<&'static str> {
     if p.ppid == 0 {
         return Some("kernel/system process (no parent)");
     }
-    let name = p.name.trim();
-    const CRITICAL: [&str; 8] = [
-        "System",
-        "Registry",
-        "smss.exe",
-        "csrss.exe",
-        "wininit.exe",
-        "winlogon.exe",
-        "services.exe",
-        "lsass.exe",
+    // Compare the name Windows would see: the basename, with
+    // trailing dots/spaces (stripped by Windows path rules)
+    // and invisible format characters removed, and with or
+    // without the `.exe` suffix. A critical process renamed
+    // `lsass.exe.`, `C:\\Windows\\System32\\lsass.exe` or
+    // with a zero-width character glued on is still the
+    // critical process; a user process borrowing the name
+    // only protects itself, as before.
+    let base = p
+        .name
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(&p.name)
+        .trim_matches(|c: char| {
+            c.is_whitespace()
+                || c == '.'
+                || matches!(c as u32, 0x00AD | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0xFEFF)
+        });
+    let stem = base
+        .strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".EXE"))
+        .unwrap_or(base);
+    // `services` bare is an ordinary name on Linux; only
+    // `services.exe` is the Windows critical process. The
+    // other stems are distinctive enough bare.
+    const CRITICAL: [&str; 7] = [
+        "System", "Registry", "smss", "csrss", "wininit", "winlogon", "lsass",
     ];
-    if CRITICAL.iter().any(|c| name.eq_ignore_ascii_case(c)) {
+    let had_exe = stem.len() != base.len();
+    if CRITICAL.iter().any(|c| stem.eq_ignore_ascii_case(c))
+        || (had_exe && stem.eq_ignore_ascii_case("services"))
+    {
         return Some("critical system process");
     }
     None
@@ -618,6 +644,36 @@ mod tests {
                     "{key:?} {descending} filter reordered"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn chief1041_canonical_cap_and_critical_name_spellings() {
+        let rows: Vec<ProcRow> = (0..crate::bounded::MAX_PROCESSES as u32 + 100)
+            .map(|i| row(i + 2, 1, "p"))
+            .collect();
+        assert_eq!(canonical_rows(&rows).len(), crate::bounded::MAX_PROCESSES);
+        for name in [
+            "lsass.exe",
+            "LSASS.EXE",
+            "lsass",
+            "lsass.exe.",
+            "lsass.exe ",
+            "C:\\Windows\\System32\\lsass.exe",
+            "lsass.exe\u{200b}",
+            "smss.exe",
+            "System",
+        ] {
+            assert!(
+                protected_reason(&row(4242, 1, name), 999).is_some(),
+                "{name:?} must be protected"
+            );
+        }
+        for name in ["lsass-helper", "my-lsass.exe", "systemd", "registry-editor"] {
+            assert!(
+                protected_reason(&row(4242, 1, name), 999).is_none(),
+                "{name:?} is not a critical process"
+            );
         }
     }
 }

@@ -143,6 +143,17 @@ pub fn truncate_chars(s: &str, max_chars: usize) -> String {
     out
 }
 
+/// The first `max_chars` characters of `s` as a slice, with
+/// no allocation and no scan past the cap. Search/filter
+/// paths use this instead of materialising a truncated copy
+/// of every hostile field only to lowercase and discard it.
+pub fn prefix_chars(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((at, _)) => &s[..at],
+        None => s,
+    }
+}
+
 /// Key names whose values are credentials wherever they
 /// appear as `--key=value`, `--key value`, `key=value`,
 /// `KEY=value` or a `Key: value` header. Matched
@@ -180,40 +191,158 @@ const SECRET_KEY_MARKERS: &[&str] = &[
     "response",
 ];
 
+fn is_format_char(c: char) -> bool {
+    matches!(c as u32, 0x00AD | 0x061C | 0x180E | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF)
+}
+
+/// Normalise a credential *key name* for matching, whatever
+/// encoding layer it arrived through: percent-encoding
+/// (`pass%77ord`, `x%2Dapi%2Dkey`), JSON string escapes
+/// (`pass\u0077ord`), `+` for a space in a query key, and
+/// invisible format characters glued into the name are all
+/// spellings of the same key, so matching must see through
+/// them generatively rather than enumerate each spelling.
+/// Bounded by the token, which the caller already capped.
+fn normalize_key(key: &str) -> String {
+    let mut out = String::with_capacity(key.len());
+    let mut chars = key.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '%' => {
+                let hex: String = chars.by_ref().take(2).collect();
+                match u8::from_str_radix(&hex, 16) {
+                    Ok(b) if hex.len() == 2 && b.is_ascii() => out.push(b as char),
+                    _ => {
+                        out.push('%');
+                        out.push_str(&hex);
+                    }
+                }
+            }
+            '\\' if matches!(chars.peek(), Some('u' | 'U')) => {
+                chars.next();
+                let hex: String = chars.by_ref().take(4).collect();
+                match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                    Some(decoded) if hex.len() == 4 => out.push(decoded),
+                    _ => {
+                        out.push_str("\\u");
+                        out.push_str(&hex);
+                    }
+                }
+            }
+            '+' => out.push('-'),
+            c if is_format_char(c) => {}
+            c => out.push(c),
+        }
+    }
+    out.to_ascii_lowercase()
+}
+
 fn key_is_secret(key: &str) -> bool {
-    let key = key.trim_start_matches('-').to_ascii_lowercase();
+    let key = normalize_key(key.trim_start_matches('-'));
     // `author`/`authority` contain "auth" and `tokenizer`
     // contains "token", but neither is a credential; require
-    // the marker to appear as whole `-`/`_`-separated
-    // segments. Multi-segment markers (`api-key`) must appear
-    // as a contiguous run, so `x-api-key`, `X_API_KEY` and
+    // the marker to appear as whole separated segments.
+    // Multi-segment markers (`api-key`) must appear as a
+    // contiguous run, so `x-api-key`, `X_API_KEY` and
     // `ssh-private-key` hit even though no single segment
-    // equals the marker.
+    // equals the marker. Separators include the punctuation
+    // other grammars glue keys with (`amp;token` from an
+    // HTML-escaped query, `a+b` query keys after
+    // normalisation, dotted config keys).
     // Punctuation glued to the key by quoting/JSON/URL syntax
-    // (`{"password"`, `?token`, `;Password`) is not part of the
-    // name: trim it per segment so those shapes still match.
-    let segments: Vec<&str> = key
-        .split(['-', '_', '.'])
-        .map(|segment| segment.trim_matches(|c: char| !c.is_ascii_alphanumeric()))
+    // (`{"password"`, `?token`, `;Password`) is not part of
+    // the name: trim it per segment so those shapes match.
+    // Plurals are the same key (`credentials`, `tokens`,
+    // `passwords`, `cookies`): a trailing `s` is morphology,
+    // not a different name.
+    let segments: Vec<String> = key
+        .split(['-', '_', '.', ';', '&', ':', '/'])
+        .map(|segment| {
+            segment
+                .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+                .to_string()
+        })
         .filter(|segment| !segment.is_empty())
+        .map(|segment| {
+            if segment.len() > 3 && segment.ends_with('s') && !segment.ends_with("ss") {
+                segment[..segment.len() - 1].to_string()
+            } else {
+                segment
+            }
+        })
         .collect();
     if SECRET_KEY_MARKERS.iter().any(|marker| {
         let marker_segments: Vec<&str> = marker.split(['-', '_']).collect();
         segments
             .windows(marker_segments.len())
-            .any(|window| window == marker_segments.as_slice())
+            .any(|window| {
+                window
+                    .iter()
+                    .map(String::as_str)
+                    .eq(marker_segments.iter().copied())
+            })
+            // The marker spelled as one glued word
+            // (`apikey`, `privatekey`).
+            || segments.iter().any(|segment| {
+                segment.len() == marker.len() - 1
+                    && segment
+                        .chars()
+                        .eq(marker.chars().filter(|c| *c != '-' && *c != '_'))
+            })
     }) {
         return true;
     }
-    // Glued names with no separator: `PGPASSWORD`,
-    // `DBPASSWD`, `clientsecret`, `accesstoken`. Suffix-only
-    // (never prefix) so `tokenizer`/`secretary` stay visible,
-    // and `pass` is excluded here so `compass`/`bypass` do
-    // not match; bare `pass` as a whole segment above does.
-    segments.iter().any(|segment| {
-        ["password", "passwd", "passphrase", "token", "secret"]
+    // A `key` segment is a credential when qualified by what
+    // kind of key it is (`signing-key`, `encryption_key`,
+    // `master-key`, `client-key`); a bare `--key` (a lookup
+    // key, a keyboard layout) is not assumed secret.
+    const KEY_QUALIFIERS: &[&str] = &[
+        "api",
+        "access",
+        "private",
+        "signing",
+        "encryption",
+        "master",
+        "secret",
+        "auth",
+        "session",
+        "client",
+        "server",
+        "ssh",
+        "gpg",
+        "pgp",
+    ];
+    if segments.iter().any(|segment| segment == "key")
+        && segments
             .iter()
-            .any(|suffix| segment.len() > suffix.len() && segment.ends_with(suffix))
+            .any(|segment| KEY_QUALIFIERS.contains(&segment.as_str()))
+    {
+        return true;
+    }
+    // Glued names with no separator, by morphology rather
+    // than by listing each compound: a marker as a suffix
+    // (`PGPASSWORD`, `clientsecret`, `accesstoken`,
+    // `mysession`, `userpin`) or as a prefix followed by a
+    // value-naming tail (`sessionid`, `tokenvalue`,
+    // `passwordhash`, `otpcode`). Suffix `pass` is excluded
+    // so `compass`/`bypass` stay visible, and a prefix must
+    // end in a recognised tail so `tokenizer`/`secretary`/
+    // `author` stay visible too.
+    const VALUE_TAILS: &[&str] = &[
+        "id", "code", "key", "value", "hash", "data", "string", "text",
+    ];
+    segments.iter().any(|segment| {
+        SECRET_KEY_MARKERS.iter().any(|marker| {
+            let marker: String = marker.chars().filter(|c| *c != '-' && *c != '_').collect();
+            (marker != "pass" && segment.len() > marker.len() && segment.ends_with(&marker))
+                || (segment.len() > marker.len()
+                    && segment.starts_with(&marker)
+                    && VALUE_TAILS.contains(&&segment[marker.len()..]))
+        }) || KEY_QUALIFIERS.iter().any(|qualifier| {
+            segment.len() == qualifier.len() + 3
+                && segment.starts_with(qualifier)
+                && segment.ends_with("key")
+        })
     })
 }
 
@@ -342,8 +471,81 @@ pub fn redact_cmdline(cmdline: &str) -> String {
     // program name is not necessarily the previous token.
     let mut pass_flag_context = false;
     let mut sshpass_context = false;
-    for token in bounded.split(' ') {
+    // A bare secret-named key (`password`, `"password"`,
+    // `DB_PASSWORD`) whose assignment separator has not
+    // arrived yet: `password = hunter`, `password: hunter`
+    // and `"password" : "hunter"` are the same assignment
+    // grammar as `password=hunter` with the separator as its
+    // own token, and must mask the same value.
+    let mut pending_key = false;
+    // PEM private-key blocks: the header is not secret, the
+    // base64 body is, however many tokens it spans.
+    let mut pem_header: Option<bool> = None; // Some(is_private)
+    let mut pem_body = false;
+    let mut pem_end_header = false;
+    // Any whitespace (tab/newline/CR in a startup Exec or an
+    // injected cmdline, not just the space the sampler joins
+    // argv with) and invisible format characters separate
+    // tokens for redaction purposes: `--password\thunter`
+    // must not slip past a space-only split.
+    for token in bounded.split(|c: char| c.is_whitespace() || is_format_char(c)) {
         if token.is_empty() {
+            continue;
+        }
+        let bare = token.trim_matches(|c: char| c == '"' || c == '\'');
+        if pem_body {
+            if bare.starts_with("-----END") {
+                pem_body = false;
+                pem_end_header = true;
+                out.push(token.to_string());
+            }
+            // Body tokens are dropped; one mask was pushed
+            // when the body began.
+            continue;
+        }
+        if pem_end_header {
+            out.push(token.to_string());
+            if bare.ends_with("-----") && bare != "-----END" {
+                pem_end_header = false;
+            }
+            continue;
+        }
+        if let Some(is_private) = pem_header {
+            out.push(token.to_string());
+            let is_private = is_private || bare.eq_ignore_ascii_case("private");
+            if bare.ends_with("-----") && bare != "-----BEGIN" {
+                pem_header = None;
+                if is_private {
+                    pem_body = true;
+                    out.push("\u{2022}\u{2022}\u{2022}".to_string());
+                }
+            } else {
+                pem_header = Some(is_private);
+            }
+            continue;
+        }
+        if bare.starts_with("-----BEGIN") {
+            // A PEM block is a credential value wherever it
+            // stands, including as the value of a masked flag
+            // (`--key -----BEGIN ...`): it supersedes the
+            // pending mask, which would otherwise consume
+            // only the header and leak the body.
+            mask_next = false;
+            mask_next_user_pass = false;
+            pending_key = false;
+            cookie_mode = false;
+            let is_private = bare.to_ascii_lowercase().contains("private");
+            out.push(token.to_string());
+            if bare.matches("-----").count() >= 2 {
+                // Whole header in one token
+                // (`-----BEGINPRIVATEKEY-----`).
+                if is_private {
+                    pem_body = true;
+                    out.push("\u{2022}\u{2022}\u{2022}".to_string());
+                }
+            } else {
+                pem_header = Some(is_private);
+            }
             continue;
         }
         match token.rsplit('/').next().unwrap_or(token) {
@@ -362,6 +564,26 @@ pub fn redact_cmdline(cmdline: &str) -> String {
             }
             continue;
         }
+        if pending_key {
+            pending_key = false;
+            if token == "=" || token == ":" {
+                out.push(token.to_string());
+                mask_next = true;
+                continue;
+            }
+            if let Some(rest) = token
+                .strip_prefix('=')
+                .or_else(|| token.strip_prefix(':'))
+                .filter(|rest| !rest.is_empty())
+            {
+                let _ = rest;
+                out.push(format!("{}•••", &token[..1]));
+                quote_mask = unclosed_quote(rest);
+                continue;
+            }
+            // No separator followed: the bare key was a word,
+            // not an assignment; process this token normally.
+        }
         if cookie_mode {
             // Pairs may be space-separated with no `;` at all
             // (`Cookie: a=b c=d https://…`): stay in cookie
@@ -374,12 +596,23 @@ pub fn redact_cmdline(cmdline: &str) -> String {
             cookie_mode = false;
         }
         if mask_next_user_pass {
+            if token == "=" || token == ":" {
+                out.push(token.to_string());
+                continue;
+            }
             out.push(redact_user_pass(token));
             mask_next_user_pass = false;
             quote_mask = unclosed_quote(token.trim_start_matches(|c| c != '"' && c != '\''));
             continue;
         }
         if mask_next {
+            // `--password = hunter`: the separator is its own
+            // token; masking it and stopping would leak the
+            // value after it.
+            if token == "=" || token == ":" {
+                out.push(token.to_string());
+                continue;
+            }
             // `Authorization: Bearer <token>`: the scheme word
             // is not the credential — swallow it and keep
             // masking so the token after it is what is hidden.
@@ -448,10 +681,15 @@ pub fn redact_cmdline(cmdline: &str) -> String {
             // its userinfo and query instead of only the part
             // after the first `=`.
             if !key.contains('/') && key_is_secret(key) {
-                // `--authorization=Bearer <token>`: the scheme
-                // word is not the credential — keep it visible
-                // and mask the token that follows.
-                if is_auth_scheme(value) {
+                if value.is_empty() {
+                    // `--password= hunter`: the value is the
+                    // next token, exactly as with `key: value`.
+                    out.push(token.to_string());
+                    mask_next = true;
+                } else if is_auth_scheme(value) {
+                    // `--authorization=Bearer <token>`: the
+                    // scheme word is not the credential — keep
+                    // it visible and mask the token that follows.
                     out.push(format!("{key}={value}"));
                     mask_next = true;
                 } else {
@@ -497,6 +735,22 @@ pub fn redact_cmdline(cmdline: &str) -> String {
                 }
                 continue;
             }
+        }
+        // A bare secret-named key: only an assignment if a
+        // separator follows (handled by `pending_key` above),
+        // so a program or subcommand named e.g. `token` keeps
+        // its following argument visible.
+        if !token.starts_with('-')
+            && !token.contains('/')
+            && token
+                .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '%'))
+            && key_is_secret(token)
+        {
+            out.push(token.to_string());
+            pending_key = true;
+            continue;
         }
         // `--token value` / `-password value`: a bare
         // secret-named flag masks the following token.
@@ -877,6 +1131,65 @@ mod tests {
             redact_cmdline("app https://host/x?signature=abc123&page=2"),
             "app https://host/x?signature=•••&page=2"
         );
+    }
+
+    #[test]
+    fn chief1041_redacts_assignment_grammar_and_encodings() {
+        // Separator as its own token, in every spacing.
+        for cmd in [
+            "app password = hunter2 run",
+            "app password= hunter2 run",
+            "app password =hunter2 run",
+            "app --password = hunter2 run",
+            "app --password= hunter2 run",
+            "app {\"password\" : \"hunter2\"} run",
+            "app Password = hunter2; Server=db",
+        ] {
+            let out = redact_cmdline(cmd);
+            assert!(!out.contains("hunter2"), "{cmd} -> {out}");
+        }
+        // Tab/newline/format-char separated flag values.
+        for cmd in [
+            "app --password\thunter2 run",
+            "app --password\nhunter2 run",
+            "app --password\u{200b}hunter2 run",
+            "curl -H Authorization:\tBearer hunter2 https://x.test",
+        ] {
+            let out = redact_cmdline(cmd);
+            assert!(!out.contains("hunter2"), "{cmd:?} -> {out}");
+        }
+        // Encoded key spellings are the same key.
+        for cmd in [
+            "app https://host/x?pass%77ord=hunter2&page=2",
+            "app https://host/x?x%2Dapi%2Dkey=hunter2",
+            "app https://host/x?a=1&amp;token=hunter2",
+            "app {\"pass\\u0077ord\":\"hunter2\"}",
+            "app --credentials=hunter2 --tokens hunter2 run",
+            "app sessionid=hunter2 --signing-key hunter2 run",
+            "app --encryption_key=hunter2 run",
+        ] {
+            let out = redact_cmdline(cmd);
+            assert!(!out.contains("hunter2"), "{cmd} -> {out}");
+        }
+        // PEM private-key body masked however it is tokenised;
+        // a certificate (public) is not.
+        let pem = redact_cmdline(
+            "app --key -----BEGIN PRIVATE KEY----- MIIBsecretbody -----END PRIVATE KEY----- run",
+        );
+        assert!(!pem.contains("MIIBsecretbody"), "{pem}");
+        assert!(pem.contains("run"), "{pem}");
+        let cert = redact_cmdline(
+            "app -----BEGIN CERTIFICATE----- MIIBpublicbody -----END CERTIFICATE----- run",
+        );
+        assert!(cert.contains("MIIBpublicbody"), "{cert}");
+        // Benign neighbours survive: a bare key word with no
+        // separator, lookalike names, a bare --key lookup.
+        assert_eq!(redact_cmdline("app token list"), "app token list");
+        assert_eq!(
+            redact_cmdline("app --author=ada --tokenizer=bert --key keyboard"),
+            "app --author=ada --tokenizer=bert --key keyboard"
+        );
+        assert_eq!(redact_cmdline("app --compass=north"), "app --compass=north");
     }
 
     #[cfg(unix)]

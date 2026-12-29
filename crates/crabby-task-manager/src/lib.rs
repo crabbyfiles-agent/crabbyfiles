@@ -153,11 +153,11 @@ use crabby_suite_ui::{adler32, png_chunk};
 /// zero unless the value is exactly `0`. Rust's `parse` also
 /// accepts `+1`/`001`, which `/proc` never prints — accepting
 /// them lets a fake/hostile file pass as kernel output.
-fn canon_u64(s: &str) -> Option<u64> {
+pub(crate) fn canon_u64(s: &str) -> Option<u64> {
     foundation::text::canonical_u64_option(s)
 }
 
-fn canon_u32(s: &str) -> Option<u32> {
+pub(crate) fn canon_u32(s: &str) -> Option<u32> {
     canon_u64(s).and_then(|v| u32::try_from(v).ok())
 }
 
@@ -175,7 +175,7 @@ fn canon_decimal2(s: &str, max: f32) -> Option<f32> {
 
 /// Control / invisible-format / bidi / noncharacter code points
 /// that must never ride in a displayed kernel-supplied name.
-fn is_hostile_name_char(c: char) -> bool {
+pub(crate) fn is_hostile_name_char(c: char) -> bool {
     let u = c as u32;
     c.is_control()
         || matches!(u,
@@ -493,13 +493,22 @@ pub fn apply_status(p: &mut ProcInfo, status: &str) {
 /// the display, search, export or agent surfaces. Truncation
 /// is marked with `…`, never silent.
 pub fn parse_cmdline(raw: &[u8], name: &str) -> String {
+    // Examine at most the sampler's cmdline byte cap, however
+    // large a slice an injected caller hands in: scanning a
+    // hostile megabyte of NULs for the first argument, or
+    // lossy-decoding one giant argument whole only to
+    // truncate it, is unbounded work for a 4 KiB display.
+    let mut truncated = raw.len() as u64 > bounded::MAX_CMDLINE_BYTES;
+    let raw = &raw[..raw.len().min(bounded::MAX_CMDLINE_BYTES as usize)];
     let mut parts: Vec<String> = Vec::new();
-    let mut truncated = false;
     for part in raw.split(|b| *b == 0).filter(|s| !s.is_empty()) {
         if parts.len() >= bounded::MAX_ARGS {
             truncated = true;
             break;
         }
+        // At most (cap + 1) chars can survive truncation, and
+        // a char is at most 4 bytes: decode only that prefix.
+        let part = &part[..part.len().min((bounded::MAX_ARG_CHARS + 1) * 4)];
         let text = String::from_utf8_lossy(part);
         if text.chars().take(bounded::MAX_ARG_CHARS + 1).count() > bounded::MAX_ARG_CHARS {
             truncated = true;
@@ -543,7 +552,10 @@ pub fn parse_passwd(text: &str) -> HashMap<u32, String> {
         if map.len() >= 8_192 {
             break;
         }
-        let f: Vec<&str> = line.split(':').collect();
+        // At most 8 fields are materialised: a hostile line
+        // of a million colons is refused by count, not by
+        // allocating a million-entry Vec first.
+        let f: Vec<&str> = line.split(':').take(8).collect();
         if f.len() != 7 {
             continue;
         }
@@ -1498,37 +1510,46 @@ fn sane_cpu(v: f32) -> f32 {
     }
 }
 
+fn compare_rows(a: &ProcRow, b: &ProcRow, key: SortKey, descending: bool) -> std::cmp::Ordering {
+    let ord = match key {
+        // Sanitised before comparing: NaN treated as equal
+        // to everything is a non-transitive comparator (sort
+        // order undefined, may panic). Non-finite counts as
+        // 0, infinities clamp to the tracker's own cap; real
+        // values order as-is.
+        SortKey::Cpu => sane_cpu(a.cpu_pct).total_cmp(&sane_cpu(b.cpu_pct)),
+        SortKey::Memory => a.proc.rss_kb.cmp(&b.proc.rss_kb),
+        SortKey::Name => a
+            .proc
+            .name
+            .chars()
+            .take(256)
+            .flat_map(char::to_lowercase)
+            .cmp(b.proc.name.chars().take(256).flat_map(char::to_lowercase)),
+        SortKey::Pid => a.proc.pid.cmp(&b.proc.pid),
+        SortKey::Threads => a.proc.threads.cmp(&b.proc.threads),
+        SortKey::CpuTime => a.proc.ticks.cmp(&b.proc.ticks),
+    };
+    // Stable, deterministic tie-break so rows don't jitter on refresh.
+    let ord = ord.then_with(|| a.proc.pid.cmp(&b.proc.pid));
+    if descending {
+        ord.reverse()
+    } else {
+        ord
+    }
+}
+
 /// Sort in place; `descending` is the natural direction for numeric
 /// keys (biggest first) and reversed-alphabetical for Name.
 pub fn sort_rows(rows: &mut [ProcRow], key: SortKey, descending: bool) {
-    rows.sort_by(|a, b| {
-        let ord = match key {
-            // Sanitised before comparing: NaN treated as
-            // equal to everything is a non-transitive
-            // comparator (sort order undefined, may panic).
-            // Non-finite counts as 0, infinities clamp to the
-            // tracker's own cap; real values order as-is.
-            SortKey::Cpu => sane_cpu(a.cpu_pct).total_cmp(&sane_cpu(b.cpu_pct)),
-            SortKey::Memory => a.proc.rss_kb.cmp(&b.proc.rss_kb),
-            SortKey::Name => a
-                .proc
-                .name
-                .chars()
-                .take(256)
-                .flat_map(char::to_lowercase)
-                .cmp(b.proc.name.chars().take(256).flat_map(char::to_lowercase)),
-            SortKey::Pid => a.proc.pid.cmp(&b.proc.pid),
-            SortKey::Threads => a.proc.threads.cmp(&b.proc.threads),
-            SortKey::CpuTime => a.proc.ticks.cmp(&b.proc.ticks),
-        };
-        // Stable, deterministic tie-break so rows don't jitter on refresh.
-        let ord = ord.then_with(|| a.proc.pid.cmp(&b.proc.pid));
-        if descending {
-            ord.reverse()
-        } else {
-            ord
-        }
-    });
+    rows.sort_by(|a, b| compare_rows(a, b, key, descending));
+}
+
+/// [`sort_rows`] over borrowed rows, so a caller that only
+/// needs the first page (the agent facade) need not clone
+/// every row — cmdlines included — just to sort them.
+pub fn sort_row_refs(rows: &mut [&ProcRow], key: SortKey, descending: bool) {
+    rows.sort_by(|a, b| compare_rows(a, b, key, descending));
 }
 
 /// Longest search query honoured; longer input is truncated
@@ -1546,7 +1567,7 @@ pub fn filter_rows<'a>(rows: &'a [ProcRow], query: &str) -> Vec<&'a ProcRow> {
     // are already capped below this, an injected huge string
     // must not make every keystroke allocate it whole.
     let contains = |field: &str| {
-        bounded::truncate_chars(field, 8_192)
+        bounded::prefix_chars(field, bounded::MAX_CMDLINE_CHARS)
             .to_lowercase()
             .contains(&q)
     };
@@ -1745,6 +1766,14 @@ pub fn kill_guard(pid: u32, self_pid: u32) -> Result<(), String> {
     if pid <= 1 {
         return Err(format!("Refusing to end pid {pid} (system process)"));
     }
+    // A pid is a signed pid_t on Unix: values past i32::MAX
+    // are not processes, and handing one to `kill(1)` risks
+    // it being read as a negative process-group target
+    // (`-1` signals every process the user may signal).
+    // Refuse the whole non-pid range, not just 0/1.
+    if pid > i32::MAX as u32 {
+        return Err(format!("Refusing to end pid {pid} (not a valid pid)"));
+    }
     if pid == self_pid {
         return Err("Refusing to end Crabby Task Manager itself".into());
     }
@@ -1869,7 +1898,8 @@ pub fn verify_process_identity(identity: &ProcessIdentity) -> Result<(), String>
         .map_err(|_| {
             format!(
                 "pid {} ({}) is no longer running; not signalling a possibly reused pid",
-                identity.pid, identity.name
+                identity.pid,
+                bounded::truncate_chars(&identity.name, bounded::MAX_NAME_CHARS)
             )
         })?;
         let current = parse_stat(&stat)
@@ -1881,9 +1911,9 @@ pub fn verify_process_identity(identity: &ProcessIdentity) -> Result<(), String>
             return Err(format!(
                 "pid {} is now {} (started {}), not the confirmed {} (started {});                  refusing to signal a reused pid",
                 identity.pid,
-                current.name,
+                bounded::truncate_chars(&current.name, bounded::MAX_NAME_CHARS),
                 current.start_ticks,
-                identity.name,
+                bounded::truncate_chars(&identity.name, bounded::MAX_NAME_CHARS),
                 identity.start_ticks
             ));
         }
@@ -1958,6 +1988,9 @@ impl EndTreePlan {
     /// Descendant names for the confirmation prompt, capped
     /// with a "+N more" tail so the status line stays readable.
     pub fn descendant_names(&self, cap: usize) -> String {
+        // A confirmation line, not a roster: however large a
+        // cap a caller passes, at most 128 names are joined.
+        let cap = cap.min(128);
         let names: Vec<&str> = self.targets[..self.targets.len().saturating_sub(1)]
             .iter()
             .map(|(_, n)| n.as_str())
@@ -2083,11 +2116,25 @@ impl EndTreeReport {
                 self.signal.platform_label()
             )
         } else {
-            let fails: Vec<String> = self
+            // Bounded like every other summary: a tree of
+            // thousands with a hostile error string per target
+            // must not build a megabyte status line. The first
+            // 16 failures are named, the rest counted.
+            let mut fails: Vec<String> = self
                 .failed
                 .iter()
-                .map(|(pid, name, err)| format!("{name} (pid {pid}): {err}"))
+                .take(16)
+                .map(|(pid, name, err)| {
+                    format!(
+                        "{} (pid {pid}): {}",
+                        bounded::truncate_chars(name, bounded::MAX_NAME_CHARS),
+                        bounded::truncate_chars(err, 256)
+                    )
+                })
                 .collect();
+            if self.failed.len() > fails.len() {
+                fails.push(format!("+{} more failures", self.failed.len() - 16));
+            }
             format!(
                 "End tree of {} (pid {}) partial: {}/{} ended with {}; failed: {}.",
                 self.root_name,
@@ -6034,6 +6081,50 @@ mod tests {
         );
         let json = export_json(&rows, &SystemSnapshot::default());
         assert!(json.contains(&format!("\"process_count\": {}", bounded::MAX_PROCESSES)));
+    }
+
+    #[test]
+    fn chief1041_kill_guard_refuses_non_pid_range() {
+        // Past pid_t::MAX a "pid" can be read by kill(1) as a
+        // negative process-group target; refuse it whole.
+        assert!(kill_guard(i32::MAX as u32 + 1, 99).is_err());
+        assert!(kill_guard(u32::MAX, 99).is_err());
+        assert!(kill_guard(i32::MAX as u32, 99).is_ok());
+        assert!(kill_guard(4242, 99).is_ok());
+        // A hostile identity name cannot inflate the refusal.
+        let identity = ProcessIdentity {
+            pid: 4242,
+            name: "n".repeat(100_000),
+            start_ticks: 1,
+        };
+        let err = verify_process_identity(&identity).unwrap_err();
+        assert!(err.chars().count() <= 512, "{}", err.len());
+    }
+
+    #[test]
+    fn chief1041_cmdline_and_passwd_bounded_before_allocating() {
+        // One giant argument, and a sea of NULs before it:
+        // output stays at the display cap either way.
+        let mut raw = vec![0u8; 1_000_000];
+        raw.extend_from_slice(b"app\0--token=hunter2\0");
+        let cmd = parse_cmdline(&raw, "app");
+        assert!(cmd.chars().count() <= bounded::MAX_CMDLINE_CHARS + 2);
+        let raw = [b"app\0".as_slice(), &vec![0xff; 500_000]].concat();
+        let cmd = parse_cmdline(&raw, "app");
+        assert!(cmd.chars().count() <= bounded::MAX_CMDLINE_CHARS + 2);
+        // Multibyte argument at the per-arg cap survives.
+        let arg = "\u{1f600}".repeat(bounded::MAX_ARG_CHARS);
+        let raw = format!("app\0{arg}\0");
+        assert!(parse_cmdline(raw.as_bytes(), "app").contains(&arg));
+        // A passwd line of a million colons is refused, and a
+        // benign line after it still loads.
+        let text = format!(
+            "{}\nada:x:1000:1000::/home/ada:/bin/sh\n",
+            ":".repeat(1_000_000)
+        );
+        let map = parse_passwd(&text);
+        assert_eq!(map.get(&1000).map(String::as_str), Some("ada"));
+        assert_eq!(map.len(), 1);
     }
 
     #[test]
