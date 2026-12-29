@@ -498,6 +498,8 @@ pub use agent::{
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use crabby_suite_ui::png::BitWriter;
+
 pub type AccountId = String;
 pub type FolderId = String;
 pub type MessageId = String;
@@ -11283,33 +11285,6 @@ pub fn encode_png_argb(pixels: &[u32], width: u32, height: u32) -> Vec<u8> {
     png_chunk(&mut png, b"IDAT", &zlib);
     png_chunk(&mut png, b"IEND", &[]);
     png
-}
-
-struct BitWriter {
-    out: Vec<u8>,
-    acc: u32,
-    nbits: u32,
-}
-
-impl BitWriter {
-    fn bits(&mut self, value: u32, n: u32) {
-        self.acc |= value << self.nbits;
-        self.nbits += n;
-        while self.nbits >= 8 {
-            self.out.push((self.acc & 0xff) as u8);
-            self.acc >>= 8;
-            self.nbits -= 8;
-        }
-    }
-    fn code(&mut self, code: u32, n: u32) {
-        self.bits(code.reverse_bits() >> (32 - n), n);
-    }
-    fn finish(mut self) -> Vec<u8> {
-        if self.nbits > 0 {
-            self.out.push((self.acc & 0xff) as u8);
-        }
-        self.out
-    }
 }
 
 fn lit_code(sym: u16) -> (u32, u32) {
