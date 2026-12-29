@@ -365,6 +365,20 @@ const CONFIRM_CLEAR_TTL: Duration = Duration::from_secs(30);
 const CONFIRM_MIN_DWELL: Duration = Duration::from_millis(300);
 /// GUI search cap (bytes), matching the query grammar cap.
 const MAX_GUI_QUERY_BYTES: usize = MAX_QUERY_LEN;
+
+/// Cap a query string to the GUI byte budget without splitting
+/// a multi-byte character: `String::truncate` panics when the
+/// cut lands inside a character, so the cut is floored to a
+/// char boundary first.
+fn cap_gui_query(query: &mut String) {
+    if query.len() > MAX_GUI_QUERY_BYTES {
+        let mut cut = MAX_GUI_QUERY_BYTES;
+        while !query.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        query.truncate(cut);
+    }
+}
 /// Follow buffer caps: count and retained bytes.
 const MAX_FOLLOW_EVENTS: usize = 20_000;
 const MAX_FOLLOW_BYTES: usize = 32 * 1024 * 1024;
@@ -505,10 +519,7 @@ impl App {
             }
         };
         let mut query = args.query.clone();
-        query.truncate(MAX_GUI_QUERY_BYTES);
-        while !query.is_char_boundary(query.len()) {
-            query.pop();
-        }
+        cap_gui_query(&mut query);
         let mut app = App {
             theme,
             accent: AccentChoice::Coral,
@@ -4403,5 +4414,29 @@ mod mustfix_tests {
         assert_eq!(wheel_scroll(10, 100, 1.0), 13);
         assert_eq!(wheel_scroll(10, 100, -1.0), 7);
         assert_eq!(wheel_scroll(200, 100, 1.0), 100);
+    }
+}
+
+#[cfg(test)]
+mod overnight1228_tests {
+    use super::*;
+
+    #[test]
+    fn gui_query_cap_floors_to_char_boundary() {
+        // Multi-byte char straddling the byte cap: truncate
+        // alone would panic here.
+        let mut q = "a".repeat(MAX_GUI_QUERY_BYTES - 1);
+        q.push('\u{1f980}');
+        q.push_str("tail");
+        cap_gui_query(&mut q);
+        assert_eq!(q.len(), MAX_GUI_QUERY_BYTES - 1);
+        assert!(q.is_char_boundary(q.len()));
+        // Exactly at cap and under cap are untouched.
+        let mut exact = "b".repeat(MAX_GUI_QUERY_BYTES);
+        cap_gui_query(&mut exact);
+        assert_eq!(exact.len(), MAX_GUI_QUERY_BYTES);
+        let mut short = "svc".to_string();
+        cap_gui_query(&mut short);
+        assert_eq!(short, "svc");
     }
 }

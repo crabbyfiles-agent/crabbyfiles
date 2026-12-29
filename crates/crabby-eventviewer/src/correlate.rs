@@ -152,6 +152,32 @@ pub(crate) fn disambiguate_display(key: &str, display: &str, colliding: bool) ->
     format!("{display}#{hash:016x}")
 }
 
+/// Track which display names are shared by more than one
+/// canonical key, for [`disambiguate_display`]. Only the first
+/// key per display plus a collision flag are kept: collecting
+/// every key in a `Vec` and membership-scanning it per row was
+/// quadratic when many distinct providers redact to one display
+/// (`password=<redacted>` for every secret), which a crafted log
+/// reaches well inside the 200k-event analysis cap.
+pub(crate) type DisplayCollisions = BTreeMap<String, (String, bool)>;
+
+pub(crate) fn note_display_key(map: &mut DisplayCollisions, display: &str, key: &str) {
+    match map.get_mut(display) {
+        None => {
+            map.insert(display.to_string(), (key.to_string(), false));
+        }
+        Some((first, colliding)) => {
+            if first != key {
+                *colliding = true;
+            }
+        }
+    }
+}
+
+pub(crate) fn display_collides(map: &DisplayCollisions, display: &str) -> bool {
+    map.get(display).is_some_and(|(_, colliding)| *colliding)
+}
+
 /// Text safe for `Debug`/summary sinks: credential-redacted,
 /// control/bidi-neutralised, capped. Public structs carry
 /// public text fields, so a crafted value must not leak through
@@ -710,18 +736,15 @@ pub fn pair_recoveries(events: &[Event], horizon_secs: i64) -> RecoveryReport {
     });
     unrecovered.sort_by(|a, b| a.1.key.cmp(&b.1.key).then(a.1.event_id.cmp(&b.1.event_id)));
     // One display name must not stand for two providers.
-    let mut display_keys: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut display_keys = DisplayCollisions::new();
     for (key, display) in recovered
         .iter()
         .map(|(k, r)| (k, &r.provider))
         .chain(unrecovered.iter().map(|(k, r)| (k, &r.provider)))
     {
-        let keys = display_keys.entry(display.clone()).or_default();
-        if !keys.contains(key) {
-            keys.push(key.clone());
-        }
+        note_display_key(&mut display_keys, display, key);
     }
-    let colliding = |display: &str| display_keys.get(display).is_some_and(|keys| keys.len() > 1);
+    let colliding = |display: &str| display_collides(&display_keys, display);
     report.recovered = recovered
         .into_iter()
         .map(|(key, mut row)| {
@@ -892,19 +915,14 @@ pub fn find_escalations(events: &[Event], window_secs: i64) -> EscalationReport 
             .cmp(&b.1.error_key)
             .then(a.1.error_id.cmp(&b.1.error_id))
     });
-    let mut display_keys: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut display_keys = DisplayCollisions::new();
     for (key, row) in &escalations {
-        let keys = display_keys.entry(row.provider.clone()).or_default();
-        if !keys.contains(key) {
-            keys.push(key.clone());
-        }
+        note_display_key(&mut display_keys, &row.provider, key);
     }
     report.escalations = escalations
         .into_iter()
         .map(|(key, mut row)| {
-            let colliding = display_keys
-                .get(&row.provider)
-                .is_some_and(|keys| keys.len() > 1);
+            let colliding = display_collides(&display_keys, &row.provider);
             row.provider = disambiguate_display(&key, &row.provider, colliding);
             row
         })
@@ -1246,19 +1264,14 @@ pub fn provider_health(
             )
         })
         .collect();
-    let mut display_keys: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut display_keys = DisplayCollisions::new();
     for (key, row) in &keyed_providers {
-        let keys = display_keys.entry(row.provider.clone()).or_default();
-        if !keys.contains(key) {
-            keys.push(key.clone());
-        }
+        note_display_key(&mut display_keys, &row.provider, key);
     }
     let mut providers: Vec<ProviderHealth> = keyed_providers
         .into_iter()
         .map(|(key, mut row)| {
-            let colliding = display_keys
-                .get(&row.provider)
-                .is_some_and(|keys| keys.len() > 1);
+            let colliding = display_collides(&display_keys, &row.provider);
             row.provider = disambiguate_display(&key, &row.provider, colliding);
             row
         })
@@ -3950,5 +3963,70 @@ mod mustfix_tests {
         assert!(or(matching(), absent()).matches(&e, 100_000_000));
         assert!(and(matching(), not(absent())).matches(&e, 100_000_000));
         assert!(!not(matching()).matches(&e, 100_000_000));
+    }
+}
+
+#[cfg(test)]
+mod overnight1228_tests {
+    use super::*;
+
+    fn ev(id: u64, key: i64, level: Level, provider: String) -> Event {
+        Event {
+            id,
+            time: String::new(),
+            sort_key: key + 100_000_000,
+            level,
+            source: "journal".into(),
+            provider,
+            pid: None,
+            message: "boom".into(),
+            raw: String::new(),
+        }
+    }
+
+    #[test]
+    fn display_collision_tracking_first_key_and_flag() {
+        let mut map = DisplayCollisions::new();
+        note_display_key(&mut map, "svc", "svc");
+        note_display_key(&mut map, "svc", "svc");
+        assert!(!display_collides(&map, "svc"));
+        note_display_key(&mut map, "svc", "other");
+        assert!(display_collides(&map, "svc"));
+        assert!(!display_collides(&map, "absent"));
+        // Only first key + flag are retained, however many follow.
+        for i in 0..10_000 {
+            note_display_key(&mut map, "svc", &format!("k{i}"));
+        }
+        assert_eq!(map.len(), 1);
+    }
+
+    #[test]
+    fn many_redacted_colliding_providers_stay_distinct() {
+        // Every provider redacts to the same display; the
+        // collision bookkeeping must not scan all prior keys
+        // per row, and rows must stay distinguishable.
+        let n = 20_000u64;
+        let events: Vec<Event> = (0..n)
+            .map(|i| {
+                ev(
+                    i,
+                    1_000 + i as i64,
+                    Level::Error,
+                    format!("password=secret{i}"),
+                )
+            })
+            .collect();
+        let report = pair_recoveries(&events, 3_600);
+        assert_eq!(report.unrecovered.len(), n as usize);
+        let mut displays: Vec<&str> = report
+            .unrecovered
+            .iter()
+            .map(|r| r.provider.as_str())
+            .collect();
+        assert!(displays.iter().all(|d| d.starts_with("password=")));
+        assert!(displays.iter().all(|d| !d.contains("secret")));
+        displays.sort_unstable();
+        displays.dedup();
+        assert_eq!(displays.len(), n as usize);
     }
 }

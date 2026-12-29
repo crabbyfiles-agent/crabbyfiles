@@ -1511,13 +1511,18 @@ pub fn group_events_report(events: &[Event]) -> GroupReport {
             fp.clone(),
         );
         let provider_key = key.0.clone();
+        // Display spellings computed once per event: the insert
+        // path and the smallest-spelling update below each ran
+        // the redaction scan + canonical hash again.
+        let display = provider_display(&e.provider);
+        let source_display = provider_display(&e.source);
         let entry = map.entry(key).or_insert_with(|| {
             (
                 provider_key,
                 EventGroup {
                     fingerprint: fp.clone(),
-                    provider: provider_display(&e.provider),
-                    source: provider_display(&e.source),
+                    provider: display.clone(),
+                    source: source_display.clone(),
                     count: 0,
                     timestamped_count: 0,
                     max_level: e.level,
@@ -1539,11 +1544,9 @@ pub fn group_events_report(events: &[Event]) -> GroupReport {
         let g = &mut entry.1;
         // Smallest display spelling wins so output does not
         // depend on which spelling arrived first.
-        let display = provider_display(&e.provider);
         if display < g.provider {
             g.provider = display;
         }
-        let source_display = provider_display(&e.source);
         if source_display < g.source {
             g.source = source_display;
         }
@@ -1556,19 +1559,14 @@ pub fn group_events_report(events: &[Event]) -> GroupReport {
         }
     }
     let keyed: Vec<(String, EventGroup)> = map.into_values().collect();
-    let mut display_keys: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut display_keys = crate::correlate::DisplayCollisions::new();
     for (key, g) in &keyed {
-        let keys = display_keys.entry(g.provider.clone()).or_default();
-        if !keys.contains(key) {
-            keys.push(key.clone());
-        }
+        crate::correlate::note_display_key(&mut display_keys, &g.provider, key);
     }
     let mut groups: Vec<EventGroup> = keyed
         .into_iter()
         .map(|(key, mut g)| {
-            let colliding = display_keys
-                .get(&g.provider)
-                .is_some_and(|keys| keys.len() > 1);
+            let colliding = crate::correlate::display_collides(&display_keys, &g.provider);
             g.provider = crate::correlate::disambiguate_display(&key, &g.provider, colliding);
             g
         })
@@ -1902,17 +1900,14 @@ pub fn correlate(events: &[Event]) -> CorrelationReport {
             entry.2 += 1;
         }
     }
-    let mut display_keys: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut display_keys = crate::correlate::DisplayCollisions::new();
     for (key, (display, _, _)) in &providers {
-        let keys = display_keys.entry(display.clone()).or_default();
-        if !keys.contains(key) {
-            keys.push(key.clone());
-        }
+        crate::correlate::note_display_key(&mut display_keys, display, key);
     }
     let mut provider_counts: Vec<(String, usize, usize)> = providers
         .into_iter()
         .map(|(key, (p, t, err))| {
-            let colliding = display_keys.get(&p).is_some_and(|keys| keys.len() > 1);
+            let colliding = crate::correlate::display_collides(&display_keys, &p);
             (
                 crate::correlate::disambiguate_display(&key, &p, colliding),
                 t,
