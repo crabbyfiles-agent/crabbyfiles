@@ -19,10 +19,12 @@ the scan bound (extra or missing fields) likewise poisons
 the group and cannot be resurrected by a later well-formed
 row. Regression pins cover both orders and controls.
 Passwd identity evidence is likewise judged by the uid's
-numeric denotation (strtoul-style: surrounding whitespace,
-sign, leading zeros, uid_t truncation), so a second name
-cannot hide behind a non-canonical uid spelling; canonical
-spelling is still required for a row to be kept.
+numeric denotation (strtoul-style: surrounding C whitespace
+including vertical tab, sign, leading zeros, uid_t
+truncation, and saturation to ULONG_MAX on overflow rather
+than wrapping), so a second name cannot hide behind a
+non-canonical uid spelling; canonical spelling is still
+required for a row to be kept.
 
 ### Mail/Calendar fix-forward: review residuals
 

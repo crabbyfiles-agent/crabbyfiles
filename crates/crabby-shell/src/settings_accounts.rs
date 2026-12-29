@@ -202,20 +202,33 @@ pub fn parse_passwd(text: &str) -> Vec<PasswdEntry> {
         v.parse().ok()
     }
     // Numeric denotation of a uid field, strtoul-style as
-    // the system passwd parsers read it: leading ASCII
-    // whitespace, an optional sign, decimal digits (leading
-    // zeros included), trailing ASCII whitespace, value
-    // taken modulo 2^32 (uid_t truncation, sign included).
-    // Identity evidence is judged by this denotation, so a
-    // second name for a kept uid cannot hide behind a
-    // non-canonical spelling (`01000`, `+1000`, ` 1000`,
-    // `1000 `, `4294968296`); canonical spelling above is
-    // still required for a row to be kept. No allocation,
-    // one linear scan of the already-materialised field.
+    // the system passwd parsers read it: leading C
+    // whitespace (the full isspace set — space, tab,
+    // newline, vertical tab, form feed, carriage return;
+    // Rust's is_ascii_whitespace omits vertical tab), an
+    // optional sign, decimal digits (leading zeros
+    // included), trailing C whitespace. The magnitude
+    // accumulates in u64 (unsigned long) and saturates on
+    // overflow: strtoul returns ULONG_MAX whatever the
+    // sign, it does not wrap modulo 2^32 for arbitrarily
+    // long digit strings. Within that bound the sign is
+    // applied modulo 2^64 and the result truncated to
+    // uid_t (modulo 2^32), so `4294968296` and
+    // `-4294966296` both denote 1000 while a saturating
+    // spelling denotes 4294967295. Identity evidence is
+    // judged by this denotation, so a second name for a
+    // kept uid cannot hide behind a non-canonical spelling
+    // (`01000`, `+1000`, ` 1000`, `1000 `); canonical
+    // spelling above is still required for a row to be
+    // kept. No allocation, one linear scan of the
+    // already-materialised field.
     fn denoted_id(v: &str) -> Option<u32> {
+        fn is_c_space(b: u8) -> bool {
+            matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
+        }
         let bytes = v.as_bytes();
         let mut i = 0;
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        while i < bytes.len() && is_c_space(bytes[i]) {
             i += 1;
         }
         let negative = match bytes.get(i) {
@@ -230,27 +243,40 @@ pub fn parse_passwd(text: &str) -> Vec<PasswdEntry> {
             _ => false,
         };
         let digits_start = i;
-        let mut value: u32 = 0;
+        let mut value: u64 = 0;
+        let mut overflow = false;
         while i < bytes.len() && bytes[i].is_ascii_digit() {
-            value = value
-                .wrapping_mul(10)
-                .wrapping_add(u32::from(bytes[i] - b'0'));
+            if !overflow {
+                match value
+                    .checked_mul(10)
+                    .and_then(|v| v.checked_add(u64::from(bytes[i] - b'0')))
+                {
+                    Some(v) => value = v,
+                    None => overflow = true,
+                }
+            }
             i += 1;
         }
         if i == digits_start {
             return None;
         }
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        while i < bytes.len() && is_c_space(bytes[i]) {
             i += 1;
         }
         if i != bytes.len() {
             return None;
         }
-        Some(if negative {
+        if overflow {
+            // strtoul saturation: ULONG_MAX regardless of
+            // sign, truncated to uid_t.
+            return Some(u32::MAX);
+        }
+        let value = if negative {
             value.wrapping_neg()
         } else {
             value
-        })
+        };
+        Some(value as u32)
     }
     // Indexed live set with tombstones: every line used to
     // scan `out` for its name and uid (and retain-scan on a
@@ -3931,6 +3957,10 @@ mod remy2433_tests {
             "\t+0001000",
             "1000 ",
             "1000\t",
+            // Vertical tab is C isspace (strtoul skips it)
+            // though Rust is_ascii_whitespace omits it.
+            "\u{b}1000",
+            "1000\u{b}",
             "4294968296",
             "-4294966296",
         ] {
@@ -3944,6 +3974,47 @@ mod remy2433_tests {
                 "claim before kept: {spelling:?}"
             );
         }
+        // Overflow saturates strtoul-style to ULONG_MAX
+        // (uid_t 4294967295) whatever the sign; it does not
+        // wrap modulo 2^32. Saturating spellings poison a
+        // kept uid-4294967295 row in both orders, and
+        // 2^64+1000 denotes the saturated uid, not 1000, so
+        // it leaves the kept uid-1000 row alone.
+        let nobody = "nobody:x:4294967295:4294967295:N:/nonexistent:/usr/sbin/nologin\n";
+        assert_eq!(parse_passwd(nobody).len(), 1);
+        for spelling in [
+            "99999999999999999999999",
+            "-99999999999999999999999",
+            "18446744073709551616",
+            "-18446744073709551616",
+            "18446744073709552616",
+        ] {
+            let claim = format!("mallory:x:{spelling}:1000:M:/home/m:/bin/bash\n");
+            assert!(
+                parse_passwd(&format!("{nobody}{claim}")).is_empty(),
+                "saturating claim after kept: {spelling:?}"
+            );
+            assert!(
+                parse_passwd(&format!("{claim}{nobody}")).is_empty(),
+                "saturating claim before kept: {spelling:?}"
+            );
+        }
+        let entries = parse_passwd(&format!(
+            "{ros}mallory:x:18446744073709552616:1000:M:/home/m:/bin/bash\n"
+        ));
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].name, "ros");
+        // Exactly ULONG_MAX is not overflow: the negative
+        // form denotes 1 (sign within the bound), so it
+        // poisons a kept uid-1 row, not uid 4294967295.
+        let daemon = "daemon:x:1:1:D:/usr/sbin:/usr/sbin/nologin\n";
+        assert_eq!(parse_passwd(daemon).len(), 1);
+        let claim = "mallory:x:-18446744073709551615:1000:M:/home/m:/bin/bash\n";
+        assert!(parse_passwd(&format!("{daemon}{claim}")).is_empty());
+        assert!(parse_passwd(&format!("{claim}{daemon}")).is_empty());
+        let entries = parse_passwd(&format!("{nobody}{claim}"));
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].name, "nobody");
         // Same-name non-canonical control, both orders: the
         // canonical row is kept, the spelling row is not a
         // second identity and is never itself kept.
