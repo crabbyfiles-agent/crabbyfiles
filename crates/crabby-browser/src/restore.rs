@@ -78,20 +78,26 @@ pub const MAX_FORM_VALUE_CHARS: usize = 4_096;
 /// names cap at 128 chars).
 const MAX_FORM_JUDGED_COMPONENT_BYTES: usize = 4_096;
 const MAX_FORM_JUDGED_TOTAL_BYTES: usize = 256 * 1024;
-/// Bound on confusable-wildcard DP work per sanitize
-/// call, in DP cells (joined chars x hint positions,
-/// summed over hints that pass the exact-frequency skip
-/// in `joined_contains_secret` and over every field the
-/// call judges). The estimate is charged before scanning,
-/// so a candidate/exact flood past the bound drops whole
-/// (fail closed, like the byte bounds above) instead of
-/// being scanned, and later fields that would need DP
-/// work drop whole once the aggregate is exhausted;
-/// wholly non-Latin labels skip every hint and never
-/// charge it, and fields needing no DP work are still
-/// judged in full. A per-field bound alone would let an
-/// exact-rich flood multiply the bound by the field
-/// count under the total byte budget.
+/// Bound on confusable-wildcard DP work per judgement
+/// operation, in DP cells (joined chars x hint
+/// positions, summed over hints that pass the
+/// exact-frequency skip in `joined_contains_secret` and
+/// over every field the operation judges). The estimate
+/// is charged before scanning, so a candidate/exact
+/// flood past the bound drops whole (fail closed, like
+/// the byte bounds above) instead of being scanned, and
+/// later fields that would need DP work drop whole once
+/// the aggregate is exhausted; wholly non-Latin labels
+/// skip every hint and never charge it, and fields
+/// needing no DP work are still judged in full. The
+/// budget is threaded through every synchronous entry
+/// point that judges more than one field set -- one
+/// `sanitize_form_fields` call, one `capture_snapshot`
+/// across all its windows/tabs, one snapshot-file load
+/// across all its blocks, one `plan_restore` across all
+/// its tabs -- because a per-call bound alone would let
+/// an exact-rich flood multiply the work by the field,
+/// tab, or block count under the other budgets.
 const MAX_FORM_SECRET_DP_CELLS: usize = 256 * 1024;
 const MAX_RESTORE_BYTES: usize = 16 * 1024 * 1024;
 /// Default periodic snapshot cadence for the host scheduler.
@@ -633,7 +639,7 @@ fn joined_contains_secret(joined: &str, dp_cells: &mut usize) -> bool {
         }
         // Charge the scan before running it, against the
         // aggregate budget shared by every field in this
-        // sanitize call: past the work bound the field
+        // judgement operation: past the work bound the field
         // drops whole (fail closed) rather than stalling
         // capture on a flood that is exact-rich enough to
         // pass the skip above, and the exhausted total
@@ -883,7 +889,26 @@ fn field_is_form_safe(
 /// allowlisted kinds, no secrets, no personal-data fields,
 /// capped names/values, one entry per field name (last wins,
 /// matching how a re-rendered form would read).
+/// Aggregate confusable-wildcard DP budget for one
+/// judgement operation (see `MAX_FORM_SECRET_DP_CELLS`).
+/// Entry points that judge field set after field set
+/// (`capture_snapshot`, snapshot load, `plan_restore`)
+/// create one and thread it through every sanitize /
+/// revalidation they run, so the bound cannot be
+/// multiplied by the tab or block count.
+#[derive(Default)]
+struct FormJudgementBudget {
+    dp_cells: usize,
+}
+
 pub fn sanitize_form_fields(inputs: &[FormFieldInput]) -> Vec<SafeFormField> {
+    sanitize_form_fields_with_budget(inputs, &mut FormJudgementBudget::default())
+}
+
+fn sanitize_form_fields_with_budget(
+    inputs: &[FormFieldInput],
+    budget: &mut FormJudgementBudget,
+) -> Vec<SafeFormField> {
     let mut out: Vec<SafeFormField> = Vec::new();
     // Total judgement budget: every examined field charges
     // a fixed overhead plus its judged component bytes, so
@@ -894,14 +919,15 @@ pub fn sanitize_form_fields(inputs: &[FormFieldInput]) -> Vec<SafeFormField> {
     // O(1) and charges only the overhead.
     let mut judged_bytes = 0usize;
     // Aggregate confusable-wildcard DP budget for the
-    // whole call, charged per field in
+    // whole operation, charged per field in
     // `joined_contains_secret`: exact-rich fields that
     // each sit under a per-field bound cannot multiply
-    // the work by the field count. Once exhausted,
-    // later fields needing DP work drop whole (fail
-    // closed, fields already kept stay); fields needing
-    // none are still judged in full.
-    let mut dp_cells = 0usize;
+    // the work by the field count, and callers judging
+    // many field sets share one budget so they cannot
+    // multiply it by the tab/block count either. Once
+    // exhausted, later fields needing DP work drop
+    // whole (fail closed, fields already kept stay);
+    // fields needing none are still judged in full.
     for input in inputs {
         if judged_bytes >= MAX_FORM_JUDGED_TOTAL_BYTES {
             break;
@@ -931,7 +957,7 @@ pub fn sanitize_form_fields(inputs: &[FormFieldInput]) -> Vec<SafeFormField> {
         if out.len() >= MAX_FORM_FIELDS && !out.iter().any(|f| f.name == name) {
             continue;
         }
-        let Some(kind) = field_is_form_safe(&name, input, &mut dp_cells) else {
+        let Some(kind) = field_is_form_safe(&name, input, &mut budget.dp_cells) else {
             continue;
         };
         let field = SafeFormField {
@@ -951,8 +977,25 @@ pub fn sanitize_form_fields(inputs: &[FormFieldInput]) -> Vec<SafeFormField> {
 
 /// Re-validate a stored form field on load/plan: the file is
 /// untrusted, so a tampered `form` line naming a password
-/// field is dropped exactly as at capture.
-fn revalidate_form_field(field: &SafeFormField) -> Option<SafeFormField> {
+/// field is dropped exactly as at capture. A stored name
+/// caps at `MAX_FORM_NAME_CHARS` and a stored value at
+/// `MAX_FORM_VALUE_CHARS`, so anything longer is tampered
+/// and drops whole before judgement -- a multi-KiB
+/// exact-rich name never reaches the confusable DP at
+/// all. The char counts are themselves bounded
+/// (`take(cap + 1)`), so refusing costs O(cap), not
+/// O(tampered length). The DP budget is the caller's
+/// operation aggregate, shared across every field the
+/// load/plan revalidates.
+fn revalidate_form_field(
+    field: &SafeFormField,
+    budget: &mut FormJudgementBudget,
+) -> Option<SafeFormField> {
+    if field.name.chars().take(MAX_FORM_NAME_CHARS + 1).count() > MAX_FORM_NAME_CHARS
+        || field.value.chars().take(MAX_FORM_VALUE_CHARS + 1).count() > MAX_FORM_VALUE_CHARS
+    {
+        return None;
+    }
     let input = FormFieldInput {
         name: field.name.clone(),
         input_type: field.kind.to_string(),
@@ -960,7 +1003,9 @@ fn revalidate_form_field(field: &SafeFormField) -> Option<SafeFormField> {
         checked: field.checked,
         ..Default::default()
     };
-    sanitize_form_fields(&[input]).into_iter().next()
+    sanitize_form_fields_with_budget(&[input], budget)
+        .into_iter()
+        .next()
 }
 
 /// The URL form a snapshot may hold and a restore may open:
@@ -1122,6 +1167,10 @@ pub fn capture_snapshot(
 ) -> SessionSnapshot {
     let mut out_windows: Vec<WindowSnapshot> = Vec::new();
     let mut total_tabs = 0usize;
+    // One DP budget for the whole capture: an exact-rich
+    // form flood on every tab cannot multiply the
+    // per-sanitize bound by the tab count (500 tabs).
+    let mut form_budget = FormJudgementBudget::default();
     for capture in windows.iter().take(MAX_WINDOWS) {
         if capture.private {
             continue;
@@ -1160,7 +1209,9 @@ pub fn capture_snapshot(
                 private: false,
                 back: stack(&tab.back),
                 forward: stack(&tab.forward),
-                form: extras.map_or_else(Vec::new, |e| sanitize_form_fields(&e.form)),
+                form: extras.map_or_else(Vec::new, |e| {
+                    sanitize_form_fields_with_budget(&e.form, &mut form_budget)
+                }),
             });
             total_tabs += 1;
         }
@@ -1799,10 +1850,14 @@ pub fn plan_restore(snapshot: &SessionSnapshot, selection: &RestoreSelection) ->
         .collect();
     let mut seen_global: Vec<String> = Vec::new();
     let mut planned_total = 0usize;
+    // One DP budget for the whole plan: revalidating an
+    // exact-rich form on every tab cannot multiply the
+    // per-sanitize bound by the tab count.
+    let mut form_budget = FormJudgementBudget::default();
 
-    let plan_tab = |window_id: u64,
-                    tab: &TabSnapshot,
-                    selection: &RestoreSelection|
+    let mut plan_tab = |window_id: u64,
+                        tab: &TabSnapshot,
+                        selection: &RestoreSelection|
      -> Result<PlannedTab, SkipReason> {
         if tab.private {
             return Err(SkipReason::PrivateTab);
@@ -1842,11 +1897,20 @@ pub fn plan_restore(snapshot: &SessionSnapshot, selection: &RestoreSelection) ->
             back: stack(&tab.back),
             forward: stack(&tab.forward),
             form: if selection.include_form_state {
-                tab.form
-                    .iter()
-                    .filter_map(revalidate_form_field)
-                    .take(MAX_FORM_FIELDS)
-                    .collect()
+                // Examine at most the stored-field cap: a
+                // captured/loaded tab holds at most
+                // MAX_FORM_FIELDS fields, so examining
+                // more only lets a tampered in-memory
+                // snapshot multiply revalidation work by
+                // its field count. The DP budget is the
+                // plan-wide aggregate.
+                let mut form = Vec::new();
+                for field in tab.form.iter().take(MAX_FORM_FIELDS) {
+                    if let Some(field) = revalidate_form_field(field, &mut form_budget) {
+                        form.push(field);
+                    }
+                }
+                form
             } else {
                 Vec::new()
             },
@@ -2255,6 +2319,10 @@ impl SnapshotStore {
         let text = &text[..end];
         let mut store = SnapshotStore::new();
         let mut report = LoadReport::default();
+        // One DP budget for the whole load, across every
+        // snapshot block: exact-rich tampered form lines
+        // cannot multiply the bound by the block count.
+        let mut form_budget = FormJudgementBudget::default();
         let mut block: Option<String> = None;
         for line in text.lines() {
             if let Some(current) = &mut block {
@@ -2262,7 +2330,7 @@ impl SnapshotStore {
                     let block_text = block.take().unwrap();
                     let expected = u64::from_str_radix(sum.trim(), 16).ok();
                     if expected == Some(checksum(block_text.as_bytes())) {
-                        match parse_snapshot_block(&block_text, &mut report) {
+                        match parse_snapshot_block(&block_text, &mut report, &mut form_budget) {
                             Some(snapshot)
                                 if !snapshot.is_empty()
                                     && store.snapshots.len() < MAX_SNAPSHOTS
@@ -2411,7 +2479,11 @@ impl SnapshotStore {
 
 /// Parse one checksum-verified block. Still fully sanitized:
 /// the checksum detects corruption, it does not confer trust.
-fn parse_snapshot_block(text: &str, report: &mut LoadReport) -> Option<SessionSnapshot> {
+fn parse_snapshot_block(
+    text: &str,
+    report: &mut LoadReport,
+    form_budget: &mut FormJudgementBudget,
+) -> Option<SessionSnapshot> {
     let mut lines = text.lines();
     let header: Vec<&str> = lines.next()?.split('\t').collect();
     if header.len() != 5 || header[0] != "snapshot-begin" {
@@ -2427,8 +2499,15 @@ fn parse_snapshot_block(text: &str, report: &mut LoadReport) -> Option<SessionSn
         clean_shutdown: header[4] == "1",
         windows: Vec::new(),
     };
-    // (window index, is_closed, tab index) for stack/form lines.
-    let mut attach: Option<(usize, bool, usize)> = None;
+    // (window index, is_closed, tab index, form lines
+    // examined for that tab) for stack/form lines. The
+    // examined count caps revalidation per tab at the
+    // stored-field cap: a written tab holds at most
+    // MAX_FORM_FIELDS form lines, so further lines are
+    // tampered and skipped unjudged instead of letting
+    // thousands of exact-rich lines in the file cap
+    // each pay a judgement.
+    let mut attach: Option<(usize, bool, usize, usize)> = None;
     let mut total_tabs = 0usize;
     for line in lines {
         if line.is_empty() {
@@ -2534,10 +2613,10 @@ fn parse_snapshot_block(text: &str, report: &mut LoadReport) -> Option<SessionSn
                 };
                 bucket.push(tab);
                 total_tabs += 1;
-                attach = Some((window_index, is_closed, bucket.len() - 1));
+                attach = Some((window_index, is_closed, bucket.len() - 1, 0));
             }
             "back" | "forward" if fields.len() == 3 => {
-                let Some((wi, is_closed, ti)) = attach else {
+                let Some((wi, is_closed, ti, _)) = attach else {
                     report.lines_skipped += 1;
                     continue;
                 };
@@ -2565,10 +2644,15 @@ fn parse_snapshot_block(text: &str, report: &mut LoadReport) -> Option<SessionSn
                 }
             }
             "form" if fields.len() == 5 => {
-                let Some((wi, is_closed, ti)) = attach else {
+                let Some((wi, is_closed, ti, examined)) = attach else {
                     report.lines_skipped += 1;
                     continue;
                 };
+                if examined >= MAX_FORM_FIELDS {
+                    report.lines_skipped += 1;
+                    continue;
+                }
+                attach = Some((wi, is_closed, ti, examined + 1));
                 let kind = SAFE_FORM_KINDS.iter().copied().find(|k| *k == fields[2]);
                 let Some(kind) = kind else {
                     report.lines_skipped += 1;
@@ -2586,7 +2670,7 @@ fn parse_snapshot_block(text: &str, report: &mut LoadReport) -> Option<SessionSn
                 };
                 // A tampered form line naming a secret field
                 // is dropped here, exactly as at capture.
-                let Some(field) = revalidate_form_field(&field) else {
+                let Some(field) = revalidate_form_field(&field, form_budget) else {
                     report.lines_skipped += 1;
                     continue;
                 };
@@ -3116,6 +3200,176 @@ mod tests {
             ..Default::default()
         }]);
         assert_eq!(mixed.len(), 1, "{mixed:?}");
+    }
+
+    #[test]
+    fn form_secret_dp_budget_aggregate_across_capture_parse_plan() {
+        // The DP budget is per judgement operation, not
+        // per sanitize call: exact-rich fields on every
+        // tab (capture/plan) or in every block (load)
+        // cannot multiply the bound by the tab/block
+        // count. Fields needing no DP work (plain ASCII)
+        // still persist after exhaustion.
+        let started = std::time::Instant::now();
+        let exact_rich_label = "abcdefghijklmnopqrstuvwxyz\u{436}".repeat(40);
+        let note_input = || FormFieldInput {
+            name: "note".into(),
+            input_type: "text".into(),
+            label: "hello".into(),
+            value: "draft".into(),
+            ..Default::default()
+        };
+
+        // Capture: 50 tabs, each with one exact-rich
+        // field that alone nearly exhausts the budget
+        // plus an ASCII neighbour. Only the first tab
+        // keeps the exact-rich field.
+        // Session::new starts with one tab, so 49 opens = 50 tabs.
+        let urls: Vec<String> = (0..49).map(|i| format!("https://t{i}.example/")).collect();
+        let url_refs: Vec<&str> = urls.iter().map(String::as_str).collect();
+        let session = session_with(&url_refs);
+        let extras: Vec<TabExtras> = (0..50)
+            .map(|_| TabExtras {
+                form: vec![
+                    FormFieldInput {
+                        name: "comment".into(),
+                        input_type: "text".into(),
+                        label: exact_rich_label.clone(),
+                        value: "draft".into(),
+                        ..Default::default()
+                    },
+                    note_input(),
+                ],
+                ..Default::default()
+            })
+            .collect();
+        let mut capture = WindowCapture::new(1, &session);
+        capture.extras = &extras;
+        let snap = capture_snapshot(1, 100, SnapshotTrigger::Periodic, &[capture]);
+        let tabs = &snap.windows[0].tabs;
+        assert_eq!(tabs.len(), 50);
+        let names = |tab: &TabSnapshot| tab.form.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&tabs[0]), ["comment", "note"], "{:?}", tabs[0].form);
+        for tab in &tabs[1..] {
+            assert_eq!(names(tab), ["note"], "{:?}", tab.form);
+        }
+
+        // Plan: a tampered in-memory snapshot whose tabs
+        // each carry an exact-rich stored name (within
+        // the 128-char stored cap, so it reaches the DP)
+        // plus an ASCII neighbour. The plan-wide budget
+        // exhausts partway; later tabs keep only the
+        // neighbour. Over-cap stored names/values drop
+        // before judgement, and fields past the examined
+        // cap are never judged.
+        let exact_rich_name = "abcdefghijklmnopqrstuvwxyz\u{436}".repeat(4);
+        let stored = |name: &str, value: &str| SafeFormField {
+            name: name.into(),
+            kind: "text",
+            value: value.into(),
+            checked: None,
+        };
+        let mut snap = snapshot(2, 100, &url_refs);
+        for tab in &mut snap.windows[0].tabs {
+            tab.form = vec![stored(&exact_rich_name, "draft"), stored("note", "draft")];
+        }
+        snap.windows[0].tabs[0].form.push(stored(
+            &"abcdefghijklmnopqrstuvwxyz\u{436}".repeat(145),
+            "draft",
+        ));
+        snap.windows[0].tabs[0]
+            .form
+            .push(stored("memo", &"x".repeat(MAX_FORM_VALUE_CHARS + 1)));
+        let mut unexamined = vec![stored("password", "hunter2"); MAX_FORM_FIELDS];
+        unexamined.push(stored("note", "draft"));
+        snap.windows[0].tabs[1].form = unexamined;
+        let plan = plan_restore(&snap, &RestoreSelection::default());
+        let planned = &plan.windows[0].tabs;
+        assert_eq!(planned.len(), 50);
+        let exact_kept = planned
+            .iter()
+            .filter(|t| t.form.iter().any(|f| f.name == exact_rich_name))
+            .count();
+        assert!((1..50).contains(&exact_kept), "exact_kept={exact_kept}");
+        // Every tab but the examined-cap tab keeps its
+        // ASCII neighbour; over-cap name/value dropped.
+        let notes = planned
+            .iter()
+            .filter(|t| t.form.iter().any(|f| f.name == "note"))
+            .count();
+        assert_eq!(notes, 49);
+        assert!(planned[0].form.iter().all(|f| f.name != "memo"));
+        assert!(planned[1].form.is_empty(), "{:?}", planned[1].form);
+
+        // Load: two blocks of 50 tabs each with the
+        // exact-rich stored name plus a neighbour, and
+        // one tab flooded with 400 exact-rich form
+        // lines past the stored name cap. One budget
+        // spans the whole load, so the second block
+        // keeps no exact-rich field; the flood lines
+        // drop (over-cap refusal + examined cap) and
+        // the neighbour before them persists.
+        let mut text = String::new();
+        for (id, created) in [(9u64, 100i64), (10, 101)] {
+            let mut block = format!(
+                "snapshot-begin\t{id}\t{created}\tperiodic\t0\n\
+                 window\t1\t1\t0\t0\t1280\t800\t0\t0\n"
+            );
+            for i in 0..50 {
+                block.push_str(&format!(
+                    "tab\t{}\t{}\t0\t1.00\t0\t0\t0\thttps://t{i}.example/\tT\n\
+                     form\t{exact_rich_name}\ttext\t-\tdraft\n\
+                     form\tnote\ttext\t-\tdraft\n",
+                    i + 1,
+                    u8::from(i == 0),
+                ));
+            }
+            if id == 9 {
+                block.push_str(
+                    "tab\t99\t0\t0\t1.00\t0\t0\t0\thttps://flood.example/\tF\n\
+                     form\tnote\ttext\t-\tdraft\n",
+                );
+                let long_name = "abcdefghijklmnopqrstuvwxyz\u{436}".repeat(145);
+                for _ in 0..400 {
+                    block.push_str(&format!("form\t{long_name}\ttext\t-\tdraft\n"));
+                }
+            }
+            let sum = checksum(block.as_bytes());
+            block.push_str(&format!("snapshot-end\t{sum:016x}\n"));
+            text.push_str(&block);
+        }
+        let loaded = SnapshotStore::deserialize(&text);
+        assert_eq!(loaded.report.snapshots_loaded, 2);
+        assert!(loaded.report.lines_skipped >= 400, "{:?}", loaded.report);
+        let count_exact = |snap: &SessionSnapshot| {
+            snap.windows[0]
+                .tabs
+                .iter()
+                .filter(|t| t.form.iter().any(|f| f.name == exact_rich_name))
+                .count()
+        };
+        let count_notes = |snap: &SessionSnapshot| {
+            snap.windows[0]
+                .tabs
+                .iter()
+                .filter(|t| t.form.iter().any(|f| f.name == "note"))
+                .count()
+        };
+        let first = &loaded.store.snapshots[0];
+        let second = &loaded.store.snapshots[1];
+        assert!(
+            (1..50).contains(&count_exact(first)),
+            "{}",
+            count_exact(first)
+        );
+        assert_eq!(count_notes(first), 51);
+        assert_eq!(count_exact(second), 0);
+        assert_eq!(count_notes(second), 50);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "aggregate DP judgement took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

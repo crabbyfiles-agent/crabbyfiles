@@ -52,11 +52,19 @@ AI-assisted. No new dependencies.
   DP per hint with an exact-frequency skip (hints the
   joined form cannot half-match are never scanned, so
   candidate floods of non-Latin labels stay cheap) and
-  a fail-closed aggregate DP work bound per sanitize
-  call for exact-rich floods, so fields each under a
-  per-field bound cannot multiply the work by the field
-  count; later fields needing DP work drop whole once
-  it is exhausted, fields needing none still persist.
+  a fail-closed aggregate DP work bound per judgement
+  operation for exact-rich floods, so fields each under
+  a per-field bound cannot multiply the work by the
+  field count, and one budget threaded through a whole
+  snapshot capture (all tabs), snapshot-file load (all
+  blocks), or restore plan (all tabs) cannot be
+  multiplied by the tab or block count either; later
+  fields needing DP work drop whole once it is
+  exhausted, fields needing none still persist.
+  Stored-field revalidation on load/plan also refuses
+  over-cap names/values before judgement and examines
+  at most the stored-field cap per tab, so thousands
+  of tampered form lines cannot each pay a judgement.
 - Headers append/set/get/has/delete/getSetCookie now use
   a maintained name index and byte total instead of
   rescanning the entry list per call, so building to the
