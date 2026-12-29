@@ -127,21 +127,71 @@ pub fn normalize_url(raw: &str) -> String {
     out
 }
 
+/// One canonical spelling for a host or a user rule, so the
+/// two sides of a blocked/boosted comparison cannot disagree
+/// about the same host: brackets, case, leading/trailing
+/// dots, percent/ideographic host spellings (the URL
+/// parser's own decoding), inet_aton IPv4 forms, and IP
+/// literals canonicalized with IPv4-mapped IPv6 folded to
+/// the IPv4 address it connects to (`::ffff:127.0.0.1` and
+/// `::ffff:7f00:1` are `127.0.0.1`). A spelling that does
+/// not decode keeps its lowercased form, which can then
+/// only match an identical rule.
+fn normalize_host(host: &str) -> String {
+    let host = host.trim();
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    // Bracketed/bare IPv6 keeps its colons and never goes
+    // through host-spelling decoding (a `%` there is a zone
+    // id, as in the URL parser).
+    let decoded;
+    let host = if host.contains(':') {
+        host
+    } else {
+        decoded = crate::url::decode_host_spelling(host).unwrap_or_else(|| host.to_string());
+        &decoded
+    };
+    let host = host.to_lowercase();
+    let host = host.trim_matches('.');
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.to_string(),
+            std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => v4.to_string(),
+                None => v6.to_string(),
+            },
+        };
+    }
+    if let Some(v4) = crate::url::parse_aton_ipv4(host) {
+        return v4.to_string();
+    }
+    host.to_string()
+}
+
 pub fn host_of(url: &str) -> String {
     // chief1111: parsed host -- userinfo/port spellings must
     // not evade blocked/boosted host rules.
     if let Some(parsed) = crate::url::parse_absolute(url) {
-        return parsed.host.to_ascii_lowercase();
+        return normalize_host(&parsed.host);
     }
+    // Fallback for URLs the parser refuses (an out-of-range
+    // port is the realistic one): the host is still judged,
+    // normalized the same way, so `blocked.example.:99999`
+    // cannot slip a blocked rule. Backslash ends the
+    // authority like `/` does for special schemes, and a
+    // bracketed IPv6 literal is taken whole -- splitting it
+    // on `:` would yield an empty host that matches nothing.
     let rest = url.split("://").nth(1).unwrap_or(url);
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
     let authority = authority.rsplit('@').next().unwrap_or(authority);
-    authority
-        .trim_start_matches('[')
-        .split([':', ']'])
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase()
+    let host = if let Some(stripped) = authority.strip_prefix('[') {
+        stripped.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    normalize_host(host)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -154,22 +204,33 @@ pub struct UserRules {
 
 impl UserRules {
     fn blocked(&self, host: &str) -> bool {
-        self.blocked_hosts.iter().any(|b| host_matches(host, b))
+        let host = normalize_host(host);
+        self.blocked_hosts
+            .iter()
+            .any(|b| host_matches_normalized(&host, b))
     }
     fn boosted(&self, host: &str) -> bool {
-        self.boosted_hosts.iter().any(|b| host_matches(host, b))
+        let host = normalize_host(host);
+        self.boosted_hosts
+            .iter()
+            .any(|b| host_matches_normalized(&host, b))
     }
 }
 
-/// Exact host or a subdomain of it, without formatting
-/// `.{rule}` per comparison (the old check allocated a
-/// String per rule per result). Byte-identical predicate,
-/// including the empty-rule corner (`host` ending in `.`).
-fn host_matches(host: &str, rule: &str) -> bool {
-    host == rule
-        || (host.len() > rule.len()
-            && host.ends_with(rule)
-            && host.as_bytes()[host.len() - rule.len() - 1] == b'.')
+/// Exact host or a subdomain of it. Both sides are
+/// normalized first (see [`normalize_host`]): a rule typed
+/// `BLOCKED.example.` must match the `blocked.example` the
+/// parser produces, and vice versa. An empty rule matches
+/// nothing -- the old byte-identical predicate let it match
+/// any host ending in `.`, which blocked by accident of
+/// spelling rather than by rule.
+fn host_matches_normalized(host: &str, rule: &str) -> bool {
+    let rule = normalize_host(rule);
+    !rule.is_empty()
+        && (host == rule
+            || (host.len() > rule.len()
+                && host.ends_with(&rule)
+                && host.as_bytes()[host.len() - rule.len() - 1] == b'.'))
 }
 
 /// Merge results from multiple engines: dedupe by normalized URL
@@ -317,6 +378,9 @@ const MAX_EXAMINED_ANCHORS: usize = 1_000;
 const MAX_TITLE_SOURCE_BYTES: usize = 16 * 1024;
 
 pub fn extract_results(html: &str, engine_name: &str, engine_host: &str) -> Vec<SearchResult> {
+    // host_of returns the normalized spelling; judge the
+    // engine's own host in the same spelling.
+    let engine_host = normalize_host(engine_host);
     let mut out = Vec::new();
     let mut examined = 0usize;
     let mut pos = 0usize;
@@ -393,6 +457,59 @@ mod tests {
         assert_eq!(host_of("https://x@blocked.example/"), "blocked.example");
         assert_eq!(host_of("https://blocked.example:443/"), "blocked.example");
         assert_eq!(host_of("https://[::1]:8080/"), "::1");
+    }
+
+    #[test]
+    fn chief2211_blocked_rules_normalize_host_and_rule() {
+        // Fallback path (out-of-range port refuses the URL):
+        // trailing dot, percent spelling and a backslash
+        // authority terminator must not evade the rule.
+        assert_eq!(
+            host_of("https://blocked.example.:99999/"),
+            "blocked.example"
+        );
+        assert_eq!(
+            host_of("https://%62locked.example.:99999/"),
+            "blocked.example"
+        );
+        assert_eq!(
+            host_of("https://blocked.example.:99999\\@good.example/"),
+            "blocked.example"
+        );
+        // IPv4-mapped IPv6 folds to the IPv4 it connects to,
+        // parsed and fallback spellings alike.
+        assert_eq!(host_of("https://[::ffff:127.0.0.1]/"), "127.0.0.1");
+        assert_eq!(host_of("https://[::ffff:7f00:1]:99999/"), "127.0.0.1");
+
+        let rules = UserRules {
+            blocked_hosts: vec!["BLOCKED.example.".into(), "127.0.0.1".into()],
+            boosted_hosts: vec!["GOOD.example".into()],
+        };
+        assert!(rules.blocked("blocked.example"));
+        assert!(rules.blocked("sub.BLOCKED.example."));
+        assert!(rules.blocked(&host_of("https://blocked.example.:99999/")));
+        assert!(rules.blocked(&host_of("https://[::ffff:127.0.0.1]/")));
+        // The mapped spelling as a rule blocks the plain one.
+        let mapped_rule = UserRules {
+            blocked_hosts: vec!["[::ffff:127.0.0.1]".into()],
+            boosted_hosts: vec![],
+        };
+        assert!(mapped_rule.blocked("127.0.0.1"));
+        // Neighbours that are different hosts stay unblocked.
+        assert!(!rules.blocked("notblocked.example"));
+        assert!(!rules.blocked("blocked.example.evil.example"));
+        assert!(!rules.blocked("127.0.0.2"));
+        assert!(rules.boosted("www.good.example."));
+
+        // End to end: evasive spellings are dropped by merge.
+        let results = vec![
+            r("https://blocked.example.:99999/x", 0, "Mojeek"),
+            r("https://[::ffff:127.0.0.1]/x", 1, "Mojeek"),
+            r("https://good.example/a", 2, "Mojeek"),
+        ];
+        let merged = merge_results(&[results], &rules, 10);
+        assert_eq!(merged.len(), 1, "{merged:?}");
+        assert_eq!(merged[0].url, "https://good.example/a");
     }
 
     fn r(url: &str, rank: usize, engine: &str) -> SearchResult {
@@ -483,7 +600,9 @@ mod tests {
         assert!(rules.blocked("example.com"));
         assert!(rules.blocked("sub.example.com"));
         assert!(!rules.blocked("notexample.com"));
-        assert!(rules.blocked("trailing."));
+        // chief2211: an empty rule matches nothing; it used
+        // to match any host ending in `.` by accident.
+        assert!(!rules.blocked("trailing."));
         assert!(rules.boosted("www.good.example"));
         assert_eq!(
             normalize_url("HTTP://User@EXAMPLE.com:8080/Path/?b=2&utm_x=1&a=1"),
