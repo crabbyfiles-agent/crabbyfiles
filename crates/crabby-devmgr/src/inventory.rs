@@ -1190,16 +1190,37 @@ fn secret_assignment_ranges(field: &str) -> Vec<(usize, usize)> {
                             j = run_end_of(&mut run_end, k);
                         }
                         Some(b) if b.is_ascii_alphanumeric() => {
-                            // `2fa` / `2factor` tail ending the
-                            // key judges as the base; a longer
-                            // lowercase word (`token2fast`)
-                            // is a different word and stands.
+                            // Digit+qualifier tail (`2fa`,
+                            // `2factor`, kin `2mfa`/`2otp`/
+                            // `2totp`) judges as the base,
+                            // whether the qualifier ends the
+                            // key or a `_`/`-`/digit/camel
+                            // qualifier run follows it
+                            // (`password2fa_value`,
+                            // `password2fa-code`,
+                            // `password2fa2`) -- matching the
+                            // services judgement, which
+                            // reaches the same base by segment
+                            // split. A longer lowercase word
+                            // (`token2fast`) is a different
+                            // word and stands.
                             let tail_end = run_end_of(&mut run_end, k);
-                            let tail = &field[k..tail_end];
-                            if saw_digit
-                                && (tail.eq_ignore_ascii_case("fa")
-                                    || tail.eq_ignore_ascii_case("factor"))
-                            {
+                            let tail = field[k..tail_end].to_ascii_lowercase();
+                            let qualifier = ["factor", "totp", "mfa", "otp", "fa"]
+                                .iter()
+                                .find_map(|q| tail.strip_prefix(q).map(|rest| (*q, rest)));
+                            let judges = saw_digit
+                                && qualifier.is_some_and(|(_, rest)| {
+                                    rest.is_empty()
+                                        || rest == "s"
+                                        || rest.starts_with(['_', '-'])
+                                        || rest.chars().next().is_some_and(|c| c.is_ascii_digit())
+                                        || field[k + tail.len() - rest.len()..]
+                                            .chars()
+                                            .next()
+                                            .is_some_and(|c| c.is_ascii_uppercase())
+                                });
+                            if judges {
                                 j = tail_end;
                             } else {
                                 continue;
@@ -2866,6 +2887,14 @@ mod devmgr0707_tests {
             "pin2fa=bar123secret",
             "password2factor=bar123secret",
             "note, token2fa = bar123secret",
+            // Qualifier followed by a qualifier run, and
+            // mfa/otp/totp kin -- matching services.
+            "password2fa_value=bar123secret",
+            "password2fa-code=bar123secret",
+            "password2fa2=bar123secret",
+            "password2mfa=bar123secret",
+            "token2otp=bar123secret",
+            "pin2totp=bar123secret",
         ] {
             let out = redact_secret_shapes(field);
             assert!(!out.contains("bar123secret"), "{field} -> {out}");
@@ -2878,6 +2907,8 @@ mod devmgr0707_tests {
             "passwordless=banana",
             "pinboard=banana",
             "token2fast=banana",
+            "password2fast=banana",
+            "token2factorial=banana",
         ] {
             assert_eq!(redact_secret_shapes(field), field);
         }

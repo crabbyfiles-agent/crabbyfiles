@@ -770,6 +770,97 @@ pub fn segment_credential_key(k: &str) -> bool {
     })
 }
 
+/// Segment judgement for a key behind a colon/slash (or
+/// percent) separator, where a dotted run is normally a
+/// host/unit identity (`api.example.com/v1`,
+/// `code.service:8080`) and must stand. The guard only
+/// protects a single credential segment plus benign host
+/// labels: a dotted key that is a pair compound
+/// (`seed.phrase`, `magic.link`, `signed.url`) or whose
+/// every label is credential/qualifier (`code.verifier`,
+/// `credential.id`) is a config key, not a host, and
+/// judges -- literal and percent-encoded dot alike
+/// (`seed%2Ephrase` judged while `seed.phrase` stood).
+pub fn separated_credential_key(k: &str) -> bool {
+    if !segment_credential_key(k) {
+        return false;
+    }
+    let dec = decode_percent_rounds(k, 2).to_ascii_lowercase();
+    let dec = dec.trim_start_matches('-');
+    if !dec.contains('.') {
+        return true;
+    }
+    let labels: Vec<&str> = dec.split('.').filter(|l| !l.is_empty()).collect();
+    if labels.len() < 2 {
+        return true;
+    }
+    // Pair compounds whose halves are benign alone, as in
+    // `segment_credential_key`, across the dot.
+    let pair = labels.windows(2).any(|pair| {
+        matches!(
+            (pair[0], pair[1]),
+            ("magic", "link" | "url")
+                | ("signed", "url" | "link")
+                | ("presigned", "url" | "link")
+                | ("login", "link" | "url")
+                | ("signin", "link" | "url")
+                | ("passwordless", "link" | "url")
+                | ("reset", "link" | "url")
+                | ("seed", "phrase")
+                | ("mnemonic", "phrase")
+                | ("recovery", "phrase" | "key")
+                | ("backup", "key" | "phrase")
+                | ("database", "url")
+                | ("redis", "url")
+                | ("connection", "string")
+                | ("security", "answer")
+                | ("authentication", "info")
+                | ("www", "authenticate")
+                | ("proxy", "authenticate")
+                | ("trust", "store")
+        )
+    });
+    if pair && labels.len() == 2 {
+        return true;
+    }
+    let pair_head = labels.len() > 2
+        && matches!(
+            (labels[0], labels[1]),
+            (
+                "magic" | "signed" | "presigned" | "login" | "signin" | "passwordless" | "reset",
+                "link" | "url"
+            ) | (
+                "seed" | "mnemonic" | "recovery" | "backup",
+                "phrase" | "key"
+            ) | ("database" | "redis", "url")
+                | ("connection", "string")
+                | ("security", "answer")
+                | ("authentication", "info")
+                | ("www" | "proxy", "authenticate")
+                | ("trust", "store")
+        );
+    // All-credential/qualifier labels (`code.verifier`,
+    // `credential.id`, `password.hash`): no benign host
+    // label anywhere, so it is not a host. A qualifier
+    // label alone (`phrase`, `id`) is not credential, it
+    // only completes a credential neighbour.
+    const QUALIFIERS: &[&str] = &[
+        "id", "phrase", "link", "url", "info", "answer", "value", "string", "hash", "digest",
+        "salt", "file", "path", "store", "ring", "pair", "material", "pem",
+    ];
+    (pair_head
+        && labels[2..]
+            .iter()
+            .all(|label| segment_credential_key(label) || QUALIFIERS.contains(label)))
+        || labels.iter().all(|label| {
+            segment_credential_key(label)
+                || QUALIFIERS.contains(label)
+                || QUALIFIERS
+                    .iter()
+                    .any(|q| label.ends_with(&format!("_{q}")) || label.ends_with(&format!("-{q}")))
+        }) && labels.iter().any(|label| segment_credential_key(label))
+}
+
 /// Exact credential keys judged on slash / backslash /
 /// percent separators (`api/hunter2`, `mysid%3Ahunter2`),
 /// where the foundation has no key grammar. One list for
@@ -1338,7 +1429,7 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                 .split(['/', '\\', '?', '#', '&', ';', ',', '|'])
                 .collect();
             segs.iter().enumerate().any(|(idx, seg)| {
-                (slash_secret_key(seg) || (segment_credential_key(seg) && !seg.contains('.')))
+                (slash_secret_key(seg) || separated_credential_key(seg))
                     && segs[idx + 1..]
                         .iter()
                         .find(|next| !next.is_empty())
@@ -1436,14 +1527,11 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
             for (idx, seg) in segs.iter().enumerate() {
                 if let Some(pos) = seg.find(['=', ':']) {
                     let key = &seg[..pos];
-                    if secret_word(key)
-                        || slash_secret_key(key)
-                        || (segment_credential_key(key) && !key.contains('.'))
-                    {
+                    if secret_word(key) || slash_secret_key(key) || separated_credential_key(key) {
                         return false;
                     }
                 }
-                if (slash_secret_key(seg) || (segment_credential_key(seg) && !seg.contains('.')))
+                if (slash_secret_key(seg) || separated_credential_key(seg))
                     && segs[idx + 1..]
                         .iter()
                         .find(|next| !next.is_empty())
@@ -1488,7 +1576,7 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                 .split(['/', '\\', '?', '#', '&', ';', ',', '|'])
                 .collect();
             for (idx, seg) in segs.iter().enumerate() {
-                if (slash_secret_key(seg) || (segment_credential_key(seg) && !seg.contains('.')))
+                if (slash_secret_key(seg) || separated_credential_key(seg))
                     && segs[idx + 1..]
                         .iter()
                         .find(|next| !next.is_empty())
@@ -1870,9 +1958,11 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                         .next()
                         .unwrap_or(trimmed);
                     // Literal `:` / slash: glued plus the
-                    // segment judgement, dotted hosts guarded
-                    // (`api.example.com/v1`, `code.service:
-                    // 8080` stand, mirroring `contains_secret`):
+                    // segment judgement, dotted hosts guarded but dotted
+                    // pair/all-credential config keys judged
+                    // (`seed.phrase:`; `api.example.com/v1`,
+                    // `code.service:8080` stand, mirroring
+                    // `contains_secret`):
                     // segment keys (`seed_phrase:`,
                     // `magic_link/`) leaked here while the
                     // persist gate judged them. Literal `=`:
@@ -1890,7 +1980,7 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                     // keys too, nothing else judges them.
                     let glued_key = glued_secret_key(key_seg);
                     let exact_assignment = sep_kind == b'=' && exact_secret_key(key_seg);
-                    let segment_key = segment_credential_key(key_seg) && !key_seg.contains('.');
+                    let segment_key = separated_credential_key(key_seg);
                     let key_secret = if sep_kind == b'=' {
                         glued_key || exact_assignment
                     } else if sep_kind == b':' || sep_kind == b'a' {
@@ -6720,6 +6810,18 @@ mod remy_1910_unitfiles_tests {
             "/bin/app magic_link%2Fhunter2secret",
             "/bin/app security_answer:hunter2secret",
             "/bin/app authentication_info/hunter2secret",
+            // Dotted pair/all-credential config keys are
+            // not hosts; literal and encoded dot alike.
+            "/bin/app seed.phrase:hunter2secret",
+            "/bin/app magic.link/hunter2secret",
+            "/bin/app signed.url:hunter2secret",
+            "/bin/app code.verifier/hunter2secret",
+            "/bin/app credential.id:hunter2secret",
+            "/bin/app seed%2Ephrase:hunter2secret",
+            "/bin/app magic%2Elink/hunter2secret",
+            "/bin/app seed.phrase%3Ahunter2secret",
+            "/bin/app credential.id/hunter2secret",
+            "/bin/app password.hash:hunter2secret",
         ] {
             let out = redact_exec(exec);
             assert!(!out.contains("hunter2secret"), "{exec} -> {out}");
@@ -6734,6 +6836,7 @@ mod remy_1910_unitfiles_tests {
             ("/bin/app docs/guide", "docs/guide"),
             ("/bin/app monkey/banana", "banana"),
             ("/bin/app author/alice", "alice"),
+            ("/bin/app docs.example.com/guide", "docs.example.com/guide"),
         ] {
             let out = redact_exec(exec);
             assert!(out.contains(keep), "{exec} -> {out}");
@@ -6849,6 +6952,14 @@ mod remy_1910_unitfiles_tests {
             "/bin/app token2fa=hunter2secret nonce=bar123secret",
             "/bin/app pin2fa:hunter2secret",
             "/bin/app password2factor/hunter2secret",
+            // Qualifier followed by a qualifier run, and
+            // mfa/otp/totp kin -- same shapes devmgr pins.
+            "/bin/app password2fa_value=hunter2secret",
+            "/bin/app password2fa-code=hunter2secret",
+            "/bin/app password2fa2=hunter2secret",
+            "/bin/app password2mfa=hunter2secret",
+            "/bin/app token2otp=hunter2secret",
+            "/bin/app pin2totp=hunter2secret",
         ] {
             let out = redact_exec(exec);
             assert!(!out.contains("hunter2secret"), "{exec} -> {out}");

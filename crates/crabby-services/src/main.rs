@@ -813,7 +813,9 @@ fn redact_secrets_prefix(text: &str, max_chars: usize) -> (String, bool) {
                         key.as_str(),
                         "authorization" | "bearer" | "basic" | "digest"
                     )
-                    && (!key.contains(['.', '/', '\\']) || tok.starts_with('-')))
+                    && ((!key.contains(['.', '/', '\\']) || tok.starts_with('-'))
+                        || (!key.contains(['/', '\\'])
+                            && crabby_services::unitfiles::separated_credential_key(&key))))
             {
                 redact_next = true;
             }
@@ -932,6 +934,7 @@ fn contains_secret(text: &str) -> bool {
             .chain(["ghp_", "gho_", "github_pat_", "sk-", "akia"].iter())
             .any(|w| lower.contains(w))
             && !crabby_services::unitfiles::glued_secret_key(text)
+            && !crabby_services::unitfiles::separated_credential_key(text)
         {
             return false;
         }
@@ -1013,8 +1016,9 @@ fn contains_secret(text: &str) -> bool {
                 // not a segment key, unless an `=` makes it
                 // an assignment (`auth.token=hunter2`).
                 if (crabby_services::unitfiles::glued_secret_key(&decoded[start..i])
+                    || crabby_services::unitfiles::separated_credential_key(&decoded[start..i])
                     || (crabby_services::unitfiles::segment_credential_key(&decoded[start..i])
-                        && (!decoded[start..i].contains('.') || bytes.get(j) == Some(&b'='))))
+                        && bytes.get(j) == Some(&b'=')))
                     && j < bytes.len()
                     && matches!(bytes[j], b':' | b'=' | b'/' | b'\\')
                     && decoded[j + 1..]
@@ -6412,11 +6416,20 @@ mod remy_1910_main_tests {
             "seed_phrase=hunter2secret",
             "cert=hunter2secret",
             "auth.token=hunter2secret",
+            // Dotted pair/all-credential config keys judge
+            // on colon/slash too, literal and encoded dot.
+            "seed.phrase:hunter2secret",
+            "magic.link/hunter2secret",
+            "signed.url:hunter2secret",
+            "code.verifier/hunter2secret",
+            "credential.id:hunter2secret",
+            "seed%2Ephrase:hunter2secret",
         ] {
             assert!(contains_secret(input), "contains {input:?}");
         }
         for input in [
             "https://api.example.com/v1",
+            "api.example.com/v1",
             "code.service",
             "monkey=banana",
             "author=alice",
