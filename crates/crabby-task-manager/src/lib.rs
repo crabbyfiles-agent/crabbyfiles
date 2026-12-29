@@ -1652,7 +1652,13 @@ pub fn tree_rows<'a>(
     rows: &'a [ProcRow],
     collapsed: &std::collections::HashSet<u32>,
 ) -> Vec<TreeRow<'a>> {
-    tree_rows_refs(&rows.iter().collect::<Vec<_>>(), collapsed)
+    tree_rows_refs(
+        &rows
+            .iter()
+            .take(bounded::MAX_PROC_DIR_ITEMS)
+            .collect::<Vec<_>>(),
+        collapsed,
+    )
 }
 
 /// `tree_rows` over borrowed rows (e.g. a search-filtered set).
@@ -1673,7 +1679,7 @@ pub fn tree_rows_refs<'a>(
             roots.push(r);
         }
     }
-    let mut out = Vec::with_capacity(rows.len());
+    let mut out = Vec::with_capacity(rows.len().min(bounded::MAX_PROCESSES));
     let mut seen: HashSet<u32> = HashSet::new();
     // Iterative DFS; stack entries are (row, depth). Children
     // are pushed in reverse so they pop in input order.
@@ -1989,16 +1995,25 @@ impl EndTreePlan {
     /// with a "+N more" tail so the status line stays readable.
     pub fn descendant_names(&self, cap: usize) -> String {
         // A confirmation line, not a roster: however large a
-        // cap a caller passes, at most 128 names are joined.
+        // cap a caller passes, at most 128 names are joined,
+        // each name is truncated to the display cap like
+        // every other summary name, and only the joined
+        // prefix is ever materialised (the rest is a count),
+        // so an injected plan with unbounded names cannot
+        // build an unbounded line.
         let cap = cap.min(128);
-        let names: Vec<&str> = self.targets[..self.targets.len().saturating_sub(1)]
+        let total = self.targets.len().saturating_sub(1);
+        let names: Vec<String> = self.targets[..total]
             .iter()
-            .map(|(_, n)| n.as_str())
+            .take(cap)
+            .map(|(_, n)| bounded::truncate_chars(n, bounded::MAX_NAME_CHARS))
             .collect();
-        if names.len() <= cap {
+        if total <= cap {
             names.join(", ")
+        } else if names.is_empty() {
+            format!("+{} more", total - cap)
         } else {
-            format!("{}, +{} more", names[..cap].join(", "), names.len() - cap)
+            format!("{}, +{} more", names.join(", "), total - cap)
         }
     }
 }
@@ -2082,7 +2097,7 @@ pub fn end_tree_plan(
     }
     Ok(EndTreePlan {
         root_pid,
-        root_name: root.proc.name.clone(),
+        root_name: bounded::truncate_chars(&root.proc.name, bounded::MAX_NAME_CHARS),
         targets,
         identities,
     })
@@ -2106,10 +2121,14 @@ pub struct EndTreeReport {
 impl EndTreeReport {
     pub fn summary(&self) -> String {
         let total = self.ended.len() + self.failed.len();
+        // Bounded like the failure entries below: the report
+        // is a pub struct, so a hostile root name must not
+        // make the summary unbounded in either branch.
+        let root_name = bounded::truncate_chars(&self.root_name, bounded::MAX_NAME_CHARS);
         if self.failed.is_empty() {
             format!(
                 "Ended tree of {} (pid {}): {} process{} with {}.",
-                self.root_name,
+                root_name,
                 self.root_pid,
                 total,
                 if total == 1 { "" } else { "es" },
@@ -2137,7 +2156,7 @@ impl EndTreeReport {
             }
             format!(
                 "End tree of {} (pid {}) partial: {}/{} ended with {}; failed: {}.",
-                self.root_name,
+                root_name,
                 self.root_pid,
                 self.ended.len(),
                 total,
@@ -6146,5 +6165,57 @@ mod tests {
         let text = serialize_tree_prefs(&big);
         assert_eq!(text.matches("collapsed=").count(), MAX_COLLAPSED_NAMES);
         assert!(text.lines().count() <= MAX_COLLAPSED_NAMES + 256 + 2);
+    }
+
+    #[test]
+    fn remy_2588_end_tree_summary_and_descendant_names_bounded() {
+        // (4) A hostile root name cannot make either summary
+        // branch unbounded, and descendant names are each
+        // truncated with only the joined prefix materialised.
+        let hostile = "n".repeat(100_000);
+        let report = EndTreeReport {
+            root_pid: 42,
+            root_name: hostile.clone(),
+            signal: KillSignal::Term,
+            ended: vec![42],
+            failed: Vec::new(),
+        };
+        let summary = report.summary();
+        assert!(summary.chars().count() <= 512, "{}", summary.len());
+        assert!(summary.contains('\u{2026}'), "{summary}");
+        let report = EndTreeReport {
+            root_pid: 42,
+            root_name: hostile.clone(),
+            signal: KillSignal::Term,
+            ended: Vec::new(),
+            failed: (0..20)
+                .map(|i| (100 + i, hostile.clone(), hostile.clone()))
+                .collect(),
+        };
+        let summary = report.summary();
+        assert!(summary.chars().count() <= 9_000, "{}", summary.len());
+        assert!(summary.contains("+4 more failures"), "{summary}");
+        let plan = EndTreePlan {
+            root_pid: 42,
+            root_name: hostile.clone(),
+            targets: (0..201).map(|i| (100 + i, hostile.clone())).collect(),
+            identities: Vec::new(),
+        };
+        let names = plan.descendant_names(1_000);
+        assert!(names.chars().count() <= 128 * 260 + 16, "{}", names.len());
+        assert!(names.contains("+72 more"), "{}", names.len());
+        // Ordinary names are unchanged.
+        let plan = EndTreePlan {
+            root_pid: 42,
+            root_name: "root".into(),
+            targets: vec![
+                (43, "lsp".into()),
+                (44, "editor".into()),
+                (42, "root".into()),
+            ],
+            identities: Vec::new(),
+        };
+        assert_eq!(plan.descendant_names(6), "lsp, editor");
+        assert_eq!(plan.descendant_names(1), "lsp, +1 more");
     }
 }

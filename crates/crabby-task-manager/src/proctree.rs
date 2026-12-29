@@ -57,21 +57,33 @@ pub fn parent_link_plausible(child: &ProcInfo, parent: &ProcInfo) -> bool {
 /// dropped, input order preserved.
 pub fn canonical_refs<'a>(rows: &[&'a ProcRow]) -> Vec<&'a ProcRow> {
     // Capped at one sampler snapshot, like every other
-    // consumer: an injected slice of a million distinct pids
-    // must not make the tree/rollup/health model allocate
-    // for all of them. `take` stops pulling once the cap is
-    // met, so the seen-set stays bounded too.
+    // consumer, in both dimensions: at most
+    // `MAX_PROC_DIR_ITEMS` rows are *examined* (the bound
+    // the `/proc` scan itself uses), so a flood of
+    // duplicate/pid-0 rows cannot make the scan unbounded
+    // just because the distinct cap is never met, and at
+    // most `MAX_PROCESSES` distinct rows are kept, so the
+    // seen-set and every allocation after it stay bounded.
     let mut seen: HashSet<u32> = HashSet::new();
     rows.iter()
+        .take(crate::bounded::MAX_PROC_DIR_ITEMS)
         .copied()
         .filter(|r| r.proc.pid != 0 && seen.insert(r.proc.pid))
         .take(crate::bounded::MAX_PROCESSES)
         .collect()
 }
 
-/// [`canonical_refs`] over owned rows.
+/// [`canonical_refs`] over owned rows. The reference vector
+/// is capped at the examined bound before it is built, so
+/// an injected owned slice cannot allocate for all of it
+/// either.
 pub fn canonical_rows<'a>(rows: &'a [ProcRow]) -> Vec<&'a ProcRow> {
-    canonical_refs(&rows.iter().collect::<Vec<_>>())
+    canonical_refs(
+        &rows
+            .iter()
+            .take(crate::bounded::MAX_PROC_DIR_ITEMS)
+            .collect::<Vec<_>>(),
+    )
 }
 
 /// pid -> canonical row. Build from [`canonical_rows`] output
@@ -138,28 +150,35 @@ pub fn protected_reason(row: &ProcRow, self_pid: u32) -> Option<&'static str> {
     if p.ppid == 0 {
         return Some("kernel/system process (no parent)");
     }
-    // Compare the name Windows would see: the basename, with
-    // trailing dots/spaces (stripped by Windows path rules)
-    // and invisible format characters removed, and with or
-    // without the `.exe` suffix. A critical process renamed
-    // `lsass.exe.`, `C:\\Windows\\System32\\lsass.exe` or
-    // with a zero-width character glued on is still the
-    // critical process; a user process borrowing the name
-    // only protects itself, as before.
-    let base = p
-        .name
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or(&p.name)
-        .trim_matches(|c: char| {
-            c.is_whitespace()
-                || c == '.'
-                || matches!(c as u32, 0x00AD | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0xFEFF)
-        });
-    let stem = base
-        .strip_suffix(".exe")
-        .or_else(|| base.strip_suffix(".EXE"))
-        .unwrap_or(base);
+    // Compare the name Windows would see, generatively:
+    // the basename, with invisible format characters
+    // removed *throughout* (not only at the ends, so
+    // `lsass\u{200b}.exe` is `lsass.exe`), tag characters
+    // decoded, compatibility/fullwidth spellings folded,
+    // any alternate-data-stream suffix cut (`lsass.exe::$DATA`
+    // and `lsass::$DATA` name the same file), trailing
+    // dots/spaces (stripped by Windows path rules) removed,
+    // and the `.exe` suffix matched case-insensitively
+    // (`lsass.Exe`, `LSASS.EXE`, or no suffix at all). A
+    // critical process under any of these spellings is
+    // still the critical process; a user process borrowing
+    // the name only protects itself, as before.
+    let normalized = crate::bounded::normalize_key(&p.name);
+    let base = normalized.rsplit(['\\', '/']).next().unwrap_or(&normalized);
+    // Cut an ADS suffix at the first colon, but keep a
+    // drive-relative name (`C:lsass.exe`) whole.
+    let base = match base.split_once(':') {
+        Some((drive, rest))
+            if drive.len() == 1 && drive.chars().all(|c| c.is_ascii_alphabetic()) =>
+        {
+            rest.split(':').next().unwrap_or(rest)
+        }
+        Some((name, _stream)) => name,
+        None => base,
+    };
+    let base = base.trim_matches(|c: char| c.is_whitespace() || c == '.');
+    let stem = base.strip_suffix(".exe").unwrap_or(base);
+    let stem = stem.trim_matches(|c: char| c.is_whitespace() || c == '.');
     // `services` bare is an ordinary name on Linux; only
     // `services.exe` is the Windows critical process. The
     // other stems are distinctive enough bare.
@@ -670,6 +689,62 @@ mod tests {
             );
         }
         for name in ["lsass-helper", "my-lsass.exe", "systemd", "registry-editor"] {
+            assert!(
+                protected_reason(&row(4242, 1, name), 999).is_none(),
+                "{name:?} is not a critical process"
+            );
+        }
+    }
+
+    #[test]
+    fn remy_2588_canonical_examined_cap_and_protected_spellings() {
+        // (4) Examined rows are capped, not only distinct
+        // rows: a duplicate/pid-0 flood cannot make the scan
+        // unbounded, and a distinct row past the examined
+        // bound is not reached.
+        let mut rows: Vec<ProcRow> = (0..crate::bounded::MAX_PROC_DIR_ITEMS + 5)
+            .map(|_| row(2, 1, "dup"))
+            .collect();
+        rows.push(row(999_999, 1, "late"));
+        let canon = canonical_rows(&rows);
+        assert_eq!(canon.len(), 1);
+        assert_eq!(canon[0].proc.pid, 2);
+        let mut rows: Vec<ProcRow> = (0..crate::bounded::MAX_PROC_DIR_ITEMS + 5)
+            .map(|_| row(0, 0, "zero"))
+            .collect();
+        rows.push(row(999_999, 1, "late"));
+        assert!(canonical_rows(&rows).is_empty());
+        // Distinct rows inside the examined bound still land.
+        let mut rows: Vec<ProcRow> = (0..10).map(|_| row(0, 0, "zero")).collect();
+        rows.push(row(7, 1, "seven"));
+        let canon = canonical_rows(&rows);
+        assert_eq!(canon.len(), 1);
+        assert_eq!(canon[0].proc.pid, 7);
+        // (5) Protected-name spelling is generative:
+        // case-insensitive suffix, format characters stripped
+        // throughout, ADS suffix cut.
+        for name in [
+            "lsass.Exe",
+            "lsass\u{200b}.exe",
+            "lsass.exe::$DATA",
+            "lsass::$DATA",
+            "LSASS.EXE::$DATA",
+            "services.Exe",
+            "lsas\u{e0073}.exe",
+        ] {
+            assert!(
+                protected_reason(&row(4242, 1, name), 999).is_some(),
+                "{name:?} must be protected"
+            );
+        }
+        for name in [
+            "lsass-helper",
+            "my-lsass.exe",
+            "services",
+            "systemd",
+            "registry-editor",
+            "lsass.exe.txt",
+        ] {
             assert!(
                 protected_reason(&row(4242, 1, name), 999).is_none(),
                 "{name:?} is not a critical process"
