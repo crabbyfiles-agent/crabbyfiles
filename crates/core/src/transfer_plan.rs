@@ -580,11 +580,20 @@ pub struct TransferSummary {
 }
 
 impl TransferSummary {
-    /// A plan may execute only when nothing is blocked, the input
-    /// was complete, and known free space suffices. Skips and
-    /// exclusions never block.
+    /// A plan may execute only when nothing is blocked, the
+    /// input, destination snapshot, and listed output were all
+    /// complete, and known free space suffices. Skips and
+    /// exclusions never block. A truncated snapshot hid
+    /// destinations conflict resolution never saw, and a
+    /// truncated listing hides actionable entries
+    /// `confirmed_entries` cannot release, so either one makes
+    /// the preview incomplete (as in organize_plan).
     pub fn can_execute(&self) -> bool {
-        self.blocked == 0 && !self.input_truncated && self.free_space_ok != Some(false)
+        self.blocked == 0
+            && !self.input_truncated
+            && !self.existing_truncated
+            && !self.output_truncated
+            && self.free_space_ok != Some(false)
     }
 }
 
@@ -621,7 +630,7 @@ impl TransferPlanReport {
             buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
             buf.extend_from_slice(bytes);
         };
-        field(self.dest_root.to_string_lossy().as_bytes());
+        field(&crate::unicode_norm::path_identity_bytes(&self.dest_root));
         field(self.conflict.label().as_bytes());
         field(self.verify.label().as_bytes());
         field(self.order.label().as_bytes());
@@ -631,12 +640,12 @@ impl TransferPlanReport {
         field(format!("{:?}", self.lanes).as_bytes());
         field(format!("{:?}", self.summary).as_bytes());
         for entry in &self.entries {
-            field(entry.src.to_string_lossy().as_bytes());
-            field(entry.dest.to_string_lossy().as_bytes());
+            field(&crate::unicode_norm::path_identity_bytes(&entry.src));
+            field(&crate::unicode_norm::path_identity_bytes(&entry.dest));
             field(entry.size.to_le_bytes().as_slice());
             field(entry.bytes_to_write.to_le_bytes().as_slice());
             field(entry.action.label().as_bytes());
-            field(entry.rel.to_string_lossy().as_bytes());
+            field(&crate::unicode_norm::path_identity_bytes(&entry.rel));
             field(format!("{:?}", entry.resume_rejected).as_bytes());
             field(format!("{:?}", entry.sequence).as_bytes());
             field(format!("{:?}", entry.worker).as_bytes());
@@ -652,7 +661,7 @@ impl TransferPlanReport {
             }
         }
         for dir in &self.dirs_to_create {
-            field(dir.to_string_lossy().as_bytes());
+            field(&crate::unicode_norm::path_identity_bytes(dir));
         }
         field(self.summary.actionable.to_le_bytes().as_slice());
         field(self.summary.blocked.to_le_bytes().as_slice());
@@ -693,13 +702,40 @@ impl TransferPlanReport {
     }
 }
 
-/// Case-insensitive destination key (Explorer semantics on every
-/// platform), with `/` separators regardless of host.
+/// Destination identity key (Explorer semantics on every
+/// platform): canonical/case folding and Windows trailing
+/// dot/space trim per component, so NFC and NFD spellings of
+/// one destination -- and an existing `notes. ` beside a
+/// planned `notes` -- collide here instead of on the volume.
+/// Lowercase-only keys missed both.
 fn dest_key(rel: &Path) -> String {
-    rel.components()
-        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
-        .collect::<Vec<_>>()
-        .join("/")
+    crate::unicode_norm::path_equivalence_key(rel)
+}
+
+/// A snapshot row is usable for collision purposes even when
+/// its name is not a legal *planned* name: an existing
+/// `notes. ` or `CON.txt` still occupies its Windows-equivalent
+/// name. Only traversal/absolute/over-long rows are dropped.
+fn valid_existing_rel(rel: &Path) -> bool {
+    if rel.as_os_str().is_empty() || rel.is_absolute() {
+        return false;
+    }
+    if rel.as_os_str().len() > MAX_TRANSFER_PATH_BYTES {
+        return false;
+    }
+    let mut depth = 0usize;
+    for component in rel.components() {
+        match component {
+            Component::Normal(_) => {
+                depth += 1;
+                if depth > MAX_TRANSFER_DEPTH {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    depth > 0
 }
 
 /// A relative path is usable only when every component is a normal,
@@ -852,7 +888,22 @@ fn rename_suffixed(rel: &Path, n: u32) -> PathBuf {
         Some(i) if i > 0 => (&name[..i], &name[i..]),
         _ => (name.as_str(), ""),
     };
-    let suffix = format!(" ({n}){ext}");
+    // A pathological extension must not mint an uncreatable
+    // >255-byte name (or a leading-space one when the stem
+    // budget hit zero): shorten the extension on a char
+    // boundary, never leaving a trailing dot/space, and keep
+    // at least a one-byte stem.
+    let counter = format!(" ({n})");
+    let ext_budget = 255usize.saturating_sub(counter.len() + 1);
+    let mut ext_fit = ext;
+    while ext_fit.len() > ext_budget {
+        ext_fit = &ext_fit[..ext_fit.len() - 1];
+        while !ext_fit.is_empty() && !ext.is_char_boundary(ext_fit.len()) {
+            ext_fit = &ext_fit[..ext_fit.len() - 1];
+        }
+    }
+    let ext_fit = ext_fit.trim_end_matches(['.', ' ']);
+    let suffix = format!("{counter}{ext_fit}");
     let budget = 255usize.saturating_sub(suffix.len());
     let mut stem_fit = stem;
     while stem_fit.len() > budget {
@@ -861,6 +912,12 @@ fn rename_suffixed(rel: &Path, n: u32) -> PathBuf {
             stem_fit = &stem_fit[..stem_fit.len() - 1];
         }
     }
+    let stem_fit = stem_fit.trim_end_matches(['.', ' ']);
+    let stem_fit = if stem_fit.is_empty() {
+        &"item"[..budget.min(4)]
+    } else {
+        stem_fit
+    };
     let renamed = format!("{stem_fit}{suffix}");
     match rel.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join(renamed),
@@ -897,7 +954,7 @@ pub fn plan_transfer(
     let mut existing_dirs: HashSet<String> = HashSet::new();
     let mut existing_non_dirs: HashSet<String> = HashSet::new();
     for entry in existing {
-        if !valid_rel(&entry.rel) {
+        if !valid_existing_rel(&entry.rel) {
             continue;
         }
         let key = dest_key(&entry.rel);
@@ -927,9 +984,20 @@ pub fn plan_transfer(
         summary.input_truncated = true;
     }
     summary.candidates = ordered.len();
+    // Entry index = ordered-candidate index (one entry pushed
+    // per candidate, in order); see PriorityThenLargest.
+    let priorities: Vec<i32> = ordered.iter().map(|c| c.priority).collect();
 
     let mut entries: Vec<PlannedTransfer> = Vec::new();
     let mut claimed: HashSet<String> = HashSet::new();
+    // Smallest rename suffix not yet known taken, per
+    // destination key. `claimed`/existing only grow during the
+    // plan, so the smallest free suffix for one destination is
+    // monotonic; restarting the scan at 1 for every candidate
+    // was quadratic when many candidates shared a taken name
+    // family (each probe also rebuilt the destination key).
+    let mut rename_hints: HashMap<String, u32> = HashMap::new();
+    let mut claimed_dirs: HashSet<String> = HashSet::new();
     let mut dirs_needed: BTreeSet<PathBuf> = BTreeSet::new();
 
     for candidate in ordered {
@@ -968,14 +1036,40 @@ pub fn plan_transfer(
             continue;
         }
         if candidate.kind == TransferKind::Dir {
-            if valid_rel(&candidate.rel)
-                && !existing_dirs.contains(&dest_key(&candidate.rel))
-                && !existing_non_dirs.contains(&dest_key(&candidate.rel))
-            {
-                dirs_needed.insert(options.dest_root.join(&candidate.rel));
-            }
-            entry.action = TransferAction::Excluded(TransferExcludeReason::NotAFile);
             summary.dirs += 1;
+            // A directory candidate that cannot be created
+            // (invalid rel, an existing non-directory at its
+            // destination, or a file candidate already claiming
+            // that destination) blocks the plan instead of
+            // silently vanishing from dirs_to_create while
+            // can_execute stayed true. Claiming the destination
+            // also stops a later file candidate planning a copy
+            // onto the folder this plan creates.
+            let key = dest_key(&candidate.rel);
+            if !valid_rel(&candidate.rel) {
+                entry.action = TransferAction::Blocked(TransferBlockReason::InvalidRelativePath);
+                summary.blocked += 1;
+            } else if existing_non_dirs.contains(&key) {
+                entry.action = TransferAction::Blocked(TransferBlockReason::DestinationNotAFile);
+                summary.blocked += 1;
+            } else if !claimed.insert(key.clone()) {
+                // Duplicate directory (or a file got there
+                // first): only a file claim is a conflict; a
+                // repeated folder is already being created.
+                if claimed_dirs.contains(&key) || existing_dirs.contains(&key) {
+                    entry.action = TransferAction::Excluded(TransferExcludeReason::NotAFile);
+                } else {
+                    entry.action =
+                        TransferAction::Blocked(TransferBlockReason::DuplicateDestination);
+                    summary.blocked += 1;
+                }
+            } else {
+                claimed_dirs.insert(key.clone());
+                if !existing_dirs.contains(&key) {
+                    dirs_needed.insert(options.dest_root.join(&candidate.rel));
+                }
+                entry.action = TransferAction::Excluded(TransferExcludeReason::NotAFile);
+            }
             entries.push(entry);
             continue;
         }
@@ -1092,13 +1186,15 @@ pub fn plan_transfer(
                     }
                     TransferConflict::RenameSuffix => {
                         let mut resolved: Option<PathBuf> = None;
-                        for n in 1..=MAX_TRANSFER_RENAME_SUFFIX {
+                        let first_suffix = rename_hints.get(&key).copied().unwrap_or(1);
+                        for n in first_suffix..=MAX_TRANSFER_RENAME_SUFFIX {
                             let candidate_rel = rename_suffixed(&candidate.rel, n);
                             let candidate_key = dest_key(&candidate_rel);
                             if !existing_by_key.contains_key(&candidate_key)
                                 && !claimed.contains(&candidate_key)
                             {
                                 claimed.insert(candidate_key);
+                                rename_hints.insert(key.clone(), n.saturating_add(1));
                                 resolved = Some(candidate_rel);
                                 break;
                             }
@@ -1202,20 +1298,16 @@ pub fn plan_transfer(
                 .then_with(|| entries[a].src.cmp(&entries[b].src))
         }),
         TransferOrder::PriorityThenLargest => {
-            let priority: HashMap<(PathBuf, PathBuf), i32> = candidates
-                .iter()
-                .map(|c| ((c.src.clone(), c.rel.clone()), c.priority))
-                .collect();
+            // Entries are pushed exactly once per ordered
+            // candidate, in order, so entry index = candidate
+            // index. The old form built a map over *all*
+            // candidates (past the input cap) keyed by cloned
+            // path pairs -- duplicate (src, rel) rows collapsed
+            // to the last priority -- and cloned both paths
+            // again on every sort comparison.
             actionable_idx.sort_by(|&a, &b| {
-                let pa = priority
-                    .get(&(entries[a].src.clone(), entries[a].rel.clone()))
-                    .copied()
-                    .unwrap_or(0);
-                let pb = priority
-                    .get(&(entries[b].src.clone(), entries[b].rel.clone()))
-                    .copied()
-                    .unwrap_or(0);
-                pb.cmp(&pa)
+                priorities[b]
+                    .cmp(&priorities[a])
                     .then_with(|| entries[b].bytes_to_write.cmp(&entries[a].bytes_to_write))
                     .then_with(|| entries[a].src.cmp(&entries[b].src))
             });
@@ -2125,5 +2217,88 @@ mod tests {
             "{:?}",
             report.dirs_to_create
         );
+    }
+}
+
+#[cfg(test)]
+mod chief2211_tests {
+    use super::*;
+    fn cand(rel: &str, size: u64) -> TransferCandidate {
+        TransferCandidate::new(PathBuf::from("/src").join(rel), PathBuf::from(rel), size)
+    }
+    #[test]
+    fn chief2211_normalization_and_trailing_equivalence_collide() {
+        // NFC vs NFD destinations are one name on APFS.
+        let report = plan_transfer(
+            &[cand("caf\u{e9}.txt", 1), cand("cafe\u{301}.txt", 1)],
+            &TransferOptions::new(PathBuf::from("/dest")),
+        );
+        assert_eq!(report.summary.blocked, 1, "{:?}", report.entries);
+        // Existing "notes. " is the same Windows name as "notes".
+        let mut o = TransferOptions::new(PathBuf::from("/dest"));
+        o.existing = vec![ExistingDest::new(PathBuf::from("notes. "), 1)];
+        let report = plan_transfer(&[cand("notes", 2)], &o);
+        assert_eq!(report.summary.blocked, 1, "{:?}", report.entries);
+    }
+    #[test]
+    fn chief2211_truncated_snapshot_or_output_not_executable() {
+        let mut o = TransferOptions::new(PathBuf::from("/dest"));
+        o.max_listed = 1;
+        let report = plan_transfer(&[cand("a.bin", 1), cand("b.bin", 1)], &o);
+        assert!(report.summary.output_truncated);
+        assert!(!report.can_execute());
+        let mut summary = TransferSummary::default();
+        summary.existing_truncated = true;
+        assert!(!summary.can_execute());
+    }
+    #[test]
+    fn chief2211_rename_suffix_huge_extension_stays_valid() {
+        let long = format!("a.{}", "e".repeat(253));
+        let mut o = TransferOptions::new(PathBuf::from("/dest"));
+        o.conflict = TransferConflict::RenameSuffix;
+        o.existing = vec![ExistingDest::new(PathBuf::from(&long), 1)];
+        let report = plan_transfer(&[cand(&long, 2)], &o);
+        match &report.entries[0].action {
+            TransferAction::RenameTo { dest } => {
+                let name = dest.file_name().unwrap().to_string_lossy();
+                assert!(name.len() <= 255, "{name}");
+                assert!(validate_new_name(&name).is_ok(), "{name:?}");
+            }
+            other => panic!("expected rename, got {other:?}"),
+        }
+    }
+    #[test]
+    fn chief2211_dir_candidate_conflicts_block() {
+        let mut o = TransferOptions::new(PathBuf::from("/dest"));
+        o.existing = vec![ExistingDest::new(PathBuf::from("d"), 1)];
+        let mut d = cand("d", 0);
+        d.kind = TransferKind::Dir;
+        let report = plan_transfer(&[d], &o);
+        assert_eq!(report.summary.blocked, 1, "{:?}", report.entries);
+        assert!(!report.can_execute());
+        // File and folder claiming one destination.
+        let mut d = cand("x", 0);
+        d.kind = TransferKind::Dir;
+        d.src = PathBuf::from("/src2/x");
+        let report = plan_transfer(
+            &[d, cand("x", 1)],
+            &TransferOptions::new(PathBuf::from("/dest")),
+        );
+        assert_eq!(report.summary.blocked, 1, "{:?}", report.entries);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn chief2211_token_binds_non_utf8_identity() {
+        use std::os::unix::ffi::OsStringExt;
+        let mk = |b: u8| {
+            let src = PathBuf::from(std::ffi::OsString::from_vec(vec![
+                b'/', b's', b'/', b'a', b,
+            ]));
+            plan_transfer(
+                &[TransferCandidate::new(src, PathBuf::from("a.txt"), 1)],
+                &TransferOptions::new(PathBuf::from("/dest")),
+            )
+        };
+        assert_ne!(mk(0xff).confirmation_token(), mk(0xfe).confirmation_token());
     }
 }

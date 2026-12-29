@@ -227,22 +227,18 @@ pub fn unique_destination(dest: &Path) -> PathBuf {
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "item".to_string());
-    let mut ext = dest
+    let ext = dest
         .extension()
         .map(|e| format!(".{}", e.to_string_lossy()))
         .unwrap_or_default();
-    // A pathological extension must not mint an uncreatable
-    // >255-byte name on its own: keep a recognizable prefix.
-    while ext.len() > 100 {
-        ext.pop();
-        while !ext.is_empty() && !ext.is_char_boundary(ext.len()) {
-            ext.pop();
-        }
-    }
-    let (base, mut n) = match stem.rsplit_once(" (") {
+    let (mut base, mut n) = match stem.rsplit_once(" (") {
         Some((base, tail)) if tail.ends_with(')') && !base.is_empty() => {
             match tail[..tail.len() - 1].parse::<u64>() {
-                Ok(n) if n >= 1 => (base.to_string(), n + 1),
+                // `n + 1` on a hostile `file (18446744073709551615)`
+                // overflowed (panic in debug, wrap to a colliding
+                // counter in release). Keep the whole stem as the
+                // base and start a fresh counter after it.
+                Ok(n) if n >= 1 && n < u64::MAX => (base.to_string(), n + 1),
                 _ => (stem.clone(), 1),
             }
         }
@@ -250,10 +246,24 @@ pub fn unique_destination(dest: &Path) -> PathBuf {
     };
     loop {
         // Keep the whole name within the 255-byte component limit
-        // every target filesystem enforces: shrink the stem (on a
-        // char boundary) rather than minting a name creation will
-        // always refuse.
-        let suffix = format!(" ({n}){ext}");
+        // every target filesystem enforces. The extension is
+        // preserved whole whenever it fits with the counter and
+        // at least a one-byte stem (the old form silently cut
+        // every extension past 100 bytes, changing the file
+        // type); only a pathological extension is shortened,
+        // on a char boundary and never leaving a trailing
+        // dot/space Windows would strip.
+        let counter = format!(" ({n})");
+        let ext_budget = 255usize.saturating_sub(counter.len() + 1);
+        let mut ext_fit = ext.as_str();
+        while ext_fit.len() > ext_budget {
+            ext_fit = &ext_fit[..ext_fit.len() - 1];
+            while !ext_fit.is_empty() && !ext.is_char_boundary(ext_fit.len()) {
+                ext_fit = &ext_fit[..ext_fit.len() - 1];
+            }
+        }
+        let ext_fit = ext_fit.trim_end_matches(['.', ' ']);
+        let suffix = format!("{counter}{ext_fit}");
         let budget = 255usize.saturating_sub(suffix.len());
         let mut stem_fit = base.as_str();
         while stem_fit.len() > budget {
@@ -262,8 +272,11 @@ pub fn unique_destination(dest: &Path) -> PathBuf {
                 stem_fit = &stem_fit[..stem_fit.len() - 1];
             }
         }
+        let stem_fit = stem_fit.trim_end_matches(['.', ' ']);
         let stem_fit = if stem_fit.is_empty() {
-            "item"
+            // Budget is at least 1 by construction; never let the
+            // fallback itself push the name past 255 bytes.
+            &"item"[..budget.min(4)]
         } else {
             stem_fit
         };
@@ -273,7 +286,13 @@ pub fn unique_destination(dest: &Path) -> PathBuf {
         if fs::symlink_metadata(&candidate).is_err() {
             return candidate;
         }
-        n += 1;
+        match n.checked_add(1) {
+            Some(next) => n = next,
+            None => {
+                base = format!("{base} ({n})");
+                n = 1;
+            }
+        }
     }
 }
 
@@ -4145,5 +4164,37 @@ mod tests {
         stack.undo().unwrap();
         assert_eq!(fs::read(dest.join("shared.txt")).unwrap(), b"shared");
         assert!(!dest.join("added.txt").exists());
+    }
+}
+
+#[cfg(test)]
+mod chief2211_tests {
+    use super::*;
+    use crate::entry::testutil::TempDir;
+    #[test]
+    fn chief2211_unique_destination_counter_overflow_and_long_ext() {
+        let dir = TempDir::new("chief2211-unique");
+        let dest = dir.write(&format!("file ({}).txt", u64::MAX), b"x");
+        let cand = unique_destination(&dest);
+        assert_ne!(cand, dest);
+        assert!(cand.file_name().unwrap().len() <= 255, "{cand:?}");
+        // Extension that fits within 255 must not be silently cut to 100.
+        let ext = "e".repeat(200);
+        let dest2 = dir.write(&format!("a.{ext}"), b"x");
+        let cand2 = unique_destination(&dest2);
+        let name2 = cand2.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name2.len() <= 255, "{name2}");
+        assert!(name2.ends_with(&ext), "{name2}");
+        // Extension too long for any stem: still a valid <=255 name,
+        // not ending in dot/space.
+        let ext3 = format!("{} ", "e".repeat(252));
+        let dest3 = dir.path().join(format!("a.{ext3}"));
+        std::fs::write(&dest3, b"x").unwrap();
+        let cand3 = unique_destination(&dest3);
+        let name3 = cand3.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            name3.len() <= 255 && !name3.ends_with(['.', ' ']),
+            "{name3:?}"
+        );
     }
 }

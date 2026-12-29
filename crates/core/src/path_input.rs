@@ -397,7 +397,8 @@ impl std::error::Error for PathInputError {}
 /// UI warns instead of blocking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PathIssueKind {
-    /// `CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`.
+    /// `CON`, `PRN`, `AUX`, `NUL`, `CONIN$`/`CONOUT$`/`CLOCK$`,
+    /// `COM0`..`COM9`, `LPT0`..`LPT9` and superscript spellings.
     WindowsReservedName,
     /// One of `< > : " | ? *` inside a component.
     WindowsInvalidChar,
@@ -725,16 +726,24 @@ fn render(flavor: PathFlavor, root: &RootKind, components: &[String]) -> String 
 }
 
 fn is_windows_reserved(component: &str) -> bool {
+    // Same set as rename::validate_new_name / namecheck: the
+    // $-suffixed console/clock devices, COM0/LPT0, and the
+    // superscript spellings COM\u{b9}..COM\u{b3} / LPT\u{b9}..LPT\u{b3}
+    // were missing here, so the address bar called them portable.
     let stem = component
         .split('.')
         .next()
         .unwrap_or(component)
         .trim_end_matches([' ', '.'])
         .to_ascii_uppercase();
-    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (stem.len() == 4
-            && (stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem[3..].chars().all(|c| ('1'..='9').contains(&c)))
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
+    ) || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+        && stem.len() == 4
+        && stem.as_bytes()[3].is_ascii_digit())
+        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && matches!(&stem[3..], "\u{b9}" | "\u{b2}" | "\u{b3}"))
 }
 
 fn validate_components(flavor: PathFlavor, components: &[String], text: &str) -> Vec<PathIssue> {
@@ -2888,5 +2897,45 @@ mod tests {
             }
         }
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod chief2211_tests {
+    use super::*;
+    #[test]
+    fn chief2211_reserved_names_match_namecheck() {
+        for name in [
+            "CONIN$.txt",
+            "CONOUT$",
+            "CLOCK$.txt",
+            "COM\u{b9}.txt",
+            "LPT\u{b3}",
+            "COM0.txt",
+        ] {
+            let r = resolve_path_input(
+                &format!(r"C:\docs\{name}"),
+                &ResolveOptions::bare(PathFlavor::Windows),
+            )
+            .unwrap();
+            assert!(
+                r.issues
+                    .iter()
+                    .any(|i| i.kind == PathIssueKind::WindowsReservedName),
+                "{name}: {:?}",
+                r.issues
+            );
+            let r = resolve_path_input(
+                &format!("/docs/{name}"),
+                &ResolveOptions::bare(PathFlavor::Posix),
+            )
+            .unwrap();
+            assert!(
+                r.portability_issues()
+                    .iter()
+                    .any(|i| i.kind == PathIssueKind::WindowsReservedName),
+                "{name}"
+            );
+        }
     }
 }

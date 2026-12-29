@@ -144,12 +144,36 @@ impl DuplicatePlan {
         self.files_to_remove() == 0
     }
 
-    /// SHA-256 over the canonical plan text. The confirmation token
-    /// for [`execute_plan`]: any change to rule, keeper, or removal
-    /// set changes the fingerprint, so a confirmation shown for one
-    /// plan cannot authorize another.
+    /// SHA-256 over the length-prefixed plan fields. The
+    /// confirmation token for [`execute_plan`]: any change to
+    /// rule, keeper, or removal set changes the fingerprint, so
+    /// a confirmation shown for one plan cannot authorize
+    /// another. Paths enter as raw OS identity bytes, not the
+    /// lossy display text this used to hash: two distinct
+    /// non-UTF-8 byte names that display alike shared a
+    /// fingerprint, so one plan's confirmation authorized
+    /// trashing the other plan's file.
     pub fn fingerprint(&self) -> String {
-        to_hex(&sha256(format_plan_text(self).as_bytes()))
+        let mut buf: Vec<u8> = Vec::new();
+        let mut field = |bytes: &[u8]| {
+            buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            buf.extend_from_slice(bytes);
+        };
+        field(self.rule.label().as_bytes());
+        for group in &self.groups {
+            field(group.size.to_le_bytes().as_slice());
+            field(group.sha256_hex.as_bytes());
+            field(&crate::unicode_norm::path_identity_bytes(&group.keep));
+            field(group.remove.len().to_le_bytes().as_slice());
+            for path in &group.remove {
+                field(&crate::unicode_norm::path_identity_bytes(path));
+            }
+            field(group.protected.len().to_le_bytes().as_slice());
+            for path in &group.protected {
+                field(&crate::unicode_norm::path_identity_bytes(path));
+            }
+        }
+        to_hex(&sha256(&buf))
     }
 
     /// Whether `path` is slated for removal by this plan.
@@ -483,9 +507,9 @@ pub fn reclaimable_report(plan: &DuplicatePlan) -> ReclaimableReport {
     }
 }
 
-/// Human-readable dry-run text for a plan. Also the canonical
-/// serialization behind [`DuplicatePlan::fingerprint`], so it must
-/// cover every field that affects execution.
+/// Human-readable dry-run text for a plan. Display only; the
+/// confirmation fingerprint hashes raw field identity (see
+/// [`DuplicatePlan::fingerprint`]), not this lossy text.
 pub fn format_plan_text(plan: &DuplicatePlan) -> String {
     use std::fmt::Write as _;
     // Streamed into one pre-sized buffer (this text is also
@@ -1278,5 +1302,30 @@ mod chief1611_tests {
         assert!(text.contains("2 group(s), 1 file(s) to trash, 9 bytes reclaimable\n"));
         assert!(text.contains(&format!("  keep    {}\n", keep.display())));
         assert_eq!(plan.fingerprint().len(), 64);
+    }
+}
+
+#[cfg(test)]
+mod chief2211_tests {
+    use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn chief2211_fingerprint_binds_non_utf8_identity() {
+        use std::os::unix::ffi::OsStringExt;
+        let mk = |b: u8| {
+            let mut p = b"/x/a".to_vec();
+            p.push(b);
+            DuplicatePlan {
+                rule: KeepRule::Newest,
+                groups: vec![PlanGroup {
+                    size: 1,
+                    sha256_hex: "00".into(),
+                    keep: PathBuf::from("/x/keep"),
+                    remove: vec![PathBuf::from(std::ffi::OsString::from_vec(p))],
+                    protected: Vec::new(),
+                }],
+            }
+        };
+        assert_ne!(mk(0xff).fingerprint(), mk(0xfe).fingerprint());
     }
 }

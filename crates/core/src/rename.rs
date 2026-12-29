@@ -640,6 +640,12 @@ pub fn validate_new_name(name: &str) -> Result<(), &'static str> {
     if name.ends_with('.') || name.ends_with(' ') {
         return Err("ends with a dot or space");
     }
+    if name.starts_with(' ') {
+        // Explorer trims a leading space in its rename/create
+        // dialogs and namecheck flags it as non-portable, so a
+        // planned name must not silently change identity there.
+        return Err("starts with a space");
+    }
     if name.len() > 255 {
         return Err("longer than 255 bytes");
     }
@@ -1197,5 +1203,15 @@ mod chief1741_tests {
         assert!(plans.iter().all(|p| !p.conflict));
         let (_previews, summary) = analyze_batch_rename(&paths, &spec);
         assert_eq!(summary.ready, 2000);
+    }
+}
+
+#[cfg(test)]
+mod chief2211_tests {
+    use super::*;
+    #[test]
+    fn chief2211_validate_rejects_leading_space() {
+        assert!(validate_new_name(" report.txt").is_err());
+        assert!(validate_new_name("report.txt").is_ok());
     }
 }
