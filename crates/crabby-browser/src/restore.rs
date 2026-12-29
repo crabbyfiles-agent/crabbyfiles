@@ -521,46 +521,34 @@ fn skeleton_fold(c: char) -> Option<&'static str> {
     })
 }
 
-/// A non-ASCII letter from a script/block that contains
-/// Latin lookalikes. Used as a single-character wildcard
-/// in secret-hint matching (below), so a lookalike the
-/// skeleton table does not name still cannot split a
-/// keyword -- while scripts without Latin lookalikes
-/// (CJK, Hebrew, Arabic, Devanagari, Thai, Hangul) never
-/// wildcard, so their labels keep persisting.
+/// A non-ASCII alphabetic character. Category-generative
+/// on purpose: enumerating the scripts/blocks that contain
+/// Latin lookalikes is a finite table, and one substitution
+/// from the next block out (Deseret, Osage, Adlam, a
+/// modifier letter outside the dropped ranges, a
+/// compatibility ligature) split the keyword past every
+/// sink. Any non-ASCII letter is therefore a wildcard
+/// candidate in secret-hint matching (below); the
+/// at-least-half-exact guard there is what keeps wholly
+/// non-Latin labels persisting, not the candidate set.
 fn confusable_candidate(c: char) -> bool {
-    !c.is_ascii()
-        && c.is_alphabetic()
-        && matches!(
-            c as u32,
-            0x00c0..=0x024f
-                | 0x0250..=0x02af
-                | 0x0370..=0x03ff
-                | 0x0400..=0x052f
-                | 0x0530..=0x058f
-                | 0x10a0..=0x10ff
-                | 0x13a0..=0x13ff
-                | 0x1c80..=0x1c8f
-                | 0x1d00..=0x1d7f
-                | 0x1e00..=0x1eff
-                | 0x2100..=0x214f
-                | 0x2460..=0x24ff
-                | 0x2c00..=0x2c5f
-                | 0xa640..=0xa69f
-                | 0xa720..=0xa7ff
-                | 0xab30..=0xab6f
-                | 0x1d400..=0x1d7ff
-                | 0x1f100..=0x1f1ff
-        )
+    !c.is_ascii() && c.is_alphabetic()
 }
 
 /// Whether the joined judgement form contains a secret
 /// hint: exact substring, leetspeak/digit-split spellings
-/// ("passw0rd", "pass1word"), or a hint window where the
-/// non-exact positions are confusable-candidate letters
-/// and at least half the window matches exactly -- so one
-/// or a few homoglyph substitutions count, but a wholly
-/// non-Latin label (no exact positions) never matches.
+/// ("passw0rd", "pass1word"), a hint split by inserted
+/// confusable-candidate letters ("pass<modifier>word"), or
+/// a hint window where candidate letters stand in for one
+/// or two hint characters each ("p<Deseret>ssword",
+/// "pa<ff-ligature>word", "pass<ff-ligature>ord") and at
+/// least half the hint matches exactly -- so one or a few
+/// homoglyph substitutions count, but a wholly non-Latin
+/// label (no exact positions) never matches. Ligatures
+/// stay candidates rather than folding to their expansion:
+/// folding "pa\u{fb00}word" to "paffword" would mismatch
+/// the hint it visually spells, while the wildcard covers
+/// the one-or-two characters it stands in for.
 fn joined_contains_secret(joined: &str) -> bool {
     if SECRET_NAME_HINTS.iter().any(|h| joined.contains(h)) {
         return true;
@@ -588,26 +576,63 @@ fn joined_contains_secret(joined: &str) -> bool {
     if !joined.chars().any(confusable_candidate) {
         return false;
     }
+    // Inserted-candidate split: removing candidate letters
+    // rejoins the keyword. A wholly non-Latin label strips
+    // to (near) nothing and cannot match this way.
+    let stripped: String = joined
+        .chars()
+        .filter(|c| !confusable_candidate(*c))
+        .collect();
+    if SECRET_NAME_HINTS.iter().any(|h| stripped.contains(h)) {
+        return true;
+    }
     let chars: Vec<char> = joined.chars().collect();
     for hint in SECRET_NAME_HINTS {
         let hint: Vec<char> = hint.chars().collect();
-        if hint.len() > chars.len() {
-            continue;
-        }
-        for window in chars.windows(hint.len()) {
-            let mut exact = 0usize;
-            let mut wild = 0usize;
-            for (c, h) in window.iter().zip(&hint) {
-                if c == h {
-                    exact += 1;
-                } else if confusable_candidate(*c) {
-                    wild += 1;
-                } else {
-                    break;
+        // An alignment consumes at most one joined char per
+        // hint char (candidates covering 0 hint chars are
+        // the stripped check above), so windows are bounded
+        // by the hint length.
+        for start in 0..chars.len() {
+            if chars[start] != hint[0] && !confusable_candidate(chars[start]) {
+                continue;
+            }
+            // best[i][j] = most exact matches aligning
+            // chars[start..start+i] to hint[..j], -1 if
+            // unreachable. Candidate transitions consume
+            // one joined char and 1 or 2 hint chars with no
+            // exact credit; exact transitions consume one
+            // of each with credit. A match needs the whole
+            // hint aligned, at least one candidate used
+            // (exact < hint length), and at least half the
+            // hint exact.
+            let max_i = hint.len().min(chars.len() - start);
+            let mut best = vec![vec![-1i32; hint.len() + 1]; max_i + 1];
+            best[0][0] = 0;
+            for i in 0..=max_i {
+                for j in 0..=hint.len() {
+                    let exact = best[i][j];
+                    if exact < 0 || i == max_i {
+                        continue;
+                    }
+                    let c = chars[start + i];
+                    if j < hint.len() && c == hint[j] {
+                        best[i + 1][j + 1] = best[i + 1][j + 1].max(exact + 1);
+                    }
+                    if confusable_candidate(c) {
+                        for cover in 1..=2 {
+                            if j + cover <= hint.len() {
+                                best[i + 1][j + cover] = best[i + 1][j + cover].max(exact);
+                            }
+                        }
+                    }
                 }
             }
-            if wild > 0 && exact + wild == hint.len() && exact * 2 >= hint.len() {
-                return true;
+            for row in &best {
+                let exact = row[hint.len()];
+                if exact >= 0 && (exact as usize) < hint.len() && exact as usize * 2 >= hint.len() {
+                    return true;
+                }
             }
         }
     }
@@ -817,10 +842,15 @@ pub fn sanitize_form_fields(inputs: &[FormFieldInput]) -> Vec<SafeFormField> {
         {
             continue;
         }
+        // The value copy is charged too (bounded by the
+        // stored-value cap, so a long value cannot make
+        // many duplicate fields copy unbounded text under
+        // the metadata budget alone).
         judged_bytes += input.name.len()
             + input.label.len()
             + input.autocomplete.len()
-            + input.input_type.len();
+            + input.input_type.len()
+            + input.value.len().min(MAX_FORM_VALUE_CHARS * 4);
         let name: String = clean_display_text(&input.name, MAX_FORM_NAME_CHARS);
         // Once the kept-field cap is full, a field whose
         // stored name is not already kept can never be
@@ -2739,6 +2769,24 @@ mod tests {
             "\u{1d429}\u{1d41a}\u{1d42c}\u{1d42c}\u{1d430}\u{1d428}\u{1d42b}\u{1d41d}",
             "\u{1d18}\u{1d00}\u{a731}\u{a731}\u{1d21}\u{1d0f}\u{280}\u{1d05}",
             "t\u{585}ken",
+            // One substitution from blocks the old finite
+            // candidate table did not name, modifier splits
+            // outside the dropped ranges, and compatibility
+            // ligatures standing in for one/two hint chars.
+            "p\u{10428}ssword",
+            "p\u{104d8}ssword",
+            "p\u{118c0}ssword",
+            "p\u{10570}ssword",
+            "p\u{10d00}ssword",
+            "p\u{1e900}ssword",
+            "p\u{16a00}ssword",
+            "t\u{10428}ken",
+            "\u{10428}tp",
+            "pass\u{107a5}word",
+            "pass\u{ab70}word",
+            "pass\u{1d9c}word",
+            "pass\u{fb00}ord",
+            "pa\u{fb00}word",
             "passw0rd",
             "pass1word",
         ];
@@ -2756,7 +2804,7 @@ mod tests {
             FormFieldInput {
                 name: "x".into(),
                 input_type: "text".into(),
-                label: "p\u{430}ssword".into(),
+                label: "p\u{10428}ssword".into(),
                 value: "hunter2".into(),
                 ..Default::default()
             },

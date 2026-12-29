@@ -12786,7 +12786,10 @@ fn entries_append_headers_indexed(
 /// exist, which bulk construction never produces; the
 /// scan fallback then handles set/get/delete). Keeping
 /// the index and byte total in state makes append/set/
-/// get/has/delete O(1)-ish (hash lookup + binary search
+/// get/has O(1)-ish and delete indexed (hash lookup +
+/// binary search; the removal itself shifts the entry
+/// vec, so delete is O(n) in list length -- bounded by
+/// the entry cap, not rescanned per name)
 /// by sequence) instead of rescanning the whole list per
 /// call -- building 10,000 headers via append() was
 /// quadratic (~10.5s debug) even though bulk construction
@@ -12932,9 +12935,18 @@ fn header_push_new(
         Value::Num(seq as f64),
     ]));
     if name == "set-cookie" {
-        let mut seqs = header_cookie_seqs(state);
-        seqs.push(seq as u64);
-        header_set_cookie_seqs(state, &seqs);
+        // Push into the stored sequence array in place:
+        // collecting and rebuilding it per append made
+        // building 10,000 Set-Cookie entries quadratic
+        // (~11.6s debug) on the one name that always
+        // pushes, even though distinct-name append was
+        // indexed.
+        match map_get(state, &Value::Str("set-cookie".into())) {
+            Some(Value::Array(ref seqs)) => {
+                seqs.borrow_mut().push(Value::Num(seq as f64));
+            }
+            _ => header_set_cookie_seqs(state, &[seq as u64]),
+        }
     } else {
         let _ = map_set(state, Value::Str(name.into()), Value::Num(seq as f64));
     }
@@ -13338,7 +13350,12 @@ fn header_get(
 fn header_has(this: &Value, items: &Rc<RefCell<Vec<Value>>>, name: &str) -> bool {
     let state = header_state_ensure(this, items);
     if name == "set-cookie" {
-        !header_cookie_seqs(&state).is_empty()
+        // Length check only; collecting every sequence
+        // number made has() linear in the cookie count.
+        matches!(
+            map_get(&state, &Value::Str("set-cookie".into())),
+            Some(Value::Array(ref seqs)) if !seqs.borrow().is_empty()
+        )
     } else {
         header_index_seq(&state, name).is_some()
     }
@@ -25875,6 +25892,20 @@ mod tests {
             cookies.delete("set-cookie");
             out.push("cookiesDeleted:" + cookies.getSetCookie().length
               + ":" + cookies.get("set-cookie") + ":" + cookies.has("set-cookie"));
+            // Set-Cookie append-built at the cap: the one
+            // name that always pushes must stay linear
+            // (sequence array pushed in place, not rebuilt
+            // per append -- that was ~11.6s debug here).
+            const cookieCap = new Headers();
+            for (let i = 0; i < 10000; i++) cookieCap.append("set-cookie", "c" + i + "=v");
+            const cookieValues = cookieCap.getSetCookie();
+            out.push("cookieCap:" + cookieValues.length + ":" + cookieValues[0]
+              + ":" + cookieValues[9999] + ":" + cookieCap.has("set-cookie"));
+            try { cookieCap.append("set-cookie", "overflow=1"); out.push("cookieOverflow:no-throw"); }
+            catch (e) { out.push("cookieOverflow:" + e.name); }
+            cookieCap.delete("set-cookie");
+            out.push("cookieCapDeleted:" + cookieCap.getSetCookie().length
+              + ":" + cookieCap.has("set-cookie"));
             out.push("END");
             document.getElementById("h").textContent = out.join(" ");
             "#,
@@ -25883,7 +25914,7 @@ mod tests {
         let text = doc.plain_text();
         assert!(
             text.contains(
-                "10000:v0:v9999:true:false 10000:v0:v9999:true:false 10000:v0:v9999:true:false appendNew:RangeError setNew:RangeError combine:v0, w setExisting:z deleted:null:false afterDelete:v:10000 cookies:a=1|b=2:a=1, b=2 cookiesSet:c=3:1 cookiesDeleted:0:null:false END"
+                "10000:v0:v9999:true:false 10000:v0:v9999:true:false 10000:v0:v9999:true:false appendNew:RangeError setNew:RangeError combine:v0, w setExisting:z deleted:null:false afterDelete:v:10000 cookies:a=1|b=2:a=1, b=2 cookiesSet:c=3:1 cookiesDeleted:0:null:false cookieCap:10000:c0=v:c9999=v:true cookieOverflow:RangeError cookieCapDeleted:0:false END"
             ),
             "{text}"
         );

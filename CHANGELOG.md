@@ -40,13 +40,22 @@ AI-assisted. No new dependencies.
   Greek ones) still persist. Judgement work is bounded
   fail-closed: components over 4 KiB drop whole instead
   of being judged by prefix, one sanitize call judges at
-  most 256 KiB of field metadata, and fields that can no
-  longer be kept at the 50-field cap are not judged.
+  most 256 KiB of field metadata (copied values charged
+  too), and fields that can no longer be kept at the
+  50-field cap are not judged. The confusable wildcard is
+  category-generative -- any non-ASCII letter can stand
+  in for one or two hint characters or split a hint --
+  so substitutions from any script block and
+  compatibility ligatures drop too, with the
+  at-least-half-exact guard keeping wholly non-Latin
+  labels persisting.
 - Headers append/set/get/has/delete/getSetCookie now use
   a maintained name index and byte total instead of
   rescanning the entry list per call, so building to the
   10,000-entry cap by mutation is linear like bulk
-  construction and equivalent to it.
+  construction and equivalent to it, including
+  Set-Cookie appends (the sequence index is pushed in
+  place, not rebuilt per append).
 
 ### Chief 1711 cycle 2026-12-28: suite-ui/widgets hostile-input bounds
 
