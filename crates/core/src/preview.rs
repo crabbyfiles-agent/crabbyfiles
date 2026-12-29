@@ -23,6 +23,10 @@ use std::path::Path;
 pub struct Metadata {
     pub kind: &'static str,
     pub fields: Vec<(String, String)>,
+    /// True when any pushed value was clipped at the per-field
+    /// cap, even if that field is later dropped as a duplicate
+    /// during absorb: the clipping must stay reported.
+    pub truncated: bool,
 }
 
 impl Metadata {
@@ -30,6 +34,7 @@ impl Metadata {
         Self {
             kind,
             fields: Vec::new(),
+            truncated: false,
         }
     }
     fn push(&mut self, label: &str, value: impl Into<String>) {
@@ -39,7 +44,8 @@ impl Metadata {
         // public metadata_from_bytes/metadata_for/parse_pdf
         // family feeds the properties pane directly, so every
         // sink must share the bound.
-        let (value, _) = cap_preview_line(value);
+        let (value, clipped) = cap_preview_line(value);
+        self.truncated |= clipped;
         if !value.is_empty() {
             self.fields.push((label.to_string(), value));
         }
@@ -954,12 +960,20 @@ impl PreviewDocument {
         // Metadata values come from hostile files (EXIF, tags,
         // headers): cap what is retained/displayed per field.
         let (value, clipped) = cap_preview_line(value);
+        // Report clipping even when the label already exists and
+        // this value is dropped as a duplicate: a clipped value
+        // was discarded, so the preview is truncated either way.
+        self.truncated |= clipped;
         if !value.is_empty() && !self.fields.iter().any(|(l, _)| l == label) {
-            self.truncated |= clipped;
             self.fields.push((label.to_string(), value));
         }
     }
     fn absorb(&mut self, meta: Metadata) {
+        // Clipping that happened at Metadata::push (where the
+        // value was already capped, so field() sees no further
+        // clipping) stays reported even if the clipped field is
+        // dropped here as a duplicate label.
+        self.truncated |= meta.truncated;
         for (label, value) in meta.fields {
             self.field(&label, value);
         }
@@ -4816,6 +4830,46 @@ mod chief1511_tests {
         let doc = preview_document("tabs.txt", tabs.as_bytes(), 10);
         assert!(doc.lines[0].chars().count() <= MAX_PREVIEW_LINE_CHARS);
         assert!(doc.truncated);
+    }
+
+    #[test]
+    fn remy_2613_duplicate_field_clipping_reported() {
+        // Duplicate label dropped, but its clipping is reported:
+        // direct field() shape first.
+        let mut doc = PreviewDocument::new(PreviewHandlerKind::Text);
+        doc.field("Title", "short");
+        doc.field("Title", "t".repeat(100_000));
+        assert_eq!(doc.fields, vec![("Title".to_string(), "short".to_string())]);
+        assert!(doc.truncated, "dropped duplicate was clipped");
+
+        // The FLAC Vorbis shape: TITLE=short then TITLE=<100k>.
+        // Metadata::push caps the second value before absorb, so
+        // the clipping signal must travel with the Metadata.
+        let entries: Vec<Vec<u8>> = vec![
+            b"TITLE=short".to_vec(),
+            format!("TITLE={}", "t".repeat(100_000)).into_bytes(),
+        ];
+        let mut body = Vec::new();
+        body.extend_from_slice(&0u32.to_le_bytes()); // vendor length
+        body.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        for e in &entries {
+            body.extend_from_slice(&(e.len() as u32).to_le_bytes());
+            body.extend_from_slice(e);
+        }
+        let mut flac = b"fLaC".to_vec();
+        flac.push(0x84); // last block, type 4 (Vorbis comment)
+        flac.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+        flac.extend_from_slice(&body);
+        let meta = parse_flac(&flac).expect("flac metadata");
+        assert_eq!(meta.fields.len(), 2);
+        assert!(meta.truncated, "push clipping recorded");
+        let doc = preview_document("song.flac", &flac, 10);
+        assert!(
+            doc.fields.iter().any(|(l, v)| l == "Title" && v == "short"),
+            "{:?}",
+            doc.fields
+        );
+        assert!(doc.truncated, "duplicate Title clipping reported");
     }
 
     #[test]

@@ -97,59 +97,122 @@ fn expand_pattern(
 ) -> (String, bool) {
     let mut out = String::new();
     let mut overflow = false;
-    let mut chars = pattern.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '{' {
-            if chars.peek() == Some(&'{') {
-                chars.next();
-                overflow |= push_capped(&mut out, "{");
-                continue;
+    // Slice scanner, no token allocation: a placeholder token is
+    // borrowed from the pattern, never retained whole, and the
+    // search for its closing brace (or for the next brace after
+    // literal text) is windowed to what could still fit in the
+    // output: a token/literal longer than the remaining room
+    // fills the cap and overflows whatever follows, so scanning
+    // its megabyte tail per row would be pure waste. Once the
+    // output cap is hit and overflow is already recorded, stop
+    // scanning entirely: the retained prefix and the overflow
+    // flag are final, so a pattern of 200,000 placeholders over
+    // many rows does bounded work per row.
+    let mut rest = pattern;
+    while !rest.is_empty() {
+        if overflow && out.len() >= MAX_EXPANDED_NAME_BYTES {
+            break;
+        }
+        if let Some(after) = rest.strip_prefix("{{") {
+            overflow |= push_capped(&mut out, "{");
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("}}") {
+            overflow |= push_capped(&mut out, "}");
+            rest = after;
+        } else if let Some(after_open) = rest.strip_prefix('{') {
+            // Window the closing-brace search: no `}` within the
+            // room left means the token alone overflows the cap
+            // (known keys are <= 8 chars; the one exception, an
+            // `{n:...}` with a huge digit arg, still gets a full
+            // search so its width semantics are preserved).
+            let room = MAX_EXPANDED_NAME_BYTES - out.len();
+            // At least 16 so a known key (<= 8 chars) closing
+            // just past a full output is still recognized: an
+            // empty expansion at exactly the cap is no overflow.
+            let mut window = (room + 2).max(16).min(after_open.len());
+            while window < after_open.len() && !after_open.is_char_boundary(window) {
+                window += 1;
             }
-            let mut token = String::new();
-            let mut closed = false;
-            for inner in chars.by_ref() {
-                if inner == '}' {
-                    closed = true;
+            let close = match after_open[..window].find('}') {
+                Some(at) => Some(at),
+                None if window == after_open.len() => None,
+                None if after_open.starts_with("n:")
+                    && after_open[2..window].bytes().all(|b| b.is_ascii_digit()) =>
+                {
+                    after_open.find('}')
+                }
+                None => {
+                    // Over-long unknown/unclosed token: literal
+                    // prefix fills the cap, overflow recorded,
+                    // tail never scanned.
+                    overflow |= push_capped(&mut out, "{");
+                    overflow |= push_capped(&mut out, &after_open[..window]);
                     break;
                 }
-                token.push(inner);
-            }
-            if !closed {
-                overflow |= push_capped(&mut out, "{");
-                overflow |= push_capped(&mut out, &token);
-                break;
-            }
-            let (key, arg) = match token.split_once(':') {
-                Some((k, a)) => (k, Some(a)),
-                None => (token.as_str(), None),
             };
-            match key {
-                "name" => overflow |= push_capped(&mut out, stem),
-                "ext" => overflow |= push_capped(&mut out, ext),
-                "fullname" => overflow |= push_capped(&mut out, fullname),
-                "parent" => overflow |= push_capped(&mut out, parent),
-                "date" => overflow |= push_capped(&mut out, &format_date_utc(modified_unix)),
-                "n" => {
-                    let width = arg
-                        .and_then(|a| a.parse::<usize>().ok())
-                        .unwrap_or(0)
-                        .min(32);
-                    overflow |= push_capped(&mut out, &format!("{n:0width$}"));
-                }
-                _ => {
-                    // Unknown placeholder: keep literally so mistakes are visible.
+            match close {
+                None => {
+                    // Unclosed placeholder: keep literally.
                     overflow |= push_capped(&mut out, "{");
-                    overflow |= push_capped(&mut out, &token);
-                    overflow |= push_capped(&mut out, "}");
+                    overflow |= push_capped(&mut out, after_open);
+                    break;
+                }
+                Some(at) => {
+                    let token = &after_open[..at];
+                    rest = &after_open[at + 1..];
+                    let (key, arg) = match token.split_once(':') {
+                        Some((k, a)) => (k, Some(a)),
+                        None => (token, None),
+                    };
+                    match key {
+                        "name" => overflow |= push_capped(&mut out, stem),
+                        "ext" => overflow |= push_capped(&mut out, ext),
+                        "fullname" => overflow |= push_capped(&mut out, fullname),
+                        "parent" => overflow |= push_capped(&mut out, parent),
+                        "date" => {
+                            overflow |= push_capped(&mut out, &format_date_utc(modified_unix))
+                        }
+                        "n" => {
+                            let width = arg
+                                .and_then(|a| a.parse::<usize>().ok())
+                                .unwrap_or(0)
+                                .min(32);
+                            overflow |= push_capped(&mut out, &format!("{n:0width$}"));
+                        }
+                        _ => {
+                            // Unknown placeholder: keep literally so
+                            // mistakes are visible.
+                            overflow |= push_capped(&mut out, "{");
+                            overflow |= push_capped(&mut out, token);
+                            overflow |= push_capped(&mut out, "}");
+                        }
+                    }
                 }
             }
-        } else if c == '}' && chars.peek() == Some(&'}') {
-            chars.next();
+        } else if let Some(after) = rest.strip_prefix('}') {
+            // Lone closing brace is literal text.
             overflow |= push_capped(&mut out, "}");
-        } else if out.len() < MAX_EXPANDED_NAME_BYTES {
-            out.push(c);
+            rest = after;
         } else {
-            overflow = true;
+            // Literal chunk up to the next brace, copied capped.
+            // Windowed like the token search: literal text longer
+            // than the room left fills the cap and overflows, so
+            // its tail is never scanned for a brace.
+            let room = MAX_EXPANDED_NAME_BYTES - out.len();
+            let mut window = (room + 1).min(rest.len());
+            while window < rest.len() && !rest.is_char_boundary(window) {
+                window += 1;
+            }
+            match rest[..window].find(['{', '}']) {
+                Some(end) => {
+                    overflow |= push_capped(&mut out, &rest[..end]);
+                    rest = &rest[end..];
+                }
+                None => {
+                    overflow |= push_capped(&mut out, &rest[..window]);
+                    rest = &rest[window..];
+                }
+            }
         }
     }
     (out, overflow)
@@ -166,6 +229,11 @@ fn replace_plain(
     }
     let mut overflow = false;
     if case_sensitive {
+        // A find longer than the haystack cannot match; do not
+        // scan with a megabyte pattern per row.
+        if find.len() > haystack.len() {
+            return (haystack.to_string(), false);
+        }
         // Capped manual scan: `str::replace` would materialize
         // the full amplified result (one-char find, huge
         // replacement, many matches) before any bound applies.
@@ -201,6 +269,15 @@ fn replace_plain(
             orig_start,
             orig_start + ch.len_utf8(),
         ));
+    }
+    // Guard before lowercasing: every find char lowercases to
+    // at least one char, so a find with more chars than the
+    // lowered haystack cannot match. Counting stops at the
+    // haystack bound, so a megabyte find is never lowercased
+    // (or even fully scanned) per row.
+    let lower_hay_chars = lower_hay.chars().count();
+    if find.chars().take(lower_hay_chars + 1).count() > lower_hay_chars {
+        return (haystack.to_string(), false);
     }
     let lower_find = find.to_lowercase();
     if lower_find.is_empty() {
@@ -1420,6 +1497,82 @@ mod chief1511_tests {
             ..Default::default()
         };
         assert!(validate_new_name(&new_name_for(&path, &spec, 1)).is_err());
+    }
+
+    #[test]
+    fn remy_2613_scan_and_token_work_bounded_past_cap() {
+        // Once capped with overflow recorded, expansion stops
+        // scanning; tokens are borrowed, never retained whole;
+        // an over-long insensitive find is never lowercased.
+        // Pre-fix shapes: "{name}" x 200,000 over 20 rows took
+        // ~1.25 s debug, a 5 MB unknown token ~159 ms/row, a
+        // 5 MB insensitive find ~353 ms over 20 rows.
+        let stem = "a".repeat(100);
+        let path = PathBuf::from(format!("/tmp/{stem}.txt"));
+        let start = std::time::Instant::now();
+        let spec = RenameSpec {
+            pattern: "{name}".repeat(2_000_000),
+            ..Default::default()
+        };
+        for _ in 0..20 {
+            let name = new_name_for(&path, &spec, 1);
+            assert!(name.len() <= MAX_EXPANDED_NAME_BYTES);
+            assert!(validate_new_name(&name).is_err());
+        }
+        let spec = RenameSpec {
+            pattern: format!("{{{}}}", "a".repeat(5_000_000)),
+            ..Default::default()
+        };
+        for _ in 0..20 {
+            let name = new_name_for(&path, &spec, 1);
+            assert!(name.len() <= MAX_EXPANDED_NAME_BYTES);
+            assert!(validate_new_name(&name).is_err());
+        }
+        let spec = RenameSpec {
+            pattern: "{name}.txt".into(),
+            find: "a".repeat(5_000_000),
+            replace: "b".into(),
+            case_sensitive: false,
+            ..Default::default()
+        };
+        for _ in 0..20 {
+            assert_eq!(new_name_for(&path, &spec, 1), format!("{stem}.txt"));
+        }
+        // Literal text past the cap is not scanned char by char.
+        let spec = RenameSpec {
+            pattern: format!("{}{}", "x".repeat(5000), "y".repeat(5_000_000)),
+            ..Default::default()
+        };
+        for _ in 0..20 {
+            let name = new_name_for(&path, &spec, 1);
+            assert_eq!(name.len(), MAX_EXPANDED_NAME_BYTES);
+            assert!(validate_new_name(&name).is_err());
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "bounded work expected, took {:?}",
+            start.elapsed()
+        );
+        // Empty expansion at exactly the cap is not overflow:
+        // deleting back under 255 afterwards stays usable.
+        let no_ext = PathBuf::from("/tmp/stem");
+        let spec = RenameSpec {
+            pattern: format!("{}{{ext}}", "x".repeat(MAX_EXPANDED_NAME_BYTES)),
+            find: "x".repeat(4000),
+            replace: String::new(),
+            ..Default::default()
+        };
+        assert_eq!(new_name_for(&no_ext, &spec, 1), "x".repeat(96));
+        // Ordinary placeholder semantics unchanged by the
+        // slice scanner, including escapes and unknown tokens.
+        let spec = RenameSpec {
+            pattern: "{{{name}}} {bogus} {n:03} } {".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            new_name_for(&path, &spec, 7),
+            format!("{{{stem}}} {{bogus}} 007 }} {{")
+        );
     }
 
     #[test]
