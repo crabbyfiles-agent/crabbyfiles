@@ -71,13 +71,29 @@ pub const MAX_FORM_VALUE_CHARS: usize = 4_096;
 /// Judgement bounds, fail closed: a name/label/autocomplete
 /// component past this many bytes is dropped whole rather
 /// than judged by prefix (a prefix judgement is the cap
-/// bug), and one sanitize call judges at most this many
-/// component bytes in total, so a hostile page with many
-/// or long-labelled fields cannot stall snapshot capture.
+/// bug), and one judgement operation (see
+/// `FormJudgementBudget`) judges at most this many
+/// component bytes in total, charged before normalization
+/// or classification runs, so a hostile page with many or
+/// long-labelled fields cannot stall snapshot capture --
+/// and cannot multiply the bound by the tab or block
+/// count by spreading the flood across field sets either.
 /// Both are far above legitimate field metadata (stored
 /// names cap at 128 chars).
 const MAX_FORM_JUDGED_COMPONENT_BYTES: usize = 4_096;
 const MAX_FORM_JUDGED_TOTAL_BYTES: usize = 256 * 1024;
+/// Small fields judge from a separate, smaller operation
+/// allowance: a field whose judged bytes (components plus
+/// the capped value copy) fit this bound is cheap to
+/// normalize and classify, so an ordinary ASCII neighbour
+/// still persists after a long-label flood exhausts the
+/// main allowance above. The allowance is itself bounded
+/// operation-wide and every field charges its overhead
+/// against it, so a flood of small fields is bounded too
+/// -- the two lanes together bound total non-DP judgement
+/// work per operation.
+const MAX_FORM_JUDGED_CHEAP_FIELD_BYTES: usize = 256;
+const MAX_FORM_JUDGED_CHEAP_TOTAL_BYTES: usize = 64 * 1024;
 /// Bound on confusable-wildcard DP work per judgement
 /// operation, in DP cells (joined chars x hint
 /// positions, summed over hints that pass the
@@ -889,16 +905,55 @@ fn field_is_form_safe(
 /// allowlisted kinds, no secrets, no personal-data fields,
 /// capped names/values, one entry per field name (last wins,
 /// matching how a re-rendered form would read).
-/// Aggregate confusable-wildcard DP budget for one
-/// judgement operation (see `MAX_FORM_SECRET_DP_CELLS`).
-/// Entry points that judge field set after field set
-/// (`capture_snapshot`, snapshot load, `plan_restore`)
-/// create one and thread it through every sanitize /
-/// revalidation they run, so the bound cannot be
-/// multiplied by the tab or block count.
+/// Aggregate judgement budget for one judgement
+/// operation: confusable-wildcard DP cells (see
+/// `MAX_FORM_SECRET_DP_CELLS`) plus total judged bytes
+/// in the main and small-field lanes (see
+/// `MAX_FORM_JUDGED_TOTAL_BYTES`). Entry points that
+/// judge field set after field set (`capture_snapshot`,
+/// snapshot load, `plan_restore`) create one and thread
+/// it through every sanitize / revalidation they run,
+/// so no bound can be multiplied by the tab or block
+/// count. Judged bytes are charged before normalization
+/// or classification, so exhausting the budget stops
+/// that work too, not only the DP scan.
 #[derive(Default)]
 struct FormJudgementBudget {
     dp_cells: usize,
+    judged_bytes: usize,
+    cheap_judged_bytes: usize,
+}
+
+impl FormJudgementBudget {
+    /// Whether a field charging `charge` judged bytes
+    /// fits its lane, without consuming it. Revalidation
+    /// peeks before cloning the stored value, so an
+    /// exhausted budget refuses the clone as well as the
+    /// judgement.
+    fn judgement_fits(&self, charge: usize, cheap: bool) -> bool {
+        let (used, cap) = if cheap {
+            (self.cheap_judged_bytes, MAX_FORM_JUDGED_CHEAP_TOTAL_BYTES)
+        } else {
+            (self.judged_bytes, MAX_FORM_JUDGED_TOTAL_BYTES)
+        };
+        used.checked_add(charge).is_some_and(|total| total <= cap)
+    }
+
+    /// Charge a field's judged bytes to its lane; false
+    /// (drop whole, fail closed) past the lane bound. A
+    /// refused charge consumes nothing, so a smaller
+    /// later field that fits the remainder still judges.
+    fn charge_judgement(&mut self, charge: usize, cheap: bool) -> bool {
+        if !self.judgement_fits(charge, cheap) {
+            return false;
+        }
+        if cheap {
+            self.cheap_judged_bytes += charge;
+        } else {
+            self.judged_bytes += charge;
+        }
+        true
+    }
 }
 
 pub fn sanitize_form_fields(inputs: &[FormFieldInput]) -> Vec<SafeFormField> {
@@ -910,45 +965,43 @@ fn sanitize_form_fields_with_budget(
     budget: &mut FormJudgementBudget,
 ) -> Vec<SafeFormField> {
     let mut out: Vec<SafeFormField> = Vec::new();
-    // Total judgement budget: every examined field charges
-    // a fixed overhead plus its judged component bytes, so
-    // neither many fields nor long labels can make capture
-    // scan unbounded hostile metadata. Past the budget the
-    // remaining fields drop whole (fail closed); fields
-    // already kept stay. An over-long component drops in
-    // O(1) and charges only the overhead.
-    let mut judged_bytes = 0usize;
-    // Aggregate confusable-wildcard DP budget for the
-    // whole operation, charged per field in
-    // `joined_contains_secret`: exact-rich fields that
-    // each sit under a per-field bound cannot multiply
-    // the work by the field count, and callers judging
-    // many field sets share one budget so they cannot
-    // multiply it by the tab/block count either. Once
-    // exhausted, later fields needing DP work drop
-    // whole (fail closed, fields already kept stay);
+    // Total judgement budget, operation-wide in `budget`:
+    // every examined field charges a fixed overhead plus
+    // its judged component bytes before any normalization
+    // or classification runs, so neither many fields nor
+    // long labels -- on one tab or spread across every
+    // tab/block of the operation -- can make capture scan
+    // unbounded hostile metadata. Past a lane bound the
+    // field drops whole (fail closed); fields already
+    // kept stay, and small fields judge from their own
+    // lane so an ASCII neighbour survives a long-label
+    // flood. An over-long component drops in O(1) and
+    // charges only the overhead to the small-field lane.
+    // The DP budget in the same aggregate is charged per
+    // field in `joined_contains_secret`; once exhausted,
+    // later fields needing DP work drop whole while
     // fields needing none are still judged in full.
     for input in inputs {
-        if judged_bytes >= MAX_FORM_JUDGED_TOTAL_BYTES {
-            break;
-        }
-        judged_bytes += 64;
         if input.name.len() > MAX_FORM_JUDGED_COMPONENT_BYTES
             || input.label.len() > MAX_FORM_JUDGED_COMPONENT_BYTES
             || input.autocomplete.len() > MAX_FORM_JUDGED_COMPONENT_BYTES
             || input.input_type.len() > 64
         {
+            budget.charge_judgement(64, true);
             continue;
         }
         // The value copy is charged too (bounded by the
         // stored-value cap, so a long value cannot make
         // many duplicate fields copy unbounded text under
         // the metadata budget alone).
-        judged_bytes += input.name.len()
+        let judged = input.name.len()
             + input.label.len()
             + input.autocomplete.len()
             + input.input_type.len()
             + input.value.len().min(MAX_FORM_VALUE_CHARS * 4);
+        if !budget.charge_judgement(64 + judged, judged <= MAX_FORM_JUDGED_CHEAP_FIELD_BYTES) {
+            continue;
+        }
         let name: String = clean_display_text(&input.name, MAX_FORM_NAME_CHARS);
         // Once the kept-field cap is full, a field whose
         // stored name is not already kept can never be
@@ -991,6 +1044,18 @@ fn revalidate_form_field(
     field: &SafeFormField,
     budget: &mut FormJudgementBudget,
 ) -> Option<SafeFormField> {
+    // Peek the operation budget before cloning the stored
+    // name/value into an input: once it is exhausted the
+    // field drops whole without paying the copy either.
+    // The charge mirrors `sanitize_form_fields_with_budget`
+    // (overhead plus name/kind plus the capped value copy;
+    // label and autocomplete are empty for stored fields),
+    // which charges it for real below.
+    let judged =
+        field.name.len() + field.kind.len() + field.value.len().min(MAX_FORM_VALUE_CHARS * 4);
+    if !budget.judgement_fits(64 + judged, judged <= MAX_FORM_JUDGED_CHEAP_FIELD_BYTES) {
+        return None;
+    }
     if field.name.chars().take(MAX_FORM_NAME_CHARS + 1).count() > MAX_FORM_NAME_CHARS
         || field.value.chars().take(MAX_FORM_VALUE_CHARS + 1).count() > MAX_FORM_VALUE_CHARS
     {
@@ -1167,9 +1232,10 @@ pub fn capture_snapshot(
 ) -> SessionSnapshot {
     let mut out_windows: Vec<WindowSnapshot> = Vec::new();
     let mut total_tabs = 0usize;
-    // One DP budget for the whole capture: an exact-rich
-    // form flood on every tab cannot multiply the
-    // per-sanitize bound by the tab count (500 tabs).
+    // One judgement budget for the whole capture: an
+    // exact-rich form flood on every tab cannot multiply
+    // the per-sanitize bounds (judged bytes or DP cells)
+    // by the tab count (500 tabs).
     let mut form_budget = FormJudgementBudget::default();
     for capture in windows.iter().take(MAX_WINDOWS) {
         if capture.private {
@@ -1850,14 +1916,22 @@ pub fn plan_restore(snapshot: &SessionSnapshot, selection: &RestoreSelection) ->
         .collect();
     let mut seen_global: Vec<String> = Vec::new();
     let mut planned_total = 0usize;
-    // One DP budget for the whole plan: revalidating an
-    // exact-rich form on every tab cannot multiply the
-    // per-sanitize bound by the tab count.
+    // One judgement budget for the whole plan:
+    // revalidating an exact-rich form on every tab cannot
+    // multiply the per-sanitize bound by the tab count.
     let mut form_budget = FormJudgementBudget::default();
 
+    // `include_form` is false for open tabs: their form
+    // is revalidated only once the tab is accepted (see
+    // below), so tabs skipped by selection, dedupe,
+    // already-open, or the tab cap never pay judgement.
+    // Recently-closed tabs are always included (bounded
+    // per window), so they judge inline.
     let mut plan_tab = |window_id: u64,
                         tab: &TabSnapshot,
-                        selection: &RestoreSelection|
+                        selection: &RestoreSelection,
+                        include_form: bool,
+                        form_budget: &mut FormJudgementBudget|
      -> Result<PlannedTab, SkipReason> {
         if tab.private {
             return Err(SkipReason::PrivateTab);
@@ -1896,7 +1970,7 @@ pub fn plan_restore(snapshot: &SessionSnapshot, selection: &RestoreSelection) ->
             },
             back: stack(&tab.back),
             forward: stack(&tab.forward),
-            form: if selection.include_form_state {
+            form: if include_form && selection.include_form_state {
                 // Examine at most the stored-field cap: a
                 // captured/loaded tab holds at most
                 // MAX_FORM_FIELDS fields, so examining
@@ -1906,7 +1980,7 @@ pub fn plan_restore(snapshot: &SessionSnapshot, selection: &RestoreSelection) ->
                 // plan-wide aggregate.
                 let mut form = Vec::new();
                 for field in tab.form.iter().take(MAX_FORM_FIELDS) {
-                    if let Some(field) = revalidate_form_field(field, &mut form_budget) {
+                    if let Some(field) = revalidate_form_field(field, form_budget) {
                         form.push(field);
                     }
                 }
@@ -1960,9 +2034,9 @@ pub fn plan_restore(snapshot: &SessionSnapshot, selection: &RestoreSelection) ->
                 skip(&mut plan, SkipReason::NotSelected);
                 continue;
             }
-            match plan_tab(window.id, tab, selection) {
+            match plan_tab(window.id, tab, selection, false, &mut form_budget) {
                 Err(reason) => skip(&mut plan, reason),
-                Ok(planned) => {
+                Ok(mut planned) => {
                     if already_open.contains(&planned.url) {
                         skip(&mut plan, SkipReason::AlreadyOpen);
                     } else if selection.dedupe == DedupeMode::WithinWindow
@@ -1979,6 +2053,18 @@ pub fn plan_restore(snapshot: &SessionSnapshot, selection: &RestoreSelection) ->
                         seen_window.push(planned.url.clone());
                         seen_global.push(planned.url.clone());
                         planned_total += 1;
+                        // Accepted: only now pay form
+                        // revalidation, examining at most
+                        // the stored-field cap under the
+                        // plan-wide judgement budget.
+                        if selection.include_form_state {
+                            for field in tab.form.iter().take(MAX_FORM_FIELDS) {
+                                if let Some(field) = revalidate_form_field(field, &mut form_budget)
+                                {
+                                    planned.form.push(field);
+                                }
+                            }
+                        }
                         accepted.push((index, planned));
                     }
                 }
@@ -1998,7 +2084,7 @@ pub fn plan_restore(snapshot: &SessionSnapshot, selection: &RestoreSelection) ->
                 .closed_tabs
                 .iter()
                 .take(MAX_RECENTLY_CLOSED)
-                .filter_map(|tab| plan_tab(window.id, tab, selection).ok())
+                .filter_map(|tab| plan_tab(window.id, tab, selection, true, &mut form_budget).ok())
                 .collect()
         } else {
             Vec::new()
@@ -2319,9 +2405,10 @@ impl SnapshotStore {
         let text = &text[..end];
         let mut store = SnapshotStore::new();
         let mut report = LoadReport::default();
-        // One DP budget for the whole load, across every
-        // snapshot block: exact-rich tampered form lines
-        // cannot multiply the bound by the block count.
+        // One judgement budget for the whole load, across
+        // every snapshot block: exact-rich tampered form
+        // lines cannot multiply the bound by the block
+        // count.
         let mut form_budget = FormJudgementBudget::default();
         let mut block: Option<String> = None;
         for line in text.lines() {
@@ -2329,7 +2416,25 @@ impl SnapshotStore {
                 if let Some(sum) = line.strip_prefix("snapshot-end\t") {
                     let block_text = block.take().unwrap();
                     let expected = u64::from_str_radix(sum.trim(), 16).ok();
-                    if expected == Some(checksum(block_text.as_bytes())) {
+                    // A block past the store cap, or a
+                    // duplicate id, is dropped without
+                    // parsing: its form lines must not pay
+                    // revalidation for a snapshot that can
+                    // never be stored. The id peeks from
+                    // the header line only.
+                    let header_id = block_text
+                        .lines()
+                        .next()
+                        .and_then(|header| header.split('\t').nth(1))
+                        .and_then(|id| id.parse::<u64>().ok())
+                        .filter(|id| *id != 0);
+                    let unstoreable = header_id.is_some_and(|id| {
+                        store.snapshots.len() >= MAX_SNAPSHOTS
+                            || store.snapshots.iter().any(|s| s.id == id)
+                    });
+                    if unstoreable {
+                        report.snapshots_dropped += 1;
+                    } else if expected == Some(checksum(block_text.as_bytes())) {
                         match parse_snapshot_block(&block_text, &mut report, &mut form_budget) {
                             Some(snapshot)
                                 if !snapshot.is_empty()
@@ -3049,8 +3154,10 @@ mod tests {
         }]);
         assert!(past_bound.is_empty());
         // Total budget: enough judged bytes of dropped
-        // fields exhaust it and later fields drop whole
-        // rather than being judged.
+        // long-label fields exhaust the main lane and
+        // later long-label fields drop whole rather than
+        // being judged; a small ASCII neighbour still
+        // judges from the bounded small-field lane.
         let mut flood: Vec<FormFieldInput> = (0..100)
             .map(|i| FormFieldInput {
                 name: format!("password{i}"),
@@ -3066,7 +3173,9 @@ mod tests {
             value: "draft".into(),
             ..Default::default()
         });
-        assert!(sanitize_form_fields(&flood).is_empty());
+        let kept = sanitize_form_fields(&flood);
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(kept[0].name, "comment");
         // At the kept-field cap, new names are unkeepable
         // and unjudged, but a duplicate name still replaces.
         let mut capped: Vec<FormFieldInput> = (0..MAX_FORM_FIELDS)
@@ -3368,6 +3477,171 @@ mod tests {
         assert!(
             started.elapsed() < std::time::Duration::from_secs(5),
             "aggregate DP judgement took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn form_judgement_budget_bounds_non_dp_work_across_operation() {
+        // The judged-byte budget is operation-wide, not
+        // per sanitize call, and is charged before
+        // normalization/classify: spreading a long-label
+        // flood across tabs or blocks cannot multiply
+        // the non-DP judgement work. Small ASCII
+        // neighbours judge from their own bounded lane
+        // and persist in every scenario.
+        let exact_rich_label = "abcdefghijklmnopqrstuvwxyz\u{436}".repeat(40);
+        let note_input = || FormFieldInput {
+            name: "note".into(),
+            input_type: "text".into(),
+            label: "hello".into(),
+            value: "draft".into(),
+            ..Default::default()
+        };
+
+        // Capture at the tab cap: 500 tabs, each with
+        // 20 duplicate exact-rich fields (within the old
+        // per-tab byte budget, ~5.4 MB judged across the
+        // capture) plus an ASCII neighbour after them.
+        // The operation budget exhausts early; every tab
+        // still keeps its neighbour.
+        // Five windows of 100 tabs (one window caps
+        // below the snapshot tab cap).
+        let urls: Vec<String> = (0..99).map(|i| format!("https://t{i}.example/")).collect();
+        let url_refs: Vec<&str> = urls.iter().map(String::as_str).collect();
+        let sessions: Vec<Session> = (0..5).map(|_| session_with(&url_refs)).collect();
+        let extras: Vec<TabExtras> = (0..100)
+            .map(|_| {
+                let mut form: Vec<FormFieldInput> = (0..20)
+                    .map(|_| FormFieldInput {
+                        name: "comment".into(),
+                        input_type: "text".into(),
+                        label: exact_rich_label.clone(),
+                        value: "draft".into(),
+                        ..Default::default()
+                    })
+                    .collect();
+                form.push(note_input());
+                TabExtras {
+                    form,
+                    ..Default::default()
+                }
+            })
+            .collect();
+        let captures: Vec<WindowCapture> = sessions
+            .iter()
+            .enumerate()
+            .map(|(i, session)| {
+                let mut capture = WindowCapture::new(i as u64 + 1, session);
+                capture.extras = &extras;
+                capture
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        let snap = capture_snapshot(1, 100, SnapshotTrigger::Periodic, &captures);
+        let tabs: Vec<&TabSnapshot> = snap.windows.iter().flat_map(|w| &w.tabs).collect();
+        assert_eq!(tabs.len(), MAX_SNAPSHOT_TABS);
+        assert!(
+            tabs.iter().all(|t| t.form.iter().any(|f| f.name == "note")),
+            "ASCII neighbour must persist on every tab"
+        );
+        let comment_tabs = tabs
+            .iter()
+            .filter(|t| t.form.iter().any(|f| f.name == "comment"))
+            .count();
+        assert!(
+            comment_tabs < MAX_SNAPSHOT_TABS / 10,
+            "comment_tabs={comment_tabs}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "capture flood judgement took {:?}",
+            started.elapsed()
+        );
+
+        // Plan with a small tab cap: 100 tampered tabs
+        // each carrying 49 exact-rich stored fields with
+        // at-cap values plus a neighbour. Only the one
+        // accepted tab pays revalidation; skipped tabs
+        // are never judged.
+        let exact_rich_name = "abcdefghijklmnopqrstuvwxyz\u{436}".repeat(4);
+        let stored = |name: &str, value: String| SafeFormField {
+            name: name.into(),
+            kind: "text",
+            value,
+            checked: None,
+        };
+        let plan_urls: Vec<String> = (0..99).map(|i| format!("https://p{i}.example/")).collect();
+        let plan_refs: Vec<&str> = plan_urls.iter().map(String::as_str).collect();
+        let mut snap = snapshot(2, 100, &plan_refs);
+        for tab in &mut snap.windows[0].tabs {
+            tab.form = (0..49)
+                .map(|_| stored(&exact_rich_name, "x".repeat(MAX_FORM_VALUE_CHARS)))
+                .collect();
+            tab.form.push(stored("note", "draft".into()));
+        }
+        let selection = RestoreSelection {
+            max_tabs: 1,
+            ..Default::default()
+        };
+        let started = std::time::Instant::now();
+        let plan = plan_restore(&snap, &selection);
+        assert_eq!(plan.windows[0].tabs.len(), 1);
+        assert!(
+            plan.windows[0].tabs[0]
+                .form
+                .iter()
+                .any(|f| f.name == "note"),
+            "{:?}",
+            plan.windows[0].tabs[0].form
+        );
+        assert_eq!(plan.skipped.len(), 99);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "plan flood judgement took {:?}",
+            started.elapsed()
+        );
+
+        // Load past the snapshot cap: 25 blocks, each
+        // with an exact-rich form line plus a neighbour;
+        // blocks past the cap carry a full tab of
+        // exact-rich lines. Past-cap blocks drop without
+        // parsing, so their lines never pay revalidation.
+        let mut text = String::new();
+        for id in 1..=25u64 {
+            let mut block = format!(
+                "snapshot-begin\t{id}\t100\tperiodic\t0\n\
+                 window\t1\t1\t0\t0\t1280\t800\t0\t0\n\
+                 tab\t1\t1\t0\t1.00\t0\t0\t0\thttps://t{id}.example/\tT\n\
+                 form\t{exact_rich_name}\ttext\t-\tdraft\n\
+                 form\tnote\ttext\t-\tdraft\n"
+            );
+            if id > MAX_SNAPSHOTS as u64 {
+                for _ in 0..MAX_FORM_FIELDS {
+                    block.push_str(&format!(
+                        "form\t{exact_rich_name}\ttext\t-\t{}\n",
+                        "x".repeat(MAX_FORM_VALUE_CHARS)
+                    ));
+                }
+            }
+            let sum = checksum(block.as_bytes());
+            block.push_str(&format!("snapshot-end\t{sum:016x}\n"));
+            text.push_str(&block);
+        }
+        let started = std::time::Instant::now();
+        let loaded = SnapshotStore::deserialize(&text);
+        assert_eq!(loaded.report.snapshots_loaded, MAX_SNAPSHOTS);
+        assert_eq!(loaded.report.snapshots_dropped, 5);
+        assert!(
+            loaded.store.snapshots.iter().all(|snap| snap.windows[0]
+                .tabs
+                .iter()
+                .all(|t| t.form.iter().any(|f| f.name == "note"))),
+            "ASCII neighbour must persist in every loaded block"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "load flood judgement took {:?}",
             started.elapsed()
         );
     }

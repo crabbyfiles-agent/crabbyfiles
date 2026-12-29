@@ -39,10 +39,13 @@ AI-assisted. No new dependencies.
   benign non-ASCII labels (including wholly Cyrillic or
   Greek ones) still persist. Judgement work is bounded
   fail-closed: components over 4 KiB drop whole instead
-  of being judged by prefix, one sanitize call judges at
-  most 256 KiB of field metadata (copied values charged
-  too), and fields that can no longer be kept at the
-  50-field cap are not judged. The confusable wildcard is
+  of being judged by prefix, one judgement operation
+  judges at most 256 KiB of field metadata (copied
+  values charged too, charged before normalization or
+  classification, with a separate bounded allowance so
+  small fields still persist after a long-label flood),
+  and fields that can no longer be kept at the 50-field
+  cap are not judged. The confusable wildcard is
   category-generative -- any non-ASCII letter can stand
   in for one or two hint characters or split a hint --
   so substitutions from any script block and
@@ -64,7 +67,11 @@ AI-assisted. No new dependencies.
   Stored-field revalidation on load/plan also refuses
   over-cap names/values before judgement and examines
   at most the stored-field cap per tab, so thousands
-  of tampered form lines cannot each pay a judgement.
+  of tampered form lines cannot each pay a judgement;
+  restore planning revalidates form state only for tabs
+  it accepts (selection/dedupe/cap skips are never
+  judged), and snapshot blocks past the store cap or
+  with a duplicate id drop without parsing.
 - Headers append/set/get/has/delete/getSetCookie now use
   a maintained name index and byte total instead of
   rescanning the entry list per call, so building to the
