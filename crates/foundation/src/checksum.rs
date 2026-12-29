@@ -247,12 +247,20 @@ pub fn be_u32(data: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?))
 }
 
+/// Little-endian `u32` at byte offset `at`, or `None` when
+/// fewer than four bytes remain, matching the identical
+/// image-viewer hostile, core preview, core trash_service,
+/// and media ogg `le_u32` copies this replaces.
+pub fn le_u32(data: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         adler32, adler32_chunked, be_u32, below_max1, below_with, compensated_add,
-        compensated_add_finite, crc32, decompose_f64, der_len, der_wrap, exp_neg_parts, lit_code,
-        norm360, png_chunk, union_find, unit_f64, xorshift64_below, xorshift64_next,
+        compensated_add_finite, crc32, decompose_f64, der_len, der_wrap, exp_neg_parts, le_u32,
+        lit_code, norm360, png_chunk, union_find, unit_f64, xorshift64_below, xorshift64_next,
         xorshift64star_next,
     };
 
@@ -488,5 +496,20 @@ mod tests {
         assert_eq!(be_u32(&data, 8), None);
         assert_eq!(be_u32(&[], 0), None);
         assert_eq!(be_u32(&[0x01, 0x02, 0x03], 0), None);
+    }
+
+    #[test]
+    fn le_u32_pins_option_copies() {
+        let data = [0x01, 0x02, 0x03, 0x04, 0xff, 0x00, 0x80, 0x7f];
+        assert_eq!(le_u32(&data, 0), Some(0x0403_0201));
+        assert_eq!(le_u32(&data, 4), Some(0x7f80_00ff));
+        // A window ending exactly at the slice end reads.
+        assert_eq!(le_u32(&data[..4], 0), Some(0x0403_0201));
+        // Fewer than four bytes remaining is None, never a
+        // partial or zero-padded read.
+        assert_eq!(le_u32(&data, 5), None);
+        assert_eq!(le_u32(&data, 8), None);
+        assert_eq!(le_u32(&[], 0), None);
+        assert_eq!(le_u32(&[0x01, 0x02, 0x03], 0), None);
     }
 }
