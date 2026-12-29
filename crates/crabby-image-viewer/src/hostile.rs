@@ -292,7 +292,7 @@ fn be_u16(data: &[u8], at: usize) -> Option<u16> {
 }
 
 fn be_u32(data: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?))
+    foundation::checksum::be_u32(data, at)
 }
 
 fn le_u16(data: &[u8], at: usize) -> Option<u16> {
@@ -300,7 +300,7 @@ fn le_u16(data: &[u8], at: usize) -> Option<u16> {
 }
 
 fn le_u32(data: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?))
+    foundation::checksum::le_u32(data, at)
 }
 
 /// CRC-32 (PNG polynomial), bitwise. Audit inputs are walked

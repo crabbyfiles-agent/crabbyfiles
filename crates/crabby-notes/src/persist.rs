@@ -88,7 +88,7 @@ fn check_len(what: &str, value: &str, max: usize) -> Result<()> {
 }
 
 pub(crate) fn valid_sha256_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+    foundation::text::is_sha256_hex(s)
 }
 
 pub(crate) fn valid_mime(s: &str) -> bool {

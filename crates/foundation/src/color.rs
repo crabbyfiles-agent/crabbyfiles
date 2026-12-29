@@ -558,6 +558,11 @@ pub fn srgb_to_linear(c: f32) -> f32 {
     }
 }
 
+/// Pack 8-bit channels into a `0xAARRGGBB` word.
+pub fn argb_u8(a: u8, r: u8, g: u8, b: u8) -> u32 {
+    ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | b as u32
+}
+
 impl Default for Color {
     fn default() -> Self {
         Color::TRANSPARENT
@@ -821,5 +826,12 @@ mod tests {
         assert!((srgb_to_linear(0.04045) - 0.04045 / 12.92).abs() < 1e-9);
         assert!((srgb_to_linear(0.5) - 0.214_041_14).abs() < 1e-7);
         assert!((srgb_to_linear(1.0) - 1.0).abs() < 1e-7);
+    }
+
+    #[test]
+    fn argb_u8_pins() {
+        assert_eq!(argb_u8(0, 0, 0, 0), 0x0000_0000);
+        assert_eq!(argb_u8(0xff, 0x12, 0x34, 0x56), 0xff12_3456);
+        assert_eq!(argb_u8(0x80, 0, 0xff, 0), 0x8000_ff00);
     }
 }
