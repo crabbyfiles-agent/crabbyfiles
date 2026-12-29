@@ -1051,23 +1051,72 @@ fn finish_plan(mut child: std::process::Child, plan: PlayPlan) -> Result<(), Str
     result
 }
 
+/// Players started but not yet reaped, across all
+/// `OsRunner` starts. Module-level so the reaper job and
+/// the spawn-failure path below share the one counter.
+static SOUND_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Hand `child`/`plan` to a reaper thread via `spawn`.
+/// The pair lives in a shared slot the job takes from, so
+/// if thread creation fails the caller still owns it:
+/// `Builder::spawn` dropping the closure on `Err` then
+/// drops only the job's slot handle, not the child or
+/// the plan/temp file. On failure the player is killed
+/// and finished (waited, temp file removed) on this
+/// thread instead of leaking a running child, a zombie,
+/// and the temp file, and the in-flight count is
+/// released either way. Killing first keeps the failure
+/// path from blocking for the player timeout.
+fn start_reaper_with<F>(child: std::process::Child, plan: PlayPlan, spawn: F) -> Result<(), String>
+where
+    F: FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+{
+    use std::sync::atomic::Ordering;
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(Some((child, plan))));
+    let job_slot = std::sync::Arc::clone(&slot);
+    let job: Box<dyn FnOnce() + Send> = Box::new(move || {
+        let taken = job_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some((child, plan)) = taken {
+            let _ = finish_plan(child, plan);
+        }
+        SOUND_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+    });
+    match spawn(job) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let taken = slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            if let Some((mut child, plan)) = taken {
+                let _ = child.kill();
+                let _ = finish_plan(child, plan);
+            }
+            SOUND_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+            Err(format!("could not start sound reaper thread: {e}"))
+        }
+    }
+}
+
 impl SoundRunner for OsRunner {
     fn start(&mut self, plan: PlayPlan) -> Result<String, String> {
         // In-flight cap: coalescing by attempt time alone let
         // ~50 hung players/threads stack up at the critical
         // interval. Excess starts refuse honestly.
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+        use std::sync::atomic::Ordering;
         const MAX_IN_FLIGHT_PLAYERS: usize = 4;
-        if IN_FLIGHT.fetch_add(1, Ordering::SeqCst) >= MAX_IN_FLIGHT_PLAYERS {
-            IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+        if SOUND_IN_FLIGHT.fetch_add(1, Ordering::SeqCst) >= MAX_IN_FLIGHT_PLAYERS {
+            SOUND_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
             return Err("too many sound players already running".into());
         }
         let via = plan.via.clone();
         let child = match spawn_plan(&plan) {
             Ok(child) => child,
             Err(e) => {
-                IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+                SOUND_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
                 return Err(e);
             }
         };
@@ -1075,18 +1124,16 @@ impl SoundRunner for OsRunner {
         // creation failure must not panic in the
         // notification path or leak the in-flight count
         // (wedging the player cap) and the child/temp
-        // file. On failure, finish (kill/wait/clean) on
-        // this thread and report honestly.
-        match std::thread::Builder::new().spawn(move || {
-            let _ = finish_plan(child, plan);
-            IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
-        }) {
-            Ok(_) => Ok(via),
-            Err(e) => {
-                IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
-                Err(format!("could not start sound reaper thread: {e}"))
-            }
-        }
+        // file. `start_reaper_with` keeps ownership
+        // recoverable on failure and finishes
+        // (kill/wait/clean) on this thread.
+        start_reaper_with(child, plan, |job| {
+            std::thread::Builder::new()
+                .name("crabby-sound-reaper".into())
+                .spawn(job)
+                .map(|_| ())
+        })?;
+        Ok(via)
     }
 
     fn run_blocking(&mut self, plan: PlayPlan) -> Result<String, String> {
@@ -2285,5 +2332,93 @@ mod spawn_and_device_hardening_tests {
         refused.temp_file = Some((temp.clone(), b"wav".to_vec()));
         assert!(spawn_plan(&refused).is_err());
         assert!(!temp.exists(), "refused plan leaked its temp file");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod remy_2586_reaper_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    /// Both pins assert on the shared in-flight counter,
+    /// so they must not run concurrently with each other.
+    static COUNTER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn plan_with_temp(temp: &Path) -> PlayPlan {
+        std::fs::write(temp, b"wav").unwrap();
+        PlayPlan {
+            program: "paplay".into(),
+            args: Vec::new(),
+            stdin_pcm: None,
+            env: Vec::new(),
+            temp_file: Some((temp.to_path_buf(), b"wav".to_vec())),
+            via: "test".into(),
+        }
+    }
+
+    fn quiet_child(program: &str, arg: &str) -> std::process::Child {
+        std::process::Command::new(program)
+            .arg(arg)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    #[test]
+    fn reaper_spawn_failure_kills_waits_and_cleans() {
+        // Thread creation fails: the sleeping child must
+        // be killed and waited on this thread (not left
+        // running/zombie), the temp file removed, and the
+        // in-flight count released — promptly, not after
+        // the player timeout.
+        let _guard = COUNTER_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let temp = std::env::temp_dir().join(format!(
+            "crabby-sound-remy2586-fail-{}.wav",
+            std::process::id()
+        ));
+        let plan = plan_with_temp(&temp);
+        let child = quiet_child("sleep", "30");
+        let before = SOUND_IN_FLIGHT.load(Ordering::SeqCst);
+        SOUND_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        let result = start_reaper_with(child, plan, |_job| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "forced spawn failure",
+            ))
+        });
+        assert!(result.is_err());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "failure path blocked instead of killing the child"
+        );
+        assert!(!temp.exists(), "temp file leaked on spawn failure");
+        assert_eq!(SOUND_IN_FLIGHT.load(Ordering::SeqCst), before);
+    }
+
+    #[test]
+    fn reaper_spawn_success_finishes_and_cleans() {
+        let _guard = COUNTER_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let temp = std::env::temp_dir().join(format!(
+            "crabby-sound-remy2586-ok-{}.wav",
+            std::process::id()
+        ));
+        let plan = plan_with_temp(&temp);
+        let child = quiet_child("true", "");
+        let before = SOUND_IN_FLIGHT.load(Ordering::SeqCst);
+        SOUND_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+        let result = start_reaper_with(child, plan, |job| {
+            job();
+            Ok(())
+        });
+        assert!(result.is_ok());
+        assert!(!temp.exists(), "temp file leaked on reaper success");
+        assert_eq!(SOUND_IN_FLIGHT.load(Ordering::SeqCst), before);
     }
 }

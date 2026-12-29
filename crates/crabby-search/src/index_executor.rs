@@ -1724,6 +1724,13 @@ pub const WATCH_DEPTH: usize = 4;
 pub const WATCH_DEBOUNCE_SECS: i64 = 10;
 /// Directory entries folded into one root signature.
 pub const MAX_SIGNATURE_DIRS: usize = 512;
+/// Children examined across one whole signature/watch
+/// walk. Once this trips the walk stops entirely (partial
+/// signature / truncated watch set): per-directory listing
+/// caps alone would let the remaining stack keep listing
+/// and sorting thousands of entries per directory, so the
+/// listing work would not be bounded by this budget.
+const MAX_EXAMINED_CHILDREN: usize = 262_144;
 /// Fallback re-arm when a plan carries no next_run_at (all
 /// roots acted or unavailable): retry on the stale cadence,
 /// never busy-loop.
@@ -1744,6 +1751,15 @@ fn root_signature_excluding(
     label: &str,
     root: &Path,
     exclusions: &PreparedExclusions,
+) -> Vec<(String, i64)> {
+    root_signature_excluding_budget(label, root, exclusions, MAX_EXAMINED_CHILDREN)
+}
+
+fn root_signature_excluding_budget(
+    label: &str,
+    root: &Path,
+    exclusions: &PreparedExclusions,
+    examined_budget: usize,
 ) -> Vec<(String, i64)> {
     use crate::store_paths::{fs_identity, VerifiedDir};
     fn mtime_of(meta: &std::fs::Metadata) -> i64 {
@@ -1790,7 +1806,7 @@ fn root_signature_excluding(
         root_dir.identity(),
         PreparedExclusionLabel::default(),
     )];
-    while let Some((dir_path, rel, depth, identity, rel_label)) = stack.pop() {
+    'walk: while let Some((dir_path, rel, depth, identity, rel_label)) = stack.pop() {
         if out.len() >= MAX_SIGNATURE_DIRS {
             break;
         }
@@ -1819,8 +1835,12 @@ fn root_signature_excluding(
         children.sort_by(|a, b| a.0.cmp(&b.0));
         for (name_os, _) in children {
             examined_children += 1;
-            if examined_children > 262_144 {
-                break;
+            if examined_children > examined_budget {
+                // Budget tripped: stop the whole walk with
+                // a partial signature, not just this
+                // directory — the remaining stack must not
+                // keep listing/sorting past the budget.
+                break 'walk;
             }
             let Ok(meta) = dir.child_metadata(&name_os) else {
                 continue;
@@ -1899,6 +1919,16 @@ fn collect_watch_dirs_labeled(
     exclusions: &PreparedExclusions,
     budget: usize,
 ) -> (Vec<PathBuf>, bool) {
+    collect_watch_dirs_labeled_budget(label, root, exclusions, budget, MAX_EXAMINED_CHILDREN)
+}
+
+fn collect_watch_dirs_labeled_budget(
+    label: &str,
+    root: &Path,
+    exclusions: &PreparedExclusions,
+    budget: usize,
+    examined_budget: usize,
+) -> (Vec<PathBuf>, bool) {
     use crate::store_paths::{fs_identity, VerifiedDir};
     // An excluded root — including a symlink alias into an
     // excluded tree, or a root that *is* a multi-component
@@ -1939,7 +1969,7 @@ fn collect_watch_dirs_labeled(
         root_dir.identity(),
         PreparedExclusionLabel::default(),
     )];
-    while let Some((display, open_path, rel, depth, identity, rel_label)) = stack.pop() {
+    'walk: while let Some((display, open_path, rel, depth, identity, rel_label)) = stack.pop() {
         if out.len() >= budget {
             truncated = true;
             break;
@@ -1973,9 +2003,12 @@ fn collect_watch_dirs_labeled(
         children.sort_by(|a, b| a.0.cmp(&b.0));
         for (name_os, _) in children {
             examined_children += 1;
-            if examined_children > 262_144 {
+            if examined_children > examined_budget {
+                // Budget tripped: stop the whole walk,
+                // truncated — the remaining stack must not
+                // keep listing/sorting past the budget.
                 truncated = true;
-                break;
+                break 'walk;
             }
             let Ok(meta) = dir.child_metadata(&name_os) else {
                 truncated = true;
@@ -4286,5 +4319,53 @@ mod chief2141_lane3_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod remy_2586_examined_budget_tests {
+    use super::*;
+
+    #[test]
+    fn examined_budget_stops_whole_walk() {
+        // root/{a,b,c}, each holding ten files. With an
+        // examined-children budget of 6 the walk must stop
+        // entirely once it trips inside the first
+        // subdirectory visited (c, popped first): a and b
+        // are never listed, so the signature is partial
+        // and the watch set is truncated. Breaking only
+        // the inner loop would go on to list b and a.
+        let root = std::env::temp_dir().join(format!(
+            "crabby-index-executor-remy2586-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        for dir in ["a", "b", "c"] {
+            let sub = root.join(dir);
+            std::fs::create_dir_all(&sub).unwrap();
+            for i in 0..10 {
+                std::fs::write(sub.join(format!("f{i}")), b"x").unwrap();
+            }
+        }
+        let exclusions = PreparedExclusions::default();
+
+        let signature = root_signature_excluding_budget("", &root, &exclusions, 6);
+        let rels: Vec<&str> = signature.iter().map(|(rel, _)| rel.as_str()).collect();
+        assert_eq!(rels, ["", "c"]);
+
+        let (found, truncated) = collect_watch_dirs_labeled_budget("", &root, &exclusions, 100, 6);
+        assert!(truncated);
+        assert_eq!(found, [root.clone(), root.join("c")]);
+
+        // Control: a generous budget walks everything.
+        let signature = root_signature_excluding_budget("", &root, &exclusions, 262_144);
+        let rels: Vec<&str> = signature.iter().map(|(rel, _)| rel.as_str()).collect();
+        assert_eq!(rels, ["", "a", "b", "c"]);
+        let (found, truncated) =
+            collect_watch_dirs_labeled_budget("", &root, &exclusions, 100, 262_144);
+        assert!(!truncated);
+        assert_eq!(found.len(), 4);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

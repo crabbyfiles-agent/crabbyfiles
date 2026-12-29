@@ -1705,14 +1705,167 @@ pub fn looks_sensitive(text: &str) -> bool {
             from = start;
         }
     }
-    if (contains_ascii_case_insensitive_str(t, "api_key")
-        || contains_ascii_case_insensitive_str(t, "apikey")
-        || contains_ascii_case_insensitive_str(t, "password")
-        || contains_ascii_case_insensitive_str(t, "secret")
-        || contains_ascii_case_insensitive_str(t, "access_token"))
-        && (t.contains('=') || t.contains(':'))
+    // Assignment keys judged generatively by segment, not
+    // by enumerated spelling: for every `=`/`:` with a
+    // value, take the bounded key text before it, split it
+    // into segments on any separator (punctuation,
+    // whitespace, quotes/brackets) and on camel-case
+    // transitions, and judge each segment against the
+    // credential-noun category. Respelling the separator
+    // (`api.key=`, `api/key=`, `api+key=`), compounding
+    // (`private-key=`, `apiKey=`, `x-api-key=`), or using a
+    // neighbouring noun (`passwd=`, `passphrase=`,
+    // `credential=`, `auth=`) therefore cannot evade,
+    // while glued benign words stay benign because the
+    // noun must be a whole segment (or a compound's tail):
+    // `monkey=`, `tokenizer=`, `secretary=`, `author=` and
+    // token-economy prose stand. The key walk-back is
+    // capped, so hostile text full of `=` stays linear.
+    const CREDENTIAL_NOUNS: &[&str] = &[
+        "password",
+        "passwd",
+        "passphrase",
+        "secret",
+        "token",
+        "credential",
+        "credentials",
+        "auth",
+        "oauth",
+        "session",
+        "cookie",
+        "bearer",
+        "apikey",
+        "privatekey",
+        "key",
+        "pwd",
+        "jwt",
+    ];
+    fn segment_is_credential(segment: &str) -> bool {
+        // `token2`/`password123`: trailing digits are a
+        // respelling, not a different word.
+        let segment = segment.trim_end_matches(|c: char| c.is_ascii_digit());
+        if segment.is_empty() {
+            return false;
+        }
+        // Plural respelling (`tokens=`, `secrets=`).
+        let singular = segment.strip_suffix('s').unwrap_or(segment);
+        CREDENTIAL_NOUNS.iter().any(|noun| {
+            segment == *noun
+                || singular == *noun
+                // Glued compound tail (`mytoken=`,
+                // `clientsecret=`, `xauth=`). Short nouns
+                // are exact-only so `monkey=` stands, and
+                // session/cookie/bearer are exact-only so
+                // `obsession=` stands.
+                || (noun.len() >= 4
+                    && !matches!(*noun, "session" | "cookie" | "bearer")
+                    && segment.len() > noun.len()
+                    && segment.ends_with(noun))
+                // Glued medial long noun (`xpasswordx=`).
+                // A noun at the very start is a different
+                // word (`secretary=`, `tokenizer=`), so
+                // both sides must be non-empty.
+                || (noun.len() >= 6
+                    && segment.len() > noun.len() + 1
+                    && segment[1..segment.len() - 1].contains(noun))
+        })
+    }
     {
-        return true;
+        let bytes = t.as_bytes();
+        for (i, &b) in bytes.iter().enumerate() {
+            if b != b'=' && b != b':' {
+                continue;
+            }
+            // A value must follow: a bare `password:`
+            // reveals nothing.
+            let value = t[i + 1..].trim_start_matches([' ', '\t', '"', '\'']);
+            if !value.chars().next().is_some_and(|c| !c.is_whitespace()) {
+                continue;
+            }
+            // Bounded key walk-back. Clause separators
+            // (`;`, `,`, `&`, `?`, and the assignment
+            // chars themselves) end the key; every other
+            // punctuation is a segment separator inside it.
+            let mut start = i;
+            while start > 0 && i - start < 128 {
+                let c = bytes[start - 1];
+                if c.is_ascii_alphanumeric()
+                    || matches!(
+                        c,
+                        b'-' | b'_'
+                            | b'.'
+                            | b'/'
+                            | b'+'
+                            | b'~'
+                            | b'|'
+                            | b'@'
+                            | b'#'
+                            | b'%'
+                            | b'*'
+                            | b'\\'
+                            | b' '
+                            | b'\t'
+                            | b'\n'
+                            | b'\r'
+                            | b'"'
+                            | b'\''
+                            | b'('
+                            | b')'
+                            | b'['
+                            | b']'
+                            | b'{'
+                            | b'}'
+                            | b'<'
+                            | b'>'
+                            | b'`'
+                            | b'!'
+                            | b'$'
+                            | b'^'
+                    )
+                {
+                    start -= 1;
+                } else {
+                    break;
+                }
+            }
+            // Split the key into segments: separators and
+            // camel-case transitions (`apiKey`, `APIKey`,
+            // `OAuthToken`) are boundaries.
+            let key: Vec<char> = t[start..i].chars().collect();
+            let mut segment = String::new();
+            let judge_segment = |segment: &mut String| {
+                let hit = segment_is_credential(segment);
+                segment.clear();
+                hit
+            };
+            let mut hit = false;
+            for (idx, &c) in key.iter().enumerate() {
+                if !c.is_ascii_alphanumeric() {
+                    if judge_segment(&mut segment) {
+                        hit = true;
+                        break;
+                    }
+                    continue;
+                }
+                let prev = idx.checked_sub(1).map(|p| key[p]);
+                let next = key.get(idx + 1).copied();
+                let camel_boundary = c.is_ascii_uppercase()
+                    && prev.is_some_and(|p| {
+                        p.is_ascii_lowercase()
+                            || p.is_ascii_digit()
+                            || (p.is_ascii_uppercase()
+                                && next.is_some_and(|n| n.is_ascii_lowercase()))
+                    });
+                if camel_boundary && judge_segment(&mut segment) {
+                    hit = true;
+                    break;
+                }
+                segment.push(c.to_ascii_lowercase());
+            }
+            if hit || judge_segment(&mut segment) {
+                return true;
+            }
+        }
     }
     // `api_key <value>` / `password is <value>` shapes: a
     // credential keyword followed by a long value token.
@@ -1731,49 +1884,6 @@ pub fn looks_sensitive(text: &str) -> bool {
                 return true;
             }
             from = pos + keyword.len();
-        }
-    }
-    // Assignment spellings generatively: keyword words
-    // joined by any of `-`/`_`/space (api-key, api key,
-    // x-api-key, access-token) or bare credential nouns
-    // (token/session), followed by `=`/`:` and a value.
-    // Judging only enumerated spellings let the same
-    // assignment evade by respelling its separator.
-    const ASSIGNMENT_KEYWORDS: &[&[&str]] = &[
-        &["api", "key"],
-        &["access", "token"],
-        &["auth", "token"],
-        &["password"],
-        &["secret"],
-        &["token"],
-        &["session"],
-    ];
-    for words in ASSIGNMENT_KEYWORDS {
-        let mut from = 0;
-        while let Some(pos) = find_ascii_case_insensitive(t.as_bytes(), words[0].as_bytes(), from) {
-            let mut rest = &t[pos + words[0].len()..];
-            let mut matched = true;
-            for word in &words[1..] {
-                rest = rest.trim_start_matches(['-', '_', ' ', '\t']);
-                if rest.len() >= word.len()
-                    && rest.as_bytes()[..word.len()].eq_ignore_ascii_case(word.as_bytes())
-                {
-                    rest = &rest[word.len()..];
-                } else {
-                    matched = false;
-                    break;
-                }
-            }
-            if matched {
-                let rest = rest.trim_start_matches([' ', '\t', '"', '\'']);
-                if let Some(value) = rest.strip_prefix(['=', ':']) {
-                    let value = value.trim_start_matches([' ', '\t', '"', '\'']);
-                    if value.chars().next().is_some_and(|c| !c.is_whitespace()) {
-                        return true;
-                    }
-                }
-            }
-            from = pos + words[0].len();
         }
     }
     false
@@ -2249,6 +2359,53 @@ mod tests {
         assert!(looks_sensitive("\u{ff41}pi-key=abc123"));
         assert!(looks_sensitive("pass\u{0301}word=abc123"));
         assert!(!looks_sensitive("the token economy grew"));
+    }
+
+    #[test]
+    fn remy_2586_assignment_key_segments() {
+        // Assignment keys are judged by segment against
+        // the credential-noun category: any separator,
+        // compounding, camel-case, or neighbouring noun
+        // spelling of the same assignment judges.
+        for t in [
+            "api.key=abc123",
+            "api/key=abc123",
+            "api+key=abc123",
+            "private-key=abc123",
+            "passwd=abc123",
+            "passphrase=abc123",
+            "credential=abc123",
+            "credentials=abc123",
+            "auth=abc123",
+            "apiKey=abc123",
+            "APIKey: abc123",
+            "OAuthToken=abc123",
+            "my_token=abc123",
+            "client-secret=abc123",
+            "config.auth.token=abc123",
+            "\"api_key\": \"abc123\"",
+            "token2=abc123",
+            "session_id=abc123",
+        ] {
+            assert!(looks_sensitive(t), "{t}");
+        }
+        // Benign neighbours stand: the noun must be a
+        // whole segment (or a compound's tail), so glued
+        // ordinary words and prose are not credentials.
+        for t in [
+            "monkey=abc123",
+            "tokenizer=abc123",
+            "secretary=abc123",
+            "author=abc123",
+            "keyboard=abc123",
+            "keyring=abc123",
+            "obsession=abc123",
+            "the token economy grew",
+            "token-economy growth report",
+            "economy=token",
+        ] {
+            assert!(!looks_sensitive(t), "{t}");
+        }
     }
 
     #[test]
