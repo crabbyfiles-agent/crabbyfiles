@@ -490,14 +490,32 @@ fn valid_component(id: &str) -> bool {
     // bundle job/snapshot id becomes a path component and a
     // rendered identity, so control / invisible-format spoofs
     // refuse here too, not only in the manifest header check.
+    // Windows-alias spellings refuse for the same reason
+    // `check_rel_path` refuses them in recorded paths: a
+    // reserved device stem (CON/PRN/AUX/NUL/COM1-9/LPT1-9,
+    // any extension) names no directory, a trailing dot or
+    // space is stripped by Win32 (`docs.` lands as `docs`,
+    // colliding with a real `docs` job), `:` is an alternate
+    // data stream / drive spelling, and `<>"|?*` are not
+    // legal component characters there at all. A leading dot
+    // or space would also hide the imported job/snapshot
+    // from the catalogues that skip dot entries. Real job
+    // ids are slugs and snapshot ids are timestamps, so no
+    // writer-produced id is affected.
+    let stem = id.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit()
+            && stem.as_bytes()[3] != b'0');
     !id.is_empty()
         && id.len() <= 255
-        && !id.contains(['/', '\\', '\0'])
+        && !id.contains(['/', '\\', '\0', ':', '<', '>', '"', '|', '?', '*'])
         && !id.chars().any(|c| c.is_control())
         && !crate::has_invisible_format(id)
-        && id != "."
-        && id != ".."
-        && !id.starts_with(".partial-")
+        && !id.starts_with(['.', ' '])
+        && !id.ends_with(['.', ' '])
+        && !reserved
 }
 
 /// Read and fully verify a bundle (every payload re-hashed,
@@ -580,13 +598,22 @@ fn inspect_bundle_full(
         match head.kind {
             b'C' => {
                 let Some(want_len) = want_chunks.get(&head.name) else {
-                    return invalid(format!("bundle carries unreferenced chunk {}", head.name));
+                    return invalid(format!(
+                        "bundle carries unreferenced chunk {}",
+                        crate::preview(&head.name)
+                    ));
                 };
                 if head.len != u64::from(*want_len) || head.sha256_hex != head.name {
-                    return invalid(format!("bundle chunk {} header is inconsistent", head.name));
+                    return invalid(format!(
+                        "bundle chunk {} header is inconsistent",
+                        crate::preview(&head.name)
+                    ));
                 }
                 if !seen_chunks.insert(head.name.clone()) {
-                    return invalid(format!("bundle carries chunk {} twice", head.name));
+                    return invalid(format!(
+                        "bundle carries chunk {} twice",
+                        crate::preview(&head.name)
+                    ));
                 }
             }
             b'F' => {
@@ -594,17 +621,20 @@ fn inspect_bundle_full(
                 let Some((want_len, want_hash)) = want_legacy.get(&head.name) else {
                     return invalid(format!(
                         "bundle carries unreferenced legacy file {:?}",
-                        head.name
+                        crate::preview(&head.name)
                     ));
                 };
                 if head.len != *want_len || &head.sha256_hex != want_hash {
                     return invalid(format!(
                         "bundle legacy file {:?} header is inconsistent",
-                        head.name
+                        crate::preview(&head.name)
                     ));
                 }
                 if !seen_legacy.insert(head.name.clone()) {
-                    return invalid(format!("bundle carries legacy file {:?} twice", head.name));
+                    return invalid(format!(
+                        "bundle carries legacy file {:?} twice",
+                        crate::preview(&head.name)
+                    ));
                 }
             }
             other => {
@@ -615,7 +645,7 @@ fn inspect_bundle_full(
         if digest != head.sha256_hex {
             return invalid(format!(
                 "bundle record {:?} payload does not match its digest",
-                head.name
+                crate::preview(&head.name)
             ));
         }
         stored = stored.saturating_add(head.len);
@@ -842,16 +872,22 @@ pub fn execute_bundle_import_with_trust(
             match head.kind {
                 b'C' => {
                     let Some(want_len) = want_chunks.get(&head.name) else {
-                        return invalid(format!("bundle carries unreferenced chunk {}", head.name));
+                        return invalid(format!(
+                            "bundle carries unreferenced chunk {}",
+                            crate::preview(&head.name)
+                        ));
                     };
                     if head.len != u64::from(*want_len) || head.sha256_hex != head.name {
                         return invalid(format!(
                             "bundle chunk {} header is inconsistent",
-                            head.name
+                            crate::preview(&head.name)
                         ));
                     }
                     if !seen_chunks.insert(head.name.clone()) {
-                        return invalid(format!("bundle carries chunk {} twice", head.name));
+                        return invalid(format!(
+                            "bundle carries chunk {} twice",
+                            crate::preview(&head.name)
+                        ));
                     }
                     // Leap-29: the bundle carries plain bytes;
                     // the store re-applies compression. An
@@ -884,7 +920,7 @@ pub fn execute_bundle_import_with_trust(
                         if read_chunk_plain(&store, &head.name, plain_len).is_none() {
                             return invalid(format!(
                                 "chunk store corrupt: chunk {} is present but does not hash-verify; refusing to reuse it",
-                                head.name
+                                crate::preview(&head.name)
                             ));
                         }
                         let digest = reader.consume(head.len, None)?;
@@ -898,7 +934,7 @@ pub fn execute_bundle_import_with_trust(
                     {
                         return invalid(format!(
                             "chunk store corrupt: chunk {} exists but is not a plain or compressed {}-byte chunk",
-                            head.name, head.len
+                            crate::preview(&head.name), head.len
                         ));
                     } else {
                         let mut bytes = Vec::new();
@@ -912,7 +948,7 @@ pub fn execute_bundle_import_with_trust(
                             // and the store: same reuse rule.
                             return invalid(format!(
                                 "chunk store corrupt: chunk {} is present but does not hash-verify; refusing to reuse it",
-                                head.name
+                                crate::preview(&head.name)
                             ));
                         }
                         if is_new {
@@ -927,19 +963,19 @@ pub fn execute_bundle_import_with_trust(
                     let Some((want_len, want_hash)) = want_legacy.get(&head.name) else {
                         return invalid(format!(
                             "bundle carries unreferenced legacy file {:?}",
-                            head.name
+                            crate::preview(&head.name)
                         ));
                     };
                     if head.len != *want_len || &head.sha256_hex != want_hash {
                         return invalid(format!(
                             "bundle legacy file {:?} header is inconsistent",
-                            head.name
+                            crate::preview(&head.name)
                         ));
                     }
                     if !seen_legacy.insert(head.name.clone()) {
                         return invalid(format!(
                             "bundle carries legacy file {:?} twice",
-                            head.name
+                            crate::preview(&head.name)
                         ));
                     }
                     if let Some((parent_rel, _)) = head.name.rsplit_once('/') {
@@ -1028,6 +1064,47 @@ pub fn execute_bundle_import_with_trust(
 mod tests {
     use super::*;
     use crate::{list_snapshots, run_backup, verify_snapshot, BackupJob};
+
+    #[test]
+    fn valid_component_refuses_windows_alias_ids() {
+        // Benign neighbours: writer-shaped ids and internal
+        // dots/dashes stay valid.
+        for ok in [
+            "docs",
+            "docs-2",
+            "20261229-124159",
+            "docs.v2",
+            "com10",
+            "console",
+        ] {
+            assert!(valid_component(ok), "{ok:?} must stay valid");
+        }
+        for bad in [
+            "CON",
+            "con.txt",
+            "PRN",
+            "aux",
+            "NUL",
+            "COM1",
+            "lpt9.txt",
+            "docs.",
+            "docs ",
+            " docs",
+            ".docs",
+            ".partial-x",
+            "a:b",
+            "a<b",
+            "a>b",
+            "a\"b",
+            "a|b",
+            "a?b",
+            "a*b",
+            "..",
+            ".",
+        ] {
+            assert!(!valid_component(bad), "{bad:?} must refuse");
+        }
+    }
 
     fn tempdir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

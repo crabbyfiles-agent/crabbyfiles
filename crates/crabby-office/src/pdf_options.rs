@@ -459,6 +459,14 @@ impl PdfOptions {
     }
 
     pub fn decode(text: &str) -> Result<PdfOptions, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_PDF_OPTIONS_BYTES {
+            return Err("pdf-options file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-office-pdf-options v1") {
             return Err("pdf options file has an unknown header".into());
@@ -603,6 +611,12 @@ pub fn save_pdf_options(dir: &Path, options: &PdfOptions) -> Result<PathBuf, Str
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decode_refuses_oversized_input_before_scanning() {
+        let err = PdfOptions::decode(&"x".repeat(MAX_PDF_OPTIONS_BYTES + 1)).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
     use super::*;
 
     #[test]
