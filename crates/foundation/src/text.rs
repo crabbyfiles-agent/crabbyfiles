@@ -711,6 +711,17 @@ pub fn url_encode(s: &str) -> String {
     out
 }
 
+/// `Some(value)` when `value` is finite, `None` otherwise: the
+/// finite-or-None guard computed results pass through so an
+/// overflow to infinity or NaN is refused, never returned.
+pub fn finite_or_none(value: f64) -> Option<f64> {
+    if value.is_finite() {
+        Some(value)
+    } else {
+        None
+    }
+}
+
 /// Whether `value` is finite and inside `[lo, hi]`.
 pub fn finite_in(value: f64, lo: f64, hi: f64) -> bool {
     value.is_finite() && value >= lo && value <= hi
@@ -873,9 +884,9 @@ mod tests {
         canonical_u32_option, canonical_u64_len20_option, canonical_u64_option,
         canonical_usize_option, clamp_boundary, clean_line, escape_colon_equals_field,
         escape_field, escape_field_replace_chain, escape_percent_field, escape_pipe_comma_field,
-        escape_pipe_field, find_bytes, finite_clamp, finite_in, fold_line, hex_encode, hex_val,
-        is_format_char, is_word_char, json_quote, last_line_or_no_output, money, nonnegative,
-        on_off, one_of_field, pad_align, parse_bool, parse_canonical_u64_field,
+        escape_pipe_field, find_bytes, finite_clamp, finite_in, finite_or_none, fold_line,
+        hex_encode, hex_val, is_format_char, is_word_char, json_quote, last_line_or_no_output,
+        money, nonnegative, on_off, one_of_field, pad_align, parse_bool, parse_canonical_u64_field,
         parse_trimmed_canonical_i64_field, parse_trimmed_canonical_u64_field, parse_u64_field,
         plain_uint, positive, reject_duplicate, skip_ws, truncate_bytes, truncate_bytes_string,
         unescape_field, unhex, url_encode, utf8_len, valid_object_path, valid_record_text,
@@ -1378,6 +1389,20 @@ mod tests {
         assert!(!nonnegative(1.5, 1.0));
         assert!(!nonnegative(f64::NAN, 1.0));
         assert!(!nonnegative(f64::INFINITY, 1.0));
+    }
+
+    #[test]
+    fn finite_or_none_passes_finite_and_refuses_non_finite() {
+        assert_eq!(finite_or_none(0.0), Some(0.0));
+        assert_eq!(finite_or_none(-0.0), Some(-0.0));
+        assert_eq!(
+            finite_or_none(f64::MIN_POSITIVE / 2.0),
+            Some(f64::MIN_POSITIVE / 2.0)
+        );
+        assert_eq!(finite_or_none(f64::MAX), Some(f64::MAX));
+        assert_eq!(finite_or_none(f64::NAN), None);
+        assert_eq!(finite_or_none(f64::INFINITY), None);
+        assert_eq!(finite_or_none(f64::NEG_INFINITY), None);
     }
 
     #[test]
