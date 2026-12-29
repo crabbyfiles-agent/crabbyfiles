@@ -54,7 +54,7 @@
 //! (control and bidi-override characters neutralized), and every
 //! output ordering is deterministic regardless of input order.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use crate::dup_detect::sanitize_display_name;
@@ -1116,6 +1116,25 @@ fn fitted_suffix_parts(stem: &str, ext: &str, counter_len: usize) -> (String, St
     (stem_fit.to_string(), ext_fit.to_string())
 }
 
+/// True when `key` is a proper ancestor of some key in
+/// `sources` (path keys join components with `\u{1}`): the
+/// descendant proves `key` has to be a folder, so a file
+/// rename must not land on it. A BTree range probe keeps
+/// this logarithmic instead of materializing every ancestor
+/// of every snapshot row (quadratic on deep paths). An
+/// embedded separator inside a component can only make this
+/// fail closed (skip a suffix), never open.
+fn is_ancestor_of_any<T: std::borrow::Borrow<str> + Ord>(key: &str, sources: &BTreeSet<T>) -> bool {
+    let prefix = format!("{key}\u{1}");
+    sources
+        .range::<str, _>((
+            std::ops::Bound::Included(prefix.as_str()),
+            std::ops::Bound::Unbounded,
+        ))
+        .next()
+        .is_some_and(|found| found.borrow().starts_with(&prefix))
+}
+
 /// `stem (n).ext` for the smallest free n. `taken` only grows
 /// during collision resolution, so `hints` records the smallest
 /// suffix not yet known taken per fitted candidate family (one
@@ -1130,6 +1149,8 @@ fn suffixed_name(
     name: &str,
     parent: &Path,
     taken: &HashSet<String>,
+    ancestor_sources: &BTreeSet<&str>,
+    desired_sources: &BTreeSet<String>,
     hints: &mut HashMap<String, u64>,
 ) -> String {
     let stem = stem_of(name);
@@ -1162,8 +1183,11 @@ fn suffixed_name(
         let counter = format!(" ({n})");
         let (stem_fit, ext_fit) = fitted_suffix_parts(&stem, &original_ext, counter.len());
         let candidate = format!("{stem_fit}{counter}{ext_fit}");
+        let candidate_key = path_key(&parent.join(&candidate));
         if validate_new_name(&candidate).is_ok()
-            && !taken.contains(&path_key(&parent.join(&candidate)))
+            && !taken.contains(&candidate_key)
+            && !is_ancestor_of_any(&candidate_key, ancestor_sources)
+            && !is_ancestor_of_any(&candidate_key, desired_sources)
         {
             // Every suffix below the claim in each width band
             // was probed taken/invalid or jumped over a hint
@@ -1713,6 +1737,20 @@ fn resolve_collisions(
             taken.insert(to_keys[i].clone());
         }
     }
+    // Every path that proves its proper ancestors are
+    // folders: snapshot rows (even ones a staying move
+    // vacates -- the folder remains), move sources, and
+    // desired destinations. A rename-suffix resolution (or
+    // the desired destination itself) landing on such an
+    // ancestor can never execute; skip to the next suffix.
+    let ancestor_sources: BTreeSet<&str> = existing
+        .iter()
+        .map(String::as_str)
+        .chain(from_keys.iter().map(String::as_str))
+        .collect();
+    // Desired destinations are claimed descendants too;
+    // owned because `to_keys` is rewritten as renames land.
+    let desired_sources: BTreeSet<String> = to_keys.iter().cloned().collect();
     let mut suffix_hints: HashMap<String, u64> = HashMap::new();
     for i in 0..moves.len() {
         if !ready[i] {
@@ -1720,7 +1758,11 @@ fn resolve_collisions(
         }
         match policy_of(&moves[i]) {
             OrganizeCollision::RenameSuffix => {
-                if to_keys[i] != from_keys[i] && taken.contains(&to_keys[i]) {
+                if to_keys[i] != from_keys[i]
+                    && (taken.contains(&to_keys[i])
+                        || is_ancestor_of_any(&to_keys[i], &ancestor_sources)
+                        || is_ancestor_of_any(&to_keys[i], &desired_sources))
+                {
                     let parent = moves[i]
                         .to
                         .parent()
@@ -1731,7 +1773,14 @@ fn resolve_collisions(
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_default();
-                    let resolved = suffixed_name(&name, &parent, &taken, &mut suffix_hints);
+                    let resolved = suffixed_name(
+                        &name,
+                        &parent,
+                        &taken,
+                        &ancestor_sources,
+                        &desired_sources,
+                        &mut suffix_hints,
+                    );
                     moves[i].to = parent.join(resolved);
                     moves[i].renamed_for_collision = true;
                     to_keys[i] = path_key(&moves[i].to);
@@ -2570,6 +2619,48 @@ mod chief2211_tests {
         assert_ne!(mk(0xff).confirmation_token(), mk(0xfe).confirmation_token());
     }
 
+    #[test]
+    fn remy_2495_rename_suffix_skips_ancestor_destinations() {
+        // Existing descendant: `/base/a (1).txt/sub` proves
+        // `a (1).txt` is a folder, so the colliding move
+        // must skip to `a (2).txt`.
+        let rule = OrganizeRuleSpec::new("root", ".").with_extensions(&["txt"]);
+        let mut o = opts();
+        o.collision = OrganizeCollision::RenameSuffix;
+        o.existing_paths = vec![
+            PathBuf::from("/base/a.txt"),
+            PathBuf::from("/base/a (1).txt/sub"),
+        ];
+        let plan = plan_organize_rules(&[cand("/base/in/a.txt")], &[rule.clone()], &o);
+        assert_eq!(plan.summary.ready, 1, "{:?}", plan.moves);
+        assert_eq!(plan.moves[0].to, PathBuf::from("/base/a (2).txt"));
+        assert!(plan.can_execute(), "{:?}", plan.summary);
+        // Claimed descendant: another ready move targets
+        // `/base/a (1).txt/sub.txt`, proving the folder.
+        let docs = OrganizeRuleSpec::new("nested", "a (1).txt").with_extensions(&["md"]);
+        let mut o = opts();
+        o.collision = OrganizeCollision::RenameSuffix;
+        o.existing_paths = vec![PathBuf::from("/base/a.txt")];
+        let plan = plan_organize_rules(
+            &[cand("/base/in/a.txt"), cand("/base/in/sub.md")],
+            &[rule, docs],
+            &o,
+        );
+        assert_eq!(plan.summary.ready, 2, "{:?}", plan.moves);
+        let renamed = plan
+            .moves
+            .iter()
+            .find(|m| m.from == PathBuf::from("/base/in/a.txt"))
+            .expect("a.txt move");
+        assert_eq!(renamed.to, PathBuf::from("/base/a (2).txt"));
+        assert!(
+            plan.dirs_to_create
+                .contains(&PathBuf::from("/base/a (1).txt")),
+            "{:?}",
+            plan.dirs_to_create
+        );
+        assert!(plan.can_execute(), "{:?}", plan.summary);
+    }
     #[test]
     fn chief2211_truncation_family_flood_resolves() {
         // Distinct 255-byte names whose stems truncate to one
