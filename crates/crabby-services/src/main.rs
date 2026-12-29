@@ -1009,7 +1009,33 @@ fn contains_secret(text: &str) -> bool {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '\\'))
     {
-        let lower = text.to_ascii_lowercase();
+        // Benign neighbours contain denylisted
+        // substrings (`secretary`, `author`,
+        // `keyboard`, `tokenize`); scrub them before
+        // the substring check so padded forms stand,
+        // while a credential word beside them
+        // (`secretarypassword`) still judges.
+        let mut lower = text.to_ascii_lowercase();
+        for benign in [
+            "secretarial",
+            "secretary",
+            "passwordless",
+            "keyboard",
+            "keynote",
+            "tokenize",
+            "tokenized",
+            "pinboard",
+            "author",
+            "monkey",
+            "donkey",
+            "turkey",
+            "hockey",
+            "jockey",
+        ] {
+            if lower.contains(benign) {
+                lower = lower.replace(benign, "");
+            }
+        }
         if !crabby_services::unitfiles::SLASH_SECRET_KEYS
             .iter()
             .chain(["ghp_", "gho_", "github_pat_", "sk-", "akia"].iter())
@@ -6555,8 +6581,38 @@ mod remy_1910_main_tests {
             format!("app.magicdata{}:hunter2secret", "x".repeat(60)),
             format!("app.passworddata{}:hunter2secret", "x".repeat(60)),
             format!("magicdata{}:hunter2secret", "x".repeat(60)),
+            // Middle-padded: filler on both sides cannot
+            // shield the compound.
+            format!(
+                "{}magicdata{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "{}passworddata{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "app.{}magicdata{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            // Camel-padded bare compounds judge too.
+            format!("MagicData{}:hunter2secret", "x".repeat(60)),
+            format!("passwordData{}:hunter2secret", "x".repeat(60)),
         ] {
             assert!(contains_secret(&input), "contains {input:?}");
+        }
+        // Benign padded neighbours stand.
+        for input in [
+            format!("secretary{}:banana", "x".repeat(60)),
+            format!("keyboard{}:banana", "x".repeat(60)),
+            format!("author{}:banana", "x".repeat(60)),
+            format!("tokenize{}:banana", "x".repeat(60)),
+            format!("{}secretary{}:banana", "x".repeat(40), "x".repeat(40)),
+        ] {
+            assert!(!contains_secret(&input), "benign contains {input:?}");
         }
         for input in [
             "https://api.example.com/v1",
@@ -6604,9 +6660,35 @@ mod remy_1910_main_tests {
             format!("app.magicdata{} hunter2secret", "x".repeat(60)),
             format!("app.passworddata{} hunter2secret", "x".repeat(60)),
             format!("magicdata{} hunter2secret", "x".repeat(60)),
+            format!(
+                "{}magicdata{} hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "{}passworddata{} hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "app.{}magicdata{} hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!("MagicData{} hunter2secret", "x".repeat(60)),
+            format!("passwordData{} hunter2secret", "x".repeat(60)),
         ] {
             let out = redact_secrets(&input);
             assert!(!out.contains("hunter2secret"), "{input} -> {out}");
+        }
+        for input in [
+            format!("secretary{} banana", "x".repeat(60)),
+            format!("keyboard{} banana", "x".repeat(60)),
+            format!("author{} banana", "x".repeat(60)),
+            format!("tokenize{} banana", "x".repeat(60)),
+        ] {
+            let out = redact_secrets(&input);
+            assert!(out.contains("banana"), "{input} -> {out}");
         }
         let out = redact_secrets("monkey banana");
         assert!(out.contains("banana"), "{out}");

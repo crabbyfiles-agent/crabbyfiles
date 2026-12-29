@@ -1081,9 +1081,20 @@ pub fn separated_credential_key(k: &str) -> bool {
                 "sifre",
             ];
             let head_at = |text: &str| -> bool {
-                !BENIGN_HEADS.iter().any(|h| text.starts_with(h))
+                // First-byte dispatch keeps the any-offset
+                // scan linear in practice: filler bytes
+                // that start no head/benign word skip the
+                // table entirely.
+                let Some(&first) = text.as_bytes().first() else {
+                    return false;
+                };
+                !BENIGN_HEADS
+                    .iter()
+                    .filter(|h| h.as_bytes()[0] == first)
+                    .any(|h| text.starts_with(h))
                     && HEAD_WORDS
                         .iter()
+                        .filter(|h| h.as_bytes()[0] == first)
                         .any(|h| text.strip_prefix(h).is_some_and(|rest| rest.len() >= 2))
             };
             if let Some(head) = BENIGN_HEADS.iter().find(|h| seg.starts_with(**h)) {
@@ -1097,10 +1108,15 @@ pub fn separated_credential_key(k: &str) -> bool {
                 // (filler + `password`).
                 return 2;
             }
-            // Bounded tail window: filler before the
-            // compound cannot shield it either.
-            let tail_start = seg.len().saturating_sub(48);
-            for start in tail_start..seg.len().saturating_sub(2) {
+            // Any-offset scan: filler on both sides
+            // cannot shield the compound in the middle
+            // either. Head-word table lookup per offset
+            // is linear in the label (bounded head
+            // length, no per-offset segment judgement);
+            // benign heads starting at an offset
+            // (`secretary`, `keyboard`, `author`,
+            // `tokenize` padded) stand via `head_at`.
+            for start in 0..seg.len().saturating_sub(2) {
                 if seg.is_char_boundary(start) && head_at(&seg[start..]) {
                     return 2;
                 }
@@ -1171,8 +1187,11 @@ pub fn separated_credential_key(k: &str) -> bool {
             // host label. The whole segment being a
             // unit word itself (`password` = pass+word)
             // is the exception above.
+            // A two-letter tail is not a value word
+            // (`demo` = de+mo stands; `depasse`,
+            // `magicdata` judge).
             if !whole_is_unit
-                && right.len() >= 2
+                && right.len() >= 3
                 && right.chars().all(|c| c.is_ascii_alphabetic())
                 && !segment_credential_key(&right)
             {
@@ -1226,6 +1245,16 @@ pub fn separated_credential_key(k: &str) -> bool {
         // or qualifier (`data`) stands. A bare
         // mega-label was already judged by glued
         // head/tail above.
+        // Camel-padded compound (`MagicData` + filler,
+        // `passwordData` + filler): the camel split
+        // already counted a credential/pair segment
+        // beside the padded value segment, and the
+        // mega-label early return must not discard it.
+        // A lone segment (`magic`, `data`, padded
+        // benign `secretary`/`keyboard`) still stands.
+        if segments.len() >= 2 && (cred_units >= 1 || pair_head_units >= 1) {
+            return true;
+        }
         if k.len() > 64 && k.chars().all(|c| c.is_ascii_alphabetic()) {
             return false;
         }
@@ -7675,9 +7704,36 @@ mod remy_1910_unitfiles_tests {
             format!("/bin/app app.passworddata{}:hunter2secret", "x".repeat(60)),
             format!("/bin/app magicdata{}:hunter2secret", "x".repeat(60)),
             format!("/bin/app {}magicdata:hunter2secret", "x".repeat(60)),
+            // Middle-padded and camel-padded forms.
+            format!(
+                "/bin/app {}magicdata{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "/bin/app {}passworddata{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "/bin/app app.{}magicdata{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!("/bin/app MagicData{}:hunter2secret", "x".repeat(60)),
+            format!("/bin/app passwordData{}:hunter2secret", "x".repeat(60)),
         ] {
             let out = redact_exec(&exec);
             assert!(!out.contains("hunter2secret"), "{exec} -> {out}");
+        }
+        for exec in [
+            format!("/bin/app secretary{}:banana", "x".repeat(60)),
+            format!("/bin/app keyboard{}:banana", "x".repeat(60)),
+            format!("/bin/app author{}:banana", "x".repeat(60)),
+            format!("/bin/app tokenize{}:banana", "x".repeat(60)),
+        ] {
+            let out = redact_exec(&exec);
+            assert!(out.contains("banana"), "{exec} -> {out}");
         }
         // Bracket/unicode/space separators and
         // authorization/pass/foreign-password tails --
