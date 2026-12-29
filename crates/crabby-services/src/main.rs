@@ -797,7 +797,10 @@ fn redact_secrets_prefix(text: &str, max_chars: usize) -> (String, bool) {
                 .trim_end_matches([':', '='])
                 .to_ascii_lowercase();
             // Scheme words excluded: `bearer <redacted> news`
-            // is the benign planted-marker tail, judged below.
+            // is the benign planted-marker tail, judged below,
+            // and `Authorization: Bearer ...` keeps its scheme
+            // word. A dotted/slashed token is a host or path,
+            // not a spaced key, unless flag-shaped.
             if (crabby_services::unitfiles::SLASH_SECRET_KEYS.contains(&key.as_str())
                 && !matches!(key.as_str(), "bearer" | "basic" | "digest"))
                 || matches!(
@@ -805,6 +808,12 @@ fn redact_secrets_prefix(text: &str, max_chars: usize) -> (String, bool) {
                     "session_id" | "master_key" | "signing-key" | "masterkey"
                 )
                 || crabby_services::unitfiles::glued_secret_key(&key)
+                || (crabby_services::unitfiles::segment_credential_key(&key)
+                    && !matches!(
+                        key.as_str(),
+                        "authorization" | "bearer" | "basic" | "digest"
+                    )
+                    && (!key.contains(['.', '/', '\\']) || tok.starts_with('-')))
             {
                 redact_next = true;
             }
@@ -975,27 +984,37 @@ fn contains_secret(text: &str) -> bool {
             from = pos + word.len();
         }
     }
-    // Glued compounds (`mysid:hunter2`, `mypw=hunter2`,
-    // `mysid/hunter2`): an alphanumeric segment the shared
-    // glued rule calls a credential key, a `:`/`=`/`/`
-    // separator, and an alphanumeric value is secret-shaped
-    // even though no denylisted word sits at a word
-    // boundary. The slash form was asymmetric with the
-    // pinned exact `backupcode/hunter2` above.
+    // Glued / segment compounds (`mysid:hunter2`,
+    // `mypw=hunter2`, `mysid/hunter2`,
+    // `aws_access_key_id=hunter2`, `seed_phrase=hunter2`):
+    // a key run the shared glued or segment judgement
+    // calls credential, a `:`/`=`/`/` separator, and an
+    // alphanumeric value is secret-shaped even though no
+    // denylisted word sits at a word boundary. The slash
+    // form was asymmetric with the pinned exact
+    // `backupcode/hunter2` above.
     {
         let bytes = decoded.as_bytes();
         let mut i = 0usize;
         while i < bytes.len() {
             if bytes[i].is_ascii_alphanumeric() {
                 let start = i;
-                while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'-' | b'.'))
+                {
                     i += 1;
                 }
                 let mut j = i;
                 while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
                     j += 1;
                 }
-                if crabby_services::unitfiles::glued_secret_key(&decoded[start..i])
+                // A dotted run is a host/unit identity
+                // (`api.example.com/v1`, `code.service:8080`),
+                // not a segment key, unless an `=` makes it
+                // an assignment (`auth.token=hunter2`).
+                if (crabby_services::unitfiles::glued_secret_key(&decoded[start..i])
+                    || (crabby_services::unitfiles::segment_credential_key(&decoded[start..i])
+                        && (!decoded[start..i].contains('.') || bytes.get(j) == Some(&b'='))))
                     && j < bytes.len()
                     && matches!(bytes[j], b':' | b'=' | b'/' | b'\\')
                     && decoded[j + 1..]
@@ -6378,6 +6397,29 @@ mod remy_1910_main_tests {
             "theme%252Fdark",
             "example.com:8080",
             "code.service",
+        ] {
+            assert!(!contains_secret(input), "benign contains {input:?}");
+        }
+    }
+
+    #[test]
+    fn remy_2549_contains_secret_segment_keys() {
+        // The persist/confirm gate judges the same segment
+        // keys the redactor repairs; dotted identities and
+        // benign neighbours stand.
+        for input in [
+            "aws_access_key_id=hunter2secret",
+            "seed_phrase=hunter2secret",
+            "cert=hunter2secret",
+            "auth.token=hunter2secret",
+        ] {
+            assert!(contains_secret(input), "contains {input:?}");
+        }
+        for input in [
+            "https://api.example.com/v1",
+            "code.service",
+            "monkey=banana",
+            "author=alice",
         ] {
             assert!(!contains_secret(input), "benign contains {input:?}");
         }

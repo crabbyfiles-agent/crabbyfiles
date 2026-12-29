@@ -1165,6 +1165,10 @@ pub fn parse_sc_query(text: &str) -> Vec<Service> {
     let mut seen_state = false;
     let mut current_folded: Option<String> = None;
     let mut poisoned: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Identities a refused block laundered into: a clean
+    // block arriving after its laundered duplicate is the
+    // same contradictory evidence, in either order.
+    let mut laundered: std::collections::HashSet<String> = std::collections::HashSet::new();
     // sc.exe is CRLF (lines() is right there) but indents with
     // ASCII spaces only: Unicode trim repaired NBSP indent.
     for line in text.lines().take(32768) {
@@ -1184,7 +1188,7 @@ pub fn parse_sc_query(text: &str) -> Vec<Service> {
                 // `SPOOLER` are one service, so a case-variant
                 // duplicate poisons like an exact duplicate.
                 let folded = raw_name.to_ascii_lowercase();
-                if !seen.insert(folded.clone()) {
+                if !seen.insert(folded.clone()) || laundered.contains(&folded) {
                     poisoned.insert(folded.clone());
                 }
                 current_folded = Some(folded.clone());
@@ -1197,11 +1201,16 @@ pub fn parse_sc_query(text: &str) -> Vec<Service> {
                 // accepted service is still contradictory
                 // evidence for that identity, so it poisons it
                 // rather than leaving the clean block standing.
-                let candidate = bundle::sanitize_text(raw_name, 255);
-                if validate_for_backend(Backend::WindowsScm, &candidate).is_ok()
-                    && seen.contains(&candidate.to_ascii_lowercase())
-                {
-                    poisoned.insert(candidate.to_ascii_lowercase());
+                // Full-scan candidate: padding past the display
+                // raw-scan budget must not hide the identity
+                // the name launders into.
+                let candidate = bundle::sanitize_text_full_scan(raw_name, 255);
+                if validate_for_backend(Backend::WindowsScm, &candidate).is_ok() {
+                    let folded = candidate.to_ascii_lowercase();
+                    if seen.contains(&folded) {
+                        poisoned.insert(folded.clone());
+                    }
+                    laundered.insert(folded);
                 }
                 current_folded = None;
                 current_live = false;
@@ -5736,6 +5745,27 @@ mod resume3_guard_tests {
             "SERVICE_NAME: Spooler\nDISPLAY_NAME: Print Spooler\nSTATE : 4 RUNNING\n",
         );
         assert_eq!(svcs[0].name, "Print Spooler");
+    }
+
+    #[test]
+    fn remy_2549_scm_padded_duplicate_past_scan_budget_poisons() {
+        // Padding past sanitize_text's raw-scan budget
+        // (255*8+65536) must not launder a duplicate past
+        // the poison check, in either order.
+        let pad = "\u{200b}".repeat(70_000);
+        let clean = "SERVICE_NAME: Spooler\nSTATE : 4 RUNNING\n";
+        let padded = format!("SERVICE_NAME: {pad}Spooler\nSTATE : 1 STOPPED\n");
+        assert!(parse_sc_query(&format!("{clean}{padded}")).is_empty());
+        assert!(parse_sc_query(&format!("{padded}{clean}")).is_empty());
+        // An unrelated padded identity does not poison a
+        // clean service: the judgement stays precise.
+        let other = format!("SERVICE_NAME: {pad}OtherSvc\nSTATE : 1 STOPPED\n");
+        let svcs = parse_sc_query(&format!("{clean}{other}"));
+        assert_eq!(svcs.len(), 1);
+        assert_eq!(svcs[0].id, "Spooler");
+        let svcs = parse_sc_query(&format!("{other}{clean}"));
+        assert_eq!(svcs.len(), 1);
+        assert_eq!(svcs[0].id, "Spooler");
     }
 
     #[test]

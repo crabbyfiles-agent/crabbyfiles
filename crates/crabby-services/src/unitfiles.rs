@@ -437,6 +437,284 @@ pub fn glued_secret_key(k: &str) -> bool {
         })
 }
 
+/// Generative credential judgement for an assignment key,
+/// by segment rather than whole-key table: split on
+/// separators and camelCase humps, judge numbered/plural
+/// forms as their base, and call the key credential when
+/// any segment is (or ends in) a credential word --
+/// `aws_access_key_id`, `db_pass`, `code_verifier`,
+/// `seed_phrase`, `dbPass`, `meinpasswort`. A finite
+/// whole-key list leaked every neighbour it had not
+/// enumerated when a following credential phrase fused
+/// into the key phrase and stranded the first value.
+/// Benign neighbours stand: `monkey`/`donkey` are not
+/// `key`, `author` is not `auth`, `keyboard` is not a
+/// key store. Fail-closed cost: a credential segment in
+/// an ordinary compound (`status_code=`, `api_url=`)
+/// redacts its value too. Shared by the exec redactor's
+/// fusion repair and `contains_secret`, so the gates
+/// cannot wave through what display redacts.
+pub fn segment_credential_key(k: &str) -> bool {
+    const SEGMENTS: &[&str] = &[
+        "password",
+        "passwd",
+        "passphrase",
+        "passcode",
+        "pass",
+        "pwd",
+        "pw",
+        "psk",
+        "token",
+        "secret",
+        "credential",
+        "credentials",
+        "auth",
+        "authorization",
+        "cookie",
+        "session",
+        "api",
+        "apikey",
+        "key",
+        "privatekey",
+        "secretkey",
+        "accesskey",
+        "sessionid",
+        "sessionkey",
+        "authkey",
+        "signingkey",
+        "encryptionkey",
+        "masterkey",
+        "sshkey",
+        "passwordhash",
+        "pin",
+        "pincode",
+        "otp",
+        "totp",
+        "mfa",
+        "2fa",
+        "cert",
+        "certificate",
+        "jwt",
+        "sid",
+        "csrf",
+        "xsrf",
+        "nonce",
+        "cnonce",
+        "opaque",
+        "signature",
+        "sig",
+        "code",
+        "seed",
+        "mnemonic",
+        "verifier",
+        "seedphrase",
+        "mnemonicphrase",
+        "magiclink",
+        "signedurl",
+        "signedlink",
+        "backupcode",
+        "recoverycode",
+        "securitycode",
+        "authcode",
+        "verificationcode",
+        "onetimecode",
+        "connectsid",
+        "phpsessid",
+        "jsessionid",
+        // Password in other languages, as whole segments:
+        // a key named for a password is a password key
+        // whatever language named it.
+        "passwort",
+        "wachtwoord",
+        "motdepasse",
+        "clave",
+        "senha",
+        "heslo",
+        "parol",
+        "parola",
+        "contrasena",
+        "lozinka",
+        "jelszo",
+        "salasana",
+        "losenord",
+        "passord",
+        "adgangskode",
+    ];
+    const SUFFIXES: &[&str] = &[
+        "password",
+        "passphrase",
+        "passcode",
+        "credential",
+        "credentials",
+        "signature",
+        "session",
+        "secret",
+        "token",
+        "cookie",
+        "authorization",
+        "nonce",
+        "opaque",
+        "csrf",
+        "xsrf",
+        "totp",
+        "auth",
+        "cert",
+        "code",
+        "pass",
+        "seed",
+        "mnemonic",
+        "apikey",
+        "privatekey",
+        "magiclink",
+        "signedurl",
+        "passwort",
+        "wachtwoord",
+        "motdepasse",
+        "sid",
+        "jwt",
+        "mfa",
+        "key",
+    ];
+    const BENIGN: &[&str] = &[
+        "monkey", "donkey", "turkey", "hockey", "jockey", "lowkey", "highkey", "turnkey", "hotkey",
+        "keyboard", "keynote", "author",
+    ];
+    let dec = decode_percent_rounds(k, 2);
+    // Fold Latin accents so an accented password key
+    // (`contraseña`, `lösenord`) judges as its segment
+    // word instead of splitting at the accent.
+    let dec: String = dec
+        .trim_start_matches('-')
+        .chars()
+        .map(|c| match c {
+            'à'..='å' | 'À'..='Å' => 'a',
+            'è'..='ë' | 'È'..='Ë' => 'e',
+            'ì'..='ï' | 'Ì'..='Ï' => 'i',
+            'ò'..='ö' | 'ø' | 'Ò'..='Ö' | 'Ø' => 'o',
+            'ù'..='ü' | 'Ù'..='Ü' => 'u',
+            'ý' | 'ÿ' | 'Ý' => 'y',
+            'ñ' | 'Ñ' => 'n',
+            'ç' | 'Ç' => 'c',
+            'ß' => 's',
+            c => c,
+        })
+        .collect();
+    let dec = dec.as_str();
+    // Segments: separator split, then camelCase humps
+    // (`dbPass` -> db/pass, `APIKey` -> api/key).
+    let mut segments: Vec<String> = Vec::new();
+    for piece in dec.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if piece.is_empty() {
+            continue;
+        }
+        let chars: Vec<char> = piece.chars().collect();
+        let mut start = 0usize;
+        for i in 1..chars.len() {
+            let (prev, cur) = (chars[i - 1], chars[i]);
+            let hump = cur.is_ascii_uppercase()
+                && (prev.is_ascii_lowercase()
+                    || prev.is_ascii_digit()
+                    || (prev.is_ascii_uppercase()
+                        && chars.get(i + 1).is_some_and(|n| n.is_ascii_lowercase())));
+            if hump {
+                segments.push(
+                    chars[start..i]
+                        .iter()
+                        .collect::<String>()
+                        .to_ascii_lowercase(),
+                );
+                start = i;
+            }
+        }
+        segments.push(
+            chars[start..]
+                .iter()
+                .collect::<String>()
+                .to_ascii_lowercase(),
+        );
+    }
+    // Numbered/plural base forms of a segment (`keys2` ->
+    // keys -> key, `passwords` -> password); the segment
+    // itself is always judged first (`pass` stays `pass`).
+    let bases = |seg: &str| -> Vec<String> {
+        let mut out = vec![seg.to_string()];
+        let mut cur = seg.to_string();
+        loop {
+            let trimmed = cur.trim_end_matches(|c: char| c.is_ascii_digit());
+            let next = if trimmed.len() < cur.len() {
+                trimmed.to_string()
+            } else if cur.len() > 3 && cur.ends_with('s') {
+                cur[..cur.len() - 1].to_string()
+            } else {
+                break;
+            };
+            if next.is_empty() || out.contains(&next) {
+                break;
+            }
+            out.push(next.clone());
+            cur = next;
+        }
+        out
+    };
+    let segment_cred = |seg: &str| -> bool {
+        if BENIGN.contains(&seg) {
+            return false;
+        }
+        bases(seg).iter().any(|base| {
+            SEGMENTS.contains(&base.as_str())
+                || SUFFIXES
+                    .iter()
+                    .any(|w| base.len() > w.len() && base.ends_with(w))
+                // Credential word + qualifier compound
+                // (`passwordhash`, `seedphrase`,
+                // `keystore`, `certfile`); a different
+                // word sharing the prefix (`secretary`,
+                // `keyboard`) stands.
+                || [
+                    ("password", &["hash", "digest", "salt", "value"][..]),
+                    ("token", &["value", "id"][..]),
+                    ("secret", &["value", "id", "key"][..]),
+                    ("seed", &["phrase"][..]),
+                    ("mnemonic", &["phrase"][..]),
+                    ("key", &["store", "file", "path", "pair", "material"][..]),
+                    ("cert", &["file", "path", "pem", "key"][..]),
+                    ("trust", &["store"][..]),
+                ]
+                .iter()
+                .any(|(word, quals)| {
+                    base.strip_prefix(word)
+                        .is_some_and(|rest| quals.contains(&rest))
+                })
+        })
+    };
+    if segments.iter().any(|seg| segment_cred(seg)) {
+        return true;
+    }
+    // Pair compounds whose halves are benign alone
+    // (`magic_link`, `signed_url`): a link that logs you
+    // in, or carries its own signature, is a credential.
+    segments.windows(2).any(|pair| {
+        matches!(
+            (pair[0].as_str(), pair[1].as_str()),
+            ("magic", "link" | "url")
+                | ("signed", "url" | "link")
+                | ("presigned", "url" | "link")
+                | ("login", "link" | "url")
+                | ("signin", "link" | "url")
+                | ("passwordless", "link" | "url")
+                | ("reset", "link" | "url")
+                | ("seed", "phrase")
+                | ("mnemonic", "phrase")
+                | ("recovery", "phrase" | "key")
+                | ("backup", "key" | "phrase")
+                | ("database", "url")
+                | ("redis", "url")
+                | ("connection", "string")
+                | ("de", "passe")
+        )
+    })
+}
+
 /// Exact credential keys judged on slash / backslash /
 /// percent separators (`api/hunter2`, `mysid%3Ahunter2`),
 /// where the foundation has no key grammar. One list for
@@ -768,15 +1046,19 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
         })
     };
     // Exact / compound credential key for an in-token `=`
-    // assignment, judged on the normalised key (separators
-    // stripped, percent-decoded): `api_key`, `x-api-key`,
-    // `db_password`, `response`, `nonce`. Deliberately not
-    // `secret_word`: its substring rule would eat benign
-    // neighbours (`author=alice` contains `auth`), and not
-    // identity prose keys (`username=` stands outside a
-    // Digest exchange; the supplement judges it there).
-    // Numbered/plural forms judge as their base key.
+    // assignment: generative segment judgement
+    // (`segment_credential_key`) plus the exact whole keys
+    // below (`response`, `user`, `private` -- credential
+    // only as whole keys, benign as segments). Deliberately
+    // not `secret_word`: its substring rule would eat
+    // benign neighbours (`author=alice` contains `auth`),
+    // and not identity prose keys (`username=` stands
+    // outside a Digest exchange; the supplement judges it
+    // there). Numbered/plural forms judge as base keys.
     let exact_secret_key = |k: &str| -> bool {
+        if segment_credential_key(k) {
+            return true;
+        }
         let dec = decode_percent_rounds(k, 2);
         let norm: String = dec
             .chars()
@@ -6214,6 +6496,91 @@ mod remy_1910_unitfiles_tests {
         let big = format!("/bin/x {}", "a%3D".repeat(4000));
         let out = redact_exec_capped(&big, 20000);
         assert!(out.chars().count() <= 20000);
+    }
+
+    #[test]
+    fn remy_2549_exact_key_fusion_segment_judgement() {
+        // A following credential phrase must not strand the
+        // first value, whatever credential segment its key
+        // carries -- segment judgement, not a whole-key list.
+        for key in [
+            "cert",
+            "api",
+            "aws_access_key_id",
+            "apikey_id",
+            "credential_id",
+            "refresh_token_id",
+            "access_token_id",
+            "db_pass",
+            "truststore_pass",
+            "keystore_pass",
+            "code_verifier",
+            "otp_code",
+            "mfa_code",
+            "secret_code",
+            "access_code",
+            "seed",
+            "mnemonic",
+            "magic_link",
+            "signed_url",
+            "passwort",
+            "motdepasse",
+            "clave",
+            "senha",
+            "wachtwoord",
+            "heslo",
+            "parol",
+            // Numbered / plural / camel / glued forms of the
+            // same segment judgement.
+            "cert2",
+            "api_keys",
+            "seed_phrase",
+            "mnemonic_phrase",
+            "dbPass",
+            "awsAccessKeyId",
+            "magiclink",
+            "signedurl",
+            "meinpasswort",
+            "passwords",
+            "login_link",
+            "presigned_url",
+            "database_url",
+            "connection_string",
+            "passkey",
+            "contraseña",
+        ] {
+            for exec in [
+                format!("/bin/app --{key}=hunter2secret --private_key=bar123secret"),
+                format!("/bin/app {key}=hunter2secret nonce=bar123secret"),
+            ] {
+                let out = redact_exec(&exec);
+                assert!(!out.contains("hunter2secret"), "{exec} -> {out}");
+                assert!(!out.contains("bar123secret"), "{exec} -> {out}");
+            }
+        }
+        // Benign neighbours stand even beside a credential.
+        for exec in [
+            "/bin/app monkey=banana --private_key=bar123secret",
+            "/bin/app author=alice --private_key=bar123secret",
+        ] {
+            let out = redact_exec(exec);
+            assert!(
+                out.contains("banana") || out.contains("alice"),
+                "{exec} -> {out}"
+            );
+            assert!(!out.contains("bar123secret"), "{exec} -> {out}");
+        }
+        // Fail-closed cost pinned as intended: these exact
+        // credential segments redact ordinary values too.
+        for exec in [
+            "/bin/app --code=200",
+            "/bin/app --user=alice",
+            "/bin/app --key=theme/dark",
+            "/bin/app --private=true",
+        ] {
+            let out = redact_exec(exec);
+            assert!(out.contains("[redacted]"), "{exec} -> {out}");
+        }
     }
 
     #[test]

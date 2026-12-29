@@ -1149,11 +1149,47 @@ fn secret_assignment_ranges(field: &str) -> Vec<(usize, usize)> {
             }
             let mut j = i + key.len();
             // Key suffixes: `token_value`, `secret-key`,
-            // `passwordHash`. A lowercase/digit continuation is a
-            // different word (`tokens`, `secretary`), not a key.
+            // `passwordHash`. Numbered/plural forms judge as
+            // their base key (`password2`, `tokens`,
+            // `tokens2`), matching the services judgement.
+            // A lowercase continuation is a different word
+            // (`secretary`, `tokenize`), not a key.
             match bytes.get(j) {
                 Some(b'_' | b'-') | Some(b'A'..=b'Z') => {
                     j = run_end_of(&mut run_end, j);
+                }
+                Some(b) if b.is_ascii_digit() || *b == b's' => {
+                    // Consume the numbered/plural suffix
+                    // (`2`, `s`, `s2`, `2s`); what follows
+                    // must still end the key -- a separator,
+                    // quote, space, `_`/`-` qualifier run, or
+                    // camelCase qualifier -- or it is a
+                    // different word (`token2fa` aside, a
+                    // lowercase tail stands).
+                    let mut k = j;
+                    let mut saw_digit = false;
+                    let mut saw_plural = false;
+                    while let Some(&c) = bytes.get(k) {
+                        if c.is_ascii_digit() {
+                            saw_digit = true;
+                            k += 1;
+                        } else if c == b's' && !saw_plural {
+                            saw_plural = true;
+                            k += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if !saw_digit && !saw_plural {
+                        continue;
+                    }
+                    match bytes.get(k) {
+                        Some(b'_' | b'-') | Some(b'A'..=b'Z') => {
+                            j = run_end_of(&mut run_end, k);
+                        }
+                        Some(b) if b.is_ascii_alphanumeric() => continue,
+                        _ => j = k,
+                    }
                 }
                 Some(b) if b.is_ascii_alphanumeric() => continue,
                 _ => {}
@@ -2792,6 +2828,35 @@ mod devmgr0707_tests {
         assert!(r.contains_full_needle("hub SECRET-123456 here"));
         assert!(!r.contains_full_needle("hub SECRET12 here"));
         assert!(!r.contains_full_needle("Serial Number"));
+    }
+
+    #[test]
+    fn remy_2549_numbered_credential_keys_mask() {
+        // Numbered / plural forms judge as their base key,
+        // matching the services judgement in this bundle.
+        for field in [
+            "password2=bar123secret",
+            "token2=bar123secret",
+            "api_key2=bar123secret",
+            "note, password2=bar123secret",
+            "password2 = bar123secret",
+            "passwords=bar123secret",
+            "tokens2=bar123secret",
+            "pin2=bar123secret",
+        ] {
+            let out = redact_secret_shapes(field);
+            assert!(!out.contains("bar123secret"), "{field} -> {out}");
+        }
+        // Benign neighbours whose continuation is a
+        // different word stand.
+        for field in [
+            "secretary=banana",
+            "tokenize=banana",
+            "passwordless=banana",
+            "pinboard=banana",
+        ] {
+            assert_eq!(redact_secret_shapes(field), field);
+        }
     }
 
     #[test]

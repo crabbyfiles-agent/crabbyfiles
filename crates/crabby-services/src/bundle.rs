@@ -270,6 +270,19 @@ pub(crate) fn sanitize_text(s: &str, cap: usize) -> String {
         .collect()
 }
 
+/// Same cleaning with no raw-scan budget, for identity
+/// judgement only: a duplicate candidate padded past the
+/// display budget must still be recognised as the identity
+/// it launders into, or the budget silently un-poisons a
+/// contradictory listing. The scan is linear in a line
+/// already held in memory; display sinks keep the budget.
+pub(crate) fn sanitize_text_full_scan(s: &str, cap: usize) -> String {
+    s.chars()
+        .filter(|c| !c.is_control() && !is_format_char(*c))
+        .take(cap)
+        .collect()
+}
+
 /// Extra chars scanned past a display cap before redacting.
 /// Capping first leaked the prefix of any secret whose
 /// recognisable shape completed past the cap (a JWT cut before
