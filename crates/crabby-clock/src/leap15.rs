@@ -101,12 +101,7 @@ fn compensated_sum15(terms: impl Iterator<Item = f64>) -> f64 {
 }
 
 fn norm360_15(deg: f64) -> f64 {
-    let d = deg % 360.0;
-    if d < 0.0 {
-        d + 360.0
-    } else {
-        d
-    }
+    foundation::checksum::norm360(deg)
 }
 
 fn norm180_15(deg: f64) -> f64 {
