@@ -49,8 +49,7 @@ pub(crate) fn begin_card(p: &mut Painter, r: Rect, radius: f32, fill: Color, gla
 /// Finish a card begun with [`begin_card`]: pop the clip and
 /// stroke the hairline border over the contents' edge.
 pub(crate) fn end_card(p: &mut Painter, r: Rect, radius: f32, border: Color) {
-    p.pop_clip();
-    p.border(r, radius, 1.0, border);
+    crabby_suite_ui::chrome::end_card(p, r, radius, border)
 }
 
 /// Floating dialog surface: shadow, opaque fill, clipped
