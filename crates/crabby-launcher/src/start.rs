@@ -404,15 +404,24 @@ pub fn recommended(
     }
     let limit = limit.min(256);
     let mut out: Vec<RecommendedItem> = Vec::new();
+    // Index once: per-usage-row linear pin/app scans were
+    // quadratic in a forged registry (usage x pinned/apps).
+    let by_id = reg.by_id_index();
+    let pinned: std::collections::HashSet<&str> = reg.pinned.iter().map(String::as_str).collect();
     for (id, usage) in &reg.usage {
         if usage.last_launched_unix <= 0 || usage.launches == 0 {
             continue;
         }
-        if hide_pinned && reg.is_pinned(id) {
+        if hide_pinned && pinned.contains(id.as_str()) {
             continue;
         }
-        let Some(app) = reg.get(id) else { continue };
-        if app.name.trim().is_empty()
+        let Some(app) = by_id.get(id.as_str()).copied() else {
+            continue;
+        };
+        // Entry names are capped at registration; a forged
+        // overlong name is skipped without scanning it whole.
+        if app.name.len() > 1024
+            || app.name.trim().is_empty()
             || app
                 .name
                 .chars()
@@ -496,11 +505,15 @@ pub fn recommended(
 pub fn letter_index(names: &[&str]) -> Vec<(char, usize)> {
     let mut out: Vec<(char, usize)> = Vec::new();
     let mut seen: std::collections::HashSet<char> = std::collections::HashSet::new();
-    for (i, name) in names.iter().enumerate() {
+    // Bounded scan: the registry caps apps well below this;
+    // a forged name list (or megabyte of leading spaces in
+    // one name) cannot stall the jump rail. An initial past
+    // the bounded leading-whitespace scan groups under '#'.
+    for (i, name) in names.iter().take(8192).enumerate() {
         let key = name
-            .trim_start()
             .chars()
-            .next()
+            .take(65)
+            .find(|c| !c.is_whitespace())
             // A format-spoof initial groups under '#', never
             // under the letter it pretends to start with.
             .filter(|c| c.is_alphabetic() && !crate::is_format_spoof(*c))
@@ -1017,5 +1030,38 @@ mod depth_tests {
         assert_eq!(focus.move_left(), 4);
         focus.index = 999;
         assert_eq!(focus.move_up(), 2);
+    }
+}
+
+#[cfg(test)]
+mod lane3_1511_tests {
+    use super::*;
+    use crate::registry::Usage;
+
+    #[test]
+    fn recommended_and_letter_index_bounds() {
+        let mut reg = Registry::with_suite();
+        let id = reg.apps[0].id.clone();
+        reg.pinned = vec![id.clone()];
+        reg.usage.insert(
+            id.clone(),
+            Usage {
+                launches: 3,
+                last_launched_unix: 1_000,
+            },
+        );
+        // Pinned hidden via the indexed set; shown otherwise.
+        assert!(recommended(&reg, &[], 10_000, 10, true).is_empty());
+        assert_eq!(recommended(&reg, &[], 10_000, 10, false).len(), 1);
+        // Forged overlong app name is skipped, not scanned.
+        reg.apps[0].name = "x".repeat(1_000_000);
+        assert!(recommended(&reg, &[], 10_000, 10, false).is_empty());
+        // Letter index: bounded leading-whitespace scan.
+        let padded = " ".repeat(100_000) + "Alpha";
+        assert_eq!(
+            letter_index(&[padded.as_str(), "Beta"]),
+            vec![('#', 0), ('B', 1)]
+        );
+        assert_eq!(letter_index(&["  Alpha"]), vec![('A', 0)]);
     }
 }

@@ -670,7 +670,7 @@ impl Registry {
 
     /// First-entry-per-id index for bulk lookups; resolution
     /// matches [`Registry::get`] exactly (first match wins).
-    fn by_id_index(&self) -> std::collections::HashMap<&str, &AppEntry> {
+    pub(crate) fn by_id_index(&self) -> std::collections::HashMap<&str, &AppEntry> {
         let mut by_id = std::collections::HashMap::with_capacity(self.apps.len());
         for a in &self.apps {
             by_id.entry(a.id.as_str()).or_insert(a);

@@ -477,10 +477,19 @@ impl FocusRing {
         if labels.is_empty() || prefix.is_empty() {
             return None;
         }
+        // Bounded prefix scan; an overlong prefix matches
+        // nothing rather than a truncated spelling. A label
+        // past the display cap is skipped, not folded whole
+        // on every keystroke.
+        if prefix.chars().take(65).count() > 64 {
+            return None;
+        }
         let needle = prefix.to_lowercase();
         for step in 1..=labels.len() {
-            let i = (self.index + step) % labels.len();
-            if labels[i].to_lowercase().starts_with(&needle) {
+            // `index` is pub state: reduce it before adding
+            // so a forged usize::MAX cannot overflow.
+            let i = (self.index % labels.len() + step) % labels.len();
+            if labels[i].len() <= 2048 && labels[i].to_lowercase().starts_with(&needle) {
                 self.len = labels.len();
                 self.index = i;
                 return Some(i);
@@ -4616,5 +4625,22 @@ mod chief1011_tests {
         let mut h = LaunchHistory::new();
         assert_eq!(h.prune(&refs), 0);
         assert_eq!(h.len(), 0);
+    }
+}
+
+#[cfg(test)]
+mod lane3_1511_tests {
+    use super::*;
+
+    #[test]
+    fn typeahead_forged_index_and_bounds() {
+        let labels = ["Files", "Mail", "Media"];
+        let mut r = FocusRing::new(3, 1);
+        r.index = usize::MAX;
+        assert!(r.typeahead(&labels, "m").is_some());
+        assert_eq!(r.typeahead(&labels, &"m".repeat(1_000_000)), None);
+        let huge = "M".to_string() + &"x".repeat(100_000);
+        let labels2: Vec<&str> = vec![huge.as_str()];
+        assert_eq!(r.typeahead(&labels2, "m"), None);
     }
 }

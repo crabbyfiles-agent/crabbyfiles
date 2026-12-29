@@ -210,6 +210,12 @@ pub fn parse_desktop(text: &str) -> Option<DesktopApp> {
 /// Strip freedesktop field codes (%f %F %u %U %i %c %k ...) from Exec
 /// and split into argv (simple quote handling).
 pub fn exec_argv(exec: &str) -> Vec<String> {
+    // A forged Exec line past the .desktop field cap is
+    // refused whole: truncating it could launch a different
+    // program/argv than the entry declares.
+    if exec.len() > 8192 {
+        return Vec::new();
+    }
     let mut argv = Vec::new();
     let mut cur = String::new();
     let mut chars = exec.chars().peekable();
@@ -295,16 +301,22 @@ pub fn discover_apps_in(dirs: &[PathBuf]) -> Vec<DesktopApp> {
 }
 
 pub fn filter_apps<'a>(apps: &'a [DesktopApp], query: &str) -> Vec<&'a DesktopApp> {
+    // Bounded query scan (an overlong query matches nothing,
+    // never a truncated prefix), bounded app scan, and a
+    // field past the .desktop field cap is not folded whole
+    // per keystroke: forged megabyte fields cannot amplify
+    // one search into repeated megabyte lowercasings.
+    if query.chars().take(257).count() > 256 {
+        return Vec::new();
+    }
     let q = query.trim().to_lowercase();
+    let apps = &apps[..apps.len().min(8192)];
     if q.is_empty() {
         return apps.iter().collect();
     }
+    let hit = |field: &str| field.len() <= 8192 && field.to_lowercase().contains(&q);
     apps.iter()
-        .filter(|a| {
-            a.name.to_lowercase().contains(&q)
-                || a.comment.to_lowercase().contains(&q)
-                || a.categories.to_lowercase().contains(&q)
-        })
+        .filter(|a| hit(&a.name) || hit(&a.comment) || hit(&a.categories))
         .collect()
 }
 
@@ -2331,5 +2343,23 @@ mod proof23_tests {
         c2.upsert(old);
         c2.expire(i64::MAX, 60);
         assert!(c2.get(9).is_none(), "expire wrapped and kept ancient row");
+    }
+}
+
+#[cfg(test)]
+mod lane3_1511_tests {
+    use super::*;
+
+    #[test]
+    fn filter_and_exec_bounds() {
+        let app = parse_desktop(
+            "[Desktop Entry]\nType=Application\nName=Files\nExec=files\nComment=Browse\n",
+        )
+        .unwrap();
+        let apps = vec![app];
+        assert_eq!(filter_apps(&apps, "file").len(), 1);
+        assert!(filter_apps(&apps, &"x".repeat(1_000_000)).is_empty());
+        assert!(exec_argv(&"x".repeat(8193)).is_empty());
+        assert_eq!(exec_argv("files %U"), vec!["files".to_string()]);
     }
 }

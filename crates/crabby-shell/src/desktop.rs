@@ -234,7 +234,11 @@ pub fn scan_desktop(dir: &Path, mode: SortMode) -> Vec<DesktopEntry> {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    for e in rd.flatten() {
+    // Bounded scan: metadata is read per entry, so a planted
+    // hundred-thousand-file Desktop cannot stall the shell
+    // refresh indefinitely; the top-120 heap still applies
+    // to everything scanned.
+    for e in rd.take(65_536).flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') {
             continue;
@@ -353,7 +357,12 @@ pub fn desktop_dir() -> PathBuf {
 /// First free name for a new item: `New folder`, `New folder 2`, …
 /// (with `ext` appended after the number for files).
 pub fn unique_new_name(existing: &[String], base: &str, ext: &str) -> String {
-    let taken = |n: &str| existing.iter().any(|e| e.eq_ignore_ascii_case(n));
+    // Index once: rescanning `existing` per candidate was
+    // quadratic when many numbered names were taken. The
+    // fold is ASCII-only, matching eq_ignore_ascii_case.
+    let taken_set: std::collections::HashSet<String> =
+        existing.iter().map(|e| e.to_ascii_lowercase()).collect();
+    let taken = |n: &str| taken_set.contains(&n.to_ascii_lowercase());
     let first = format!("{base}{ext}");
     if !taken(&first) {
         return first;
@@ -802,7 +811,7 @@ pub fn battery_label(capacity: Option<u8>, status: &str) -> Option<String> {
 
 pub fn read_battery() -> Option<(u8, String)> {
     let rd = std::fs::read_dir("/sys/class/power_supply").ok()?;
-    for e in rd.flatten() {
+    for e in rd.take(4096).flatten() {
         let kind = crate::read_text_capped(&e.path().join("type"), 4 * 1024).unwrap_or_default();
         if kind.trim() != "Battery" {
             continue;
@@ -811,7 +820,8 @@ pub fn read_battery() -> Option<(u8, String)> {
             .trim()
             .parse()
             .ok()?;
-        let status = crate::read_text_capped(&e.path().join("status"), 4 * 1024).unwrap_or_default();
+        let status =
+            crate::read_text_capped(&e.path().join("status"), 4 * 1024).unwrap_or_default();
         return Some((cap.min(100), status.trim().to_string()));
     }
     None
@@ -1147,6 +1157,23 @@ mod proof12_tests {
         assert_eq!(
             battery_label(Some(100), "Full").as_deref(),
             Some("100% full")
+        );
+    }
+}
+
+#[cfg(test)]
+mod lane3_1511_tests {
+    use super::*;
+
+    #[test]
+    fn unique_new_name_many_taken_case_insensitive() {
+        let mut existing: Vec<String> = vec!["new folder".into()];
+        for i in 2..5000 {
+            existing.push(format!("NEW FOLDER {i}"));
+        }
+        assert_eq!(
+            unique_new_name(&existing, "New folder", ""),
+            "New folder 5000"
         );
     }
 }
