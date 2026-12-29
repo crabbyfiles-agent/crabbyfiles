@@ -6,6 +6,32 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Browser: modern-site matrix + subresource time budget
+
+AI-assisted. No new dependencies.
+
+- Live modern-site matrix measured and documented in
+  `docs/BROWSER_MODERN_SITES.md` (example.com, Wikipedia,
+  Hacker News readable; GitHub slow with broken layout;
+  YouTube skeleton only). `live_sites` probes now include
+  example.com.
+- Per-navigation total subresource budget (25 s default,
+  `CRABBY_BROWSER_SUBRESOURCE_BUDGET_MS`, 0 = unlimited):
+  external CSS/@import, webfonts (every source), scripts
+  (classic/module imports/dynamic/Boa), JS fetch/XHR,
+  worker scripts and images fail by name past the budget
+  instead of stalling first paint for minutes on serial
+  fetches; in-flight socket timeouts refresh to the
+  remaining budget before every read/write (plain, TLS,
+  proxy CONNECT), bounding drip-then-stall peers to the
+  deadline. DNS is gated before resolving but the
+  resolver call cannot be capped, and post-load JS
+  fetches (timers/handlers) are outside this load-phase
+  budget. The deadline starts after the main
+  document fetch+parse, and inline scripts past the budget
+  are skipped too (script CPU stalls paint like fetches).
+
+
 ### Browser: snapshot form-secret filter and header bounds
 
 AI-assisted. No new dependencies.
