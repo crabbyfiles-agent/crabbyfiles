@@ -1164,8 +1164,10 @@ fn secret_assignment_ranges(field: &str) -> Vec<(usize, usize)> {
                     // must still end the key -- a separator,
                     // quote, space, `_`/`-` qualifier run, or
                     // camelCase qualifier -- or it is a
-                    // different word (`token2fa` aside, a
-                    // lowercase tail stands).
+                    // different word. A digit+qualifier tail
+                    // (`password2fa`, `token2factor`) is the
+                    // exception: a 2fa-suffixed credential
+                    // key is a credential key.
                     let mut k = j;
                     let mut saw_digit = false;
                     let mut saw_plural = false;
@@ -1187,7 +1189,22 @@ fn secret_assignment_ranges(field: &str) -> Vec<(usize, usize)> {
                         Some(b'_' | b'-') | Some(b'A'..=b'Z') => {
                             j = run_end_of(&mut run_end, k);
                         }
-                        Some(b) if b.is_ascii_alphanumeric() => continue,
+                        Some(b) if b.is_ascii_alphanumeric() => {
+                            // `2fa` / `2factor` tail ending the
+                            // key judges as the base; a longer
+                            // lowercase word (`token2fast`)
+                            // is a different word and stands.
+                            let tail_end = run_end_of(&mut run_end, k);
+                            let tail = &field[k..tail_end];
+                            if saw_digit
+                                && (tail.eq_ignore_ascii_case("fa")
+                                    || tail.eq_ignore_ascii_case("factor"))
+                            {
+                                j = tail_end;
+                            } else {
+                                continue;
+                            }
+                        }
                         _ => j = k,
                     }
                 }
@@ -2843,6 +2860,12 @@ mod devmgr0707_tests {
             "passwords=bar123secret",
             "tokens2=bar123secret",
             "pin2=bar123secret",
+            // Digit+qualifier tails judge as their base.
+            "password2fa=bar123secret",
+            "token2fa=bar123secret",
+            "pin2fa=bar123secret",
+            "password2factor=bar123secret",
+            "note, token2fa = bar123secret",
         ] {
             let out = redact_secret_shapes(field);
             assert!(!out.contains("bar123secret"), "{field} -> {out}");
@@ -2854,6 +2877,7 @@ mod devmgr0707_tests {
             "tokenize=banana",
             "passwordless=banana",
             "pinboard=banana",
+            "token2fast=banana",
         ] {
             assert_eq!(redact_secret_shapes(field), field);
         }

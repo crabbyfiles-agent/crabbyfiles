@@ -521,6 +521,25 @@ pub fn segment_credential_key(k: &str) -> bool {
         "connectsid",
         "phpsessid",
         "jsessionid",
+        // Foundation exact keys whose normalised forms no
+        // segment/suffix rule reached (`securityanswer`,
+        // `authenticationinfo`): the repair judgement must
+        // cover every key the foundation judges, or fusion
+        // strands exactly those values.
+        "securityanswer",
+        "secretanswer",
+        "passwordhint",
+        "authenticationinfo",
+        "wwwauthenticate",
+        "proxyauthenticate",
+        "authentication",
+        "authenticate",
+        "oauth",
+        "ntlm",
+        "negotiate",
+        "sshrsa",
+        "sshdss",
+        "sshed25519",
         // Password in other languages, as whole segments:
         // a key named for a password is a password key
         // whatever language named it.
@@ -539,6 +558,9 @@ pub fn segment_credential_key(k: &str) -> bool {
         "losenord",
         "passord",
         "adgangskode",
+        "kodeord",
+        "parole",
+        "sifre",
     ];
     const SUFFIXES: &[&str] = &[
         "password",
@@ -567,6 +589,12 @@ pub fn segment_credential_key(k: &str) -> bool {
         "privatekey",
         "magiclink",
         "signedurl",
+        "securityanswer",
+        "secretanswer",
+        "passwordhint",
+        "passwordhash",
+        "authenticationinfo",
+        "wwwauthenticate",
         "passwort",
         "wachtwoord",
         "motdepasse",
@@ -595,6 +623,9 @@ pub fn segment_credential_key(k: &str) -> bool {
             'ý' | 'ÿ' | 'Ý' => 'y',
             'ñ' | 'Ñ' => 'n',
             'ç' | 'Ç' => 'c',
+            'ş' | 'Ş' => 's',
+            'ğ' | 'Ğ' => 'g',
+            'ı' | 'İ' => 'i',
             'ß' => 's',
             c => c,
         })
@@ -640,6 +671,26 @@ pub fn segment_credential_key(k: &str) -> bool {
         let mut out = vec![seg.to_string()];
         let mut cur = seg.to_string();
         loop {
+            // Digit+qualifier tail (`password2fa`,
+            // `token2factor`): a 2fa-suffixed credential
+            // key is a credential key, judged as its base.
+            // The qualifier must end the segment, so a
+            // different word (`token2fast`) stands.
+            let qualifier_base = ["2factor", "2fa"].iter().find_map(|tail| {
+                cur.strip_suffix(tail)
+                    .filter(|base| {
+                        !base.is_empty() && base.chars().all(|c| c.is_ascii_alphabetic())
+                    })
+                    .map(str::to_string)
+            });
+            if let Some(base) = qualifier_base {
+                if out.contains(&base) {
+                    break;
+                }
+                out.push(base.clone());
+                cur = base;
+                continue;
+            }
             let trimmed = cur.trim_end_matches(|c: char| c.is_ascii_digit());
             let next = if trimmed.len() < cur.len() {
                 trimmed.to_string()
@@ -676,7 +727,7 @@ pub fn segment_credential_key(k: &str) -> bool {
                     ("secret", &["value", "id", "key"][..]),
                     ("seed", &["phrase"][..]),
                     ("mnemonic", &["phrase"][..]),
-                    ("key", &["store", "file", "path", "pair", "material"][..]),
+                    ("key", &["store", "file", "path", "pair", "material", "ring"][..]),
                     ("cert", &["file", "path", "pem", "key"][..]),
                     ("trust", &["store"][..]),
                 ]
@@ -711,6 +762,10 @@ pub fn segment_credential_key(k: &str) -> bool {
                 | ("redis", "url")
                 | ("connection", "string")
                 | ("de", "passe")
+                | ("security", "answer")
+                | ("authentication", "info")
+                | ("www", "authenticate")
+                | ("proxy", "authenticate")
         )
     })
 }
@@ -1081,7 +1136,27 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
         {
             return false;
         }
+        // The full foundation exact table, pinned by the
+        // fusion test below: a parallel list that drifts
+        // from the foundation strands exactly the keys it
+        // forgot (`securityanswer`, `wwwauthenticate`).
         const EXACT: &[&str] = &[
+            "bearer",
+            "basic",
+            "negotiate",
+            "ntlm",
+            "oauth",
+            "sshrsa",
+            "sshdss",
+            "sshed25519",
+            "digest",
+            "authorization",
+            "proxyauthorization",
+            "wwwauthenticate",
+            "proxyauthenticate",
+            "authenticationinfo",
+            "cookie",
+            "setcookie",
             "password",
             "passwd",
             "passphrase",
@@ -1089,6 +1164,9 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
             "pwd",
             "pw",
             "psk",
+            "passwordhint",
+            "secretanswer",
+            "securityanswer",
             "pass",
             "secret",
             "token",
@@ -1155,13 +1233,6 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
             "pincode",
             "private",
             "refresh",
-            "bearer",
-            "basic",
-            "digest",
-            "authorization",
-            "proxyauthorization",
-            "cookie",
-            "setcookie",
         ];
         let base = norm.trim_end_matches(|c: char| c.is_ascii_digit());
         let base = base.strip_suffix('s').unwrap_or(base);
@@ -1213,6 +1284,28 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
         if core.is_empty() {
             return false;
         }
+        // Benign key-shaped neighbours (`monkey:banana`,
+        // `author/alice`): the segment judgement calls
+        // these keys benign, but substring/suffix rules
+        // downstream eat them; protect the simple form.
+        if let Some((k, v)) = core.split_once([':', '/']) {
+            if matches!(
+                k.trim_start_matches('-').to_ascii_lowercase().as_str(),
+                "monkey"
+                    | "donkey"
+                    | "turkey"
+                    | "hockey"
+                    | "jockey"
+                    | "author"
+                    | "keyboard"
+                    | "keynote"
+            ) && !v.is_empty()
+                && v.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            {
+                return true;
+            }
+        }
         if core.starts_with("-p") && !core.starts_with("--") && core.len() > 2 {
             return false;
         }
@@ -1245,7 +1338,7 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                 .split(['/', '\\', '?', '#', '&', ';', ',', '|'])
                 .collect();
             segs.iter().enumerate().any(|(idx, seg)| {
-                slash_secret_key(seg)
+                (slash_secret_key(seg) || (segment_credential_key(seg) && !seg.contains('.')))
                     && segs[idx + 1..]
                         .iter()
                         .find(|next| !next.is_empty())
@@ -1295,7 +1388,7 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
         let host_port_benign = core.rsplit_once(':').is_some_and(|(host, port)| {
             !port.is_empty()
                 && port.chars().all(|c| c.is_ascii_digit())
-                && !secret_word(host)
+                && (!secret_word(host) || host.contains('.'))
                 && !glued_secret_key(host)
                 && host
                     .chars()
@@ -1343,11 +1436,14 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
             for (idx, seg) in segs.iter().enumerate() {
                 if let Some(pos) = seg.find(['=', ':']) {
                     let key = &seg[..pos];
-                    if secret_word(key) || slash_secret_key(key) {
+                    if secret_word(key)
+                        || slash_secret_key(key)
+                        || (segment_credential_key(key) && !key.contains('.'))
+                    {
                         return false;
                     }
                 }
-                if slash_secret_key(seg)
+                if (slash_secret_key(seg) || (segment_credential_key(seg) && !seg.contains('.')))
                     && segs[idx + 1..]
                         .iter()
                         .find(|next| !next.is_empty())
@@ -1375,7 +1471,7 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
             // judgement leaked the other two verbatim.
             for pair in core.split(['&', ';', '#', '?', '/', '\\']) {
                 if let Some((k, _)) = pair.split_once('=') {
-                    if secret_word(k) || glued_secret_key(k) {
+                    if secret_word(k) || glued_secret_key(k) || segment_credential_key(k) {
                         return false;
                     }
                 }
@@ -1392,7 +1488,7 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                 .split(['/', '\\', '?', '#', '&', ';', ',', '|'])
                 .collect();
             for (idx, seg) in segs.iter().enumerate() {
-                if slash_secret_key(seg)
+                if (slash_secret_key(seg) || (segment_credential_key(seg) && !seg.contains('.')))
                     && segs[idx + 1..]
                         .iter()
                         .find(|next| !next.is_empty())
@@ -1425,7 +1521,7 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
         if let Some((host, port)) = core.rsplit_once(':') {
             if !port.is_empty()
                 && port.chars().all(|c| c.is_ascii_digit())
-                && !secret_word(host)
+                && (!secret_word(host) || host.contains('.'))
                 && !glued_secret_key(host)
                 && host
                     .chars()
@@ -1445,6 +1541,7 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
             return !dec.is_empty()
                 && !secret_word(&dec)
                 && !glued_secret_key(&dec)
+                && !segment_credential_key(&dec)
                 && !slash_pair_secret(core)
                 && dec
                     .chars()
@@ -1772,11 +1869,14 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                         })
                         .next()
                         .unwrap_or(trimmed);
-                    // Literal `:`: glued only, the foundation
-                    // knows exact keys there and a header /
-                    // scheme colon takes its value from the
-                    // next token. Literal `=`: glued plus exact
-                    // keys. The foundation alone strands an
+                    // Literal `:` / slash: glued plus the
+                    // segment judgement, dotted hosts guarded
+                    // (`api.example.com/v1`, `code.service:
+                    // 8080` stand, mirroring `contains_secret`):
+                    // segment keys (`seed_phrase:`,
+                    // `magic_link/`) leaked here while the
+                    // persist gate judged them. Literal `=`:
+                    // glued plus exact keys. The foundation alone strands an
                     // exact-key `=` value when a following
                     // credential phrase fuses into its key
                     // phrase (`--api_key=VALUE --private-key
@@ -1790,12 +1890,13 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                     // keys too, nothing else judges them.
                     let glued_key = glued_secret_key(key_seg);
                     let exact_assignment = sep_kind == b'=' && exact_secret_key(key_seg);
+                    let segment_key = segment_credential_key(key_seg) && !key_seg.contains('.');
                     let key_secret = if sep_kind == b'=' {
                         glued_key || exact_assignment
-                    } else if sep_kind == b':' {
-                        glued_key
+                    } else if sep_kind == b':' || sep_kind == b'a' {
+                        glued_key || segment_key
                     } else {
-                        slash_secret_key(key_seg)
+                        slash_secret_key(key_seg) || segment_key
                     };
                     if !key_secret {
                         scan = sep_pos + sep_len;
@@ -1878,12 +1979,32 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                             })
                             .unwrap_or(r.len());
                     }
+                    // Scheme-word value behind a colon/slash
+                    // key (`Authorization:Token hunter2`):
+                    // repairing `Token` as the value strands
+                    // the real credential in the next token;
+                    // leave the segment staged so the
+                    // foundation consumes scheme + value.
+                    if matches!(sep_kind, b':' | b'a' | b'/' | b'\\' | b'f' | b'c')
+                        && matches!(
+                            after[..value_len].to_ascii_lowercase().as_str(),
+                            "bearer"
+                                | "basic"
+                                | "token"
+                                | "digest"
+                                | "negotiate"
+                                | "ntlm"
+                                | "oauth"
+                        )
+                    {
+                        scan = sep_pos + sep_len;
+                        continue;
+                    }
                     // An exact-key `=` with no in-token value
                     // (`password=` + next token, `password:=`)
                     // keeps the existing next-token handling;
                     // repairing it here would double the marker.
-                    if exact_assignment
-                        && !glued_key
+                    if !glued_key
                         && !after[..value_len]
                             .chars()
                             .any(|c| c.is_ascii_alphanumeric())
@@ -6581,6 +6702,159 @@ mod remy_1910_unitfiles_tests {
             let out = redact_exec(exec);
             assert!(out.contains("[redacted]"), "{exec} -> {out}");
         }
+    }
+
+    #[test]
+    fn remy_2549_colon_slash_segment_and_foundation_table() {
+        // Segment judgement wired into colon/slash repair:
+        // display must not leak what contains_secret judges.
+        for exec in [
+            "/bin/app aws_access_key_id:hunter2secret",
+            "/bin/app seed_phrase:hunter2secret",
+            "/bin/app magic_link:hunter2secret",
+            "/bin/app credential_id/hunter2secret",
+            "/bin/app magic_link/hunter2secret",
+            "/bin/app signed_url/hunter2secret",
+            "/bin/app code_verifier/hunter2secret",
+            "/bin/app seed_phrase%3Ahunter2secret",
+            "/bin/app magic_link%2Fhunter2secret",
+            "/bin/app security_answer:hunter2secret",
+            "/bin/app authentication_info/hunter2secret",
+        ] {
+            let out = redact_exec(exec);
+            assert!(!out.contains("hunter2secret"), "{exec} -> {out}");
+        }
+        // Dotted-host guard and benign neighbours stand.
+        for (exec, keep) in [
+            ("/bin/app api.example.com/v1", "api.example.com/v1"),
+            ("/bin/app code.service:8080", "code.service:8080"),
+            ("/bin/app monkey:banana", "banana"),
+            ("/bin/app author:alice", "alice"),
+            ("/bin/app theme/dark", "theme/dark"),
+            ("/bin/app docs/guide", "docs/guide"),
+            ("/bin/app monkey/banana", "banana"),
+            ("/bin/app author/alice", "alice"),
+        ] {
+            let out = redact_exec(exec);
+            assert!(out.contains(keep), "{exec} -> {out}");
+        }
+        // Full foundation exact table pinned against the
+        // fusion repair: every key the foundation judges
+        // must stage here, or a following credential phrase
+        // strands its value.
+        for key in [
+            "bearer",
+            "basic",
+            "negotiate",
+            "ntlm",
+            "oauth",
+            "sshrsa",
+            "sshdss",
+            "sshed25519",
+            "digest",
+            "authorization",
+            "proxyauthorization",
+            "wwwauthenticate",
+            "proxyauthenticate",
+            "authenticationinfo",
+            "cookie",
+            "setcookie",
+            "password",
+            "passwd",
+            "passphrase",
+            "pwd",
+            "pw",
+            "passcode",
+            "psk",
+            "securityanswer",
+            "secretanswer",
+            "passwordhint",
+            "recoverycode",
+            "backupcode",
+            "securitycode",
+            "pin",
+            "otp",
+            "code",
+            "authcode",
+            "verificationcode",
+            "onetimecode",
+            "secret",
+            "token",
+            "apikey",
+            "accesstoken",
+            "refreshtoken",
+            "idtoken",
+            "authtoken",
+            "sessiontoken",
+            "clientsecret",
+            "privatekey",
+            "secretkey",
+            "accesskey",
+            "xapikey",
+            "awssecretaccesskey",
+            "credential",
+            "credentials",
+            "session",
+            "sessionid",
+            "auth",
+            "signature",
+            "sig",
+            "response",
+            "key",
+            "csrf",
+            "csrftoken",
+            "sid",
+            "jwt",
+            "nonce",
+            "cnonce",
+            "nextnonce",
+            "rspauth",
+            "opaque",
+            "sshkey",
+            "signingkey",
+            "encryptionkey",
+            "masterkey",
+            "connectsid",
+            "phpsessid",
+            "authkey",
+            "sessionkey",
+            "passwordhash",
+            "passworddigest",
+            "passwordsalt",
+            "xsrf",
+            "xsrftoken",
+            "totp",
+            "jsessionid",
+            "user",
+            "clientid",
+            "privatekeyid",
+            "accesskeyid",
+            "mfa",
+            "twofactor",
+            // Segment-compound spellings of the same keys.
+            "security_answer",
+            "secret_answer",
+            "password_hint",
+            "authentication_info",
+            "www_authenticate",
+        ] {
+            let exec = format!("/bin/app --{key}=hunter2secret --private_key=bar123secret");
+            let out = redact_exec(&exec);
+            assert!(!out.contains("hunter2secret"), "{exec} -> {out}");
+            assert!(!out.contains("bar123secret"), "{exec} -> {out}");
+        }
+        // Digit+qualifier tails judge as their base.
+        for exec in [
+            "/bin/app --password2fa=hunter2secret --private_key=bar123secret",
+            "/bin/app token2fa=hunter2secret nonce=bar123secret",
+            "/bin/app pin2fa:hunter2secret",
+            "/bin/app password2factor/hunter2secret",
+        ] {
+            let out = redact_exec(exec);
+            assert!(!out.contains("hunter2secret"), "{exec} -> {out}");
+        }
+        let out = redact_exec("/bin/app token2fast=banana");
+        assert!(out.contains("banana"), "{out}");
     }
 
     #[test]
