@@ -6,6 +6,26 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Fix-forward on #2449 review: early-field identity shields
+
+AI-assisted. Passwd duplicate-uid evidence is judged on the
+name/uid pair before gid canonicalisation and name-validity /
+live-name gating, so a second name for a kept uid poisons it
+even when shielded by a bad or missing gid, a whitespace or
+over-long name, or a name already live under another uid
+(over-long claiming names poison outright, not retained).
+A duplicated admin group shielded by a malformed tail within
+the scan bound (extra or missing fields) likewise poisons
+the group and cannot be resurrected by a later well-formed
+row. Regression pins cover both orders and controls.
+Passwd identity evidence is likewise judged by the uid's
+numeric denotation (strtoul-style: surrounding C whitespace
+including vertical tab, sign, leading zeros, uid_t
+truncation, and saturation to ULONG_MAX on overflow rather
+than wrapping), so a second name cannot hide behind a
+non-canonical uid spelling; canonical spelling is still
+required for a row to be kept.
+
 ### Mail/Calendar fix-forward: review residuals
 
 AI-assisted. No new dependencies; CI off.
