@@ -539,10 +539,7 @@ fn parse_bool(s: &str) -> Option<bool> {
 }
 
 fn esc(s: &str) -> String {
-    s.replace('%', "%25")
-        .replace(':', "%3A")
-        .replace('=', "%3D")
-        .replace('\n', "%0A")
+    foundation::text::escape_colon_equals_field(s)
 }
 
 fn unesc(s: &str) -> String {
