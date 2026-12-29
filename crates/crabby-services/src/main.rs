@@ -1063,7 +1063,14 @@ fn contains_secret(text: &str) -> bool {
     // Two rounds: double-encoded separators
     // (`mysid%252Fhunter2`, `api%252Fhunter2`) judge as
     // their decoded slash form, like double-encoded colon.
-    let decoded = crabby_services::unitfiles::decode_percent_rounds(&lower, 2);
+    // Accented keys judge as their folded form
+    // (`loginé:` as `logine:`), matching display and
+    // spaced; the byte run scan below would otherwise
+    // split the key at the accent and never reach the
+    // separator.
+    let decoded = crabby_services::unitfiles::fold_key_accents(
+        &crabby_services::unitfiles::decode_percent_rounds(&lower, 2),
+    );
     // Bare short-key shapes the identity early-return above
     // must not wave through and the foundation may judge as
     // identity/path (`backupcode:hunter2`, `pass:hunter2`,
@@ -6831,6 +6838,136 @@ mod remy_1910_main_tests {
             }
         }
         for input in ["api.example.com banana"] {
+            let out = redact_secrets(input);
+            assert!(out.contains("banana"), "{input} -> {out}");
+        }
+        // Benign+value in every spelling, mega heads
+        // from the segment vocabulary, and digit /
+        // accent splices judge in the contains gate
+        // and the spaced sink exactly as in display;
+        // padded benign words and benign hosts stand.
+        let judge_keys: Vec<String> = [
+            "secretaryData",
+            "authorData",
+            "keyboardData",
+            "tokenizeData",
+            "pinboardData",
+            "secretary_data",
+            "secretary-data",
+            "secretary.data",
+            "app.secretary.data",
+            "app.secretary.content",
+            "app.secretary.link",
+            "author_data",
+            "keyboard_data",
+            "monkey_data",
+            "tokenize_data",
+            "monkeydata",
+            "token1x",
+            "secret1x",
+            "auth1x",
+            "seed1x",
+            "password1x",
+            "login1x",
+            "reset1x",
+            "magic1x",
+            "token2x",
+            "magic2data",
+            "secretary2data",
+            "loginé",
+            "magicé",
+            "tokené",
+            "secreté",
+            "authé",
+            "seedé",
+            "secretaryContent",
+            "monkeyData",
+            "data_secretary",
+            "content_author",
+            "monkey_author",
+            "pass1word",
+            "mon1keydata",
+            "sec1retarydata",
+        ]
+        .iter()
+        .map(|key| key.to_string())
+        .chain([
+            format!("secretary{}data", "x".repeat(60)),
+            format!("secretary{}content", "x".repeat(60)),
+            format!("secretary{}link", "x".repeat(60)),
+            format!("secretary{}url", "x".repeat(60)),
+            format!("secretary{}phrase", "x".repeat(60)),
+            format!("secretary{}answer", "x".repeat(60)),
+            format!("secretary{}hash", "x".repeat(60)),
+            format!("secretary{}info", "x".repeat(60)),
+            format!("secretary{}id", "x".repeat(60)),
+            format!("secretary{}value", "x".repeat(60)),
+            format!("secretary{}string", "x".repeat(60)),
+            format!("monkey{}data", "x".repeat(60)),
+            format!("author{}data", "x".repeat(60)),
+            format!("keyboard{}data", "x".repeat(60)),
+            format!("tokenize{}data", "x".repeat(60)),
+            format!("secretary{}data{}", "x".repeat(40), "x".repeat(40)),
+            format!("data{}secretary", "x".repeat(60)),
+            format!("link{}secretary", "x".repeat(60)),
+            format!("content{}author", "x".repeat(60)),
+            format!("hash{}keyboard", "x".repeat(60)),
+            format!("{}authorsdata{}", "x".repeat(40), "x".repeat(40)),
+            format!("{}keyboardsdata{}", "x".repeat(40), "x".repeat(40)),
+            format!("{}monkeysdata{}", "x".repeat(40), "x".repeat(40)),
+            format!("{}tokenizesdata{}", "x".repeat(40), "x".repeat(40)),
+            format!("{}secretarysdata{}", "x".repeat(40), "x".repeat(40)),
+            format!("{}secretaryzzdata{}", "x".repeat(40), "x".repeat(40)),
+            format!("{}secretaryxdata{}", "x".repeat(40), "x".repeat(40)),
+            format!("{}secretarystuff{}", "x".repeat(40), "x".repeat(40)),
+            format!("{}secretarything{}", "x".repeat(40), "x".repeat(40)),
+            format!("{}secretaryitem{}", "x".repeat(40), "x".repeat(40)),
+            format!("{}secretarynote{}", "x".repeat(40), "x".repeat(40)),
+            format!("{}secretaryoutput{}", "x".repeat(40), "x".repeat(40)),
+            format!("{}secretaryresult{}", "x".repeat(40), "x".repeat(40)),
+            format!("{}authorstuff{}", "x".repeat(40), "x".repeat(40)),
+            format!("{}keyboardstuff{}", "x".repeat(40), "x".repeat(40)),
+            format!("{}secretarystuff", "x".repeat(60)),
+            format!("secretarystuff{}", "x".repeat(60)),
+            format!("{}ntlm", "x".repeat(60)),
+            format!("{}negotiate", "x".repeat(60)),
+            format!("{}parol", "x".repeat(60)),
+            format!("{}sshrsa", "x".repeat(60)),
+            format!("{}sshdss", "x".repeat(60)),
+            format!("{}sshed25519", "x".repeat(60)),
+            format!("secretary{}ntlm", "x".repeat(60)),
+            format!("secretary{}sshrsa", "x".repeat(60)),
+            format!("secretary{}sshed25519", "x".repeat(60)),
+            format!("monkey{}ntlm", "x".repeat(60)),
+            format!("monkey{}sshrsa", "x".repeat(60)),
+            format!("monkey{}sshed25519", "x".repeat(60)),
+            format!("{}secretarydata1{}", "x".repeat(40), "x".repeat(40)),
+            format!("{}secretary2data{}", "x".repeat(40), "x".repeat(40)),
+            format!("{}author2data{}", "x".repeat(40), "x".repeat(40)),
+            format!("{}magicdata1{}", "x".repeat(40), "x".repeat(40)),
+            format!("{}tokendata1{}", "x".repeat(40), "x".repeat(40)),
+            format!("{}secretarydataé{}", "x".repeat(40), "x".repeat(40)),
+        ])
+        .collect();
+        for key in &judge_keys {
+            let contains_input = format!("{key}:hunter2secret");
+            assert!(
+                contains_secret(&contains_input),
+                "contains {contains_input:?}"
+            );
+            let spaced_input = format!("{key} hunter2secret");
+            let out = redact_secrets(&spaced_input);
+            assert!(!out.contains("hunter2secret"), "{spaced_input} -> {out}");
+        }
+        for input in [
+            "secretary.example.com/guide",
+            "author.example.com/guide",
+            "secretary:banana",
+            "monkey:banana",
+        ] {
+            assert!(!contains_secret(input), "benign contains {input:?}");
+        }
+        for input in ["secretary.example.com banana", "author banana"] {
             let out = redact_secrets(input);
             assert!(out.contains("banana"), "{input} -> {out}");
         }

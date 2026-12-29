@@ -477,6 +477,228 @@ const PAIR_COMPOUNDS: &[(&str, &str)] = &[
     ("trust", "store"),
 ];
 
+/// Benign words whose spelling contains a credential
+/// word (`secretary`, `author`, `keyboard`, `monkey`,
+/// `tokenize`, `pinboard`, `passwordless`): the exact
+/// word, a padded form, and a host label spelled with
+/// it stand, but a benign occurrence carrying any
+/// other content unit is a credential compound in
+/// every spelling (glued, camel, separated, dotted,
+/// mega-padded), not only beside a listed value tail.
+const BENIGN_COMPOUND_WORDS: &[&str] = &[
+    "monkey",
+    "donkey",
+    "turkey",
+    "hockey",
+    "jockey",
+    "lowkey",
+    "highkey",
+    "turnkey",
+    "hotkey",
+    "keyboard",
+    "keynote",
+    "author",
+    "passwordless",
+    "secretary",
+    "secretarial",
+    "tokenize",
+    "tokenized",
+    "pinboard",
+];
+
+/// Value/qualifier words: content that denotes the
+/// credential's value when it accompanies a
+/// credential, pair, or benign head, in any position
+/// or spelling. One table for the unit count, the
+/// mega-label judgement, the host guard, and the
+/// digit-splice judgement, so a qualifier cannot
+/// judge in one place while expiring in another.
+const VALUE_QUALIFIER_WORDS: &[&str] = &[
+    "data", "content", "text", "payload", "body", "field", "value", "info", "string", "link",
+    "url", "phrase", "passe", "hash", "digest", "salt", "answer", "hint", "blob", "record",
+    "entry", "id", "file", "path", "store", "ring", "pair", "material", "pem",
+];
+
+/// Segment credential vocabulary: every word the
+/// segment judgement judges bare. The mega-label
+/// head judgement derives from this same table (plus
+/// the pair heads), so a credential word cannot
+/// judge bare while expiring at the end of, or
+/// inside, a mega-label.
+const SEGMENT_CREDENTIAL_WORDS: &[&str] = &[
+    "password",
+    "passwd",
+    "passphrase",
+    "passcode",
+    "pass",
+    "pwd",
+    "pw",
+    "psk",
+    "token",
+    "secret",
+    "credential",
+    "credentials",
+    "auth",
+    "authorization",
+    "cookie",
+    "session",
+    "api",
+    "apikey",
+    "key",
+    "privatekey",
+    "secretkey",
+    "accesskey",
+    "sessionid",
+    "sessionkey",
+    "authkey",
+    "signingkey",
+    "encryptionkey",
+    "masterkey",
+    "sshkey",
+    "passwordhash",
+    "pin",
+    "pincode",
+    "otp",
+    "totp",
+    "mfa",
+    "2fa",
+    "cert",
+    "certificate",
+    "jwt",
+    "sid",
+    "csrf",
+    "xsrf",
+    "nonce",
+    "cnonce",
+    "opaque",
+    "signature",
+    "sig",
+    "code",
+    "seed",
+    "mnemonic",
+    "verifier",
+    "seedphrase",
+    "mnemonicphrase",
+    "passkey",
+    "securitykey",
+    "webauthn",
+    "fido",
+    "authenticator",
+    "biometric",
+    "magiclink",
+    "signedurl",
+    "signedlink",
+    "backupcode",
+    "recoverycode",
+    "securitycode",
+    "authcode",
+    "verificationcode",
+    "onetimecode",
+    "connectsid",
+    "phpsessid",
+    "jsessionid",
+    // Foundation exact keys whose normalised forms no
+    // segment/suffix rule reached (`securityanswer`,
+    // `authenticationinfo`): the repair judgement must
+    // cover every key the foundation judges, or fusion
+    // strands exactly those values.
+    "securityanswer",
+    "secretanswer",
+    "passwordhint",
+    "authenticationinfo",
+    "wwwauthenticate",
+    "proxyauthenticate",
+    "authentication",
+    "authenticate",
+    "oauth",
+    "ntlm",
+    "negotiate",
+    "sshrsa",
+    "sshdss",
+    "sshed25519",
+    // Password in other languages, as whole segments:
+    // a key named for a password is a password key
+    // whatever language named it.
+    "passwort",
+    "wachtwoord",
+    "motdepasse",
+    "clave",
+    "senha",
+    "heslo",
+    "parol",
+    "parola",
+    "contrasena",
+    "lozinka",
+    "jelszo",
+    "salasana",
+    "losenord",
+    "passord",
+    "adgangskode",
+    "kodeord",
+    "parole",
+    "sifre",
+];
+
+/// Fold Latin accents (and combining marks, and
+/// fullwidth letters) to their base ASCII letter, so
+/// an accented spelling judges as its folded form
+/// instead of splitting at the accent: `loginé` as
+/// `logine`, `contraseña` as `contrasena`, a benign
+/// word with an accent inside it as the benign word
+/// itself. Shared by every key judgement and by the
+/// contains gate's decoded text, so the sinks cannot
+/// disagree on an accented key.
+pub fn fold_key_accents(s: &str) -> String {
+    s.chars()
+        .filter_map(|c| match c {
+            // Combining diacritical marks: the base
+            // letter already emitted carries the word.
+            '\u{0300}'..='\u{036f}' => None,
+            '\u{ff21}'..='\u{ff3a}' => char::from_u32(c as u32 - 0xff21 + 0x41),
+            '\u{ff41}'..='\u{ff5a}' => char::from_u32(c as u32 - 0xff41 + 0x61),
+            'à'..='å' | 'À'..='Å' | 'ā' | 'ă' | 'ą' | 'Ā' | 'Ă' | 'Ą' => Some('a'),
+            'ç' | 'Ç' | 'ć' | 'ĉ' | 'ċ' | 'č' | 'Ć' | 'Ĉ' | 'Ċ' | 'Č' => Some('c'),
+            'ď' | 'đ' | 'Ď' | 'Đ' | 'ð' | 'Ð' => Some('d'),
+            'è'..='ë' | 'È'..='Ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' | 'Ē' | 'Ĕ' | 'Ė' | 'Ę' | 'Ě' => {
+                Some('e')
+            }
+            'ĝ' | 'ğ' | 'ġ' | 'ģ' | 'Ĝ' | 'Ğ' | 'Ġ' | 'Ģ' => Some('g'),
+            'ĥ' | 'ħ' | 'Ĥ' | 'Ħ' => Some('h'),
+            'ì'..='ï' | 'Ì'..='Ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' | 'İ' | 'Ĩ' | 'Ī' | 'Ĭ' | 'Į' => {
+                Some('i')
+            }
+            'ĵ' | 'Ĵ' => Some('j'),
+            'ķ' | 'Ķ' => Some('k'),
+            'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' | 'Ĺ' | 'Ļ' | 'Ľ' | 'Ŀ' | 'Ł' => Some('l'),
+            'ñ' | 'Ñ' | 'ń' | 'ņ' | 'ň' | 'ŉ' | 'Ń' | 'Ņ' | 'Ň' => Some('n'),
+            'ò'..='ö' | 'ø' | 'Ò'..='Ö' | 'Ø' | 'ō' | 'ŏ' | 'ő' | 'Ō' | 'Ŏ' | 'Ő' => {
+                Some('o')
+            }
+            'ŕ' | 'ŗ' | 'ř' | 'Ŕ' | 'Ŗ' | 'Ř' => Some('r'),
+            'ś' | 'ŝ' | 'ş' | 'š' | 'ș' | 'Ś' | 'Ŝ' | 'Ş' | 'Š' | 'Ș' | 'ß' => Some('s'),
+            'ţ' | 'ť' | 'ŧ' | 'ț' | 'Ţ' | 'Ť' | 'Ŧ' | 'Ț' => Some('t'),
+            'ù'..='ü'
+            | 'Ù'..='Ü'
+            | 'ũ'
+            | 'ū'
+            | 'ŭ'
+            | 'ů'
+            | 'ű'
+            | 'ų'
+            | 'Ũ'
+            | 'Ū'
+            | 'Ŭ'
+            | 'Ů'
+            | 'Ű'
+            | 'Ų' => Some('u'),
+            'ý' | 'ÿ' | 'Ý' | 'ŷ' | 'Ŷ' | 'Ÿ' => Some('y'),
+            'ź' | 'ż' | 'ž' | 'Ź' | 'Ż' | 'Ž' => Some('z'),
+            'þ' | 'Þ' => Some('p'),
+            c => Some(c),
+        })
+        .collect()
+}
+
 /// Generative credential judgement for an assignment key,
 /// by segment rather than whole-key table: split on
 /// separators and camelCase humps, judge numbered/plural
@@ -495,119 +717,6 @@ const PAIR_COMPOUNDS: &[(&str, &str)] = &[
 /// fusion repair and `contains_secret`, so the gates
 /// cannot wave through what display redacts.
 pub fn segment_credential_key(k: &str) -> bool {
-    const SEGMENTS: &[&str] = &[
-        "password",
-        "passwd",
-        "passphrase",
-        "passcode",
-        "pass",
-        "pwd",
-        "pw",
-        "psk",
-        "token",
-        "secret",
-        "credential",
-        "credentials",
-        "auth",
-        "authorization",
-        "cookie",
-        "session",
-        "api",
-        "apikey",
-        "key",
-        "privatekey",
-        "secretkey",
-        "accesskey",
-        "sessionid",
-        "sessionkey",
-        "authkey",
-        "signingkey",
-        "encryptionkey",
-        "masterkey",
-        "sshkey",
-        "passwordhash",
-        "pin",
-        "pincode",
-        "otp",
-        "totp",
-        "mfa",
-        "2fa",
-        "cert",
-        "certificate",
-        "jwt",
-        "sid",
-        "csrf",
-        "xsrf",
-        "nonce",
-        "cnonce",
-        "opaque",
-        "signature",
-        "sig",
-        "code",
-        "seed",
-        "mnemonic",
-        "verifier",
-        "seedphrase",
-        "mnemonicphrase",
-        "passkey",
-        "securitykey",
-        "webauthn",
-        "fido",
-        "authenticator",
-        "biometric",
-        "magiclink",
-        "signedurl",
-        "signedlink",
-        "backupcode",
-        "recoverycode",
-        "securitycode",
-        "authcode",
-        "verificationcode",
-        "onetimecode",
-        "connectsid",
-        "phpsessid",
-        "jsessionid",
-        // Foundation exact keys whose normalised forms no
-        // segment/suffix rule reached (`securityanswer`,
-        // `authenticationinfo`): the repair judgement must
-        // cover every key the foundation judges, or fusion
-        // strands exactly those values.
-        "securityanswer",
-        "secretanswer",
-        "passwordhint",
-        "authenticationinfo",
-        "wwwauthenticate",
-        "proxyauthenticate",
-        "authentication",
-        "authenticate",
-        "oauth",
-        "ntlm",
-        "negotiate",
-        "sshrsa",
-        "sshdss",
-        "sshed25519",
-        // Password in other languages, as whole segments:
-        // a key named for a password is a password key
-        // whatever language named it.
-        "passwort",
-        "wachtwoord",
-        "motdepasse",
-        "clave",
-        "senha",
-        "heslo",
-        "parol",
-        "parola",
-        "contrasena",
-        "lozinka",
-        "jelszo",
-        "salasana",
-        "losenord",
-        "passord",
-        "adgangskode",
-        "kodeord",
-        "parole",
-        "sifre",
-    ];
     const SUFFIXES: &[&str] = &[
         "password",
         "passphrase",
@@ -662,25 +771,7 @@ pub fn segment_credential_key(k: &str) -> bool {
     // Fold Latin accents so an accented password key
     // (`contraseña`, `lösenord`) judges as its segment
     // word instead of splitting at the accent.
-    let dec: String = dec
-        .trim_start_matches('-')
-        .chars()
-        .map(|c| match c {
-            'à'..='å' | 'À'..='Å' => 'a',
-            'è'..='ë' | 'È'..='Ë' => 'e',
-            'ì'..='ï' | 'Ì'..='Ï' => 'i',
-            'ò'..='ö' | 'ø' | 'Ò'..='Ö' | 'Ø' => 'o',
-            'ù'..='ü' | 'Ù'..='Ü' => 'u',
-            'ý' | 'ÿ' | 'Ý' => 'y',
-            'ñ' | 'Ñ' => 'n',
-            'ç' | 'Ç' => 'c',
-            'ş' | 'Ş' => 's',
-            'ğ' | 'Ğ' => 'g',
-            'ı' | 'İ' => 'i',
-            'ß' => 's',
-            c => c,
-        })
-        .collect();
+    let dec = fold_key_accents(dec.trim_start_matches('-'));
     let dec = dec.as_str();
     // Segments: separator split, then camelCase humps
     // (`dbPass` -> db/pass, `APIKey` -> api/key).
@@ -783,7 +874,7 @@ pub fn segment_credential_key(k: &str) -> bool {
             return false;
         }
         bases(seg).iter().any(|base| {
-            SEGMENTS.contains(&base.as_str())
+            SEGMENT_CREDENTIAL_WORDS.contains(&base.as_str())
                 || SUFFIXES
                     .iter()
                     .any(|w| base.len() > w.len() && base.ends_with(w))
@@ -821,6 +912,83 @@ pub fn segment_credential_key(k: &str) -> bool {
     })
 }
 
+/// Whether a digit run inside a segment is a splice
+/// shielding a compound (`token1x`, `secretary2data`,
+/// `magicdata1` in a mega-label, `log1inx`) rather
+/// than a separator before a different word
+/// (`token2fast`, `token2keyboard` stand, matching
+/// the digit+qualifier boundary: a digit followed by
+/// a qualifier/value/credential tail judges as its
+/// base, a digit followed by a longer different word
+/// is a different word). A digit inside a mega-label
+/// never disarms the judgement, and a digit inside a
+/// unit word (`pass1word`, `tok1en`) splices that
+/// word back together.
+fn digit_splice_is_glue(seg: &str) -> bool {
+    if seg.len() > 64 {
+        return true;
+    }
+    let alpha: String = seg.chars().filter(|c| !c.is_ascii_digit()).collect();
+    if SEGMENT_CREDENTIAL_WORDS.contains(&alpha.as_str())
+        || PAIR_COMPOUNDS
+            .iter()
+            .any(|(head, tail)| alpha == *head || alpha == *tail)
+        || VALUE_QUALIFIER_WORDS.contains(&alpha.as_str())
+    {
+        return true;
+    }
+    let is_unit_word = |w: &str| {
+        SEGMENT_CREDENTIAL_WORDS.contains(&w)
+            || VALUE_QUALIFIER_WORDS.contains(&w)
+            || BENIGN_COMPOUND_WORDS.contains(&w)
+            || PAIR_COMPOUNDS
+                .iter()
+                .any(|(head, tail)| w == *head || w == *tail)
+    };
+    let bytes = seg.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let digit_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        let left_start = seg[..digit_start]
+            .rfind(|c: char| !c.is_ascii_alphabetic())
+            .map_or(0, |pos| pos + 1);
+        let left = &seg[left_start..digit_start];
+        let right_end = seg[i..]
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .map_or(seg.len(), |pos| i + pos);
+        let right = &seg[i..right_end];
+        let right_is_value_or_credential = !BENIGN_COMPOUND_WORDS.contains(&right)
+            && (VALUE_QUALIFIER_WORDS
+                .iter()
+                .chain(SEGMENT_CREDENTIAL_WORDS.iter())
+                .any(|w| right.starts_with(w) || right.ends_with(w))
+                || PAIR_COMPOUNDS.iter().any(|(head, tail)| {
+                    right.starts_with(head)
+                        || right.ends_with(head)
+                        || right.starts_with(tail)
+                        || right.ends_with(tail)
+                }));
+        let splice = left.is_empty()
+            || right.is_empty()
+            || right.len() <= 2
+            || right_is_value_or_credential
+            || BENIGN_COMPOUND_WORDS.contains(&left)
+            || VALUE_QUALIFIER_WORDS.iter().any(|w| left.ends_with(w))
+            || (!is_unit_word(left) && !is_unit_word(right));
+        if !splice {
+            return false;
+        }
+    }
+    true
+}
+
 /// Segment judgement for a key behind a colon/slash (or
 /// percent) separator, where a dotted run is normally a
 /// host/unit identity (`api.example.com/v1`,
@@ -836,7 +1004,13 @@ pub fn segment_credential_key(k: &str) -> bool {
 /// percent-encoded dot alike.
 pub fn separated_credential_key(k: &str) -> bool {
     let dec = decode_percent_rounds(k, 2);
-    let dec = dec.trim_start_matches('-');
+    // Accented spellings judge as their folded form
+    // (`loginé` as `logine`, middle-padded
+    // `secretarydataé` as `secretarydatae`), matching
+    // the segment judgement; splitting at the accent
+    // stranded the tail in every sink.
+    let dec = fold_key_accents(dec.trim_start_matches('-'));
+    let dec = dec.as_str();
     // No segment-credential early gate: an interleaved
     // pair compound (`magic.config.link`,
     // `signed.config.url`, bare `magic_config_link`,
@@ -865,10 +1039,7 @@ pub fn separated_credential_key(k: &str) -> bool {
     // (`app.seeds.phrase`, `app.seed.phrases`), interleaved
     // (`seed.config.phrase`), or namespaced all-credential
     // labels (`app.password.hash`, `config.credential.id`).
-    const QUALIFIERS: &[&str] = &[
-        "id", "phrase", "link", "url", "info", "answer", "value", "string", "hash", "digest",
-        "salt", "file", "path", "store", "ring", "pair", "material", "pem", "hint",
-    ];
+    const QUALIFIERS: &[&str] = VALUE_QUALIFIER_WORDS;
     // Pair heads/tails derive from the segment pair
     // table itself (`de`/`passe` included), so a pair
     // half cannot judge in segment judgement while
@@ -910,6 +1081,23 @@ pub fn separated_credential_key(k: &str) -> bool {
     // split, or the camel spelling lowercases into the
     // glued one and must still judge.
     let segments_of = |label: &str| -> Vec<String> {
+        // A segment ending in a digit-containing
+        // credential word (`sshed25519`, `2fa`) keeps
+        // its digits: the numbered-base trim would
+        // erase the word itself (`filler + sshed25519`
+        // becoming `filler + sshed`) and the mega
+        // judgement would never see the head.
+        let based = |seg: String| -> String {
+            if SEGMENT_CREDENTIAL_WORDS
+                .iter()
+                .filter(|word| word.bytes().any(|b| b.is_ascii_digit()))
+                .any(|word| seg.ends_with(word))
+            {
+                seg
+            } else {
+                base_of(&seg)
+            }
+        };
         let mut out: Vec<String> = Vec::new();
         for piece in label.split(|c: char| !c.is_ascii_alphanumeric()) {
             if piece.is_empty() {
@@ -925,8 +1113,8 @@ pub fn separated_credential_key(k: &str) -> bool {
                         || (prev.is_ascii_uppercase()
                             && chars.get(i + 1).is_some_and(|n| n.is_ascii_lowercase())));
                 if hump {
-                    out.push(base_of(
-                        &chars[start..i]
+                    out.push(based(
+                        chars[start..i]
                             .iter()
                             .collect::<String>()
                             .to_ascii_lowercase(),
@@ -934,8 +1122,8 @@ pub fn separated_credential_key(k: &str) -> bool {
                     start = i;
                 }
             }
-            out.push(base_of(
-                &chars[start..]
+            out.push(based(
+                chars[start..]
                     .iter()
                     .collect::<String>()
                     .to_ascii_lowercase(),
@@ -950,11 +1138,27 @@ pub fn separated_credential_key(k: &str) -> bool {
     // credential glue (`apikey`) is one unit, so a host
     // label spelled that way still stands alone.
     let glued_units = |seg: &str| -> usize {
-        // A glued compound is alphabetic; a digit inside
-        // the segment is a numbered/digit-tail form
-        // judged by segment judgement (`password2fa`
-        // judges, `token2fast` stands), not glue
-        // (`token2` + `fast` must not decompose).
+        // A digit splice must not disarm the glued
+        // judgement (`token1x`, middle-padded
+        // `secretary2data` / `magicdata1` judge as
+        // their digit-free forms), while a digit
+        // separator before a different word
+        // (`token2fast`, `token2keyboard`) is not glue
+        // and stands. Digit-containing credential
+        // words (`sshed25519`, `2fa`) in a mega-label
+        // judge on the original spelling below, since
+        // stripping their digits would erase the word.
+        let orig = seg;
+        let alpha_owned: String;
+        let seg: &str = if seg.bytes().any(|b| b.is_ascii_digit()) {
+            if !digit_splice_is_glue(seg) {
+                return 0;
+            }
+            alpha_owned = seg.chars().filter(|c| !c.is_ascii_digit()).collect();
+            &alpha_owned
+        } else {
+            seg
+        };
         if !seg.chars().all(|c| c.is_ascii_alphabetic()) {
             return 0;
         }
@@ -969,117 +1173,75 @@ pub fn separated_credential_key(k: &str) -> bool {
         // Benign head words (`secretary`, `keyboard`,
         // `author`, `passwordless`) padded the same way
         // stand unless a value tail follows them.
-        if seg.len() > 64 {
-            const BENIGN_HEADS: &[&str] = &[
-                "monkey",
-                "donkey",
-                "turkey",
-                "hockey",
-                "jockey",
-                "lowkey",
-                "highkey",
-                "turnkey",
-                "hotkey",
-                "keyboard",
-                "keynote",
-                "author",
-                "passwordless",
-                "secretary",
-                "secretarial",
-                "tokenize",
-                "tokenized",
-                "pinboard",
-            ];
-            const VALUE_TAILS: &[&str] = &[
-                "data", "content", "text", "payload", "body", "field", "value", "info", "string",
-                "link", "url", "phrase", "passe", "hash", "digest", "salt", "answer", "hint",
-                "blob", "record", "entry",
-            ];
-            // Credential/pair heads as a word table, not
-            // a segment judgement per offset: a hostile
-            // mega-label (`s` x5000 in an audit field)
-            // must stay linear, and per-offset segment
-            // calls made it quadratic in practice.
-            const HEAD_WORDS: &[&str] = &[
-                "password",
-                "passwd",
-                "passphrase",
-                "passcode",
-                "pass",
-                "pwd",
-                "pw",
-                "psk",
-                "token",
-                "secret",
-                "credential",
-                "credentials",
-                "auth",
-                "authorization",
-                "cookie",
-                "session",
-                "api",
-                "apikey",
-                "key",
-                "pin",
-                "pincode",
-                "otp",
-                "totp",
-                "mfa",
-                "cert",
-                "certificate",
-                "jwt",
-                "sid",
-                "csrf",
-                "xsrf",
-                "nonce",
-                "opaque",
-                "signature",
-                "sig",
-                "code",
-                "seed",
-                "mnemonic",
-                "verifier",
-                "passkey",
-                "securitykey",
-                "webauthn",
-                "fido",
-                "authenticator",
-                "biometric",
-                "magic",
-                "signed",
-                "presigned",
-                "login",
-                "signin",
-                "reset",
-                "recovery",
-                "backup",
-                "database",
-                "redis",
-                "connection",
-                "de",
-                "security",
-                "authentication",
-                "www",
-                "proxy",
-                "trust",
-                "passwort",
-                "wachtwoord",
-                "motdepasse",
-                "clave",
-                "senha",
-                "heslo",
-                "parola",
-                "contrasena",
-                "lozinka",
-                "jelszo",
-                "salasana",
-                "losenord",
-                "passord",
-                "adgangskode",
-                "kodeord",
-                "parole",
-                "sifre",
-            ];
+        // Padding filler triggers the mega judgement
+        // at any total length, not only past 64: a
+        // 60-char filler plus `ntlm` is exactly 64
+        // chars and must not expire at the boundary,
+        // and a shorter filler run shielding a head
+        // is the same padding shape. A long
+        // repeated-char run is filler, matching the
+        // benign-extra judgement's padding definition.
+        let has_filler_run = |text: &str| {
+            let bytes = text.as_bytes();
+            let mut run = 1usize;
+            for pair in bytes.windows(2) {
+                if pair[0] == pair[1] {
+                    run += 1;
+                    if run >= 8 {
+                        return true;
+                    }
+                } else {
+                    run = 1;
+                }
+            }
+            false
+        };
+        if seg.len() >= 64 || orig.len() >= 64 || has_filler_run(seg) || has_filler_run(orig) {
+            const BENIGN_HEADS: &[&str] = BENIGN_COMPOUND_WORDS;
+            const VALUE_TAILS: &[&str] = VALUE_QUALIFIER_WORDS;
+            // Credential/pair heads derived from the
+            // segment credential vocabulary itself,
+            // plus the pair heads, not a parallel hand
+            // list: a word the segment judgement judges
+            // bare (`ntlm`, `negotiate`, `parol`,
+            // `sshrsa`, `sshdss`, `sshed25519`) cannot
+            // expire at the end of, or inside, a
+            // mega-label while judging bare. A word
+            // table, not a segment judgement per
+            // offset: a hostile mega-label (`s` x5000
+            // in an audit field) must stay linear, and
+            // per-offset segment calls made it
+            // quadratic in practice.
+            let mut head_words: Vec<&str> = SEGMENT_CREDENTIAL_WORDS.to_vec();
+            for (head, _) in PAIR_COMPOUNDS {
+                if !head_words.contains(head) {
+                    head_words.push(head);
+                }
+            }
+            // Digit-containing credential words judge
+            // on the original mega-label spelling,
+            // wherever filler pads them and whatever
+            // benign word starts the label, unless the
+            // match sits inside a benign occurrence.
+            if orig.len() > 64 {
+                let mut benign_covered_orig = vec![false; orig.len()];
+                for h in BENIGN_HEADS {
+                    for (start, _) in orig.match_indices(h) {
+                        benign_covered_orig[start..start + h.len()].fill(true);
+                    }
+                }
+                for head in head_words
+                    .iter()
+                    .filter(|h| h.bytes().any(|b| b.is_ascii_digit()))
+                {
+                    if orig
+                        .match_indices(head)
+                        .any(|(start, _)| !benign_covered_orig[start])
+                    {
+                        return 2;
+                    }
+                }
+            }
             let head_at = |text: &str| -> bool {
                 // First-byte dispatch keeps the any-offset
                 // scan linear in practice: filler bytes
@@ -1092,7 +1254,7 @@ pub fn separated_credential_key(k: &str) -> bool {
                     .iter()
                     .filter(|h| h.as_bytes()[0] == first)
                     .any(|h| text.starts_with(h))
-                    && HEAD_WORDS
+                    && head_words
                         .iter()
                         .filter(|h| h.as_bytes()[0] == first)
                         .any(|h| text.strip_prefix(h).is_some_and(|rest| !rest.is_empty()))
@@ -1129,9 +1291,9 @@ pub fn separated_credential_key(k: &str) -> bool {
                 }
             }
             if head_at(seg)
-                || HEAD_WORDS
-                    .iter()
-                    .any(|h| seg.ends_with(h) && !covered(seg.len() - h.len()))
+                || head_words.iter().any(|h| {
+                    h.len() <= seg.len() && seg.ends_with(h) && !covered(seg.len() - h.len())
+                })
             {
                 // Head+tail at the start, or a credential
                 // word ending the mega-label
@@ -1164,26 +1326,7 @@ pub fn separated_credential_key(k: &str) -> bool {
         // head/qualifier word (`password`, `magic`) is
         // one unit, judged by the count below, not a
         // glued compound of itself.
-        const BENIGN_GLUED: &[&str] = &[
-            "monkey",
-            "donkey",
-            "turkey",
-            "hockey",
-            "jockey",
-            "lowkey",
-            "highkey",
-            "turnkey",
-            "hotkey",
-            "keyboard",
-            "keynote",
-            "author",
-            "passwordless",
-            "secretary",
-            "secretarial",
-            "tokenize",
-            "tokenized",
-            "pinboard",
-        ];
+        const BENIGN_GLUED: &[&str] = BENIGN_COMPOUND_WORDS;
         if BENIGN_GLUED.contains(&seg) {
             return 0;
         }
@@ -1235,26 +1378,260 @@ pub fn separated_credential_key(k: &str) -> bool {
         }
         0
     };
+    // Judge a digit-spliced segment as its digit-free
+    // form (`mon1keydata` as `monkeydata`,
+    // `pass1word` as `password`), unless stripping
+    // the digits would erase a digit-containing
+    // credential word itself (`sshed25519`, `2fa`
+    // keep their spelling and judge as themselves).
+    let judged_segment = |seg: &str| -> String {
+        if seg.bytes().any(|b| b.is_ascii_digit()) && digit_splice_is_glue(seg) {
+            let alpha: String = seg.chars().filter(|c| !c.is_ascii_digit()).collect();
+            if segment_credential_key(seg)
+                && !segment_credential_key(&alpha)
+                && !is_pair_head(&alpha)
+                && !is_qualifier(&alpha)
+                && !BENIGN_COMPOUND_WORDS.contains(&alpha.as_str())
+            {
+                seg.to_string()
+            } else {
+                alpha
+            }
+        } else {
+            seg.to_string()
+        }
+    };
     let mut cred_units = 0usize;
     let mut qual_units = 0usize;
     let mut pair_head_units = 0usize;
     let mut segments: Vec<String> = Vec::new();
     for label in &labels {
         for seg in segments_of(label) {
+            let judged = judged_segment(&seg);
             if glued_units(&seg) >= 2 {
                 cred_units += 2;
-            } else if seg.len() <= 64 && segment_credential_key(&seg) {
+            } else if judged.len() <= 64 && segment_credential_key(&judged) {
                 // Mega-segments are judged by glued
                 // head/tail above; a full segment
                 // judgement per mega-label is the audit
                 // cap path's quadratic trap.
                 cred_units += 1;
-            } else if is_qualifier(&seg) {
+            } else if is_qualifier(&judged) {
                 qual_units += 1;
-            } else if is_pair_head(&seg) {
+            } else if is_pair_head(&judged) {
                 pair_head_units += 1;
             }
-            segments.push(seg);
+            segments.push(judged);
+        }
+    }
+    let host_final_explicit = segments.last().is_some_and(|last| {
+        matches!(
+            last.as_str(),
+            "com"
+                | "org"
+                | "net"
+                | "edu"
+                | "gov"
+                | "mil"
+                | "int"
+                | "info"
+                | "biz"
+                | "name"
+                | "pro"
+                | "aero"
+                | "asia"
+                | "cat"
+                | "coop"
+                | "jobs"
+                | "mobi"
+                | "museum"
+                | "travel"
+                | "cloud"
+                | "app"
+                | "dev"
+                | "page"
+                | "site"
+                | "online"
+                | "store"
+                | "tech"
+                | "xyz"
+                | "top"
+                | "club"
+                | "vip"
+                | "work"
+                | "life"
+                | "world"
+                | "today"
+                | "company"
+                | "network"
+                | "systems"
+                | "solutions"
+                | "service"
+                | "socket"
+                | "timer"
+                | "mount"
+                | "automount"
+                | "target"
+                | "path"
+                | "slice"
+                | "scope"
+                | "device"
+                | "swap"
+        )
+    });
+    let host_shaped = host_final_explicit
+        || segments
+            .last()
+            .is_some_and(|last| last.len() == 2 && last.chars().all(|c| c.is_ascii_alphabetic()));
+    // A benign occurrence carrying any other content
+    // unit judges in every spelling and position:
+    // glued (`secretarydata`, `monkeydata`), camel
+    // (`secretaryData`), separated (`secretary_data`,
+    // `secretary-data`, `secretary.data`,
+    // `app.secretary.content`), plural/intervening
+    // (`authorsdata`, `secretaryzzdata`), unlisted
+    // tails (`secretarystuff`), and value content at
+    // any offset of a mega-label
+    // (`secretary` + filler + `data`,
+    // `data` + filler + `secretary`), not only a
+    // listed tail immediately after the benign word
+    // in one glued segment. The exact benign word, a
+    // padded benign word (filler only beside it), and
+    // a benign host/unit label
+    // (`secretary.example.com`, `secretary.service`)
+    // stand. Fail-closed cost: a benign compound
+    // carrying an ordinary extra word judges too,
+    // matching the bare glued judgement
+    // (`secretarybanana`, `authorship`).
+    {
+        // Scope to the key portion before a value
+        // separator: a benign key alone before its
+        // value (`secretary:banana`,
+        // `secretary/banana`, padded forms included)
+        // stands, while a benign compound key before
+        // the separator (`secretary_data:hunter`)
+        // judges. Callers that pass a bare key are
+        // unaffected; the contains gate passes whole
+        // identity-shaped text here.
+        let key_scope = dec.split([':', '/', '\\', '=']).next().unwrap_or(dec);
+        let scope_dotted = key_scope.contains('.');
+        let scope_segments: Vec<String> = key_scope
+            .split('.')
+            .filter(|label| !label.is_empty())
+            .flat_map(|label| segments_of(label))
+            .map(|seg| judged_segment(&seg))
+            .collect();
+        let scope_host_final_explicit = scope_segments.last().is_some_and(|last| {
+            host_final_explicit && segments.last().is_some_and(|full_last| full_last == last)
+        });
+        let scope_host_shaped = scope_host_final_explicit
+            || scope_segments.last().is_some_and(|last| {
+                last.len() == 2 && last.chars().all(|c| c.is_ascii_alphabetic())
+            });
+        let plural_boundary = |rest: &str| {
+            rest.is_empty()
+                || rest.starts_with(|c: char| c.is_ascii_digit())
+                || rest
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|first| rest.bytes().take_while(|b| b == first).count() >= 8)
+        };
+        let clean_extra = |extra: &str| -> String {
+            let mut out = String::new();
+            let bytes = extra.as_bytes();
+            let mut i = 0usize;
+            while i < bytes.len() {
+                if bytes[i].is_ascii_digit() {
+                    i += 1;
+                    continue;
+                }
+                let start = i;
+                while i < bytes.len() && bytes[i] == bytes[start] {
+                    i += 1;
+                }
+                // A long repeated-char run is padding
+                // filler, not content; a short run is a
+                // generative tail (`secretaryxxx`).
+                if i - start < 8 {
+                    out.push_str(&extra[start..i]);
+                }
+            }
+            out
+        };
+        let mut benign_occurrences = 0usize;
+        let mut extra = String::new();
+        let mut extra_in_benign_segment = false;
+        let mut other_segment_is_value_or_credential = false;
+        let mut digit_separator_left: Option<String> = None;
+        for (idx, seg) in scope_segments.iter().enumerate() {
+            let bytes = seg.as_bytes();
+            let mut i = 0usize;
+            let mut seg_extra = String::new();
+            let mut seg_benign = false;
+            while i < bytes.len() {
+                let rest = &seg[i..];
+                let benign = BENIGN_COMPOUND_WORDS
+                    .iter()
+                    .filter(|word| rest.starts_with(**word))
+                    .max_by_key(|word| word.len());
+                if let Some(word) = benign {
+                    seg_benign = true;
+                    benign_occurrences += 1;
+                    if i > 0 && bytes[i - 1].is_ascii_digit() {
+                        let left_end = seg[..i]
+                            .trim_end_matches(|c: char| c.is_ascii_digit())
+                            .len();
+                        let left_start = seg[..left_end]
+                            .rfind(|c: char| !c.is_ascii_alphabetic())
+                            .map_or(0, |pos| pos + 1);
+                        digit_separator_left = Some(seg[left_start..left_end].to_string());
+                    }
+                    i += word.len();
+                    let after = &seg[i..];
+                    if after.starts_with("es") && plural_boundary(&after[2..]) {
+                        i += 2;
+                    } else if after.starts_with('s') && plural_boundary(&after[1..]) {
+                        i += 1;
+                    }
+                    continue;
+                }
+                seg_extra.push(bytes[i] as char);
+                i += 1;
+            }
+            let cleaned = clean_extra(&seg_extra);
+            if seg_benign && !cleaned.is_empty() {
+                extra_in_benign_segment = true;
+            }
+            if !seg_benign
+                && !(idx + 1 == scope_segments.len() && scope_host_final_explicit)
+                && (is_qualifier(seg)
+                    || is_pair_head(seg)
+                    || is_pair_tail(seg)
+                    || segment_credential_key(seg))
+            {
+                other_segment_is_value_or_credential = true;
+            }
+            extra.push_str(&cleaned);
+        }
+        if benign_occurrences > 0 && (!extra.is_empty() || benign_occurrences > 1) {
+            let host_exception = scope_dotted
+                && scope_host_shaped
+                && !extra_in_benign_segment
+                && !other_segment_is_value_or_credential;
+            // A digit separator before a benign tail
+            // (`token2keyboard`, `password2secretary`)
+            // is a different word and stands, matching
+            // the digit+qualifier boundary; value
+            // content beside it still judges above.
+            let digit_separator_exception = benign_occurrences == 1
+                && scope_segments.len() == 1
+                && digit_separator_left.as_deref().is_some_and(|left| {
+                    (SEGMENT_CREDENTIAL_WORDS.contains(&left) || is_pair_head(left))
+                        && extra == left
+                });
+            if !host_exception && !digit_separator_exception {
+                return true;
+            }
         }
     }
     // A pair compound at any label position, halves
@@ -1290,6 +1667,14 @@ pub fn separated_credential_key(k: &str) -> bool {
         if segments.len() >= 2 && (cred_units >= 1 || pair_head_units >= 1) {
             return true;
         }
+        if cred_units >= 1 {
+            // A lone credential unit judges bare,
+            // including a digit-spliced unit word
+            // (`pass1word`) whose original spelling
+            // the segment judgement does not reach; a
+            // lone pair head or qualifier still stands.
+            return true;
+        }
         if k.len() > 64 && k.chars().all(|c| c.is_ascii_alphabetic()) {
             return false;
         }
@@ -1306,62 +1691,6 @@ pub fn separated_credential_key(k: &str) -> bool {
     // The qualifier label is judged by position, not
     // by a finite value-word list, so the next synonym
     // (`payload`, `body`, `field`) cannot expire it.
-    let host_shaped = segments.last().is_some_and(|last| {
-        (last.len() == 2 && last.chars().all(|c| c.is_ascii_alphabetic()))
-            || matches!(
-                last.as_str(),
-                "com"
-                    | "org"
-                    | "net"
-                    | "edu"
-                    | "gov"
-                    | "mil"
-                    | "int"
-                    | "info"
-                    | "biz"
-                    | "name"
-                    | "pro"
-                    | "aero"
-                    | "asia"
-                    | "cat"
-                    | "coop"
-                    | "jobs"
-                    | "mobi"
-                    | "museum"
-                    | "travel"
-                    | "cloud"
-                    | "app"
-                    | "dev"
-                    | "page"
-                    | "site"
-                    | "online"
-                    | "store"
-                    | "tech"
-                    | "xyz"
-                    | "top"
-                    | "club"
-                    | "vip"
-                    | "work"
-                    | "life"
-                    | "world"
-                    | "today"
-                    | "company"
-                    | "network"
-                    | "systems"
-                    | "solutions"
-                    | "service"
-                    | "socket"
-                    | "timer"
-                    | "mount"
-                    | "automount"
-                    | "target"
-                    | "path"
-                    | "slice"
-                    | "scope"
-                    | "device"
-                    | "swap"
-            )
-    });
     (cred_units >= 1 || pair_head_units >= 1) && !host_shaped
 }
 
@@ -1706,7 +2035,7 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
     // outside a Digest exchange; the supplement judges it
     // there). Numbered/plural forms judge as base keys.
     let exact_secret_key = |k: &str| -> bool {
-        if segment_credential_key(k) {
+        if segment_credential_key(k) || separated_credential_key(k) {
             return true;
         }
         let dec = decode_percent_rounds(k, 2);
@@ -1964,9 +2293,9 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                     || (seg.starts_with('=') && seg[1..].chars().all(|c| c.is_ascii_alphanumeric()))
             })
             && core.contains('=')
-            && !core
-                .split([';', ',', '|', '='])
-                .any(|seg| secret_word(seg) || glued_secret_key(seg))
+            && !core.split([';', ',', '|', '=']).any(|seg| {
+                secret_word(seg) || glued_secret_key(seg) || separated_credential_key(seg)
+            })
             && !crabby_redact::contains_secret(core)
         {
             return true;
@@ -2063,7 +2392,11 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
             // judgement leaked the other two verbatim.
             for pair in core.split(['&', ';', '#', '?', '/', '\\']) {
                 if let Some((k, _)) = pair.split_once('=') {
-                    if secret_word(k) || glued_secret_key(k) || segment_credential_key(k) {
+                    if secret_word(k)
+                        || glued_secret_key(k)
+                        || segment_credential_key(k)
+                        || separated_credential_key(k)
+                    {
                         return false;
                     }
                 }
@@ -2190,6 +2523,7 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                 && !secret_word(&dec)
                 && !glued_secret_key(&dec)
                 && !segment_credential_key(&dec)
+                && !separated_credential_key(&dec)
                 && !slash_pair_secret(core)
                 && dec
                     .chars()
@@ -2209,7 +2543,7 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                     .rsplit(['?', '/', '\\', '#', '&', ';', ',', '|'])
                     .next()
                     .unwrap_or(key);
-                if !secret_word(key) && !slash_secret_key(key) {
+                if !secret_word(key) && !slash_secret_key(key) && !separated_credential_key(key) {
                     return true;
                 }
             }
@@ -2286,7 +2620,7 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
             && separated_credential_key(
                 prev_token
                     .trim_start_matches('-')
-                    .trim_end_matches(|c: char| !c.is_ascii_alphanumeric()),
+                    .trim_end_matches(|c: char| !c.is_alphanumeric()),
             );
         if !tok.is_empty()
             && tok.chars().all(|c| matches!(c, '=' | ':' | '>'))
@@ -2353,6 +2687,27 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                     | "secret:"
             )
             || (glued_secret_key(&prev_token) && !prev_token.contains('='))
+            // Compound separated key (`monkey_data`,
+            // `magicdata`, `seed_phrase`, `token1x`,
+            // `loginé`, padded mega-label) redacts the
+            // spaced value like the other sinks. A lone
+            // credential noun in prose (`authentication
+            // required`) is not a spaced key here; the
+            // exact-key list and scheme handling above
+            // judge the lone keys that are.
+            || {
+                let key = prev_token
+                    .trim_start_matches('-')
+                    .trim_end_matches(|c: char| !c.is_alphanumeric());
+                separated_credential_key(key)
+                    && (!segment_credential_key(key)
+                        || key.contains(['_', '-', '.'])
+                        || key.chars().any(|c| c.is_ascii_digit() || !c.is_ascii())
+                        || key
+                            .chars()
+                            .zip(key.chars().skip(1))
+                            .any(|(a, b)| a.is_ascii_lowercase() && b.is_ascii_uppercase()))
+            }
             || prev_sep_key
             || ((secret_word(&prev_token) || glued_secret_key(&prev_token))
                 && (prev_token.ends_with(['=', ':']) || prev_token.ends_with("=>")))
@@ -2415,7 +2770,10 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                     .map(|part| {
                         if let Some((k, _)) = part.split_once('=') {
                             let key = k.rsplit(['?', '/']).next().unwrap_or(k);
-                            if secret_word(key) || glued_secret_key(key) {
+                            if secret_word(key)
+                                || glued_secret_key(key)
+                                || separated_credential_key(key)
+                            {
                                 format!("{k}=[redacted]")
                             } else {
                                 part.to_string()
@@ -2559,7 +2917,34 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                     // keys too, nothing else judges them.
                     let glued_key = glued_secret_key(key_seg);
                     let exact_assignment = sep_kind == b'=' && exact_secret_key(key_seg);
-                    let segment_key = separated_credential_key(key_seg);
+                    // A compound key behind a joiner
+                    // (`secretary,data/hunter`,
+                    // `secretary|data/hunter`) judges as
+                    // the compound, not only its last
+                    // segment (`data` alone stands).
+                    let joiner_compound = {
+                        let before_key = &trimmed[..trimmed.len() - key_seg.len()];
+                        let before_joiner = before_key.trim_end_matches(|c: char| {
+                            matches!(
+                                c,
+                                '?' | '&' | '#' | ';' | ',' | '|' | '/' | '\\' | '=' | ':'
+                            )
+                        });
+                        let prev_seg = before_joiner
+                            .rsplit(|c: char| {
+                                matches!(
+                                    c,
+                                    '?' | '&' | '#' | ';' | ',' | '|' | '/' | '\\' | '=' | ':'
+                                )
+                            })
+                            .next()
+                            .unwrap_or("");
+                        !prev_seg.is_empty()
+                            && separated_credential_key(&format!("{prev_seg}_{key_seg}"))
+                    };
+                    let segment_key = separated_credential_key(key_seg)
+                        || separated_credential_key(trimmed)
+                        || joiner_compound;
                     let key_secret = if sep_kind == b'=' {
                         // Segment judgement too: a separator
                         // run before the assignment
@@ -2922,6 +3307,7 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
         let innocent = ((flag.starts_with('-')
             && !secret_word(flag)
             && !glued_secret_key(flag)
+            && !separated_credential_key(flag.trim_start_matches('-'))
             && !(flag.starts_with('-') && !flag.starts_with("--") && flag.ends_with('p')))
             || matches!(flag, "--user" | "-u" | "--username" | "--proxy-user"))
             && !crabby_redact::contains_secret(&format!("{flag}={val}"))
@@ -7899,6 +8285,265 @@ mod remy_1910_unitfiles_tests {
         assert!(out.contains("banana"), "{out}");
         let out = redact_exec("/bin/app token2keyboard=banana");
         assert!(out.contains("banana"), "{out}");
+        // Benign word carrying value content judges in
+        // every spelling and position, not only as an
+        // adjacent listed tail in one glued segment:
+        // camel, separated, dotted, plural/intervening,
+        // unlisted tails, and value content at any
+        // offset of a mega-label, reversed included.
+        for key in [
+            "secretaryData",
+            "authorData",
+            "keyboardData",
+            "tokenizeData",
+            "pinboardData",
+            "secretary_data",
+            "secretary-data",
+            "secretary.data",
+            "app.secretary.data",
+            "app.secretary.content",
+            "app.secretary.link",
+            "author_data",
+            "keyboard_data",
+            "monkey_data",
+            "tokenize_data",
+            "monkeydata",
+            "secretarystuff",
+            "monkey_data=hunter2secret",
+        ] {
+            let exec = if key.contains('=') {
+                format!("/bin/app {key}")
+            } else {
+                format!("/bin/app {key}:hunter2secret")
+            };
+            let out = redact_exec(&exec);
+            assert!(!out.contains("hunter2secret"), "{exec} -> {out}");
+        }
+        for exec in [
+            format!("/bin/app secretary{}data:hunter2secret", "x".repeat(60)),
+            format!("/bin/app secretary{}content:hunter2secret", "x".repeat(60)),
+            format!("/bin/app secretary{}link:hunter2secret", "x".repeat(60)),
+            format!("/bin/app secretary{}url:hunter2secret", "x".repeat(60)),
+            format!("/bin/app secretary{}phrase:hunter2secret", "x".repeat(60)),
+            format!("/bin/app secretary{}answer:hunter2secret", "x".repeat(60)),
+            format!("/bin/app secretary{}hash:hunter2secret", "x".repeat(60)),
+            format!("/bin/app secretary{}info:hunter2secret", "x".repeat(60)),
+            format!("/bin/app secretary{}id:hunter2secret", "x".repeat(60)),
+            format!("/bin/app secretary{}value:hunter2secret", "x".repeat(60)),
+            format!("/bin/app secretary{}string:hunter2secret", "x".repeat(60)),
+            format!("/bin/app monkey{}data:hunter2secret", "x".repeat(60)),
+            format!("/bin/app author{}data:hunter2secret", "x".repeat(60)),
+            format!("/bin/app keyboard{}data:hunter2secret", "x".repeat(60)),
+            format!("/bin/app tokenize{}data:hunter2secret", "x".repeat(60)),
+            format!(
+                "/bin/app secretary{}data{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!("/bin/app data{}secretary:hunter2secret", "x".repeat(60)),
+            format!("/bin/app link{}secretary:hunter2secret", "x".repeat(60)),
+            format!("/bin/app content{}author:hunter2secret", "x".repeat(60)),
+            format!("/bin/app hash{}keyboard:hunter2secret", "x".repeat(60)),
+            // Plural / intervening forms, middle-padded.
+            format!(
+                "/bin/app {}authorsdata{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "/bin/app {}keyboardsdata{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "/bin/app {}monkeysdata{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "/bin/app {}tokenizesdata{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "/bin/app {}secretarysdata{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "/bin/app {}secretaryzzdata{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "/bin/app {}secretaryxdata{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            // Unlisted value tails, padded every way.
+            format!(
+                "/bin/app {}secretarystuff{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "/bin/app {}secretarything{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "/bin/app {}secretaryitem{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "/bin/app {}secretarynote{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "/bin/app {}secretaryoutput{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "/bin/app {}secretaryresult{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "/bin/app {}authorstuff{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "/bin/app {}keyboardstuff{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!("/bin/app {}secretarystuff:hunter2secret", "x".repeat(60)),
+            format!("/bin/app secretarystuff{}:hunter2secret", "x".repeat(60)),
+            // Mega head judgement derives from the
+            // segment vocabulary: words judging bare
+            // judge at the end of, inside, and at the
+            // start of a mega-label, benign-start too.
+            format!("/bin/app {}ntlm:hunter2secret", "x".repeat(60)),
+            format!("/bin/app {}negotiate:hunter2secret", "x".repeat(60)),
+            format!("/bin/app {}parol:hunter2secret", "x".repeat(60)),
+            format!("/bin/app {}sshrsa:hunter2secret", "x".repeat(60)),
+            format!("/bin/app {}sshdss:hunter2secret", "x".repeat(60)),
+            format!("/bin/app {}sshed25519:hunter2secret", "x".repeat(60)),
+            format!("/bin/app secretary{}ntlm:hunter2secret", "x".repeat(60)),
+            format!("/bin/app secretary{}sshrsa:hunter2secret", "x".repeat(60)),
+            format!(
+                "/bin/app secretary{}sshed25519:hunter2secret",
+                "x".repeat(60)
+            ),
+            format!("/bin/app monkey{}ntlm:hunter2secret", "x".repeat(60)),
+            format!("/bin/app monkey{}sshrsa:hunter2secret", "x".repeat(60)),
+            format!("/bin/app monkey{}sshed25519:hunter2secret", "x".repeat(60)),
+            format!("/bin/app ntlm{}:hunter2secret", "x".repeat(60)),
+            format!(
+                "/bin/app {}negotiate{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            // Digit/accent splices do not shield the
+            // compound, in any position.
+            format!(
+                "/bin/app {}secretarydata1{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "/bin/app {}secretary2data{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "/bin/app {}author2data{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "/bin/app {}magicdata1{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "/bin/app {}tokendata1{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "/bin/app {}secretarydataé{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+        ] {
+            let out = redact_exec(&exec);
+            assert!(!out.contains("hunter2secret"), "{exec} -> {out}");
+        }
+        for key in [
+            "token1x",
+            "secret1x",
+            "auth1x",
+            "seed1x",
+            "password1x",
+            "login1x",
+            "reset1x",
+            "magic1x",
+            "token2x",
+            "token12xy",
+            "magic2data",
+            "secretary2data",
+            "loginé",
+            "magicé",
+            "tokené",
+            "secreté",
+            "authé",
+            "seedé",
+            "secretaryé",
+            "logine\u{0301}",
+            "secretaryContent",
+            "monkeyData",
+            "data_secretary",
+            "content_author",
+            "monkey_author",
+            "pass1word",
+            "mon1keydata",
+            "sec1retarydata",
+        ] {
+            let exec = format!("/bin/app {key}:hunter2secret");
+            let out = redact_exec(&exec);
+            assert!(!out.contains("hunter2secret"), "{exec} -> {out}");
+        }
+        // Padded benign words and benign hosts stand.
+        for (exec, keep) in [
+            (
+                "/bin/app secretary.example.com/guide",
+                "secretary.example.com/guide",
+            ),
+            (
+                "/bin/app author.example.com/guide",
+                "author.example.com/guide",
+            ),
+            (
+                "/bin/app monkey.example.com/guide",
+                "monkey.example.com/guide",
+            ),
+            ("/bin/app secretary.service:8080", "secretary.service:8080"),
+            ("/bin/app secretary:banana", "banana"),
+            ("/bin/app monkey_data=banana", "[redacted]"),
+            ("/bin/app secretary,data/hunter2secret", "[redacted]"),
+            ("/bin/app secretary|data/hunter2secret", "[redacted]"),
+            ("/bin/app loginà hunter2secret", "[redacted]"),
+            ("/bin/app monkeyé hunter2secret", "[redacted]"),
+            ("/bin/app monkey_author hunter2secret", "[redacted]"),
+        ] {
+            let out = redact_exec(exec);
+            assert!(out.contains(keep), "{exec} -> {out}");
+        }
     }
 
     #[test]
