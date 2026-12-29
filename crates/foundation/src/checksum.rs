@@ -210,12 +210,41 @@ pub fn exp_neg_parts(y: f64) -> (f64, i32) {
     ((q - exponent).exp2(), exponent as i32)
 }
 
+/// Neumaier compensated addition of `x` into
+/// `(sum, compensation)`, matching the identical plain
+/// clock `compensated_add` copies this replaces.
+pub fn compensated_add((sum, compensation): (f64, f64), x: f64) -> (f64, f64) {
+    let total = sum + x;
+    let error = if sum.abs() >= x.abs() {
+        (sum - total) + x
+    } else {
+        (x - total) + sum
+    };
+    (total, compensation + error)
+}
+
+/// As [`compensated_add`], but a non-finite total resets
+/// the compensation to zero, matching the identical
+/// finite-guard clock `compensated_add` copies.
+pub fn compensated_add_finite((sum, compensation): (f64, f64), x: f64) -> (f64, f64) {
+    let total = sum + x;
+    if !total.is_finite() {
+        return (total, 0.0);
+    }
+    let error = if sum.abs() >= x.abs() {
+        (sum - total) + x
+    } else {
+        (x - total) + sum
+    };
+    (total, compensation + error)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        adler32, adler32_chunked, below_max1, below_with, crc32, decompose_f64, der_len, der_wrap,
-        exp_neg_parts, lit_code, norm360, png_chunk, union_find, unit_f64, xorshift64_below,
-        xorshift64_next, xorshift64star_next,
+        adler32, adler32_chunked, below_max1, below_with, compensated_add, compensated_add_finite,
+        crc32, decompose_f64, der_len, der_wrap, exp_neg_parts, lit_code, norm360, png_chunk,
+        union_find, unit_f64, xorshift64_below, xorshift64_next, xorshift64star_next,
     };
 
     #[test]
@@ -408,5 +437,32 @@ mod tests {
         assert_eq!(exp_neg_parts(1.0e6), (1.0, -2_000_000));
         assert_eq!(exp_neg_parts(f64::INFINITY), (1.0, -2_000_000));
         assert_eq!(exp_neg_parts(f64::NAN), (1.0, -2_000_000));
+    }
+
+    #[test]
+    fn compensated_add_variants_pin_clock_copies() {
+        // Exact addition keeps the compensation untouched.
+        assert_eq!(compensated_add((1.5, 0.25), 2.25), (3.75, 0.25));
+        assert_eq!(compensated_add_finite((1.5, 0.25), 2.25), (3.75, 0.25));
+        // A unit lost below 1e16's ulp lands in compensation,
+        // from either operand order.
+        assert_eq!(compensated_add((1.0e16, 0.0), 1.0), (1.0e16, 1.0));
+        assert_eq!(compensated_add((1.0, 0.0), 1.0e16), (1.0e16, 1.0));
+        assert_eq!(compensated_add_finite((1.0e16, 0.0), 1.0), (1.0e16, 1.0));
+        // Cancellation back to zero preserves compensation.
+        assert_eq!(compensated_add((1.0e16, 1.0), -1.0e16), (0.0, 1.0));
+        // Plain variant propagates a non-finite compensation;
+        // finite variant resets it to zero instead.
+        assert_eq!(
+            compensated_add((1.0e308, 0.5), 1.0e308),
+            (f64::INFINITY, f64::NEG_INFINITY)
+        );
+        assert_eq!(
+            compensated_add_finite((1.0e308, 0.5), 1.0e308),
+            (f64::INFINITY, 0.0)
+        );
+        let (total, compensation) = compensated_add_finite((1.0, 0.5), f64::NAN);
+        assert!(total.is_nan());
+        assert_eq!(compensation, 0.0);
     }
 }
