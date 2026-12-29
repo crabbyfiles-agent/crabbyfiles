@@ -1186,7 +1186,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn proof2211_app_pal_resolved_system_a11y() {
         use ui::{AccessibilitySettings, SystemPreferences};
         // System HC + explicit reduced transparency: HC wins

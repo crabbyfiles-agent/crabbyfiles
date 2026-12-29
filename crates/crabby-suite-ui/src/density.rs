@@ -96,8 +96,11 @@ fn clean_absolute_path(p: &str) -> Option<std::path::PathBuf> {
                 || stem.eq_ignore_ascii_case("aux")
                 || stem.eq_ignore_ascii_case("nul")
                 || (stem.len() == 4
-                    && (stem[..3].eq_ignore_ascii_case("com")
-                        || stem[..3].eq_ignore_ascii_case("lpt"))
+                    // Byte-wise: a 4-byte stem need not be
+                    // ASCII (`éé`), so &stem[..3] can split a
+                    // char and panic on a legitimate path.
+                    && (stem.as_bytes()[..3].eq_ignore_ascii_case(b"com")
+                        || stem.as_bytes()[..3].eq_ignore_ascii_case(b"lpt"))
                     && stem.as_bytes()[3].is_ascii_digit()))
     };
     let bad_segment = p.split(['/', '\\']).any(|seg| {
@@ -624,6 +627,17 @@ mod density_tests {
         assert_eq!(clean_absolute_path("/home/u/settings.toml."), None);
         assert_eq!(clean_absolute_path("/home/u/settings.toml:x"), None);
         assert_eq!(clean_absolute_path("/home/u/NUL"), None);
+        // Device names stay refused with an extension.
+        assert_eq!(clean_absolute_path("/home/u/NUL.txt"), None);
+        assert_eq!(clean_absolute_path("/home/u/COM1.txt"), None);
+        assert_eq!(clean_absolute_path("/home/u/lpt9.toml"), None);
+        // Multibyte 4-byte stems are legitimate path
+        // segments, not device names, and must not panic
+        // on a non-char-boundary slice.
+        assert!(clean_absolute_path("/home/éé/settings.toml").is_some());
+        assert!(clean_absolute_path("/home/éab/settings.toml").is_some());
+        assert!(clean_absolute_path("/home/abé/settings.toml").is_some());
+        assert!(clean_absolute_path("/home/u/éé.txt").is_some());
         assert!(clean_absolute_path("/home/u/.config/crabby/settings.toml").is_some());
         assert_eq!(clean_absolute_path(&"/".repeat(5000)), None);
         // Forged metrics pill radius fails closed.

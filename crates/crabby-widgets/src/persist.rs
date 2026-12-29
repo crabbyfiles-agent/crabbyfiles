@@ -487,6 +487,12 @@ impl<'a> Parser<'a> {
             Some(b'1'..=b'9') => {
                 while digit(self, self.pos) {
                     self.pos += 1;
+                    // Cap inside the loop: a megabyte of
+                    // digits is refused at the bound, not
+                    // scanned whole first.
+                    if self.pos - start > MAX_JSON_NUMBER_BYTES {
+                        return Err(self.error("number token too long"));
+                    }
                 }
             }
             _ => return Err(self.error("bad number")),
@@ -498,6 +504,9 @@ impl<'a> Parser<'a> {
             }
             while digit(self, self.pos) {
                 self.pos += 1;
+                if self.pos - start > MAX_JSON_NUMBER_BYTES {
+                    return Err(self.error("number token too long"));
+                }
             }
         }
         if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
@@ -510,6 +519,9 @@ impl<'a> Parser<'a> {
             }
             while digit(self, self.pos) {
                 self.pos += 1;
+                if self.pos - start > MAX_JSON_NUMBER_BYTES {
+                    return Err(self.error("number token too long"));
+                }
             }
         }
         if self.pos - start > MAX_JSON_NUMBER_BYTES {
@@ -1631,6 +1643,11 @@ mod proof24_tests {
         assert!(deserialize_board(&long_key).unwrap_err().len() < 200);
         let long_num = format!("{{\"version\":{}}}", "1".repeat(5_000));
         assert!(deserialize_board(&long_num).unwrap_err().len() < 200);
+        // Fraction/exponent digit runs hit the same cap.
+        let long_frac = format!("{{\"version\":1.{}}}", "1".repeat(5_000));
+        assert!(deserialize_board(&long_frac).unwrap_err().len() < 200);
+        let long_exp = format!("{{\"version\":1e{}}}", "1".repeat(5_000));
+        assert!(deserialize_board(&long_exp).unwrap_err().len() < 200);
         let mut board = Board::starter();
         board.widgets.truncate(1);
         let text = serialize_board(&board).replace(

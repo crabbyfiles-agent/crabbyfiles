@@ -131,7 +131,7 @@ pub struct OsTokens {
 
 /// Black or white, whichever contrasts better on `bg`
 /// (composited over `surface` when translucent).
-fn ink_on(bg: Color, surface: Color) -> Color {
+fn black_or_white_ink(bg: Color, surface: Color) -> Color {
     let lum = |c: Color| {
         let f = |v: u8| {
             let v = v as f32 / 255.0;
@@ -237,7 +237,7 @@ pub fn tokens(kind: ThemeKind, accent: Color) -> OsTokens {
     };
     // on_accent is contrast-chosen, not always white: white
     // on the crab/shell accents is 3.1-4.2:1, under AA.
-    tok.on_accent = ink_on(accent, tok.surface0);
+    tok.on_accent = black_or_white_ink(accent, tok.surface0);
     tok.accent_ink = tok.on_accent;
     tok
 }
