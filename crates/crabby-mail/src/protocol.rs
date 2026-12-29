@@ -349,52 +349,81 @@ pub(crate) fn scrub(text: &str, secret: Option<&Secret>) -> String {
 /// encoding wherever it sits (glued to alphanumerics, wrapped
 /// in punctuation, split by whitespace/punctuation, or in
 /// the URL-safe alphabet), and [`redact_base64_tokens`]
-/// decodes whole tokens, which also covers secrets too
-/// short to have a distinctive encoding core.
+/// decodes whole tokens as a second, independent check.
 fn redact_base64_carrying(text: &str, secret: &[u8]) -> String {
     redact_base64_tokens(&redact_base64_core(text, secret), secret)
 }
 
-/// The fully-determined interior of `base64(prefix ++ secret
-/// ++ suffix)` for each prefix length mod 3: the encoding
-/// characters whose six bits all come from secret bytes.
-/// Whatever the prefix/suffix actually are, and whether the
-/// alphabet is standard or URL-safe, an echo of a composite
-/// containing the secret contains one of these cores (with
-/// `+`/`/` possibly written `-`/`_`). Characters at the
-/// core's edges mix secret bits with neighbour bits, so they
-/// are not part of the pattern; redacting the core plus its
-/// contiguous run removes them along with the rest of the
-/// token in the glued/wrapped cases.
-fn base64_secret_cores(secret: &[u8]) -> Vec<Vec<u8>> {
-    // Below four characters a core is not distinctive enough
-    // to redact on sight; short secrets rely on the token
-    // pass. A 4-byte secret already yields cores of 4-5.
+/// One encoding character of a secret pattern: the six-bit
+/// value's bits selected by `mask` are determined by secret
+/// bytes and must equal `value`; the remaining bits come
+/// from neighbouring prefix/suffix/padding bytes and may be
+/// anything. Interior characters have `mask == 0b11_1111`.
+type CoreChar = (u8, u8);
+
+/// The secret-determined characters of
+/// `base64(prefix ++ secret ++ suffix)` for each prefix
+/// length mod 3. Whatever the prefix/suffix actually are,
+/// and whether the alphabet is standard or URL-safe, an
+/// echo of a composite containing the secret contains one
+/// of these patterns (with `+`/`/` possibly written
+/// `-`/`_`); redacting the pattern plus its contiguous run
+/// removes the rest of the token in the glued/wrapped
+/// cases.
+///
+/// For secrets of four bytes or more the pattern is the
+/// fully-determined interior (every bit from secret bytes,
+/// at least four characters). A 1-3 byte secret has no such
+/// interior at every phase, so its pattern also includes
+/// the edge characters that mix secret bits with neighbour
+/// bits, masked to just the secret-determined bits. That
+/// keeps the pattern exactly as distinctive as the secret
+/// itself (8/16/24 determined bits) instead of dropping
+/// short secrets to whole-token decoding only, which glued,
+/// split, and URL-safe echoes evade.
+fn base64_secret_cores(secret: &[u8]) -> Vec<Vec<CoreChar>> {
     const MIN_CORE: usize = 4;
-    let mut cores: Vec<Vec<u8>> = Vec::new();
+    fn value_of(ch: u8) -> u8 {
+        match ch {
+            b'A'..=b'Z' => ch - b'A',
+            b'a'..=b'z' => ch - b'a' + 26,
+            b'0'..=b'9' => ch - b'0' + 52,
+            b'+' => 62,
+            _ => 63, // '/'
+        }
+    }
+    let short = secret.len() < 4;
+    let mut cores: Vec<Vec<CoreChar>> = Vec::new();
     for phase in 0..3usize {
         let mut plain = vec![0u8; phase];
         plain.extend_from_slice(secret);
         plain.extend_from_slice(&[0, 0]);
         let encoded = base64_encode(&plain);
-        let mut core = Vec::new();
+        let mut core: Vec<CoreChar> = Vec::new();
         for (q, &ch) in encoded.as_bytes().iter().enumerate() {
+            if ch == b'=' {
+                continue;
+            }
             let group = q / 4;
-            // Source byte positions for this character.
-            let sources: &[usize] = match q % 4 {
-                0 => &[3 * group],
-                1 => &[3 * group, 3 * group + 1],
-                2 => &[3 * group + 1, 3 * group + 2],
-                _ => &[3 * group + 2],
+            // Which of this character's six bits come from
+            // each source byte (value bits, MSB first).
+            let parts: &[(usize, u8)] = match q % 4 {
+                0 => &[(3 * group, 0b11_1111)],
+                1 => &[(3 * group, 0b11_0000), (3 * group + 1, 0b00_1111)],
+                2 => &[(3 * group + 1, 0b11_1100), (3 * group + 2, 0b00_0011)],
+                _ => &[(3 * group + 2, 0b11_1111)],
             };
-            if sources
-                .iter()
-                .all(|&pos| pos >= phase && pos < phase + secret.len())
-            {
-                core.push(ch);
+            let mut mask = 0u8;
+            for &(pos, bits) in parts {
+                if pos >= phase && pos < phase + secret.len() {
+                    mask |= bits;
+                }
+            }
+            if mask == 0b11_1111 || (short && mask != 0) {
+                core.push((value_of(ch) & mask, mask));
             }
         }
-        if core.len() >= MIN_CORE && !cores.contains(&core) {
+        if (short || core.len() >= MIN_CORE) && !cores.contains(&core) {
             cores.push(core);
         }
     }
@@ -408,15 +437,17 @@ fn base64_secret_cores(secret: &[u8]) -> Vec<Vec<u8>> {
 /// a list of echo shapes: between consecutive core
 /// characters any run of non-alphanumeric separators may be
 /// skipped (whitespace/punctuation wrapping or splitting,
-/// including `-`/`_`/`+`/`/`/`=` used as separators), and a
-/// core `+`/`/` may be written `-`/`_` (URL-safe) — the
+/// including `-`/`_`/`+`/`/`/`=` used as separators), and
+/// `+`/`/` may be written `-`/`_` (URL-safe) — the
 /// ambiguous characters are tried both as encoding and as
 /// separator. Alphanumerics may never be skipped, so a match
 /// means the text's alphanumeric stream literally contains
-/// the secret's encoding core; benign base64-looking words,
+/// the secret's encoding pattern, masked edge characters
+/// included for short secrets; benign base64-looking words,
 /// which do not, stand. Glued alphanumeric prefix/suffix
-/// needs no special case: the core is a substring, and the
-/// redaction span expands over the whole contiguous run.
+/// needs no special case: the pattern is a substring, and
+/// the redaction span expands over the whole contiguous
+/// run.
 ///
 /// The search is a memoised scan over (position, core index)
 /// states with a hard expansion budget; a hostile line that
@@ -429,8 +460,18 @@ fn redact_base64_core(text: &str, secret: &[u8]) -> String {
         // that matching skips in bulk.
         b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_')
     }
-    fn matches_byte(b: u8, core: u8) -> bool {
-        b == core || (core == b'+' && b == b'-') || (core == b'/' && b == b'_')
+    fn matches_byte(b: u8, core: CoreChar) -> bool {
+        // Six-bit value in either alphabet; `-`/`_` are the
+        // URL-safe spellings of `+`/`/`.
+        let value = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return false,
+        };
+        value & core.1 == core.0
     }
     let cores = base64_secret_cores(secret);
     if cores.is_empty() {
@@ -11407,6 +11448,93 @@ mod tests {
              try_again_later {benign_token} refused"
         );
         assert_eq!(scrub(&benign, Some(&secret)), benign);
+    }
+
+    #[test]
+    fn remy_2543_sasl_short_secret_glued_split_urlsafe_every_phase() {
+        // 1/2/3-byte secrets have no four-character fully
+        // determined core at every prefix phase, so these
+        // echoes used to survive unless the whole token
+        // decoded. Runtime-constructed fixtures: prefixes of
+        // length 0/1/2 (and PLAIN-shaped ones of length
+        // 5/6/7) cycle every phase; suffixes cover the
+        // secret ending the composite (PLAIN) and the
+        // XOAUTH2 `\x01\x01` tail.
+        for secret_text in ["x", "xY", "xYz"] {
+            let secret = Secret::new(secret_text);
+            let mut composites: Vec<String> = Vec::new();
+            for prefix in ["", "a", "ab", "\0may\0", "\0maya\0", "\0mayaa\0"] {
+                for suffix in ["", "\x01\x01"] {
+                    let mut plain = prefix.as_bytes().to_vec();
+                    plain.extend_from_slice(secret_text.as_bytes());
+                    plain.extend_from_slice(suffix.as_bytes());
+                    composites.push(crate::base64_encode(&plain));
+                }
+            }
+            for composite in &composites {
+                let urlsafe = composite
+                    .replace('+', "-")
+                    .replace('/', "_")
+                    .trim_end_matches('=')
+                    .to_string();
+                let mut variants = vec![
+                    composite.clone(),
+                    format!("q{composite}"),
+                    format!("prefix{composite}"),
+                    format!("{composite}q"),
+                    format!("{composite}suffix"),
+                    format!("q{composite}q"),
+                    format!("[{composite}]"),
+                    urlsafe.clone(),
+                    format!("q{urlsafe}q"),
+                ];
+                // Split at every point, including inside the
+                // secret's encoding, by whitespace and by
+                // punctuation; URL-safe split too.
+                for at in 1..composite.len() {
+                    for sep in [" ", ".", "-", "_", "/", "=", " - "] {
+                        variants.push(format!("{}{sep}{}", &composite[..at], &composite[at..]));
+                    }
+                }
+                let mid = urlsafe.len() / 2;
+                for sep in [" ", ".", "-"] {
+                    variants.push(format!("{}{sep}{}", &urlsafe[..mid], &urlsafe[mid..]));
+                }
+                // Separator between every character.
+                for sep in [" ", "."] {
+                    variants.push(
+                        composite
+                            .chars()
+                            .map(|c| c.to_string())
+                            .collect::<Vec<_>>()
+                            .join(sep),
+                    );
+                }
+                for variant in variants {
+                    let out = scrub(
+                        &format!("NO AuthenticationFailed {variant} InvalidCredentials refused"),
+                        Some(&secret),
+                    );
+                    assert!(
+                        !out.contains(composite),
+                        "leaked echo for {secret_text:?}: {out}"
+                    );
+                    assert!(out.contains("<redacted>"), "not redacted: {out}");
+                    assert!(out.contains("AuthenticationFailed"), "benign eaten: {out}");
+                    assert!(out.contains("InvalidCredentials"), "benign eaten: {out}");
+                }
+            }
+            // Benign base64-looking words stand for the same
+            // short secrets: prose, hyphenated/underscored
+            // words, and a real base64 token not carrying
+            // the secret.
+            let benign_token = crate::base64_encode(b"hello world, this is benign");
+            let benign = format!(
+                "NO AuthenticationFailed InvalidCredentials server-unavailable \
+                 try_again_later {benign_token} refused"
+            );
+            assert_eq!(scrub(&benign, Some(&secret)), benign);
+        }
     }
 
     #[test]
