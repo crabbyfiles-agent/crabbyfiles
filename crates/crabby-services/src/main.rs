@@ -816,6 +816,17 @@ fn redact_secrets_prefix(text: &str, max_chars: usize) -> (String, bool) {
                     && ((!key.contains(['.', '/', '\\']) || tok.starts_with('-'))
                         || (!key.contains(['/', '\\'])
                             && crabby_services::unitfiles::separated_credential_key(&key))))
+                // Dotted config key whose segment judgement
+                // alone is benign -- interleaved pair halves
+                // (`app.de.config.passe`,
+                // `magic.config.link`) or glued pair
+                // (`app.depasse`) -- still redacts the
+                // spaced value; host-shaped dotted tokens
+                // (`api.example.com`) stand by the same
+                // separated judgement.
+                || (key.contains('.')
+                    && !key.contains(['/', '\\'])
+                    && crabby_services::unitfiles::separated_credential_key(&key))
             {
                 redact_next = true;
             }
@@ -919,6 +930,71 @@ fn redact_secrets_prefix(text: &str, max_chars: usize) -> (String, bool) {
 }
 
 fn contains_secret(text: &str) -> bool {
+    // Host/unit-shaped authority plus benign path stands
+    // even when a label is a credential word
+    // (`password.example.com/guide`,
+    // `token.example.org/guide`), mirroring display:
+    // the dotted guard calls it a host, and no path
+    // segment behind it is a slash credential pair.
+    if !text.contains(['=', '@', ' ', '%'])
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '\\'))
+    {
+        let authority = text.split(['/', '\\', ':']).next().unwrap_or(text);
+        let final_label = authority
+            .rsplit('.')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let host_shaped = authority.contains('.')
+            && !crabby_services::unitfiles::separated_credential_key(authority)
+            && ((final_label.len() == 2 && final_label.chars().all(|c| c.is_ascii_alphabetic()))
+                || matches!(
+                    final_label.as_str(),
+                    "com"
+                        | "org"
+                        | "net"
+                        | "edu"
+                        | "gov"
+                        | "mil"
+                        | "int"
+                        | "info"
+                        | "biz"
+                        | "name"
+                        | "pro"
+                        | "museum"
+                        | "travel"
+                        | "cloud"
+                        | "app"
+                        | "dev"
+                        | "page"
+                        | "site"
+                        | "online"
+                        | "store"
+                        | "tech"
+                        | "xyz"
+                        | "top"
+                        | "club"
+                        | "service"
+                        | "socket"
+                        | "timer"
+                        | "mount"
+                        | "target"
+                        | "slice"
+                        | "scope"
+                        | "device"
+                        | "swap"
+                ));
+        let path_benign = text.split(['/', '\\']).skip(1).all(|seg| {
+            seg.is_empty()
+                || (!crabby_services::unitfiles::slash_secret_key(seg)
+                    && !crabby_services::unitfiles::separated_credential_key(seg))
+        });
+        if host_shaped && path_benign {
+            return false;
+        }
+    }
     // Valid service/launchd identity keys are not secrets.
     // Lowercase hoisted once: per-word lower-casing allocated
     // a fresh copy of the whole text for every denylisted
@@ -6442,12 +6518,28 @@ mod remy_1910_main_tests {
             "seed.config.phrase:hunter2secret",
             "app.password.hash:hunter2secret",
             "config.credential.id/hunter2secret",
+            // Pair halves from the segment pair table
+            // and generative value labels judge in the
+            // persist gate too.
+            "app.de.config.passe:hunter2secret",
+            "de.config.passe/hunter2secret",
+            "app.depasse:hunter2secret",
+            "app.password.data:hunter2secret",
+            "app.password.content:hunter2secret",
+            "app.password.text:hunter2secret",
+            "app.credential.data:hunter2secret",
+            "config.token.data/hunter2secret",
+            "app.magic.data:hunter2secret",
+            "app.signed.data:hunter2secret",
+            "app.password.payload:hunter2secret",
         ] {
             assert!(contains_secret(input), "contains {input:?}");
         }
         for input in [
             "https://api.example.com/v1",
             "api.example.com/v1",
+            "seed.example.com/guide",
+            "password.example.com/guide",
             "code.service",
             "monkey=banana",
             "author=alice",
@@ -6466,12 +6558,23 @@ mod remy_1910_main_tests {
             "seed.config.phrase hunter2secret",
             "app.password.hash hunter2secret",
             "config.credential.id hunter2secret",
+            "app.de.config.passe hunter2secret",
+            "app.depasse hunter2secret",
+            "app.password.data hunter2secret",
+            "config.token.data hunter2secret",
+            "app.magic.data hunter2secret",
+            "app.signed.data hunter2secret",
+            "magic.config.link hunter2secret",
         ] {
             let out = redact_secrets(input);
             assert!(!out.contains("hunter2secret"), "{input} -> {out}");
         }
         let out = redact_secrets("monkey banana");
         assert!(out.contains("banana"), "{out}");
+        for input in ["api.example.com banana"] {
+            let out = redact_secrets(input);
+            assert!(out.contains("banana"), "{input} -> {out}");
+        }
     }
 
     #[test]

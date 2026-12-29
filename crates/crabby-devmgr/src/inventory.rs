@@ -1133,6 +1133,32 @@ fn secret_assignment_ranges(field: &str) -> Vec<(usize, usize)> {
         });
         table[from.min(bytes.len())]
     };
+    // Any separator punctuation joins a qualifier run
+    // (`;value`, `,value`, `&value`, `?value`, `$value`,
+    // `%value`, `\\value`, `|value`, `..value`): the
+    // services judgement splits on any separator, so a
+    // finite separator list here expires on the next
+    // punctuation. Assignment (`=`/`:`), quotes, and
+    // bracket/angle delimiters are structural, not
+    // separators.
+    let is_separator = |b: u8| {
+        b.is_ascii_punctuation()
+            && !matches!(
+                b,
+                b'=' | b':'
+                    | b'"'
+                    | b'\''
+                    | b'`'
+                    | b'<'
+                    | b'>'
+                    | b'('
+                    | b')'
+                    | b'['
+                    | b']'
+                    | b'{'
+                    | b'}'
+            )
+    };
     // Separator qualifier run (`\value`, `|value`,
     // `..value`, `./value`, chained): one or more
     // separators -- any of them, empty segments included
@@ -1147,10 +1173,7 @@ fn secret_assignment_ranges(field: &str) -> Vec<(usize, usize)> {
         let mut segments = 0usize;
         loop {
             let sep_start = m;
-            while matches!(
-                bytes.get(m),
-                Some(b'.' | b'/' | b'\\' | b'|' | b'+' | b'~' | b'@' | b'#' | b'^' | b'*')
-            ) {
+            while bytes.get(m).is_some_and(|b| is_separator(*b)) {
                 m += 1;
             }
             if m == sep_start || !bytes.get(m).is_some_and(|c| c.is_ascii_alphanumeric()) {
@@ -1259,25 +1282,107 @@ fn secret_assignment_ranges(field: &str) -> Vec<(usize, usize)> {
                             // stands.
                             let tail_end = run_end_of(&mut run_end, k);
                             let tail = field[k..tail_end].to_ascii_lowercase();
+                            // Credential/qualifier vocabulary
+                            // matching the services segment
+                            // judgement, so a tail kin
+                            // (`2cookie`, `2session`, `2cert`,
+                            // `2signature`, `2nonce`, `2csrf`,
+                            // `2jwt`, `2sid`, `2passphrase`,
+                            // `2opaque`) cannot expire here
+                            // while judging there. A longer
+                            // different word (`token2fast`)
+                            // stands by the boundary rule.
                             const QUALIFIER_WORDS: &[&str] = &[
+                                "authenticationinfo",
+                                "securityanswer",
+                                "secretanswer",
+                                "passwordhint",
+                                "passwordhash",
                                 "authenticator",
                                 "securitykey",
+                                "mnemonicphrase",
+                                "verificationcode",
+                                "onetimecode",
+                                "recoverycode",
+                                "backupcode",
+                                "securitycode",
+                                "encryptionkey",
+                                "credentials",
                                 "credential",
+                                "certificate",
+                                "passphrase",
+                                "privatekey",
+                                "secretkey",
+                                "accesskey",
+                                "sessionkey",
+                                "signingkey",
+                                "masterkey",
+                                "seedphrase",
+                                "magiclink",
+                                "signedurl",
+                                "signedlink",
                                 "biometric",
+                                "signature",
+                                "sessionid",
+                                "authcode",
                                 "webauthn",
                                 "password",
+                                "passcode",
+                                "mnemonic",
+                                "verifier",
                                 "passkey",
+                                "authkey",
+                                "sshkey",
+                                "apikey",
+                                "cookie",
+                                "session",
                                 "factor",
                                 "secret",
+                                "bearer",
+                                "opaque",
+                                "passwd",
+                                "phrase",
+                                "nonce",
+                                "cnonce",
                                 "token",
+                                "value",
+                                "data",
+                                "content",
+                                "text",
+                                "payload",
+                                "body",
+                                "field",
+                                "string",
+                                "digest",
+                                "oauth",
+                                "basic",
+                                "cert",
                                 "fido",
                                 "totp",
                                 "code",
                                 "auth",
+                                "hash",
+                                "salt",
+                                "file",
+                                "path",
+                                "store",
+                                "link",
+                                "url",
+                                "info",
+                                "answer",
+                                "seed",
+                                "csrf",
+                                "xsrf",
+                                "jwt",
+                                "sid",
                                 "mfa",
                                 "otp",
                                 "key",
                                 "pin",
+                                "psk",
+                                "pwd",
+                                "api",
+                                "id",
                                 "fa",
                             ];
                             // A rest ends the qualifier when
@@ -1317,17 +1422,34 @@ fn secret_assignment_ranges(field: &str) -> Vec<(usize, usize)> {
                                         | "keyboard"
                                         | "keynote"
                                 ) && [
-                                    "securitykey",
                                     "authenticator",
+                                    "securitykey",
                                     "credential",
+                                    "credentials",
+                                    "certificate",
+                                    "passphrase",
+                                    "signature",
                                     "webauthn",
                                     "passkey",
                                     "password",
+                                    "mnemonic",
+                                    "verifier",
+                                    "session",
+                                    "cookie",
                                     "secret",
+                                    "opaque",
+                                    "nonce",
                                     "token",
+                                    "seed",
+                                    "csrf",
+                                    "xsrf",
                                     "auth",
+                                    "cert",
                                     "code",
                                     "fido",
+                                    "jwt",
+                                    "sid",
+                                    "mfa",
                                     "key",
                                 ]
                                 .iter()
@@ -1363,7 +1485,7 @@ fn secret_assignment_ranges(field: &str) -> Vec<(usize, usize)> {
                         _ => j = k,
                     }
                 }
-                Some(b'.' | b'/' | b'\\' | b'|' | b'+' | b'~' | b'@' | b'#' | b'^' | b'*') => {
+                Some(b) if is_separator(*b) => {
                     // Plain separator qualifier run
                     // (`password.value=`, `token.value=`,
                     // `password/hash=`): the run belongs
@@ -1388,12 +1510,28 @@ fn secret_assignment_ranges(field: &str) -> Vec<(usize, usize)> {
                     } else if bytes.get(j) == Some(&b'/') {
                         slash_value = true;
                     } else if bytes.get(j) == Some(&b'.') {
+                        // Dot assigns the following segment
+                        // generatively (`password.data`,
+                        // `token.content`, `password.text`
+                        // mask like `password.value`), unless
+                        // the run is host-shaped: an unknown
+                        // segment followed by a TLD/unit
+                        // final label (`password.example.com`
+                        // stands). A known credential /
+                        // qualifier / value segment masks
+                        // whatever follows it.
                         let seg_start = j + 1;
                         let seg_end = run_end_of(&mut run_end, seg_start);
                         let seg = field[seg_start..seg_end].to_ascii_lowercase();
-                        if matches!(
+                        let known = matches!(
                             seg.as_str(),
                             "value"
+                                | "data"
+                                | "content"
+                                | "text"
+                                | "payload"
+                                | "body"
+                                | "field"
                                 | "hash"
                                 | "digest"
                                 | "salt"
@@ -1410,11 +1548,67 @@ fn secret_assignment_ranges(field: &str) -> Vec<(usize, usize)> {
                                 | "token"
                                 | "auth"
                                 | "credential"
-                        ) {
-                            slash_value = true;
-                        } else {
+                                | "cookie"
+                                | "session"
+                                | "cert"
+                                | "signature"
+                                | "nonce"
+                                | "csrf"
+                                | "jwt"
+                                | "sid"
+                                | "passphrase"
+                                | "opaque"
+                                | "seed"
+                                | "mnemonic"
+                                | "verifier"
+                                | "passkey"
+                        );
+                        let host_shaped = !known && bytes.get(seg_end) == Some(&b'.') && {
+                            let tld_start = seg_end + 1;
+                            let tld_end = run_end_of(&mut run_end, tld_start);
+                            let tld = field[tld_start..tld_end].to_ascii_lowercase();
+                            (tld.len() == 2 && tld.chars().all(|c| c.is_ascii_alphabetic()))
+                                || matches!(
+                                    tld.as_str(),
+                                    "com"
+                                        | "org"
+                                        | "net"
+                                        | "edu"
+                                        | "gov"
+                                        | "mil"
+                                        | "int"
+                                        | "info"
+                                        | "biz"
+                                        | "name"
+                                        | "pro"
+                                        | "museum"
+                                        | "travel"
+                                        | "cloud"
+                                        | "app"
+                                        | "dev"
+                                        | "page"
+                                        | "site"
+                                        | "online"
+                                        | "store"
+                                        | "tech"
+                                        | "xyz"
+                                        | "top"
+                                        | "club"
+                                        | "service"
+                                        | "socket"
+                                        | "timer"
+                                        | "mount"
+                                        | "target"
+                                        | "slice"
+                                        | "scope"
+                                        | "device"
+                                        | "swap"
+                                )
+                        };
+                        if host_shaped {
                             continue;
                         }
+                        slash_value = true;
                     } else {
                         continue;
                     }
@@ -3120,9 +3314,51 @@ mod devmgr0707_tests {
             "password/hash=bar123secret",
             "password/bar123secret",
             "token.hash=bar123secret",
+            // Any-separator qualifier runs, plain and
+            // digit-tail -- matching services.
+            "password2fa;value=bar123secret",
+            "password2fa,value=bar123secret",
+            "password2fa&value=bar123secret",
+            "password2fa?value=bar123secret",
+            "password2fa$value=bar123secret",
+            "password2fa%value=bar123secret",
+            "password2fa!value=bar123secret",
+            "password;value=bar123secret",
+            "password,value=bar123secret",
+            "password&value=bar123secret",
+            "token?value=bar123secret",
+            // Credential tails beyond the old finite
+            // list -- matching services.
+            "password2cookie=bar123secret",
+            "password2session=bar123secret",
+            "password2cert=bar123secret",
+            "password2signature=bar123secret",
+            "password2nonce=bar123secret",
+            "password2csrf=bar123secret",
+            "password2jwt=bar123secret",
+            "password2sid=bar123secret",
+            "password2passphrase=bar123secret",
+            "password2opaque=bar123secret",
+            "password2seed=bar123secret",
+            "token2mnemonic=bar123secret",
+            // Dot-value generative labels mask like
+            // `password.value`.
+            "password.data",
+            "token.data",
+            "password.content",
+            "token.text",
+            "password.payload",
         ] {
             let out = redact_secret_shapes(field);
             assert!(!out.contains("bar123secret"), "{field} -> {out}");
+        }
+        // Dot-value forms actually mask the value
+        // segment, not merely lack the sentinel.
+        for field in ["password.data", "token.data", "password.content"] {
+            let out = redact_secret_shapes(field);
+            assert!(out.contains("[redacted]"), "{field} -> {out}");
+            assert!(!out.contains("data"), "{field} -> {out}");
+            assert!(!out.contains("content"), "{field} -> {out}");
         }
         // Benign neighbours whose continuation is a
         // different word stand.
@@ -3135,7 +3371,11 @@ mod devmgr0707_tests {
             "password2fast=banana",
             "token2factorial=banana",
             "token2monkey=banana",
+            "token2keyboard=banana",
+            "token2authorship=banana",
             "password.example.com/guide",
+            "password.example.com",
+            "token.example.org/guide",
         ] {
             assert_eq!(redact_secret_shapes(field), field);
         }

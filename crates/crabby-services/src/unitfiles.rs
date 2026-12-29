@@ -437,6 +437,46 @@ pub fn glued_secret_key(k: &str) -> bool {
         })
 }
 
+/// Pair compounds whose halves are benign alone
+/// (`magic_link`, `signed_url`, `de_passe`): a link that
+/// logs you in, carries its own signature, or names the
+/// password in another language is a credential. Shared
+/// by segment judgement and the dotted host guard, which
+/// derives its pair heads/tails from this table itself
+/// so a pair half cannot expire in one judgement while
+/// judging in the other.
+const PAIR_COMPOUNDS: &[(&str, &str)] = &[
+    ("magic", "link"),
+    ("magic", "url"),
+    ("signed", "url"),
+    ("signed", "link"),
+    ("presigned", "url"),
+    ("presigned", "link"),
+    ("login", "link"),
+    ("login", "url"),
+    ("signin", "link"),
+    ("signin", "url"),
+    ("passwordless", "link"),
+    ("passwordless", "url"),
+    ("reset", "link"),
+    ("reset", "url"),
+    ("seed", "phrase"),
+    ("mnemonic", "phrase"),
+    ("recovery", "phrase"),
+    ("recovery", "key"),
+    ("backup", "key"),
+    ("backup", "phrase"),
+    ("database", "url"),
+    ("redis", "url"),
+    ("connection", "string"),
+    ("de", "passe"),
+    ("security", "answer"),
+    ("authentication", "info"),
+    ("www", "authenticate"),
+    ("proxy", "authenticate"),
+    ("trust", "store"),
+];
+
 /// Generative credential judgement for an assignment key,
 /// by segment rather than whole-key table: split on
 /// separators and camelCase humps, judge numbered/plural
@@ -753,31 +793,11 @@ pub fn segment_credential_key(k: &str) -> bool {
         return true;
     }
     // Pair compounds whose halves are benign alone
-    // (`magic_link`, `signed_url`): a link that logs you
-    // in, or carries its own signature, is a credential.
+    // (`magic_link`, `signed_url`, `de_passe`).
     segments.windows(2).any(|pair| {
-        matches!(
-            (pair[0].as_str(), pair[1].as_str()),
-            ("magic", "link" | "url")
-                | ("signed", "url" | "link")
-                | ("presigned", "url" | "link")
-                | ("login", "link" | "url")
-                | ("signin", "link" | "url")
-                | ("passwordless", "link" | "url")
-                | ("reset", "link" | "url")
-                | ("seed", "phrase")
-                | ("mnemonic", "phrase")
-                | ("recovery", "phrase" | "key")
-                | ("backup", "key" | "phrase")
-                | ("database", "url")
-                | ("redis", "url")
-                | ("connection", "string")
-                | ("de", "passe")
-                | ("security", "answer")
-                | ("authentication", "info")
-                | ("www", "authenticate")
-                | ("proxy", "authenticate")
-        )
+        PAIR_COMPOUNDS
+            .iter()
+            .any(|(head, tail)| pair[0] == *head && pair[1] == *tail)
     })
 }
 
@@ -826,26 +846,13 @@ pub fn separated_credential_key(k: &str) -> bool {
         "id", "phrase", "link", "url", "info", "answer", "value", "string", "hash", "digest",
         "salt", "file", "path", "store", "ring", "pair", "material", "pem", "hint",
     ];
-    // Pair-compound heads whose halves are benign alone
-    // (`magic.link`, `signed.url`, `trust.store`).
-    const PAIR_HEADS: &[&str] = &[
-        "magic",
-        "signed",
-        "presigned",
-        "login",
-        "signin",
-        "passwordless",
-        "reset",
-        "recovery",
-        "backup",
-        "database",
-        "redis",
-        "connection",
-        "security",
-        "trust",
-        "www",
-        "proxy",
-    ];
+    // Pair heads/tails derive from the segment pair
+    // table itself (`de`/`passe` included), so a pair
+    // half cannot judge in segment judgement while
+    // expiring in the dotted guard.
+    let is_pair_head = |seg: &str| PAIR_COMPOUNDS.iter().any(|(head, _)| *head == seg);
+    let is_pair_tail = |seg: &str| PAIR_COMPOUNDS.iter().any(|(_, tail)| *tail == seg);
+    let is_qualifier = |seg: &str| QUALIFIERS.contains(&seg) || is_pair_tail(seg);
     // Numbered/plural base (`seeds2` -> `seed`,
     // `phrases` -> `phrase`, `hashes` -> `hash`).
     let base_of = |seg: &str| -> String {
@@ -929,16 +936,67 @@ pub fn separated_credential_key(k: &str) -> bool {
         if seg == "codeverifier" {
             return 2;
         }
+        // Benign neighbours whose spelling contains a
+        // credential word (`keyboard`, `author`) stand;
+        // a segment that is itself a credential/pair
+        // head/qualifier word (`password`, `magic`) is
+        // one unit, judged by the count below, not a
+        // glued compound of itself.
+        const BENIGN_GLUED: &[&str] = &[
+            "monkey",
+            "donkey",
+            "turkey",
+            "hockey",
+            "jockey",
+            "lowkey",
+            "highkey",
+            "turnkey",
+            "hotkey",
+            "keyboard",
+            "keynote",
+            "author",
+            "passwordless",
+        ];
+        if BENIGN_GLUED.contains(&seg) {
+            return 0;
+        }
+        let whole_is_unit = segment_credential_key(seg) || is_pair_head(seg) || is_qualifier(seg);
         for i in 2..seg.len().saturating_sub(1) {
             if !seg.is_char_boundary(i) {
                 continue;
             }
             let (left, right) = (&seg[..i], &seg[i..]);
             let (left, right) = (base_of(left), base_of(right));
-            let head = segment_credential_key(&left) || PAIR_HEADS.contains(&left.as_str());
+            let head = segment_credential_key(&left) || is_pair_head(&left);
+            if !head {
+                continue;
+            }
+            // Qualifier/pair tail (`seedphrase`,
+            // `magiclink`, `depasse`, `passwordhash`),
+            // or a pair head with a credential tail.
+            // A credential + credential glue (`apikey`)
+            // is one unit, so a host label spelled that
+            // way still stands alone.
             let tail = QUALIFIERS.contains(&right.as_str())
-                || (PAIR_HEADS.contains(&left.as_str()) && segment_credential_key(&right));
-            if head && tail {
+                || PAIR_COMPOUNDS
+                    .iter()
+                    .any(|(head, tail)| *head == left && *tail == right)
+                || (is_pair_head(&left) && segment_credential_key(&right));
+            if tail {
+                return 2;
+            }
+            // Generative value tail (`passworddata`,
+            // `tokendata`, `magicdata`): a credential /
+            // pair head glued to any other alphabetic
+            // word is a value-denoting compound, not a
+            // host label. The whole segment being a
+            // unit word itself (`password` = pass+word)
+            // is the exception above.
+            if !whole_is_unit
+                && right.len() >= 2
+                && right.chars().all(|c| c.is_ascii_alphabetic())
+                && !segment_credential_key(&right)
+            {
                 return 2;
             }
         }
@@ -954,45 +1012,96 @@ pub fn separated_credential_key(k: &str) -> bool {
                 cred_units += 2;
             } else if segment_credential_key(&seg) {
                 cred_units += 1;
-            } else if QUALIFIERS.contains(&seg.as_str()) {
+            } else if is_qualifier(&seg) {
                 qual_units += 1;
-            } else if PAIR_HEADS.contains(&seg.as_str()) {
+            } else if is_pair_head(&seg) {
                 pair_head_units += 1;
             }
             segments.push(seg);
         }
     }
-    // Adjacent pair compounds on the based segments
-    // (`de.passe` and kin the unit count does not reach).
-    let pair = segments.windows(2).any(|pair| {
-        matches!(
-            (pair[0].as_str(), pair[1].as_str()),
-            ("magic", "link" | "url")
-                | ("signed", "url" | "link")
-                | ("presigned", "url" | "link")
-                | ("login", "link" | "url")
-                | ("signin", "link" | "url")
-                | ("passwordless", "link" | "url")
-                | ("reset", "link" | "url")
-                | ("seed", "phrase")
-                | ("mnemonic", "phrase")
-                | ("recovery", "phrase" | "key")
-                | ("backup", "key" | "phrase")
-                | ("database", "url")
-                | ("redis", "url")
-                | ("connection", "string")
-                | ("de", "passe")
-                | ("security", "answer")
-                | ("authentication", "info")
-                | ("www", "authenticate")
-                | ("proxy", "authenticate")
-                | ("trust", "store")
-        )
+    // A pair compound at any label position, halves
+    // derived from the segment pair table: interleaved
+    // or namespaced (`seed.config.phrase`,
+    // `app.de.config.passe`, `de.config.passe`) judges
+    // wherever a namespace label sits.
+    let pair = PAIR_COMPOUNDS.iter().any(|(head, tail)| {
+        segments.iter().any(|seg| seg == head) && segments.iter().any(|seg| seg == tail)
     });
     if pair {
         return true;
     }
-    cred_units + qual_units + pair_head_units >= 2 && (cred_units >= 1 || pair_head_units >= 1)
+    if cred_units + qual_units + pair_head_units >= 2 && (cred_units >= 1 || pair_head_units >= 1) {
+        return true;
+    }
+    // Generative value label: a single credential /
+    // pair-head unit plus any other label is a config
+    // key (`app.password.data`, `app.password.content`,
+    // `config.token.data`, `app.magic.data`,
+    // `password.data`, `app.password`) unless the run
+    // is host/unit-shaped -- final label a TLD or unit
+    // suffix (`api.example.com`, `seed.example.com`,
+    // `password.example.com`, `code.service` stand).
+    // The qualifier label is judged by position, not
+    // by a finite value-word list, so the next synonym
+    // (`payload`, `body`, `field`) cannot expire it.
+    let host_shaped = segments.last().is_some_and(|last| {
+        (last.len() == 2 && last.chars().all(|c| c.is_ascii_alphabetic()))
+            || matches!(
+                last.as_str(),
+                "com"
+                    | "org"
+                    | "net"
+                    | "edu"
+                    | "gov"
+                    | "mil"
+                    | "int"
+                    | "info"
+                    | "biz"
+                    | "name"
+                    | "pro"
+                    | "aero"
+                    | "asia"
+                    | "cat"
+                    | "coop"
+                    | "jobs"
+                    | "mobi"
+                    | "museum"
+                    | "travel"
+                    | "cloud"
+                    | "app"
+                    | "dev"
+                    | "page"
+                    | "site"
+                    | "online"
+                    | "store"
+                    | "tech"
+                    | "xyz"
+                    | "top"
+                    | "club"
+                    | "vip"
+                    | "work"
+                    | "life"
+                    | "world"
+                    | "today"
+                    | "company"
+                    | "network"
+                    | "systems"
+                    | "solutions"
+                    | "service"
+                    | "socket"
+                    | "timer"
+                    | "mount"
+                    | "automount"
+                    | "target"
+                    | "path"
+                    | "slice"
+                    | "scope"
+                    | "device"
+                    | "swap"
+            )
+    });
+    (cred_units >= 1 || pair_head_units >= 1) && !host_shaped
 }
 
 /// Exact credential keys judged on slash / backslash /
@@ -1754,7 +1863,63 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
         }
         if (core.contains('/') || core.contains('\\')) && !core.contains('@') && !core.contains('=')
         {
-            return !secret_word(core) && !glued_secret_key(core) && !slash_pair_secret(core);
+            // Host/unit-shaped authority stands even when
+            // a label is a credential word
+            // (`password.example.com/guide`,
+            // `token.example.org/guide`): the dotted
+            // guard calls it a host, and no slash pair
+            // behind it judges. A value-label authority
+            // (`password.data/guide`) is not host-shaped
+            // and still judges via the slash pair.
+            let authority = core.split(['/', '\\']).next().unwrap_or(core);
+            let final_label = authority
+                .rsplit('.')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let host_shaped = authority.contains('.')
+                && !separated_credential_key(authority)
+                && ((final_label.len() == 2
+                    && final_label.chars().all(|c| c.is_ascii_alphabetic()))
+                    || matches!(
+                        final_label.as_str(),
+                        "com"
+                            | "org"
+                            | "net"
+                            | "edu"
+                            | "gov"
+                            | "mil"
+                            | "int"
+                            | "info"
+                            | "biz"
+                            | "name"
+                            | "pro"
+                            | "museum"
+                            | "travel"
+                            | "cloud"
+                            | "app"
+                            | "dev"
+                            | "page"
+                            | "site"
+                            | "online"
+                            | "store"
+                            | "tech"
+                            | "xyz"
+                            | "top"
+                            | "club"
+                            | "service"
+                            | "socket"
+                            | "timer"
+                            | "mount"
+                            | "target"
+                            | "slice"
+                            | "scope"
+                            | "device"
+                            | "swap"
+                    ));
+            return (host_shaped || !secret_word(core))
+                && !glued_secret_key(core)
+                && !slash_pair_secret(core);
         }
         if let Some((k, _)) = core.split_once('=') {
             let k = k.trim_start_matches('-');
@@ -2128,9 +2293,62 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                         // label plus benign host labels
                         // (`api.example.com`, `code.service`,
                         // `password.txt`) stands.
-                        (key_seg.contains('.') && segment_key)
-                            || (segment_credential_key(key_seg)
-                                && key_seg.chars().any(|c| c.is_ascii_digit()))
+                        // A following TLD/unit label
+                        // completes a host/unit identity
+                        // (`api.example.com`,
+                        // `seed.example.com`), it is not
+                        // the assigned value; the dotted
+                        // key alone (`api.example`) is
+                        // indistinguishable from a value
+                        // label (`password.data`), so the
+                        // label after the dot decides.
+                        let next_label: String = folded[sep_pos + sep_len..]
+                            .chars()
+                            .take_while(|c| c.is_ascii_alphanumeric())
+                            .collect::<String>()
+                            .to_ascii_lowercase();
+                        let host_final = (next_label.len() == 2
+                            && next_label.chars().all(|c| c.is_ascii_alphabetic()))
+                            || matches!(
+                                next_label.as_str(),
+                                "com"
+                                    | "org"
+                                    | "net"
+                                    | "edu"
+                                    | "gov"
+                                    | "mil"
+                                    | "int"
+                                    | "info"
+                                    | "biz"
+                                    | "name"
+                                    | "pro"
+                                    | "museum"
+                                    | "travel"
+                                    | "cloud"
+                                    | "app"
+                                    | "dev"
+                                    | "page"
+                                    | "site"
+                                    | "online"
+                                    | "store"
+                                    | "tech"
+                                    | "xyz"
+                                    | "top"
+                                    | "club"
+                                    | "service"
+                                    | "socket"
+                                    | "timer"
+                                    | "mount"
+                                    | "target"
+                                    | "slice"
+                                    | "scope"
+                                    | "device"
+                                    | "swap"
+                            );
+                        !host_final
+                            && ((key_seg.contains('.') && segment_key)
+                                || (segment_credential_key(key_seg)
+                                    && key_seg.chars().any(|c| c.is_ascii_digit())))
                     } else if sep_kind == b':' || sep_kind == b'a' {
                         glued_key || segment_key
                     } else {
@@ -6996,6 +7214,30 @@ mod remy_1910_unitfiles_tests {
             "/bin/app magic.config.link/hunter2secret",
             "/bin/app signed.config.url:hunter2secret",
             "/bin/app app.codeverifier:hunter2secret",
+            // Pair halves derived from the segment pair
+            // table (`de`/`passe`), interleaved and glued.
+            "/bin/app app.de.config.passe:hunter2secret",
+            "/bin/app de.config.passe/hunter2secret",
+            "/bin/app app.depasse:hunter2secret",
+            "/bin/app de.passe:hunter2secret",
+            "/bin/app app.dePasse:hunter2secret",
+            "/bin/app mot.de.passe:hunter2secret",
+            // Generative value labels: credential /
+            // pair-head plus any non-host label judges,
+            // whatever the value synonym.
+            "/bin/app app.password.data:hunter2secret",
+            "/bin/app app.password.content:hunter2secret",
+            "/bin/app app.password.text:hunter2secret",
+            "/bin/app app.credential.data:hunter2secret",
+            "/bin/app config.token.data/hunter2secret",
+            "/bin/app app.magic.data:hunter2secret",
+            "/bin/app app.signed.data:hunter2secret",
+            "/bin/app app.password.payload:hunter2secret",
+            "/bin/app app.token.body/hunter2secret",
+            "/bin/app password.data:hunter2secret",
+            "/bin/app token.data/hunter2secret",
+            "/bin/app app.passworddata:hunter2secret",
+            "/bin/app app.magicdata:hunter2secret",
         ] {
             let out = redact_exec(exec);
             assert!(!out.contains("hunter2secret"), "{exec} -> {out}");
@@ -7012,6 +7254,12 @@ mod remy_1910_unitfiles_tests {
             ("/bin/app author/alice", "alice"),
             ("/bin/app docs.example.com/guide", "docs.example.com/guide"),
             ("/bin/app seed.example.com/guide", "seed.example.com/guide"),
+            (
+                "/bin/app password.example.com/guide",
+                "password.example.com/guide",
+            ),
+            ("/bin/app api.example.org/v1", "api.example.org/v1"),
+            ("/bin/app code.socket:8080", "code.socket:8080"),
         ] {
             let out = redact_exec(exec);
             assert!(out.contains(keep), "{exec} -> {out}");
@@ -7163,6 +7411,26 @@ mod remy_1910_unitfiles_tests {
             "/bin/app password.value=hunter2secret",
             "/bin/app token.value=hunter2secret",
             "/bin/app password/hash=hunter2secret",
+            // Any-separator qualifier runs and credential
+            // tails -- same shapes devmgr pins.
+            "/bin/app password2fa;value=hunter2secret",
+            "/bin/app password2fa,value=hunter2secret",
+            "/bin/app password2fa&value=hunter2secret",
+            "/bin/app password2fa?value=hunter2secret",
+            "/bin/app password2fa$value=hunter2secret",
+            "/bin/app password2fa%value=hunter2secret",
+            "/bin/app password;value=hunter2secret",
+            "/bin/app password,value=hunter2secret",
+            "/bin/app password2cookie=hunter2secret",
+            "/bin/app password2session=hunter2secret",
+            "/bin/app password2cert=hunter2secret",
+            "/bin/app password2signature=hunter2secret",
+            "/bin/app password2nonce=hunter2secret",
+            "/bin/app password2csrf=hunter2secret",
+            "/bin/app password2jwt=hunter2secret",
+            "/bin/app password2sid=hunter2secret",
+            "/bin/app password2passphrase=hunter2secret",
+            "/bin/app password2opaque=hunter2secret",
         ] {
             let out = redact_exec(exec);
             assert!(!out.contains("hunter2secret"), "{exec} -> {out}");
