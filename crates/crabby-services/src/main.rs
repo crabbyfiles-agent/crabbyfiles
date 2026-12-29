@@ -816,16 +816,21 @@ fn redact_secrets_prefix(text: &str, max_chars: usize) -> (String, bool) {
                     && ((!key.contains(['.', '/', '\\']) || tok.starts_with('-'))
                         || (!key.contains(['/', '\\'])
                             && crabby_services::unitfiles::separated_credential_key(&key))))
-                // Dotted config key whose segment judgement
-                // alone is benign -- interleaved pair halves
+                // Config key whose segment judgement alone
+                // is benign -- interleaved pair halves
                 // (`app.de.config.passe`,
-                // `magic.config.link`) or glued pair
-                // (`app.depasse`) -- still redacts the
-                // spaced value; host-shaped dotted tokens
-                // (`api.example.com`) stand by the same
-                // separated judgement.
-                || (key.contains('.')
-                    && !key.contains(['/', '\\'])
+                // `magic.config.link`, bare
+                // `de_config_passe`) or glued pair/value
+                // compound (`app.depasse`, bare
+                // `magicdata`, padded mega-label) -- still
+                // redacts the spaced value; host-shaped
+                // dotted tokens (`api.example.com`) stand
+                // by the same separated judgement.
+                || (!key.contains(['/', '\\'])
+                    && !matches!(
+                        key.as_str(),
+                        "authorization" | "bearer" | "basic" | "digest"
+                    )
                     && crabby_services::unitfiles::separated_credential_key(&key))
             {
                 redact_next = true;
@@ -6532,8 +6537,26 @@ mod remy_1910_main_tests {
             "app.magic.data:hunter2secret",
             "app.signed.data:hunter2secret",
             "app.password.payload:hunter2secret",
+            // Bare generative compounds and interleaved
+            // pair halves judge in the persist gate too.
+            "magicdata:hunter2secret",
+            "depasse:hunter2secret",
+            "signeddata:hunter2secret",
+            "passworddata:hunter2secret",
+            "tokendata:hunter2secret",
+            "credentialdata:hunter2secret",
+            "de_config_passe:hunter2secret",
+            "magic_config_link:hunter2secret",
         ] {
             assert!(contains_secret(input), "contains {input:?}");
+        }
+        // Padded mega-labels judge in the persist gate.
+        for input in [
+            format!("app.magicdata{}:hunter2secret", "x".repeat(60)),
+            format!("app.passworddata{}:hunter2secret", "x".repeat(60)),
+            format!("magicdata{}:hunter2secret", "x".repeat(60)),
+        ] {
+            assert!(contains_secret(&input), "contains {input:?}");
         }
         for input in [
             "https://api.example.com/v1",
@@ -6565,8 +6588,24 @@ mod remy_1910_main_tests {
             "app.magic.data hunter2secret",
             "app.signed.data hunter2secret",
             "magic.config.link hunter2secret",
+            // Bare generative compounds redact the
+            // spaced value too.
+            "magicdata hunter2secret",
+            "passworddata hunter2secret",
+            "depasse hunter2secret",
+            "de_config_passe hunter2secret",
+            "magic_config_link hunter2secret",
         ] {
             let out = redact_secrets(input);
+            assert!(!out.contains("hunter2secret"), "{input} -> {out}");
+        }
+        // Padded mega-labels redact the spaced value.
+        for input in [
+            format!("app.magicdata{} hunter2secret", "x".repeat(60)),
+            format!("app.passworddata{} hunter2secret", "x".repeat(60)),
+            format!("magicdata{} hunter2secret", "x".repeat(60)),
+        ] {
+            let out = redact_secrets(&input);
             assert!(!out.contains("hunter2secret"), "{input} -> {out}");
         }
         let out = redact_secrets("monkey banana");

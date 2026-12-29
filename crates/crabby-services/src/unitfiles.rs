@@ -720,6 +720,26 @@ pub fn segment_credential_key(k: &str) -> bool {
     // itself is always judged first (`pass` stays `pass`).
     let bases = |seg: &str| -> Vec<String> {
         let mut out = vec![seg.to_string()];
+        // A mega-segment (`s` x5000) must not trim its
+        // plural one char at a time with a clone and a
+        // linear membership scan per step -- that was
+        // quadratic per judgement and hung the audit
+        // cap path. Credential words are short; the
+        // digit/plural-run trims are the only bases a
+        // mega-segment can reveal.
+        if seg.len() > 64 {
+            for variant in [
+                seg.trim_end_matches(|c: char| c.is_ascii_digit()),
+                seg.trim_end_matches('s'),
+                seg.trim_end_matches(|c: char| c.is_ascii_digit())
+                    .trim_end_matches('s'),
+            ] {
+                if !variant.is_empty() && !out.iter().any(|o| o == variant) {
+                    out.push(variant.to_string());
+                }
+            }
+            return out;
+        }
         let mut cur = seg.to_string();
         loop {
             // Digit+qualifier tail (`password2fa`,
@@ -817,16 +837,19 @@ pub fn segment_credential_key(k: &str) -> bool {
 pub fn separated_credential_key(k: &str) -> bool {
     let dec = decode_percent_rounds(k, 2);
     let dec = dec.trim_start_matches('-');
-    if !dec.contains('.') {
-        return segment_credential_key(k);
-    }
-    // No segment-credential early gate on the dotted
-    // path: an interleaved pair compound
-    // (`magic.config.link`, `signed.config.url`) has no
-    // credential segment at all, and the unit count
-    // below is its judgement.
+    // No segment-credential early gate: an interleaved
+    // pair compound (`magic.config.link`,
+    // `signed.config.url`, bare `magic_config_link`,
+    // `de_config_passe`) has no credential segment at
+    // all, and the unit count below is its judgement.
+    // The generative judgement is not dotted-only: a
+    // bare glued compound (`magicdata`, `depasse`,
+    // `passworddata`) judges exactly like its dotted
+    // twin (`app.magicdata`), or the same config key
+    // leaks in every sink by dropping the namespace.
+    let dotted = dec.contains('.');
     let labels: Vec<&str> = dec.split('.').filter(|l| !l.is_empty()).collect();
-    if labels.len() < 2 {
+    if dotted && labels.len() < 2 {
         return true;
     }
     // Credential content of the dotted run, counted in
@@ -927,10 +950,161 @@ pub fn separated_credential_key(k: &str) -> bool {
     // credential glue (`apikey`) is one unit, so a host
     // label spelled that way still stands alone.
     let glued_units = |seg: &str| -> usize {
-        // Credential compounds are short; a mega-label
-        // is not one, and splitting it at every offset
-        // would be quadratic in its length.
+        // A glued compound is alphabetic; a digit inside
+        // the segment is a numbered/digit-tail form
+        // judged by segment judgement (`password2fa`
+        // judges, `token2fast` stands), not glue
+        // (`token2` + `fast` must not decompose).
+        if !seg.chars().all(|c| c.is_ascii_alphabetic()) {
+            return 0;
+        }
+        // A mega-label is judged by head/tail, not by
+        // splitting at every offset (quadratic): a
+        // credential/pair head plus a value tail at the
+        // start (`magicdata` + 60 filler chars,
+        // `passworddata` + filler) or a glued compound
+        // at the end (filler + `magicdata`) carries both
+        // units however much filler pads it, so a filler
+        // run cannot shield the compound past a cap.
+        // Benign head words (`secretary`, `keyboard`,
+        // `author`, `passwordless`) padded the same way
+        // stand unless a value tail follows them.
         if seg.len() > 64 {
+            const BENIGN_HEADS: &[&str] = &[
+                "monkey",
+                "donkey",
+                "turkey",
+                "hockey",
+                "jockey",
+                "lowkey",
+                "highkey",
+                "turnkey",
+                "hotkey",
+                "keyboard",
+                "keynote",
+                "author",
+                "passwordless",
+                "secretary",
+                "secretarial",
+                "tokenize",
+                "tokenized",
+                "pinboard",
+            ];
+            const VALUE_TAILS: &[&str] = &[
+                "data", "content", "text", "payload", "body", "field", "value", "info", "string",
+                "link", "url", "phrase", "passe", "hash", "digest", "salt", "answer", "hint",
+                "blob", "record", "entry",
+            ];
+            // Credential/pair heads as a word table, not
+            // a segment judgement per offset: a hostile
+            // mega-label (`s` x5000 in an audit field)
+            // must stay linear, and per-offset segment
+            // calls made it quadratic in practice.
+            const HEAD_WORDS: &[&str] = &[
+                "password",
+                "passwd",
+                "passphrase",
+                "passcode",
+                "pass",
+                "pwd",
+                "pw",
+                "psk",
+                "token",
+                "secret",
+                "credential",
+                "credentials",
+                "auth",
+                "authorization",
+                "cookie",
+                "session",
+                "api",
+                "apikey",
+                "key",
+                "pin",
+                "pincode",
+                "otp",
+                "totp",
+                "mfa",
+                "cert",
+                "certificate",
+                "jwt",
+                "sid",
+                "csrf",
+                "xsrf",
+                "nonce",
+                "opaque",
+                "signature",
+                "sig",
+                "code",
+                "seed",
+                "mnemonic",
+                "verifier",
+                "passkey",
+                "securitykey",
+                "webauthn",
+                "fido",
+                "authenticator",
+                "biometric",
+                "magic",
+                "signed",
+                "presigned",
+                "login",
+                "signin",
+                "reset",
+                "recovery",
+                "backup",
+                "database",
+                "redis",
+                "connection",
+                "de",
+                "security",
+                "authentication",
+                "www",
+                "proxy",
+                "trust",
+                "passwort",
+                "wachtwoord",
+                "motdepasse",
+                "clave",
+                "senha",
+                "heslo",
+                "parola",
+                "contrasena",
+                "lozinka",
+                "jelszo",
+                "salasana",
+                "losenord",
+                "passord",
+                "adgangskode",
+                "kodeord",
+                "parole",
+                "sifre",
+            ];
+            let head_at = |text: &str| -> bool {
+                !BENIGN_HEADS.iter().any(|h| text.starts_with(h))
+                    && HEAD_WORDS
+                        .iter()
+                        .any(|h| text.strip_prefix(h).is_some_and(|rest| rest.len() >= 2))
+            };
+            if let Some(head) = BENIGN_HEADS.iter().find(|h| seg.starts_with(**h)) {
+                let rest = &seg[head.len()..];
+                if VALUE_TAILS.iter().any(|t| rest.starts_with(t)) {
+                    return 2;
+                }
+            } else if head_at(seg) || HEAD_WORDS.iter().any(|h| seg.ends_with(h)) {
+                // Head+tail at the start, or a credential
+                // word ending the mega-label
+                // (filler + `password`).
+                return 2;
+            }
+            // Bounded tail window: filler before the
+            // compound cannot shield it either.
+            let tail_start = seg.len().saturating_sub(48);
+            for start in tail_start..seg.len().saturating_sub(2) {
+                if seg.is_char_boundary(start) && head_at(&seg[start..]) {
+                    return 2;
+                }
+            }
             return 0;
         }
         if seg == "codeverifier" {
@@ -956,6 +1130,11 @@ pub fn separated_credential_key(k: &str) -> bool {
             "keynote",
             "author",
             "passwordless",
+            "secretary",
+            "secretarial",
+            "tokenize",
+            "tokenized",
+            "pinboard",
         ];
         if BENIGN_GLUED.contains(&seg) {
             return 0;
@@ -1010,7 +1189,11 @@ pub fn separated_credential_key(k: &str) -> bool {
         for seg in segments_of(label) {
             if glued_units(&seg) >= 2 {
                 cred_units += 2;
-            } else if segment_credential_key(&seg) {
+            } else if seg.len() <= 64 && segment_credential_key(&seg) {
+                // Mega-segments are judged by glued
+                // head/tail above; a full segment
+                // judgement per mega-label is the audit
+                // cap path's quadratic trap.
                 cred_units += 1;
             } else if is_qualifier(&seg) {
                 qual_units += 1;
@@ -1033,6 +1216,20 @@ pub fn separated_credential_key(k: &str) -> bool {
     }
     if cred_units + qual_units + pair_head_units >= 2 && (cred_units >= 1 || pair_head_units >= 1) {
         return true;
+    }
+    if !dotted {
+        // Bare key: the segment judgement itself
+        // (`password`, `seed_phrase`) plus the
+        // generative units above (`magicdata`,
+        // `de_config_passe`). No host guard is needed
+        // without a dot, and a lone pair head (`magic`)
+        // or qualifier (`data`) stands. A bare
+        // mega-label was already judged by glued
+        // head/tail above.
+        if k.len() > 64 && k.chars().all(|c| c.is_ascii_alphabetic()) {
+            return false;
+        }
+        return segment_credential_key(k);
     }
     // Generative value label: a single credential /
     // pair-head unit plus any other label is a config
@@ -2013,10 +2210,24 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                 continue;
             }
         }
+        // Separator-then-space assignment across tokens
+        // (`password2fa; =<v>`, `password; <v>`): the
+        // previous token is a credential key trailing a
+        // separator, so this token is its value (or the
+        // assignment itself, preserved below).
+        let prev_sep_key = prev_token
+            .chars()
+            .next_back()
+            .is_some_and(|c| !c.is_ascii_alphanumeric())
+            && separated_credential_key(
+                prev_token
+                    .trim_start_matches('-')
+                    .trim_end_matches(|c: char| !c.is_ascii_alphanumeric()),
+            );
         if !tok.is_empty()
             && tok.chars().all(|c| matches!(c, '=' | ':' | '>'))
             && tok.contains(['=', ':'])
-            && (secret_word(&prev_token) || glued_secret_key(&prev_token))
+            && (secret_word(&prev_token) || glued_secret_key(&prev_token) || prev_sep_key)
         {
             staged.push_str(tok);
             prev_token = format!("{prev_token}{tok}");
@@ -2078,6 +2289,7 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                     | "secret:"
             )
             || (glued_secret_key(&prev_token) && !prev_token.contains('='))
+            || prev_sep_key
             || ((secret_word(&prev_token) || glued_secret_key(&prev_token))
                 && (prev_token.ends_with(['=', ':']) || prev_token.ends_with("=>")))
         {
@@ -2230,7 +2442,13 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                         window_start += 1;
                     }
                     let prefix = &folded[window_start..sep_pos];
-                    let trimmed = prefix.trim_end_matches([';', ',', '|', '&']);
+                    // Separator-then-space before the
+                    // assignment (`password2fa; =<v>`) is
+                    // still the same key.
+                    let trimmed = prefix
+                        .trim_end()
+                        .trim_end_matches([';', ',', '|', '&'])
+                        .trim_end();
                     let key_seg = trimmed
                         .rsplit(|c: char| {
                             matches!(
@@ -2242,14 +2460,12 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                                     | '|'
                                     | '/'
                                     | '\\'
-                                    | '('
-                                    | ')'
-                                    | '['
-                                    | ']'
-                                    | '{'
-                                    | '}'
-                                    | '"'
-                                    | '\''
+                                    // Bracket/angle/quote joiners
+                                    // stay in the key segment
+                                    // (`password[value]=`,
+                                    // `password<value>=`): splitting
+                                    // there judged only the qualifier
+                                    // label and stranded the value.
                                     | '='
                                     | ':'
                             )
@@ -2281,7 +2497,13 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                     let exact_assignment = sep_kind == b'=' && exact_secret_key(key_seg);
                     let segment_key = separated_credential_key(key_seg);
                     let key_secret = if sep_kind == b'=' {
-                        glued_key || exact_assignment
+                        // Segment judgement too: a separator
+                        // run before the assignment
+                        // (`password2fa; =<v>`,
+                        // `password[value]=<v>`) is the same
+                        // credential key, and the foundation
+                        // has no grammar for it.
+                        glued_key || exact_assignment || segment_key
                     } else if sep_kind == b'.' {
                         // Dot assigns like slash only behind
                         // a dotted config key itself
@@ -7238,6 +7460,17 @@ mod remy_1910_unitfiles_tests {
             "/bin/app token.data/hunter2secret",
             "/bin/app app.passworddata:hunter2secret",
             "/bin/app app.magicdata:hunter2secret",
+            // Bare generative compounds judge like their
+            // dotted twins, interleaved pair halves too.
+            "/bin/app magicdata:hunter2secret",
+            "/bin/app depasse:hunter2secret",
+            "/bin/app signeddata:hunter2secret",
+            "/bin/app passworddata:hunter2secret",
+            "/bin/app tokendata:hunter2secret",
+            "/bin/app credentialdata:hunter2secret",
+            "/bin/app de_config_passe:hunter2secret",
+            "/bin/app magic_config_link:hunter2secret",
+            "/bin/app magicdata/hunter2secret",
         ] {
             let out = redact_exec(exec);
             assert!(!out.contains("hunter2secret"), "{exec} -> {out}");
@@ -7435,7 +7668,46 @@ mod remy_1910_unitfiles_tests {
             let out = redact_exec(exec);
             assert!(!out.contains("hunter2secret"), "{exec} -> {out}");
         }
+        // Padded mega-labels: filler past 64 chars does
+        // not shield the glued compound, head or tail.
+        for exec in [
+            format!("/bin/app app.magicdata{}:hunter2secret", "x".repeat(60)),
+            format!("/bin/app app.passworddata{}:hunter2secret", "x".repeat(60)),
+            format!("/bin/app magicdata{}:hunter2secret", "x".repeat(60)),
+            format!("/bin/app {}magicdata:hunter2secret", "x".repeat(60)),
+        ] {
+            let out = redact_exec(&exec);
+            assert!(!out.contains("hunter2secret"), "{exec} -> {out}");
+        }
+        // Bracket/unicode/space separators and
+        // authorization/pass/foreign-password tails --
+        // same shapes devmgr pins.
+        for exec in [
+            "/bin/app password[value]=hunter2secret",
+            "/bin/app password2fa[value]=hunter2secret",
+            "/bin/app password(value)=hunter2secret",
+            "/bin/app password{value}=hunter2secret",
+            "/bin/app password<value>=hunter2secret",
+            "/bin/app password；value=hunter2secret",
+            "/bin/app password2fa；value=hunter2secret",
+            "/bin/app password｜value=hunter2secret",
+            "/bin/app password／value=hunter2secret",
+            "/bin/app password．value=hunter2secret",
+            "/bin/app password; =hunter2secret",
+            "/bin/app password2fa; =hunter2secret",
+            "/bin/app password2authorization=hunter2secret",
+            "/bin/app password2authorizations=hunter2secret",
+            "/bin/app password2pass=hunter2secret",
+            "/bin/app password2passwort=hunter2secret",
+            "/bin/app password2wachtwoord=hunter2secret",
+            "/bin/app password2motdepasse=hunter2secret",
+        ] {
+            let out = redact_exec(exec);
+            assert!(!out.contains("hunter2secret"), "{exec} -> {out}");
+        }
         let out = redact_exec("/bin/app token2fast=banana");
+        assert!(out.contains("banana"), "{out}");
+        let out = redact_exec("/bin/app token2keyboard=banana");
         assert!(out.contains("banana"), "{out}");
     }
 

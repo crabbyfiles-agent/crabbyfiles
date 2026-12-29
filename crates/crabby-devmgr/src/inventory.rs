@@ -1133,38 +1133,30 @@ fn secret_assignment_ranges(field: &str) -> Vec<(usize, usize)> {
         });
         table[from.min(bytes.len())]
     };
-    // Any separator punctuation joins a qualifier run
-    // (`;value`, `,value`, `&value`, `?value`, `$value`,
-    // `%value`, `\\value`, `|value`, `..value`): the
+    // Any non-alphanumeric joiner joins a qualifier run
+    // (`;value`, `,value`, `[value]`, `(value)`,
+    // `<value>`, unicode `；value` / `｜value` /
+    // `／value` / `．value`, quoted `"value"`): the
     // services judgement splits on any separator, so a
-    // finite separator list here expires on the next
-    // punctuation. Assignment (`=`/`:`), quotes, and
-    // bracket/angle delimiters are structural, not
-    // separators.
-    let is_separator = |b: u8| {
-        b.is_ascii_punctuation()
-            && !matches!(
-                b,
-                b'=' | b':'
-                    | b'"'
-                    | b'\''
-                    | b'`'
-                    | b'<'
-                    | b'>'
-                    | b'('
-                    | b')'
-                    | b'['
-                    | b']'
-                    | b'{'
-                    | b'}'
-            )
-    };
-    // Separator qualifier run (`\value`, `|value`,
-    // `..value`, `./value`, chained): one or more
-    // separators -- any of them, empty segments included
-    // -- then an alphanumeric segment, repeated. Returns
-    // the end of the last segment. Segment ends come
-    // from the run-end table, so the scan stays linear.
+    // finite separator class here expires on the next
+    // punctuation, bracket, or unicode form. Only the
+    // assignment itself (`=`/`:`) is structural. A
+    // separator may also be followed by space before
+    // the assignment (`password; =<v>`), and a closing
+    // bracket/angle may trail the qualifier segment
+    // (`password[value]=<v>`).
+    let is_separator_char =
+        |c: char| !c.is_ascii_alphanumeric() && !matches!(c, '=' | ':' | '\n' | '\r');
+    // Separator qualifier run: one or more separators
+    // -- any of them, empty segments and spaces
+    // included -- then an alphanumeric segment,
+    // repeated, with an optional trailing separator
+    // run (closing bracket) when an assignment
+    // follows. Also the bare separator-then-assignment
+    // form (`password; =<v>`). Returns the end of the
+    // run (before any space preceding `=`/`:`).
+    // Segment ends come from the run-end table, so the
+    // scan stays linear.
     let scan_separator_run = |run_end: &mut Option<Vec<usize>>,
                               run_end_of: &dyn Fn(&mut Option<Vec<usize>>, usize) -> usize,
                               from: usize|
@@ -1173,10 +1165,27 @@ fn secret_assignment_ranges(field: &str) -> Vec<(usize, usize)> {
         let mut segments = 0usize;
         loop {
             let sep_start = m;
-            while bytes.get(m).is_some_and(|b| is_separator(*b)) {
-                m += 1;
+            while let Some(c) = field[m..].chars().next() {
+                if is_separator_char(c) {
+                    m += c.len_utf8();
+                } else {
+                    break;
+                }
             }
-            if m == sep_start || !bytes.get(m).is_some_and(|c| c.is_ascii_alphanumeric()) {
+            if m == sep_start {
+                break;
+            }
+            // Separator run (spaces included) straight
+            // into the assignment: `password; =<v>`,
+            // `password[value]=<v>` trailing bracket.
+            let mut n = m;
+            while matches!(bytes.get(n), Some(b' ' | b'\t')) {
+                n += 1;
+            }
+            if matches!(bytes.get(n), Some(b'=' | b':')) {
+                return Some(m);
+            }
+            if !bytes.get(m).is_some_and(|c| c.is_ascii_alphanumeric()) {
                 break;
             }
             m = run_end_of(run_end, m);
@@ -1293,6 +1302,45 @@ fn secret_assignment_ranges(field: &str) -> Vec<(usize, usize)> {
                             // different word (`token2fast`)
                             // stands by the boundary rule.
                             const QUALIFIER_WORDS: &[&str] = &[
+                                "authorization",
+                                "authenticate",
+                                "authentication",
+                                "wwwauthenticate",
+                                "proxyauthenticate",
+                                "ntlm",
+                                "negotiate",
+                                "sshrsa",
+                                "sshdss",
+                                "sshed25519",
+                                "connectsid",
+                                "phpsessid",
+                                "jsessionid",
+                                "pincode",
+                                "pass",
+                                "pwd",
+                                "pw",
+                                "psk",
+                                "otp",
+                                "sig",
+                                "xsrf",
+                                "passwort",
+                                "wachtwoord",
+                                "motdepasse",
+                                "clave",
+                                "senha",
+                                "heslo",
+                                "parol",
+                                "parola",
+                                "contrasena",
+                                "lozinka",
+                                "jelszo",
+                                "salasana",
+                                "losenord",
+                                "passord",
+                                "adgangskode",
+                                "kodeord",
+                                "parole",
+                                "sifre",
                                 "authenticationinfo",
                                 "securityanswer",
                                 "secretanswer",
@@ -1422,6 +1470,10 @@ fn secret_assignment_ranges(field: &str) -> Vec<(usize, usize)> {
                                         | "keyboard"
                                         | "keynote"
                                 ) && [
+                                    "authorization",
+                                    "passwort",
+                                    "wachtwoord",
+                                    "motdepasse",
                                     "authenticator",
                                     "securitykey",
                                     "credential",
@@ -1446,6 +1498,7 @@ fn secret_assignment_ranges(field: &str) -> Vec<(usize, usize)> {
                                     "auth",
                                     "cert",
                                     "code",
+                                    "pass",
                                     "fido",
                                     "jwt",
                                     "sid",
@@ -1485,7 +1538,12 @@ fn secret_assignment_ranges(field: &str) -> Vec<(usize, usize)> {
                         _ => j = k,
                     }
                 }
-                Some(b) if is_separator(*b) => {
+                Some(_)
+                    if field[j..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| is_separator_char(c)) =>
+                {
                     // Plain separator qualifier run
                     // (`password.value=`, `token.value=`,
                     // `password/hash=`): the run belongs
@@ -1498,119 +1556,129 @@ fn secret_assignment_ranges(field: &str) -> Vec<(usize, usize)> {
                     // (`password.value`, `token.hash`),
                     // so a host-shaped run
                     // (`password.example.com`) stands.
-                    let Some(m) = scan_separator_run(&mut run_end, &run_end_of, j) else {
-                        continue;
-                    };
-                    let mut n = m;
-                    while matches!(bytes.get(n), Some(b' ' | b'\t')) {
-                        n += 1;
-                    }
-                    if matches!(bytes.get(n), Some(b'=' | b':')) {
-                        j = m;
-                    } else if bytes.get(j) == Some(&b'/') {
-                        slash_value = true;
-                    } else if bytes.get(j) == Some(&b'.') {
-                        // Dot assigns the following segment
-                        // generatively (`password.data`,
-                        // `token.content`, `password.text`
-                        // mask like `password.value`), unless
-                        // the run is host-shaped: an unknown
-                        // segment followed by a TLD/unit
-                        // final label (`password.example.com`
-                        // stands). A known credential /
-                        // qualifier / value segment masks
-                        // whatever follows it.
-                        let seg_start = j + 1;
-                        let seg_end = run_end_of(&mut run_end, seg_start);
-                        let seg = field[seg_start..seg_end].to_ascii_lowercase();
-                        let known = matches!(
-                            seg.as_str(),
-                            "value"
-                                | "data"
-                                | "content"
-                                | "text"
-                                | "payload"
-                                | "body"
-                                | "field"
-                                | "hash"
-                                | "digest"
-                                | "salt"
-                                | "id"
-                                | "phrase"
-                                | "link"
-                                | "url"
-                                | "info"
-                                | "answer"
-                                | "string"
-                                | "key"
-                                | "code"
-                                | "secret"
-                                | "token"
-                                | "auth"
-                                | "credential"
-                                | "cookie"
-                                | "session"
-                                | "cert"
-                                | "signature"
-                                | "nonce"
-                                | "csrf"
-                                | "jwt"
-                                | "sid"
-                                | "passphrase"
-                                | "opaque"
-                                | "seed"
-                                | "mnemonic"
-                                | "verifier"
-                                | "passkey"
-                        );
-                        let host_shaped = !known && bytes.get(seg_end) == Some(&b'.') && {
-                            let tld_start = seg_end + 1;
-                            let tld_end = run_end_of(&mut run_end, tld_start);
-                            let tld = field[tld_start..tld_end].to_ascii_lowercase();
-                            (tld.len() == 2 && tld.chars().all(|c| c.is_ascii_alphabetic()))
-                                || matches!(
-                                    tld.as_str(),
-                                    "com"
-                                        | "org"
-                                        | "net"
-                                        | "edu"
-                                        | "gov"
-                                        | "mil"
-                                        | "int"
-                                        | "info"
-                                        | "biz"
-                                        | "name"
-                                        | "pro"
-                                        | "museum"
-                                        | "travel"
-                                        | "cloud"
-                                        | "app"
-                                        | "dev"
-                                        | "page"
-                                        | "site"
-                                        | "online"
-                                        | "store"
-                                        | "tech"
-                                        | "xyz"
-                                        | "top"
-                                        | "club"
-                                        | "service"
-                                        | "socket"
-                                        | "timer"
-                                        | "mount"
-                                        | "target"
-                                        | "slice"
-                                        | "scope"
-                                        | "device"
-                                        | "swap"
-                                )
+                    // Scheme keys keep whitespace assignment
+                    // (`Bearer <token>`, `Basic <cred>`):
+                    // a space-only run is not a qualifier
+                    // run for them.
+                    if matches!(*key, "bearer" | "basic")
+                        && matches!(bytes.get(j), Some(b' ' | b'\t'))
+                    {
+                        // fall through to whitespace handling
+                    } else {
+                        let Some(m) = scan_separator_run(&mut run_end, &run_end_of, j) else {
+                            continue;
                         };
-                        if host_shaped {
+                        let mut n = m;
+                        while matches!(bytes.get(n), Some(b' ' | b'\t')) {
+                            n += 1;
+                        }
+                        if matches!(bytes.get(n), Some(b'=' | b':')) {
+                            j = m;
+                        } else if bytes.get(j) == Some(&b'/') {
+                            slash_value = true;
+                        } else if bytes.get(j) == Some(&b'.') {
+                            // Dot assigns the following segment
+                            // generatively (`password.data`,
+                            // `token.content`, `password.text`
+                            // mask like `password.value`), unless
+                            // the run is host-shaped: an unknown
+                            // segment followed by a TLD/unit
+                            // final label (`password.example.com`
+                            // stands). A known credential /
+                            // qualifier / value segment masks
+                            // whatever follows it.
+                            let seg_start = j + 1;
+                            let seg_end = run_end_of(&mut run_end, seg_start);
+                            let seg = field[seg_start..seg_end].to_ascii_lowercase();
+                            let known = matches!(
+                                seg.as_str(),
+                                "value"
+                                    | "data"
+                                    | "content"
+                                    | "text"
+                                    | "payload"
+                                    | "body"
+                                    | "field"
+                                    | "hash"
+                                    | "digest"
+                                    | "salt"
+                                    | "id"
+                                    | "phrase"
+                                    | "link"
+                                    | "url"
+                                    | "info"
+                                    | "answer"
+                                    | "string"
+                                    | "key"
+                                    | "code"
+                                    | "secret"
+                                    | "token"
+                                    | "auth"
+                                    | "credential"
+                                    | "cookie"
+                                    | "session"
+                                    | "cert"
+                                    | "signature"
+                                    | "nonce"
+                                    | "csrf"
+                                    | "jwt"
+                                    | "sid"
+                                    | "passphrase"
+                                    | "opaque"
+                                    | "seed"
+                                    | "mnemonic"
+                                    | "verifier"
+                                    | "passkey"
+                            );
+                            let host_shaped = !known && bytes.get(seg_end) == Some(&b'.') && {
+                                let tld_start = seg_end + 1;
+                                let tld_end = run_end_of(&mut run_end, tld_start);
+                                let tld = field[tld_start..tld_end].to_ascii_lowercase();
+                                (tld.len() == 2 && tld.chars().all(|c| c.is_ascii_alphabetic()))
+                                    || matches!(
+                                        tld.as_str(),
+                                        "com"
+                                            | "org"
+                                            | "net"
+                                            | "edu"
+                                            | "gov"
+                                            | "mil"
+                                            | "int"
+                                            | "info"
+                                            | "biz"
+                                            | "name"
+                                            | "pro"
+                                            | "museum"
+                                            | "travel"
+                                            | "cloud"
+                                            | "app"
+                                            | "dev"
+                                            | "page"
+                                            | "site"
+                                            | "online"
+                                            | "store"
+                                            | "tech"
+                                            | "xyz"
+                                            | "top"
+                                            | "club"
+                                            | "service"
+                                            | "socket"
+                                            | "timer"
+                                            | "mount"
+                                            | "target"
+                                            | "slice"
+                                            | "scope"
+                                            | "device"
+                                            | "swap"
+                                    )
+                            };
+                            if host_shaped {
+                                continue;
+                            }
+                            slash_value = true;
+                        } else {
                             continue;
                         }
-                        slash_value = true;
-                    } else {
-                        continue;
                     }
                 }
                 Some(b) if b.is_ascii_alphanumeric() => continue,
@@ -3348,6 +3416,29 @@ mod devmgr0707_tests {
             "password.content",
             "token.text",
             "password.payload",
+            // Bracket/angle/unicode separators and
+            // separator-then-space assignment, plain and
+            // digit-tail -- matching services.
+            "password[value]=bar123secret",
+            "password2fa[value]=bar123secret",
+            "password(value)=bar123secret",
+            "password{value}=bar123secret",
+            "password<value>=bar123secret",
+            "password；value=bar123secret",
+            "password2fa；value=bar123secret",
+            "password｜value=bar123secret",
+            "password／value=bar123secret",
+            "password．value=bar123secret",
+            "password; =bar123secret",
+            "password2fa; =bar123secret",
+            // Authorization/pass/foreign-password tails
+            // services judges by segment/suffix.
+            "password2authorization=bar123secret",
+            "password2authorizations=bar123secret",
+            "password2pass=bar123secret",
+            "password2passwort=bar123secret",
+            "password2wachtwoord=bar123secret",
+            "password2motdepasse=bar123secret",
         ] {
             let out = redact_secret_shapes(field);
             assert!(!out.contains("bar123secret"), "{field} -> {out}");
