@@ -370,6 +370,13 @@ pub fn run_page_scripts_boa(doc: &mut Document) -> BoaPageReport {
             report.skipped += 1;
             continue;
         }
+        if doc.subresource_budget_exceeded() {
+            report.skipped += 1;
+            report
+                .errors
+                .push("script skipped: subresource time budget exceeded".into());
+            continue;
+        }
         let code = match src {
             Some(src) => {
                 match fetch_script_code(doc, src, nonce.as_deref(), integrity.as_deref()) {
@@ -515,6 +522,9 @@ fn fetch_script_code(
     nonce: Option<&str>,
     integrity: Option<&str>,
 ) -> Result<String, String> {
+    if doc.subresource_budget_exceeded() {
+        return Err(format!("script {src}: subresource time budget exceeded"));
+    }
     let url = crate::engine::resolve_url(&doc.base_url, src)
         .ok_or_else(|| format!("script src {src} not loadable"))?;
     let url = crate::engine::hsts_upgraded_url(&url);
@@ -721,6 +731,13 @@ fn drain_dynamic(
             }
             if !doc.csp.scripts_allowed() {
                 report.skipped += 1;
+                continue;
+            }
+            if doc.subresource_budget_exceeded() {
+                report.skipped += 1;
+                report
+                    .errors
+                    .push("dynamic script skipped: subresource time budget exceeded".into());
                 continue;
             }
             let nonce = (!entry.nonce.is_empty()).then_some(entry.nonce.as_str());

@@ -549,6 +549,20 @@ impl Color {
     }
 }
 
+/// Convert one sRGB channel (`0.0..=1.0`) to linear light.
+pub fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Pack 8-bit channels into a `0xAARRGGBB` word.
+pub fn argb_u8(a: u8, r: u8, g: u8, b: u8) -> u32 {
+    ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | b as u32
+}
+
 impl Default for Color {
     fn default() -> Self {
         Color::TRANSPARENT
@@ -804,5 +818,20 @@ mod tests {
             Color::from_css("rgb(2.55e2,0,0)"),
             Some(Color::rgb(255, 0, 0))
         );
+    }
+
+    #[test]
+    fn srgb_to_linear_pins() {
+        assert_eq!(srgb_to_linear(0.0), 0.0);
+        assert!((srgb_to_linear(0.04045) - 0.04045 / 12.92).abs() < 1e-9);
+        assert!((srgb_to_linear(0.5) - 0.214_041_14).abs() < 1e-7);
+        assert!((srgb_to_linear(1.0) - 1.0).abs() < 1e-7);
+    }
+
+    #[test]
+    fn argb_u8_pins() {
+        assert_eq!(argb_u8(0, 0, 0, 0), 0x0000_0000);
+        assert_eq!(argb_u8(0xff, 0x12, 0x34, 0x56), 0xff12_3456);
+        assert_eq!(argb_u8(0x80, 0, 0xff, 0), 0x8000_ff00);
     }
 }

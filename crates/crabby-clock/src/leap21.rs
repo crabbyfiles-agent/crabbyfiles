@@ -79,7 +79,7 @@ fn finite_in21(value: f64, lo: f64, hi: f64) -> bool {
 }
 
 fn ok21(value: f64) -> Option<f64> {
-    value.is_finite().then_some(value)
+    foundation::text::finite_or_none(value)
 }
 
 /// One Neumaier (improved Kahan) compensated-addition

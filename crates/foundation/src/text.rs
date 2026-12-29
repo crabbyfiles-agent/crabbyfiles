@@ -137,6 +137,12 @@ pub fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+/// Whether `s` is exactly 64 hex digits, either case: the
+/// spelling of a SHA-256 digest in hex.
+pub fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Hex decoding for test fixtures: two digits per byte, panicking
 /// on malformed input exactly as the local test helpers did.
 pub fn unhex(s: &str) -> Vec<u8> {
@@ -885,13 +891,13 @@ mod tests {
         canonical_usize_option, clamp_boundary, clean_line, escape_colon_equals_field,
         escape_field, escape_field_replace_chain, escape_percent_field, escape_pipe_comma_field,
         escape_pipe_field, find_bytes, finite_clamp, finite_in, finite_or_none, fold_line,
-        hex_encode, hex_val, is_format_char, is_word_char, json_quote, last_line_or_no_output,
-        money, nonnegative, on_off, one_of_field, pad_align, parse_bool, parse_canonical_u64_field,
-        parse_trimmed_canonical_i64_field, parse_trimmed_canonical_u64_field, parse_u64_field,
-        plain_uint, positive, reject_duplicate, skip_ws, truncate_bytes, truncate_bytes_string,
-        unescape_field, unhex, url_encode, utf8_len, valid_object_path, valid_record_text,
-        valid_record_text_short, valid_store_text, valid_store_text_short, wide, write_json_string,
-        yes_no_field,
+        hex_encode, hex_val, is_format_char, is_sha256_hex, is_word_char, json_quote,
+        last_line_or_no_output, money, nonnegative, on_off, one_of_field, pad_align, parse_bool,
+        parse_canonical_u64_field, parse_trimmed_canonical_i64_field,
+        parse_trimmed_canonical_u64_field, parse_u64_field, plain_uint, positive, reject_duplicate,
+        skip_ws, truncate_bytes, truncate_bytes_string, unescape_field, unhex, url_encode,
+        utf8_len, valid_object_path, valid_record_text, valid_record_text_short, valid_store_text,
+        valid_store_text_short, wide, write_json_string, yes_no_field,
     };
 
     #[test]
@@ -1593,5 +1599,15 @@ mod tests {
         for bad in ["", "00", "01", "-1", "+1", "1.0", " 1", "1 ", "1a", "é"] {
             assert!(!plain_uint(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn is_sha256_hex_pins_length_and_hex_digits() {
+        assert!(is_sha256_hex(&"0".repeat(64)));
+        assert!(is_sha256_hex(&"aF".repeat(32)));
+        assert!(!is_sha256_hex(&"0".repeat(63)));
+        assert!(!is_sha256_hex(&"0".repeat(65)));
+        assert!(!is_sha256_hex(&format!("{}g", "0".repeat(63))));
+        assert!(!is_sha256_hex(""));
     }
 }

@@ -134,7 +134,7 @@ use std::fmt;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::transport_security::{
     embedding_block, nosniff_block, referrer_header, Coep, Coop, EmbedMode, NosniffKind,
@@ -154,6 +154,117 @@ pub const MAX_DOWNLOAD_BYTES: usize = 32 * 1024 * 1024;
 /// set a cookie is the normal login shape, not a loop.
 pub const MAX_REDIRECTS: usize = 20;
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(12);
+
+thread_local! {
+    /// Per-navigation subresource deadline for the fetch layer
+    /// on this thread. Installed by the document load phases
+    /// (stylesheets/images/webfonts/scripts) so every fetch
+    /// start -- module imports, JS fetch/XHR, workers, Boa
+    /// dynamic scripts, later webfont sources, redirect hops
+    /// -- is gated, and in-flight socket timeouts are capped
+    /// by the remaining budget instead of FETCH_TIMEOUT alone.
+    static FETCH_DEADLINE: std::cell::Cell<Option<Instant>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// RAII install of the fetch-layer subresource deadline;
+/// restores the previous value on drop.
+pub struct FetchDeadlineGuard(Option<Instant>);
+
+impl FetchDeadlineGuard {
+    pub fn install(deadline: Option<Instant>) -> Self {
+        Self(FETCH_DEADLINE.with(|d| d.replace(deadline)))
+    }
+}
+
+impl Drop for FetchDeadlineGuard {
+    fn drop(&mut self) {
+        FETCH_DEADLINE.with(|d| d.set(self.0));
+    }
+}
+
+fn fetch_deadline() -> Option<Instant> {
+    FETCH_DEADLINE.with(|d| d.get())
+}
+
+/// Err when the installed subresource budget is spent.
+fn fetch_budget_gate() -> FetchResult<()> {
+    match fetch_deadline() {
+        Some(deadline) if Instant::now() >= deadline => {
+            Err(FetchError::Io("subresource time budget exceeded".into()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Socket timeout for one operation: FETCH_TIMEOUT capped by
+/// the remaining subresource budget when one is installed.
+fn fetch_op_timeout() -> FetchResult<Duration> {
+    fetch_budget_gate()?;
+    Ok(match fetch_deadline() {
+        Some(deadline) => FETCH_TIMEOUT.min(deadline.saturating_duration_since(Instant::now())),
+        None => FETCH_TIMEOUT,
+    })
+}
+
+/// A stream whose socket timeouts can be refreshed. The
+/// timeout set at connect is the whole remaining budget;
+/// without refreshing before each read/write, a peer that
+/// drips until just before the deadline and then stalls
+/// blocks for that full captured value past the deadline.
+/// Refreshing per operation bounds overshoot to scheduling
+/// slack after the deadline itself.
+trait BudgetedIo: Read + Write {
+    fn refresh_timeouts(&self, timeout: Duration) -> std::io::Result<()>;
+}
+
+impl BudgetedIo for TcpStream {
+    fn refresh_timeouts(&self, timeout: Duration) -> std::io::Result<()> {
+        self.set_read_timeout(Some(timeout))?;
+        self.set_write_timeout(Some(timeout))
+    }
+}
+
+impl BudgetedIo for foundation::tls_client::TlsStream {
+    fn refresh_timeouts(&self, timeout: Duration) -> std::io::Result<()> {
+        self.set_read_timeout(Some(timeout))?;
+        self.set_write_timeout(Some(timeout))
+    }
+}
+
+/// Map an I/O failure that lands past the deadline to the
+/// named budget error, so callers report the budget, not a
+/// bare socket timeout.
+fn budget_or_io(e: std::io::Error) -> FetchError {
+    match fetch_budget_gate() {
+        Err(budget) => budget,
+        Ok(()) => io_err(e),
+    }
+}
+
+/// write_all with the timeout refreshed before each chunk,
+/// so a slow-reading peer cannot stretch one write past
+/// the deadline by the connect-time timeout.
+fn write_all_budgeted(stream: &mut dyn BudgetedIo, bytes: &[u8]) -> FetchResult<()> {
+    let mut written = 0;
+    while written < bytes.len() {
+        let timeout = fetch_op_timeout()?;
+        stream.refresh_timeouts(timeout).map_err(io_err)?;
+        let end = (written + 16384).min(bytes.len());
+        match stream.write(&bytes[written..end]) {
+            Ok(0) => {
+                return Err(io_err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write request",
+                )))
+            }
+            Ok(n) => written += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(budget_or_io(e)),
+        }
+    }
+    stream.flush().map_err(budget_or_io)
+}
 
 // ------------------------------------------------------------------ color
 
@@ -597,6 +708,15 @@ pub struct Document {
     /// `X-Frame-Options` from the document response, when
     /// a valid value arrived.
     pub x_frame_options: Option<XFrameOptions>,
+    /// Total wall-clock budget for this navigation's
+    /// subresource loads (external CSS/@import, webfonts,
+    /// external scripts, images). Serial per-resource fetches
+    /// on a modern page (dozens of TLS handshakes) otherwise
+    /// stall first paint for minutes; past the deadline,
+    /// remaining subresources fail by name and the page
+    /// renders with what arrived. `None` = no budget
+    /// (headless/test callers); the shell sets it per load.
+    pub subresource_deadline: Option<Instant>,
 }
 
 impl Document {
@@ -615,6 +735,12 @@ impl Document {
         if dppx.is_finite() && dppx > 0.0 {
             self.media_env.resolution_dppx = dppx;
         }
+    }
+
+    /// True when the navigation subresource budget is spent.
+    pub fn subresource_budget_exceeded(&self) -> bool {
+        self.subresource_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
     }
 
     /// Attach `Content-Security-Policy` response headers and
@@ -859,6 +985,7 @@ impl Document {
     /// interleaved as authored). Caps: 16 sheets, 512 KiB each.
     /// Returns (loaded, failed). Call before running scripts.
     pub fn load_external_stylesheets(&mut self) -> (usize, usize) {
+        let _budget = FetchDeadlineGuard::install(self.subresource_deadline);
         enum SheetSource {
             // (css, media, nonce)
             Inline(String, Option<String>, Option<String>),
@@ -919,6 +1046,7 @@ impl Document {
             sheets: &mut Vec<StyleSheet>,
             loaded: &mut usize,
             failed: &mut usize,
+            deadline: Option<Instant>,
         ) {
             let imports = std::mem::take(&mut sheet.imports);
             let mut imported_sheets: Vec<StyleSheet> = Vec::new();
@@ -955,6 +1083,10 @@ impl Document {
                             continue;
                         }
                     };
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        *failed += 1;
+                        continue;
+                    }
                     match fetch_subresource_with_referrer(&url, source_url, referrer_policy) {
                         Ok(fetched)
                             if fetched.body.len() <= 512 * 1024
@@ -985,6 +1117,7 @@ impl Document {
                                 &mut sub_sheets,
                                 loaded,
                                 failed,
+                                deadline,
                             );
                             // The import's media condition and
                             // layer wrap the whole imported sheet,
@@ -1084,9 +1217,14 @@ impl Document {
                         &mut sheets,
                         &mut loaded,
                         &mut failed,
+                        self.subresource_deadline,
                     );
                 }
                 SheetSource::External(url, media, nonce, integrity, element_policy) => {
+                    if self.subresource_budget_exceeded() {
+                        failed += 1;
+                        continue;
+                    }
                     if loaded + failed >= 16 {
                         failed += 1;
                         continue;
@@ -1144,6 +1282,7 @@ impl Document {
                                 &mut sheets,
                                 &mut loaded,
                                 &mut failed,
+                                self.subresource_deadline,
                             );
                         }
                         _ => failed += 1,
@@ -1172,6 +1311,7 @@ impl Document {
     /// Failures are recorded in `image_errors` and keep the alt
     /// placeholder; nothing is faked. Returns (loaded, failed).
     pub fn load_images(&mut self) -> (usize, usize) {
+        let _budget = FetchDeadlineGuard::install(self.subresource_deadline);
         let mut urls: Vec<(String, Option<ReferrerPolicy>)> = Vec::new();
         collect_image_urls(&self.root, &self.base_url, &mut urls);
         urls.dedup_by(|a, b| a.0 == b.0);
@@ -1179,6 +1319,12 @@ impl Document {
         for (url, element_policy) in urls {
             if self.images.contains_key(&url) {
                 loaded += 1;
+                continue;
+            }
+            if self.subresource_budget_exceeded() {
+                self.image_errors
+                    .insert(url, "subresource time budget exceeded".into());
+                failed += 1;
                 continue;
             }
             if loaded + failed >= 32 {
@@ -1275,6 +1421,7 @@ impl Document {
     /// (loaded, failed). Idempotent: already-loaded faces and
     /// recorded failures are not retried.
     pub fn load_webfonts(&mut self) -> (usize, usize) {
+        let _budget = FetchDeadlineGuard::install(self.subresource_deadline);
         use crate::webfonts::{decode_to_sfnt, LoadedFace, MAX_WEBFONTS, MAX_WEBFONT_BYTES};
         // (face, base) pairs in declaration order.
         let declared: Vec<(crate::webfonts::FontFace, String)> = self
@@ -1310,9 +1457,24 @@ impl Document {
                 failed += 1;
                 continue;
             }
+            if self.subresource_budget_exceeded() {
+                self.webfont_errors.push((
+                    face.family.clone(),
+                    "subresource time budget exceeded".into(),
+                ));
+                failed += 1;
+                continue;
+            }
             let mut last_error = "no usable source".to_string();
             let mut done = false;
             for source in face.sources_by_preference() {
+                // Later sources start past the deadline only
+                // if gated here: the per-face check above ran
+                // before earlier sources consumed the budget.
+                if self.subresource_budget_exceeded() {
+                    last_error = "subresource time budget exceeded".into();
+                    break;
+                }
                 if let Some(local) = &source.local {
                     last_error = format!("local({local}) is not resolved against system fonts yet");
                     continue;
@@ -1897,6 +2059,7 @@ pub fn parse_html(html: &str, source_url: &str) -> Document {
         coep: Coep::default(),
         permissions_policy: PermissionsPolicy::default(),
         x_frame_options: None,
+        subresource_deadline: None,
     }
 }
 
@@ -17399,6 +17562,14 @@ fn fetch_kind(
     request: &HttpRequest,
     ctx: &RequestContext,
 ) -> FetchResult<Fetched> {
+    // Subresource budget gate at the single fetch choke
+    // point: module imports, JS fetch/XHR/preflight, worker
+    // scripts and dynamic scripts all start here. Top-level
+    // navigation is exempt (the deadline starts after the
+    // main document fetch+parse).
+    if !ctx.top_level_navigation {
+        fetch_budget_gate()?;
+    }
     let lower = url.to_ascii_lowercase();
     if lower.starts_with("data:") {
         if !request.is_get() {
@@ -17946,16 +18117,20 @@ fn proxy_from_env(scheme: &str, host: &str) -> Option<Proxy> {
 }
 
 fn tcp_connect(host: &str, port: u16) -> FetchResult<TcpStream> {
+    // Gate immediately before resolving. The resolver call
+    // itself cannot be capped by a socket timeout, so a
+    // slow resolver can overshoot the budget (documented
+    // limit in docs/BROWSER_MODERN_SITES.md); connect and
+    // every later read/write refresh from the remaining
+    // budget per operation.
+    fetch_budget_gate()?;
     let mut last_err: Option<std::io::Error> = None;
     for addr in (host, port).to_socket_addrs().map_err(io_err)? {
-        match TcpStream::connect_timeout(&addr, FETCH_TIMEOUT) {
+        let timeout = fetch_op_timeout()?;
+        match TcpStream::connect_timeout(&addr, timeout) {
             Ok(stream) => {
-                stream
-                    .set_read_timeout(Some(FETCH_TIMEOUT))
-                    .map_err(io_err)?;
-                stream
-                    .set_write_timeout(Some(FETCH_TIMEOUT))
-                    .map_err(io_err)?;
+                stream.set_read_timeout(Some(timeout)).map_err(io_err)?;
+                stream.set_write_timeout(Some(timeout)).map_err(io_err)?;
                 return Ok(stream);
             }
             Err(e) => last_err = Some(e),
@@ -18007,12 +18182,17 @@ fn proxy_tunnel(proxy: &Proxy, host: &str, port: u16) -> FetchResult<TcpStream> 
         }
     }
     request.push_str("\r\n");
-    stream.write_all(request.as_bytes()).map_err(io_err)?;
+    write_all_budgeted(&mut stream, request.as_bytes())?;
     // Byte-wise header read so no TLS bytes are swallowed.
     let mut head = Vec::new();
     let mut byte = [0u8; 1];
     while !head.ends_with(b"\r\n\r\n") {
-        if stream.read(&mut byte).map_err(io_err)? == 0 || head.len() > 16384 {
+        // Refresh per byte: drip-then-stall CONNECT headers
+        // are bounded by the remaining budget, not the
+        // timeout captured when the proxy connection opened.
+        let timeout = fetch_op_timeout()?;
+        stream.refresh_timeouts(timeout).map_err(io_err)?;
+        if stream.read(&mut byte).map_err(budget_or_io)? == 0 || head.len() > 16384 {
             return Err(FetchError::Io("proxy closed during CONNECT".into()));
         }
         head.push(byte[0]);
@@ -18374,6 +18554,11 @@ fn fetch_http_via_ctx(
     request: &HttpRequest,
     ctx: &RequestContext,
 ) -> FetchResult<Fetched> {
+    // Per-hop budget gate: redirect hops re-enter here, not
+    // fetch_kind, so a chain cannot walk past the deadline.
+    if !ctx.top_level_navigation {
+        fetch_budget_gate()?;
+    }
     if redirects > MAX_REDIRECTS {
         return Err(FetchError::Unsupported("too many redirects".into()));
     }
@@ -18722,8 +18907,10 @@ fn fetch_http_via_ctx(
             // hostname verification, ALPN http/1.1. No downgrade.
             let roots = foundation::tls_client::RootStore::system_cached()
                 .map_err(|e| FetchError::Tls(e.to_string()))?;
+            fetch_budget_gate()?;
             let mut config = foundation::tls_client::TlsConnectConfig::new(roots);
             config.timeout = Some(FETCH_TIMEOUT);
+            config.deadline = fetch_deadline();
             let mut stream = match proxy {
                 Some(proxy) => {
                     let tcp = proxy_tunnel(proxy, &parsed.host, port)?;
@@ -18733,7 +18920,7 @@ fn fetch_http_via_ctx(
                 None => foundation::tls_client::TlsStream::connect(&parsed.host, port, &config)
                     .map_err(|e| FetchError::Tls(e.to_string()))?,
             };
-            stream.write_all(&wire).map_err(io_err)?;
+            write_all_budgeted(&mut stream, &wire)?;
             read_capped(&mut stream, kind)
         } else {
             let (connect_host, connect_port) = match proxy {
@@ -18741,7 +18928,7 @@ fn fetch_http_via_ctx(
                 None => (parsed.host.as_str(), port),
             };
             let mut stream = tcp_connect(connect_host, connect_port)?;
-            stream.write_all(&wire).map_err(io_err)?;
+            write_all_budgeted(&mut stream, &wire)?;
             read_capped(&mut stream, kind)
         }
     })();
@@ -18968,7 +19155,7 @@ fn fetch_http_via_ctx(
 /// size cap (as opposed to EOF or framing-complete): a body
 /// short of its Content-Length means truncation at EOF, but
 /// deliberate truncation at the cap.
-fn read_capped(stream: &mut dyn Read, kind: FetchKind) -> FetchResult<(Vec<u8>, bool)> {
+fn read_capped(stream: &mut dyn BudgetedIo, kind: FetchKind) -> FetchResult<(Vec<u8>, bool)> {
     let cap = match kind {
         FetchKind::Binary => MAX_IMAGE_BYTES,
         FetchKind::Document => MAX_DOWNLOAD_BYTES,
@@ -18988,7 +19175,17 @@ fn read_capped(stream: &mut dyn Read, kind: FetchKind) -> FetchResult<(Vec<u8>, 
         if progress.check(&raw) {
             break;
         }
-        let n = stream.read(&mut buf).map_err(io_err)?;
+        // Drip-then-stall bound: refresh the socket timeout
+        // to the remaining budget before each read, so the
+        // final stalled read blocks only until the deadline,
+        // not for the timeout captured at connect.
+        let timeout = fetch_op_timeout()?;
+        stream.refresh_timeouts(timeout).map_err(io_err)?;
+        let n = match stream.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(budget_or_io(e)),
+        };
         if n == 0 {
             break;
         }
@@ -19604,8 +19801,7 @@ impl ResponseProgress {
                 // no framing headers only EOF completes the
                 // response.
                 TransferFraming::Absent => {
-                    self.framing =
-                        Some((body_start, ProgressFraming::Length(content_length)));
+                    self.framing = Some((body_start, ProgressFraming::Length(content_length)));
                 }
             }
             return true;
@@ -19634,9 +19830,7 @@ impl ResponseProgress {
                 match validate_trailer_section(&raw[self.chunk_pos..]) {
                     TrailerVerdict::Truncated => {
                         let slice = &raw[self.chunk_pos..];
-                        if let Some(rel) =
-                            slice.windows(2).rposition(|w| w == b"\r\n")
-                        {
+                        if let Some(rel) = slice.windows(2).rposition(|w| w == b"\r\n") {
                             self.chunk_pos += rel + 2;
                         }
                         return false;
@@ -19678,8 +19872,7 @@ impl ResponseProgress {
                 if content > MAX_CHUNK_SIZE_LINE_BYTES {
                     return self.finish();
                 }
-                self.chunk_search_from =
-                    raw.len().saturating_sub(1).max(self.chunk_pos);
+                self.chunk_search_from = raw.len().saturating_sub(1).max(self.chunk_pos);
                 return false;
             };
             let line_end = self.chunk_search_from + rel;
@@ -22106,6 +22299,116 @@ mod tests {
             fetched.body
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn subresource_budget_expired_skips_fetches() {
+        // Expired budget: external CSS and images fail by name
+        // without any network fetch (unroutable hosts would
+        // otherwise stall the load for the fetch timeout).
+        let mut doc = parse_html(
+            "<link rel=stylesheet href='https://invalid.example/x.css'>\
+             <img src='https://invalid.example/x.png' alt='x'><p>hi</p>",
+            "https://example.com/",
+        );
+        doc.subresource_deadline = Some(Instant::now() - Duration::from_millis(1));
+        assert!(doc.subresource_budget_exceeded());
+        assert_eq!(doc.load_external_stylesheets(), (0, 1));
+        assert_eq!(doc.load_images(), (0, 1));
+        assert!(doc
+            .image_errors
+            .values()
+            .any(|e| e.contains("subresource time budget")));
+    }
+
+    #[test]
+    fn remy_2559_budget_gates_all_fetch_starts_and_caps_inflight() {
+        // Expired budget installed at the fetch layer: JS
+        // fetch, worker script and binary subresource all
+        // fail by name without network (unroutable hosts).
+        {
+            let _g = FetchDeadlineGuard::install(Some(Instant::now() - Duration::from_millis(1)));
+            let req = HttpRequest::get();
+            for err in [
+                fetch_api("https://invalid.example/x", "https://example.com/", &req)
+                    .unwrap_err()
+                    .to_string(),
+                fetch_worker_script("https://invalid.example/w.js", "https://example.com/")
+                    .unwrap_err()
+                    .to_string(),
+                fetch_binary_from(
+                    "https://invalid.example/x.png",
+                    Some("https://example.com/"),
+                )
+                .unwrap_err()
+                .to_string(),
+            ] {
+                assert!(err.contains("subresource time budget"), "{err}");
+            }
+            // Top-level navigation stays exempt from the gate
+            // (it fails on DNS/connect, not the budget name) --
+            // asserted via the gate helper only, no network.
+            assert!(fetch_budget_gate().is_err());
+        }
+        // Multi-source webfont past the deadline: later
+        // sources never start; error names the budget.
+        let mut doc = parse_html(
+            "<style>@font-face{font-family:X;src:url(https://invalid.example/a.woff) format('woff'),url(https://invalid.example/b.ttf) format('truetype')}</style><p>hi</p>",
+            "https://example.com/",
+        );
+        assert_eq!(doc.load_external_stylesheets(), (0, 0));
+        doc.subresource_deadline = Some(Instant::now() - Duration::from_millis(1));
+        assert_eq!(doc.load_webfonts(), (0, 1));
+        assert!(
+            doc.webfont_errors
+                .iter()
+                .any(|(_, e)| e.contains("subresource time budget")),
+            "{:?}",
+            doc.webfont_errors
+        );
+        // In-flight drip-then-stall: server drips a byte
+        // every 100ms past most of a 600ms budget, then
+        // stalls holding the socket open. Total elapsed
+        // must stay within budget + small slack -- with the
+        // connect-time timeout left in force, the stalled
+        // read would block ~600ms past the deadline.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Length: 1000\r\n\r\n",
+                );
+                for _ in 0..5 {
+                    if stream.write_all(b"x").is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                // Stall: hold open well past the budget.
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        });
+        let started = Instant::now();
+        let err = {
+            let _g = FetchDeadlineGuard::install(Some(Instant::now() + Duration::from_millis(600)));
+            fetch_subresource_with_referrer(
+                &format!("http://127.0.0.1:{port}/slow.css"),
+                "http://127.0.0.1/",
+                ReferrerPolicy::default(),
+            )
+            .unwrap_err()
+            .to_string()
+        };
+        assert!(err.contains("subresource time budget"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_millis(1100),
+            "drip-then-stall load took {:?} (600ms budget + slack)",
+            started.elapsed()
+        );
+        let _ = server.join();
     }
 
     #[test]

@@ -134,11 +134,7 @@ fn fraction23(value: f64) -> bool {
 }
 
 fn ok23(value: f64) -> Option<f64> {
-    if value.is_finite() {
-        Some(value)
-    } else {
-        None
-    }
+    foundation::text::finite_or_none(value)
 }
 
 /// Product of `numerators` over product of `denominators`,

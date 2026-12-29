@@ -116,7 +116,7 @@ fn norm360(deg: f64) -> f64 {
 /// entry point taking one re-validates it before doing
 /// year arithmetic on it.
 fn valid_civil(date: CivilDate) -> bool {
-    CivilDate::new(date.year, date.month, date.day) == Some(date)
+    crate::time::valid_civil_date(date)
 }
 
 /// Same for `Equatorial`'s public fields: re-run the

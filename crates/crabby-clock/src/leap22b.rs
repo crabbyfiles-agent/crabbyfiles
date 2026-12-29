@@ -69,11 +69,7 @@ fn nonnegative22b(value: f64, hi: f64) -> bool {
 }
 
 fn ok22b(value: f64) -> Option<f64> {
-    if value.is_finite() {
-        Some(value)
-    } else {
-        None
-    }
+    foundation::text::finite_or_none(value)
 }
 
 /// One Neumaier (improved Kahan) compensated-addition
@@ -82,14 +78,8 @@ fn ok22b(value: f64) -> Option<f64> {
 /// each addition, so thousands of terms below half the
 /// running total's spacing are kept instead of vanishing
 /// (proof 35).
-fn compensated_add22b((sum, compensation): (f64, f64), x: f64) -> (f64, f64) {
-    let total = sum + x;
-    let error = if sum.abs() >= x.abs() {
-        (sum - total) + x
-    } else {
-        (x - total) + sum
-    };
-    (total, compensation + error)
+fn compensated_add22b(state: (f64, f64), x: f64) -> (f64, f64) {
+    foundation::checksum::compensated_add(state, x)
 }
 
 /// Product of `numerators` over product of `denominators`,
