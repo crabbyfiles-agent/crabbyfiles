@@ -972,92 +972,239 @@ fn utf8_len(lead: u8) -> usize {
     foundation::text::utf8_len(lead)
 }
 
-/// Fold common Cyrillic/Greek homoglyphs to ASCII so a
-/// peer cannot evade prompt classification with e.g.
-/// "P\u{430}ssword:" (Cyrillic a) collecting a password
-/// echoed, or a homoglyph "login:" dodging identity binding.
-fn fold_homoglyphs(lower: &str) -> String {
-    lower
-        .to_lowercase()
-        .chars()
-        .map(|c| match c {
-            '\u{430}' | '\u{3b1}' => 'a',
-            '\u{435}' | '\u{3b5}' => 'e',
-            '\u{43e}' | '\u{3bf}' => 'o',
-            '\u{440}' | '\u{3c1}' => 'p',
-            '\u{441}' => 'c',
-            '\u{445}' | '\u{3c7}' => 'x',
-            '\u{443}' => 'y',
-            '\u{456}' | '\u{3b9}' => 'i',
-            '\u{455}' => 's',
-            '\u{4bb}' => 'h',
-            '\u{43a}' | '\u{3ba}' => 'k',
-            '\u{43c}' => 'm',
-            '\u{43d}' => 'h',
-            '\u{442}' | '\u{3c4}' => 't',
-            '\u{432}' => 'b',
-            '\u{3bd}' => 'v',
+/// Normalise prompt text by category before classification,
+/// so spelling variants cannot evade it: Unicode lowercase,
+/// compatibility folds (fullwidth, mathematical alphanumeric,
+/// circled), combining/format marks stripped, accented Latin
+/// folded to its base letter, and Cyrillic/Greek confusables
+/// skeletonised to the Latin letter they imitate. A finite
+/// homoglyph table alone loses to the next unlisted kin
+/// (fullwidth, math-bold, ZWSP-spliced, accented, leet), so
+/// classification below judges this normalised form and a
+/// leet-skeleton variant of each word.
+fn normalise_prompt(lower: &str) -> String {
+    let mut out = String::with_capacity(lower.len());
+    for c in lower.to_lowercase().chars() {
+        let cp = c as u32;
+        // Combining marks and format characters splice words
+        // invisibly (pass<ZWSP>word, p\u{301}assword); drop them.
+        if (0x0300..=0x036f).contains(&cp)
+            || (0x0483..=0x0489).contains(&cp)
+            || (0x200b..=0x200f).contains(&cp)
+            || (0x202a..=0x202e).contains(&cp)
+            || (0x2060..=0x2064).contains(&cp)
+            || (0xfe00..=0xfe0f).contains(&cp)
+            || matches!(cp, 0x00ad | 0x061c | 0x180e | 0xfeff)
+        {
+            continue;
+        }
+        // Compatibility folds.
+        let c = match cp {
+            0xff01..=0xff5e => char::from_u32(cp - 0xfee0).unwrap_or(c),
+            // Mathematical alphanumeric styles: thirteen
+            // 52-letter blocks (capitals then smalls).
+            0x1d400..=0x1d6a3 => {
+                let idx = (cp - 0x1d400) % 52;
+                if idx < 26 {
+                    char::from_u32('a' as u32 + idx).unwrap_or(c)
+                } else {
+                    char::from_u32('a' as u32 + idx - 26).unwrap_or(c)
+                }
+            }
+            0x24b6..=0x24cf => char::from_u32('a' as u32 + cp - 0x24b6).unwrap_or(c),
+            0x24d0..=0x24e9 => char::from_u32('a' as u32 + cp - 0x24d0).unwrap_or(c),
             _ => c,
-        })
-        .collect()
+        };
+        match c {
+            // Accented Latin to base letter.
+            'à'..='å' | 'ā' | 'ă' | 'ą' | 'ǎ' | 'ȁ' | 'ȃ' | 'ạ' | 'ả' | 'ấ'..='ậ' | 'ắ'..='ặ' => {
+                out.push('a')
+            }
+            'è'..='ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' | 'ȅ' | 'ȇ' | 'ẹ' | 'ẻ' | 'ẽ' | 'ế'..='ệ' => {
+                out.push('e')
+            }
+            'ì'..='ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' | 'ị' | 'ỉ' => out.push('i'),
+            'ò'..='ö' | 'ø' | 'ō' | 'ŏ' | 'ő' | 'ǒ' | 'ȍ' | 'ȏ' | 'ọ' | 'ỏ' | 'ố'..='ợ' => {
+                out.push('o')
+            }
+            'ù'..='ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' | 'ụ' | 'ủ' | 'ứ'..='ự' => {
+                out.push('u')
+            }
+            'ý' | 'ÿ' | 'ỳ' | 'ỵ' | 'ỷ' | 'ỹ' => out.push('y'),
+            'ñ' | 'ń' | 'ņ' | 'ň' => out.push('n'),
+            'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => out.push('c'),
+            'ş' | 'ș' | 'ś' | 'ŝ' | 'š' | 'ſ' => out.push('s'),
+            'ğ' | 'ĝ' | 'ġ' | 'ģ' => out.push('g'),
+            'ł' | 'ĺ' | 'ļ' | 'ľ' => out.push('l'),
+            'đ' | 'ð' | 'ď' => out.push('d'),
+            'ŕ' | 'ŗ' | 'ř' => out.push('r'),
+            'ť' | 'ţ' | 'ț' => out.push('t'),
+            'ź' | 'ż' | 'ž' => out.push('z'),
+            'ĥ' | 'ħ' => out.push('h'),
+            'ĵ' => out.push('j'),
+            'ķ' => out.push('k'),
+            'ß' => out.push_str("ss"),
+            'æ' => out.push_str("ae"),
+            'œ' => out.push_str("oe"),
+            'þ' => out.push_str("th"),
+            // Cyrillic/Greek confusable skeleton (incl. Komi
+            // de U+0501, which imitates Latin d).
+            '\u{430}' | '\u{3b1}' => out.push('a'),
+            '\u{435}' | '\u{3b5}' => out.push('e'),
+            '\u{43e}' | '\u{3bf}' => out.push('o'),
+            '\u{440}' | '\u{3c1}' => out.push('p'),
+            '\u{441}' => out.push('c'),
+            '\u{445}' | '\u{3c7}' => out.push('x'),
+            '\u{443}' | '\u{3c5}' => out.push('y'),
+            '\u{456}' | '\u{3b9}' => out.push('i'),
+            '\u{455}' => out.push('s'),
+            '\u{4bb}' | '\u{43d}' => out.push('h'),
+            '\u{43a}' | '\u{3ba}' => out.push('k'),
+            '\u{43c}' => out.push('m'),
+            '\u{442}' | '\u{3c4}' => out.push('t'),
+            '\u{432}' => out.push('b'),
+            '\u{3bd}' => out.push('v'),
+            '\u{501}' => out.push('d'),
+            '\u{3c9}' => out.push('w'),
+            '\u{3b2}' => out.push('b'),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
-fn prompt_has_word(lower: &str, words: &[&str]) -> bool {
-    lower
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|w| words.contains(&w))
+/// Words of the normalised prompt, each with a leet-skeleton
+/// twin (p4ssword -> password) so digit-for-letter spellings
+/// judge like the word they imitate. Splitting keeps
+/// non-ASCII letters inside words: an unfolded kin must not
+/// shatter the word it hides in.
+fn prompt_words(lower: &str) -> Vec<String> {
+    let normalised = normalise_prompt(lower);
+    let mut words = Vec::new();
+    for word in normalised.split(|c: char| !c.is_alphanumeric()) {
+        if word.is_empty() {
+            continue;
+        }
+        words.push(word.to_string());
+        let leet: String = word
+            .chars()
+            .map(|c| match c {
+                '0' => 'o',
+                '1' => 'l',
+                '3' => 'e',
+                '4' => 'a',
+                '5' => 's',
+                '7' => 't',
+                '8' => 'b',
+                _ => c,
+            })
+            .collect();
+        if leet != word {
+            words.push(leet);
+        }
+    }
+    words
 }
 
 /// Prompt text naming a secret. A `visible` prompt carrying
 /// any of these would collect a credential echoed on screen;
 /// refuse the mismatch (fail closed) rather than trust the
-/// peer's kind byte over its own words.
+/// peer's kind byte over its own words. Judged generatively
+/// over normalised words — pass-compounds, code/key
+/// compounds, and credential synonyms — not by a finite
+/// phrase list a neighbour spelling walks around.
 fn prompt_secret_terms(lower: &str) -> bool {
-    let folded = fold_homoglyphs(lower);
-    let lower = folded.as_str();
-    prompt_has_word(
-        lower,
-        &[
-            "password",
-            "passphrase",
-            "passcode",
-            "passwd",
-            "pin",
-            "otp",
-            "totp",
-            "secret",
-            "token",
-            "2fa",
-            "mfa",
-            "credential",
-            "credentials",
-            "passwort",
-            "kennwort",
-            "phrase",
-        ],
-    ) || lower.contains("one-time")
-        || lower.contains("one time")
-        || lower.contains("pass phrase")
-        || lower.contains("verification code")
-        || lower.contains("security code")
-        || lower.contains("authenticator code")
+    let words = prompt_words(lower);
+    let secret_word = |w: &str| {
+        matches!(
+            w,
+            "password" | "passphrase" | "passcode" | "passkey" | "passwd" | "pin" | "otp"
+                | "totp" | "secret" | "token" | "2fa" | "mfa" | "credential" | "credentials"
+                | "phrase" | "code" | "key" | "verification" | "authenticator" | "recovery"
+                | "unlock" | "passwort" | "kennwort" | "contrasena" | "wachtwoord" | "senha"
+                | "passe" | "parola" | "sifre" | "haslo" | "passord" | "losenord" | "salasana"
+                | "heslo" | "jelszo" | "adgangskode" | "wachtwoordzin"
+        ) || w.contains("password")
+            || w.contains("passphrase")
+            || w.contains("passcode")
+            || w.contains("passkey")
+            || (w.starts_with("pass")
+                && matches!(&w[4..], "word" | "phrase" | "code" | "key" | "wort" | "ord"))
+            // Any code/key compound names a secret in an auth
+            // conversation: api/auth/recovery/backup/
+            // verification/security/unlock/access/private/
+            // secret + code/key, fused or spaced (pair below).
+            || (w.len() > 4 && (w.ends_with("code") || w.ends_with("key")))
+    };
+    if words.iter().any(|w| secret_word(w)) {
+        return true;
+    }
+    // Spaced compounds and multi-word names: "api key",
+    // "one time", "mot de passe" (passe alone above).
+    words.windows(2).any(|pair| {
+        matches!(pair[1].as_str(), "code" | "key" | "phrase" | "word")
+            && matches!(
+                pair[0].as_str(),
+                "api"
+                    | "auth"
+                    | "recovery"
+                    | "backup"
+                    | "verification"
+                    | "security"
+                    | "unlock"
+                    | "access"
+                    | "private"
+                    | "secret"
+                    | "pass"
+                    | "one"
+            )
+            || (pair[0] == "one" && pair[1] == "time")
+    })
 }
 
 /// Prompt text naming the account identity. A `secret`
 /// prompt carrying any of these would mask the username the
 /// user is trying to verify; a `visible` one must be answered
 /// with the username the session was created for (enforced
-/// by the conversation machine).
+/// by the conversation machine). Benign neighbours
+/// ("Welcome", "Session:") name no identity and stand.
 fn prompt_username_terms(lower: &str) -> bool {
-    let folded = fold_homoglyphs(lower);
-    let lower = folded.as_str();
-    prompt_has_word(lower, &["username", "userid", "login", "email"])
-        || lower.contains("user name")
-        || lower.contains("user id")
-        || lower.contains("login name")
-        || lower.contains("login id")
-        || lower.contains("account name")
-        || lower.contains("email address")
+    let words = prompt_words(lower);
+    if words.iter().any(|w| {
+        matches!(
+            w.as_str(),
+            "username"
+                | "userid"
+                | "user"
+                | "account"
+                | "name"
+                | "email"
+                | "mail"
+                | "identity"
+                | "handle"
+                | "login"
+                | "logon"
+                | "signin"
+        ) || w.contains("username")
+            || w.contains("userid")
+    }) {
+        return true;
+    }
+    // Spaced/hyphenated compounds split into neighbours:
+    // "user name", "e-mail", "log-in", "sign in".
+    words.windows(2).any(|pair| {
+        matches!(
+            (pair[0].as_str(), pair[1].as_str()),
+            ("user", "name")
+                | ("user", "id")
+                | ("e", "mail")
+                | ("log", "in")
+                | ("sign", "in")
+                | ("account", "name")
+                | ("login", "name")
+                | ("login", "id")
+        )
+    })
 }
 
 /// Decode one response payload (JSON, without the length prefix).
@@ -2569,6 +2716,79 @@ mod auth_depth_tests {
         ] {
             assert!(decode_response(good.as_bytes()).is_ok(), "{good}");
         }
+    }
+
+    #[test]
+    fn remy_2589_prompt_classification_generative() {
+        // Secret neighbours a finite list missed: passkey /
+        // code / key compounds and foreign credential words
+        // refuse as visible prompts.
+        for prompt in [
+            "Passkey:",
+            "Private key:",
+            "API key:",
+            "Auth code:",
+            "Recovery code:",
+            "Backup code:",
+            "Verification:",
+            "Unlock code:",
+            "Enter your code:",
+            "Contraseña:",
+            "Wachtwoord:",
+            "Senha:",
+            "Mot de passe:",
+            "Parola:",
+            "Şifre:",
+            "Hasło:",
+            // Normalisation by category, not a homoglyph table:
+            // fullwidth, mathematical bold, format-spliced,
+            // accented, leet, and unlisted-kin spellings.
+            "\u{ff50}\u{ff41}\u{ff53}\u{ff53}\u{ff57}\u{ff4f}\u{ff52}\u{ff44}:",
+            "\u{1d429}\u{1d41a}\u{1d42c}\u{1d42c}\u{1d430}\u{1d428}\u{1d42b}\u{1d41d}:",
+            "pass\u{200b}word:",
+            "p\u{e1}ssword:",
+            "p4ssword:",
+            "passwor\u{501}:",
+        ] {
+            assert!(prompt_secret_terms(prompt), "secret: {prompt}");
+            let wire = format!(
+                "{{\"type\":\"auth_message\",\"auth_message_type\":\"visible\",\"auth_message\":{prompt:?}}}"
+            );
+            // ZWSP splice may already refuse as format spoof;
+            // either way it never collects echoed.
+            assert!(decode_response(wire.as_bytes()).is_err(), "{prompt}");
+        }
+        // Identity neighbours refuse as secret prompts and
+        // bind as visible ones.
+        for prompt in [
+            "User:",
+            "Account:",
+            "Name:",
+            "E-mail:",
+            "Mail:",
+            "Identity:",
+            "Handle:",
+            "User-name:",
+            "Log-in:",
+        ] {
+            assert!(prompt_username_terms(prompt), "identity: {prompt}");
+            let wire = format!(
+                "{{\"type\":\"auth_message\",\"auth_message_type\":\"secret\",\"auth_message\":{prompt:?}}}"
+            );
+            assert!(decode_response(wire.as_bytes()).is_err(), "{prompt}");
+        }
+        // Benign neighbours stand: no identity, no secret.
+        for prompt in ["Welcome", "Session:"] {
+            assert!(!prompt_secret_terms(prompt), "{prompt}");
+            assert!(!prompt_username_terms(prompt), "{prompt}");
+            let wire = format!(
+                "{{\"type\":\"auth_message\",\"auth_message_type\":\"visible\",\"auth_message\":{prompt:?}}}"
+            );
+            assert!(decode_response(wire.as_bytes()).is_ok(), "{prompt}");
+        }
+        // Matched kinds still pass.
+        assert!(!prompt_username_terms("Password:"));
+        assert!(prompt_secret_terms("Password:"));
     }
 
     #[test]
