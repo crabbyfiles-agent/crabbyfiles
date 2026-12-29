@@ -48,7 +48,11 @@ AI-assisted. No new dependencies.
   so substitutions from any script block and
   compatibility ligatures drop too, with the
   at-least-half-exact guard keeping wholly non-Latin
-  labels persisting.
+  labels persisting. Wildcard matching is a single-pass
+  DP per hint with an exact-frequency skip (hints the
+  joined form cannot half-match are never scanned, so
+  candidate floods of non-Latin labels stay cheap) and
+  a fail-closed DP work bound for exact-rich floods.
 - Headers append/set/get/has/delete/getSetCookie now use
   a maintained name index and byte total instead of
   rescanning the entry list per call, so building to the

@@ -78,6 +78,15 @@ pub const MAX_FORM_VALUE_CHARS: usize = 4_096;
 /// names cap at 128 chars).
 const MAX_FORM_JUDGED_COMPONENT_BYTES: usize = 4_096;
 const MAX_FORM_JUDGED_TOTAL_BYTES: usize = 256 * 1024;
+/// Bound on confusable-wildcard DP work per judged field,
+/// in DP cells (joined chars x hint positions, summed over
+/// hints that pass the exact-frequency skip in
+/// `joined_contains_secret`). The estimate is charged
+/// before scanning, so a candidate/exact flood past the
+/// bound drops whole (fail closed, like the byte bounds
+/// above) instead of being scanned; wholly non-Latin
+/// labels skip every hint and never charge it.
+const MAX_FORM_SECRET_DP_CELLS: usize = 256 * 1024;
 const MAX_RESTORE_BYTES: usize = 16 * 1024 * 1024;
 /// Default periodic snapshot cadence for the host scheduler.
 pub const DEFAULT_SNAPSHOT_INTERVAL_SECS: i64 = 30;
@@ -587,53 +596,94 @@ fn joined_contains_secret(joined: &str) -> bool {
         return true;
     }
     let chars: Vec<char> = joined.chars().collect();
+    let candidate: Vec<bool> = chars.iter().map(|c| confusable_candidate(*c)).collect();
+    // Exact-frequency skip: an alignment's exact positions
+    // consume distinct joined chars equal to the hint chars
+    // they match, so no alignment can beat
+    // sum_c min(freq(c), count_hint(c)) exact matches. A
+    // hint below the at-least-half-exact guard on that
+    // bound cannot match anywhere and is not scanned --
+    // a wholly non-Latin label (the benign case the
+    // wildcard must keep) skips every hint this way
+    // instead of paying a DP per start position.
+    let mut freq = [0usize; 128];
+    for c in &chars {
+        if c.is_ascii() {
+            freq[*c as usize] += 1;
+        }
+    }
+    let mut dp_cells = 0usize;
     for hint in SECRET_NAME_HINTS {
-        let hint: Vec<char> = hint.chars().collect();
-        // An alignment consumes at most one joined char per
-        // hint char (candidates covering 0 hint chars are
-        // the stripped check above), so windows are bounded
-        // by the hint length.
-        for start in 0..chars.len() {
-            if chars[start] != hint[0] && !confusable_candidate(chars[start]) {
+        let hint = hint.as_bytes();
+        let mut possible_exact = 0usize;
+        for (i, b) in hint.iter().enumerate() {
+            if hint[..i].contains(b) {
                 continue;
             }
-            // best[i][j] = most exact matches aligning
-            // chars[start..start+i] to hint[..j], -1 if
-            // unreachable. Candidate transitions consume
-            // one joined char and 1 or 2 hint chars with no
-            // exact credit; exact transitions consume one
-            // of each with credit. A match needs the whole
-            // hint aligned, at least one candidate used
-            // (exact < hint length), and at least half the
-            // hint exact.
-            let max_i = hint.len().min(chars.len() - start);
-            let mut best = vec![vec![-1i32; hint.len() + 1]; max_i + 1];
-            best[0][0] = 0;
-            for i in 0..=max_i {
-                for j in 0..=hint.len() {
-                    let exact = best[i][j];
-                    if exact < 0 || i == max_i {
-                        continue;
-                    }
-                    let c = chars[start + i];
-                    if j < hint.len() && c == hint[j] {
-                        best[i + 1][j + 1] = best[i + 1][j + 1].max(exact + 1);
-                    }
-                    if confusable_candidate(c) {
-                        for cover in 1..=2 {
-                            if j + cover <= hint.len() {
-                                best[i + 1][j + cover] = best[i + 1][j + cover].max(exact);
-                            }
-                        }
+            let in_hint = hint.iter().filter(|x| *x == b).count();
+            possible_exact += freq[*b as usize].min(in_hint);
+        }
+        if possible_exact * 2 < hint.len() {
+            continue;
+        }
+        // Charge the scan before running it: past the
+        // work bound the field drops whole (fail closed)
+        // rather than stalling capture on a flood that is
+        // exact-rich enough to pass the skip above.
+        dp_cells += chars.len() * (hint.len() + 1);
+        if dp_cells > MAX_FORM_SECRET_DP_CELLS {
+            return true;
+        }
+        // Single-pass alignment DP. best[j] = most exact
+        // matches of any alignment of a suffix ending at
+        // the previous joined char to hint[..j], -1 if
+        // unreachable. Candidate transitions consume one
+        // joined char and 1 or 2 hint chars with no exact
+        // credit; exact transitions consume one of each
+        // with credit; a new alignment may start at every
+        // char. Merging alignments that end at the same
+        // position and j by keeping the most exact is
+        // sound: future transitions add the same credit
+        // to either, and if the kept alignment completes
+        // all-exact where a discarded one would have
+        // completed with a candidate, the kept window is
+        // the hint verbatim and the exact-substring check
+        // above already matched. A match needs the whole
+        // hint aligned, at least one candidate used
+        // (exact < hint length), and at least half the
+        // hint exact. Work is O(joined x hint) per hint
+        // with a flat stack array -- no per-start table.
+        debug_assert!(hint.len() < 16);
+        let mut best = [-1i32; 16];
+        for (i, c) in chars.iter().enumerate() {
+            let mut next = [-1i32; 16];
+            if *c == hint[0] as char {
+                next[1] = next[1].max(1);
+            }
+            if candidate[i] {
+                next[1] = next[1].max(0);
+                next[2] = next[2].max(0);
+            }
+            for j in 0..hint.len() {
+                let exact = best[j];
+                if exact < 0 {
+                    continue;
+                }
+                if *c == hint[j] as char {
+                    next[j + 1] = next[j + 1].max(exact + 1);
+                }
+                if candidate[i] {
+                    next[j + 1] = next[j + 1].max(exact);
+                    if j + 2 <= hint.len() {
+                        next[j + 2] = next[j + 2].max(exact);
                     }
                 }
             }
-            for row in &best {
-                let exact = row[hint.len()];
-                if exact >= 0 && (exact as usize) < hint.len() && exact as usize * 2 >= hint.len() {
-                    return true;
-                }
+            let exact = next[hint.len()];
+            if exact >= 0 && (exact as usize) < hint.len() && exact as usize * 2 >= hint.len() {
+                return true;
             }
+            best = next;
         }
     }
     false
@@ -2937,6 +2987,60 @@ mod tests {
         assert_eq!(capped.len(), MAX_FORM_FIELDS);
         assert_eq!(capped[0].value, "updated");
         assert!(capped.iter().all(|f| f.name != "brand_new"));
+    }
+
+    #[test]
+    fn form_secret_candidate_flood_dp_is_bounded() {
+        // Candidate flood at the component and total
+        // bounds: 64 duplicate fields (duplicates judge
+        // even at the kept cap) each with an at-bound
+        // 4,096-byte wholly Cyrillic label. The
+        // exact-frequency skip means hints the joined
+        // form cannot half-match are never scanned, so
+        // the benign non-Latin label still persists and
+        // capture does not stall on a DP per start
+        // position per hint.
+        let started = std::time::Instant::now();
+        let flood: Vec<FormFieldInput> = (0..64)
+            .map(|_| FormFieldInput {
+                name: "comment".into(),
+                input_type: "text".into(),
+                label: "\u{436}".repeat(MAX_FORM_JUDGED_COMPONENT_BYTES / 2),
+                value: "draft".into(),
+                ..Default::default()
+            })
+            .collect();
+        let kept = sanitize_form_fields(&flood);
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        // Exact-rich candidate flood: every hint passes
+        // the frequency skip, so the DP work bound is
+        // what stops the scan -- charged before scanning
+        // and dropped whole (fail closed), not judged by
+        // a prefix and not scanned unbounded.
+        let mixed_flood = sanitize_form_fields(&[FormFieldInput {
+            name: "comment".into(),
+            input_type: "text".into(),
+            label: "abcdefghijklmnopqrstuvwxyz\u{436}".repeat(140),
+            value: "draft".into(),
+            ..Default::default()
+        }]);
+        assert!(mixed_flood.is_empty(), "{mixed_flood:?}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "candidate flood judgement took {:?}",
+            started.elapsed()
+        );
+        // The same mixed shape well under the work bound
+        // is scanned and persists: the bound drops only
+        // floods, not ordinary mixed-script labels.
+        let mixed = sanitize_form_fields(&[FormFieldInput {
+            name: "comment".into(),
+            input_type: "text".into(),
+            label: "abcdefghijklmnopqrstuvwxyz\u{436}".repeat(10),
+            value: "draft".into(),
+            ..Default::default()
+        }]);
+        assert_eq!(mixed.len(), 1, "{mixed:?}");
     }
 
     #[test]
