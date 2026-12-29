@@ -221,22 +221,8 @@ fn oid_string(content: &[u8]) -> Result<String, String> {
         .join("."))
 }
 
-fn der_len(out: &mut Vec<u8>, len: usize) {
-    if len < 0x80 {
-        out.push(len as u8);
-    } else {
-        let bytes = len.to_be_bytes();
-        let first = bytes.iter().position(|b| *b != 0).unwrap_or(7);
-        out.push(0x80 | (8 - first) as u8);
-        out.extend_from_slice(&bytes[first..]);
-    }
-}
-
 fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
-    let mut out = vec![tag];
-    der_len(&mut out, content.len());
-    out.extend_from_slice(content);
-    out
+    foundation::checksum::der_wrap(tag, content)
 }
 
 fn der_seq(parts: &[&[u8]]) -> Vec<u8> {
@@ -1268,20 +1254,33 @@ impl CannedTemplate {
         if self.category.chars().take(65).count() > 64 {
             problems.push("template category is too long".into());
         }
-        if self.subject.chars().take(301).count() > 300 {
+        let subject_over_cap = self.subject.chars().take(301).count() > 300;
+        if subject_over_cap {
             problems.push("template subject is too long".into());
         }
-        if self.body.len() > MAX_TEMPLATE_BYTES {
+        let body_over_cap = self.body.len() > MAX_TEMPLATE_BYTES;
+        if body_over_cap {
             problems.push("template body exceeds the size cap".into());
         }
         // Subject and body scanned separately: joining them
         // cloned the whole body, and a placeholder cannot
         // span the joining space (space is not a token char).
+        // An over-cap body is not scanned at all: it is
+        // already refused, and scanning it only spends work
+        // (and allocations) on a hostile field.
         let mut reported: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for unknown in unknown_placeholders(&self.subject)
-            .into_iter()
-            .chain(unknown_placeholders(&self.body))
-        {
+        // An over-cap subject is skipped the same way.
+        let subject_unknowns = if subject_over_cap {
+            Vec::new()
+        } else {
+            unknown_placeholders(&self.subject)
+        };
+        let body_unknowns = if body_over_cap {
+            Vec::new()
+        } else {
+            unknown_placeholders(&self.body)
+        };
+        for unknown in subject_unknowns.into_iter().chain(body_unknowns) {
             if reported.insert(unknown.clone()) {
                 problems.push(format!("unknown placeholder {{{unknown}}}"));
             }
@@ -1292,35 +1291,60 @@ impl CannedTemplate {
     pub fn placeholders(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for token in placeholder_tokens(&self.subject)
-            .into_iter()
-            .chain(placeholder_tokens(&self.body))
-        {
-            if seen.insert(token.clone()) {
-                out.push(token);
+        // Distinct cap with early stop, and an over-cap body
+        // is not scanned (validate() already refuses it).
+        let subject: &str = if self.subject.chars().take(301).count() > 300 {
+            ""
+        } else {
+            &self.subject
+        };
+        let body: &str = if self.body.len() > MAX_TEMPLATE_BYTES {
+            ""
+        } else {
+            &self.body
+        };
+        for token in placeholder_tokens(subject).chain(placeholder_tokens(body)) {
+            if out.len() >= MAX_UNKNOWN_PLACEHOLDERS {
+                break;
+            }
+            if !seen.contains(token) {
+                seen.insert(token.to_string());
+                out.push(token.to_string());
             }
         }
         out
     }
 
     pub fn summary(&self) -> String {
+        // Display fields are bounded: a hostile stored
+        // template must not print unbounded text.
+        fn bounded(text: &str, max: usize) -> String {
+            let mut out: String = text.chars().take(max).collect();
+            if text.chars().nth(max).is_some() {
+                out.push_str("...");
+            }
+            out
+        }
         format!(
             "{} [{}] subject {:?} placeholders {}",
-            self.name,
+            bounded(&self.name, 120),
             if self.category.is_empty() {
-                "uncategorized"
+                "uncategorized".to_string()
             } else {
-                &self.category
+                bounded(&self.category, 64)
             },
-            self.subject,
-            if self.placeholders().is_empty() {
-                "none".to_string()
-            } else {
-                self.placeholders()
-                    .iter()
-                    .map(|p| format!("{{{p}}}"))
-                    .collect::<Vec<_>>()
-                    .join(" ")
+            bounded(&self.subject, 300),
+            {
+                let placeholders = self.placeholders();
+                if placeholders.is_empty() {
+                    "none".to_string()
+                } else {
+                    placeholders
+                        .iter()
+                        .map(|p| format!("{{{p}}}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                }
             }
         )
     }
@@ -1333,34 +1357,53 @@ const MAX_PLACEHOLDER_TOKEN_BYTES: usize = 64;
 /// Most distinct unknown placeholders reported.
 const MAX_UNKNOWN_PLACEHOLDERS: usize = 128;
 
-fn placeholder_tokens(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut rest = text;
-    while let Some(open) = rest.find('{') {
-        let Some(close_rel) = rest[open..].find('}') else {
-            break;
-        };
-        let token = &rest[open + 1..open + close_rel];
-        if !token.is_empty()
-            && token.len() <= MAX_PLACEHOLDER_TOKEN_BYTES
-            && token.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
-        {
-            out.push(token.to_string());
+/// Lazy placeholder-token scan: yields borrowed tokens one
+/// at a time (no per-occurrence allocation), so callers'
+/// distinct caps stop the scan instead of engaging only
+/// after every occurrence was materialized. The scan is
+/// exact — no examined-token budget: a budget that stops
+/// mid-text silently misses an unknown placeholder past
+/// it, so validate() would pass a template it exists to
+/// refuse. Borrowed tokens plus contains-before-insert
+/// dedup keep a repeated-token body allocation-free; the
+/// walk is linear in text the caller already holds, and
+/// validate()/placeholders() only scan within-cap fields.
+struct PlaceholderTokens<'a> {
+    rest: &'a str,
+}
+
+impl<'a> Iterator for PlaceholderTokens<'a> {
+    type Item = &'a str;
+    fn next(&mut self) -> Option<&'a str> {
+        loop {
+            let open = self.rest.find('{')?;
+            let close_rel = self.rest[open..].find('}')?;
+            let token = &self.rest[open + 1..open + close_rel];
+            self.rest = &self.rest[open + close_rel + 1..];
+            if !token.is_empty()
+                && token.len() <= MAX_PLACEHOLDER_TOKEN_BYTES
+                && token.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+            {
+                return Some(token);
+            }
         }
-        rest = &rest[open + close_rel + 1..];
     }
-    out
+}
+
+fn placeholder_tokens(text: &str) -> PlaceholderTokens<'_> {
+    PlaceholderTokens { rest: text }
 }
 
 pub fn unknown_placeholders(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for token in placeholder_tokens(text) {
-        if out.len() >= MAX_UNKNOWN_PLACEHOLDERS {
-            break;
-        }
-        if !TEMPLATE_PLACEHOLDERS.contains(&token.as_str()) && seen.insert(token.clone()) {
-            out.push(token);
+        if !TEMPLATE_PLACEHOLDERS.contains(&token) && !seen.contains(token) {
+            seen.insert(token.to_string());
+            out.push(token.to_string());
+            if out.len() >= MAX_UNKNOWN_PLACEHOLDERS {
+                break;
+            }
         }
     }
     out
@@ -2441,5 +2484,80 @@ mod tests {
             "{problems:?}"
         );
         assert_eq!(template.placeholders(), vec!["bogus", "name"]);
+        // Hostile repetition: lazy exact scan,
+        // one distinct result, no per-occurrence Strings.
+        let hostile = "{bogus} ".repeat(2_000_000);
+        assert_eq!(unknown_placeholders(&hostile), vec!["bogus".to_string()]);
+        // placeholders() distinct-caps with early stop.
+        let many: String = (0..500)
+            .map(|i| {
+                let token: String = (0..3)
+                    .map(|k| char::from(b'a' + ((i / 26usize.pow(k)) % 26) as u8))
+                    .collect();
+                format!("{{u{token}}} ")
+            })
+            .collect();
+        let template = CannedTemplate {
+            id: "t".into(),
+            name: "T".into(),
+            category: String::new(),
+            subject: String::new(),
+            body: many,
+        };
+        assert_eq!(template.placeholders().len(), MAX_UNKNOWN_PLACEHOLDERS);
+        // Over-cap body is not scanned by validate() or
+        // placeholders(): only the size problem is reported.
+        let template = CannedTemplate {
+            id: "t".into(),
+            name: "T".into(),
+            category: String::new(),
+            subject: "Hi {name}".into(),
+            body: format!("{{bogus}} {}", "x".repeat(MAX_TEMPLATE_BYTES)),
+        };
+        let problems = template.validate();
+        assert!(
+            problems.iter().any(|p| p.contains("size cap")),
+            "{problems:?}"
+        );
+        assert!(
+            !problems.iter().any(|p| p.contains("bogus")),
+            "{problems:?}"
+        );
+        assert_eq!(template.placeholders(), vec!["name".to_string()]);
+        // Exact scan within the caps: an unknown past 8,192
+        // known occurrences is still reported (a budget
+        // that stopped there validated this clean).
+        let template = CannedTemplate {
+            id: "t".into(),
+            name: "T".into(),
+            category: String::new(),
+            subject: String::new(),
+            body: format!("{}{{bogus}}", "{name} ".repeat(8_192)),
+        };
+        assert!(template.body.len() <= MAX_TEMPLATE_BYTES);
+        let problems = template.validate();
+        assert!(problems.iter().any(|p| p.contains("bogus")), "{problems:?}");
+        assert_eq!(template.placeholders(), vec!["name", "bogus"]);
+        // Over-long subject is not scanned, like the body:
+        // only the length problem is reported.
+        let template = CannedTemplate {
+            id: "t".into(),
+            name: "T".into(),
+            category: String::new(),
+            subject: format!("{} {{bogus}}", "x".repeat(100_000)),
+            body: "Hi {name}".into(),
+        };
+        let problems = template.validate();
+        assert!(
+            problems.iter().any(|p| p.contains("subject is too long")),
+            "{problems:?}"
+        );
+        assert!(
+            !problems.iter().any(|p| p.contains("bogus")),
+            "{problems:?}"
+        );
+        assert_eq!(template.placeholders(), vec!["name".to_string()]);
+        // Summary display is bounded.
+        assert!(template.summary().len() < 600, "{}", template.summary());
     }
 }

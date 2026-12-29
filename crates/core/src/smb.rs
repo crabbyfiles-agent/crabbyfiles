@@ -2190,21 +2190,17 @@ fn ntlm_authenticate_inner(
 
 // ---------------------------------------------------------------- SPNEGO (minimal DER)
 
-fn der_len(out: &mut Vec<u8>, len: usize) {
-    if len < 0x80 {
-        out.push(len as u8);
-    } else if len < 0x100 {
-        out.push(0x81);
-        out.push(len as u8);
-    } else {
-        out.push(0x82);
-        out.push((len >> 8) as u8);
-        out.push(len as u8);
-    }
-}
 fn der_wrap(tag: u8, content: &[u8]) -> Vec<u8> {
-    let mut out = vec![tag];
-    der_len(&mut out, content.len());
+    // The former local `der_len` capped the long form at the
+    // two-byte `0x82` form, truncating lengths >= 0x10000,
+    // where the shared general form would emit more length
+    // bytes. Keep that cap as a call-site guard so the bytes
+    // are unchanged for every content length.
+    if content.len() < 0x10000 {
+        return foundation::checksum::der_wrap(tag, content);
+    }
+    let len = content.len();
+    let mut out = vec![tag, 0x82, (len >> 8) as u8, len as u8];
     out.extend_from_slice(content);
     out
 }
@@ -3643,6 +3639,24 @@ mod tests {
         );
         let wrapped = spnego_neg_token_resp(&auth);
         assert_eq!(spnego_extract_ntlm(&wrapped).unwrap(), auth);
+    }
+
+    #[test]
+    fn der_wrap_keeps_former_two_byte_length_cap() {
+        // Below the cap the shared general form matches the
+        // former local encoder byte for byte.
+        assert_eq!(der_wrap(0x30, b"ab"), vec![0x30, 0x02, b'a', b'b']);
+        let at_cap = vec![0u8; 0xffff];
+        assert_eq!(&der_wrap(0x30, &at_cap)[..4], &[0x30, 0x82, 0xff, 0xff]);
+        // At and past 0x10000 the former local encoder kept
+        // the 0x82 form and truncated the length; the guard
+        // pins that instead of the shared general long form.
+        let past_cap = vec![0u8; 0x10000];
+        let wrapped = der_wrap(0x30, &past_cap);
+        assert_eq!(&wrapped[..4], &[0x30, 0x82, 0x00, 0x00]);
+        assert_eq!(wrapped.len(), 4 + 0x10000);
+        let past_cap = vec![0u8; 0x12345];
+        assert_eq!(&der_wrap(0x30, &past_cap)[..4], &[0x30, 0x82, 0x23, 0x45]);
     }
 
     #[test]
