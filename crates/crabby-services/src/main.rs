@@ -6430,6 +6430,18 @@ mod remy_1910_main_tests {
             "config.magic.link/hunter2secret",
             "seed.phrase.config:hunter2secret",
             "magic.link.config/hunter2secret",
+            // Other spellings of the pair compound,
+            // interleaved, and namespaced all-credential
+            // labels judge in the persist gate too.
+            "app.seedphrase:hunter2secret",
+            "app.magiclink/hunter2secret",
+            "app.seedPhrase:hunter2secret",
+            "config.signedUrl:hunter2secret",
+            "app.seeds.phrase:hunter2secret",
+            "app.seed.phrases:hunter2secret",
+            "seed.config.phrase:hunter2secret",
+            "app.password.hash:hunter2secret",
+            "config.credential.id/hunter2secret",
         ] {
             assert!(contains_secret(input), "contains {input:?}");
         }
@@ -6448,6 +6460,12 @@ mod remy_1910_main_tests {
             "app.seed.phrase hunter2secret",
             "seed.phrase.config hunter2secret",
             "config.magic.link hunter2secret",
+            "app.seedphrase hunter2secret",
+            "app.seedPhrase hunter2secret",
+            "config.signedUrl hunter2secret",
+            "seed.config.phrase hunter2secret",
+            "app.password.hash hunter2secret",
+            "config.credential.id hunter2secret",
         ] {
             let out = redact_secrets(input);
             assert!(!out.contains("hunter2secret"), "{input} -> {out}");

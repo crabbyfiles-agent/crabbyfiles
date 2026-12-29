@@ -1133,6 +1133,34 @@ fn secret_assignment_ranges(field: &str) -> Vec<(usize, usize)> {
         });
         table[from.min(bytes.len())]
     };
+    // Separator qualifier run (`\value`, `|value`,
+    // `..value`, `./value`, chained): one or more
+    // separators -- any of them, empty segments included
+    // -- then an alphanumeric segment, repeated. Returns
+    // the end of the last segment. Segment ends come
+    // from the run-end table, so the scan stays linear.
+    let scan_separator_run = |run_end: &mut Option<Vec<usize>>,
+                              run_end_of: &dyn Fn(&mut Option<Vec<usize>>, usize) -> usize,
+                              from: usize|
+     -> Option<usize> {
+        let mut m = from;
+        let mut segments = 0usize;
+        loop {
+            let sep_start = m;
+            while matches!(
+                bytes.get(m),
+                Some(b'.' | b'/' | b'\\' | b'|' | b'+' | b'~' | b'@' | b'#' | b'^' | b'*')
+            ) {
+                m += 1;
+            }
+            if m == sep_start || !bytes.get(m).is_some_and(|c| c.is_ascii_alphanumeric()) {
+                break;
+            }
+            m = run_end_of(run_end, m);
+            segments += 1;
+        }
+        (segments > 0).then_some(m)
+    };
     let mut i = 0usize;
     while i < bytes.len() {
         if !field.is_char_boundary(i) || (i > 0 && bytes[i - 1].is_ascii_alphanumeric()) {
@@ -1148,8 +1176,9 @@ fn secret_assignment_ranges(field: &str) -> Vec<(usize, usize)> {
                 continue;
             }
             let mut j = i + key.len();
-            // `password2fa/<value>`: slash itself assigns
-            // when no `=`/`:` follows the qualifier run.
+            // `password2fa/<value>`, `password2fa.<value>`:
+            // slash/dot itself assigns when no `=`/`:`
+            // follows the qualifier run.
             let mut slash_value = false;
             // Key suffixes: `token_value`, `secret-key`,
             // `passwordHash`. Numbered/plural forms judge as
@@ -1178,7 +1207,16 @@ fn secret_assignment_ranges(field: &str) -> Vec<(usize, usize)> {
                         if c.is_ascii_digit() {
                             saw_digit = true;
                             k += 1;
-                        } else if c == b's' && !saw_plural {
+                        } else if c == b's'
+                            && !saw_plural
+                            && !bytes.get(k + 1).is_some_and(|n| n.is_ascii_lowercase())
+                        {
+                            // Plural `s` only when it ends
+                            // the suffix (`passwords=`,
+                            // `tokens2`); an `s` starting a
+                            // lowercase tail is the
+                            // qualifier's first letter
+                            // (`password2secret`).
                             saw_plural = true;
                             k += 1;
                         } else {
@@ -1193,67 +1231,192 @@ fn secret_assignment_ranges(field: &str) -> Vec<(usize, usize)> {
                             j = run_end_of(&mut run_end, k);
                         }
                         Some(b) if b.is_ascii_alphanumeric() => {
-                            // Digit+qualifier tail (`2fa`,
-                            // `2factor`, kin `2mfa`/`2otp`/
-                            // `2totp`/`2passkey`) judges as
-                            // the base, whether the qualifier
-                            // ends the key or a qualifier run
-                            // follows it on any separator
-                            // (`password2fa_value`,
-                            // `password2fa-code`,
-                            // `password2fa2`,
-                            // `password2fa.value`,
-                            // `password2fa/value`) --
-                            // matching the services
+                            // Digit+qualifier tail judges as
+                            // the base, generatively: the
+                            // tail is a qualifier/credential
+                            // word (`2fa`, `2factor`, kin
+                            // `2mfa`/`2otp`/`2totp`/
+                            // `2passkey`/`2securitykey`/
+                            // `2code`/`2secret`/`2key`/
+                            // `2auth`/`2credential`/
+                            // `2webauthn`/`2fido`/
+                            // `2authenticator`), a compound
+                            // of two such words, or a word
+                            // ending in a credential suffix
+                            // -- matching the services
                             // judgement, which reaches the
-                            // same base by segment split. A
+                            // same base by segment split.
+                            // The qualifier may end the key
+                            // or a qualifier run may follow
+                            // it on any separator
+                            // (`password2fa_value`,
+                            // `password2fa.value`,
+                            // `password2fa\value`,
+                            // `password2fa..value`). A
                             // longer lowercase word
-                            // (`token2fast`) is a different
-                            // word and stands.
+                            // (`token2fast`, `token2monkey`)
+                            // is a different word and
+                            // stands.
                             let tail_end = run_end_of(&mut run_end, k);
                             let tail = field[k..tail_end].to_ascii_lowercase();
-                            let qualifier = ["factor", "passkey", "totp", "mfa", "otp", "fa"]
-                                .iter()
-                                .find_map(|q| tail.strip_prefix(q).map(|rest| (*q, rest)));
+                            const QUALIFIER_WORDS: &[&str] = &[
+                                "authenticator",
+                                "securitykey",
+                                "credential",
+                                "biometric",
+                                "webauthn",
+                                "password",
+                                "passkey",
+                                "factor",
+                                "secret",
+                                "token",
+                                "fido",
+                                "totp",
+                                "code",
+                                "auth",
+                                "mfa",
+                                "otp",
+                                "key",
+                                "pin",
+                                "fa",
+                            ];
+                            // A rest ends the qualifier when
+                            // it is empty/plural, a `_`/`-`
+                            // or digit qualifier run, or a
+                            // camelCase qualifier.
+                            let boundary = |rest: &str| -> bool {
+                                rest.is_empty()
+                                    || rest == "s"
+                                    || rest.starts_with(['_', '-'])
+                                    || rest.chars().next().is_some_and(|c| c.is_ascii_digit())
+                                    || field[k + tail.len() - rest.len()..]
+                                        .chars()
+                                        .next()
+                                        .is_some_and(|c| c.is_ascii_uppercase())
+                            };
+                            let head = tail.split(['_', '-']).next().unwrap_or(&tail);
                             let judges = saw_digit
-                                && qualifier.is_some_and(|(_, rest)| {
-                                    rest.is_empty()
-                                        || rest == "s"
-                                        || rest.starts_with(['_', '-'])
-                                        || rest.chars().next().is_some_and(|c| c.is_ascii_digit())
-                                        || field[k + tail.len() - rest.len()..]
-                                            .chars()
-                                            .next()
-                                            .is_some_and(|c| c.is_ascii_uppercase())
-                                });
+                                && (QUALIFIER_WORDS.iter().any(|q| {
+                                    tail.strip_prefix(q).is_some_and(|rest| {
+                                        boundary(rest)
+                                            || QUALIFIER_WORDS.iter().any(|q2| {
+                                                rest.strip_prefix(q2).is_some_and(&boundary)
+                                            })
+                                    })
+                                }) || (!matches!(
+                                    head,
+                                    "monkey"
+                                        | "donkey"
+                                        | "turkey"
+                                        | "hockey"
+                                        | "jockey"
+                                        | "lowkey"
+                                        | "highkey"
+                                        | "turnkey"
+                                        | "hotkey"
+                                        | "keyboard"
+                                        | "keynote"
+                                ) && [
+                                    "securitykey",
+                                    "authenticator",
+                                    "credential",
+                                    "webauthn",
+                                    "passkey",
+                                    "password",
+                                    "secret",
+                                    "token",
+                                    "auth",
+                                    "code",
+                                    "fido",
+                                    "key",
+                                ]
+                                .iter()
+                                .any(|w| head.len() > w.len() && head.ends_with(w))));
                             if judges {
                                 j = tail_end;
                                 // Separator qualifier runs
-                                // (`.value`, `/value`, chained)
-                                // belong to the key when an
+                                // on any separator (`.value`,
+                                // `/value`, `\value`,
+                                // `..value`, chained) belong
+                                // to the key when an
                                 // assignment follows them;
                                 // otherwise a leading slash
-                                // assigns the value itself.
-                                let mut m = j;
-                                while matches!(bytes.get(m), Some(b'.' | b'/'))
-                                    && bytes.get(m + 1).is_some_and(|c| c.is_ascii_alphanumeric())
-                                {
-                                    m = run_end_of(&mut run_end, m + 1);
-                                }
-                                let mut n = m;
-                                while matches!(bytes.get(n), Some(b' ' | b'\t')) {
-                                    n += 1;
-                                }
-                                if m > j && matches!(bytes.get(n), Some(b'=' | b':')) {
-                                    j = m;
-                                } else if bytes.get(j) == Some(&b'/') {
-                                    slash_value = true;
+                                // or dot assigns the value
+                                // itself (`password2fa/<v>`,
+                                // `password2fa.<v>`,
+                                // `password2fa.value/<v>`).
+                                if let Some(m) = scan_separator_run(&mut run_end, &run_end_of, j) {
+                                    let mut n = m;
+                                    while matches!(bytes.get(n), Some(b' ' | b'\t')) {
+                                        n += 1;
+                                    }
+                                    if matches!(bytes.get(n), Some(b'=' | b':')) {
+                                        j = m;
+                                    } else if matches!(bytes.get(j), Some(b'/' | b'.')) {
+                                        slash_value = true;
+                                    }
                                 }
                             } else {
                                 continue;
                             }
                         }
                         _ => j = k,
+                    }
+                }
+                Some(b'.' | b'/' | b'\\' | b'|' | b'+' | b'~' | b'@' | b'#' | b'^' | b'*') => {
+                    // Plain separator qualifier run
+                    // (`password.value=`, `token.value=`,
+                    // `password/hash=`): the run belongs
+                    // to the key when an assignment
+                    // follows it, matching services. A
+                    // leading slash assigns the value
+                    // itself (`password/<value>`); a
+                    // leading dot assigns only a
+                    // qualifier/credential segment
+                    // (`password.value`, `token.hash`),
+                    // so a host-shaped run
+                    // (`password.example.com`) stands.
+                    let Some(m) = scan_separator_run(&mut run_end, &run_end_of, j) else {
+                        continue;
+                    };
+                    let mut n = m;
+                    while matches!(bytes.get(n), Some(b' ' | b'\t')) {
+                        n += 1;
+                    }
+                    if matches!(bytes.get(n), Some(b'=' | b':')) {
+                        j = m;
+                    } else if bytes.get(j) == Some(&b'/') {
+                        slash_value = true;
+                    } else if bytes.get(j) == Some(&b'.') {
+                        let seg_start = j + 1;
+                        let seg_end = run_end_of(&mut run_end, seg_start);
+                        let seg = field[seg_start..seg_end].to_ascii_lowercase();
+                        if matches!(
+                            seg.as_str(),
+                            "value"
+                                | "hash"
+                                | "digest"
+                                | "salt"
+                                | "id"
+                                | "phrase"
+                                | "link"
+                                | "url"
+                                | "info"
+                                | "answer"
+                                | "string"
+                                | "key"
+                                | "code"
+                                | "secret"
+                                | "token"
+                                | "auth"
+                                | "credential"
+                        ) {
+                            slash_value = true;
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        continue;
                     }
                 }
                 Some(b) if b.is_ascii_alphanumeric() => continue,
@@ -1283,7 +1446,7 @@ fn secret_assignment_ranges(field: &str) -> Vec<(usize, usize)> {
                 } else if j == after_key {
                     continue;
                 }
-            } else if slash_value && bytes.get(j) == Some(&b'/') {
+            } else if slash_value && matches!(bytes.get(j), Some(b'/' | b'.')) {
                 j += 1;
             } else {
                 if !matches!(bytes.get(j), Some(b'=' | b':')) {
@@ -2931,6 +3094,32 @@ mod devmgr0707_tests {
             "password2fa/bar123secret",
             "password2passkey=bar123secret",
             "token2passkey=bar123secret",
+            // Every separator, empty segments, the
+            // dot-value form, and qualifier kin beyond
+            // the finite list -- matching services.
+            "password2fa\\value=bar123secret",
+            "password2fa|value=bar123secret",
+            "password2fa+value=bar123secret",
+            "password2fa~value=bar123secret",
+            "password2fa..value=bar123secret",
+            "password2fa./value=bar123secret",
+            "password2fa.bar123secret",
+            "password2fa.value/bar123secret",
+            "password2securitykey=bar123secret",
+            "password2code=bar123secret",
+            "password2secret=bar123secret",
+            "password2key=bar123secret",
+            "password2auth=bar123secret",
+            "password2credential=bar123secret",
+            "password2webauthn=bar123secret",
+            "password2fido=bar123secret",
+            "token2authenticator=bar123secret",
+            // Plain dotted/slash qualifier runs.
+            "password.value=bar123secret",
+            "token.value=bar123secret",
+            "password/hash=bar123secret",
+            "password/bar123secret",
+            "token.hash=bar123secret",
         ] {
             let out = redact_secret_shapes(field);
             assert!(!out.contains("bar123secret"), "{field} -> {out}");
@@ -2945,6 +3134,8 @@ mod devmgr0707_tests {
             "token2fast=banana",
             "password2fast=banana",
             "token2factorial=banana",
+            "token2monkey=banana",
+            "password.example.com/guide",
         ] {
             assert_eq!(redact_secret_shapes(field), field);
         }
