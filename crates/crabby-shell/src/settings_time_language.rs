@@ -22,11 +22,7 @@
 // ---------- small shared helpers ----------
 
 fn on_off(b: bool) -> &'static str {
-    if b {
-        "on"
-    } else {
-        "off"
-    }
+    foundation::text::on_off(b)
 }
 
 fn parse_bool(v: &str) -> Option<bool> {
