@@ -118,6 +118,19 @@ pub fn xml_escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
+/// Like [`xml_escape`] but also escapes `'` as `&apos;`,
+/// matching the identical mail autodiscovery, mail CardDAV,
+/// and backup service copies this replaces. Kept distinct
+/// from [`xml_escape`] so callers whose output must keep a
+/// literal apostrophe are unchanged.
+pub fn xml_escape_with_apos(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
 /// Last line of command output for an error message, trimmed;
 /// `"no output"` when the text is empty or whitespace only,
 /// exactly as the local copies behaved.
@@ -968,7 +981,7 @@ mod tests {
         skip_ws, truncate_bytes, truncate_bytes_string, unescape_field, unhex, url_encode,
         utf8_len, valid_object_path, valid_record_text, valid_record_text_short, valid_store_text,
         valid_store_text_short, wide, write_json_string, write_offset_error, xml_escape,
-        yes_no_field,
+        xml_escape_with_apos, yes_no_field,
     };
 
     #[test]
@@ -1750,5 +1763,17 @@ mod tests {
         assert_eq!(xml_escape("a&b<c>d\"e"), "a&amp;b&lt;c&gt;d&quot;e");
         assert_eq!(xml_escape("&lt;"), "&amp;lt;");
         assert_eq!(xml_escape("'"), "'");
+    }
+
+    #[test]
+    fn xml_escape_with_apos_pins_apostrophe() {
+        assert_eq!(xml_escape_with_apos(""), "");
+        assert_eq!(xml_escape_with_apos("plain"), "plain");
+        assert_eq!(
+            xml_escape_with_apos("a&b<c>d\"e'f"),
+            "a&amp;b&lt;c&gt;d&quot;e&apos;f"
+        );
+        assert_eq!(xml_escape_with_apos("&apos;"), "&amp;apos;");
+        assert_eq!(xml_escape_with_apos("&lt;"), "&amp;lt;");
     }
 }
