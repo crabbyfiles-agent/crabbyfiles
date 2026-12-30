@@ -902,6 +902,22 @@ pub fn truncate_bytes_string(s: &str, cap: usize) -> String {
     s[..end].to_string()
 }
 
+/// Write an offset-bearing error message: the message alone
+/// when `offset` is `usize::MAX` (not position-bound),
+/// otherwise the message with its byte offset appended.
+/// Verbatim body shared by the editor leap17-21 error types.
+pub fn write_offset_error(
+    f: &mut std::fmt::Formatter<'_>,
+    message: &str,
+    offset: usize,
+) -> std::fmt::Result {
+    if offset == usize::MAX {
+        write!(f, "{}", message)
+    } else {
+        write!(f, "{} (at byte {})", message, offset)
+    }
+}
+
 /// Join lines without exceeding `max_bytes`; whole lines are
 /// dropped rather than cut mid-line, and joining stops at the
 /// first line that would exceed the bound.
@@ -939,7 +955,7 @@ mod tests {
         parse_trimmed_canonical_u64_field, parse_u64_field, plain_uint, positive, reject_duplicate,
         skip_ws, truncate_bytes, truncate_bytes_string, unescape_field, unhex, url_encode,
         utf8_len, valid_object_path, valid_record_text, valid_record_text_short, valid_store_text,
-        valid_store_text_short, wide, write_json_string, yes_no_field,
+        valid_store_text_short, wide, write_json_string, write_offset_error, yes_no_field,
     };
 
     #[test]
@@ -1698,5 +1714,19 @@ mod tests {
         assert_eq!(clean_label("éé", 2).as_deref(), Some("éé"));
         assert_eq!(clean_label("ééé", 2), None);
         assert_eq!(clean_label("a\nb", 10), None);
+    }
+
+    #[test]
+    fn write_offset_error_pins_plain_and_offset_forms() {
+        struct E(&'static str, usize);
+        impl std::fmt::Display for E {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write_offset_error(f, self.0, self.1)
+            }
+        }
+        assert_eq!(E("boom", usize::MAX).to_string(), "boom");
+        assert_eq!(E("boom", 0).to_string(), "boom (at byte 0)");
+        assert_eq!(E("boom", 42).to_string(), "boom (at byte 42)");
+        assert_eq!(E("", 7).to_string(), " (at byte 7)");
     }
 }
