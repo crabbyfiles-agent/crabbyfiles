@@ -90,7 +90,7 @@ pub(crate) fn valid_device_id(id: &str) -> bool {
 }
 
 fn valid_sha256_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+    foundation::text::is_sha256_hex(s)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

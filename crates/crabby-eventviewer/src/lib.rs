@@ -2099,7 +2099,7 @@ pub fn parse_syslog_line(line: &str, source_id: &str, id: u64) -> Event {
                         (p, pid, m) if !p.is_empty() => (p, pid, m),
                         _ => match split_provider(rest) {
                             (p, pid, m) if !p.is_empty() => (p, pid, m),
-                            _ => (String::new(), None, rest.to_string()),
+                            _ => (String::new(), None, std::borrow::Cow::Borrowed(rest)),
                         },
                     };
                     return Event {
@@ -2188,16 +2188,19 @@ pub fn parse_syslog_line(line: &str, source_id: &str, id: u64) -> Event {
 /// end at its colon, and the name must be provider-shaped
 /// (letters/digits and `-_./@`). A colon later in the message,
 /// or a head like `a=b:` / `[1934]:`, mints no provider.
-fn split_provider(rest: &str) -> (String, Option<u32>, String) {
+fn split_provider<'a>(rest: &'a str) -> (String, Option<u32>, std::borrow::Cow<'a, str>) {
+    // Borrowed/capped message: cloning a hostile multi-MiB
+    // line whole, only for `cap_message` to keep 64Ki chars,
+    // was an allocation proportional to the untrusted line.
     let rest = rest.trim_start_matches([' ', '\t']);
     let token_end = rest.find([' ', '\t']).unwrap_or(rest.len());
     let token = &rest[..token_end];
     let Some(colon) = token.find(':') else {
-        return (String::new(), None, rest.trim().to_string());
+        return (String::new(), None, std::borrow::Cow::Borrowed(rest.trim()));
     };
     let head = &token[..colon];
     if head.is_empty() || head.len() > 64 {
-        return (String::new(), None, rest.trim().to_string());
+        return (String::new(), None, std::borrow::Cow::Borrowed(rest.trim()));
     }
     let (name, pid) = match head.split_once('[') {
         // Exactly "name[pid]": canonical pid spelling and a
@@ -2208,7 +2211,7 @@ fn split_provider(rest: &str) -> (String, Option<u32>, String) {
                 .filter(|p| !p.contains(']'))
                 .and_then(canonical_pid);
             if pid.is_none() {
-                return (String::new(), None, rest.trim().to_string());
+                return (String::new(), None, std::borrow::Cow::Borrowed(rest.trim()));
             }
             (name, pid)
         }
@@ -2232,19 +2235,65 @@ fn split_provider(rest: &str) -> (String, Option<u32>, String) {
         && !name.contains("..")
         && !name.contains("//");
     if !name_ok {
-        return (String::new(), None, rest.trim().to_string());
+        return (String::new(), None, std::borrow::Cow::Borrowed(rest.trim()));
     }
     // Message: remainder of the token after the colon, plus the
-    // rest of the line.
-    let mut message = token[colon + 1..].to_string();
-    let after = rest[token_end..].trim_start_matches([' ', '\t']);
-    if !after.is_empty() {
-        if !message.is_empty() {
-            message.push(' ');
+    // rest of the line, constructed only up to one char past
+    // the message cap (enough for `cap_message` to mark the
+    // truncation honestly).
+    let first = token[colon + 1..].trim_start();
+    // Trim trailing Unicode whitespace on the borrowed slices
+    // before the capped construction: padding past the cap must
+    // not exhaust the budget and falsely mark a fitting message
+    // truncated. `first` is only end-trimmed when no real
+    // `after` content follows, so internal trailing whitespace
+    // before that content is preserved.
+    let after = rest[token_end..].trim_start_matches([' ', '\t']).trim_end();
+    let first = if after.is_empty() {
+        first.trim_end()
+    } else {
+        first
+    };
+    let mut message = String::new();
+    let mut budget = MAX_EVENT_MESSAGE_CHARS + 1;
+    let mut exhausted = true;
+    for part in [first, after] {
+        // Leading whitespace of the whole message is trimmed
+        // (the old construction trimmed the joined string).
+        let part = if message.is_empty() {
+            part.trim_start()
+        } else {
+            part
+        };
+        if part.is_empty() {
+            continue;
         }
-        message.push_str(after);
+        if !message.is_empty() {
+            if budget == 0 {
+                exhausted = false;
+                break;
+            }
+            message.push(' ');
+            budget -= 1;
+        }
+        for c in part.chars() {
+            if budget == 0 {
+                exhausted = false;
+                break;
+            }
+            message.push(c);
+            budget -= 1;
+        }
+        if !exhausted {
+            break;
+        }
     }
-    (name.to_string(), pid, message.trim().to_string())
+    let message = if exhausted {
+        message.trim_end().to_string()
+    } else {
+        message
+    };
+    (name.to_string(), pid, std::borrow::Cow::Owned(message))
 }
 
 /// Parse a whole plain-text log (syslog lines and anything else).
@@ -2381,35 +2430,27 @@ fn parse_dmesg_capped(text: &str, source_id: &str, limit: usize) -> Vec<Event> {
                 Some((stamp, msg)) => {
                     let stamp = stamp.trim();
                     if let Some(secs) = numeric_stamp(stamp) {
-                        (
-                            format!("+{secs:.1}s since boot"),
-                            secs as i64,
-                            msg.trim().to_string(),
-                        )
+                        (format!("+{secs:.1}s since boot"), secs as i64, msg.trim())
                     } else if date_stamp(stamp) {
-                        (
-                            clean_single_line(stamp, 128),
-                            id as i64,
-                            msg.trim().to_string(),
-                        )
+                        (clean_single_line(stamp, 128), id as i64, msg.trim())
                     } else {
-                        (String::new(), id as i64, line.trim().to_string())
+                        (String::new(), id as i64, line.trim())
                     }
                 }
-                None => (String::new(), id as i64, line.trim().to_string()),
+                None => (String::new(), id as i64, line.trim()),
             }
         } else {
-            (String::new(), id as i64, line.trim().to_string())
+            (String::new(), id as i64, line.trim())
         };
         out.push(Event {
             id,
             time,
             sort_key,
-            level: infer_level(&message),
+            level: infer_level(message),
             source: source_id.into(),
             provider: "kernel".into(),
             pid: None,
-            message: cap_message(&message),
+            message: cap_message(message),
             raw: cap_raw(line),
         });
     }
@@ -6981,5 +7022,74 @@ mod depth2_section_a_tests {
         assert!(load_log_file(&path, "bad\u{202e}id", 10).is_err());
         assert_eq!(load_log_file(&path, "file:app.log", 10).unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn huge_syslog_and_dmesg_messages_cap_without_full_clone() {
+        let huge = "x".repeat(500_000);
+        let e = parse_syslog_line(
+            &format!("Dec 15 21:33:33 myhost sshd[1934]: {huge}"),
+            "file:/x",
+            0,
+        );
+        assert_eq!(e.provider, "sshd");
+        assert!(e.message.chars().count() <= MAX_EVENT_MESSAGE_CHARS);
+        assert!(
+            e.message.ends_with("[truncated]"),
+            "{}",
+            &e.message[e.message.len() - 32..]
+        );
+        // Non-provider fallback line: same cap.
+        let e = parse_syslog_line(&huge, "file:/x", 1);
+        assert!(e.message.chars().count() <= MAX_EVENT_MESSAGE_CHARS);
+        assert!(e.message.ends_with("[truncated]"));
+        // dmesg message: same cap.
+        let events = parse_dmesg(&format!("[  123.456789] {huge}"), "dmesg");
+        assert_eq!(events.len(), 1);
+        assert!(events[0].message.chars().count() <= MAX_EVENT_MESSAGE_CHARS);
+        assert!(events[0].message.ends_with("[truncated]"));
+        // Unicode-space padding after the provider colon is
+        // still trimmed, not retained as the message.
+        let e = parse_syslog_line(
+            "Dec 15 21:33:33 myhost unit:\u{a0}hello",
+            "file:/x",
+            2,
+        );
+        assert_eq!(e.message, "hello");
+    }
+
+    #[test]
+    fn provider_message_trailing_whitespace_padding_not_truncated() {
+        // Content exactly at the cap, padded past it with NBSP
+        // inside the provider token (no space/tab): the padding
+        // is trimmed, so the full content fits with no marker.
+        let content = "x".repeat(MAX_EVENT_MESSAGE_CHARS);
+        let padding = "\u{a0}".repeat(100);
+        let e = parse_syslog_line(
+            &format!("Dec 15 21:33:33 myhost unit:{content}{padding}"),
+            "file:/x",
+            0,
+        );
+        assert_eq!(e.provider, "unit");
+        assert_eq!(e.message, content);
+        // Near-cap content followed by a space and NBSP padding:
+        // same, the padding after the token is trimmed too.
+        let content = "y".repeat(MAX_EVENT_MESSAGE_CHARS - 6);
+        let e = parse_syslog_line(
+            &format!("Dec 15 21:33:33 myhost unit:{content} {padding}"),
+            "file:/x",
+            1,
+        );
+        assert_eq!(e.provider, "unit");
+        assert_eq!(e.message, content);
+        // Internal trailing whitespace before real following
+        // content is preserved; only the final padding is cut.
+        let e = parse_syslog_line(
+            "Dec 15 21:33:33 myhost unit:abc\u{a0}\u{a0} tail\u{a0}\u{a0}",
+            "file:/x",
+            2,
+        );
+        assert_eq!(e.provider, "unit");
+        assert_eq!(e.message, "abc\u{a0}\u{a0} tail");
     }
 }
