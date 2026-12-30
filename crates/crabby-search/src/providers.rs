@@ -1715,11 +1715,26 @@ pub fn looks_sensitive(text: &str) -> bool {
     // every other character that is not a letter is a
     // segment separator inside the key (punctuation,
     // clause separators, whitespace of every kind,
-    // non-ASCII separators, quotes/brackets), camel-case
-    // transitions split segments, digits are dropped
-    // (`token1x`, `password2fa`), and accented, enclosed,
-    // mathematical, and other script-variant letters
-    // fold to their base letter. Each completed segment
+    // non-ASCII separators, quotes/brackets), ASCII
+    // camel-case transitions split segments, and
+    // accented, enclosed, mathematical, and other
+    // script-variant letters fold to their base letter.
+    // Each segment is judged under four parallel
+    // readings, so no fold/escape table has to be
+    // complete: a letter with no fold (Latin Extended
+    // Additional, IPA variants, any other script) is
+    // read both as a one-letter wildcard spliced into
+    // the segment (`passẇord=`, `passwɔrd=`,
+    // `secrət=` judge as their base-letter spellings)
+    // and as dropped (`passẇword=` insertion), and a
+    // digit is read both as dropped (`token1x`,
+    // `password2fa`) and as its leet letter
+    // (`passw0rd=`, `t0ken=`, `s3cret=`), the same
+    // skeleton the shared redactor judgement folds.
+    // An exact benign word under any reading stands
+    // (`m0nkey=`, `keybɔard=`), so the extra readings
+    // only arm credential-shaped segments. Each
+    // completed segment
     // is judged against the credential-noun category:
     // a strong/medium noun as a segment head arms with
     // any tail (`passwordstuff=`, `sessionstuff=`), a
@@ -1878,6 +1893,30 @@ pub fn looks_sensitive(text: &str) -> bool {
         "privately",
         "designing",
         "assigning",
+        // Chief-call additions (fix-forward at head
+        // 90183e8): ordinary words the any-tail/
+        // any-prefix category over-judged, recorded
+        // deliberately here rather than narrowing the
+        // category. `keychain=` stays unlisted on
+        // purpose (credential material, accepted as
+        // flagged in review).
+        "hashtag",
+        "pinterest",
+        "pinball",
+        "pinnacle",
+        "pinwheel",
+        "keycap",
+        "unicode",
+        "dresscode",
+        "sourcecode",
+        "errorcode",
+        "authorship",
+        // Segments fold `z` to `s`, so this also
+        // covers `authorized=`.
+        "authorised",
+        "resigning",
+        "saltwater",
+        "terrapin",
     ];
     // Exact benign split compounds: a `code`/`phrase`/
     // `word`/`pair` segment behind any other segment
@@ -1889,7 +1928,33 @@ pub fn looks_sensitive(text: &str) -> bool {
         ("bar", "code"),
         ("post", "code"),
         ("area", "code"),
+        // Chief-call additions, matching the glued
+        // exact words above.
+        ("dress", "code"),
+        ("source", "code"),
+        ("error", "code"),
+        ("catch", "phrase"),
     ];
+    /// Segment text is folded ASCII letters plus `?`
+    /// placeholders for unfolded letters; a placeholder
+    /// matches any single letter of the word being
+    /// judged, so a spliced unfolded letter cannot
+    /// break a credential noun (or an exact benign
+    /// word) at an unlisted codepoint.
+    fn pattern_eq(text: &str, word: &str) -> bool {
+        text.len() == word.len()
+            && text
+                .bytes()
+                .zip(word.bytes())
+                .all(|(t, w)| t == b'?' || t == w)
+    }
+    fn starts_with_pattern(text: &str, word: &str) -> bool {
+        text.len() >= word.len() && pattern_eq(&text[..word.len()], word)
+    }
+    fn ends_with_pattern(text: &str, word: &str) -> bool {
+        text.len() >= word.len() && pattern_eq(&text[text.len() - word.len()..], word)
+    }
+
     /// One key segment with capped storage: the first
     /// and last 48 folded letters, the full length, and
     /// whether a credential noun occurred glued medially
@@ -1941,12 +2006,12 @@ pub fn looks_sensitive(text: &str) -> bool {
                 .iter()
                 .chain(MEDIUM_NOUNS)
                 .chain(["key", "otp", "totp", "pwd", "jwt", "mfa"].iter())
-                .any(|noun| self.len > noun.len() && self.tail.ends_with(noun))
+                .any(|noun| self.len > noun.len() && ends_with_pattern(&self.tail, noun))
             {
                 self.pending_medial = true;
             }
             if self.len > 3
-                && self.tail.ends_with("pin")
+                && ends_with_pattern(&self.tail, "pin")
                 && !self.tail[..self.tail.len() - 3].ends_with('p')
             {
                 self.pending_pin_medial = true;
@@ -1961,7 +2026,7 @@ pub fn looks_sensitive(text: &str) -> bool {
             self.pending_pin_medial = false;
         }
         fn is_exact(&self, word: &str) -> bool {
-            self.len == word.len() && self.head == word
+            self.len == word.len() && pattern_eq(&self.head, word)
         }
         /// Tail segment of a split compound
         /// (`pass-word=`, `recovery-code=`,
@@ -1980,7 +2045,10 @@ pub fn looks_sensitive(text: &str) -> bool {
             // benign compound; plural views strip at
             // most three letters, so a benign-length
             // view of a longer segment cannot occur.
-            len <= self.head.len() && BENIGN_SEGMENTS.contains(&&self.head[..len])
+            len <= self.head.len()
+                && BENIGN_SEGMENTS
+                    .iter()
+                    .any(|word| pattern_eq(&self.head[..len], word))
         }
         fn is_benign(&self) -> bool {
             if self.len > 48 {
@@ -2000,7 +2068,10 @@ pub fn looks_sensitive(text: &str) -> bool {
             }
             if self.head.ends_with("ies") {
                 let candidate = format!("{}y", &self.head[..self.len - 3]);
-                if BENIGN_SEGMENTS.contains(&candidate.as_str()) {
+                if BENIGN_SEGMENTS
+                    .iter()
+                    .any(|word| pattern_eq(&candidate, word))
+                {
                     return true;
                 }
             }
@@ -2053,8 +2124,9 @@ pub fn looks_sensitive(text: &str) -> bool {
                 // vocabulary gates any of them; ordinary
                 // collisions stand only as exact benign
                 // words, checked above.
-                if (len == noun.len() && head == *noun)
-                    || (len > noun.len() && (head.starts_with(noun) || tail.ends_with(noun)))
+                if (len == noun.len() && pattern_eq(head, noun))
+                    || (len > noun.len()
+                        && (starts_with_pattern(head, noun) || ends_with_pattern(tail, noun)))
                 {
                     return true;
                 }
@@ -2067,11 +2139,97 @@ pub fn looks_sensitive(text: &str) -> bool {
             // (`barcode=`, `zipcode=`, `catchphrase=`)
             // were excepted above.
             for tail_word in ["code", "phrase", "word", "words", "pair"] {
-                if len > tail_word.len() && tail.ends_with(tail_word) {
+                if len > tail_word.len() && ends_with_pattern(tail, tail_word) {
                     return true;
                 }
             }
             false
+        }
+    }
+
+    /// One key segment under four parallel readings:
+    /// bit 0 drops unfolded letters instead of reading
+    /// them as one-letter wildcards, bit 1 reads digits
+    /// as their leet letters instead of dropping them.
+    /// Judging every reading means a respelling only
+    /// has to be credential-shaped under one of them,
+    /// while an exact benign word under any reading
+    /// stands (`m0nkey=`, `keybɔard=`), so the wider
+    /// net does not swallow ordinary digit-spliced or
+    /// accented words. Storage stays capped per
+    /// reading, so hostile text stays linear.
+    #[derive(Default)]
+    struct KeySegmentGroup {
+        variants: [KeySegment; 4],
+    }
+    impl KeySegmentGroup {
+        fn push_letter(&mut self, c: char) {
+            for variant in &mut self.variants {
+                variant.push(c);
+            }
+        }
+        fn push_unfolded(&mut self) {
+            for (index, variant) in self.variants.iter_mut().enumerate() {
+                // A run of unfolded letters is one
+                // spliced unit (`pass密码ord=`), not one
+                // wildcard per character.
+                if index & 1 == 0 && !variant.tail.ends_with('?') {
+                    variant.push('?');
+                }
+            }
+        }
+        fn push_digit(&mut self, c: char) {
+            let leet = match c {
+                '0' => 'o',
+                '1' => 'i',
+                '3' => 'e',
+                '4' => 'a',
+                '5' => 's',
+                '7' => 't',
+                _ => return,
+            };
+            for (index, variant) in self.variants.iter_mut().enumerate() {
+                if index & 2 != 0 {
+                    variant.push(leet);
+                }
+            }
+        }
+        fn clear(&mut self) {
+            for variant in &mut self.variants {
+                variant.clear();
+            }
+        }
+        fn is_benign(&self) -> bool {
+            self.variants.iter().any(|variant| variant.is_benign())
+        }
+        fn is_credential(&self) -> bool {
+            !self.is_benign() && self.variants.iter().any(|variant| variant.is_credential())
+        }
+        fn is_compound_tail(&self) -> bool {
+            self.variants
+                .iter()
+                .any(|variant| variant.is_compound_tail())
+        }
+        /// Full head of each reading when short enough
+        /// to be a compound prefix; empty otherwise.
+        fn heads(&self) -> [String; 4] {
+            std::array::from_fn(|index| {
+                let variant = &self.variants[index];
+                if variant.len <= 16 {
+                    variant.head.clone()
+                } else {
+                    String::new()
+                }
+            })
+        }
+        /// Whether the segment held a folded/ASCII
+        /// letter at all (reading 1 drops both unfolded
+        /// letters and digits): a compound tail judges
+        /// behind a letter segment, not behind a bare
+        /// digit run or an unfolded-only word
+        /// (`123 code=`, `密码 code=` stand).
+        fn has_letter_segment(&self) -> bool {
+            self.variants[1].len > 0
         }
     }
 
@@ -2322,27 +2480,39 @@ pub fn looks_sensitive(text: &str) -> bool {
                 _ => None,
             }
         }
-        /// Fixed-width hex escape value at `start`
-        /// (`\uXXXX`, `\xXX`, `%uXXXX`), with the
-        /// over-long zero-padded form folded in: when
-        /// the fixed-width value is still a control
-        /// character and more hex digits follow, the
-        /// escape is the longer zero-padded spelling
-        /// of a later character (`pass\\u00077ord=`
-        /// is `password=`, the four-digit form alone
-        /// would leave `7ord`), so digits are consumed
-        /// until the value leaves the control range.
-        /// A fixed-width value that is already a
-        /// printable character never extends, so
-        /// following hex letters stay text. Returns
-        /// the character and digits consumed.
-        fn fixed_width(bytes: &[u8], start: usize, digits: usize) -> (Option<char>, usize) {
+        /// Fixed-width escape value at `start`, in any
+        /// radix (`\uXXXX`, `\xXX`, `%uXXXX`, plain
+        /// `%XX`, octal `\ooo`), with the over-long
+        /// zero-padded form folded in: when the
+        /// fixed-width value is still a control
+        /// character and more digits of the radix
+        /// follow, the escape is the longer zero-padded
+        /// spelling of a later character
+        /// (`pass\\u00077ord=`, `pass%00077ord=`, and
+        /// `pass\\000167ord=` are all `password=`, the
+        /// fixed-width form alone would leave the
+        /// trailing digits as text), so digits are
+        /// consumed until the value leaves the control
+        /// range. Every fixed-width form shares this
+        /// extension, so none of them expires on a
+        /// longer zero pad. A fixed-width value that
+        /// is already a printable character never
+        /// extends, so following digits/hex letters
+        /// stay text. Returns the character and digits
+        /// consumed.
+        fn fixed_width(
+            bytes: &[u8],
+            start: usize,
+            digits: usize,
+            radix: u32,
+        ) -> (Option<char>, usize) {
+            let digit_val = |b: u8| hex_val(b).filter(|v| *v < radix);
             let mut value: u32 = 0;
             let mut consumed = 0;
             while consumed < digits {
-                match bytes.get(start + consumed).and_then(|d| hex_val(*d)) {
+                match bytes.get(start + consumed).and_then(|d| digit_val(*d)) {
                     Some(v) => {
-                        value = value.saturating_mul(16).saturating_add(v);
+                        value = value.saturating_mul(radix).saturating_add(v);
                         consumed += 1;
                     }
                     None => return (None, consumed),
@@ -2350,9 +2520,9 @@ pub fn looks_sensitive(text: &str) -> bool {
             }
             if bytes[start] == b'0' {
                 while value < 0x20 {
-                    match bytes.get(start + consumed).and_then(|d| hex_val(*d)) {
+                    match bytes.get(start + consumed).and_then(|d| digit_val(*d)) {
                         Some(v) => {
-                            value = value.saturating_mul(16).saturating_add(v);
+                            value = value.saturating_mul(radix).saturating_add(v);
                             consumed += 1;
                         }
                         None => break,
@@ -2491,7 +2661,7 @@ pub fn looks_sensitive(text: &str) -> bool {
                     && matches!(bytes[i + 1], b'u' | b'U')
                     && bytes[i + 2..i + 6].iter().all(|d| hex_val(*d).is_some())
                 {
-                    let (c, consumed) = fixed_width(bytes, i + 2, 4);
+                    let (c, consumed) = fixed_width(bytes, i + 2, 4, 16);
                     if let Some(c) = c {
                         let mut buf = [0u8; 4];
                         out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
@@ -2500,9 +2670,25 @@ pub fn looks_sensitive(text: &str) -> bool {
                         continue;
                     }
                 }
-                // Percent escape: `%5f`, `%3d`.
+                // Percent escape: `%5f`, `%3d`, and the
+                // over-long zero-padded `%00077` (`w`)
+                // via the shared fixed-width extension.
+                // The unextended form stays a single
+                // byte, so UTF-8 percent sequences
+                // (`%cc%81`) still decode bytewise; only
+                // an extended escape encodes a character.
                 if b == b'%' && i + 2 < bytes.len() {
                     if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                        let (extended, consumed) = fixed_width(bytes, i + 1, 2, 16);
+                        if consumed > 2 {
+                            if let Some(c) = extended {
+                                let mut buf = [0u8; 4];
+                                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                                i += 1 + consumed;
+                                changed = true;
+                                continue;
+                            }
+                        }
                         out.push((hi * 16 + lo) as u8);
                         i += 3;
                         changed = true;
@@ -2591,7 +2777,7 @@ pub fn looks_sensitive(text: &str) -> bool {
                                         .map(|c| (c, 12))
                                 }
                                 Some(_) => {
-                                    let (c, consumed) = fixed_width(bytes, i + 2, digits);
+                                    let (c, consumed) = fixed_width(bytes, i + 2, digits, 16);
                                     c.map(|c| (c, 2 + consumed))
                                 }
                                 None => None,
@@ -2604,10 +2790,11 @@ pub fn looks_sensitive(text: &str) -> bool {
                         && (b'0'..=b'7').contains(&bytes[i + 2])
                         && (b'0'..=b'7').contains(&bytes[i + 3])
                     {
-                        let value = u32::from(kind - b'0') * 64
-                            + u32::from(bytes[i + 2] - b'0') * 8
-                            + u32::from(bytes[i + 3] - b'0');
-                        char::from_u32(value).map(|c| (c, 4))
+                        // Octal `\167`, with the over-long
+                        // zero-padded `\000167` folded in
+                        // by the shared extension.
+                        let (c, consumed) = fixed_width(bytes, i + 1, 3, 8);
+                        c.map(|c| (c, 1 + consumed))
                     } else {
                         None
                     };
@@ -2758,35 +2945,45 @@ pub fn looks_sensitive(text: &str) -> bool {
             let last_value_pos = chars
                 .iter()
                 .rposition(|v| !v.is_whitespace() && !matches!(v, '"' | '\'' | '`'));
-            let mut segment = KeySegment::default();
+            let mut segment = KeySegmentGroup::default();
             let mut context_credential = false;
-            // Previous completed segment, when short
-            // enough to be a compound prefix
+            // Previous completed segment's readings, when
+            // short enough to be a compound prefix
             // (`pass-word=`, `recovery-code=`,
-            // `seed-phrase=`).
-            let mut prev_segment = String::new();
+            // `seed-phrase=`), and whether it held a
+            // letter at all.
+            let mut prev_segment: [String; 4] = Default::default();
+            let mut prev_has_letter = false;
             let mut prev: Option<char> = None;
             // A segment judges alone, or as the tail of a
-            // split compound behind any preceding segment
-            // (`vault-code=`, `tenant-phrase=`), with
-            // ordinary split spellings (`zip code=`)
-            // excepted only as exact benign pairs.
-            let segment_judges = |segment: &KeySegment, prev_segment: &str| {
-                segment.is_credential()
-                    || (segment.is_compound_tail()
-                        && !prev_segment.is_empty()
-                        && !BENIGN_SPLIT_PAIRS.contains(&(prev_segment, segment.head.as_str())))
-            };
+            // split compound behind any preceding letter
+            // segment (`vault-code=`, `tenant-phrase=`),
+            // with ordinary split spellings (`zip code=`)
+            // excepted only as exact benign pairs, under
+            // any reading of either half (`zip c0de=`,
+            // `b\u{254}r code=` stand).
+            let segment_judges =
+                |segment: &KeySegmentGroup, prev_segment: &[String; 4], prev_has_letter: bool| {
+                    segment.is_credential()
+                        || (segment.is_compound_tail()
+                            && prev_has_letter
+                            && !BENIGN_SPLIT_PAIRS.iter().any(|(first, second)| {
+                                prev_segment.iter().any(|p| pattern_eq(p, first))
+                                    && segment.heads().iter().any(|t| pattern_eq(t, second))
+                            }))
+                };
             for (idx, &c) in chars.iter().enumerate() {
                 if c == '=' || c == ':' {
                     // A value must follow, past any
                     // whitespace (space, tab, LF, CR, VT,
-                    // FF, …) and quotes: a bare
+                    // FF, \u{2026}) and quotes: a bare
                     // `password:` reveals nothing, but
                     // `password=<LF>abc123` is an
                     // assignment.
                     let has_value = last_value_pos.is_some_and(|pos| pos > idx);
-                    if has_value && (context_credential || segment_judges(&segment, &prev_segment))
+                    if has_value
+                        && (context_credential
+                            || segment_judges(&segment, &prev_segment, prev_has_letter))
                     {
                         return true;
                     }
@@ -2795,15 +2992,20 @@ pub fn looks_sensitive(text: &str) -> bool {
                     // before them cannot shield the key.
                     segment.clear();
                     context_credential = false;
-                    prev_segment.clear();
+                    prev_segment = Default::default();
+                    prev_has_letter = false;
                     prev = Some(c);
                     continue;
                 }
                 if c.is_ascii_digit() {
-                    // Digits are dropped, not separators:
-                    // `token1x=` and `password2fa=` judge
-                    // as their letter skeleton. They still
-                    // count for camel transitions.
+                    // Digits are not separators: dropped
+                    // in two readings (`token1x=`,
+                    // `password2fa=` judge as their letter
+                    // skeleton) and read as leet letters
+                    // in the other two (`passw0rd=`).
+                    // They still count for camel
+                    // transitions.
+                    segment.push_digit(c);
                     prev = Some(c);
                     continue;
                 }
@@ -2813,43 +3015,54 @@ pub fn looks_sensitive(text: &str) -> bool {
                     fold_letter(c)
                 };
                 if c.is_ascii_alphabetic() || folded.is_some() {
-                    // Camel-case transition splits the
-                    // segment (`apiKey`, `APIKey`,
-                    // `OAuthToken`).
+                    // ASCII camel-case transition splits
+                    // the segment (`apiKey`, `APIKey`,
+                    // `OAuthToken`). A non-ASCII uppercase
+                    // letter never splits: it is part of
+                    // the same spliced key (`secr\u{c9}t=`
+                    // is `secret=`, not `secr` + `et`), and
+                    // merging can only arm the category,
+                    // never disarm it.
                     let next = chars.get(idx + 1).copied();
-                    let camel_boundary = c.is_uppercase()
+                    let camel_boundary = c.is_ascii_uppercase()
                         && prev.is_some_and(|p| {
-                            p.is_lowercase()
+                            p.is_ascii_lowercase()
                                 || p.is_ascii_digit()
-                                || (p.is_uppercase() && next.is_some_and(|n| n.is_lowercase()))
+                                || (p.is_ascii_uppercase()
+                                    && next.is_some_and(|n| n.is_ascii_lowercase()))
                         });
                     if camel_boundary {
-                        context_credential |= segment_judges(&segment, &prev_segment);
-                        prev_segment = if segment.len <= 16 {
-                            segment.head.clone()
-                        } else {
-                            String::new()
-                        };
+                        context_credential |=
+                            segment_judges(&segment, &prev_segment, prev_has_letter);
+                        prev_segment = segment.heads();
+                        prev_has_letter = segment.has_letter_segment();
                         segment.clear();
                     }
                     match folded {
                         Some((first, second)) => {
-                            segment.push(first);
+                            segment.push_letter(first);
                             if let Some(second) = second {
-                                segment.push(second);
+                                segment.push_letter(second);
                             }
                         }
-                        None => segment.push(c.to_ascii_lowercase()),
+                        None => segment.push_letter(c.to_ascii_lowercase()),
                     }
+                } else if c.is_alphabetic() {
+                    // A letter with no fold is spliced
+                    // into the segment, never a separator:
+                    // wildcard in two readings, dropped in
+                    // the other two (`pass\u{1e87}ord=`,
+                    // `passw\u{254}rd=` judge). Ordinary
+                    // unfolded words (`ti\u{1ebf}ng=`) are
+                    // not credential-shaped under any
+                    // reading and stand.
+                    segment.push_unfolded();
                 } else {
                     // Any other character is a segment
                     // separator inside the key context.
-                    context_credential |= segment_judges(&segment, &prev_segment);
-                    prev_segment = if segment.len <= 16 {
-                        segment.head.clone()
-                    } else {
-                        String::new()
-                    };
+                    context_credential |= segment_judges(&segment, &prev_segment, prev_has_letter);
+                    prev_segment = segment.heads();
+                    prev_has_letter = segment.has_letter_segment();
                     segment.clear();
                 }
                 prev = Some(c);
@@ -3768,6 +3981,60 @@ mod tests {
             "pass\\u{000000077}ord=v",
             "pa%cc%81ssword=v",
             "p%e2%80%8bassword=v",
+            // Fix-forward at head 90183e8, residual 1:
+            // unfolded letters spliced into the key
+            // (Latin Extended Additional, IPA variants,
+            // any other script) judge by category, not
+            // by extending the fold ranges.
+            "pass\u{1e87}ord=v",
+            "passwo\u{1e5b}d=v",
+            "passw\u{254}rd=v",
+            "secr\u{259}t=v",
+            "t\u{254}ken=v",
+            "pass\u{1e87}word=v",
+            "pass\u{5bc6}\u{7801}ord=v",
+            "fillerpass\u{1e87}ordfiller=v",
+            "pass-\u{1e87}ord=v",
+            "vault-c\u{254}de=v",
+            "\u{1e87}assword=v",
+            "pass\u{1e86}ord=v",
+            "secr\u{c9}t=v",
+            // Residual 2: over-long zero-padded escapes
+            // in every fixed-width form, octal and
+            // plain percent included.
+            "pass\\000167ord=v",
+            "pass%00077ord=v",
+            "pass\\0000167ord=v",
+            "pass%000077ord=v",
+            "pass\\0167ord=v",
+            "pass%077ord=v",
+            "p\\000141ssword=v",
+            "token\\000075abc=v",
+            "token%0003dabc=v",
+            // Residual 3: leet digit substitution
+            // splices judge as their skeleton, head,
+            // tail, medial, plural, and glued alike.
+            "passw0rd=v",
+            "t0ken=v",
+            "s3cret=v",
+            "p4ssw0rd=v",
+            "api_k3y=v",
+            "0auth=v",
+            "5ecret=v",
+            "7oken=v",
+            "auth3ntication=v",
+            "sessi0n=v",
+            "c00kie=v",
+            "vaultk3y=v",
+            "fillerpassw0rdfiller=v",
+            "passw0rdstuff=v",
+            "my_t0kens=v",
+            // Unfolded and leet splices combined.
+            "pass\u{1e87}0rd=v",
+            "pass\u{1e87}w0rd=v",
+            // Deliberate: keychain is credential
+            // material, not an exact benign word.
+            "keychain=v",
         ] {
             assert!(looks_sensitive(t), "{t}");
         }
@@ -3819,6 +4086,55 @@ mod tests {
             "privately=v",
             "designing=v",
             "basalt=v",
+            // Chief-call benign additions, exact name
+            // only, plurals agreeing.
+            "hashtag=v",
+            "hashtags=v",
+            "pinterest=v",
+            "pinball=v",
+            "pinnacle=v",
+            "pinwheel=v",
+            "keycap=v",
+            "unicode=v",
+            "dress code=v",
+            "source code=v",
+            "error code=v",
+            "catch phrase=v",
+            "dresscode=v",
+            "sourcecode=v",
+            "errorcode=v",
+            "authorship=v",
+            "authorised=v",
+            "authorized=v",
+            "resigning=v",
+            "saltwater=v",
+            "terrapin=v",
+            // Unfolded ordinary words and exact benign
+            // words with an unfolded splice stand.
+            "caf\u{1ebf}=v",
+            "ti\u{1ebf}ng=v",
+            "\u{540d}\u{5b57}=v",
+            "keyb\u{254}ard=v",
+            "m\u{254}nkey=v",
+            "auth\u{254}r=v",
+            "secret\u{259}ry=v",
+            "\u{5bc6}\u{7801} code=v",
+            "123 code=v",
+            // Digit-spliced exact benign words and
+            // ordinary leet-shaped words stand.
+            "m0nkey=v",
+            "auth0r=v",
+            "s3cretary=v",
+            "t0kenizer=v",
+            "h3llo=v",
+            "author2024=v",
+            "monkey1=v",
+            "zip c0de=v",
+            // Unextended escapes keep their ordinary
+            // meaning.
+            "hello%20world=v",
+            "note%0aworld=v",
+            "path\\040name=v",
             "the token economy grew",
         ] {
             assert!(!looks_sensitive(t), "{t}");
@@ -3828,6 +4144,23 @@ mod tests {
         // alphabetic tail per occurrence.
         assert!(looks_sensitive(&"secretary".repeat(20_000)));
         assert!(!looks_sensitive(&"secretary ".repeat(20_000)));
+        // The four-reading segment scan stays linear
+        // on unfolded, leet, and zero-padded-escape
+        // floods.
+        assert!(looks_sensitive(&format!(
+            "{}=v",
+            "pass\u{1e87}ord ".repeat(4_000)
+        )));
+        assert!(!looks_sensitive(&format!(
+            "{}=v",
+            "caf\u{1ebf} ".repeat(4_000)
+        )));
+        assert!(looks_sensitive(&format!("{}=v", "passw0rd ".repeat(4_000))));
+        assert!(!looks_sensitive(&format!("{}=v", "h3llo ".repeat(4_000))));
+        assert!(looks_sensitive(&format!(
+            "{}=v",
+            "pass\\000167ord ".repeat(4_000)
+        )));
     }
 
     #[test]
