@@ -2011,12 +2011,7 @@ mod tests {
         include_bytes!("../tests/fixtures/tone-h264-recon-cabac-nodeblock.mp4");
 
     fn fnv1a(data: &[u8]) -> u64 {
-        let mut h = 0xcbf29ce484222325u64;
-        for &b in data {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x100000001b3);
-        }
-        h
+        foundation::checksum::fnv1a64(data)
     }
 
     /// Minimal MP4 walk for the single-sample fixtures:
