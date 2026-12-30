@@ -74,10 +74,7 @@ pub struct InstallManifest {
 }
 
 pub fn sha256_hex(data: &[u8]) -> String {
-    foundation::crypto::sha256(data)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    foundation::text::hex_encode(&foundation::crypto::sha256(data))
 }
 
 /// Options the wizard can set that a given mode would silently
