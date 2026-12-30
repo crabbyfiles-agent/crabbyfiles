@@ -1870,12 +1870,7 @@ pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
 
 /// FNV-1a 64-bit hash.
 pub fn fnv1a_64(data: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in data {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
+    foundation::checksum::fnv1a64(data)
 }
 
 /// FNV-1a 32-bit hash.
