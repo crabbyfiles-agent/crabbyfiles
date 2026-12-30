@@ -1692,7 +1692,7 @@ pub fn parse_keyserver_index(text: &str) -> Vec<KeyserverIndexEntry> {
 }
 
 fn percent_decode(value: &str) -> String {
-    foundation::text::percent_decode_lossy(value)
+    foundation::text::percent_decode_signed_lossy(value)
 }
 
 /// Validate a fetched key against the lookup query and

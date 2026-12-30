@@ -613,7 +613,7 @@ pub fn unsubscribe_actions(msg: &Message) -> Vec<UnsubscribeAction> {
 }
 
 fn percent_decode(s: &str) -> String {
-    foundation::text::percent_decode_plus_lossy(s)
+    foundation::text::percent_decode_plus_signed_lossy(s)
 }
 
 // ---------- calendar invites (iTIP) ----------

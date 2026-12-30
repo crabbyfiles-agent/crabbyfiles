@@ -853,20 +853,36 @@ pub fn percent_encode_attr(value: &str) -> String {
 /// escape) passes through literally, and the result is
 /// decoded as UTF-8 with replacement. Byte-based, so an
 /// escape splitting a multi-byte char never panics.
-/// Matching the identical mail PGP, browser library and
-/// app migration copies this replaces.
+/// Matching the browser library and app migration copies
+/// this replaces; signed escapes (`%+f`) stay literal here.
 pub fn percent_decode_lossy(s: &str) -> String {
-    percent_decode_lossy_inner(s, false)
+    percent_decode_lossy_inner(s, false, false)
 }
 
 /// [`percent_decode_lossy`] with `+` read as a space, for
-/// form/query-style values. Matching the identical mail
-/// interop and list-header copies this replaces.
+/// form/query-style values.
 pub fn percent_decode_plus_lossy(s: &str) -> String {
-    percent_decode_lossy_inner(s, true)
+    percent_decode_lossy_inner(s, true, false)
 }
 
-fn percent_decode_lossy_inner(s: &str, plus_as_space: bool) -> String {
+/// [`percent_decode_lossy`] for copies that parsed the two
+/// characters after `%` with `u8::from_str_radix(.., 16)`
+/// and no hex-digit guard: that parser accepts a leading
+/// `+`, so a signed escape such as `%+f` decodes to the
+/// single byte 0x0f instead of staying literal. Matching
+/// the mail PGP and core net copies this replaces.
+pub fn percent_decode_signed_lossy(s: &str) -> String {
+    percent_decode_lossy_inner(s, false, true)
+}
+
+/// [`percent_decode_signed_lossy`] with `+` read as a
+/// space. Matching the mail interop and list-header
+/// copies this replaces, signed escapes included.
+pub fn percent_decode_plus_signed_lossy(s: &str) -> String {
+    percent_decode_lossy_inner(s, true, true)
+}
+
+fn percent_decode_lossy_inner(s: &str, plus_as_space: bool, signed_escape: bool) -> String {
     let bytes = s.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -875,6 +891,9 @@ fn percent_decode_lossy_inner(s: &str, plus_as_space: bool) -> String {
             let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
             match (hex(bytes[i + 1]), hex(bytes[i + 2])) {
                 (Some(hi), Some(lo)) => Some(hi * 16 + lo),
+                // from_str_radix on a two-character slice also
+                // accepts "+X" for a hex digit X, value X.
+                _ if signed_escape && bytes[i + 1] == b'+' => hex(bytes[i + 2]),
                 _ => None,
             }
         } else {
@@ -1189,12 +1208,12 @@ mod tests {
         money, nonnegative, on_off, one_of_field, pad_align, param_or, parse_bool,
         parse_bool_loose, parse_canonical_u64_field, parse_trimmed_canonical_i64_field,
         parse_trimmed_canonical_u64_field, parse_u64_field, percent_decode_lossy,
-        percent_decode_plus_lossy, percent_encode_attr, plain_uint, positive, reject_duplicate,
-        skip_ws, truncate_bytes, truncate_bytes_string, unescape_field, unhex, url_encode,
-        utf8_args, utf8_len, valid_object_path, valid_record_text, valid_record_text_short,
-        valid_store_text, valid_store_text_short, wide, write_json_string,
-        write_json_string_with_bf, write_offset_error, xml_escape, xml_escape_with_apos,
-        yes_no_field,
+        percent_decode_plus_lossy, percent_decode_plus_signed_lossy, percent_decode_signed_lossy,
+        percent_encode_attr, plain_uint, positive, reject_duplicate, skip_ws, truncate_bytes,
+        truncate_bytes_string, unescape_field, unhex, url_encode, utf8_args, utf8_len,
+        valid_object_path, valid_record_text, valid_record_text_short, valid_store_text,
+        valid_store_text_short, wide, write_json_string, write_json_string_with_bf,
+        write_offset_error, xml_escape, xml_escape_with_apos, yes_no_field,
     };
 
     #[test]
@@ -2096,5 +2115,37 @@ mod tests {
         assert_eq!(percent_decode_lossy("%C3%A9"), "\u{e9}");
         assert_eq!(percent_decode_lossy("%FF"), "\u{fffd}");
         assert_eq!(percent_decode_lossy("%\u{e9}"), "%\u{e9}");
+        // Signed escapes stay literal in the strict helpers:
+        // '+' is literal, or a space in the plus variant.
+        assert_eq!(percent_decode_lossy("%+f"), "%+f");
+        assert_eq!(percent_decode_lossy("%+1"), "%+1");
+        assert_eq!(percent_decode_plus_lossy("%+f"), "% f");
+        assert_eq!(percent_decode_plus_lossy("%+1"), "% 1");
+    }
+
+    #[test]
+    fn percent_decode_signed_lossy_pins_from_str_radix_copies() {
+        // The from_str_radix copies decoded "+X" as byte X.
+        assert_eq!(percent_decode_signed_lossy("%+f"), "\u{f}");
+        assert_eq!(percent_decode_signed_lossy("%+1"), "\u{1}");
+        assert_eq!(percent_decode_signed_lossy("%+F"), "\u{f}");
+        assert_eq!(percent_decode_signed_lossy("a%+fb"), "a\u{f}b");
+        assert_eq!(percent_decode_plus_signed_lossy("%+f"), "\u{f}");
+        assert_eq!(percent_decode_plus_signed_lossy("%+1"), "\u{1}");
+        // Ordinary escapes and plus handling are unchanged.
+        assert_eq!(percent_decode_signed_lossy("%41%42"), "AB");
+        assert_eq!(percent_decode_signed_lossy("a+b"), "a+b");
+        assert_eq!(percent_decode_plus_signed_lossy("a+b"), "a b");
+        assert_eq!(percent_decode_plus_signed_lossy("a%2Bb"), "a+b");
+        // Only a leading '+' before one hex digit is signed:
+        // every other malformed escape stays literal.
+        assert_eq!(percent_decode_signed_lossy("%+g"), "%+g");
+        assert_eq!(percent_decode_signed_lossy("%++"), "%++");
+        assert_eq!(percent_decode_signed_lossy("%f+"), "%f+");
+        assert_eq!(percent_decode_signed_lossy("%-f"), "%-f");
+        assert_eq!(percent_decode_signed_lossy("%+"), "%+");
+        assert_eq!(percent_decode_plus_signed_lossy("%+g"), "% g");
+        assert_eq!(percent_decode_signed_lossy("%\u{e9}"), "%\u{e9}");
+        assert_eq!(percent_decode_signed_lossy("%+\u{e9}"), "%+\u{e9}");
     }
 }
