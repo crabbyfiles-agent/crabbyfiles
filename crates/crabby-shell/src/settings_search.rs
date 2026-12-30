@@ -233,11 +233,7 @@ fn glob_match_folded(pattern: &str, t: &[char]) -> bool {
 }
 
 fn parse_bool(v: &str) -> Option<bool> {
-    match v.trim().to_ascii_lowercase().as_str() {
-        "true" | "yes" | "on" | "1" => Some(true),
-        "false" | "no" | "off" | "0" => Some(false),
-        _ => None,
-    }
+    foundation::text::parse_bool_loose(v)
 }
 
 /// Escape a free-text value for one `key=value` line / `|`-joined

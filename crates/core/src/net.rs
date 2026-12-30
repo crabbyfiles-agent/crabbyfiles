@@ -280,22 +280,10 @@ pub fn percent_encode(s: &str) -> String {
 }
 
 pub fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
-            if let Ok(v) = u8::from_str_radix(hex, 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    // Signed-escape variant: this copy parsed escapes with
+    // u8::from_str_radix and no hex-digit guard, so `%+f`
+    // decodes to byte 0x0f (see foundation::text).
+    foundation::text::percent_decode_signed_lossy(s)
 }
 
 pub fn base64_encode(data: &[u8]) -> String {

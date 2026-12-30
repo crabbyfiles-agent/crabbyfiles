@@ -49,12 +49,7 @@ fn q(s: &str) -> String {
 /// FNV-1a 64 checksum, hex. Integrity manifest checksum
 /// only — not a security hash, and labelled as such.
 pub fn fnv1a_hex(bytes: &[u8]) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in bytes {
-        hash ^= u64::from(*b);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("{hash:016x}")
+    foundation::checksum::fnv1a64_hex(bytes)
 }
 
 // ------------------------------------------------------------ contacts

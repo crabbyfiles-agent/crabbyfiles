@@ -1013,7 +1013,15 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                 // rather than inventing a Franken-schedule
                 // that leaves one window uncovered.
                 let mut renamed = row;
-                for n in 2..=9 {
+                // Guaranteed-unused allocation: at most
+                // `deduped_schedules.len()` candidate names
+                // can be taken, so scanning that many
+                // suffixes always finds a free one. The old
+                // fixed 2..=9 range silently dropped a
+                // genuine (possibly DND) window when every
+                // suffix was taken and corrupted the index
+                // with a duplicate insert.
+                for n in 2..=(deduped_schedules.len() + 3) {
                     let suffix = format!(" ({n})");
                     let base: String = renamed
                         .name
@@ -2299,6 +2307,10 @@ pub fn merge_centers(base: &Center, local: &Center, disk: &Center) -> Center {
     // Different windows under one name keep both: rename
     // the disk row before keying so merge cannot invent a
     // Franken-schedule covering neither window fully.
+    // Names allocated to renamed disk rows, so two
+    // renames cannot land on each other (the taken-check
+    // below only saw original local/disk names).
+    let mut allocated_schedule_names: Vec<String> = Vec::new();
     let disk_schedules: Vec<FocusSchedule> = disk
         .schedules
         .schedules()
@@ -2313,7 +2325,11 @@ pub fn merge_centers(base: &Center, local: &Center, disk: &Center) -> Center {
                 // Rename to a suffix unused on either side:
                 // landing on a genuine local "Work (2)" would
                 // merge distinct windows and drop one.
-                for n in 2..=99 {
+                for n in 2..=(local.schedules.schedules().len()
+                    + disk.schedules.schedules().len()
+                    + allocated_schedule_names.len()
+                    + 3)
+                {
                     let suffix = format!(" ({n})");
                     let base_name: String = d
                         .name
@@ -2327,8 +2343,10 @@ pub fn merge_centers(base: &Center, local: &Center, disk: &Center) -> Center {
                         .schedules()
                         .iter()
                         .chain(disk.schedules.schedules().iter())
-                        .any(|s| crate::schedule::schedule_name_key(&s.name) == key);
+                        .any(|s| crate::schedule::schedule_name_key(&s.name) == key)
+                        || allocated_schedule_names.iter().any(|k| *k == key);
                     if !taken {
+                        allocated_schedule_names.push(key);
                         d.name = candidate;
                         break;
                     }

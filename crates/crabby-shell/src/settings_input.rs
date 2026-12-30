@@ -35,11 +35,7 @@ fn clamp_u16(v: u16, lo: u16, hi: u16) -> u16 {
 }
 
 fn parse_bool(s: &str) -> Option<bool> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "true" | "yes" | "on" | "1" => Some(true),
-        "false" | "no" | "off" | "0" => Some(false),
-        _ => None,
-    }
+    foundation::text::parse_bool_loose(s)
 }
 
 /// Identifiers (shortcut ids, app names in lists) must survive the

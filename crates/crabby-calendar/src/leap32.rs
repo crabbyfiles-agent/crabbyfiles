@@ -988,7 +988,7 @@ pub fn year_heatmap(
     let max_count = counts.values().copied().max().unwrap_or(0);
     let mut days = Vec::new();
     let mut cursor = jan1;
-    let year_days = if crate::datetime::days_in_month(year, 2) == 29 {
+    let year_days = if crate::datetime::is_leap_year(year) {
         366
     } else {
         365

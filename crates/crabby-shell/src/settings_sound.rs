@@ -1865,19 +1865,11 @@ impl SoundSettings {
 // ---------------------------------------------------------------------------
 
 fn bool_str(b: bool) -> &'static str {
-    if b {
-        "true"
-    } else {
-        "false"
-    }
+    foundation::text::bool_str(b)
 }
 
 fn parse_bool(text: &str) -> Option<bool> {
-    match text.trim().to_ascii_lowercase().as_str() {
-        "true" | "yes" | "on" | "1" => Some(true),
-        "false" | "no" | "off" | "0" => Some(false),
-        _ => None,
-    }
+    foundation::text::parse_bool_loose(text)
 }
 
 /// Escape a free-text value for one config line.

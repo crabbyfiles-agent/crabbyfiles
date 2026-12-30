@@ -646,19 +646,11 @@ fn dedup_key(raw: &str) -> Option<String> {
     let clean = sanitize_label(raw, MAX_FED_ID_CHARS)?;
     let folded = fold(&clean);
     if raw.chars().take(MAX_FED_ID_CHARS + 1).count() > MAX_FED_ID_CHARS {
-        let mut hash = 0xcbf29ce484222325u64;
         let bytes = raw.as_bytes();
         let head = &bytes[..bytes.len().min(4096)];
         let tail = &bytes[bytes.len().saturating_sub(4096)..];
-        for b in head
-            .iter()
-            .chain(tail.iter())
-            .copied()
-            .chain(raw.len().to_le_bytes())
-        {
-            hash ^= b as u64;
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
+        let len = raw.len().to_le_bytes();
+        let hash = foundation::checksum::fnv1a64_parts([head, tail, &len]);
         Some(format!("{folded}#{hash:016x}"))
     } else {
         Some(folded)

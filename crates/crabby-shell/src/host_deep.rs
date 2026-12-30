@@ -520,7 +520,7 @@ pub mod dbus_wire {
         foundation::text::pad_align(buf, align);
     }
     fn put_u32(buf: &mut Vec<u8>, v: u32) {
-        buf.extend_from_slice(&v.to_le_bytes());
+        foundation::checksum::put_u32(buf, v);
     }
     fn put_string(buf: &mut Vec<u8>, s: &str) {
         put_u32(buf, s.len() as u32);

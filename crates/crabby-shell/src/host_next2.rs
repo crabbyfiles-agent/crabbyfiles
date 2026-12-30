@@ -465,7 +465,7 @@ fn dbus_pad(buf: &mut Vec<u8>, align: usize) {
     foundation::text::pad_align(buf, align);
 }
 fn dbus_put_u32(buf: &mut Vec<u8>, v: u32) {
-    buf.extend_from_slice(&v.to_le_bytes());
+    foundation::checksum::put_u32(buf, v);
 }
 fn dbus_put_string(buf: &mut Vec<u8>, s: &str) {
     dbus_pad(buf, 4);
@@ -1066,21 +1066,7 @@ pub struct WasmRun {
 }
 
 fn leb_u32_at(buf: &[u8], at: &mut usize) -> Option<u32> {
-    let mut result: u64 = 0;
-    let mut shift = 0;
-    loop {
-        let byte = *buf.get(*at)?;
-        *at += 1;
-        result |= u64::from(byte & 0x7f) << shift;
-        if byte & 0x80 == 0 {
-            break;
-        }
-        shift += 7;
-        if shift > 28 {
-            return None;
-        }
-    }
-    u32::try_from(result).ok()
+    foundation::checksum::leb_u32(buf, at)
 }
 
 fn leb_i32_at(buf: &[u8], at: &mut usize) -> Option<i32> {

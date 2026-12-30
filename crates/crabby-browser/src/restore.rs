@@ -2160,10 +2160,7 @@ pub struct RestoredWindow {
 /// planned tabs exactly as to a profile restore.
 pub fn apply_restore_plan(plan: &RestorePlan) -> Vec<RestoredWindow> {
     fn escape(s: &str) -> String {
-        s.replace('\\', "\\\\")
-            .replace('\t', "\\t")
-            .replace('\n', "\\n")
-            .replace('\r', "\\r")
+        foundation::text::escape_field_replace_chain(s)
     }
     let mut out = Vec::new();
     for window in &plan.windows {
@@ -2240,10 +2237,7 @@ pub fn apply_restore_plan(plan: &RestorePlan) -> Vec<RestoredWindow> {
 }
 
 fn escape(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('\t', "\\t")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
+    foundation::text::escape_field_replace_chain(s)
 }
 
 fn unescape(s: &str) -> String {
@@ -2268,12 +2262,7 @@ fn unescape(s: &str) -> String {
 /// FNV-1a 64: corruption detection for snapshot blocks (not a
 /// security MAC; the planner re-validates everything anyway).
 fn checksum(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
+    foundation::checksum::fnv1a64(bytes)
 }
 
 /// Serialize one snapshot block including its checksum line.

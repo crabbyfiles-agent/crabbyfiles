@@ -6923,11 +6923,7 @@ pub fn is_dynamic_choice(id: &str) -> bool {
 }
 
 pub fn parse_bool(value: &str) -> Option<bool> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "on" | "true" | "yes" | "1" => Some(true),
-        "off" | "false" | "no" | "0" => Some(false),
-        _ => None,
-    }
+    foundation::text::parse_bool_loose(value)
 }
 
 fn json_str(s: &str) -> String {

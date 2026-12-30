@@ -720,9 +720,7 @@ pub fn dbus_fixture_message(
         foundation::text::pad_align(buf, align)
     }
     fn put_string(buf: &mut Vec<u8>, s: &str) {
-        buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
-        buf.extend_from_slice(s.as_bytes());
-        buf.push(0);
+        foundation::checksum::put_string(buf, s)
     }
     // Fields encoded relative to the 16-byte prefix so
     // 8-alignment matches the wire.

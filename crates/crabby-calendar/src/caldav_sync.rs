@@ -314,12 +314,7 @@ pub fn events_content_hash(calendar: &Calendar, events: &[crate::model::Event]) 
     let mut sorted: Vec<crate::model::Event> = events.to_vec();
     sorted.sort_by(|a, b| a.id.cmp(&b.id));
     let ics = write_ics(calendar, &sorted, DateTime::from_epoch_seconds_utc(0));
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in ics.bytes() {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("{hash:016x}")
+    format!("{:016x}", foundation::checksum::fnv1a64(ics.as_bytes()))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -564,12 +559,7 @@ impl ComponentSyncState {
 }
 
 fn fnv_hash(text: &str) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in text.bytes() {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("{hash:016x}")
+    foundation::checksum::fnv1a64_hex(text.as_bytes())
 }
 
 pub fn task_sync_hash(task: &Task) -> String {

@@ -793,7 +793,7 @@ fn dbus_encode_string_reply(serial: u32, reply_serial: u32, value: &str) -> Vec<
         foundation::text::pad_align(buf, align)
     }
     fn put_u32(buf: &mut Vec<u8>, v: u32) {
-        buf.extend_from_slice(&v.to_le_bytes());
+        foundation::checksum::put_u32(buf, v)
     }
     let mut body = Vec::new();
     put_u32(&mut body, value.len() as u32);
@@ -1536,21 +1536,7 @@ pub fn wasm_fuel_class(op: u8) -> (&'static str, u64) {
 }
 
 fn leb_u32_3(buf: &[u8], at: &mut usize) -> Option<u32> {
-    let mut result: u64 = 0;
-    let mut shift = 0;
-    loop {
-        let byte = *buf.get(*at)?;
-        *at += 1;
-        result |= u64::from(byte & 0x7f) << shift;
-        if byte & 0x80 == 0 {
-            break;
-        }
-        shift += 7;
-        if shift > 28 {
-            return None;
-        }
-    }
-    u32::try_from(result).ok()
+    foundation::checksum::leb_u32(buf, at)
 }
 
 fn leb_i64_3(buf: &[u8], at: &mut usize) -> Option<i64> {

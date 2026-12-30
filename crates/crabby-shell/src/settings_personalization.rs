@@ -2594,11 +2594,7 @@ impl PersonalizationSettings {
 }
 
 fn parse_bool(value: &str, fallback: bool) -> bool {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "true" | "1" | "yes" | "on" => true,
-        "false" | "0" | "no" | "off" => false,
-        _ => fallback,
-    }
+    foundation::text::parse_bool_loose(value).unwrap_or(fallback)
 }
 
 fn parse_wallpaper_value(v: &str) -> Option<WallpaperSource> {

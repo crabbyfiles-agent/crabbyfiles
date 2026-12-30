@@ -397,6 +397,14 @@ impl DocPropertiesBook {
         out
     }
     pub fn decode(text: &str) -> Result<DocPropertiesBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_BYTES {
+            return Err("doc-properties file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-office-doc-properties v1") {
             return Err("document property file has an unknown header".into());
@@ -519,6 +527,12 @@ pub fn save_doc_properties(dir: &Path, book: &DocPropertiesBook) -> Result<PathB
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decode_refuses_oversized_input_before_scanning() {
+        let err = DocPropertiesBook::decode(&"x".repeat(MAX_BYTES + 1)).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
     use super::*;
     #[test]
     fn demo_audit_and_plan() {

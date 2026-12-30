@@ -20,10 +20,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 /// Lowercase hex SHA-256 of `bytes` (foundation's audited
 /// implementation; no new dependency).
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    foundation::crypto::sha256(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    foundation::text::hex_encode(&foundation::crypto::sha256(bytes))
 }
 
 /// Verify attachment bytes against the recorded hash/size.

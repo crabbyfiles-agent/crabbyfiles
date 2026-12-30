@@ -209,12 +209,7 @@ fn date_stamp(d: Date) -> String {
 }
 
 fn fnv_hash(text: &str) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in text.bytes() {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("{hash:016x}")
+    foundation::checksum::fnv1a64_hex(text.as_bytes())
 }
 
 /// Build the publish plan. `today`/`now_unix` are injected so

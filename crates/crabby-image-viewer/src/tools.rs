@@ -65,12 +65,7 @@ pub const MAX_DISMISSED_GROUPS: usize = 10_000;
 
 /// FNV-1a 64-bit. Grouping aid only, not cryptographic.
 pub fn fnv1a64(data: &[u8]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for &b in data {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
+    foundation::checksum::fnv1a64(data)
 }
 
 /// Aggregate facts about one photo for duplicate grouping.

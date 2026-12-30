@@ -183,29 +183,40 @@ impl InstallBatchTxn {
         // first-repeat error and order are unchanged.
         let mut seen_apps: std::collections::HashSet<String> = std::collections::HashSet::new();
         for line in lines {
-            let fields: Vec<&str> = line.split('\t').collect();
+            // Count cap during the parse, not after retaining
+            // every item a crafted journal names.
+            if items.len() >= MAX_INSTALL_BATCH {
+                return Err("install batch journal item count out of range".into());
+            }
+            // Bounded split: the widest record has 6 fields.
+            // Collecting every field of a tab-filled line
+            // amplifies a cap-legal journal into a slice
+            // vector many times its size before the field
+            // count is checked.
+            let fields: Vec<&str> = line.split('\t').take(7).collect();
             match fields.as_slice() {
                 ["install", app, from, to, sha, size] => {
                     if !valid_app_id(app) {
-                        return Err(format!("install batch journal bad app id {app:?}"));
+                        return Err("install batch journal bad app id".into());
                     }
                     // Case-insensitive: app ids become directory
                     // names, and case variants are one app on
                     // case-insensitive filesystems.
                     if !seen_apps.insert(app.to_ascii_lowercase()) {
-                        return Err(format!("install batch journal repeats {app:?}"));
+                        return Err("install batch journal repeats an app id".into());
                     }
-                    let from_version =
-                        if *from == "-" {
-                            None
-                        } else {
-                            Some(Version::parse(from).filter(|v| v.raw == *from).ok_or_else(
-                                || format!("install batch journal bad version {from:?}"),
-                            )?)
-                        };
+                    let from_version = if *from == "-" {
+                        None
+                    } else {
+                        Some(
+                            Version::parse(from)
+                                .filter(|v| v.raw == *from)
+                                .ok_or("install batch journal bad version")?,
+                        )
+                    };
                     let to_version = Version::parse(to)
                         .filter(|v| v.raw == *to)
-                        .ok_or_else(|| format!("install batch journal bad version {to:?}"))?;
+                        .ok_or("install batch journal bad version")?;
                     if from_version.as_ref() == Some(&to_version) {
                         return Err("install batch journal from == to".into());
                     }
@@ -239,7 +250,7 @@ impl InstallBatchTxn {
                         size_bytes,
                     });
                 }
-                _ => return Err(format!("bad install batch journal line {line:?}")),
+                _ => return Err("bad install batch journal line".into()),
             }
         }
         let txn = Self {
@@ -898,6 +909,34 @@ fn preflight_target_rollback(home: &Path, item: &BatchInstallItem) -> Result<(),
 mod tests {
     use super::*;
     use crate::deps::{relations_from_manifest, Dependency};
+
+    #[test]
+    fn journal_decode_bounds_echoes_and_item_count() {
+        let head = format!("{HEADER}\nstarted-unix\t1\nfingerprint\tx\n");
+        // A huge app field is refused without echoing it.
+        let huge_app = "a".repeat(100_000);
+        let text = format!(
+            "{head}install\t{huge_app}\t-\t1.0.0\t{}\t1\n",
+            "0".repeat(64)
+        );
+        let err = InstallBatchTxn::decode(&text).unwrap_err();
+        assert!(err.len() < 100, "{err}");
+        // A tab flood is a bad line, refused without echo.
+        let text = format!("{head}{}\n", "\t".repeat(50_000));
+        let err = InstallBatchTxn::decode(&text).unwrap_err();
+        assert!(err.len() < 100, "{err}");
+        // Item count refuses during the parse: MAX valid
+        // items plus one more never reaches the fingerprint.
+        let mut text = head.clone();
+        for i in 0..=MAX_INSTALL_BATCH {
+            text.push_str(&format!(
+                "install\tapp.{i}\t-\t1.0.0\t{}\t1\n",
+                "0".repeat(64)
+            ));
+        }
+        let err = InstallBatchTxn::decode(&text).unwrap_err();
+        assert!(err.contains("item count"), "{err}");
+    }
 
     fn temp_home(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

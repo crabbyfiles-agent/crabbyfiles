@@ -3300,13 +3300,23 @@ fn env_string(name: &str) -> Result<Option<String>, String> {
 /// sanitiser (paste is untrusted: no bidi/format/control,
 /// capped at the engine bound).
 fn append_query_input(current: &str, input: &str) -> String {
-    sanitize_query_text(&format!("{current}{input}"))
+    // Bounded append: concatenating first copied a
+    // multi-MB paste whole to keep at most the query
+    // cap. Sanitisation is a per-char filter, so
+    // sanitising the parts and truncating the sum is
+    // identical; the input scan itself is capped.
+    let mut out = sanitize_query_text(current);
+    let bounded: String = input.chars().take(8192).collect();
+    out.push_str(&sanitize_query_text(&bounded));
+    out.chars()
+        .take(crabby_search::model::MAX_SEARCH_QUERY_CHARS)
+        .collect()
 }
 
 /// Append typed/pasted text to a saved-search name being
 /// entered: same stripping, name-length cap.
 fn append_name_input(current: &str, input: &str) -> String {
-    sanitize_query_text(&format!("{current}{input}"))
+    append_query_input(current, input)
         .chars()
         .take(80)
         .collect()

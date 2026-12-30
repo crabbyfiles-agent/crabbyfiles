@@ -1402,25 +1402,11 @@ pub(crate) fn parse_netscape_links(html: &str) -> Vec<ImportedLink> {
 /// chained-`replace` spelling scanned and allocated five
 /// times per field, which bulk export paid per bookmark.
 pub(crate) fn html_escape_into(out: &mut String, s: &str) {
-    let mut rest = s;
-    while let Some(at) = rest.find(['&', '<', '>', '"', '\'']) {
-        out.push_str(&rest[..at]);
-        out.push_str(match &rest[at..at + 1] {
-            "&" => "&amp;",
-            "<" => "&lt;",
-            ">" => "&gt;",
-            "\"" => "&quot;",
-            _ => "&#39;",
-        });
-        rest = &rest[at + 1..];
-    }
-    out.push_str(rest);
+    foundation::text::html_escape_into(out, s)
 }
 
 pub fn html_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    html_escape_into(&mut out, s);
-    out
+    foundation::text::html_escape(s)
 }
 
 /// Single-pass entity decoding: named entities plus decimal
@@ -1805,30 +1791,7 @@ pub fn sanitize_filename(name: &str) -> String {
 }
 
 fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        // Byte-based: slicing the &str here panics when the
-        // two bytes after '%' split a multi-byte char.
-        let decoded = if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
-            match (hex(bytes[i + 1]), hex(bytes[i + 2])) {
-                (Some(hi), Some(lo)) => Some(hi * 16 + lo),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        if let Some(v) = decoded {
-            out.push(v);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    foundation::text::percent_decode_lossy(s)
 }
 
 #[derive(Clone, Debug, Default)]

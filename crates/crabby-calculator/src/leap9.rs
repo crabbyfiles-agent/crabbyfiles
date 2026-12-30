@@ -65,11 +65,11 @@ pub const MAX_REGRESSION_FEATURES: usize = 32;
 pub const MAX_TRACKER_STEPS: usize = 65_536;
 
 fn finite(v: f64) -> bool {
-    v.is_finite()
+    foundation::text::finite(v)
 }
 
 fn all_finite(vs: &[f64]) -> bool {
-    vs.iter().all(|v| v.is_finite())
+    foundation::text::all_finite(vs)
 }
 
 /// Finite-or-None guard for computed results: a result that

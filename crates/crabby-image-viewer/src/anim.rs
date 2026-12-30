@@ -722,18 +722,10 @@ const APNG_MAX_FRAMES: u32 = 10_000;
 const APNG_MAX_COMPOSITED_PIXELS: u64 = 128 * 1024 * 1024;
 
 fn png_crc32(kind: &[u8], data: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for &byte in kind.iter().chain(data) {
-        crc ^= byte as u32;
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xedb8_8320
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    !crc
+    let mut buf = Vec::with_capacity(kind.len() + data.len());
+    buf.extend_from_slice(kind);
+    buf.extend_from_slice(data);
+    crate::hostile::crc32(&buf)
 }
 
 struct ApngFrameSpec {

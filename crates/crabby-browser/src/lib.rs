@@ -732,6 +732,6 @@ pub use websocket::{
     MessageAssembler as WebSocketMessageAssembler, Opcode as WebSocketOpcode,
     ReadyState as WebSocketReadyState, ReceiveOutcome as WebSocketReceiveOutcome,
     Role as WebSocketRole, WsConnection, WsError, WsEvent, MAX_CLOSE_REASON_BYTES,
-    MAX_HANDSHAKE_HEAD_BYTES, MAX_MESSAGE_BYTES as MAX_WEBSOCKET_MESSAGE_BYTES, MAX_SUBPROTOCOLS,
-    MAX_SUBPROTOCOL_CHARS,
+    MAX_FRAGMENTS_PER_MESSAGE, MAX_FRAMES_PER_FEED, MAX_HANDSHAKE_HEAD_BYTES,
+    MAX_MESSAGE_BYTES as MAX_WEBSOCKET_MESSAGE_BYTES, MAX_SUBPROTOCOLS, MAX_SUBPROTOCOL_CHARS,
 };

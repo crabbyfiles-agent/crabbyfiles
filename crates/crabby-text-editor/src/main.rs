@@ -444,12 +444,7 @@ fn validate_rename_name(name: &str) -> Result<(), String> {
 /// FNV-1a fingerprint of a document's text, for stale-prompt
 /// detection. Not a security hash; equality is all we need.
 fn rename_text_hash(text: &str) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in text.bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
+    foundation::checksum::fnv1a64(text.as_bytes())
 }
 
 /// Validate a prepareRename answer against the live document

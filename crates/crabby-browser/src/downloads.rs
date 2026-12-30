@@ -772,10 +772,7 @@ pub enum ResumeState {
 /// SHA-256 of `bytes` as lowercase hex (audited RustCrypto
 /// via foundation; no new dependency).
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    foundation::crypto::sha256(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    foundation::text::hex_encode(&foundation::crypto::sha256(bytes))
 }
 
 /// (ETag, Last-Modified) from response headers, cleaned for

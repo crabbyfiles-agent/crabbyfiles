@@ -113,11 +113,11 @@ pub const MAX_QMC_REPLICATES: usize = 256;
 pub const MAX_LEAP16_WORK: u128 = 64_000_000;
 
 fn finite(x: f64) -> bool {
-    x.is_finite()
+    foundation::text::finite(x)
 }
 
 fn all_finite(xs: &[f64]) -> bool {
-    xs.iter().all(|x| x.is_finite())
+    foundation::text::all_finite(xs)
 }
 
 /// Absolute pivot / feasibility tolerance for the simplex.

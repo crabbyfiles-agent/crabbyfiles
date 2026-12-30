@@ -547,10 +547,14 @@ pub fn deserialize_store(text: &str) -> Result<Store> {
                 let mut tags: Vec<String> = if version2 {
                     Vec::new()
                 } else {
+                    // Sentinel past the cap: a comma-flooded
+                    // field must not materialise millions of
+                    // tag strings before the cap check below.
                     unescape(fields[8])?
                         .split(',')
                         .map(normalize_tag)
                         .filter(|t| !t.is_empty())
+                        .take(MAX_TAGS_PER_RECORD + 1)
                         .collect()
                 };
                 if tags.len() > MAX_TAGS_PER_RECORD {
@@ -2431,10 +2435,7 @@ fn check_import_fits(store: &Store, parsed: &[ImportedNote]) -> Result<()> {
     // Serialized-size estimate with exact escape expansion for
     // bodies/titles/tags plus generous per-record overhead.
     fn escaped_len(s: &str) -> usize {
-        s.len()
-            + s.bytes()
-                .filter(|b| matches!(b, b'\\' | b'\t' | b'\n' | b'\r'))
-                .count()
+        foundation::text::escaped_field_len(s)
     }
     let mut projected = serialize_store(store).len() as u64;
     for imported in parsed {

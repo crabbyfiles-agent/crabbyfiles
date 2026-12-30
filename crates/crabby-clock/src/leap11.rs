@@ -110,7 +110,7 @@ fn clean_name(name: &str) -> bool {
 
 /// Proleptic Gregorian leap year (astronomical numbering).
 pub fn gregorian_is_leap(year: i64) -> bool {
-    foundation::time::days_in_month(year, 2) == 29
+    foundation::time::is_leap_year(year)
 }
 
 /// Julian-calendar leap year (every fourth year).

@@ -56,11 +56,7 @@ impl Leap19Error {
 }
 impl fmt::Display for Leap19Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.offset == usize::MAX {
-            write!(f, "{}", self.message)
-        } else {
-            write!(f, "{} (at byte {})", self.message, self.offset)
-        }
+        foundation::text::write_offset_error(f, &self.message, self.offset)
     }
 }
 impl std::error::Error for Leap19Error {}
@@ -91,13 +87,7 @@ fn push_capped(out: &mut String, piece: &str) -> Res<()> {
     Ok(())
 }
 fn hex_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut s = String::with_capacity(bytes.len().saturating_mul(2));
-    for b in bytes {
-        s.push(HEX[(b >> 4) as usize] as char);
-        s.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    s
+    foundation::text::hex_encode(bytes)
 }
 
 // =====================================================================
@@ -362,14 +352,7 @@ pub fn pbkdf2_hmac_sha256(
 
 /// Constant-time equality for digests/codes. Length mismatch
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for i in 0..a.len() {
-        diff |= a[i] ^ b[i];
-    }
-    diff == 0
+    foundation::checksum::constant_time_eq(a, b)
 }
 
 /// RFC 4648 base32 decoding. Accepts upper/lowercase and

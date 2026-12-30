@@ -719,11 +719,7 @@ fn windows_quote(s: &str) -> String {
 }
 
 fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+    foundation::text::xml_escape_with_apos(s)
 }
 
 /// Generate the service plan for running

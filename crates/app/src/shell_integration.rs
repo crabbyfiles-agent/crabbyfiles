@@ -186,12 +186,7 @@ pub(crate) fn instance_key(settings_path: &Path) -> String {
         // reached via differently-cased paths must still match.
         text = text.to_ascii_lowercase().replace('/', "\\");
     }
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in text.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("{hash:016x}")
+    format!("{:016x}", foundation::checksum::fnv1a64(text.as_bytes()))
 }
 
 /// `CRABBY_*` variables that configure the process/profile

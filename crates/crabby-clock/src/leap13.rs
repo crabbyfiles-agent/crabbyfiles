@@ -74,7 +74,7 @@ pub const MAX_HOLIDAY_RULES: usize = 256;
 pub const MAX_HOLIDAY_YEARS: i64 = 200;
 
 fn finite(v: f64) -> bool {
-    v.is_finite()
+    foundation::text::finite(v)
 }
 
 /// One Neumaier (improved Kahan) compensated-addition

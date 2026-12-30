@@ -34,6 +34,15 @@ pub fn escape_field_replace_chain(s: &str) -> String {
         .replace('\r', "\\r")
 }
 
+/// Length of `s` after [`escape_field`]: every backslash, tab,
+/// newline, and carriage return byte grows by one.
+pub fn escaped_field_len(s: &str) -> usize {
+    s.len()
+        + s.bytes()
+            .filter(|b| matches!(b, b'\\' | b'\t' | b'\n' | b'\r'))
+            .count()
+}
+
 /// Inverse of [`escape_field`]. Unknown escapes are refused
 /// with a `bad escape` error rather than silently kept, so a
 /// corrupted or hand-edited store fails closed.
@@ -106,6 +115,61 @@ pub fn escape_percent_field(s: &str) -> String {
         .replace('\r', "%0D")
 }
 
+/// Escape text for XML content/attributes: `&`, `<`, `>`, and
+/// `"` become `&amp;`, `&lt;`, `&gt;`, and `&quot;`; every
+/// other character passes through. Ampersand is escaped first
+/// so the entities the later replacements introduce are not
+/// themselves re-escaped.
+pub fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// Like [`xml_escape`] but also escapes `'` as `&apos;`,
+/// matching the identical mail autodiscovery, mail CardDAV,
+/// and backup service copies this replaces. Kept distinct
+/// from [`xml_escape`] so callers whose output must keep a
+/// literal apostrophe are unchanged.
+pub fn xml_escape_with_apos(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// Append `s` HTML-escaped to `out` in one pass: `&`, `<`,
+/// `>`, `"`, and `'` become `&amp;`, `&lt;`, `&gt;`,
+/// `&quot;`, and `&#39;`; every other character passes
+/// through unchanged (including newlines and controls).
+/// This is the exact mapping the mail, calendar, and
+/// browser copies used; it differs from
+/// [`xml_escape_with_apos`] only in the apostrophe entity.
+pub fn html_escape_into(out: &mut String, s: &str) {
+    let mut rest = s;
+    while let Some(at) = rest.find(['&', '<', '>', '"', '\'']) {
+        out.push_str(&rest[..at]);
+        out.push_str(match &rest[at..at + 1] {
+            "&" => "&amp;",
+            "<" => "&lt;",
+            ">" => "&gt;",
+            "\"" => "&quot;",
+            _ => "&#39;",
+        });
+        rest = &rest[at + 1..];
+    }
+    out.push_str(rest);
+}
+
+/// Return `s` HTML-escaped; see [`html_escape_into`].
+pub fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    html_escape_into(&mut out, s);
+    out
+}
+
 /// Last line of command output for an error message, trimmed;
 /// `"no output"` when the text is empty or whitespace only,
 /// exactly as the local copies behaved.
@@ -157,6 +221,16 @@ pub fn parse_bool(s: &str) -> Option<bool> {
     match s {
         "true" => Some(true),
         "false" => Some(false),
+        _ => None,
+    }
+}
+
+/// Loose boolean spelling: trimmed and case-insensitive, taking
+/// `true`/`yes`/`on`/`1` and `false`/`no`/`off`/`0`.
+pub fn parse_bool_loose(s: &str) -> Option<bool> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" | "1" => Some(true),
+        "false" | "no" | "off" | "0" => Some(false),
         _ => None,
     }
 }
@@ -668,6 +742,32 @@ pub fn skip_ws(bytes: &[u8], mut pos: usize) -> usize {
     pos
 }
 
+/// Collect `args` as UTF-8 strings, rejecting any non-UTF-8 argument.
+pub fn utf8_args<I: Iterator<Item = std::ffi::OsString>>(args: I) -> Result<Vec<String>, String> {
+    args.map(|a| {
+        a.into_string()
+            .map_err(|_| "argument is not valid UTF-8".to_string())
+    })
+    .collect()
+}
+
+/// Return `s` escaped for JSON output, without surrounding quotes.
+pub fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Append `s` to `out` as a quoted, escaped JSON string.
 pub fn write_json_string(out: &mut String, s: &str) {
     out.push('"');
@@ -678,6 +778,26 @@ pub fn write_json_string(out: &mut String, s: &str) {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// Append `s` to `out` as a quoted, escaped JSON string, using the short
+/// `\b` and `\f` escapes for backspace and form feed.
+pub fn write_json_string_with_bf(out: &mut String, s: &str) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
             c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
             c => out.push(c),
         }
@@ -717,6 +837,149 @@ pub fn url_encode(s: &str) -> String {
     out
 }
 
+/// RFC 8187/5987 attr-char percent-encoding, as used for
+/// Digest `username*` / DAV userinfo values: attr-chars pass
+/// through, every other byte is `%XX` uppercase hex.
+pub fn percent_encode_attr(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        let attr_char = byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+            );
+        if attr_char {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Lossy percent-decoding: `%XX` hex escapes become bytes,
+/// anything else (including a bare `%` or a truncated
+/// escape) passes through literally, and the result is
+/// decoded as UTF-8 with replacement. Byte-based, so an
+/// escape splitting a multi-byte char never panics.
+/// Matching the browser library and app migration copies
+/// this replaces; signed escapes (`%+f`) stay literal here.
+pub fn percent_decode_lossy(s: &str) -> String {
+    percent_decode_lossy_inner(s, false, false)
+}
+
+/// [`percent_decode_lossy`] with `+` read as a space, for
+/// form/query-style values.
+pub fn percent_decode_plus_lossy(s: &str) -> String {
+    percent_decode_lossy_inner(s, true, false)
+}
+
+/// [`percent_decode_lossy`] for copies that parsed the two
+/// characters after `%` with `u8::from_str_radix(.., 16)`
+/// and no hex-digit guard: that parser accepts a leading
+/// `+`, so a signed escape such as `%+f` decodes to the
+/// single byte 0x0f instead of staying literal. Matching
+/// the mail PGP and core net copies this replaces.
+pub fn percent_decode_signed_lossy(s: &str) -> String {
+    percent_decode_lossy_inner(s, false, true)
+}
+
+/// [`percent_decode_signed_lossy`] with `+` read as a
+/// space. Matching the mail interop and list-header
+/// copies this replaces, signed escapes included.
+pub fn percent_decode_plus_signed_lossy(s: &str) -> String {
+    percent_decode_lossy_inner(s, true, true)
+}
+
+fn percent_decode_lossy_inner(s: &str, plus_as_space: bool, signed_escape: bool) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let decoded = if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+            match (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                (Some(hi), Some(lo)) => Some(hi * 16 + lo),
+                // from_str_radix on a two-character slice also
+                // accepts "+X" for a hex digit X, value X.
+                _ if signed_escape && bytes[i + 1] == b'+' => hex(bytes[i + 2]),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(v) = decoded {
+            out.push(v);
+            i += 3;
+        } else {
+            out.push(if plus_as_space && bytes[i] == b'+' {
+                b' '
+            } else {
+                bytes[i]
+            });
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Bounded flat-JSON string field reader. Copies at most
+/// `max_bytes`: with `truncate` the copy stops there
+/// (display-only error text); without it an over-long
+/// value is refused whole (`None`) as soon as the cap is
+/// exceeded, without scanning or copying the rest of a
+/// hostile value. Handles `\"` and `\` escapes; nested
+/// objects are not expected in token responses.
+pub fn json_string(json: &str, key: &str, max_bytes: usize, truncate: bool) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let at = json.find(&needle)? + needle.len();
+    let rest = json[at..].trim_start().strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        let c = match c {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                other => other,
+            },
+            c => c,
+        };
+        if out.len() + c.len_utf8() > max_bytes {
+            return if truncate { Some(out) } else { None };
+        }
+        out.push(c);
+    }
+    None
+}
+
+/// Bounded flat-JSON integer field reader. An i64 needs at
+/// most 20 chars; a longer digit run is not a valid i64,
+/// so collection stops at 21 chars instead of copying a
+/// hostile megabyte digit run just to fail parsing.
+pub fn json_number(json: &str, key: &str) -> Option<i64> {
+    let needle = format!("\"{key}\"");
+    let at = json.find(&needle)? + needle.len();
+    let rest = json[at..].trim_start().strip_prefix(':')?.trim_start();
+    let digits: String = rest
+        .chars()
+        .take(21)
+        .take_while(|c| c.is_ascii_digit() || *c == '-')
+        .collect();
+    if digits.len() > 20 {
+        return None;
+    }
+    digits.parse::<i64>().ok()
+}
+
+/// Whether `value` is finite (neither NaN nor infinite).
+pub fn finite(value: f64) -> bool {
+    value.is_finite()
+}
+
 /// `Some(value)` when `value` is finite, `None` otherwise: the
 /// finite-or-None guard computed results pass through so an
 /// overflow to infinity or NaN is refused, never returned.
@@ -726,6 +989,11 @@ pub fn finite_or_none(value: f64) -> Option<f64> {
     } else {
         None
     }
+}
+
+/// Whether every value in `values` is finite (vacuously true when empty).
+pub fn all_finite(values: &[f64]) -> bool {
+    values.iter().all(|v| v.is_finite())
 }
 
 /// Whether `value` is finite and inside `[lo, hi]`.
@@ -757,6 +1025,42 @@ pub fn on_off(b: bool) -> &'static str {
     } else {
         "off"
     }
+}
+
+/// `"true"` when `b` is true, `"false"` otherwise.
+pub fn bool_str(b: bool) -> &'static str {
+    if b {
+        "true"
+    } else {
+        "false"
+    }
+}
+
+/// Owned `String` copies of `parts`, in order.
+pub fn argv_strings(parts: &[&str]) -> Vec<String> {
+    parts.iter().map(|s| s.to_string()).collect()
+}
+
+/// Fetch parameter `index`, substituting `default` for a
+/// missing or empty slot.
+pub fn param_or(params: &[Option<u32>], index: usize, default: u32) -> u32 {
+    params.get(index).copied().flatten().unwrap_or(default)
+}
+
+/// Trimmed `id` when 1..=128 bytes with no control characters.
+pub fn clean_id(id: &str) -> Option<String> {
+    let id = id.trim();
+    let ok = (1..=128).contains(&id.len()) && !id.chars().any(|c| c.is_control());
+    ok.then(|| id.to_string())
+}
+
+/// Trimmed `label` when non-empty, at most `max` chars, with no
+/// control characters.
+pub fn clean_label(label: &str, max: usize) -> Option<String> {
+    let label = label.trim();
+    let ok =
+        !label.is_empty() && label.chars().count() <= max && !label.chars().any(|c| c.is_control());
+    ok.then(|| label.to_string())
 }
 
 /// Clamp finite `v` into `[lo, hi]`; non-finite values yield `fallback`.
@@ -861,6 +1165,22 @@ pub fn truncate_bytes_string(s: &str, cap: usize) -> String {
     s[..end].to_string()
 }
 
+/// Write an offset-bearing error message: the message alone
+/// when `offset` is `usize::MAX` (not position-bound),
+/// otherwise the message with its byte offset appended.
+/// Verbatim body shared by the editor leap17-21 error types.
+pub fn write_offset_error(
+    f: &mut std::fmt::Formatter<'_>,
+    message: &str,
+    offset: usize,
+) -> std::fmt::Result {
+    if offset == usize::MAX {
+        write!(f, "{}", message)
+    } else {
+        write!(f, "{} (at byte {})", message, offset)
+    }
+}
+
 /// Join lines without exceeding `max_bytes`; whole lines are
 /// dropped rather than cut mid-line, and joining stops at the
 /// first line that would exceed the bound.
@@ -886,18 +1206,24 @@ pub fn bounded_join(lines: Vec<String>, max_bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        argb_channels, bounded_field, bounded_join, canonical_i32_option, canonical_i64_option,
-        canonical_u32_option, canonical_u64_len20_option, canonical_u64_option,
-        canonical_usize_option, clamp_boundary, clean_line, escape_colon_equals_field,
-        escape_field, escape_field_replace_chain, escape_percent_field, escape_pipe_comma_field,
-        escape_pipe_field, find_bytes, finite_clamp, finite_in, finite_or_none, fold_line,
-        hex_encode, hex_val, is_format_char, is_sha256_hex, is_word_char, json_quote,
-        last_line_or_no_output, money, nonnegative, on_off, one_of_field, pad_align, parse_bool,
-        parse_canonical_u64_field, parse_trimmed_canonical_i64_field,
-        parse_trimmed_canonical_u64_field, parse_u64_field, plain_uint, positive, reject_duplicate,
+        all_finite, argb_channels, argv_strings, bool_str, bounded_field, bounded_join,
+        canonical_i32_option, canonical_i64_option, canonical_u32_option,
+        canonical_u64_len20_option, canonical_u64_option, canonical_usize_option, clamp_boundary,
+        clean_id, clean_label, clean_line, escape_colon_equals_field, escape_field,
+        escape_field_replace_chain, escape_percent_field, escape_pipe_comma_field,
+        escape_pipe_field, escaped_field_len, find_bytes, finite, finite_clamp, finite_in,
+        finite_or_none, fold_line, hex_encode, hex_val, html_escape, html_escape_into,
+        is_format_char, is_sha256_hex, is_word_char, json_escape, json_number, json_quote,
+        json_string, last_line_or_no_output, money, nonnegative, on_off, one_of_field, pad_align,
+        param_or, parse_bool, parse_bool_loose, parse_canonical_u64_field,
+        parse_trimmed_canonical_i64_field, parse_trimmed_canonical_u64_field, parse_u64_field,
+        percent_decode_lossy, percent_decode_plus_lossy, percent_decode_plus_signed_lossy,
+        percent_decode_signed_lossy, percent_encode_attr, plain_uint, positive, reject_duplicate,
         skip_ws, truncate_bytes, truncate_bytes_string, unescape_field, unhex, url_encode,
-        utf8_len, valid_object_path, valid_record_text, valid_record_text_short, valid_store_text,
-        valid_store_text_short, wide, write_json_string, yes_no_field,
+        utf8_args, utf8_len, valid_object_path, valid_record_text, valid_record_text_short,
+        valid_store_text, valid_store_text_short, wide, write_json_string,
+        write_json_string_with_bf, write_offset_error, xml_escape, xml_escape_with_apos,
+        yes_no_field,
     };
 
     #[test]
@@ -918,6 +1244,9 @@ mod tests {
             );
         }
         assert_eq!(escape_field_replace_chain("a\tb\nc"), "a\\tb\\nc");
+        for raw in ["plain", "a\tb", "a\nb", "a\rb", "a\\b", "\\t\\n", ""] {
+            assert_eq!(escaped_field_len(raw), escape_field(raw).len());
+        }
     }
 
     #[test]
@@ -926,12 +1255,16 @@ mod tests {
             let mut out = String::from("x=");
             write_json_string(&mut out, raw);
             assert_eq!(out, format!("x={}", json_quote(raw)));
+            assert_eq!(json_quote(raw), format!("\"{}\"", json_escape(raw)));
         }
         assert_eq!(json_quote(""), "\"\"");
         assert_eq!(json_quote("a\"b\\c\nd"), "\"a\\\"b\\\\c\\nd\"");
         assert_eq!(json_quote("\u{1}"), "\"\\u0001\"");
         // DEL and non-ASCII pass through unescaped.
         assert_eq!(json_quote("\u{7f}é"), "\"\u{7f}é\"");
+        let mut bf = String::new();
+        write_json_string_with_bf(&mut bf, "a\u{8}b\u{c}c\u{1}");
+        assert_eq!(bf, "\"a\\bb\\fc\\u0001\"");
     }
 
     #[test]
@@ -1412,6 +1745,36 @@ mod tests {
     }
 
     #[test]
+    fn parse_bool_loose_and_finite_pin_copies() {
+        for s in ["true", "yes", "on", "1", " TRUE ", "Yes", "ON"] {
+            assert_eq!(parse_bool_loose(s), Some(true), "{s:?}");
+        }
+        for s in ["false", "no", "off", "0", " FALSE ", "No", "OFF"] {
+            assert_eq!(parse_bool_loose(s), Some(false), "{s:?}");
+        }
+        for s in ["", "2", "y", "enabled", "true false"] {
+            assert_eq!(parse_bool_loose(s), None, "{s:?}");
+        }
+        assert!(finite(0.0));
+        assert!(finite(-0.0));
+        assert!(finite(f64::MAX));
+        assert!(!finite(f64::NAN));
+        assert!(!finite(f64::INFINITY));
+        assert!(!finite(f64::NEG_INFINITY));
+    }
+
+    #[test]
+    fn all_finite_and_bool_str_pin_copies() {
+        assert!(all_finite(&[]));
+        assert!(all_finite(&[0.0, -0.0, f64::MAX, f64::MIN]));
+        assert!(!all_finite(&[1.0, f64::NAN]));
+        assert!(!all_finite(&[f64::INFINITY]));
+        assert!(!all_finite(&[1.0, f64::NEG_INFINITY]));
+        assert_eq!(bool_str(true), "true");
+        assert_eq!(bool_str(false), "false");
+    }
+
+    #[test]
     fn finite_clamp_clamps_finite_and_falls_back_otherwise() {
         assert_eq!(finite_clamp(0.5, 0.0, 1.0, 0.25), 0.5);
         assert_eq!(finite_clamp(-1.0, 0.0, 1.0, 0.25), 0.0);
@@ -1609,5 +1972,193 @@ mod tests {
         assert!(!is_sha256_hex(&"0".repeat(65)));
         assert!(!is_sha256_hex(&format!("{}g", "0".repeat(63))));
         assert!(!is_sha256_hex(""));
+    }
+
+    #[test]
+    fn argv_strings_copies_parts_in_order() {
+        assert_eq!(argv_strings(&[]), Vec::<String>::new());
+        assert_eq!(argv_strings(&["only"]), ["only"]);
+        assert_eq!(
+            argv_strings(&["gsettings", "set", "", "a b", "é"]),
+            ["gsettings", "set", "", "a b", "é"]
+        );
+    }
+
+    #[test]
+    fn param_or_substitutes_default_for_missing_or_empty() {
+        let params = [Some(3), None, Some(0)];
+        assert_eq!(param_or(&params, 0, 9), 3);
+        assert_eq!(param_or(&params, 1, 9), 9);
+        assert_eq!(param_or(&params, 2, 9), 0);
+        assert_eq!(param_or(&params, 3, 9), 9);
+        assert_eq!(param_or(&[], 0, 9), 9);
+    }
+
+    #[test]
+    fn clean_id_and_label_trim_and_reject_controls() {
+        assert_eq!(clean_id("  app.one  ").as_deref(), Some("app.one"));
+        assert_eq!(clean_id(""), None);
+        assert_eq!(clean_id("   "), None);
+        assert_eq!(clean_id(&"x".repeat(128)).map(|s| s.len()), Some(128));
+        assert_eq!(clean_id(&"x".repeat(129)), None);
+        assert_eq!(clean_id("a\tb"), None);
+        assert_eq!(clean_label("  Files  ", 10).as_deref(), Some("Files"));
+        assert_eq!(clean_label("", 10), None);
+        assert_eq!(clean_label("   ", 10), None);
+        assert_eq!(clean_label("éé", 2).as_deref(), Some("éé"));
+        assert_eq!(clean_label("ééé", 2), None);
+        assert_eq!(clean_label("a\nb", 10), None);
+    }
+
+    #[test]
+    fn write_offset_error_pins_plain_and_offset_forms() {
+        struct E(&'static str, usize);
+        impl std::fmt::Display for E {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write_offset_error(f, self.0, self.1)
+            }
+        }
+        assert_eq!(E("boom", usize::MAX).to_string(), "boom");
+        assert_eq!(E("boom", 0).to_string(), "boom (at byte 0)");
+        assert_eq!(E("boom", 42).to_string(), "boom (at byte 42)");
+        assert_eq!(E("", 7).to_string(), " (at byte 7)");
+    }
+
+    #[test]
+    fn xml_escape_pins_ampersand_first() {
+        assert_eq!(xml_escape(""), "");
+        assert_eq!(xml_escape("plain"), "plain");
+        assert_eq!(xml_escape("a&b<c>d\"e"), "a&amp;b&lt;c&gt;d&quot;e");
+        assert_eq!(xml_escape("&lt;"), "&amp;lt;");
+        assert_eq!(xml_escape("'"), "'");
+    }
+
+    #[test]
+    fn xml_escape_with_apos_pins_apostrophe() {
+        assert_eq!(xml_escape_with_apos(""), "");
+        assert_eq!(xml_escape_with_apos("plain"), "plain");
+        assert_eq!(
+            xml_escape_with_apos("a&b<c>d\"e'f"),
+            "a&amp;b&lt;c&gt;d&quot;e&apos;f"
+        );
+        assert_eq!(xml_escape_with_apos("&apos;"), "&amp;apos;");
+        assert_eq!(xml_escape_with_apos("&lt;"), "&amp;lt;");
+    }
+
+    #[test]
+    fn html_escape_pins_numeric_apostrophe_and_passthrough() {
+        assert_eq!(html_escape(""), "");
+        assert_eq!(html_escape("plain"), "plain");
+        assert_eq!(
+            html_escape("a&b<c>d\"e'f"),
+            "a&amp;b&lt;c&gt;d&quot;e&#39;f"
+        );
+        assert_eq!(html_escape("&#39;"), "&amp;#39;");
+        // Newlines, tabs, controls, and non-ASCII pass through
+        // exactly as the mail/calendar/browser copies behaved.
+        assert_eq!(html_escape("a\nb\tc\u{1}é"), "a\nb\tc\u{1}é");
+        let mut out = String::from("prefix:");
+        html_escape_into(&mut out, "<x>");
+        assert_eq!(out, "prefix:&lt;x&gt;");
+    }
+
+    #[test]
+    fn utf8_args_collects_and_rejects_non_utf8() {
+        use std::ffi::OsString;
+        assert_eq!(
+            utf8_args([OsString::from("a"), OsString::from("é")].into_iter()),
+            Ok(vec!["a".to_string(), "é".to_string()])
+        );
+        assert_eq!(utf8_args(std::iter::empty()), Ok(Vec::<String>::new()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            assert_eq!(
+                utf8_args([OsString::from_vec(vec![0xff])].into_iter()),
+                Err("argument is not valid UTF-8".to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn oauth_flat_json_and_attr_encoding_pins() {
+        let json = r#"{"access_token":"a\"b\\c\nd","expires_in":3600,"neg":-42}"#;
+        assert_eq!(
+            json_string(json, "access_token", 64, false).as_deref(),
+            Some("a\"b\\c\nd")
+        );
+        assert_eq!(json_string(json, "access_token", 3, false), None);
+        assert_eq!(
+            json_string(json, "access_token", 3, true).as_deref(),
+            Some("a\"b")
+        );
+        assert_eq!(json_string(json, "missing", 64, false), None);
+        assert_eq!(json_string(r#"{"k":"unterminated"#, "k", 64, false), None);
+        assert_eq!(json_number(json, "expires_in"), Some(3600));
+        assert_eq!(json_number(json, "neg"), Some(-42));
+        assert_eq!(json_number(json, "missing"), None);
+        let long = format!(r#"{{"n":{}}}"#, "9".repeat(64));
+        assert_eq!(json_number(&long, "n"), None);
+        // Attr-chars pass through; space, quote, percent, and
+        // non-ASCII bytes percent-encode uppercase.
+        assert_eq!(
+            percent_encode_attr("a!#$&+-.^_`|~09azAZ"),
+            "a!#$&+-.^_`|~09azAZ"
+        );
+        assert_eq!(percent_encode_attr("a b\"c%d\u{e9}"), "a%20b%22c%25d%C3%A9");
+        assert_eq!(percent_encode_attr(""), "");
+    }
+
+    #[test]
+    fn percent_decode_lossy_pins_mail_browser_app_copies() {
+        assert_eq!(percent_decode_lossy(""), "");
+        assert_eq!(percent_decode_lossy("plain"), "plain");
+        assert_eq!(percent_decode_lossy("My%20Docs"), "My Docs");
+        assert_eq!(percent_decode_lossy("%41%42%63"), "ABc");
+        // Bare/truncated/non-hex escapes pass through literally.
+        assert_eq!(percent_decode_lossy("100%"), "100%");
+        assert_eq!(percent_decode_lossy("%2"), "%2");
+        assert_eq!(percent_decode_lossy("%zz"), "%zz");
+        assert_eq!(percent_decode_lossy("%2G"), "%2G");
+        // '+' is literal without the plus variant, space with it.
+        assert_eq!(percent_decode_lossy("a+b"), "a+b");
+        assert_eq!(percent_decode_plus_lossy("a+b"), "a b");
+        assert_eq!(percent_decode_plus_lossy("a%2Bb"), "a+b");
+        // Decoded bytes are lossy UTF-8; multibyte input is safe.
+        assert_eq!(percent_decode_lossy("%C3%A9"), "\u{e9}");
+        assert_eq!(percent_decode_lossy("%FF"), "\u{fffd}");
+        assert_eq!(percent_decode_lossy("%\u{e9}"), "%\u{e9}");
+        // Signed escapes stay literal in the strict helpers:
+        // '+' is literal, or a space in the plus variant.
+        assert_eq!(percent_decode_lossy("%+f"), "%+f");
+        assert_eq!(percent_decode_lossy("%+1"), "%+1");
+        assert_eq!(percent_decode_plus_lossy("%+f"), "% f");
+        assert_eq!(percent_decode_plus_lossy("%+1"), "% 1");
+    }
+
+    #[test]
+    fn percent_decode_signed_lossy_pins_from_str_radix_copies() {
+        // The from_str_radix copies decoded "+X" as byte X.
+        assert_eq!(percent_decode_signed_lossy("%+f"), "\u{f}");
+        assert_eq!(percent_decode_signed_lossy("%+1"), "\u{1}");
+        assert_eq!(percent_decode_signed_lossy("%+F"), "\u{f}");
+        assert_eq!(percent_decode_signed_lossy("a%+fb"), "a\u{f}b");
+        assert_eq!(percent_decode_plus_signed_lossy("%+f"), "\u{f}");
+        assert_eq!(percent_decode_plus_signed_lossy("%+1"), "\u{1}");
+        // Ordinary escapes and plus handling are unchanged.
+        assert_eq!(percent_decode_signed_lossy("%41%42"), "AB");
+        assert_eq!(percent_decode_signed_lossy("a+b"), "a+b");
+        assert_eq!(percent_decode_plus_signed_lossy("a+b"), "a b");
+        assert_eq!(percent_decode_plus_signed_lossy("a%2Bb"), "a+b");
+        // Only a leading '+' before one hex digit is signed:
+        // every other malformed escape stays literal.
+        assert_eq!(percent_decode_signed_lossy("%+g"), "%+g");
+        assert_eq!(percent_decode_signed_lossy("%++"), "%++");
+        assert_eq!(percent_decode_signed_lossy("%f+"), "%f+");
+        assert_eq!(percent_decode_signed_lossy("%-f"), "%-f");
+        assert_eq!(percent_decode_signed_lossy("%+"), "%+");
+        assert_eq!(percent_decode_plus_signed_lossy("%+g"), "% g");
+        assert_eq!(percent_decode_signed_lossy("%\u{e9}"), "%\u{e9}");
+        assert_eq!(percent_decode_signed_lossy("%+\u{e9}"), "%+\u{e9}");
     }
 }

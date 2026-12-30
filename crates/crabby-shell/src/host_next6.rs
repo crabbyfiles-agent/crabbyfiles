@@ -429,9 +429,7 @@ pub fn dbus_fixture_fd_message(serial: u32, fd_count: u32, indices: &[u32]) -> V
         foundation::text::pad_align(buf, align)
     }
     fn put_string(buf: &mut Vec<u8>, s: &str) {
-        buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
-        buf.extend_from_slice(s.as_bytes());
-        buf.push(0);
+        foundation::checksum::put_string(buf, s)
     }
     let mut body = Vec::new();
     for index in indices {

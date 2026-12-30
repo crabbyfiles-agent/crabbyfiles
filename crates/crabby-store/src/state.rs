@@ -163,12 +163,7 @@ const HEADER_V2: &str = "crabby-store-state v2";
 /// anyone who can write the file can recompute it, exactly
 /// like the records themselves.
 fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
+    foundation::checksum::fnv1a64(bytes)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

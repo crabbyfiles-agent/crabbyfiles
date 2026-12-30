@@ -1870,12 +1870,7 @@ pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
 
 /// FNV-1a 64-bit hash.
 pub fn fnv1a_64(data: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in data {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
+    foundation::checksum::fnv1a64(data)
 }
 
 /// FNV-1a 32-bit hash.
@@ -1890,17 +1885,7 @@ pub fn fnv1a_32(data: &[u8]) -> u32 {
 
 /// Adler-32 checksum (RFC 1950).
 pub fn adler32(data: &[u8]) -> u32 {
-    const MOD: u32 = 65_521;
-    let (mut a, mut b) = (1u32, 0u32);
-    for chunk in data.chunks(5_552) {
-        for &byte in chunk {
-            a += u32::from(byte);
-            b += a;
-        }
-        a %= MOD;
-        b %= MOD;
-    }
-    (b << 16) | a
+    foundation::checksum::adler32_chunked(data)
 }
 
 /// Fletcher-16 checksum over bytes.
