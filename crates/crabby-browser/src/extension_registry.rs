@@ -382,11 +382,7 @@ pub struct ExtensionRegistry {
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    out
+    foundation::text::hex_encode(bytes)
 }
 
 fn version_cmp(a: &[u16], b: &[u16]) -> std::cmp::Ordering {
