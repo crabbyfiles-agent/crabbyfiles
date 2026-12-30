@@ -1802,6 +1802,8 @@ pub fn looks_sensitive(text: &str) -> bool {
         "private",
         "signing",
         "encryption",
+        "login",
+        "logon",
     ];
     // Exact/plural, noun head with any tail, glued
     // tail behind any prefix, and glued medial all
@@ -1968,6 +1970,7 @@ pub fn looks_sensitive(text: &str) -> bool {
         medial_credential: bool,
         pending_medial: bool,
         pending_pin_medial: bool,
+        prev_digit: bool,
     }
     impl KeySegment {
         fn push(&mut self, c: char) {
@@ -2024,6 +2027,7 @@ pub fn looks_sensitive(text: &str) -> bool {
             self.medial_credential = false;
             self.pending_medial = false;
             self.pending_pin_medial = false;
+            self.prev_digit = false;
         }
         fn is_exact(&self, word: &str) -> bool {
             self.len == word.len() && pattern_eq(&self.head, word)
@@ -2053,6 +2057,21 @@ pub fn looks_sensitive(text: &str) -> bool {
         fn is_benign(&self) -> bool {
             if self.len > 48 {
                 return false;
+            }
+            // An exact benign word with splice
+            // placeholders removed stands too
+            // (`dress?code=` is `dresscode=`,
+            // `author????=` is `author=`): the splice
+            // readings arm credential shapes, they do
+            // not rename ordinary exact words.
+            if self.head.contains('?') {
+                let stripped: String = self.head.chars().filter(|c| *c != '?').collect();
+                if BENIGN_SEGMENTS
+                    .iter()
+                    .any(|word| pattern_eq(&stripped, word))
+                {
+                    return true;
+                }
             }
             // Exact, `-s`/`-es` plural, and `-ies`
             // plural of an exact benign compound
@@ -2147,35 +2166,56 @@ pub fn looks_sensitive(text: &str) -> bool {
         }
     }
 
-    /// One key segment under four parallel readings:
-    /// bit 0 drops unfolded letters instead of reading
-    /// them as one-letter wildcards, bit 1 reads digits
-    /// as their leet letters instead of dropping them.
+    /// One key segment under parallel readings:
+    /// index bit 0 drops unfolded letters instead of
+    /// reading each as its own one-letter wildcard
+    /// (a contiguous unfolded run replacing several
+    /// letters is several wildcard positions), and
+    /// the digit mode (`index / 2`) reads digits
+    /// dropped, as leet letters, as one-letter
+    /// wildcards, or with a digit run collapsed to
+    /// one leet/wildcard unit (`t00ken=`). A digit
+    /// with no leet letter (2/6/8/9) is a wildcard
+    /// in the leet readings too, so substitution is
+    /// judged by category, not by the leet table.
     /// Judging every reading means a respelling only
-    /// has to be credential-shaped under one of them,
-    /// while an exact benign word under any reading
-    /// stands (`m0nkey=`, `keybɔard=`), so the wider
-    /// net does not swallow ordinary digit-spliced or
-    /// accented words. Storage stays capped per
-    /// reading, so hostile text stays linear.
+    /// has to be credential-shaped under one of
+    /// them, while an exact benign word under any
+    /// reading stands (`m0nkey=`, `author2024=`), so
+    /// the wider net does not swallow ordinary
+    /// digit-spliced or accented words. Storage
+    /// stays capped per reading, so hostile text
+    /// stays linear.
     #[derive(Default)]
     struct KeySegmentGroup {
-        variants: [KeySegment; 4],
+        variants: [KeySegment; 10],
     }
     impl KeySegmentGroup {
         fn push_letter(&mut self, c: char) {
             for variant in &mut self.variants {
                 variant.push(c);
+                variant.prev_digit = false;
             }
         }
         fn push_unfolded(&mut self) {
             for (index, variant) in self.variants.iter_mut().enumerate() {
-                // A run of unfolded letters is one
-                // spliced unit (`pass密码ord=`), not one
-                // wildcard per character.
-                if index & 1 == 0 && !variant.tail.ends_with('?') {
+                if index & 1 == 0 {
                     variant.push('?');
                 }
+                variant.prev_digit = false;
+            }
+        }
+        fn push_symbol(&mut self) {
+            // A symbol spliced inside a key segment
+            // (`pa$$word=`, `$ecret=`, `p!n=`) is a
+            // one-letter wildcard in every reading of
+            // the spliced segment; the caller keeps a
+            // parallel segment where symbols separate,
+            // so benign symbol shapes (`hello!=`,
+            // `price$5=`, `a+b=`) stand.
+            for variant in &mut self.variants {
+                variant.push('?');
+                variant.prev_digit = false;
             }
         }
         fn push_digit(&mut self, c: char) {
@@ -2186,12 +2226,19 @@ pub fn looks_sensitive(text: &str) -> bool {
                 '4' => 'a',
                 '5' => 's',
                 '7' => 't',
-                _ => return,
+                _ => '?',
             };
             for (index, variant) in self.variants.iter_mut().enumerate() {
-                if index & 2 != 0 {
-                    variant.push(leet);
+                let collapsed = variant.prev_digit;
+                match index / 2 {
+                    0 => {}
+                    1 => variant.push(leet),
+                    2 => variant.push('?'),
+                    3 if !collapsed => variant.push(leet),
+                    4 if !collapsed => variant.push('?'),
+                    _ => {}
                 }
+                variant.prev_digit = true;
             }
         }
         fn clear(&mut self) {
@@ -2212,7 +2259,7 @@ pub fn looks_sensitive(text: &str) -> bool {
         }
         /// Full head of each reading when short enough
         /// to be a compound prefix; empty otherwise.
-        fn heads(&self) -> [String; 4] {
+        fn heads(&self) -> [String; 10] {
             std::array::from_fn(|index| {
                 let variant = &self.variants[index];
                 if variant.len <= 16 {
@@ -2946,14 +2993,21 @@ pub fn looks_sensitive(text: &str) -> bool {
                 .iter()
                 .rposition(|v| !v.is_whitespace() && !matches!(v, '"' | '\'' | '`'));
             let mut segment = KeySegmentGroup::default();
+            // Parallel segment where symbol-class
+            // characters splice as wildcards instead of
+            // separating (`pa$$word=`); structural
+            // separators split both.
+            let mut spliced = KeySegmentGroup::default();
             let mut context_credential = false;
             // Previous completed segment's readings, when
             // short enough to be a compound prefix
             // (`pass-word=`, `recovery-code=`,
             // `seed-phrase=`), and whether it held a
             // letter at all.
-            let mut prev_segment: [String; 4] = Default::default();
+            let mut prev_segment: [String; 10] = Default::default();
             let mut prev_has_letter = false;
+            let mut prev_spliced: [String; 10] = Default::default();
+            let mut prev_spliced_has_letter = false;
             let mut prev: Option<char> = None;
             // A segment judges alone, or as the tail of a
             // split compound behind any preceding letter
@@ -2963,7 +3017,7 @@ pub fn looks_sensitive(text: &str) -> bool {
             // any reading of either half (`zip c0de=`,
             // `b\u{254}r code=` stand).
             let segment_judges =
-                |segment: &KeySegmentGroup, prev_segment: &[String; 4], prev_has_letter: bool| {
+                |segment: &KeySegmentGroup, prev_segment: &[String; 10], prev_has_letter: bool| {
                     segment.is_credential()
                         || (segment.is_compound_tail()
                             && prev_has_letter
@@ -2983,7 +3037,8 @@ pub fn looks_sensitive(text: &str) -> bool {
                     let has_value = last_value_pos.is_some_and(|pos| pos > idx);
                     if has_value
                         && (context_credential
-                            || segment_judges(&segment, &prev_segment, prev_has_letter))
+                            || segment_judges(&segment, &prev_segment, prev_has_letter)
+                            || segment_judges(&spliced, &prev_spliced, prev_spliced_has_letter))
                     {
                         return true;
                     }
@@ -2991,9 +3046,12 @@ pub fn looks_sensitive(text: &str) -> bool {
                     // context reset; clause separators
                     // before them cannot shield the key.
                     segment.clear();
+                    spliced.clear();
                     context_credential = false;
                     prev_segment = Default::default();
                     prev_has_letter = false;
+                    prev_spliced = Default::default();
+                    prev_spliced_has_letter = false;
                     prev = Some(c);
                     continue;
                 }
@@ -3006,6 +3064,7 @@ pub fn looks_sensitive(text: &str) -> bool {
                     // They still count for camel
                     // transitions.
                     segment.push_digit(c);
+                    spliced.push_digit(c);
                     prev = Some(c);
                     continue;
                 }
@@ -3033,19 +3092,28 @@ pub fn looks_sensitive(text: &str) -> bool {
                         });
                     if camel_boundary {
                         context_credential |=
-                            segment_judges(&segment, &prev_segment, prev_has_letter);
+                            segment_judges(&segment, &prev_segment, prev_has_letter)
+                                || segment_judges(&spliced, &prev_spliced, prev_spliced_has_letter);
                         prev_segment = segment.heads();
                         prev_has_letter = segment.has_letter_segment();
                         segment.clear();
+                        prev_spliced = spliced.heads();
+                        prev_spliced_has_letter = spliced.has_letter_segment();
+                        spliced.clear();
                     }
                     match folded {
                         Some((first, second)) => {
                             segment.push_letter(first);
+                            spliced.push_letter(first);
                             if let Some(second) = second {
                                 segment.push_letter(second);
+                                spliced.push_letter(second);
                             }
                         }
-                        None => segment.push_letter(c.to_ascii_lowercase()),
+                        None => {
+                            segment.push_letter(c.to_ascii_lowercase());
+                            spliced.push_letter(c.to_ascii_lowercase());
+                        }
                     }
                 } else if c.is_alphabetic() {
                     // A letter with no fold is spliced
@@ -3057,13 +3125,51 @@ pub fn looks_sensitive(text: &str) -> bool {
                     // not credential-shaped under any
                     // reading and stand.
                     segment.push_unfolded();
-                } else {
-                    // Any other character is a segment
-                    // separator inside the key context.
+                    spliced.push_unfolded();
+                } else if !c.is_whitespace()
+                    && !matches!(
+                        c,
+                        '_' | '-'
+                            | '.'
+                            | '/'
+                            | '\\'
+                            | '('
+                            | ')'
+                            | '['
+                            | ']'
+                            | '{'
+                            | '}'
+                            | '<'
+                            | '>'
+                            | '"'
+                            | '\''
+                            | '`'
+                            | ','
+                            | ';'
+                    )
+                {
+                    // Symbol-class character: separator
+                    // in the plain segment, one-letter
+                    // splice in the spliced segment, so
+                    // symbol-leet spellings judge by
+                    // category (`pa$$word=`, `k\u{20ac}y=`)
+                    // without a finite symbol table.
                     context_credential |= segment_judges(&segment, &prev_segment, prev_has_letter);
                     prev_segment = segment.heads();
                     prev_has_letter = segment.has_letter_segment();
                     segment.clear();
+                    spliced.push_symbol();
+                } else {
+                    // Any other character is a segment
+                    // separator inside the key context.
+                    context_credential |= segment_judges(&segment, &prev_segment, prev_has_letter)
+                        || segment_judges(&spliced, &prev_spliced, prev_spliced_has_letter);
+                    prev_segment = segment.heads();
+                    prev_has_letter = segment.has_letter_segment();
+                    segment.clear();
+                    prev_spliced = spliced.heads();
+                    prev_spliced_has_letter = spliced.has_letter_segment();
+                    spliced.clear();
                 }
                 prev = Some(c);
             }
@@ -4032,6 +4138,53 @@ mod tests {
             // Unfolded and leet splices combined.
             "pass\u{1e87}0rd=v",
             "pass\u{1e87}w0rd=v",
+            // Fix-forward at head 92cf295, residual 1:
+            // a contiguous unfolded run replacing more
+            // than one letter, each letter its own
+            // wildcard position.
+            "pass\u{1e87}\u{1e87}rd=v",
+            "pass\u{1e87}\u{254}rd=v",
+            "secr\u{259}\u{1e6b}=v",
+            "k\u{1e87}\u{1e87}=v",
+            "p\u{1e87}\u{1e87}=v",
+            "fillerpass\u{1e87}\u{1e87}rdfiller=v",
+            "vaultpass\u{1e87}\u{1e87}rd=v",
+            "pass-\u{1e87}\u{1e87}rd=v",
+            "pass\u{1e87}\u{1e87}rds=v",
+            "pass\u{1e87}\u{1e87}rd: v",
+            // Residual 2: digit substitution outside
+            // the leet table and doubled leet digits.
+            "passw2rd=v",
+            "passw6rd=v",
+            "passw8rd=v",
+            "passw9rd=v",
+            "t2ken=v",
+            "s6cret=v",
+            "k2y=v",
+            "p2n=v",
+            "2tp=v",
+            "t00ken=v",
+            "s33cret=v",
+            "passw00rd=v",
+            "p4ssw2rd=v",
+            "pass\u{1e87}2rd=v",
+            "pass2\u{1e87}rd=v",
+            // Residual 3: symbol-leet splices judge by
+            // category inside the key segment.
+            "pa$$word=v",
+            "$ecret=v",
+            "$eed=v",
+            "p!n=v",
+            "log!n=v",
+            "passw!rd=v",
+            "t+ken=v",
+            "k\u{20ac}y=v",
+            "s\u{20ac}cret=v",
+            "passw#rd=v",
+            "s*cret=v",
+            "p|n=v",
+            "log|n=v",
+            "login=v",
             // Deliberate: keychain is credential
             // material, not an exact benign word.
             "keychain=v",
@@ -4132,6 +4285,10 @@ mod tests {
             "zip c0de=v",
             // Unextended escapes keep their ordinary
             // meaning.
+            // Benign symbol shapes stand.
+            "hello!=v",
+            "price$5=v",
+            "a+b=v",
             "hello%20world=v",
             "note%0aworld=v",
             "path\\040name=v",
