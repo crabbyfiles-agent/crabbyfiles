@@ -124,18 +124,7 @@ pub fn is_leap_year(y: i64) -> bool {
 }
 
 pub fn days_in_month(y: i64, m: u32) -> u32 {
-    match m {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if is_leap_year(y) {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 0,
-    }
+    foundation::time::days_in_month(y, m)
 }
 
 /// Weekday (0 = Sunday) of the first day of a month; the mini
