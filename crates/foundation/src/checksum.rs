@@ -286,12 +286,19 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// Append `v` little-endian, matching the identical shell
+/// host_deep/host_next/host_next2/host_next3 `put_u32`
+/// copies this replaces.
+pub fn put_u32(buf: &mut Vec<u8>, v: u32) {
+    buf.extend_from_slice(&v.to_le_bytes());
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         adler32, adler32_chunked, be_u16, be_u32, below_max1, below_with, compensated_add,
         compensated_add_finite, constant_time_eq, crc32, decompose_f64, der_len, der_wrap,
-        exp_neg_parts, le_u32, le_u64, lit_code, norm360, png_chunk, union_find, unit_f64,
+        exp_neg_parts, le_u32, le_u64, lit_code, norm360, png_chunk, put_u32, union_find, unit_f64,
         xorshift64_below, xorshift64_next, xorshift64star_next,
     };
 
@@ -588,5 +595,17 @@ mod tests {
         assert!(!constant_time_eq(b"diges", b"digest"));
         assert!(!constant_time_eq(b"", b"x"));
         assert!(!constant_time_eq(b"x", b""));
+    }
+
+    #[test]
+    fn put_u32_pins_shell_le_copies() {
+        let mut buf = vec![0xaa];
+        put_u32(&mut buf, 0);
+        put_u32(&mut buf, 0x0102_0304);
+        put_u32(&mut buf, u32::MAX);
+        assert_eq!(
+            buf,
+            vec![0xaa, 0, 0, 0, 0, 0x04, 0x03, 0x02, 0x01, 0xff, 0xff, 0xff, 0xff]
+        );
     }
 }
