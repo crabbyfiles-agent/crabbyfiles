@@ -1152,6 +1152,29 @@ fn contains_secret(text: &str) -> bool {
             }
         }
     }
+    // Joiner benign+value / pair forms
+    // (`secretary,data`, `magic;data`) judge in
+    // display/spaced via the separated judgement;
+    // the key-run scan above stops at the joiner,
+    // so the persist gate waved through what
+    // display redacts. Judge the candidate key
+    // before its value separator whole.
+    for token in decoded.split_whitespace() {
+        let Some(sep) = token.find([':', '=', '/']) else {
+            continue;
+        };
+        let (key, rest) = token.split_at(sep);
+        if key.contains([',', ';', '+', '|', '~', '#'])
+            && crabby_services::unitfiles::separated_credential_key(key)
+            && rest[1..]
+                .trim_start_matches(['/', '\\', ' ', '\t', '"', '\'', '='])
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+        {
+            return true;
+        }
+    }
     let mut cursor = 0usize;
     while let Some(rel) = lower[cursor..].find("digest ") {
         let pos = cursor + rel;
@@ -6949,6 +6972,94 @@ mod remy_1910_main_tests {
             format!("{}secretarydataé{}", "x".repeat(40), "x".repeat(40)),
         ])
         .collect();
+        // Prefixed heads below the mega boundary,
+        // joiner compounds, and accent/script/leet
+        // splices judge in contains and spaced too.
+        let mut judge_keys = judge_keys;
+        for prefix in ["xyz", "abcdefg", "abcdefghij", "xxxxxxx"] {
+            for head in [
+                "magic",
+                "login",
+                "reset",
+                "signed",
+                "presigned",
+                "signin",
+                "de",
+                "dex",
+                "magicx",
+                "loginx",
+                "ntlm",
+                "negotiate",
+                "parol",
+                "sshrsa",
+                "sshdss",
+                "sshed25519",
+                "2fa",
+                "trust",
+                "database",
+                "redis",
+                "connection",
+                "backup",
+                "recovery",
+                "www",
+                "proxy",
+                "bearer",
+                "digest",
+                "private",
+                "refresh",
+                "basic",
+                "user",
+            ] {
+                judge_keys.push(format!("{prefix}{head}"));
+            }
+        }
+        for joiner in [',', ';', '+', '|', '~', '#'] {
+            judge_keys.push(format!("secretary{joiner}data"));
+            judge_keys.push(format!("magic{joiner}data"));
+        }
+        for key in [
+            "loginæ",
+            "magicæ",
+            "loginÆ",
+            "magicÆ",
+            "loginœ",
+            "magicœ",
+            "loginŋ",
+            "sæcretarydata",
+            "LOGINÉ",
+            "MAGICÉ",
+            "TOKENÉ",
+            "t\u{043e}kenx",
+            "magic\u{0445}",
+            "login\u{0435}",
+            "token\u{200b}x",
+            "secretary\u{200b}data",
+            "secretary\u{00ad}data",
+            "secretarydata\u{fe0f}",
+            "\u{ff54}\u{ff4f}\u{ff4b}\u{ff45}\u{ff4e}\u{ff11}x",
+            "t0kenx",
+            "p4ssword",
+            "s3cretx",
+            "l0ginx",
+            "m4gicx",
+            "4uthx",
+            "s33dx",
+            "s3cretarydata",
+            "app.redis.url",
+            "redisdata",
+            "xyzredisdata",
+            "xyzmonkey",
+            "xyzauthor",
+            "xyzkeyboard",
+            "xyzsecretary",
+        ] {
+            judge_keys.push(key.to_string());
+        }
+        judge_keys.push(format!("{}redis", "x".repeat(60)));
+        judge_keys.push(format!("{}2fa", "x".repeat(60)));
+        judge_keys.push(format!("{}2fa", "x".repeat(61)));
+        judge_keys.push(format!("{}sshed25519", "x".repeat(54)));
+        judge_keys.push(format!("{}sshed25519", "x".repeat(8)));
         for key in &judge_keys {
             let contains_input = format!("{key}:hunter2secret");
             assert!(
@@ -6964,6 +7075,9 @@ mod remy_1910_main_tests {
             "author.example.com/guide",
             "secretary:banana",
             "monkey:banana",
+            "xyzdemo:banana",
+            "guide:banana",
+            "shipping:8080",
         ] {
             assert!(!contains_secret(input), "benign contains {input:?}");
         }

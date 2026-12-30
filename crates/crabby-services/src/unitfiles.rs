@@ -611,6 +611,11 @@ const SEGMENT_CREDENTIAL_WORDS: &[&str] = &[
     "authentication",
     "authenticate",
     "oauth",
+    "bearer",
+    "basic",
+    "private",
+    "refresh",
+    "user",
     "ntlm",
     "negotiate",
     "sshrsa",
@@ -650,53 +655,271 @@ const SEGMENT_CREDENTIAL_WORDS: &[&str] = &[
 /// disagree on an accented key.
 pub fn fold_key_accents(s: &str) -> String {
     s.chars()
-        .filter_map(|c| match c {
-            // Combining diacritical marks: the base
-            // letter already emitted carries the word.
-            '\u{0300}'..='\u{036f}' => None,
-            '\u{ff21}'..='\u{ff3a}' => char::from_u32(c as u32 - 0xff21 + 0x41),
-            '\u{ff41}'..='\u{ff5a}' => char::from_u32(c as u32 - 0xff41 + 0x61),
-            'à'..='å' | 'À'..='Å' | 'ā' | 'ă' | 'ą' | 'Ā' | 'Ă' | 'Ą' => Some('a'),
-            'ç' | 'Ç' | 'ć' | 'ĉ' | 'ċ' | 'č' | 'Ć' | 'Ĉ' | 'Ċ' | 'Č' => Some('c'),
-            'ď' | 'đ' | 'Ď' | 'Đ' | 'ð' | 'Ð' => Some('d'),
-            'è'..='ë' | 'È'..='Ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' | 'Ē' | 'Ĕ' | 'Ė' | 'Ę' | 'Ě' => {
-                Some('e')
-            }
-            'ĝ' | 'ğ' | 'ġ' | 'ģ' | 'Ĝ' | 'Ğ' | 'Ġ' | 'Ģ' => Some('g'),
-            'ĥ' | 'ħ' | 'Ĥ' | 'Ħ' => Some('h'),
-            'ì'..='ï' | 'Ì'..='Ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' | 'İ' | 'Ĩ' | 'Ī' | 'Ĭ' | 'Į' => {
-                Some('i')
-            }
-            'ĵ' | 'Ĵ' => Some('j'),
-            'ķ' | 'Ķ' => Some('k'),
-            'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' | 'Ĺ' | 'Ļ' | 'Ľ' | 'Ŀ' | 'Ł' => Some('l'),
-            'ñ' | 'Ñ' | 'ń' | 'ņ' | 'ň' | 'ŉ' | 'Ń' | 'Ņ' | 'Ň' => Some('n'),
-            'ò'..='ö' | 'ø' | 'Ò'..='Ö' | 'Ø' | 'ō' | 'ŏ' | 'ő' | 'Ō' | 'Ŏ' | 'Ő' => {
-                Some('o')
-            }
-            'ŕ' | 'ŗ' | 'ř' | 'Ŕ' | 'Ŗ' | 'Ř' => Some('r'),
-            'ś' | 'ŝ' | 'ş' | 'š' | 'ș' | 'Ś' | 'Ŝ' | 'Ş' | 'Š' | 'Ș' | 'ß' => Some('s'),
-            'ţ' | 'ť' | 'ŧ' | 'ț' | 'Ţ' | 'Ť' | 'Ŧ' | 'Ț' => Some('t'),
-            'ù'..='ü'
-            | 'Ù'..='Ü'
-            | 'ũ'
-            | 'ū'
-            | 'ŭ'
-            | 'ů'
-            | 'ű'
-            | 'ų'
-            | 'Ũ'
-            | 'Ū'
-            | 'Ŭ'
-            | 'Ů'
-            | 'Ű'
-            | 'Ų' => Some('u'),
-            'ý' | 'ÿ' | 'Ý' | 'ŷ' | 'Ŷ' | 'Ÿ' => Some('y'),
-            'ź' | 'ż' | 'ž' | 'Ź' | 'Ż' | 'Ž' => Some('z'),
-            'þ' | 'Þ' => Some('p'),
-            c => Some(c),
+        .filter_map(|c| {
+            let base = match c {
+                // Combining marks and format splices: the
+                // base letters already emitted carry the
+                // word, so a zero-width / soft-hyphen /
+                // variation-selector splice cannot split
+                // a credential compound in any sink.
+                '\u{0300}'..='\u{036f}'
+                | '\u{00ad}'
+                | '\u{061c}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{206f}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{feff}'
+                | '\u{e0100}'..='\u{e01ef}' => return None,
+                '\u{ff21}'..='\u{ff3a}' => char::from_u32(c as u32 - 0xff21 + 0x41),
+                '\u{ff41}'..='\u{ff5a}' => char::from_u32(c as u32 - 0xff41 + 0x61),
+                '\u{ff10}'..='\u{ff19}' => char::from_u32(c as u32 - 0xff10 + 0x30),
+                '\u{ff3f}' => Some('_'),
+                '\u{ff0e}' => Some('.'),
+                '\u{ff0d}' => Some('-'),
+                'à'..='å' | 'À'..='Å' | 'ā' | 'ă' | 'ą' | 'Ā' | 'Ă' | 'Ą' | 'ɑ' | 'α' | 'а' => {
+                    Some('a')
+                }
+                'ç' | 'Ç' | 'ć' | 'ĉ' | 'ċ' | 'č' | 'Ć' | 'Ĉ' | 'Ċ' | 'Č' | 'с' => {
+                    Some('c')
+                }
+                'ď' | 'đ' | 'Ď' | 'Đ' | 'ð' | 'Ð' => Some('d'),
+                'è'..='ë'
+                | 'È'..='Ë'
+                | 'ē'
+                | 'ĕ'
+                | 'ė'
+                | 'ę'
+                | 'ě'
+                | 'Ē'
+                | 'Ĕ'
+                | 'Ė'
+                | 'Ę'
+                | 'Ě'
+                | 'æ'
+                | 'Æ'
+                | 'œ'
+                | 'Œ'
+                | 'ə'
+                | 'ε'
+                | 'е' => Some('e'),
+                'ĝ' | 'ğ' | 'ġ' | 'ģ' | 'Ĝ' | 'Ğ' | 'Ġ' | 'Ģ' => Some('g'),
+                'ĥ' | 'ħ' | 'Ĥ' | 'Ħ' | 'һ' => Some('h'),
+                'ì'..='ï'
+                | 'Ì'..='Ï'
+                | 'ĩ'
+                | 'ī'
+                | 'ĭ'
+                | 'į'
+                | 'ı'
+                | 'İ'
+                | 'Ĩ'
+                | 'Ī'
+                | 'Ĭ'
+                | 'Į'
+                | 'ɪ'
+                | 'ι'
+                | 'і'
+                | 'ї' => Some('i'),
+                'ĵ' | 'Ĵ' | 'ј' => Some('j'),
+                'ķ' | 'Ķ' | 'к' => Some('k'),
+                'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' | 'Ĺ' | 'Ļ' | 'Ľ' | 'Ŀ' | 'Ł' => Some('l'),
+                'ñ' | 'Ñ' | 'ń' | 'ņ' | 'ň' | 'ŉ' | 'Ń' | 'Ņ' | 'Ň' | 'ŋ' | 'Ŋ' => {
+                    Some('n')
+                }
+                'ò'..='ö'
+                | 'ø'
+                | 'Ò'..='Ö'
+                | 'Ø'
+                | 'ō'
+                | 'ŏ'
+                | 'ő'
+                | 'Ō'
+                | 'Ŏ'
+                | 'Ő'
+                | 'ο'
+                | 'о' => Some('o'),
+                'ŕ' | 'ŗ' | 'ř' | 'Ŕ' | 'Ŗ' | 'Ř' | 'р' => Some('r'),
+                'ś' | 'ŝ' | 'ş' | 'š' | 'ș' | 'Ś' | 'Ŝ' | 'Ş' | 'Š' | 'Ș' | 'ß' | 'ѕ' => {
+                    Some('s')
+                }
+                'ţ' | 'ť' | 'ŧ' | 'ț' | 'Ţ' | 'Ť' | 'Ŧ' | 'Ț' | 'τ' | 'т' => Some('t'),
+                'ù'..='ü'
+                | 'Ù'..='Ü'
+                | 'ũ'
+                | 'ū'
+                | 'ŭ'
+                | 'ů'
+                | 'ű'
+                | 'ų'
+                | 'Ũ'
+                | 'Ū'
+                | 'Ŭ'
+                | 'Ů'
+                | 'Ű'
+                | 'Ų'
+                | 'ʊ'
+                | 'υ' => Some('u'),
+                'ý' | 'ÿ' | 'Ý' | 'ŷ' | 'Ŷ' | 'Ÿ' | 'у' => Some('y'),
+                'ź' | 'ż' | 'ž' | 'Ź' | 'Ż' | 'Ž' => Some('z'),
+                'þ' | 'Þ' | 'ρ' => Some('p'),
+                'х' | 'χ' => Some('x'),
+                c => Some(c),
+            };
+            // Preserve case: folding `É` to lowercase
+            // `e` inside `LOGINÉ` made the acronym camel
+            // split cut it to `LOGI`/`Ne` and display
+            // leaked while contains judged.
+            base.map(|b| {
+                if c.is_uppercase() {
+                    b.to_ascii_uppercase()
+                } else {
+                    b
+                }
+            })
         })
         .collect()
+}
+
+/// Leet/digit-substitution spellings judge as their
+/// base form (`t0kenx`, `p4ssword`, `s33dx`,
+/// `s3cretarydata`), like inserted-digit splices.
+/// `1` is ambiguous (`1ogin` / `s1gn`), so both
+/// readings are returned; digits with no letter
+/// reading (`2`, `6`, `9`) keep their spelling, so
+/// the digit-separator boundary (`token2fast`) and
+/// digit-containing heads (`2fa`, `sshed25519`)
+/// are untouched.
+fn leet_variants(s: &str) -> Vec<String> {
+    if !s.bytes().any(|b| {
+        matches!(
+            b,
+            b'0' | b'1' | b'3' | b'4' | b'5' | b'7' | b'8' | b'@' | b'$'
+        )
+    }) {
+        return Vec::new();
+    }
+    let fold = |one: char| -> String {
+        s.chars()
+            .map(|c| match c {
+                '0' => 'o',
+                '1' => one,
+                '3' => 'e',
+                '4' | '@' => 'a',
+                '5' | '$' => 's',
+                '7' => 't',
+                '8' => 'b',
+                c => c,
+            })
+            .collect()
+    };
+    let mut out = vec![fold('i')];
+    let alt = fold('l');
+    if alt != out[0] {
+        out.push(alt);
+    }
+    out.retain(|v| v != s);
+    out
+}
+
+/// A credential/pair/foundation head carrying any
+/// prefix judges at any prefix length (`xyzmagic`,
+/// `abcdefglogin`, `x`x7+`ntlm`, `xyzredis`,
+/// `xyzprivate`), not only past the mega/filler
+/// boundary: the mega any-offset scan derived the
+/// head vocabulary, but arming it only at length
+/// >=64 or an 8-char filler run let a shorter or
+/// varied prefix shield the same head in every
+/// sink. Benign-covered offsets (`key` in
+/// `monkey`, `auth` in `author`, `secret` in
+/// `secretary`, `de` in `demo`) stand, and a head
+/// buried inside an ordinary longer word
+/// (`api` in `capital`, `pin` in `shipping`)
+/// stands: the head must end the segment, carry
+/// a value/qualifier tail, or carry a short
+/// generative tail like its bare twin (`magicx`).
+fn prefixed_credential_head(seg: &str) -> bool {
+    let seg_owned: String;
+    let seg: &str = if seg.bytes().any(|b| b.is_ascii_uppercase()) {
+        seg_owned = seg.to_ascii_lowercase();
+        &seg_owned
+    } else {
+        seg
+    };
+    if !seg.chars().all(|c| c.is_ascii_alphabetic()) {
+        return false;
+    }
+    // Covered offsets only when a benign word is
+    // present at all: allocating and scanning the
+    // benign table per mega-segment judgement was
+    // the audit-cap path's quadratic trap.
+    let mut covered: Vec<bool> = Vec::new();
+    for word in BENIGN_COMPOUND_WORDS
+        .iter()
+        .chain(["demo", "placeholder", "placeholde", "shipping", "shippin"].iter())
+    {
+        if seg.contains(word) {
+            if covered.is_empty() {
+                covered = vec![false; seg.len()];
+            }
+            for (start, _) in seg.match_indices(word) {
+                covered[start..start + word.len()].fill(true);
+            }
+        }
+    }
+    let is_covered = |start: usize| covered.get(start).copied().unwrap_or(false);
+    // Mega-segments: only a head near the end can
+    // carry a suffix/qualifier tail; the separated
+    // mega judgement covers any-offset heads, and
+    // scanning every offset of a hostile 5000-char
+    // audit field per judgement is quadratic in
+    // practice across the repair paths.
+    let first_start = if seg.len() > 64 {
+        seg.len().saturating_sub(40)
+    } else {
+        1
+    };
+    for start in first_start..seg.len() {
+        if is_covered(start) {
+            continue;
+        }
+        let rest = &seg[start..];
+        for head in SEGMENT_CREDENTIAL_WORDS
+            .iter()
+            .copied()
+            .chain(PAIR_COMPOUNDS.iter().map(|(head, _)| *head))
+            .filter(|h| h.as_bytes()[0] == rest.as_bytes()[0])
+        {
+            let Some(tail) = rest.strip_prefix(head) else {
+                continue;
+            };
+            if tail.is_empty() {
+                // Two-letter pair head `de` needs a
+                // consonant-final namespace prefix
+                // (`xyzde` judges; ordinary de-ending
+                // words `guide`/`include`/`outside`
+                // stand).
+                if head.len() >= 3
+                    || (start >= 3
+                        && !matches!(seg.as_bytes()[start - 1], b'a' | b'e' | b'i' | b'o' | b'u'))
+                {
+                    return true;
+                }
+                continue;
+            }
+            if VALUE_QUALIFIER_WORDS.iter().any(|t| tail.starts_with(t))
+                || PAIR_COMPOUNDS
+                    .iter()
+                    .any(|(h, t)| *h == head && tail.starts_with(t))
+                || (head.len() >= 4 && tail.len() <= 2)
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Generative credential judgement for an assignment key,
@@ -717,6 +940,13 @@ pub fn fold_key_accents(s: &str) -> String {
 /// fusion repair and `contains_secret`, so the gates
 /// cannot wave through what display redacts.
 pub fn segment_credential_key(k: &str) -> bool {
+    segment_credential_key_inner(k)
+        || leet_variants(k)
+            .iter()
+            .any(|v| segment_credential_key_inner(v))
+}
+
+fn segment_credential_key_inner(k: &str) -> bool {
     const SUFFIXES: &[&str] = &[
         "password",
         "passphrase",
@@ -873,6 +1103,9 @@ pub fn segment_credential_key(k: &str) -> bool {
         if BENIGN.contains(&seg) {
             return false;
         }
+        if prefixed_credential_head(seg) {
+            return true;
+        }
         bases(seg).iter().any(|base| {
             SEGMENT_CREDENTIAL_WORDS.contains(&base.as_str())
                 || SUFFIXES
@@ -1003,6 +1236,13 @@ fn digit_splice_is_glue(seg: &str) -> bool {
 /// config key, not a host, and judges, literal and
 /// percent-encoded dot alike.
 pub fn separated_credential_key(k: &str) -> bool {
+    separated_credential_key_inner(k)
+        || leet_variants(k)
+            .iter()
+            .any(|v| separated_credential_key_inner(v))
+}
+
+fn separated_credential_key_inner(k: &str) -> bool {
     let dec = decode_percent_rounds(k, 2);
     // Accented spellings judge as their folded form
     // (`loginé` as `logine`, middle-padded
@@ -1050,6 +1290,18 @@ pub fn separated_credential_key(k: &str) -> bool {
     // Numbered/plural base (`seeds2` -> `seed`,
     // `phrases` -> `phrase`, `hashes` -> `hash`).
     let base_of = |seg: &str| -> String {
+        // An exact unit word keeps its spelling: the
+        // plural trim rewrote pair head `redis` to
+        // `redi`, so `app.redis.url` / `redisdata`
+        // leaked while `redis_url` judged.
+        if SEGMENT_CREDENTIAL_WORDS.contains(&seg)
+            || VALUE_QUALIFIER_WORDS.contains(&seg)
+            || PAIR_COMPOUNDS
+                .iter()
+                .any(|(head, tail)| *head == seg || *tail == seg)
+        {
+            return seg.to_string();
+        }
         let mut cur = seg
             .trim_end_matches(|c: char| c.is_ascii_digit())
             .to_string();
@@ -1196,6 +1448,22 @@ pub fn separated_credential_key(k: &str) -> bool {
             }
             false
         };
+        // Prefixed heads judge below the mega
+        // boundary too, on the digit-free spelling
+        // and on digit-containing heads in the
+        // original (`xyz2fa`, `x`x8+`sshed25519`).
+        if (seg.len() < 64
+            && orig.len() < 64
+            && !has_filler_run(seg)
+            && !has_filler_run(orig)
+            && prefixed_credential_head(seg))
+            || SEGMENT_CREDENTIAL_WORDS
+                .iter()
+                .filter(|h| h.bytes().any(|b| b.is_ascii_digit()))
+                .any(|h| orig.match_indices(h).any(|(start, _)| start > 0))
+        {
+            return 2;
+        }
         if seg.len() >= 64 || orig.len() >= 64 || has_filler_run(seg) || has_filler_run(orig) {
             const BENIGN_HEADS: &[&str] = BENIGN_COMPOUND_WORDS;
             const VALUE_TAILS: &[&str] = VALUE_QUALIFIER_WORDS;
@@ -1223,7 +1491,7 @@ pub fn separated_credential_key(k: &str) -> bool {
             // wherever filler pads them and whatever
             // benign word starts the label, unless the
             // match sits inside a benign occurrence.
-            if orig.len() > 64 {
+            if orig.bytes().any(|b| b.is_ascii_digit()) {
                 let mut benign_covered_orig = vec![false; orig.len()];
                 for h in BENIGN_HEADS {
                     for (start, _) in orig.match_indices(h) {
@@ -1369,7 +1637,7 @@ pub fn separated_credential_key(k: &str) -> bool {
             // judgement expires at an arbitrary length.
             if !whole_is_unit
                 && !right.is_empty()
-                && !(left == "de" && right == "mo")
+                && !(left.ends_with("de") && right == "mo")
                 && right.chars().all(|c| c.is_ascii_alphabetic())
                 && !segment_credential_key(&right)
             {
@@ -8517,6 +8785,105 @@ mod remy_1910_unitfiles_tests {
             let exec = format!("/bin/app {key}:hunter2secret");
             let out = redact_exec(&exec);
             assert!(!out.contains("hunter2secret"), "{exec} -> {out}");
+        }
+        // Prefixed heads below the mega boundary,
+        // joiner compounds, and accent/script/leet
+        // splices judge in display colon, assignment,
+        // and slash forms too.
+        let mut display_keys: Vec<String> = Vec::new();
+        for prefix in ["xyz", "abcdefg", "abcdefghij", "xxxxxxx"] {
+            for head in [
+                "magic",
+                "login",
+                "reset",
+                "signed",
+                "presigned",
+                "signin",
+                "de",
+                "dex",
+                "magicx",
+                "loginx",
+                "ntlm",
+                "negotiate",
+                "parol",
+                "sshrsa",
+                "sshdss",
+                "sshed25519",
+                "2fa",
+                "trust",
+                "database",
+                "redis",
+                "connection",
+                "backup",
+                "recovery",
+                "www",
+                "proxy",
+                "bearer",
+                "digest",
+                "private",
+                "refresh",
+                "basic",
+                "user",
+            ] {
+                display_keys.push(format!("{prefix}{head}"));
+            }
+        }
+        for joiner in [',', ';', '+', '|', '~', '#'] {
+            display_keys.push(format!("secretary{joiner}data"));
+            display_keys.push(format!("magic{joiner}data"));
+        }
+        for key in [
+            "loginæ",
+            "magicæ",
+            "loginÆ",
+            "magicÆ",
+            "loginœ",
+            "magicœ",
+            "loginŋ",
+            "sæcretarydata",
+            "LOGINÉ",
+            "MAGICÉ",
+            "TOKENÉ",
+            "t\u{043e}kenx",
+            "magic\u{0445}",
+            "login\u{0435}",
+            "token\u{200b}x",
+            "secretary\u{200b}data",
+            "secretary\u{00ad}data",
+            "secretarydata\u{fe0f}",
+            "\u{ff54}\u{ff4f}\u{ff4b}\u{ff45}\u{ff4e}\u{ff11}x",
+            "t0kenx",
+            "p4ssword",
+            "s3cretx",
+            "l0ginx",
+            "m4gicx",
+            "4uthx",
+            "s33dx",
+            "s3cretarydata",
+            "app.redis.url",
+            "redisdata",
+            "xyzredisdata",
+            "xyzmonkey",
+            "xyzauthor",
+            "xyzkeyboard",
+            "xyzsecretary",
+        ] {
+            display_keys.push(key.to_string());
+        }
+        display_keys.push(format!("{}redis", "x".repeat(60)));
+        display_keys.push(format!("{}2fa", "x".repeat(60)));
+        display_keys.push(format!("{}2fa", "x".repeat(61)));
+        display_keys.push(format!("{}sshed25519", "x".repeat(54)));
+        display_keys.push(format!("{}sshed25519", "x".repeat(8)));
+        for key in &display_keys {
+            for exec in [
+                format!("/bin/app {key}:hunter2secret"),
+                format!("/bin/app {key}=hunter2secret"),
+                format!("/bin/app {key}/hunter2secret"),
+            ] {
+                let out = redact_exec(&exec);
+                assert!(!out.contains("hunter2secret"), "{exec} -> {out}");
+            }
         }
         // Padded benign words and benign hosts stand.
         for (exec, keep) in [
