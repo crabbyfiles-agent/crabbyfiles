@@ -748,6 +748,9 @@ fn redact_secrets_prefix(text: &str, max_chars: usize) -> (String, bool) {
         window_chars += 1;
         window.push(c);
     }
+    // Whitespace-class splice inside a credential
+    // key must not split it at tokenisation.
+    let window = crabby_services::unitfiles::normalize_credential_whitespace_splices(&window);
     // Bare Digest scheme values: every occurrence, any case.
     let mut staged = String::with_capacity(window.len());
     {
@@ -1078,6 +1081,29 @@ fn contains_secret(text: &str) -> bool {
     let decoded = crabby_services::unitfiles::fold_key_accents(
         &crabby_services::unitfiles::decode_percent_rounds(&lower, 2),
     );
+    // Whitespace-class splice inside a key
+    // (`log\u{a0}inx:hunter`) is substitution
+    // material, not a token boundary, in this
+    // gate exactly as in display/spaced.
+    let decoded: String = {
+        let chars: Vec<char> = decoded.chars().collect();
+        chars
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| {
+                if c.is_whitespace()
+                    && !c.is_ascii()
+                    && i > 0
+                    && chars[i - 1].is_ascii_alphanumeric()
+                    && chars.get(i + 1).is_some_and(|n| n.is_ascii_alphanumeric())
+                {
+                    '\u{00a6}'
+                } else {
+                    c
+                }
+            })
+            .collect()
+    };
     // Bare short-key shapes the identity early-return above
     // must not wave through and the foundation may judge as
     // identity/path (`backupcode:hunter2`, `pass:hunter2`,
@@ -1187,6 +1213,27 @@ fn contains_secret(text: &str) -> bool {
                 .next()
                 .is_some_and(|c| c.is_ascii_alphanumeric())
         {
+            return true;
+        }
+    }
+    // Spaced credential key the shared judgements
+    // call credential (`log\u{a0}inx hunter`,
+    // `p2sswordx hunter`, `xyzwireguardx hunter`)
+    // is secret-shaped exactly as the spaced sink
+    // redacts it; a benign spaced word stands.
+    {
+        let toks: Vec<&str> = decoded.split_whitespace().collect();
+        if toks.windows(2).any(|pair| {
+            let key = pair[0].trim_start_matches('-').trim_end_matches([':', '=']);
+            !matches!(key, "authorization" | "bearer" | "basic" | "digest")
+                && (crabby_services::unitfiles::glued_secret_key(key)
+                    || crabby_services::unitfiles::segment_credential_key(key)
+                    || crabby_services::unitfiles::separated_credential_key(key))
+                && pair[1]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric())
+        }) {
             return true;
         }
     }
@@ -7391,6 +7438,62 @@ mod remy_1910_main_tests {
                 "capped {key:?} -> {capped}"
             );
         }
+        // Internal hard-separator / whitespace-class
+        // splices, digit-as-unlisted-letter forms,
+        // and unknown/named foundation heads judge
+        // in contains, spaced, and capped forms
+        // exactly as in display.
+        for key in [
+            "log'inx",
+            "log\"inx",
+            "log<inx",
+            "p'sswordx",
+            "log\u{a0}inx",
+            "log\u{2028}inx",
+            "log\u{3000}inx",
+            "p\u{a0}sswordx",
+            "p2sswordx",
+            "t2kenx",
+            "log2nx",
+            "xyzwireguardx",
+            "xyzunknownx",
+            "wireguardx",
+            "agex",
+            "tlsx",
+            "sec\u{a0}retarydata",
+            "secretary\u{a0}data",
+        ] {
+            for input in [
+                format!("{key}:hunter2secret"),
+                format!("{key}=hunter2secret"),
+                format!("{key}/hunter2secret"),
+                format!("{key} hunter2secret"),
+            ] {
+                assert!(contains_secret(&input), "contains {input:?}");
+                let out = redact_secrets(&input);
+                assert!(!out.contains("hunter2secret"), "{input:?} -> {out}");
+            }
+            let capped = clean_stored(&format!("{key}:hunter2secret"), 512);
+            assert!(
+                !capped.contains("hunter2secret"),
+                "capped {key:?} -> {capped}"
+            );
+        }
+        for word in [
+            "sec\u{a0}retary",
+            "linux",
+            "firefox",
+            "matrix",
+            "unix",
+            "sopsx",
+        ] {
+            assert!(
+                !contains_secret(&format!("{word}:banana")),
+                "benign contains {word:?}"
+            );
+            let out = redact_secrets(&format!("{word} banana"));
+            assert!(out.contains("banana"), "benign spaced {word:?} -> {out}");
+        }
         for word in [
             "macintosh",
             "tagline",
@@ -7473,6 +7576,9 @@ mod remy_1910_main_tests {
             format!("login{}", "2".repeat(1000)),
             format!("login{}", "6".repeat(1000)),
             format!("login{}", "9".repeat(1000)),
+            format!("login{}", "1|".repeat(2000)),
+            format!("login{}", "|!".repeat(2000)),
+            format!("login{}", "12".repeat(2000)),
         ] {
             let spaced = format!("{key} hunter2secret");
             assert!(
