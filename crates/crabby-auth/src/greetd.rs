@@ -1035,7 +1035,7 @@ const SECRET_WORDS: &[&str] = &[
 const IDENTITY_WORDS: &[&str] = &[
     "username", "userid", "user", "account", "name", "email", "mail", "identity", "identifier",
     "handle", "login", "logon", "signin", "surname", "nickname", "alias", "customer", "member",
-    "address",
+    "address", "location",
     "guest", "root", "client", "employee", "operator", "admin", "administrator", "id",
     // Identity words in other languages (Latin script,
     // skeleton-folded spellings).
@@ -1053,10 +1053,12 @@ const BENIGN_WORDS: &[&str] = &[
     // cannot solicit a credential or sensitive answer, so
     // they positively stand as visible prompts. Nouns naming
     // a credential-bearing or personal answer never belong
-    // here: `card`/`phone` judge secret and `address` judges
-    // identity (visible only bound to the session username).
+    // here: `card`/`phone` judge secret and `address`/
+    // `location` judge identity (visible only bound to the
+    // session username). `region`/`host`/`server`/`device`/
+    // `network`/`domain` stand as login-context choices.
     "welcome", "session", "domain", "realm", "host", "server", "language", "keyboard", "layout",
-    "desktop", "display", "device", "computer", "system", "network", "location", "region",
+    "desktop", "display", "device", "computer", "system", "network", "region",
     "screen", "type", "method", "mode", "option", "attempt",
 ];
 
@@ -1361,6 +1363,40 @@ fn leet_variants(skeleton: &str) -> Vec<String> {
     variants
 }
 
+/// Weight of one mask/blank glyph: a dot-, underscore-, or
+/// dash-class mark in any spelling that structural
+/// punctuation admits — ASCII, the dash block, dot leaders
+/// and ellipsis (weighted by the dots they spell: one-dot
+/// leader 1, two-dot leader 2, ellipsis 3), hyphenation
+/// point, CJK full stop and ditto mark, wavy dash, and the
+/// small/fullwidth/halfwidth forms of full stop, hyphen,
+/// and low line. A standalone soft hyphen is a dash spelling
+/// here (between letters it splices instead; see
+/// [`prompt_words`]). Dot/dash glyphs outside structural
+/// punctuation (bullets, middle dots, double low line,
+/// small em dash, vertical/diagonal ellipses, overlines,
+/// two-/three-em dashes, ...) never reach this judgement:
+/// they are unknown content outright, the stricter verdict.
+fn mask_glyph_weight(c: char) -> Option<usize> {
+    Some(match c {
+        '.' | '_' | '-' | '\u{00ad}' => 1,
+        // Hyphen, non-breaking hyphen, figure dash, en dash,
+        // em dash, horizontal bar.
+        '\u{2010}'..='\u{2015}' => 1,
+        '\u{2024}' | '\u{2027}' => 1,
+        '\u{2025}' => 2,
+        '\u{2026}' => 3,
+        // Ideographic full stop, ditto mark, wavy dash.
+        '\u{3002}' | '\u{3003}' | '\u{3030}' => 1,
+        // Small full stop, small hyphen-minus.
+        '\u{fe52}' | '\u{fe63}' => 1,
+        // Fullwidth hyphen-minus, fullwidth full stop,
+        // fullwidth low line, halfwidth ideographic full stop.
+        '\u{ff0d}' | '\u{ff0e}' | '\u{ff3f}' | '\u{ff61}' => 1,
+        _ => return None,
+    })
+}
+
 /// Split prompt text into words, accounting for every
 /// character. Whitespace and structural punctuation
 /// (sentence marks, quotes, brackets, dashes, slashes)
@@ -1374,12 +1410,25 @@ fn leet_variants(skeleton: &str) -> Vec<String> {
 /// unassigned codepoints — is semantic content this
 /// classifier cannot read, so it marks the prompt unknown
 /// (refusing both answer kinds) instead of vanishing
-/// behind a benign word (`Welcome <key emoji>:`). The
-/// second return value is that unknown-content flag.
+/// behind a benign word (`Welcome <key emoji>:`). Mask/
+/// blank content is judged by category, not glyph shape:
+/// dot/underscore/dash-class glyphs (see
+/// [`mask_glyph_weight`]) accumulate across one punctuation
+/// cluster — spaced, mixed, or interspersed with other
+/// structural marks — until the next word character, and a
+/// cluster weighing more than a single structural mark is
+/// unknown (`Welcome ..:`, `Welcome - -:`, `Welcome .-_:`,
+/// `Welcome <ellipsis>:` all refuse), while a single mark
+/// stays structural (`Welcome. Session:`, a hyphenated
+/// benign word, `6-8 characters`). The second return value
+/// is that unknown-content flag.
 fn prompt_words(lower: &str) -> (Vec<PromptWord>, bool) {
     let chars: Vec<char> = lower.to_lowercase().chars().collect();
     let mut words = Vec::new();
     let mut unknown_content = false;
+    // Mask/blank weight accumulated in the current
+    // punctuation cluster; reset by the next word character.
+    let mut mask_cluster_weight = 0usize;
     let mut original = String::new();
     let mut skeleton = String::new();
     let flush = |original: &mut String, skeleton: &mut String, words: &mut Vec<PromptWord>| {
@@ -1508,32 +1557,30 @@ fn prompt_words(lower: &str) -> (Vec<PromptWord>, bool) {
                 | 0xe0020..=0xe007f
                 | 0xe0100..=0xe01ef
         );
-        // A run of dots/underscores/dashes, spaced or not, is
-        // a blank or mask glyph (`Welcome ____:`), not
-        // structural punctuation. Bounded lookahead: stop at
-        // the third glyph or the first mismatch.
-        let mask_run = matches!(c, '.' | '_' | '-') && {
-            let mut count = 0;
-            let mut j = i;
-            while j < chars.len() && count < 3 {
-                if chars[j] == c {
-                    count += 1;
-                    j += 1;
-                } else if chars[j].is_whitespace() && chars.get(j + 1) == Some(&c) {
-                    j += 1;
-                } else {
-                    break;
-                }
-            }
-            count == 3
-        };
+        // A soft hyphen between letters splices the word it
+        // hyphenates; standing alone it is a dash spelling
+        // and joins the mask cluster below.
+        let soft_hyphen_splice = c == '\u{00ad}' && !original.is_empty() && next_alnum;
         if c.is_alphanumeric() || foldable {
+            mask_cluster_weight = 0;
             original.push(fold_original_char(c));
             fold_skeleton_char(c, &mut skeleton);
-        } else if mask_run {
-            unknown_content = true;
+        } else if soft_hyphen_splice {
+            // Dropped without splitting, like a splice mark.
+        } else if let Some(weight) = mask_glyph_weight(c) {
+            // One structural mark stands; a cluster weighing
+            // more — short, spaced, mixed, or a multi-dot
+            // glyph in any spelling — is blank/mask content.
+            // Whitespace and other structural marks between
+            // mask glyphs do not reset the cluster; only the
+            // next word character does.
+            mask_cluster_weight += weight;
+            if mask_cluster_weight > 1 {
+                unknown_content = true;
+            }
             flush(&mut original, &mut skeleton, &mut words);
         } else if let Some(letter) = symbol_leet.filter(|_| next_alnum) {
+            mask_cluster_weight = 0;
             original.push(c);
             skeleton.push(letter);
         } else if separator {
@@ -3727,8 +3774,115 @@ mod auth_depth_tests {
                 "info must pass: {prompt}"
             );
         }
+        // Mask/blank content spelled with separator-class
+        // glyphs judges by category: any dot/underscore/dash
+        // cluster past a single structural mark — short,
+        // spaced, mixed, interspersed with other structural
+        // marks, or a multi-dot glyph — refuses both answer
+        // kinds behind a benign (or secret) word; info stays
+        // open. Compatibility/small/fullwidth spellings of
+        // the same blank judge the same as their ASCII twins.
+        for prompt in [
+            "Welcome \u{2026}:",
+            "Welcome \u{2025}:",
+            "Welcome \u{2024}\u{2024}\u{2024}:",
+            "Welcome \u{2024}\u{2024}:",
+            "Welcome \u{ff3f}\u{ff3f}\u{ff3f}\u{ff3f}:",
+            "Welcome \u{ff0e}\u{ff0e}\u{ff0e}:",
+            "Welcome \u{ff0d}\u{ff0d}\u{ff0d}:",
+            "Welcome \u{fe63}\u{fe63}\u{fe63}:",
+            "Welcome \u{2010}\u{2010}:",
+            "Welcome \u{2011}\u{2011}:",
+            "Welcome \u{2012}\u{2012}:",
+            "Welcome \u{2013}\u{2013}:",
+            "Welcome \u{2014}\u{2014}:",
+            "Welcome \u{2015}\u{2015}:",
+            "Welcome \u{3030}\u{3030}\u{3030}:",
+            "Welcome \u{3002}\u{3002}\u{3002}:",
+            "Welcome \u{fe52}\u{fe52}\u{fe52}:",
+            "Welcome ..:",
+            "Welcome __:",
+            "Welcome --:",
+            "Welcome _ _:",
+            "Welcome . .:",
+            "Welcome - -:",
+            "Welcome .-_:",
+            "Welcome .-:",
+            "Welcome -.:",
+            "Welcome _-:",
+            "Welcome ._:",
+            // Mixed spellings and clusters interspersed with
+            // other structural marks or a splice mark.
+            "Welcome .\u{ff0e}:",
+            "Welcome -\u{2013}:",
+            "Welcome _\u{ff3f}:",
+            "Welcome \u{ff0e} \u{ff0e}:",
+            "Welcome .:. :",
+            "Welcome -:-:",
+            "Welcome .,.:",
+            "Welcome . , .:",
+            "Welcome .\u{301}.:",
+            "Welcome \u{2027}\u{2027}:",
+            "Welcome \u{3003}\u{3003}:",
+            "Welcome \u{ff61}\u{ff61}:",
+            "Welcome \u{3030}-:",
+            ".. Welcome:",
+            "Password \u{2026}:",
+            "Password ..:",
+        ] {
+            for kind in ["visible", "secret"] {
+                assert!(
+                    decode_response(wire(kind, prompt).as_bytes()).is_err(),
+                    "{kind} mask content must refuse: {prompt}"
+                );
+            }
+            assert!(
+                decode_response(wire("info", prompt).as_bytes()).is_ok(),
+                "info must pass: {prompt}"
+            );
+        }
+        // A standalone soft hyphen is a dash spelling in the
+        // same cluster judgement. On the wire peer_text
+        // refuses it earlier as format spoofing (all kinds,
+        // stricter); the constructed on_response path, which
+        // shares prompt_kind_matches, refuses both answer
+        // kinds by classification.
+        for prompt in ["Welcome \u{00ad}\u{00ad}:", "Welcome \u{00ad}-:"] {
+            for kind in ["visible", "secret", "info"] {
+                assert!(
+                    decode_response(wire(kind, prompt).as_bytes()).is_err(),
+                    "{kind} soft-hyphen mask must refuse on wire: {prompt}"
+                );
+            }
+            for kind in [AuthMessageKind::Visible, AuthMessageKind::Secret] {
+                let mut conv = GreetdConversation::new();
+                conv.begin("alice").unwrap();
+                assert!(
+                    conv.on_response(GreetdResponse::AuthMessage {
+                        kind,
+                        message: prompt.into(),
+                    })
+                    .is_err(),
+                    "{kind:?} soft-hyphen mask must refuse: {prompt}"
+                );
+            }
+        }
+        // Between letters the soft hyphen still splices the
+        // word it hyphenates (constructed path; the wire
+        // refuses the glyph as format spoofing either way).
+        let mut conv = GreetdConversation::new();
+        conv.begin("alice").unwrap();
+        assert!(conv
+            .on_response(GreetdResponse::AuthMessage {
+                kind: AuthMessageKind::Visible,
+                message: "welcome\u{00ad}session:".into(),
+            })
+            .is_ok());
         // Combining marks still splice/rejoin, and structural
-        // punctuation still separates benign neighbours.
+        // punctuation still separates benign neighbours. A
+        // single dot/underscore/dash-class mark in any
+        // spelling stays structural, and hyphenated benign
+        // words stand.
         for prompt in [
             "welco\u{301}me:",
             "(Welcome):",
@@ -3736,6 +3890,18 @@ mod auth_depth_tests {
             "Welcome. Session:",
             "Sessions:",
             "Attempts:",
+            "Welcome - Session:",
+            "Welcome \u{2014} Session:",
+            "Welcome-session:",
+            "Welcome_session:",
+            "Session\u{3002}",
+            "Welcome\u{ff0e} Session:",
+            "Region:",
+            "Host:",
+            "Server:",
+            "Device:",
+            "Network:",
+            "Domain:",
         ] {
             assert!(
                 decode_response(wire("visible", prompt).as_bytes()).is_ok(),
@@ -3750,6 +3916,16 @@ mod auth_depth_tests {
             decode_response(wire("secret", "pass\u{301}word:").as_bytes()).is_ok(),
             "combining-spliced secret must pass masked"
         );
+        for prompt in ["Password 6-8 characters:", "Step 1. Password:"] {
+            assert!(
+                decode_response(wire("secret", prompt).as_bytes()).is_ok(),
+                "secret with single structural mark must pass: {prompt}"
+            );
+            assert!(
+                decode_response(wire("visible", prompt).as_bytes()).is_err(),
+                "visible secret must refuse: {prompt}"
+            );
+        }
         // A bare number is neutral, not benign: alone or with
         // filler it refuses both kinds; beside a named secret
         // or benign noun the named word decides.
@@ -3828,11 +4004,21 @@ mod auth_depth_tests {
                 );
             }
         }
-        // Address is an identity noun: masked collection
-        // refuses, visible collection binds to the session
-        // username (so an address answer cannot be collected
-        // unless it is the username itself).
-        for prompt in ["Address:", "Addresses:", "Addressing:", "Email address:"] {
+        // Address and location are identity nouns: masked
+        // collection refuses, visible collection binds to
+        // the session username (so an address/location
+        // answer cannot be collected unless it is the
+        // username itself). Region/host/server/device/
+        // network/domain stand as login-context choices
+        // (pinned benign above).
+        for prompt in [
+            "Address:",
+            "Addresses:",
+            "Addressing:",
+            "Email address:",
+            "Location:",
+            "Locations:",
+        ] {
             assert!(prompt_username_terms(prompt), "identity: {prompt}");
             assert!(!prompt_secret_terms(prompt), "not secret: {prompt}");
             assert!(
@@ -3853,6 +4039,19 @@ mod auth_depth_tests {
         .unwrap();
         assert!(conv
             .check_answer(&AuthAnswer::Visible("alice@example.com".into()))
+            .is_err());
+        assert!(conv
+            .check_answer(&AuthAnswer::Visible("alice".into()))
+            .is_ok());
+        let mut conv = GreetdConversation::new();
+        conv.begin("alice").unwrap();
+        conv.on_response(GreetdResponse::AuthMessage {
+            kind: AuthMessageKind::Visible,
+            message: "Location:".into(),
+        })
+        .unwrap();
+        assert!(conv
+            .check_answer(&AuthAnswer::Visible("home".into()))
             .is_err());
         assert!(conv
             .check_answer(&AuthAnswer::Visible("alice".into()))
