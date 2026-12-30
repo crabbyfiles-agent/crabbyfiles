@@ -432,11 +432,7 @@ pub fn provider_rollup(events: &[Event]) -> Vec<ProviderStat> {
             }
             let cleaned = crate::sanitize_log_text(&cleaned, 256);
             if trimmed_chars > 256 {
-                let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-                for b in e.provider.trim().bytes() {
-                    hash ^= b as u64;
-                    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-                }
+                let hash = foundation::checksum::fnv1a64(e.provider.trim().as_bytes());
                 let k = format!("{cleaned}#{hash:016x}");
                 // Display is redacted before its cap (the
                 // identity key above is never displayed):
@@ -458,11 +454,7 @@ pub fn provider_rollup(events: &[Event]) -> Vec<ProviderStat> {
                 // display identically (`password=<redacted>`);
                 // a key hash keeps the rows distinguishable.
                 let display = if shown != cleaned {
-                    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-                    for b in cleaned.bytes() {
-                        hash ^= b as u64;
-                        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-                    }
+                    let hash = foundation::checksum::fnv1a64(cleaned.as_bytes());
                     disambiguated_display(format!("{shown}#{hash:016x}"))
                 } else {
                     disambiguated_display(shown)
