@@ -66,10 +66,7 @@ impl ScheduleDiscovery {
 }
 
 fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
+    foundation::text::xml_escape(s)
 }
 
 /// PROPFIND on the principal for the RFC 6638 scheduling
