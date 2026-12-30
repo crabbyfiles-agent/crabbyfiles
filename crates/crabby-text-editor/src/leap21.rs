@@ -82,11 +82,7 @@ impl Leap21Error {
 
 impl fmt::Display for Leap21Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.offset == usize::MAX {
-            write!(f, "{}", self.message)
-        } else {
-            write!(f, "{} (at byte {})", self.message, self.offset)
-        }
+        foundation::text::write_offset_error(f, &self.message, self.offset)
     }
 }
 
