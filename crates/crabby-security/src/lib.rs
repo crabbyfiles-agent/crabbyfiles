@@ -6853,7 +6853,7 @@ impl AuditLog {
             if log.entries.len() >= MAX_AUDIT_ENTRIES {
                 return Err("audit log exceeds entry cap".into());
             }
-            let f: Vec<&str> = line.split('\t').collect();
+            let f: Vec<&str> = line.split('\t').take(10).collect();
             if f.len() != 9 {
                 return Err(format!("audit line {}: expected 9 fields", i + 1));
             }
@@ -9148,6 +9148,10 @@ mod hostile_tests {
         let mut lines: Vec<&str> = good.lines().collect();
         lines[1] = lines[1].replacen("actor", "mallory", 1).leak();
         assert!(AuditLog::parse(&lines.join("\n")).is_err());
+        // Hostile tab flood: field split is bounded before
+        // the count check, still refused.
+        let flood = format!("# crabby-security audit v2\n{}\n", "\t".repeat(1_000_000));
+        assert!(AuditLog::parse(&flood).is_err());
     }
 
     #[test]

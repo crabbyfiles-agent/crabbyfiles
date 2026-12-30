@@ -149,7 +149,7 @@ fn read_bounded_inner(path: &Path, max_bytes: u64, trust: FdTrust<'_>) -> std::i
         let mut flags = 0x0004;
         if matches!(trust, FdTrust::Session { .. } | FdTrust::Passwd { .. }) {
             // O_NOFOLLOW per-OS: Linux/Android 0o400000,
-            // NetBSD 0x0200, macOS/*BSD 0x0100. A wrong flag
+            // NetBSD/macOS/*BSD 0x0100 (NetBSD 0x0200 is O_CREAT). A wrong flag
             // bit is some other open option, not no-follow.
             #[cfg(any(target_os = "linux", target_os = "android"))]
             {
@@ -157,7 +157,7 @@ fn read_bounded_inner(path: &Path, max_bytes: u64, trust: FdTrust<'_>) -> std::i
             }
             #[cfg(target_os = "netbsd")]
             {
-                flags |= 0x0200;
+                flags |= 0x0100;
             }
             #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "netbsd")))]
             {
@@ -1192,7 +1192,7 @@ fn executable_trusted(path: &Path, deny_canonical: fn(&str) -> bool) -> bool {
             #[cfg(any(target_os = "linux", target_os = "android"))]
             let flags = 0o4000 | 0o400000;
             #[cfg(target_os = "netbsd")]
-            let flags = 0x0004 | 0x0200;
+            let flags = 0x0004 | 0x0100;
             #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "netbsd")))]
             let flags = 0x0004 | 0x0100;
             match std::fs::OpenOptions::new()
