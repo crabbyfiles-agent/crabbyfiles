@@ -992,15 +992,18 @@ fn utf8_len(lead: u8) -> usize {
 /// normalised forms: compatibility decomposition of Latin,
 /// compatibility folds (fullwidth, mathematical, circled,
 /// parenthesised, squared, regional-indicator, small-caps),
-/// combining/format marks dropped without splitting the
-/// word they splice, Cyrillic/Greek/Armenian confusable
+/// combining marks attached to a word dropped without
+/// splitting it, Cyrillic/Greek/Armenian confusable
 /// skeleton, symbol/digit leet variants, and the original
 /// script form (so a credential word in its own script
 /// still judges). Every character is accounted for: a word
-/// character, structural punctuation, a combining/format
-/// mark splicing a word (dropped, rejoining it), or unknown
-/// content — symbol/emoji/mask glyphs judge unknown, never
-/// dropped invisibly behind a benign word. A bare number is
+/// character, structural punctuation, a combining mark
+/// attached to a word (dropped, rejoining it), or unknown
+/// content — symbol/emoji/mask glyphs, format marks, and
+/// standalone or preposed combining marks (a mark with no
+/// word to splice is dropped content, however it is
+/// spelled) judge unknown, never dropped invisibly behind
+/// a benign word. A bare number is
 /// neutral like filler, never benign by itself. Benign
 /// neighbours ("Welcome", "Session:") positively classify
 /// and stand; an obfuscated benign word that no longer
@@ -1368,18 +1371,20 @@ fn leet_variants(skeleton: &str) -> Vec<String> {
 /// punctuation admits — ASCII, the dash block, dot leaders
 /// and ellipsis (weighted by the dots they spell: one-dot
 /// leader 1, two-dot leader 2, ellipsis 3), hyphenation
-/// point, CJK full stop and ditto mark, wavy dash, and the
+/// point, CJK full stop and ditto mark, wavy dash, the
 /// small/fullwidth/halfwidth forms of full stop, hyphen,
-/// and low line. A standalone soft hyphen is a dash spelling
-/// here (between letters it splices instead; see
-/// [`prompt_words`]). Dot/dash glyphs outside structural
+/// and low line, and the Devanagari danda sentence
+/// terminator (double danda weighs two). A standalone soft
+/// hyphen or Hebrew maqaf is a dash spelling here (between
+/// letters either splices instead; see [`prompt_words`]).
+/// Dot/dash glyphs outside structural
 /// punctuation (bullets, middle dots, double low line,
 /// small em dash, vertical/diagonal ellipses, overlines,
 /// two-/three-em dashes, ...) never reach this judgement:
 /// they are unknown content outright, the stricter verdict.
 fn mask_glyph_weight(c: char) -> Option<usize> {
     Some(match c {
-        '.' | '_' | '-' | '\u{00ad}' => 1,
+        '.' | '_' | '-' | '\u{00ad}' | '\u{05be}' => 1,
         // Hyphen, non-breaking hyphen, figure dash, en dash,
         // em dash, horizontal bar.
         '\u{2010}'..='\u{2015}' => 1,
@@ -1393,35 +1398,151 @@ fn mask_glyph_weight(c: char) -> Option<usize> {
         // Fullwidth hyphen-minus, fullwidth full stop,
         // fullwidth low line, halfwidth ideographic full stop.
         '\u{ff0d}' | '\u{ff0e}' | '\u{ff3f}' | '\u{ff61}' => 1,
+        // Devanagari danda, double danda.
+        '\u{0964}' => 1,
+        '\u{0965}' => 2,
         _ => return None,
     })
+}
+
+/// Separator class of one structural punctuation glyph
+/// outside the dot/dash/underscore mask classes: the
+/// category a repeated or empty cluster is judged by, in
+/// every spelling structural punctuation admits (ASCII,
+/// small, fullwidth/halfwidth, ideographic, Arabic,
+/// Armenian).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SeparatorClass {
+    Comma,
+    Colon,
+    Semicolon,
+    Question,
+    Exclamation,
+    Solidus,
+    ArmenianMark,
+}
+
+fn separator_class(c: char) -> Option<SeparatorClass> {
+    use SeparatorClass::*;
+    Some(match c {
+        ',' | '\u{055d}' | '\u{060c}' | '\u{3001}' | '\u{fe50}' | '\u{fe51}' | '\u{ff0c}'
+        | '\u{ff64}' => Comma,
+        ':' | '\u{05c3}' | '\u{fe55}' | '\u{ff1a}' => Colon,
+        ';' | '\u{061b}' | '\u{fe54}' | '\u{ff1b}' => Semicolon,
+        '?' | '\u{00bf}' | '\u{055e}' | '\u{061f}' | '\u{fe56}' | '\u{ff1f}' => Question,
+        '!' | '\u{00a1}' | '\u{055c}' | '\u{fe57}' | '\u{ff01}' => Exclamation,
+        '/' | '\\' | '\u{05c0}' | '\u{2044}' | '\u{fe68}' | '\u{ff0f}' | '\u{ff3c}' => Solidus,
+        '\u{055b}' | '\u{055f}' => ArmenianMark,
+        _ => return None,
+    })
+}
+
+/// Directional quote/bracket glyph: its pair identity and
+/// whether it opens. Spellings of one pair (ASCII,
+/// fullwidth, small) share an identity, so an empty pair
+/// judges the same however it is spelled; distinct pairs
+/// nest (`([session])`, angle inside curly quotes).
+fn pair_glyph(c: char) -> Option<(u8, bool)> {
+    Some(match c {
+        '(' | '\u{fe59}' | '\u{ff08}' => (1, true),
+        ')' | '\u{fe5a}' | '\u{ff09}' => (1, false),
+        '[' | '\u{ff3b}' => (2, true),
+        ']' | '\u{ff3d}' => (2, false),
+        '{' | '\u{fe5b}' | '\u{ff5b}' => (3, true),
+        '}' | '\u{fe5c}' | '\u{ff5d}' => (3, false),
+        '\u{3008}' => (4, true),
+        '\u{3009}' => (4, false),
+        '\u{300a}' => (5, true),
+        '\u{300b}' => (5, false),
+        '\u{300c}' => (6, true),
+        '\u{300d}' => (6, false),
+        '\u{300e}' => (7, true),
+        '\u{300f}' => (7, false),
+        '\u{3010}' => (8, true),
+        '\u{3011}' => (8, false),
+        '\u{3014}' => (9, true),
+        '\u{3015}' => (9, false),
+        '\u{3016}' => (10, true),
+        '\u{3017}' => (10, false),
+        '\u{3018}' => (11, true),
+        '\u{3019}' => (11, false),
+        '\u{301a}' => (12, true),
+        '\u{301b}' => (12, false),
+        '\u{301d}' => (13, true),
+        '\u{301e}' | '\u{301f}' => (13, false),
+        '\u{00ab}' => (14, true),
+        '\u{00bb}' => (14, false),
+        '\u{2039}' => (15, true),
+        '\u{203a}' => (15, false),
+        '\u{2018}' | '\u{201a}' | '\u{201b}' => (16, true),
+        '\u{2019}' => (16, false),
+        '\u{201c}' | '\u{201e}' | '\u{201f}' => (17, true),
+        '\u{201d}' => (17, false),
+        '\u{2045}' => (18, true),
+        '\u{2046}' => (18, false),
+        '\u{ff5f}' => (19, true),
+        '\u{ff60}' => (19, false),
+        _ => return None,
+    })
+}
+
+/// Symmetric quote glyph (same mark opens and closes):
+/// single-quote spellings judge as one pair, double-quote
+/// spellings as another, so an empty pair refuses while
+/// quoted words (`'welcome' 'session'`) stand.
+fn symmetric_quote(c: char) -> Option<usize> {
+    match c {
+        '\'' | '\u{055a}' | '\u{ff07}' => Some(0),
+        '"' | '\u{ff02}' => Some(1),
+        _ => None,
+    }
 }
 
 /// Split prompt text into words, accounting for every
 /// character. Whitespace and structural punctuation
 /// (sentence marks, quotes, brackets, dashes, slashes)
-/// separate. Combining marks and format characters are
+/// separate. A combining mark attached to a word is
 /// dropped *without* splitting, so a spliced word
-/// (`pass<ZWSP>word`, `p\u{20d0}assword`) rejoins before
-/// judgement. Symbol leet (`p@ssword`, `$ecret`) folds to
-/// the letter it imitates when a letter/digit follows it.
-/// Anything else — emoji, dingbats, mask/bullet glyphs,
-/// currency/math/technical symbols, private-use or
-/// unassigned codepoints — is semantic content this
-/// classifier cannot read, so it marks the prompt unknown
-/// (refusing both answer kinds) instead of vanishing
-/// behind a benign word (`Welcome <key emoji>:`). Mask/
-/// blank content is judged by category, not glyph shape:
-/// dot/underscore/dash-class glyphs (see
-/// [`mask_glyph_weight`]) accumulate across one punctuation
-/// cluster — spaced, mixed, or interspersed with other
-/// structural marks — until the next word character, and a
-/// cluster weighing more than a single structural mark is
-/// unknown (`Welcome ..:`, `Welcome - -:`, `Welcome .-_:`,
-/// `Welcome <ellipsis>:` all refuse), while a single mark
-/// stays structural (`Welcome. Session:`, a hyphenated
-/// benign word, `6-8 characters`). The second return value
-/// is that unknown-content flag.
+/// (`welco\u{301}me`, `p\u{20d0}assword`, a word-final
+/// acute) rejoins before judgement; a combining mark with
+/// no word attached — standalone behind a benign word or
+/// preposed before one — is unknown content, because a
+/// mark with nothing to splice is dropped content spelled
+/// in combining form (combining low line/overline/dot and
+/// Hebrew maqaf blanks included), and a format mark is
+/// unknown content by classification on every path, not
+/// only by wire peer-text refusal (the soft hyphen alone
+/// keeps its dash-spelling judgement). Symbol leet
+/// (`p@ssword`, `$ecret`) folds to the letter it imitates
+/// when a letter/digit follows it. Anything else — emoji,
+/// dingbats, mask/bullet glyphs, currency/math/technical
+/// symbols, private-use or unassigned codepoints — is
+/// semantic content this classifier cannot read, so it
+/// marks the prompt unknown (refusing both answer kinds)
+/// instead of vanishing behind a benign word
+/// (`Welcome <key emoji>:`). Mask/blank content is judged
+/// by category, not glyph shape: dot/underscore/dash-class
+/// glyphs (see [`mask_glyph_weight`]) accumulate across
+/// one punctuation cluster — spaced, mixed, or interspersed
+/// with other structural marks — until the next word
+/// character, and a cluster weighing more than a single
+/// structural mark is unknown (`Welcome ..:`,
+/// `Welcome - -:`, `Welcome .-_:`, `Welcome <ellipsis>:`
+/// all refuse), while a single mark stays structural
+/// (`Welcome. Session:`, a hyphenated benign word,
+/// `6-8 characters`). The same cluster judgement covers
+/// the other separator classes (see [`separator_class`]):
+/// a separator class repeated in a cluster — spaced or
+/// in mixed spellings, or interspersed with other
+/// marks — is a blank field spelled with
+/// separator glyphs (`Welcome ,,:`, `Welcome ::`,
+/// `Password //:` refuse), and an empty quote/bracket pair
+/// (`Welcome ():`, `Password "":`, angle/curly/CJK pairs
+/// included) is a blank field spelled as a pair, while
+/// single marks, mixed structural clusters
+/// (`Welcome?!:`), and bracketed or quoted words
+/// (`Welcome (session):`, `Session [1]:`) stay structural.
+/// The second return value is that unknown-content flag.
 fn prompt_words(lower: &str) -> (Vec<PromptWord>, bool) {
     let chars: Vec<char> = lower.to_lowercase().chars().collect();
     let mut words = Vec::new();
@@ -1429,6 +1550,26 @@ fn prompt_words(lower: &str) -> (Vec<PromptWord>, bool) {
     // Mask/blank weight accumulated in the current
     // punctuation cluster; reset by the next word character.
     let mut mask_cluster_weight = 0usize;
+    // Separator classes and directional pair glyphs in
+    // the current cluster, likewise reset by a word
+    // character (whitespace and other marks do not reset).
+    let mut separator_cluster: Vec<SeparatorClass> = Vec::new();
+    let mut pair_cluster_glyphs: Vec<(u8, bool)> = Vec::new();
+    // Open directional pairs: (pair identity, word-character
+    // count when it opened). The count doubles as the
+    // cluster identity — it changes only at a word
+    // character, which ends a cluster — and a pair closing
+    // at the count it opened at held no word: an empty pair.
+    let mut pair_stack: Vec<(u8, usize)> = Vec::new();
+    // Clusters holding a pair glyph that matched nothing;
+    // two in one cluster are a reversed or unclosed empty
+    // pair (`Welcome )(:`), where one stray mark stands.
+    let mut unmatched_pair_clusters: Vec<usize> = Vec::new();
+    // Open symmetric quotes, by the word-character count at
+    // which each opened; closing at the same count is an
+    // empty pair.
+    let mut symmetric_quotes: [Option<usize>; 2] = [None, None];
+    let mut word_chars = 0usize;
     let mut original = String::new();
     let mut skeleton = String::new();
     let flush = |original: &mut String, skeleton: &mut String, words: &mut Vec<PromptWord>| {
@@ -1496,7 +1637,8 @@ fn prompt_words(lower: &str) -> (Vec<PromptWord>, bool) {
                 c,
                 '.' | ',' | ':' | ';' | '?' | '!' | '\'' | '"' | '(' | ')' | '[' | ']' | '{'
                     | '}' | '-' | '/' | '\\' | '_' | '\u{00a1}' | '\u{00ab}' | '\u{00bb}'
-                    | '\u{00bf}' | '\u{055a}'..='\u{055f}' | '\u{060c}' | '\u{061b}'
+                    | '\u{00bf}' | '\u{055a}'..='\u{055f}' | '\u{05c0}' | '\u{05c3}'
+                    | '\u{060c}' | '\u{061b}'
                     | '\u{061f}' | '\u{0964}' | '\u{0965}' | '\u{2010}'..='\u{2015}'
                     | '\u{2018}'..='\u{201f}' | '\u{2024}'..='\u{2027}' | '\u{2039}'
                     | '\u{203a}' | '\u{2044}'..='\u{2046}' | '\u{3001}'..='\u{3003}'
@@ -1508,11 +1650,10 @@ fn prompt_words(lower: &str) -> (Vec<PromptWord>, bool) {
                     | '\u{ff3f}' | '\u{ff5b}' | '\u{ff5d}' | '\u{ff5f}' | '\u{ff60}'
                     | '\u{ff61}' | '\u{ff64}'
             );
-        // Combining marks and format characters splice a
-        // word; they carry no content of their own here
-        // (peer text refusing format spoofing is separate).
-        // A mark range not listed falls to unknown below —
-        // the fail-closed direction, never a silent drop.
+        // Combining marks splice a word they are attached
+        // to; format characters never splice (below). A mark
+        // range not listed falls to unknown below — the
+        // fail-closed direction, never a silent drop.
         let splice_mark = matches!(
             cp,
             0x00ad
@@ -1557,15 +1698,22 @@ fn prompt_words(lower: &str) -> (Vec<PromptWord>, bool) {
                 | 0xe0020..=0xe007f
                 | 0xe0100..=0xe01ef
         );
-        // A soft hyphen between letters splices the word it
-        // hyphenates; standing alone it is a dash spelling
-        // and joins the mask cluster below.
-        let soft_hyphen_splice = c == '\u{00ad}' && !original.is_empty() && next_alnum;
+        // A soft hyphen or Hebrew maqaf between letters
+        // splices the word it hyphenates; standing alone
+        // either is a dash spelling and joins the mask
+        // cluster below. `original` non-empty is exactly
+        // "attached to the word in progress": every
+        // separator, whitespace included, flushes it.
+        let dash_splice =
+            matches!(c, '\u{00ad}' | '\u{05be}') && !original.is_empty() && next_alnum;
         if c.is_alphanumeric() || foldable {
             mask_cluster_weight = 0;
+            separator_cluster.clear();
+            pair_cluster_glyphs.clear();
+            word_chars += 1;
             original.push(fold_original_char(c));
             fold_skeleton_char(c, &mut skeleton);
-        } else if soft_hyphen_splice {
+        } else if dash_splice {
             // Dropped without splitting, like a splice mark.
         } else if let Some(weight) = mask_glyph_weight(c) {
             // One structural mark stands; a cluster weighing
@@ -1581,13 +1729,76 @@ fn prompt_words(lower: &str) -> (Vec<PromptWord>, bool) {
             flush(&mut original, &mut skeleton, &mut words);
         } else if let Some(letter) = symbol_leet.filter(|_| next_alnum) {
             mask_cluster_weight = 0;
+            separator_cluster.clear();
+            pair_cluster_glyphs.clear();
+            word_chars += 1;
             original.push(c);
             skeleton.push(letter);
         } else if separator {
+            // Repeated/empty separator clusters judge by
+            // category: one structural mark of a class
+            // stands, a class repeated in the cluster
+            // (spaced or in mixed spellings) is blank
+            // content, as is an
+            // empty quote/bracket pair. Distinct classes in
+            // one cluster (`Welcome?!:`) stay structural.
+            if let Some(class) = separator_class(c) {
+                if separator_cluster.contains(&class) {
+                    unknown_content = true;
+                } else {
+                    separator_cluster.push(class);
+                }
+            } else if let Some(quote) = symmetric_quote(c) {
+                match symmetric_quotes[quote].take() {
+                    // Closing at the count it opened at held
+                    // no word: an empty pair.
+                    Some(opened_at) if opened_at == word_chars => {
+                        unknown_content = true;
+                    }
+                    Some(_) => {}
+                    None => symmetric_quotes[quote] = Some(word_chars),
+                }
+            } else if let Some((pair, opens)) = pair_glyph(c) {
+                // Same pair class and direction repeated in
+                // a cluster, in any spelling, is a repeated
+                // separator; distinct pairs nest and a close
+                // beside the next open stays structural.
+                if pair_cluster_glyphs.contains(&(pair, opens)) {
+                    unknown_content = true;
+                } else {
+                    pair_cluster_glyphs.push((pair, opens));
+                }
+                if opens {
+                    pair_stack.push((pair, word_chars));
+                } else if pair_stack
+                    .last()
+                    .is_some_and(|&(open_pair, _)| open_pair == pair)
+                {
+                    let (_, opened_at) = pair_stack.pop().unwrap_or((pair, word_chars));
+                    if opened_at == word_chars {
+                        unknown_content = true;
+                    }
+                } else {
+                    unmatched_pair_clusters.push(word_chars);
+                }
+            }
             flush(&mut original, &mut skeleton, &mut words);
         } else if splice_mark {
-            // Dropped without splitting: the spliced word
-            // rejoins and judges as written.
+            if crate::is_format_spoof(c) || original.is_empty() {
+                // A format mark refuses by classification on
+                // every path, not only by wire peer-text
+                // refusal (the soft hyphen, a dash spelling,
+                // never reaches here). A combining mark with
+                // no word attached — standalone or preposed —
+                // is unknown content: the blank spelled in
+                // combining form, dropped at weight zero
+                // behind a benign word no longer.
+                unknown_content = true;
+                flush(&mut original, &mut skeleton, &mut words);
+            }
+            // Attached to a word, a combining mark is dropped
+            // without splitting: the spliced word rejoins and
+            // judges as written.
         } else {
             // Symbol/emoji/mask/private-use content: a word
             // boundary the classifier cannot read.
@@ -1596,6 +1807,19 @@ fn prompt_words(lower: &str) -> (Vec<PromptWord>, bool) {
         }
     }
     flush(&mut original, &mut skeleton, &mut words);
+    // Pair glyphs that matched nothing: one stray mark in a
+    // cluster stands, two in one cluster are a reversed or
+    // unclosed empty pair (`Welcome )(:`, `Welcome ([`).
+    // Adjacent bracketed words match on both sides of the
+    // shared cluster and never land here.
+    unmatched_pair_clusters.extend(pair_stack.iter().map(|&(_, cluster)| cluster));
+    unmatched_pair_clusters.sort_unstable();
+    if unmatched_pair_clusters
+        .windows(2)
+        .any(|pair| pair[0] == pair[1])
+    {
+        unknown_content = true;
+    }
     (words, unknown_content)
 }
 
@@ -3878,6 +4102,230 @@ mod auth_depth_tests {
                 message: "welcome\u{00ad}session:".into(),
             })
             .is_ok());
+        // Splice marks judge by attachment: a combining mark
+        // with no word attached — standalone behind a benign
+        // or secret word, or preposed before one — is unknown
+        // content, covering the combining low line/overline/
+        // dot and Hebrew maqaf blank spellings without
+        // enumerating them. Both answer kinds refuse on the
+        // wire and on the constructed on_response path; info
+        // stays open.
+        for prompt in [
+            "Welcome \u{332}\u{332}:",
+            "Welcome \u{332}\u{332}\u{332}\u{332}:",
+            "Welcome \u{333}\u{333}:",
+            "Welcome \u{304}\u{304}:",
+            "Welcome \u{305}\u{305}:",
+            "Welcome \u{307}\u{307}\u{307}:",
+            "Welcome \u{323}\u{323}\u{323}:",
+            "Welcome \u{5be}\u{5be}:",
+            "Welcome \u{5be}\u{5be}\u{5be}\u{5be}:",
+            "Welcome\u{5be}\u{5be}:",
+            "Password \u{332}\u{332}:",
+            "Password \u{5be}\u{5be}:",
+            "Welcome \u{301}:",
+            "Welcome \u{301}\u{301}:",
+            "\u{301}Welcome:",
+            "\u{301}\u{301}Welcome:",
+            "Welcome \u{301}session:",
+            "Welcome, \u{301}:",
+            "\u{332}\u{332}Welcome:",
+            "\u{5be}\u{5be}Welcome:",
+        ] {
+            for kind in ["visible", "secret"] {
+                assert!(
+                    decode_response(wire(kind, prompt).as_bytes()).is_err(),
+                    "{kind} standalone splice mark must refuse: {prompt}"
+                );
+            }
+            assert!(
+                decode_response(wire("info", prompt).as_bytes()).is_ok(),
+                "info must pass: {prompt}"
+            );
+            for kind in [AuthMessageKind::Visible, AuthMessageKind::Secret] {
+                let mut conv = GreetdConversation::new();
+                conv.begin("alice").unwrap();
+                assert!(
+                    conv.on_response(GreetdResponse::AuthMessage {
+                        kind,
+                        message: prompt.into(),
+                    })
+                    .is_err(),
+                    "{kind:?} standalone splice mark must refuse: {prompt}"
+                );
+            }
+        }
+        // Format marks refuse by classification on the
+        // constructed path too, not only by wire peer-text
+        // refusal (which refuses every kind, stricter): a
+        // zero-width/bidi/variation/tag mark splicing,
+        // trailing, or standing behind a word never collects
+        // an answer of either kind.
+        for prompt in [
+            "Welcome \u{200b}:",
+            "Welcome\u{200b}:",
+            "welco\u{200b}me:",
+            "pass\u{200b}word:",
+            "Welcome \u{202e}:",
+            "welco\u{202e}me:",
+            "Welcome\u{fe0f}:",
+            "Welcome \u{e0061}:",
+            "\u{feff}Welcome:",
+            "Welcome \u{2060}:",
+            "Password \u{200d}:",
+        ] {
+            for kind in ["visible", "secret", "info"] {
+                assert!(
+                    decode_response(wire(kind, prompt).as_bytes()).is_err(),
+                    "{kind} format mark must refuse on wire: {prompt}"
+                );
+            }
+            for kind in [AuthMessageKind::Visible, AuthMessageKind::Secret] {
+                let mut conv = GreetdConversation::new();
+                conv.begin("alice").unwrap();
+                assert!(
+                    conv.on_response(GreetdResponse::AuthMessage {
+                        kind,
+                        message: prompt.into(),
+                    })
+                    .is_err(),
+                    "{kind:?} format mark must refuse: {prompt}"
+                );
+            }
+        }
+        // Repeated/empty separator clusters outside the
+        // dot/dash/underscore classes judge by category: a
+        // separator class repeated in a cluster (spaced,
+        // mixed spellings, interspersed with other marks) or
+        // an empty bracket/quote pair is a blank field
+        // spelled with separator glyphs. Both answer kinds
+        // refuse on the wire and constructed; info stays
+        // open.
+        for prompt in [
+            "Welcome ,,:",
+            "Welcome :::",
+            "Welcome ;;:",
+            "Welcome ??:",
+            "Welcome !!:",
+            "Welcome //:",
+            "Welcome \\\\:",
+            "Welcome '':",
+            "Welcome \"\":",
+            "Welcome , ,:",
+            "Welcome : ::",
+            "Welcome ? ?:",
+            "Welcome / /:",
+            "Welcome ' ':",
+            "Welcome \" \":",
+            "Welcome /\\:",
+            "Welcome \\/:",
+            "Welcome ,.,:",
+            "Welcome :;::",
+            "Welcome ?!?:",
+            "Welcome ():",
+            "Welcome []:",
+            "Welcome {}:",
+            "Welcome ( ):",
+            "Welcome [ ]:",
+            "Welcome { }:",
+            "Welcome ([]):",
+            "Welcome ([ ]):",
+            "Welcome (''):",
+            "Welcome (\" \"):",
+            "Welcome ((session)):",
+            "Welcome [[1]]:",
+            "Welcome )(:",
+            "Welcome ][:",
+            "Password \"\":",
+            "Password '':",
+            "Password //:",
+            "Password / /:",
+            // Small/fullwidth/ideographic/Arabic/danda
+            // spellings of the same clusters, repeated and
+            // in mixed spelling with their ASCII twins.
+            "Welcome \u{fe50}\u{fe50}:",
+            "Welcome \u{fe51}\u{fe51}:",
+            "Welcome \u{fe54}\u{fe54}:",
+            "Welcome \u{fe55}\u{fe55}:",
+            "Welcome \u{fe56}\u{fe56}:",
+            "Welcome \u{fe57}\u{fe57}:",
+            "Welcome \u{fe59}\u{fe5a}:",
+            "Welcome \u{fe5b}\u{fe5c}:",
+            "Welcome \u{fe68}\u{fe68}:",
+            "Welcome \u{ff01}\u{ff01}:",
+            "Welcome \u{ff0c}\u{ff0c}:",
+            "Welcome \u{ff0f}\u{ff0f}:",
+            "Welcome \u{ff1a}\u{ff1a}:",
+            "Welcome \u{ff1b}\u{ff1b}:",
+            "Welcome \u{ff1f}\u{ff1f}:",
+            "Welcome \u{ff64}\u{ff64}:",
+            "Welcome \u{3001}\u{3001}:",
+            "Welcome \u{2044}\u{2044}:",
+            "Welcome \u{60c}\u{60c}:",
+            "Welcome \u{61b}\u{61b}:",
+            "Welcome \u{964}\u{964}:",
+            "Welcome \u{965}:",
+            "Welcome \u{55d}\u{55d}:",
+            "Welcome ,\u{ff0c}:",
+            "Welcome :\u{ff1a}:",
+            "Welcome ;\u{61b}:",
+            "Welcome ?\u{ff1f}:",
+            "Welcome !\u{ff01}:",
+            "Welcome /\u{ff0f}:",
+            "Welcome ,\u{3001}:",
+            "Welcome \u{fe50},:",
+            // Angle/curly/CJK quote and bracket empty pairs.
+            "Welcome \u{ab}\u{bb}:",
+            "Welcome \u{2039}\u{203a}:",
+            "Welcome \u{201c}\u{201d}:",
+            "Welcome \u{2018}\u{2019}:",
+            "Welcome \u{300c}\u{300d}:",
+            "Welcome \u{300e}\u{300f}:",
+            "Welcome \u{3010}\u{3011}:",
+            "Welcome \u{3014}\u{3015}:",
+            "Welcome \u{3008}\u{3009}:",
+            "Welcome \u{300a}\u{300b}:",
+            "Welcome \u{3016}\u{3017}:",
+            "Welcome \u{3018}\u{3019}:",
+            "Welcome \u{301a}\u{301b}:",
+            "Welcome \u{ff08}\u{ff09}:",
+            "Welcome \u{ff3b}\u{ff3d}:",
+            "Welcome \u{ff5b}\u{ff5d}:",
+            "Welcome \u{ff5f}\u{ff60}:",
+            "Welcome \u{301d}\u{301e}:",
+            "Welcome \u{ab} \u{bb}:",
+            "Welcome \u{201c} \u{201d}:",
+            "Welcome \u{201c}\u{201c}session\u{201d}\u{201d}:",
+            "Welcome \u{bb}\u{ab}:",
+            "Welcome .\u{964}:",
+            "Welcome :\u{5c3}:",
+            "Welcome /\u{5c0}:",
+            "Welcome (\u{fe5a}:",
+            "Welcome (\u{ff08}session\u{ff09}):",
+        ] {
+            for kind in ["visible", "secret"] {
+                assert!(
+                    decode_response(wire(kind, prompt).as_bytes()).is_err(),
+                    "{kind} separator cluster must refuse: {prompt}"
+                );
+            }
+            assert!(
+                decode_response(wire("info", prompt).as_bytes()).is_ok(),
+                "info must pass: {prompt}"
+            );
+            for kind in [AuthMessageKind::Visible, AuthMessageKind::Secret] {
+                let mut conv = GreetdConversation::new();
+                conv.begin("alice").unwrap();
+                assert!(
+                    conv.on_response(GreetdResponse::AuthMessage {
+                        kind,
+                        message: prompt.into(),
+                    })
+                    .is_err(),
+                    "{kind:?} separator cluster must refuse: {prompt}"
+                );
+            }
+        }
         // Combining marks still splice/rejoin, and structural
         // punctuation still separates benign neighbours. A
         // single dot/underscore/dash-class mark in any
@@ -3885,9 +4333,40 @@ mod auth_depth_tests {
         // words stand.
         for prompt in [
             "welco\u{301}me:",
+            "welcome\u{301}:",
+            "welcome\u{5be}session:",
+            "Welcome \u{5be} Session:",
             "(Welcome):",
             "Welcome!",
             "Welcome. Session:",
+            "Welcome?!:",
+            "Welcome (session):",
+            "Session [1]:",
+            "Welcome, session:",
+            "Welcome; session:",
+            "Welcome? session:",
+            "Welcome! session:",
+            "Welcome / session:",
+            "Welcome \\ session:",
+            "Welcome,:",
+            "Welcome;:",
+            "Welcome?:",
+            "Welcome/:",
+            "'Welcome':",
+            "\"Welcome\":",
+            "'Welcome' 'session':",
+            "\"Welcome\" \"session\":",
+            "\u{201c}Welcome\u{201d} \u{201c}session\u{201d}:",
+            "\u{ab}Welcome\u{bb}:",
+            "(Welcome) (session):",
+            "[Welcome] [session]:",
+            "Welcome (session) [1]:",
+            "Session: [1]:",
+            "\u{bf}Welcome?:",
+            "\u{a1}Welcome!:",
+            "Welcome\u{964} Session:",
+            "Welcome\u{60c} session:",
+            "Welcome\u{ff0c} session:",
             "Sessions:",
             "Attempts:",
             "Welcome - Session:",
@@ -3916,7 +4395,14 @@ mod auth_depth_tests {
             decode_response(wire("secret", "pass\u{301}word:").as_bytes()).is_ok(),
             "combining-spliced secret must pass masked"
         );
-        for prompt in ["Password 6-8 characters:", "Step 1. Password:"] {
+        for prompt in [
+            "Password 6-8 characters:",
+            "Step 1. Password:",
+            "Password (required):",
+            "Password [required]:",
+            "Password 'required':",
+            "Password \"required\":",
+        ] {
             assert!(
                 decode_response(wire("secret", prompt).as_bytes()).is_ok(),
                 "secret with single structural mark must pass: {prompt}"
