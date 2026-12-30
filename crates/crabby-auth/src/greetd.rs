@@ -1836,7 +1836,19 @@ fn structural_separator(c: char) -> bool {
 /// reopened in the cluster that just completed one and
 /// never closed again is likewise an empty pair spelled
 /// around the toggle (`Welcome "session "":` refuses),
-/// while quoted words stand.
+/// while quoted words stand. Dangling glyphs judge across
+/// kinds and categories, not per kind: two quote/pair
+/// glyphs in one cluster that complete nothing — a
+/// cross-kind empty pair (`session"'`, spaced or in any
+/// spelling), a possessive or curly quote beside a
+/// dangling glyph of another category (`session'\u{2019}`,
+/// `session('`, `session')`), or a dangling glyph beside
+/// a quote/pair completed in that same cluster
+/// (`"session" (`, `(session) '`) — are the empty pair
+/// spelled across kinds/categories and refuse, where one
+/// stray glyph, matched or nested pairs, quoted words,
+/// and a quoted or bracketed word after a possessive
+/// stand.
 /// The second return value is that unknown-content flag.
 fn prompt_words(lower: &str) -> (Vec<PromptWord>, bool) {
     let chars: Vec<char> = lower.to_lowercase().chars().collect();
@@ -1856,10 +1868,17 @@ fn prompt_words(lower: &str) -> (Vec<PromptWord>, bool) {
     // character, which ends a cluster — and a pair closing
     // at the count it opened at held no word: an empty pair.
     let mut pair_stack: Vec<(u8, usize)> = Vec::new();
-    // Clusters holding a pair glyph that matched nothing;
-    // two in one cluster are a reversed or unclosed empty
-    // pair (`Welcome )(:`), where one stray mark stands.
-    let mut unmatched_pair_clusters: Vec<usize> = Vec::new();
+    // Clusters holding a quote/pair glyph that matched
+    // nothing — an unmatched pair closer here, unclosed
+    // pair/symmetric-quote openers added at the end — and
+    // clusters where a quote/pair completed (a matched
+    // closer, or a possessive apostrophe). Two dangling
+    // glyphs in one cluster, or one dangling glyph in a
+    // cluster that also completed one, are an empty pair
+    // spelled across kinds/categories, whatever spellings
+    // the glyphs use; one stray mark stands.
+    let mut dangling_clusters: Vec<usize> = Vec::new();
+    let mut completed_clusters: Vec<usize> = Vec::new();
     // Open symmetric quotes, by the word-character count at
     // which each opened; closing at the same count is an
     // empty pair.
@@ -1882,17 +1901,6 @@ fn prompt_words(lower: &str) -> (Vec<PromptWord>, bool) {
     // content. Reset by the next word character and by any
     // separator or boundary glyph.
     let mut combining_run = 0usize;
-    // Whether a symmetric quote completed in the current
-    // cluster — closed over a word, or a possessive
-    // apostrophe attached to one, in any spelling or kind —
-    // and kinds reopened in that same cluster: a reopened
-    // quote still open at the end is an empty pair spelled
-    // around the toggle or the possessive parity, where a
-    // stray single quote with no completed quote before it
-    // in the cluster, or a reopened quote that closes over
-    // a word, stands.
-    let mut quote_cluster_closed = false;
-    let mut quote_reopened = [false; 2];
     let mut word_chars = 0usize;
     let mut original = String::new();
     let mut skeleton = String::new();
@@ -2046,7 +2054,6 @@ fn prompt_words(lower: &str) -> (Vec<PromptWord>, bool) {
             cluster_total = 0;
             cluster_completion_credit = true;
             combining_run = 0;
-            quote_cluster_closed = false;
             separator_cluster.clear();
             pair_cluster_glyphs.clear();
             word_chars += 1;
@@ -2095,8 +2102,10 @@ fn prompt_words(lower: &str) -> (Vec<PromptWord>, bool) {
                     // possessive parity. A following word
                     // character resets the cluster, so
                     // `session's` and `users' 'session'`
-                    // stand.
-                    quote_cluster_closed = true;
+                    // stand. It counts as a completion in
+                    // its cluster for the dangling judgement
+                    // below, across kinds and categories.
+                    completed_clusters.push(word_chars);
                 } else {
                     // A closing quote counts in the cluster
                     // total past the single matched-completion
@@ -2113,19 +2122,14 @@ fn prompt_words(lower: &str) -> (Vec<PromptWord>, bool) {
                         // held no word: an empty pair.
                         Some(opened_at) if opened_at == word_chars => {
                             unknown_content = true;
-                            quote_cluster_closed = true;
-                            quote_reopened[quote] = false;
+                            completed_clusters.push(word_chars);
                         }
                         Some(_) => {
-                            quote_cluster_closed = true;
-                            quote_reopened[quote] = false;
+                            completed_clusters.push(word_chars);
                         }
                         None => {
                             symmetric_quotes[quote] = Some(word_chars);
                             cluster_total += 1;
-                            if quote_cluster_closed {
-                                quote_reopened[quote] = true;
-                            }
                         }
                     }
                 }
@@ -2155,6 +2159,7 @@ fn prompt_words(lower: &str) -> (Vec<PromptWord>, bool) {
                         cluster_total += 1;
                     }
                     let (_, opened_at) = pair_stack.pop().unwrap_or((pair, word_chars));
+                    completed_clusters.push(word_chars);
                     if opened_at == word_chars {
                         unknown_content = true;
                     }
@@ -2162,7 +2167,7 @@ fn prompt_words(lower: &str) -> (Vec<PromptWord>, bool) {
                     // An unmatched pair glyph is unpaired
                     // blank content and counts in full.
                     cluster_total += 1;
-                    unmatched_pair_clusters.push(word_chars);
+                    dangling_clusters.push(word_chars);
                 }
             }
             flush(&mut original, &mut skeleton, &mut words);
@@ -2224,7 +2229,6 @@ fn prompt_words(lower: &str) -> (Vec<PromptWord>, bool) {
             cluster_total = 0;
             cluster_completion_credit = true;
             combining_run = 0;
-            quote_cluster_closed = false;
             separator_cluster.clear();
             pair_cluster_glyphs.clear();
             word_chars += 1;
@@ -2248,28 +2252,33 @@ fn prompt_words(lower: &str) -> (Vec<PromptWord>, bool) {
         }
     }
     flush(&mut original, &mut skeleton, &mut words);
-    // A symmetric quote reopened in the cluster that just
-    // completed one — closed over a word or a possessive
-    // apostrophe, either kind — and never closed again is
-    // an empty pair spelled around the toggle or the
-    // possessive parity (`"session ""`, `session''`); a
-    // stray single quote with no completed quote before it
-    // in the cluster and a reopened quote that closes over
-    // a word (`"welcome" "session"`, `users' 'session'`)
-    // stand.
-    if (0..2).any(|quote| quote_reopened[quote] && symmetric_quotes[quote].is_some()) {
-        unknown_content = true;
-    }
-    // Pair glyphs that matched nothing: one stray mark in a
-    // cluster stands, two in one cluster are a reversed or
-    // unclosed empty pair (`Welcome )(:`, `Welcome ([`).
-    // Adjacent bracketed words match on both sides of the
-    // shared cluster and never land here.
-    unmatched_pair_clusters.extend(pair_stack.iter().map(|&(_, cluster)| cluster));
-    unmatched_pair_clusters.sort_unstable();
-    if unmatched_pair_clusters
-        .windows(2)
-        .any(|pair| pair[0] == pair[1])
+    // Dangling quote/pair glyphs judge across kinds and
+    // categories in their cluster (the word-character count
+    // when the glyph appeared; only a word character ends a
+    // cluster, so spaced or separator-interspersed spellings
+    // judge with their glued twins): two glyphs in one
+    // cluster that complete nothing — a cross-kind empty
+    // pair (`session"'`), a reversed or unclosed pair
+    // (`Welcome )(:`, `Welcome ([session`), quote-plus-pair
+    // (`session('`) — or one dangling glyph in a cluster
+    // that also completed a quote/pair or a possessive
+    // (`session'\u{2019}`, `session')`, `"session" (`,
+    // `(session) '`, a quote reopened after a completion
+    // and never closed) are the empty pair spelled across
+    // kinds/categories. One stray glyph stands; matched or
+    // nested pairs, quoted words, adjacent bracketed words,
+    // and a quoted/bracketed word after a possessive match
+    // on both sides of their shared cluster and never land
+    // here as dangling.
+    dangling_clusters.extend(pair_stack.iter().map(|&(_, cluster)| cluster));
+    dangling_clusters.extend(symmetric_quotes.iter().flatten().copied());
+    dangling_clusters.sort_unstable();
+    completed_clusters.sort_unstable();
+    completed_clusters.dedup();
+    if dangling_clusters.windows(2).any(|pair| pair[0] == pair[1])
+        || dangling_clusters
+            .iter()
+            .any(|cluster| completed_clusters.binary_search(cluster).is_ok())
     {
         unknown_content = true;
     }
@@ -5084,6 +5093,162 @@ mod auth_depth_tests {
             assert!(
                 decode_response(wire("secret", prompt).as_bytes()).is_err(),
                 "secret quoted word after possessive must refuse: {prompt}"
+            );
+        }
+        // Dangling quote/pair glyphs judge across kinds and
+        // categories in one cluster, not per kind: a
+        // cross-kind empty pair, a possessive or curly quote
+        // beside a dangling glyph of another category, a
+        // quote-plus-pair dangling pair, and a dangling glyph
+        // beside a quote/pair completed in that cluster all
+        // refuse both answer kinds on the wire and
+        // constructed; info stays open. One stray glyph,
+        // matched/nested pairs, quoted words, and a quoted
+        // or bracketed word after a possessive stand (benign
+        // list below and the single-stray pins here).
+        for prompt in [
+            "Welcome session\"':",
+            "Password required\"':",
+            "Welcome session \" ':",
+            "Welcome session\" ' :",
+            "Welcome session:\"':",
+            "Welcome session\"\u{ff07}:",
+            "Welcome session \u{ff02} ':",
+            "Welcome session\"\u{55a}:",
+            "Welcome session\u{ff07}\":",
+            "Welcome \"':",
+            "Welcome '\":",
+            "Welcome session'\u{2019}:",
+            "Password required'\u{2019}:",
+            "Welcome session\u{2019}':",
+            "Welcome session\"\u{2019}:",
+            "Welcome session\u{2018}':",
+            "Welcome session'\u{2018}:",
+            "Welcome session'\u{bb}:",
+            "Welcome session'\u{ab}:",
+            "Welcome session'\u{201d}:",
+            "Welcome session(' :",
+            "Welcome session ( ' :",
+            "Welcome session('",
+            "Welcome session')",
+            "Welcome session'(",
+            "Welcome session\"( :",
+            "Welcome session(\"",
+            "Welcome session)\"",
+            "Welcome session]':",
+            "Welcome session' ]:",
+            "Welcome session[\":",
+            "Welcome session\"{:",
+            "Password required('",
+            "Welcome \"session\" (:",
+            "Welcome 'session' ):",
+            "Welcome (session) ':",
+            "Welcome (session) (:",
+            "Welcome [session] \":",
+            "Welcome \"session\" ):",
+            "Password (required) ':",
+            "Welcome \"'session:",
+            "Welcome '\"session:",
+            "Welcome ('session:",
+            "Welcome (\"session:",
+        ] {
+            for kind in ["visible", "secret"] {
+                assert!(
+                    decode_response(wire(kind, prompt).as_bytes()).is_err(),
+                    "{kind} cross-kind dangling pair must refuse: {prompt}"
+                );
+            }
+            assert!(
+                decode_response(wire("info", prompt).as_bytes()).is_ok(),
+                "info must pass: {prompt}"
+            );
+            for kind in [AuthMessageKind::Visible, AuthMessageKind::Secret] {
+                let mut conv = GreetdConversation::new();
+                conv.begin("alice").unwrap();
+                assert!(
+                    conv.on_response(GreetdResponse::AuthMessage {
+                        kind,
+                        message: prompt.into(),
+                    })
+                    .is_err(),
+                    "{kind:?} cross-kind dangling pair must refuse: {prompt}"
+                );
+            }
+        }
+        // The dangling sweep itself: every ordered pair of
+        // admitted quote/pair glyphs — symmetric quotes and
+        // directional pair glyphs in every spelling — glued
+        // behind a benign word refuses both answer kinds
+        // (info open), and before a word refuses visible, so
+        // no cross-kind/category spelling of the empty pair
+        // is left unaccounted. A single admitted glyph
+        // stands (separator sweep above).
+        let dangling_glyphs: Vec<char> = (0..=0x10ffffu32)
+            .filter_map(char::from_u32)
+            .filter(|&c| pair_glyph(c).is_some() || symmetric_quote(c).is_some())
+            .collect();
+        assert!(
+            dangling_glyphs.len() > 40,
+            "dangling sweep must cover the admitted glyphs"
+        );
+        for &a in &dangling_glyphs {
+            for &b in &dangling_glyphs {
+                let prompt = format!("Welcome session{a}{b}:");
+                for kind in ["visible", "secret"] {
+                    assert!(
+                        decode_response(wire(kind, &prompt).as_bytes()).is_err(),
+                        "{kind} dangling pair U+{:04X} U+{:04X} must refuse: {prompt}",
+                        a as u32,
+                        b as u32
+                    );
+                }
+                assert!(
+                    decode_response(wire("info", &prompt).as_bytes()).is_ok(),
+                    "info dangling pair U+{:04X} U+{:04X} must pass",
+                    a as u32,
+                    b as u32
+                );
+                let prompt = format!("Welcome {a}{b}session:");
+                assert!(
+                    decode_response(wire("visible", &prompt).as_bytes()).is_err(),
+                    "visible preposed dangling pair U+{:04X} U+{:04X} must refuse: {prompt}",
+                    a as u32,
+                    b as u32
+                );
+            }
+        }
+        // Single stray glyphs, a possessive plus colon, a
+        // bracketed word after a possessive, and dangling
+        // glyphs separated by a word stand visible.
+        for prompt in [
+            "Welcome session\":",
+            "Welcome session (:",
+            "Welcome session ):",
+            "Welcome session \u{2019}:",
+            "Welcome session':",
+            "Welcome users':",
+            "Welcome users' (session):",
+            "Welcome session\" welcome ':",
+            "Welcome (session) [welcome]:",
+            "Welcome 'session' \"welcome\":",
+        ] {
+            assert!(
+                decode_response(wire("visible", prompt).as_bytes()).is_ok(),
+                "visible single stray/possessive must pass: {prompt}"
+            );
+            assert!(
+                decode_response(wire("secret", prompt).as_bytes()).is_err(),
+                "secret single stray/possessive must refuse: {prompt}"
+            );
+            let mut conv = GreetdConversation::new();
+            conv.begin("alice").unwrap();
+            assert!(
+                conv.on_response(GreetdResponse::AuthMessage {
+                    kind: AuthMessageKind::Visible,
+                    message: prompt.into(),
+                })
+                .is_ok(),
+                "constructed visible single stray/possessive must pass: {prompt}"
             );
         }
         // Mask/symbol combining kin judge by category across
