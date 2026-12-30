@@ -494,8 +494,7 @@ impl DefinedNamesBook {
             // by (row-hi, entry) so a leaf's maximum and
             // the entries overlapping a query row range
             // are both ordered lookups.
-            let mut buckets: Vec<BTreeMap<(u64, usize), ()>> =
-                vec![BTreeMap::new(); coords.len()];
+            let mut buckets: Vec<BTreeMap<(u64, usize), ()>> = vec![BTreeMap::new(); coords.len()];
             let pos_of = |row_lo: u64| {
                 coords
                     .binary_search(&row_lo)
@@ -625,6 +624,14 @@ impl DefinedNamesBook {
     }
 
     pub fn decode(text: &str) -> Result<DefinedNamesBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_DEFINED_NAMES_BYTES {
+            return Err("defined-names file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-office-defined-names v1") {
             return Err("defined names file has an unknown header".into());
@@ -778,6 +785,12 @@ pub fn save_defined_names(dir: &Path, book: &DefinedNamesBook) -> Result<PathBuf
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decode_refuses_oversized_input_before_scanning() {
+        let err = DefinedNamesBook::decode(&"x".repeat(MAX_DEFINED_NAMES_BYTES + 1)).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
     use super::*;
 
     #[test]
@@ -1032,9 +1045,7 @@ mod tests {
         };
         assert_eq!(
             book.audit_lines(),
-            vec![
-                "Audit clean: every name is used, bounded and non-overlapping.".to_string()
-            ]
+            vec!["Audit clean: every name is used, bounded and non-overlapping.".to_string()]
         );
         let k = 40u64;
         let mut entries = Vec::new();

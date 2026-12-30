@@ -460,6 +460,14 @@ impl SlideTransitionsBook {
         out
     }
     pub fn decode(text: &str) -> Result<SlideTransitionsBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_BYTES {
+            return Err("slide-transitions file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-office-slide-transitions v1") {
             return Err("slide transition file has an unknown header".into());
@@ -571,6 +579,12 @@ pub fn save_slide_transitions(dir: &Path, book: &SlideTransitionsBook) -> Result
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decode_refuses_oversized_input_before_scanning() {
+        let err = SlideTransitionsBook::decode(&"x".repeat(MAX_BYTES + 1)).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
     use super::*;
     #[test]
     fn demo_audit_and_plan() {
