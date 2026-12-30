@@ -1717,25 +1717,38 @@ pub fn looks_sensitive(text: &str) -> bool {
     // clause separators, whitespace of every kind,
     // non-ASCII separators, quotes/brackets), camel-case
     // transitions split segments, digits are dropped
-    // (`token1x`, `password2fa`), and accented letters
+    // (`token1x`, `password2fa`), and accented, enclosed,
+    // mathematical, and other script-variant letters
     // fold to their base letter. Each completed segment
-    // is judged against the credential-noun category
-    // (exact/plural, noun+generic-tail, glued tail,
-    // glued medial); when an `=`/`:` with a value
-    // arrives, any credential segment in the current
-    // key context judges the assignment, and the
-    // context resets. Respelling the separator, gluing
-    // compounds, pluralising, splicing digits/accents,
+    // is judged against the credential-noun category:
+    // a strong/medium noun as a segment head arms with
+    // any tail (`passwordstuff=`, `sessionstuff=`), a
+    // medium/weak noun as a glued tail arms behind any
+    // prefix (`vaultkey=`,
+    // `tenantcookie=`), and a credential noun glued
+    // medially arms with filler on both sides
+    // (`fillerkeyfiller=`). The only exceptions are
+    // derivational morphology (`secretary=`,
+    // `tokenizer=`, `author=`, `authority=` are
+    // different words, not noun+tail compounds) and a
+    // short list of exact benign compounds whose
+    // spelling collides with the category (`monkey=`,
+    // `donkey=`, `turkey=`, `hotkey=`, `sortkey=`,
+    // `publickey=`, `obsession=`, `possession=`,
+    // `keyboard=`, `keyring=` and token-economy prose
+    // stand); those exact words are a deliberate
+    // benign-conflict acceptance, flagged for a chief
+    // call, not a vocabulary the judgement rests on.
+    // When an `=`/`:` with a value arrives, any
+    // credential segment in the current key context
+    // judges the assignment, and the context resets.
+    // Respelling the separator, gluing compounds,
+    // pluralising, splicing digits/accents/scripts,
     // shielding with clause separators or filler, or
     // encoding the separator/assignment therefore
-    // cannot evade, while glued benign words stand
-    // because a noun must be a whole segment, a
-    // compound head with a generic tail, or a compound
-    // tail (`monkey=`, `tokenizer=`, `secretary=`,
-    // `author=`, `keyboard=`, `keyring=`, `obsession=`,
-    // `sortkey=`, `publickey=` and token-economy prose
-    // stand). Segment storage is capped head+tail, so
-    // hostile text stays linear with bounded memory.
+    // cannot evade. Segment storage is capped
+    // head+tail, so hostile text stays linear with
+    // bounded memory.
     const STRONG_NOUNS: &[&str] = &[
         "password",
         "passwd",
@@ -1748,14 +1761,22 @@ pub fn looks_sensitive(text: &str) -> bool {
         "auth",
         "oauth",
         "authorization",
+        // Segments fold `z` to `s`, so the British
+        // spelling is the canonical form judged here;
+        // `authorization=` folds to it.
+        "authorisation",
         "authentication",
         "authenticator",
         "apikey",
         "privatekey",
+        "mnemonic",
+        "seedphrase",
+        "keypair",
     ];
-    // Exact/plural and noun+generic-tail judge; a glued
-    // tail judges only behind a credential-ish prefix,
-    // so `obsession=` stands while `mysession=` judges.
+    // Exact/plural, noun head with any tail, glued
+    // tail behind any prefix, and glued medial all
+    // judge; `obsession=`/`possession=` stand only as
+    // exact benign compounds (below).
     const MEDIUM_NOUNS: &[&str] = &["session", "cookie", "bearer"];
     // `key` also takes a generic tail (`keyvalue=`),
     // but `keyboard=`/`keyring=` stand; the short
@@ -1798,12 +1819,28 @@ pub fn looks_sensitive(text: &str) -> bool {
         "bearer",
         "passcode",
         "passkey",
+        // Filler tails for weak heads (`keystuff=`);
+        // strong/medium heads arm with any tail and do
+        // not consult this list.
+        "stuff",
+        "thing",
+        "item",
+        "note",
+        "chain",
+        "pair",
+        "material",
+        "content",
+        "blob",
+        "digest",
     ];
-    // Prefixes that make a glued medium/weak noun a
-    // credential compound (`secretkey=`, `accesskey=`,
-    // `sshkey=`, `mysession=`); `sortkey=` and
-    // `publickey=` stand because their prefixes are
-    // not in this category.
+    // Prefixes that make a glued `code`/`phrase`/
+    // `word` tail (or a split `recovery-code` segment
+    // pair) a credential compound, where the tail
+    // alone is an ordinary word (`barcode=`,
+    // `zipcode=`, `zip code=` stand). Medium/weak
+    // noun tails no longer consult this list: any
+    // prefix arms them, with exact benign compounds
+    // (`sortkey=`, `publickey=`) excepted by name.
     const COMPOUND_PREFIXES: &[&str] = &[
         "my",
         "client",
@@ -1846,11 +1883,58 @@ pub fn looks_sensitive(text: &str) -> bool {
         "token",
         "credential",
         "password",
+        "backup",
+        "seed",
+        "mnemonic",
+    ];
+    // Exact benign compounds whose spelling collides
+    // with the category: a medium/weak noun glued
+    // behind any prefix arms, so these ordinary words
+    // stand only by exact name (plural forms included
+    // via the plural views). Deliberate benign-conflict
+    // acceptance, flagged for a chief call in the
+    // fix-forward; anything glued to them
+    // (`monkeybusiness=`) still arms medially.
+    const BENIGN_SEGMENTS: &[&str] = &[
+        "monkey",
+        "donkey",
+        "turkey",
+        "hockey",
+        "whiskey",
+        "turnkey",
+        "hotkey",
+        "lowkey",
+        "sortkey",
+        "publickey",
+        "obsession",
+        "possession",
+        "secretary",
+        "tokeniser",
+        "author",
+        "keyboard",
+        "keyring",
+        "keynote",
+        "keyword",
+        "keystone",
+        "keypad",
+    ];
+    // Derivational morphology: a strong/medium noun
+    // head followed by exactly one of these endings is
+    // a different word (`secretary=`, `tokenizer=`,
+    // `author=`, `authority=`, `authentic=`,
+    // `secretion=`), not a noun+tail compound. Any
+    // other tail arms (`passwordstuff=`,
+    // `passwordbanana=`).
+    const DERIVATIONAL_TAILS: &[&str] = &[
+        "s", "ary", "or", "ority", "orship", "orial", "orise", "orised", "er", "ist", "ism", "ity",
+        "ic", "ical", "ive", "ness", "ly", "y", "ise", "iser", "isation", "ion", "ia", "al", "ous",
+        "eous", "able", "ible", "ful", "less", "ment", "ence", "ency", "ant", "ent", "ance", "age",
+        "ure", "entic", "enticity", "ising", "ised", "orising",
     ];
 
     /// One key segment with capped storage: the first
     /// and last 48 folded letters, the full length, and
-    /// whether a strong noun occurred glued medially
+    /// whether a credential noun occurred glued medially
     /// (tracked streaming, so filler of any length on
     /// either side cannot shield it).
     #[derive(Default)]
@@ -1863,6 +1947,11 @@ pub fn looks_sensitive(text: &str) -> bool {
     }
     impl KeySegment {
         fn push(&mut self, c: char) {
+            // `z` folds to `s` so British/American
+            // spellings judge alike (`authorisation=`
+            // and `authorization=`, `tokeniser=` and
+            // `tokenizer=`).
+            let c = if c == 'z' { 's' } else { c };
             if self.pending_medial {
                 self.medial_credential = true;
                 self.pending_medial = false;
@@ -1875,13 +1964,17 @@ pub fn looks_sensitive(text: &str) -> bool {
                 self.tail.remove(0);
             }
             self.len += 1;
-            // A strong noun ending here, with letters
-            // before it, is medial if another letter
-            // follows; at the segment end it is the
-            // tail case, judged separately. A noun at
-            // the very start (`secretary=`) never arms.
+            // A credential noun ending here, with
+            // letters before it, is medial if another
+            // letter follows; at the segment end it is
+            // the tail case, judged separately. A noun
+            // at the very start (`secretary=`) never
+            // arms medially. `pin` is excluded: it is
+            // medial in ordinary words (`shopping=`).
             if STRONG_NOUNS
                 .iter()
+                .chain(MEDIUM_NOUNS)
+                .chain(["key", "otp", "totp", "pwd", "jwt", "mfa"].iter())
                 .any(|noun| self.len > noun.len() && self.tail.ends_with(noun))
             {
                 self.pending_medial = true;
@@ -1897,32 +1990,79 @@ pub fn looks_sensitive(text: &str) -> bool {
         fn is_exact(&self, word: &str) -> bool {
             self.len == word.len() && self.head == word
         }
-        /// Tail segment of a split `pass-…` compound
-        /// (`pass-word=`, `pass-code=`): neither half
-        /// judges alone, the compound does.
-        fn is_pass_tail(&self) -> bool {
-            ["word", "code", "key", "phrase"]
+        /// Tail segment of a split compound
+        /// (`pass-word=`, `recovery-code=`,
+        /// `seed-phrase=`): neither half judges alone,
+        /// the compound does. The preceding segment
+        /// must be a credential-ish prefix, so
+        /// `zip code=` stands.
+        fn is_compound_tail(&self) -> bool {
+            ["word", "words", "code", "key", "phrase", "pair"]
                 .iter()
                 .any(|tail| self.is_exact(tail))
         }
+        fn view_is_benign(&self, len: usize) -> bool {
+            // Only a fully visible view can be an exact
+            // benign compound; plural views strip at
+            // most three letters, so a benign-length
+            // view of a longer segment cannot occur.
+            len <= self.head.len() && BENIGN_SEGMENTS.contains(&&self.head[..len])
+        }
+        fn is_benign(&self) -> bool {
+            if self.len > 48 {
+                return false;
+            }
+            // Exact, `-s`/`-es` plural, and `-ies`
+            // plural of an exact benign compound
+            // (`monkeys=`, `secretaries=`).
+            if self.view_is_benign(self.len) {
+                return true;
+            }
+            if self.head.ends_with('s') && self.view_is_benign(self.len - 1) {
+                return true;
+            }
+            if self.head.ends_with("es") && self.view_is_benign(self.len - 2) {
+                return true;
+            }
+            if self.head.ends_with("ies") {
+                let candidate = format!("{}y", &self.head[..self.len - 3]);
+                if BENIGN_SEGMENTS.contains(&candidate.as_str()) {
+                    return true;
+                }
+            }
+            false
+        }
         fn is_credential(&self) -> bool {
-            if self.len == 0 {
+            if self.len == 0 || self.is_benign() {
                 return false;
             }
             if self.medial_credential {
                 return true;
             }
             // Judge the segment and its plural-stripped
-            // form (`mytokens=` -> `mytoken`,
-            // `sessionids=` -> `sessionid`).
+            // forms (`mytokens=` -> `mytoken`,
+            // `sessionids=` -> `sessionid`,
+            // `passwordies=` -> `password`,
+            // `credentialies=` -> `credential`).
             if self.view_is_credential(self.len, &self.tail) {
                 return true;
             }
-            self.len > 3
-                && self.tail.ends_with('s')
-                && self.view_is_credential(self.len - 1, &self.tail[..self.tail.len() - 1])
+            for strip in [1usize, 2, 3] {
+                let suffix = ["s", "es", "ies"][strip - 1];
+                if self.len > strip + 2
+                    && self.tail.ends_with(suffix)
+                    && self
+                        .view_is_credential(self.len - strip, &self.tail[..self.tail.len() - strip])
+                {
+                    return true;
+                }
+            }
+            false
         }
         fn view_is_credential(&self, len: usize, tail: &str) -> bool {
+            if self.view_is_benign(len) {
+                return false;
+            }
             let head = if self.head.len() >= len {
                 &self.head[..len]
             } else {
@@ -1933,41 +2073,82 @@ pub fn looks_sensitive(text: &str) -> bool {
                 if len == noun.len() && head == *noun {
                     return true;
                 }
-                // Noun head with a generic tail
-                // (`passwordhash=`, `cookievalue=`,
-                // `keyvalue=`), a one-letter respelling
-                // tail (`tokenx=`), or filler-length
-                // tail shielding a strong noun
-                // (`password<130 letters>=` is not a
-                // word). Short nouns stay exact-only
-                // here (`otpcode=` judges via `code`).
                 if len > noun.len() && head.starts_with(noun) {
-                    let rest = &head[noun.len()..];
-                    let rest = rest.strip_prefix('s').unwrap_or(rest);
-                    if rest.len() == 1
+                    let rest_visible = &head[noun.len()..];
+                    let rest_len = len - noun.len();
+                    if STRONG_NOUNS.contains(noun) || MEDIUM_NOUNS.contains(noun) {
+                        // Strong/medium head arms with
+                        // any tail (`passwordstuff=`,
+                        // `sessionstuff=`), except exact
+                        // derivational morphology
+                        // (`secretary=`, `authority=`).
+                        // A tail too long to be fully
+                        // visible is not a derivational
+                        // ending, so it arms.
+                        let derivational = rest_len == rest_visible.len()
+                            && DERIVATIONAL_TAILS.contains(&rest_visible);
+                        if !derivational {
+                            return true;
+                        }
+                    } else if (rest_len == 1 && rest_visible.len() == 1)
                         || GENERIC_TAILS
                             .iter()
-                            .any(|tail_word| rest.starts_with(tail_word))
-                        || (len > 32 && STRONG_NOUNS.contains(noun))
+                            .any(|tail_word| rest_visible.starts_with(tail_word))
                     {
+                        // Weak head with a generic tail
+                        // (`keyvalue=`, `keystuff=`,
+                        // `otpcode=`) or a one-letter
+                        // respelling tail (`keyx=`), where
+                        // `keyboard=`/`keyring=` stand.
                         return true;
                     }
                 }
-                // Glued tail (`mytoken=`, `clientsecret=`).
+                // Glued tail (`mytoken=`, `vaultkey=`,
+                // `tenantcookie=`).
                 if len > noun.len() && tail.ends_with(noun) {
-                    if STRONG_NOUNS.contains(noun) {
+                    if STRONG_NOUNS.contains(noun) || MEDIUM_NOUNS.contains(noun) {
+                        // Any prefix arms a medium tail;
+                        // exact benign compounds
+                        // (`obsession=`, `possession=`)
+                        // were excepted above. A
+                        // one-letter prefix still arms a
+                        // strong tail.
+                        if len > noun.len() {
+                            return true;
+                        }
+                    } else if *noun == "pin" {
+                        // `pin` tails arm only behind a
+                        // credential-ish prefix or filler
+                        // length, so `hairpin=` stands.
+                        if len > 32
+                            || COMPOUND_PREFIXES
+                                .iter()
+                                .any(|prefix| tail[..tail.len() - noun.len()].ends_with(prefix))
+                        {
+                            return true;
+                        }
+                    } else {
+                        // Weak tail (`key`, `otp`, ...)
+                        // behind any prefix; exact benign
+                        // compounds (`monkey=`, `sortkey=`,
+                        // `publickey=`, `hotkey=`) were
+                        // excepted above.
                         return true;
                     }
-                    // Medium/weak tails need a
-                    // credential-ish prefix
-                    // (`secretkey=`, `mysession=`), or a
-                    // filler-length prefix shielding the
-                    // noun; `monkey=`, `sortkey=`,
-                    // `publickey=`, `obsession=` stand.
-                    if len > 32
-                        || COMPOUND_PREFIXES
-                            .iter()
-                            .any(|prefix| tail[..tail.len() - noun.len()].ends_with(prefix))
+                }
+            }
+            // Glued `code`/`phrase`/`word`/`pair` tail
+            // behind a credential-ish prefix
+            // (`recoverycode=`, `seedphrase=` is also a
+            // strong noun, `backupphrase=`), where the
+            // tail alone is ordinary (`barcode=`,
+            // `zipcode=` stand).
+            for tail_word in ["code", "phrase", "word", "words", "pair"] {
+                if len > tail_word.len() && tail.ends_with(tail_word) {
+                    let prefix_part = &tail[..tail.len() - tail_word.len()];
+                    if COMPOUND_PREFIXES
+                        .iter()
+                        .any(|prefix| prefix_part.ends_with(prefix))
                     {
                         return true;
                     }
@@ -2018,19 +2199,171 @@ pub fn looks_sensitive(text: &str) -> bool {
             '\u{3c4}' | '\u{3a4}' => "t",
             '\u{3ba}' | '\u{39a}' => "k",
             '\u{3bd}' | '\u{39d}' => "v",
+            '\u{3b2}' | '\u{392}' => "b",
+            '\u{3b3}' | '\u{393}' => "g",
+            '\u{3b4}' | '\u{394}' => "d",
+            '\u{3b6}' | '\u{396}' => "z",
+            '\u{3b7}' | '\u{397}' => "n",
+            '\u{3b8}' | '\u{398}' => "o",
+            '\u{3bb}' | '\u{39b}' => "l",
+            '\u{3bc}' | '\u{39c}' => "m",
+            '\u{3be}' | '\u{39e}' => "x",
+            '\u{3c0}' | '\u{3a0}' => "p",
+            '\u{3c3}' | '\u{3c2}' | '\u{3a3}' => "s",
+            '\u{3c6}' | '\u{3a6}' => "f",
+            '\u{3c8}' | '\u{3a8}' => "y",
+            '\u{3c9}' | '\u{3a9}' => "o",
+            '\u{432}' | '\u{412}' => "b",
+            '\u{43a}' | '\u{41a}' => "k",
+            '\u{43c}' | '\u{41c}' => "m",
+            '\u{43d}' | '\u{41d}' => "h",
+            '\u{442}' | '\u{422}' => "t",
+            '\u{454}' | '\u{404}' => "e",
             _ => return None,
         })
     }
 
-    /// Decode percent escapes, `\uXXXX`/`\xXX` literal
-    /// escapes, and HTML entities (numeric and the
-    /// separator names), so an encoded separator or
-    /// assignment (`api%5fkey=`, `password%3d…`,
-    /// `pass\u0077ord=`, `pass&#119;ord=`) is judged
-    /// on its revealed form. Bounded passes for
-    /// multiply-encoded text; every pass only shrinks
-    /// or keeps the text. `None` when nothing decoded.
-    fn decode_escapes(text: &str) -> Option<String> {
+    /// Fold a script-variant Latin letter (enclosed,
+    /// mathematical alphanumeric, regional indicator,
+    /// squared, letterlike, modifier) to its base
+    /// letter by category range, not by enumerating
+    /// spellings: `\u{24ab}assword=` (parenthesised p)
+    /// and `\u{1d429}assword=` (mathematical bold p)
+    /// judge as `password=`.
+    fn fold_script(c: char) -> Option<char> {
+        let cp = c as u32;
+        // Mathematical alphanumeric blocks: thirteen
+        // styles, each 52 consecutive codepoints
+        // (A-Z then a-z; a few slots are reserved where
+        // a letterlike symbol substitutes, and folding
+        // those codepoints anyway is fail-closed).
+        for start in [
+            0x1d400, 0x1d434, 0x1d468, 0x1d49c, 0x1d4d0, 0x1d504, 0x1d538, 0x1d56c, 0x1d5a0,
+            0x1d5d4, 0x1d608, 0x1d63c, 0x1d670,
+        ] {
+            if (start..start + 52).contains(&cp) {
+                let offset = cp - start;
+                let base = if offset < 26 { b'a' } else { b'a' - 26 };
+                return Some(char::from(base + offset as u8));
+            }
+        }
+        // Enclosed / squared / regional-indicator
+        // Latin letters, each a 26-letter run.
+        for start in [
+            0x24b6,  // circled A-Z
+            0x24d0,  // circled a-z
+            0x249c,  // parenthesised a-z
+            0x1f130, // squared A-Z
+            0x1f150, // negative circled A-Z
+            0x1f170, // negative squared A-Z
+            0x1f1e6, // regional indicator A-Z
+            0xff21,  // fullwidth A-Z
+            0xff41,  // fullwidth a-z
+        ] {
+            if (start..start + 26).contains(&cp) {
+                return Some(char::from(b'a' + (cp - start) as u8));
+            }
+        }
+        Some(match c {
+            // Letterlike symbols.
+            '\u{2102}' | '\u{212d}' => 'c',
+            '\u{210b}' | '\u{210c}' | '\u{210d}' => 'h',
+            '\u{2110}' | '\u{2111}' => 'i',
+            '\u{2112}' | '\u{2113}' => 'l',
+            '\u{2115}' => 'n',
+            '\u{2119}' | '\u{2117}' => 'p',
+            '\u{211a}' => 'q',
+            '\u{211b}' | '\u{211c}' | '\u{211e}' => 'r',
+            '\u{2124}' => 'z',
+            '\u{212c}' => 'b',
+            '\u{2130}' | '\u{212f}' | '\u{213c}' => 'e',
+            '\u{2131}' => 'f',
+            '\u{2133}' => 'm',
+            '\u{2134}' => 'o',
+            '\u{2135}' => 'a',
+            '\u{212a}' => 'k',
+            '\u{212b}' => 'a',
+            '\u{212e}' => 'e',
+            '\u{2136}' => 'g',
+            '\u{2138}' => 'k',
+            '\u{2139}' => 'i',
+            // Modifier / superscript small letters.
+            '\u{1d43}' => 'a',
+            '\u{1d47}' => 'b',
+            '\u{1d9c}' => 'c',
+            '\u{1d48}' => 'd',
+            '\u{1d49}' => 'e',
+            '\u{1da0}' => 'f',
+            '\u{1d4d}' => 'g',
+            '\u{2b0}' => 'h',
+            '\u{207f}' => 'n',
+            '\u{2071}' => 'i',
+            '\u{2b2}' => 'j',
+            '\u{1d4f}' => 'k',
+            '\u{2e1}' => 'l',
+            '\u{1d50}' => 'm',
+            '\u{1d52}' => 'o',
+            '\u{1d56}' => 'p',
+            '\u{2b3}' => 'r',
+            '\u{2e2}' => 's',
+            '\u{1d57}' => 't',
+            '\u{1d58}' => 'u',
+            '\u{1d5b}' => 'v',
+            '\u{2b7}' => 'w',
+            '\u{2e3}' => 'x',
+            '\u{2b8}' => 'y',
+            '\u{1dbb}' => 'z',
+            '\u{2090}' => 'a',
+            '\u{2091}' => 'e',
+            '\u{2092}' => 'o',
+            '\u{2093}' => 'x',
+            '\u{2095}' => 'h',
+            '\u{2096}' => 'k',
+            '\u{2097}' => 'l',
+            '\u{2098}' => 'm',
+            '\u{2099}' => 'n',
+            '\u{209a}' => 'p',
+            '\u{209b}' => 's',
+            '\u{209c}' => 't',
+            '\u{1d62}' => 'i',
+            '\u{1d63}' => 'r',
+            '\u{1d64}' => 'u',
+            '\u{1d65}' => 'v',
+            _ => return None,
+        })
+    }
+
+    /// Fold any letter variant to its base letter(s):
+    /// accented/homoglyph first, then script variants.
+    fn fold_letter(c: char) -> Option<(char, Option<char>)> {
+        if let Some(base) = fold_accent(c) {
+            let mut chars = base.chars();
+            let first = chars.next()?;
+            return Some((first, chars.next()));
+        }
+        fold_script(c).map(|base| (base, None))
+    }
+
+    /// Decode percent escapes, literal backslash
+    /// escapes (`\uXXXX`, `\u{...}`, `\UXXXXXXXX`,
+    /// `\xXX`, `\x{...}`, `\o{...}`, octal `\ooo`), and
+    /// HTML entities (numeric and named, with or
+    /// without the trailing semicolon), so an encoded
+    /// separator, assignment, or letter (`api%5fkey=`,
+    /// `password%3d…`, `pass\u0077ord=`,
+    /// `pass\u{0077}ord=`, `pass&#119ord=`,
+    /// `pass&wopf;ord=`, `token&equalsx`) is judged on
+    /// its revealed form. Decoding repeats to a
+    /// fixpoint for multiply-encoded text
+    /// (`token%2525253d…`); every pass strictly
+    /// shrinks the text, and the pass count is capped
+    /// so hostile nesting stays linear. Returns the
+    /// decoded text and whether decodable escape
+    /// markers remain after the cap: residual markers
+    /// fail closed in the caller rather than leaking
+    /// past a finite decode bound. `None` when nothing
+    /// decoded.
+    fn decode_escapes(text: &str) -> Option<(String, bool)> {
         fn hex_val(b: u8) -> Option<u32> {
             match b {
                 b'0'..=b'9' => Some(u32::from(b - b'0')),
@@ -2038,6 +2371,90 @@ pub fn looks_sensitive(text: &str) -> bool {
                 b'A'..=b'F' => Some(u32::from(b - b'A' + 10)),
                 _ => None,
             }
+        }
+        /// Named HTML entity to its character, judged
+        /// case-insensitively (fail-closed): separator
+        /// names, math-letter names (`wopf`, `afr`,
+        /// `ascr` — a letter plus a script suffix), and
+        /// accented-letter names (`eacute`, `agrave` —
+        /// a letter plus an accent suffix, folded to
+        /// the base letter).
+        fn named_entity(body: &str) -> Option<char> {
+            let lower = body.to_ascii_lowercase();
+            let named = match lower.as_str() {
+                "equals" => '=',
+                "colon" => ':',
+                "lowbar" => '_',
+                "hyphen" | "dash" => '-',
+                "period" => '.',
+                "sol" => '/',
+                "plus" => '+',
+                "commat" => '@',
+                "num" => '#',
+                "percnt" => '%',
+                "ast" => '*',
+                "bsol" => '\\',
+                "verbar" => '|',
+                "tilde" => '~',
+                "grave" => '`',
+                "excl" => '!',
+                "dollar" => '$',
+                "hat" => '^',
+                "lpar" => '(',
+                "rpar" => ')',
+                "lsqb" => '[',
+                "rsqb" => ']',
+                "lcub" => '{',
+                "rcub" => '}',
+                "lt" => '<',
+                "gt" => '>',
+                "quot" => '"',
+                "apos" => '\'',
+                "amp" => '&',
+                "semi" => ';',
+                "comma" => ',',
+                "quest" => '?',
+                "tab" => '\t',
+                "newline" => '\n',
+                "nbsp" => ' ',
+                "szlig" => 'ß',
+                "aelig" => 'æ',
+                "oelig" => 'œ',
+                "eth" => 'ð',
+                "thorn" => 'þ',
+                "oslash" => 'ø',
+                "aring" => 'å',
+                "ccedil" => 'ç',
+                _ => {
+                    let bytes = lower.as_bytes();
+                    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() {
+                        let suffix = &lower[1..];
+                        if matches!(suffix, "opf" | "fr" | "scr")
+                            || matches!(
+                                suffix,
+                                "acute"
+                                    | "grave"
+                                    | "uml"
+                                    | "circ"
+                                    | "tilde"
+                                    | "ring"
+                                    | "cedil"
+                                    | "caron"
+                                    | "breve"
+                                    | "macr"
+                                    | "ogon"
+                                    | "dblac"
+                                    | "dot"
+                                    | "slash"
+                            )
+                        {
+                            return Some(char::from(bytes[0]));
+                        }
+                    }
+                    return None;
+                }
+            };
+            Some(named)
         }
         fn one_pass(text: &str) -> Option<String> {
             let bytes = text.as_bytes();
@@ -2055,90 +2472,178 @@ pub fn looks_sensitive(text: &str) -> bool {
                         continue;
                     }
                 }
-                // Literal `\uXXXX` / `\xXX` escape.
-                if b == b'\\' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'u' | b'x') {
-                    let digits = if bytes[i + 1] == b'u' { 4 } else { 2 };
-                    let value = if i + 2 + digits <= bytes.len() {
-                        bytes[i + 2..i + 2 + digits]
-                            .iter()
-                            .try_fold(0u32, |acc, &d| hex_val(d).map(|v| acc * 16 + v))
-                            .and_then(char::from_u32)
+                // Literal backslash escapes: `\uXXXX`,
+                // `\u{...}`, `\UXXXXXXXX`, `\xXX`,
+                // `\x{...}`, `\o{...}`, octal `\ooo`.
+                if b == b'\\' && i + 1 < bytes.len() {
+                    let kind = bytes[i + 1];
+                    let decoded: Option<(char, usize)> = if matches!(kind, b'u' | b'x' | b'o')
+                        && i + 2 < bytes.len()
+                        && bytes[i + 2] == b'{'
+                    {
+                        // Brace form: digits up to `}`.
+                        let radix = if kind == b'o' { 8 } else { 16 };
+                        let mut value: u32 = 0;
+                        let mut j = i + 3;
+                        let mut digits = 0;
+                        while j < bytes.len() && bytes[j] != b'}' && digits < 8 {
+                            match hex_val(bytes[j]).filter(|v| *v < radix) {
+                                Some(v) => {
+                                    value = value
+                                        .saturating_mul(radix)
+                                        .saturating_add(v)
+                                        .min(0x11_0000);
+                                    j += 1;
+                                    digits += 1;
+                                }
+                                None => break,
+                            }
+                        }
+                        if digits > 0 && j < bytes.len() && bytes[j] == b'}' {
+                            char::from_u32(value).map(|c| (c, j + 1 - i))
+                        } else {
+                            None
+                        }
+                    } else if matches!(kind, b'u' | b'U' | b'x') {
+                        let digits = match kind {
+                            b'u' => 4,
+                            b'U' => 8,
+                            _ => 2,
+                        };
+                        if i + 2 + digits <= bytes.len() {
+                            let value =
+                                bytes[i + 2..i + 2 + digits]
+                                    .iter()
+                                    .try_fold(0u32, |acc, &d| {
+                                        hex_val(d).map(|v| acc.saturating_mul(16).saturating_add(v))
+                                    });
+                            match value {
+                                // UTF-16 surrogate pair:
+                                // `\ud83d\ude00` is one
+                                // character (a separator),
+                                // not two letter segments.
+                                Some(high)
+                                    if kind == b'u'
+                                        && (0xd800..0xdc00).contains(&high)
+                                        && i + 12 <= bytes.len()
+                                        && bytes[i + 6] == b'\\'
+                                        && bytes[i + 7] == b'u' =>
+                                {
+                                    bytes[i + 8..i + 12]
+                                        .iter()
+                                        .try_fold(0u32, |acc, &d| hex_val(d).map(|v| acc * 16 + v))
+                                        .filter(|low| (0xdc00..0xe000).contains(low))
+                                        .and_then(|low| {
+                                            char::from_u32(
+                                                0x1_0000 + ((high - 0xd800) << 10) + (low - 0xdc00),
+                                            )
+                                        })
+                                        .map(|c| (c, 12))
+                                }
+                                Some(value) => char::from_u32(value).map(|c| (c, 2 + digits)),
+                                None => None,
+                            }
+                        } else {
+                            None
+                        }
+                    } else if (b'0'..=b'7').contains(&kind)
+                        && i + 3 < bytes.len()
+                        && (b'0'..=b'7').contains(&bytes[i + 2])
+                        && (b'0'..=b'7').contains(&bytes[i + 3])
+                    {
+                        let value = u32::from(kind - b'0') * 64
+                            + u32::from(bytes[i + 2] - b'0') * 8
+                            + u32::from(bytes[i + 3] - b'0');
+                        char::from_u32(value).map(|c| (c, 4))
                     } else {
                         None
                     };
-                    if let Some(c) = value {
+                    if let Some((c, consumed)) = decoded {
                         let mut buf = [0u8; 4];
                         out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
-                        i += 2 + digits;
+                        i += consumed;
                         changed = true;
                         continue;
                     }
                 }
-                // HTML entity: `&#119;`, `&#x77;`, or a
-                // named separator (`&equals;`).
-                let semi = if b == b'&' {
-                    bytes[i + 1..]
-                        .iter()
-                        .take(10)
-                        .position(|&c| c == b';')
-                        .map(|p| i + 1 + p)
-                } else {
-                    None
-                };
-                if let Some(semi) = semi {
-                    let body = &text[i + 1..semi];
-                    let decoded = if let Some(num) = body.strip_prefix('#') {
-                        let value = if let Some(hex) =
-                            num.strip_prefix('x').or_else(|| num.strip_prefix('X'))
-                        {
-                            u32::from_str_radix(hex, 16).ok()
-                        } else {
-                            num.parse::<u32>().ok()
-                        };
-                        value.and_then(char::from_u32)
-                    } else {
-                        match body {
-                            "equals" => Some('='),
-                            "colon" => Some(':'),
-                            "lowbar" => Some('_'),
-                            "hyphen" | "dash" => Some('-'),
-                            "period" => Some('.'),
-                            "sol" => Some('/'),
-                            "plus" => Some('+'),
-                            "commat" => Some('@'),
-                            "num" => Some('#'),
-                            "percnt" => Some('%'),
-                            "ast" => Some('*'),
-                            "bsol" => Some('\\'),
-                            "verbar" => Some('|'),
-                            "tilde" => Some('~'),
-                            "grave" => Some('`'),
-                            "excl" => Some('!'),
-                            "dollar" => Some('$'),
-                            "Hat" => Some('^'),
-                            "lpar" => Some('('),
-                            "rpar" => Some(')'),
-                            "lsqb" => Some('['),
-                            "rsqb" => Some(']'),
-                            "lcub" => Some('{'),
-                            "rcub" => Some('}'),
-                            "lt" => Some('<'),
-                            "gt" => Some('>'),
-                            "quot" => Some('"'),
-                            "apos" => Some('\''),
-                            "amp" => Some('&'),
-                            "semi" => Some(';'),
-                            "comma" => Some(','),
-                            "quest" => Some('?'),
-                            _ => None,
+                // HTML entity, with or without the
+                // trailing semicolon: `&#119;`,
+                // `&#119ord`, `&#x77;`, `&equals;`,
+                // `&equalsx`, `&wopf;`.
+                if b == b'&' && i + 1 < bytes.len() {
+                    if bytes[i + 1] == b'#' {
+                        // Numeric: consume every digit
+                        // (leading zeros included), value
+                        // capped so hostile digit runs
+                        // cannot overflow.
+                        let hex = i + 2 < bytes.len() && matches!(bytes[i + 2], b'x' | b'X');
+                        let start_digits = if hex { i + 3 } else { i + 2 };
+                        let mut value: u32 = 0;
+                        let mut j = start_digits;
+                        while j < bytes.len() {
+                            let digit = if hex {
+                                hex_val(bytes[j])
+                            } else if bytes[j].is_ascii_digit() {
+                                Some(u32::from(bytes[j] - b'0'))
+                            } else {
+                                None
+                            };
+                            match digit {
+                                Some(v) => {
+                                    value = value
+                                        .saturating_mul(if hex { 16 } else { 10 })
+                                        .saturating_add(v)
+                                        .min(0x11_0000);
+                                    j += 1;
+                                }
+                                None => break,
+                            }
                         }
-                    };
-                    if let Some(c) = decoded {
-                        let mut buf = [0u8; 4];
-                        out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
-                        i = semi + 1;
-                        changed = true;
-                        continue;
+                        if j > start_digits {
+                            if let Some(c) = char::from_u32(value) {
+                                let mut buf = [0u8; 4];
+                                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                                // Optional semicolon.
+                                i = if j < bytes.len() && bytes[j] == b';' {
+                                    j + 1
+                                } else {
+                                    j
+                                };
+                                changed = true;
+                                continue;
+                            }
+                        }
+                    } else if bytes[i + 1].is_ascii_alphabetic() {
+                        // Named: longest known-name prefix
+                        // of the following letter run, so a
+                        // semicolon-less `&equalsx` still
+                        // decodes `=` and leaves `x`.
+                        let mut j = i + 1;
+                        while j < bytes.len() && bytes[j].is_ascii_alphanumeric() && j - i <= 16 {
+                            j += 1;
+                        }
+                        let run = &text[i + 1..j];
+                        let mut decoded: Option<(char, usize)> = None;
+                        for len in (2..=run.len()).rev() {
+                            if let Some(c) = named_entity(&run[..len]) {
+                                decoded = Some((c, len));
+                                break;
+                            }
+                        }
+                        if let Some((c, len)) = decoded {
+                            let mut buf = [0u8; 4];
+                            out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                            let after = i + 1 + len;
+                            // Optional semicolon, only when
+                            // it directly follows the name.
+                            i = if after < bytes.len() && bytes[after] == b';' {
+                                after + 1
+                            } else {
+                                after
+                            };
+                            changed = true;
+                            continue;
+                        }
                     }
                 }
                 out.push(b);
@@ -2147,13 +2652,18 @@ pub fn looks_sensitive(text: &str) -> bool {
             changed.then(|| String::from_utf8_lossy(&out).into_owned())
         }
         let mut current = one_pass(text)?;
-        for _ in 0..2 {
+        // Decode to a fixpoint, capped: each pass
+        // strictly shrinks the text, so 32 passes stay
+        // linear; anything still decodable past the cap
+        // is reported as residual and fails closed.
+        for _ in 0..32 {
             match one_pass(&current) {
                 Some(next) => current = next,
-                None => break,
+                None => return Some((current, false)),
             }
         }
-        Some(current)
+        let residual = one_pass(&current).is_some();
+        Some((current, residual))
     }
 
     {
@@ -2162,7 +2672,14 @@ pub fn looks_sensitive(text: &str) -> bool {
         let decoded;
         let scan_text: &str = if t.contains(['%', '\\', '&']) {
             match decode_escapes(t) {
-                Some(d) => {
+                Some((d, residual)) => {
+                    // Escape markers still decodable past
+                    // the decode cap fail closed: deeply
+                    // nested encoding is not benign text,
+                    // and a finite bound must not leak.
+                    if residual {
+                        return true;
+                    }
                     decoded = d;
                     &decoded
                 }
@@ -2181,8 +2698,20 @@ pub fn looks_sensitive(text: &str) -> bool {
                 .rposition(|v| !v.is_whitespace() && !matches!(v, '"' | '\'' | '`'));
             let mut segment = KeySegment::default();
             let mut context_credential = false;
-            let mut prev_segment_pass = false;
+            // Previous completed segment, when short
+            // enough to be a compound prefix
+            // (`pass-word=`, `recovery-code=`,
+            // `seed-phrase=`).
+            let mut prev_segment = String::new();
             let mut prev: Option<char> = None;
+            // A segment judges alone, or as the tail of
+            // a split compound behind a credential-ish
+            // prefix segment.
+            let segment_judges = |segment: &KeySegment, prev_segment: &str| {
+                segment.is_credential()
+                    || (segment.is_compound_tail()
+                        && (prev_segment == "pass" || COMPOUND_PREFIXES.contains(&prev_segment)))
+            };
             for (idx, &c) in chars.iter().enumerate() {
                 if c == '=' || c == ':' {
                     // A value must follow, past any
@@ -2192,10 +2721,7 @@ pub fn looks_sensitive(text: &str) -> bool {
                     // `password=<LF>abc123` is an
                     // assignment.
                     let has_value = last_value_pos.is_some_and(|pos| pos > idx);
-                    if has_value
-                        && (context_credential
-                            || segment.is_credential()
-                            || (prev_segment_pass && segment.is_pass_tail()))
+                    if has_value && (context_credential || segment_judges(&segment, &prev_segment))
                     {
                         return true;
                     }
@@ -2204,7 +2730,7 @@ pub fn looks_sensitive(text: &str) -> bool {
                     // before them cannot shield the key.
                     segment.clear();
                     context_credential = false;
-                    prev_segment_pass = false;
+                    prev_segment.clear();
                     prev = Some(c);
                     continue;
                 }
@@ -2216,10 +2742,10 @@ pub fn looks_sensitive(text: &str) -> bool {
                     prev = Some(c);
                     continue;
                 }
-                let folded: Option<&str> = if c.is_ascii_alphabetic() {
+                let folded = if c.is_ascii_alphabetic() {
                     None
                 } else {
-                    fold_accent(c)
+                    fold_letter(c)
                 };
                 if c.is_ascii_alphabetic() || folded.is_some() {
                     // Camel-case transition splits the
@@ -2233,15 +2759,19 @@ pub fn looks_sensitive(text: &str) -> bool {
                                 || (p.is_uppercase() && next.is_some_and(|n| n.is_lowercase()))
                         });
                     if camel_boundary {
-                        context_credential |= segment.is_credential()
-                            || (prev_segment_pass && segment.is_pass_tail());
-                        prev_segment_pass = segment.is_exact("pass");
+                        context_credential |= segment_judges(&segment, &prev_segment);
+                        prev_segment = if segment.len <= 16 {
+                            segment.head.clone()
+                        } else {
+                            String::new()
+                        };
                         segment.clear();
                     }
                     match folded {
-                        Some(base) => {
-                            for f in base.chars() {
-                                segment.push(f);
+                        Some((first, second)) => {
+                            segment.push(first);
+                            if let Some(second) = second {
+                                segment.push(second);
                             }
                         }
                         None => segment.push(c.to_ascii_lowercase()),
@@ -2249,9 +2779,12 @@ pub fn looks_sensitive(text: &str) -> bool {
                 } else {
                     // Any other character is a segment
                     // separator inside the key context.
-                    context_credential |=
-                        segment.is_credential() || (prev_segment_pass && segment.is_pass_tail());
-                    prev_segment_pass = segment.is_exact("pass");
+                    context_credential |= segment_judges(&segment, &prev_segment);
+                    prev_segment = if segment.len <= 16 {
+                        segment.head.clone()
+                    } else {
+                        String::new()
+                    };
                     segment.clear();
                 }
                 prev = Some(c);
@@ -2263,6 +2796,31 @@ pub fn looks_sensitive(text: &str) -> bool {
     for keyword in ["api_key", "apikey", "password", "secret", "access_token"] {
         let mut from = 0;
         while let Some(pos) = find_ascii_case_insensitive(t.as_bytes(), keyword.as_bytes(), from) {
+            // A keyword glued into a derivational or
+            // exact benign word (`secretary=`,
+            // `secretaries=`, `passwordless`) is that
+            // word, not a keyword with a value; the
+            // assignment scan above already judged any
+            // glued compound that should judge.
+            let glued: String = t[pos + keyword.len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphabetic())
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            if !glued.is_empty() {
+                let word = format!("{keyword}{glued}");
+                let ies_y = word
+                    .strip_suffix("ies")
+                    .map(|stem| format!("{stem}y"))
+                    .unwrap_or_default();
+                if DERIVATIONAL_TAILS.contains(&glued.as_str())
+                    || BENIGN_SEGMENTS.contains(&word.as_str())
+                    || BENIGN_SEGMENTS.contains(&ies_y.as_str())
+                {
+                    from = pos + keyword.len();
+                    continue;
+                }
+            }
             let rest = t[pos + keyword.len()..].trim_start_matches([' ', '\t', ':', '=']);
             let (rest, explicit_is) = match rest.strip_prefix("is ") {
                 Some(r) => (r, true),
@@ -2887,6 +3445,128 @@ mod tests {
         assert!(looks_sensitive(&format!("{filler}password=abc123")));
         assert!(looks_sensitive(&format!("{filler}session=abc123")));
         assert!(!looks_sensitive(&format!("{filler}=abc123")));
+    }
+
+    #[test]
+    fn remy_2586_generative_assignment_judgement() {
+        // Strong/medium head with any tail, medium/weak
+        // tail behind any prefix, -ies morphology,
+        // neighbouring nouns, medial medium/weak,
+        // encoding/script bounds: judged by category,
+        // not by extending the noun/tail/prefix tables.
+        for t in [
+            // Generic-tail vocabulary no longer expires.
+            "passwordstuff=abc123",
+            "secretstuff=abc123",
+            "passwordthing=abc123",
+            "tokenstuff=abc123",
+            "authstuff=abc123",
+            "sessionstuff=abc123",
+            "passworditem=abc123",
+            "passwordnote=abc123",
+            "tokenitem=abc123",
+            "secretthing=abc123",
+            "credentialstuff=abc123",
+            "passwordbanana=abc123",
+            "keystuff=abc123",
+            // Compound-prefix vocabulary no longer expires.
+            "vaultkey=abc123",
+            "deploykey=abc123",
+            "productkey=abc123",
+            "tenantkey=abc123",
+            "projectkey=abc123",
+            "workspacekey=abc123",
+            "domainkey=abc123",
+            "sitekey=abc123",
+            "dbkey=abc123",
+            "orgkey=abc123",
+            "tenantsession=abc123",
+            "tenantcookie=abc123",
+            // Noun/morphology neighbours.
+            "authorisation=abc123",
+            "authorization=abc123",
+            "passwordies=abc123",
+            "tokenies=abc123",
+            "credentialies=abc123",
+            "mnemonic=abc123",
+            "mnemonicphrase=abc123",
+            "seedphrase=abc123",
+            "seed-phrase=abc123",
+            "seedPhrase=abc123",
+            "recoverycode=abc123",
+            "verificationcode=abc123",
+            "resetcode=abc123",
+            "activationcode=abc123",
+            "recovery-code=abc123",
+            "recoveryCode=abc123",
+            "backupphrase=abc123",
+            "keypair=abc123",
+            // Medial medium/weak with filler both sides.
+            "fillerkeyfiller=abc123",
+            "fillersessionfiller=abc123",
+            "fillercookiefiller=abc123",
+            "fillerbearerfiller=abc123",
+            "vaultkeyvalue=abc123",
+            "mykeyvalue=abc123",
+            // Encoding/script bounds.
+            "token%2525253dabc123",
+            "token%252525253dabc123",
+            "pass\\u{0077}ord=abc123",
+            "pass\\U00000077ord=abc123",
+            "pass\\x{77}ord=abc123",
+            "pass\\167ord=abc123",
+            "pass&#119ord=abc123",
+            "token&equalsx",
+            "token&equalsabc123",
+            "pass&wopf;ord=abc123",
+            "p&agrave;ssword=abc123",
+            "\u{24ab}assword=abc123",
+            "\u{24df}assword=abc123",
+            "\u{1d429}assword=abc123",
+            "\u{1f1f5}assword=abc123",
+            "xsession=abc123",
+            "xkey=abc123",
+            "pass\\ud83d\\ude00word=abc123",
+            "\u{3c0}assword=abc123",
+        ] {
+            assert!(looks_sensitive(t), "{t}");
+        }
+        // Benign neighbours stand: exact benign
+        // compounds, derivational morphology, ordinary
+        // `code` tails, and prose.
+        for t in [
+            "monkey=abc123",
+            "monkeys=abc123",
+            "donkey=abc123",
+            "turkey=abc123",
+            "hotkey=abc123",
+            "sortkey=abc123",
+            "publickey=abc123",
+            "obsession=abc123",
+            "possession=abc123",
+            "possessions=abc123",
+            "secretary=abc123",
+            "secretaries=abc123",
+            "tokenizer=abc123",
+            "tokenizers=abc123",
+            "author=abc123",
+            "authority=abc123",
+            "authentic=abc123",
+            "keyboard=abc123",
+            "keyring=abc123",
+            "keynote=abc123",
+            "keyword=abc123",
+            "barcode=abc123",
+            "zipcode=abc123",
+            "postcode=abc123",
+            "areacode=abc123",
+            "zip code=abc123",
+            "hairpin=abc123",
+            "shopping=abc123",
+            "the token economy grew",
+        ] {
+            assert!(!looks_sensitive(t), "{t}");
+        }
     }
 
     #[test]
