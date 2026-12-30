@@ -68,8 +68,9 @@ use crate::signing::{
 };
 use crate::{
     check_case_collisions, check_rel_path, create_symlink, create_unique_temp, ensure_real_dir,
-    ensure_rel_dirs, hex, invalid, is_sha256_hex, read_manifest_text, remove_partial_dir,
-    snapshot_files_ancestor_unsafe, BackupError, Result, SnapshotManifest, MANIFEST_NAME,
+    ensure_rel_dirs, hex, invalid, is_sha256_hex, is_windows_reserved_component,
+    read_manifest_text, remove_partial_dir, snapshot_files_ancestor_unsafe, BackupError, Result,
+    SnapshotManifest, MANIFEST_NAME,
 };
 
 pub const BUNDLE_MAGIC: &[u8] = b"CRABBY-BUNDLE 1\n";
@@ -492,8 +493,9 @@ fn valid_component(id: &str) -> bool {
     // refuse here too, not only in the manifest header check.
     // Windows-alias spellings refuse for the same reason
     // `check_rel_path` refuses them in recorded paths: a
-    // reserved device stem (CON/PRN/AUX/NUL/COM1-9/LPT1-9,
-    // any extension) names no directory, a trailing dot or
+    // reserved device stem (the shared
+    // `is_windows_reserved_component` judgement, any
+    // extension) names no directory, a trailing dot or
     // space is stripped by Win32 (`docs.` lands as `docs`,
     // colliding with a real `docs` job), `:` is an alternate
     // data stream / drive spelling, and `<>"|?*` are not
@@ -502,12 +504,6 @@ fn valid_component(id: &str) -> bool {
     // from the catalogues that skip dot entries. Real job
     // ids are slugs and snapshot ids are timestamps, so no
     // writer-produced id is affected.
-    let stem = id.split('.').next().unwrap_or("").to_ascii_uppercase();
-    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (stem.len() == 4
-            && (stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.as_bytes()[3].is_ascii_digit()
-            && stem.as_bytes()[3] != b'0');
     !id.is_empty()
         && id.len() <= 255
         && !id.contains(['/', '\\', '\0', ':', '<', '>', '"', '|', '?', '*'])
@@ -515,7 +511,7 @@ fn valid_component(id: &str) -> bool {
         && !crate::has_invisible_format(id)
         && !id.starts_with(['.', ' '])
         && !id.ends_with(['.', ' '])
-        && !reserved
+        && !is_windows_reserved_component(id)
 }
 
 /// Read and fully verify a bundle (every payload re-hashed,
@@ -599,19 +595,19 @@ fn inspect_bundle_full(
             b'C' => {
                 let Some(want_len) = want_chunks.get(&head.name) else {
                     return invalid(format!(
-                        "bundle carries unreferenced chunk {}",
+                        "bundle carries unreferenced chunk {:?}",
                         crate::preview(&head.name)
                     ));
                 };
                 if head.len != u64::from(*want_len) || head.sha256_hex != head.name {
                     return invalid(format!(
-                        "bundle chunk {} header is inconsistent",
+                        "bundle chunk {:?} header is inconsistent",
                         crate::preview(&head.name)
                     ));
                 }
                 if !seen_chunks.insert(head.name.clone()) {
                     return invalid(format!(
-                        "bundle carries chunk {} twice",
+                        "bundle carries chunk {:?} twice",
                         crate::preview(&head.name)
                     ));
                 }
@@ -873,19 +869,19 @@ pub fn execute_bundle_import_with_trust(
                 b'C' => {
                     let Some(want_len) = want_chunks.get(&head.name) else {
                         return invalid(format!(
-                            "bundle carries unreferenced chunk {}",
+                            "bundle carries unreferenced chunk {:?}",
                             crate::preview(&head.name)
                         ));
                     };
                     if head.len != u64::from(*want_len) || head.sha256_hex != head.name {
                         return invalid(format!(
-                            "bundle chunk {} header is inconsistent",
+                            "bundle chunk {:?} header is inconsistent",
                             crate::preview(&head.name)
                         ));
                     }
                     if !seen_chunks.insert(head.name.clone()) {
                         return invalid(format!(
-                            "bundle carries chunk {} twice",
+                            "bundle carries chunk {:?} twice",
                             crate::preview(&head.name)
                         ));
                     }
@@ -919,7 +915,7 @@ pub fn execute_bundle_import_with_trust(
                         // overwrite) when they do not check out.
                         if read_chunk_plain(&store, &head.name, plain_len).is_none() {
                             return invalid(format!(
-                                "chunk store corrupt: chunk {} is present but does not hash-verify; refusing to reuse it",
+                                "chunk store corrupt: chunk {:?} is present but does not hash-verify; refusing to reuse it",
                                 crate::preview(&head.name)
                             ));
                         }
@@ -933,7 +929,7 @@ pub fn execute_bundle_import_with_trust(
                         .unwrap_or(false)
                     {
                         return invalid(format!(
-                            "chunk store corrupt: chunk {} exists but is not a plain or compressed {}-byte chunk",
+                            "chunk store corrupt: chunk {:?} exists but is not a plain or compressed {}-byte chunk",
                             crate::preview(&head.name), head.len
                         ));
                     } else {
@@ -947,7 +943,7 @@ pub fn execute_bundle_import_with_trust(
                             // Appeared between the presence check
                             // and the store: same reuse rule.
                             return invalid(format!(
-                                "chunk store corrupt: chunk {} is present but does not hash-verify; refusing to reuse it",
+                                "chunk store corrupt: chunk {:?} is present but does not hash-verify; refusing to reuse it",
                                 crate::preview(&head.name)
                             ));
                         }
@@ -1076,8 +1072,11 @@ mod tests {
             "docs.v2",
             "com10",
             "console",
+            "conin",
+            "com1a",
         ] {
             assert!(valid_component(ok), "{ok:?} must stay valid");
+            assert!(check_rel_path(ok).is_ok(), "{ok:?} path must stay valid");
         }
         for bad in [
             "CON",
@@ -1087,6 +1086,17 @@ mod tests {
             "NUL",
             "COM1",
             "lpt9.txt",
+            "COM0",
+            "LPT0",
+            "COM0.txt",
+            "COM¹",
+            "COM².txt",
+            "LPT³",
+            "CONIN$",
+            "CONOUT$",
+            "conin$.txt",
+            "con .txt",
+            "com1 .txt",
             "docs.",
             "docs ",
             " docs",
@@ -1104,6 +1114,52 @@ mod tests {
         ] {
             assert!(!valid_component(bad), "{bad:?} must refuse");
         }
+        // The shared judgement: recorded paths refuse the
+        // same reserved spellings, in any component.
+        for bad in [
+            "COM0",
+            "LPT0.txt",
+            "COM¹",
+            "COM².txt",
+            "LPT³",
+            "CONIN$",
+            "conout$.txt",
+            "con .txt",
+            "docs/com1 .txt",
+        ] {
+            assert!(check_rel_path(bad).is_err(), "{bad:?} path must refuse");
+        }
+    }
+
+    #[test]
+    fn unreferenced_chunk_error_escapes_hostile_record_name() {
+        // Bounded preview is not safe raw: a control-bearing
+        // chunk name must not forge log lines in the error.
+        let root = tempdir("chunk-escape");
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), b"hello bundle").unwrap();
+        let job = BackupJob::new("Docs", vec![src], root.join("dest"));
+        run_backup(&job, 1_700_000_000).unwrap();
+        let snap = list_snapshots(&job).pop().unwrap();
+        let bundle = root.join("snap.crabbundle");
+        export_bundle(&snap.dir, &bundle).unwrap();
+        let mut bytes = fs::read(&bundle).unwrap();
+        let payload = b"smuggled";
+        let name = "x\nFAKE-LOG-LINE \u{1b}[31m\u{202e}evil";
+        bytes.push(b'C');
+        bytes.extend_from_slice(&(name.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(name.as_bytes());
+        bytes.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+        bytes.extend_from_slice(crate::hex(&foundation::crypto::sha256(payload)).as_bytes());
+        bytes.extend_from_slice(payload);
+        fs::write(&bundle, &bytes).unwrap();
+        let err = inspect_bundle(&bundle).unwrap_err().to_string();
+        assert!(err.contains("unreferenced chunk"), "{err}");
+        assert!(!err.contains('\n'), "raw newline in error: {err:?}");
+        assert!(!err.contains('\u{1b}'), "raw ESC in error: {err:?}");
+        assert!(!err.contains('\u{202e}'), "raw bidi in error: {err:?}");
+        let _ = fs::remove_dir_all(&root);
     }
 
     fn tempdir(tag: &str) -> PathBuf {

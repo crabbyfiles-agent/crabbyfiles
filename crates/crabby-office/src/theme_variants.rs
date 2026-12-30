@@ -113,9 +113,9 @@ impl ThemeVariant {
     pub fn validate(&self) -> Result<(), String> {
         valid_text(&self.name, "theme variant name", 80)?;
         if !VARIANT_KINDS.contains(&self.kind.as_str()) {
+            // No echo: kind is unbounded before validation.
             return Err(format!(
-                "theme variant kind {:?} wants one of {}; refusing",
-                self.kind,
+                "theme variant kind wants one of {}; refusing",
                 VARIANT_KINDS.join("|")
             ));
         }
@@ -137,9 +137,9 @@ impl ThemeVariant {
             }
         }
         if self.effects != "-" && !EFFECTS.contains(&self.effects.as_str()) {
+            // No echo: effects is unbounded before validation.
             return Err(format!(
-                "theme variant effects {:?} wants one of {} or -; refusing",
-                self.effects,
+                "theme variant effects wants one of {} or -; refusing",
                 EFFECTS.join("|")
             ));
         }
@@ -327,9 +327,8 @@ impl ThemeVariantsBook {
         if !header.trim().is_empty() {
             let parts: Vec<&str> = header.split('|').collect();
             if parts.len() != 2 {
-                return Err(format!(
-                    "theme variants header {header:?} wants base-theme|active"
-                ));
+                // No echo: the header is unbounded here.
+                return Err("theme variants header wants base-theme|active".into());
             }
             if !parts[0].trim().is_empty() {
                 book.base_theme = parts[0].trim().into();
@@ -363,7 +362,7 @@ impl ThemeVariantsBook {
                 .variants
                 .iter()
                 .find(|v| v.name.eq_ignore_ascii_case(name))
-                .ok_or_else(|| format!("theme variant {name:?} is not recorded; refusing"))?;
+                .ok_or_else(|| "theme variant is not recorded; refusing".to_string())?;
             let missing = variant.missing_slots();
             if !missing.is_empty() {
                 return Err(format!(
@@ -549,9 +548,8 @@ impl ThemeVariantsBook {
                     .ok_or("theme-variants entry before the book record")?;
                 book.record_entry_candidate(&unesc(rest)?)?;
             } else {
-                return Err(format!(
-                    "theme-variants file has an unknown record {line:?}"
-                ));
+                // No echo: the record line is attacker text.
+                return Err("theme-variants file has an unknown record".into());
             }
         }
         let book = book.ok_or("theme-variants file has no book record")?;
@@ -668,9 +666,18 @@ mod tests {
         book.variants[0].ink = String::new();
         assert!(!book.findings().is_empty());
         // Rejected colour/spec errors do not echo the input.
-        let long = "x".repeat(10_000);
+        let long = "x".repeat(100_000);
         let err = ThemeVariant::parse_spec(&long).unwrap_err();
         assert!(err.len() < 200, "{err}");
+        // Huge kind/effects in an 8-field spec: the refusal
+        // must not echo the unbounded field whole.
+        for spec in [
+            format!("name|{long}|#000000|#FFFFFF|-|-|-|none"),
+            format!("name|light|#000000|#FFFFFF|-|-|-|{long}"),
+        ] {
+            let err = ThemeVariant::parse_spec(&spec).unwrap_err();
+            assert!(err.len() < 200, "error echoes input: {} chars", err.len());
+        }
     }
     #[test]
     fn demo_audit_and_plan() {
