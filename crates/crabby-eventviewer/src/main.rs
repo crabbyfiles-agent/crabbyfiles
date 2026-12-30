@@ -235,7 +235,15 @@ impl Text {
         // path and relied on draw to clean them) and bound the
         // scan: zero-width chars never trip the width break,
         // so an unbounded hostile string was walked in full.
-        let replaced = s.replace(['\n', '\t'], " ");
+        // Bounded prefix only: replacing in the whole hostile
+        // string cloned it before the sanitize cap applied.
+        // The scan budget matches sanitize_terminal_text's, so
+        // the cleaned result is unchanged.
+        let replaced: String = s
+            .chars()
+            .take(8193 * 8 + 64)
+            .map(|c| if matches!(c, '\n' | '\t') { ' ' } else { c })
+            .collect();
         let cleaned = sanitize_terminal_text(&replaced, 8193);
         let capped = cleaned.chars().count() > 8192;
         let cleaned: String = cleaned.chars().take(8192).collect();
@@ -272,7 +280,15 @@ impl Text {
         // over an unbounded hostile message, and a single
         // over-wide word returned as an overflowing line with
         // no truncation marker, were both reachable here.
-        let replaced = s.replace(['\n', '\t'], " ");
+        // Bounded prefix only: replacing in the whole hostile
+        // string cloned it before the sanitize cap applied.
+        // The scan budget matches sanitize_terminal_text's, so
+        // the cleaned result is unchanged.
+        let replaced: String = s
+            .chars()
+            .take(8193 * 8 + 64)
+            .map(|c| if matches!(c, '\n' | '\t') { ' ' } else { c })
+            .collect();
         let cleaned = sanitize_terminal_text(&replaced, 8193);
         let mut truncated = cleaned.chars().count() > 8192;
         let cleaned: String = cleaned.chars().take(8192).collect();
