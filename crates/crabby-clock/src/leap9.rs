@@ -100,8 +100,7 @@ struct TzifCounts {
 }
 
 fn be_u32(bytes: &[u8], at: usize) -> Option<u32> {
-    let b = bytes.get(at..at + 4)?;
-    Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    foundation::checksum::be_u32(bytes, at)
 }
 
 fn be_i32(bytes: &[u8], at: usize) -> Option<i32> {
