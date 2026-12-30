@@ -339,13 +339,26 @@ pub fn fnv1a64(data: &[u8]) -> u64 {
     hash
 }
 
+/// Advance a splitmix64 state in place and return the next
+/// value, matching the identical paint leap16/leap17/quantize
+/// `next_u64` copies this replaces. Deterministic seeding
+/// aid only, not cryptographic.
+pub fn splitmix64_next(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         adler32, adler32_chunked, be_u16, be_u32, below_max1, below_with, compensated_add,
         compensated_add_finite, constant_time_eq, crc32, decompose_f64, der_len, der_wrap,
         exp_neg_parts, fnv1a64, le_u32, le_u64, leb_u32, lit_code, norm360, png_chunk, put_string,
-        put_u32, union_find, unit_f64, xorshift64_below, xorshift64_next, xorshift64star_next,
+        put_u32, splitmix64_next, union_find, unit_f64, xorshift64_below, xorshift64_next,
+        xorshift64star_next,
     };
 
     #[test]
@@ -703,5 +716,20 @@ mod tests {
         assert_eq!(fnv1a64(b"a"), 0xaf63_dc4c_8601_ec8c);
         assert_eq!(fnv1a64(b"foobar"), 0x8594_4171_f739_67e8);
         assert_eq!(fnv1a64(&[0]), 0xaf63_bd4c_8601_b7df);
+    }
+
+    #[test]
+    fn splitmix64_next_pins_paint_copies() {
+        // Zero state advances by the golden gamma each draw.
+        let mut state = 0;
+        assert_eq!(splitmix64_next(&mut state), 0xe220_a839_7b1d_cdaf);
+        assert_eq!(state, 0x9e37_79b9_7f4a_7c15);
+        assert_eq!(splitmix64_next(&mut state), 0x6e78_9e6a_a1b9_65f4);
+        assert_eq!(state, 0x3c6e_f372_fe94_f82a);
+        // A seeded state (paint `new` xors the gamma in) pins
+        // the same stream offset by one draw.
+        let mut seeded = 0x9e37_79b9_7f4a_7c15;
+        assert_eq!(splitmix64_next(&mut seeded), 0x6e78_9e6a_a1b9_65f4);
+        assert_eq!(splitmix64_next(&mut seeded), 0x06c4_5d18_8009_454f);
     }
 }
