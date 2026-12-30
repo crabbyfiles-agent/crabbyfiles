@@ -45,7 +45,11 @@ fn sanitize_excerpt(text: &str, max_chars: usize) -> String {
     // secret head inside the output.
     let redacted = crate::bundle::redact_before_cap(text, max_chars);
     let mut out = String::new();
-    let mut truncated = text.chars().count() > max_chars;
+    // Bounded checks only: counting the whole hostile text,
+    // then recounting `out` per character, made this excerpt
+    // an unbounded scan plus quadratic in the cap.
+    let mut truncated = text.chars().take(max_chars.saturating_add(1)).count() > max_chars;
+    let mut out_chars = 0usize;
     for c in redacted.chars() {
         let piece = if c.is_control() || c == '\\' || c == '"' || crate::is_identity_format_char(c)
         {
@@ -53,10 +57,12 @@ fn sanitize_excerpt(text: &str, max_chars: usize) -> String {
         } else {
             c.to_string()
         };
-        if out.chars().count() + piece.chars().count() > max_chars {
+        let piece_chars = piece.chars().count();
+        if out_chars + piece_chars > max_chars {
             truncated = true;
             break;
         }
+        out_chars += piece_chars;
         out.push_str(&piece);
     }
     if truncated {
@@ -4027,5 +4033,14 @@ mod remy_mustfix_winmac_tests {
             crate::snapshot_fingerprint(&lock_a),
             crate::snapshot_fingerprint(&lock_b)
         );
+    }
+
+    #[test]
+    fn sanitize_excerpt_bounded_on_hostile_flood() {
+        let flood = "\u{1b}".repeat(100_000);
+        let out = sanitize_excerpt(&flood, 300);
+        assert!(out.chars().count() <= 303, "{}", out.chars().count());
+        assert!(out.ends_with("..."), "{out}");
+        assert_eq!(sanitize_excerpt("plain text", 300), "plain text");
     }
 }
