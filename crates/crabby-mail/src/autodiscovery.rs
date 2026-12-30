@@ -353,18 +353,7 @@ pub fn autodiscover_request_body(email: &str) -> String {
 }
 
 fn xml_escape(value: &str) -> String {
-    let mut out = String::new();
-    for ch in value.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            _ => out.push(ch),
-        }
-    }
-    out
+    foundation::text::xml_escape_with_apos(value)
 }
 
 // ---------- bounded XML tree parser (own, no deps) ----------

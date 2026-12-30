@@ -2916,26 +2916,23 @@ fn sweep_cache_namespace(dir: &Path) {
 /// the real URL, so a collision can never serve the wrong
 /// page or variant.
 fn disk_path_for(dir: &Path, entry: &CacheEntry) -> PathBuf {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    let mut mix = |bytes: &[u8]| {
-        for b in bytes {
-            hash ^= *b as u64;
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
-    };
-    mix(entry.url.as_bytes());
+    // Same byte sequence the local chained FNV-1a mixed, so
+    // existing cache file names are unchanged.
+    let mut parts: Vec<&[u8]> = Vec::with_capacity(1 + entry.vary_fields.len().saturating_mul(5));
+    parts.push(entry.url.as_bytes());
     for (field, value) in entry.vary_fields.iter().zip(&entry.vary_values) {
-        mix(&[0]);
-        mix(field.as_bytes());
-        mix(&[0]);
+        parts.push(&[0]);
+        parts.push(field.as_bytes());
+        parts.push(&[0]);
         match value {
             Some(v) => {
-                mix(&[1]);
-                mix(v.as_bytes());
+                parts.push(&[1]);
+                parts.push(v.as_bytes());
             }
-            None => mix(&[2]),
+            None => parts.push(&[2]),
         }
     }
+    let hash = foundation::checksum::fnv1a64_parts(parts);
     dir.join(format!("{hash:016x}.entry"))
 }
 
