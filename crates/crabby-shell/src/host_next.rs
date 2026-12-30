@@ -1266,21 +1266,7 @@ pub struct WasmDeepInfo {
 }
 
 fn leb_u32(buf: &[u8], at: &mut usize) -> Option<u32> {
-    let mut result: u64 = 0;
-    let mut shift = 0;
-    loop {
-        let byte = *buf.get(*at)?;
-        *at += 1;
-        result |= u64::from(byte & 0x7f) << shift;
-        if byte & 0x80 == 0 {
-            break;
-        }
-        shift += 7;
-        if shift > 28 {
-            return None;
-        }
-    }
-    u32::try_from(result).ok()
+    foundation::checksum::leb_u32(buf, at)
 }
 
 fn wasm_name(buf: &[u8], at: &mut usize) -> Option<String> {
