@@ -339,10 +339,22 @@ pub fn leb_u32(buf: &[u8], at: &mut usize) -> Option<u32> {
 /// and paint project copies this replaces. Integrity and
 /// grouping aid only, not cryptographic.
 pub fn fnv1a64(data: &[u8]) -> u64 {
+    fnv1a64_parts([data])
+}
+
+/// FNV-1a 64-bit over consecutive parts, exactly as if the
+/// parts were concatenated, matching the chained mail cache
+/// and search federation copies this replaces. No separator
+/// is inserted between parts and nothing is allocated, so
+/// callers hashing several fields keep the old cache keys.
+/// Integrity and grouping aid only, not cryptographic.
+pub fn fnv1a64_parts<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for &b in data {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    for part in parts {
+        for &b in part {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
     }
     hash
 }
@@ -398,8 +410,8 @@ mod tests {
     use super::{
         adler32, adler32_chunked, be_u16, be_u32, be_uint, below_max1, below_with, compensated_add,
         compensated_add_finite, constant_time_eq, crc32, decompose_f64, der_len, der_wrap,
-        exp_neg_parts, fnv1a64, gcd_u128, gcd_u64, le_u16, le_u32, le_u64, leb_u32, lit_code,
-        norm360, png_chunk, put_string, put_u32, splitmix64_next, union_find, unit_f64,
+        exp_neg_parts, fnv1a64, fnv1a64_parts, gcd_u128, gcd_u64, le_u16, le_u32, le_u64, leb_u32,
+        lit_code, norm360, png_chunk, put_string, put_u32, splitmix64_next, union_find, unit_f64,
         xorshift64_below, xorshift64_next, xorshift64star_next,
     };
 
@@ -770,6 +782,34 @@ mod tests {
         assert_eq!(fnv1a64(b"a"), 0xaf63_dc4c_8601_ec8c);
         assert_eq!(fnv1a64(b"foobar"), 0x8594_4171_f739_67e8);
         assert_eq!(fnv1a64(&[0]), 0xaf63_bd4c_8601_b7df);
+    }
+
+    #[test]
+    fn fnv1a64_parts_matches_concatenation() {
+        // No parts and only-empty parts are the offset basis.
+        assert_eq!(fnv1a64_parts([] as [&[u8]; 0]), fnv1a64(b""));
+        assert_eq!(fnv1a64_parts([b"".as_slice(), b""]), fnv1a64(b""));
+        // Splitting at any boundary keeps the single-slice hash,
+        // including the mail body+subject and search
+        // head+tail+length shapes.
+        assert_eq!(
+            fnv1a64_parts([b"foo".as_slice(), b"bar"]),
+            fnv1a64(b"foobar")
+        );
+        assert_eq!(
+            fnv1a64_parts([b"body".as_slice(), b"subject", b"from"]),
+            fnv1a64(b"bodysubjectfrom")
+        );
+        let len = 42usize.to_le_bytes();
+        assert_eq!(
+            fnv1a64_parts([b"head".as_slice(), b"tail", &len]),
+            fnv1a64(&[b"headtail".as_slice(), &len].concat())
+        );
+        // Part order matters, as it did in the chained copies.
+        assert_ne!(
+            fnv1a64_parts([b"ab".as_slice(), b"c"]),
+            fnv1a64_parts([b"c".as_slice(), b"ab"])
+        );
     }
 
     #[test]
