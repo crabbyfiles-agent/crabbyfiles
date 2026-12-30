@@ -778,6 +778,12 @@ pub fn argv_strings(parts: &[&str]) -> Vec<String> {
     parts.iter().map(|s| s.to_string()).collect()
 }
 
+/// Fetch parameter `index`, substituting `default` for a
+/// missing or empty slot.
+pub fn param_or(params: &[Option<u32>], index: usize, default: u32) -> u32 {
+    params.get(index).copied().flatten().unwrap_or(default)
+}
+
 /// Clamp finite `v` into `[lo, hi]`; non-finite values yield `fallback`.
 pub fn finite_clamp(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
     if v.is_finite() {
@@ -912,11 +918,12 @@ mod tests {
         escape_percent_field, escape_pipe_comma_field, escape_pipe_field, find_bytes, finite_clamp,
         finite_in, finite_or_none, fold_line, hex_encode, hex_val, is_format_char, is_sha256_hex,
         is_word_char, json_quote, last_line_or_no_output, money, nonnegative, on_off, one_of_field,
-        pad_align, parse_bool, parse_canonical_u64_field, parse_trimmed_canonical_i64_field,
-        parse_trimmed_canonical_u64_field, parse_u64_field, plain_uint, positive, reject_duplicate,
-        skip_ws, truncate_bytes, truncate_bytes_string, unescape_field, unhex, url_encode,
-        utf8_len, valid_object_path, valid_record_text, valid_record_text_short, valid_store_text,
-        valid_store_text_short, wide, write_json_string, yes_no_field,
+        pad_align, param_or, parse_bool, parse_canonical_u64_field,
+        parse_trimmed_canonical_i64_field, parse_trimmed_canonical_u64_field, parse_u64_field,
+        plain_uint, positive, reject_duplicate, skip_ws, truncate_bytes, truncate_bytes_string,
+        unescape_field, unhex, url_encode, utf8_len, valid_object_path, valid_record_text,
+        valid_record_text_short, valid_store_text, valid_store_text_short, wide, write_json_string,
+        yes_no_field,
     };
 
     #[test]
@@ -1649,5 +1656,15 @@ mod tests {
             argv_strings(&["gsettings", "set", "", "a b", "é"]),
             ["gsettings", "set", "", "a b", "é"]
         );
+    }
+
+    #[test]
+    fn param_or_substitutes_default_for_missing_or_empty() {
+        let params = [Some(3), None, Some(0)];
+        assert_eq!(param_or(&params, 0, 9), 3);
+        assert_eq!(param_or(&params, 1, 9), 9);
+        assert_eq!(param_or(&params, 2, 9), 0);
+        assert_eq!(param_or(&params, 3, 9), 9);
+        assert_eq!(param_or(&[], 0, 9), 9);
     }
 }
