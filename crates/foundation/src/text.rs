@@ -680,6 +680,23 @@ pub fn skip_ws(bytes: &[u8], mut pos: usize) -> usize {
     pos
 }
 
+/// Return `s` escaped for JSON output, without surrounding quotes.
+pub fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Append `s` to `out` as a quoted, escaped JSON string.
 pub fn write_json_string(out: &mut String, s: &str) {
     out.push('"');
@@ -961,7 +978,7 @@ mod tests {
         clean_id, clean_label, clean_line, escape_colon_equals_field, escape_field,
         escape_field_replace_chain, escape_percent_field, escape_pipe_comma_field,
         escape_pipe_field, find_bytes, finite_clamp, finite_in, finite_or_none, fold_line,
-        hex_encode, hex_val, is_format_char, is_sha256_hex, is_word_char, json_quote,
+        hex_encode, hex_val, is_format_char, is_sha256_hex, is_word_char, json_escape, json_quote,
         last_line_or_no_output, money, nonnegative, on_off, one_of_field, pad_align, param_or,
         parse_bool, parse_canonical_u64_field, parse_trimmed_canonical_i64_field,
         parse_trimmed_canonical_u64_field, parse_u64_field, plain_uint, positive, reject_duplicate,
@@ -997,6 +1014,7 @@ mod tests {
             let mut out = String::from("x=");
             write_json_string(&mut out, raw);
             assert_eq!(out, format!("x={}", json_quote(raw)));
+            assert_eq!(json_quote(raw), format!("\"{}\"", json_escape(raw)));
         }
         assert_eq!(json_quote(""), "\"\"");
         assert_eq!(json_quote("a\"b\\c\nd"), "\"a\\\"b\\\\c\\nd\"");
