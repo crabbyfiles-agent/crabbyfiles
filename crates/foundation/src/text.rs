@@ -773,6 +773,11 @@ pub fn bool_str(b: bool) -> &'static str {
     }
 }
 
+/// Owned `String` copies of `parts`, in order.
+pub fn argv_strings(parts: &[&str]) -> Vec<String> {
+    parts.iter().map(|s| s.to_string()).collect()
+}
+
 /// Clamp finite `v` into `[lo, hi]`; non-finite values yield `fallback`.
 pub fn finite_clamp(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
     if v.is_finite() {
@@ -900,12 +905,12 @@ pub fn bounded_join(lines: Vec<String>, max_bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        all_finite, argb_channels, bool_str, bounded_field, bounded_join, canonical_i32_option,
-        canonical_i64_option, canonical_u32_option, canonical_u64_len20_option,
-        canonical_u64_option, canonical_usize_option, clamp_boundary, clean_line,
-        escape_colon_equals_field, escape_field, escape_field_replace_chain, escape_percent_field,
-        escape_pipe_comma_field, escape_pipe_field, find_bytes, finite_clamp, finite_in,
-        finite_or_none, fold_line, hex_encode, hex_val, is_format_char, is_sha256_hex,
+        all_finite, argb_channels, argv_strings, bool_str, bounded_field, bounded_join,
+        canonical_i32_option, canonical_i64_option, canonical_u32_option,
+        canonical_u64_len20_option, canonical_u64_option, canonical_usize_option, clamp_boundary,
+        clean_line, escape_colon_equals_field, escape_field, escape_field_replace_chain,
+        escape_percent_field, escape_pipe_comma_field, escape_pipe_field, find_bytes, finite_clamp,
+        finite_in, finite_or_none, fold_line, hex_encode, hex_val, is_format_char, is_sha256_hex,
         is_word_char, json_quote, last_line_or_no_output, money, nonnegative, on_off, one_of_field,
         pad_align, parse_bool, parse_canonical_u64_field, parse_trimmed_canonical_i64_field,
         parse_trimmed_canonical_u64_field, parse_u64_field, plain_uint, positive, reject_duplicate,
@@ -1634,5 +1639,15 @@ mod tests {
         assert!(!is_sha256_hex(&"0".repeat(65)));
         assert!(!is_sha256_hex(&format!("{}g", "0".repeat(63))));
         assert!(!is_sha256_hex(""));
+    }
+
+    #[test]
+    fn argv_strings_copies_parts_in_order() {
+        assert_eq!(argv_strings(&[]), Vec::<String>::new());
+        assert_eq!(argv_strings(&["only"]), ["only"]);
+        assert_eq!(
+            argv_strings(&["gsettings", "set", "", "a b", "é"]),
+            ["gsettings", "set", "", "a b", "é"]
+        );
     }
 }
