@@ -693,6 +693,15 @@ pub fn skip_ws(bytes: &[u8], mut pos: usize) -> usize {
     pos
 }
 
+/// Collect `args` as UTF-8 strings, rejecting any non-UTF-8 argument.
+pub fn utf8_args<I: Iterator<Item = std::ffi::OsString>>(args: I) -> Result<Vec<String>, String> {
+    args.map(|a| {
+        a.into_string()
+            .map_err(|_| "argument is not valid UTF-8".to_string())
+    })
+    .collect()
+}
+
 /// Return `s` escaped for JSON output, without surrounding quotes.
 pub fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
@@ -996,9 +1005,9 @@ mod tests {
         parse_bool, parse_canonical_u64_field, parse_trimmed_canonical_i64_field,
         parse_trimmed_canonical_u64_field, parse_u64_field, plain_uint, positive, reject_duplicate,
         skip_ws, truncate_bytes, truncate_bytes_string, unescape_field, unhex, url_encode,
-        utf8_len, valid_object_path, valid_record_text, valid_record_text_short, valid_store_text,
-        valid_store_text_short, wide, write_json_string, write_offset_error, xml_escape,
-        xml_escape_with_apos, yes_no_field,
+        utf8_args, utf8_len, valid_object_path, valid_record_text, valid_record_text_short,
+        valid_store_text, valid_store_text_short, wide, write_json_string, write_offset_error,
+        xml_escape, xml_escape_with_apos, yes_no_field,
     };
 
     #[test]
@@ -1793,5 +1802,23 @@ mod tests {
         );
         assert_eq!(xml_escape_with_apos("&apos;"), "&amp;apos;");
         assert_eq!(xml_escape_with_apos("&lt;"), "&amp;lt;");
+    }
+
+    #[test]
+    fn utf8_args_collects_and_rejects_non_utf8() {
+        use std::ffi::OsString;
+        assert_eq!(
+            utf8_args([OsString::from("a"), OsString::from("é")].into_iter()),
+            Ok(vec!["a".to_string(), "é".to_string()])
+        );
+        assert_eq!(utf8_args(std::iter::empty()), Ok(Vec::<String>::new()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            assert_eq!(
+                utf8_args([OsString::from_vec(vec![0xff])].into_iter()),
+                Err("argument is not valid UTF-8".to_string())
+            );
+        }
     }
 }
