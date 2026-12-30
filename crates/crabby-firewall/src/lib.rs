@@ -277,14 +277,29 @@ impl Rule {
     }
 
     pub fn target_label(&self) -> String {
+        // Display label, never an identity: cap + redact +
+        // sanitize here so no caller can clone (or render) an
+        // unbounded/secret-bearing app path or remote whole
+        // before its own cap applies. Exact argv is built from
+        // the fields, never from this label.
+        fn capped(s: &str) -> String {
+            const CAP: usize = 512;
+            let truncated = s.chars().take(CAP + 1).count() > CAP;
+            let keep = if truncated { CAP - 12 } else { CAP };
+            let mut out = sanitize_untrusted(&bundle::redact_before_cap(s, CAP), keep);
+            if truncated {
+                out.push_str("\u{2026}[truncated]");
+            }
+            out
+        }
         if let Some(app) = &self.app {
-            return app.clone();
+            return capped(app);
         }
         match self.ports {
             Some((a, b)) if a == b => format!("port {a}/{}", self.protocol.label()),
             Some((a, b)) => format!("ports {a}-{b}/{}", self.protocol.label()),
             None => match &self.remote {
-                Some(r) => r.clone(),
+                Some(r) => capped(r),
                 None => "any".to_string(),
             },
         }
@@ -489,12 +504,15 @@ impl Rule {
         w
     }
 
-    pub fn matches(&self, query: &str) -> bool {
+    /// Normalized search terms, compiled once per query:
+    /// `Snapshot::search` previously re-normalized (and
+    /// re-allocated) the query for every rule in the set.
+    fn search_terms(query: &str) -> Vec<String> {
         // Bound search work: an unbounded pasted query must not make
         // every rule scan thousands of terms per frame.
         // Cap before trim: trimming a megabyte of whitespace
         // per rule per frame is the scan this cap exists for.
-        let q: String = query
+        query
             .chars()
             .take(1024)
             .collect::<String>()
@@ -502,8 +520,19 @@ impl Rule {
             .chars()
             .take(512)
             .collect::<String>()
-            .to_ascii_lowercase();
-        if q.is_empty() {
+            .to_ascii_lowercase()
+            .split_whitespace()
+            .take(32)
+            .map(str::to_string)
+            .collect()
+    }
+
+    pub fn matches(&self, query: &str) -> bool {
+        self.matches_terms(&Self::search_terms(query))
+    }
+
+    fn matches_terms(&self, terms: &[String]) -> bool {
+        if terms.is_empty() {
             return true;
         }
         let hay = format!(
@@ -515,8 +544,9 @@ impl Rule {
             self.action.label(),
             self.direction.label(),
             self.protocol.label(),
-            // Not target_label(): it clones an unbounded app
-            // path whole before the 512-char cap applies.
+            // Search the redacted field directly, not the
+            // display label (which may carry a truncation
+            // marker that must not become searchable text).
             match &self.app {
                 Some(app) => bundle::redact_before_cap(app, 512)
                     .chars()
@@ -549,7 +579,7 @@ impl Rule {
                 .collect::<String>()
         )
         .to_ascii_lowercase();
-        q.split_whitespace().take(32).all(|term| hay.contains(term))
+        terms.iter().all(|term| hay.contains(term.as_str()))
     }
 }
 
@@ -667,7 +697,11 @@ impl Snapshot {
         freshness_label(self.captured_at, now, max_age_secs)
     }
     pub fn search<'a>(&'a self, query: &str) -> Vec<&'a Rule> {
-        self.rules.iter().filter(|r| r.matches(query)).collect()
+        let terms = Rule::search_terms(query);
+        self.rules
+            .iter()
+            .filter(|r| r.matches_terms(&terms))
+            .collect()
     }
     pub fn get(&self, id: &str) -> Option<&Rule> {
         // Ambiguous duplicate ids resolve to nothing, never to
@@ -4165,10 +4199,7 @@ pub fn parse_netsh_rule(text: &str) -> Option<Rule> {
     // Bounded record: a real block is ~20 short lines. Anything
     // larger is not one record, and `raw` must not clone an
     // unbounded input into every rule.
-    if text.len() > 64 * 1024 || text.lines().count() > 256 {
-        return None;
-    }
-    if text.lines().any(|l| l.len() > MAX_BACKEND_LINE_BYTES) {
+    if text.len() > 64 * 1024 {
         return None;
     }
     // Exact netsh grammar: field labels at column 0 with exact
@@ -4178,7 +4209,17 @@ pub fn parse_netsh_rule(text: &str) -> Option<Rule> {
     // Unknown fields refuse the record: an unmodelled scope
     // field (LocalUserOwner, ApplicationPackageId, …) ignored
     // here would widen the rule to every user/package.
+    // Single pass: collect borrowed fields once. The previous
+    // shape rescanned and re-cloned the whole record for every
+    // field lookup (~40 passes), so a 4 MiB rules dump cost
+    // ~40x its size in scans/clones before any rule was read.
+    let mut fields: Vec<(&str, &str)> = Vec::new();
+    let mut line_count = 0usize;
     for line in text.lines() {
+        line_count += 1;
+        if line_count > 256 || line.len() > MAX_BACKEND_LINE_BYTES {
+            return None;
+        }
         if line.is_empty() || line == "Ok." || (line.len() >= 3 && line.bytes().all(|b| b == b'-'))
         {
             continue;
@@ -4211,20 +4252,11 @@ pub fn parse_netsh_rule(text: &str) -> Option<Rule> {
         {
             return None;
         }
+        fields.push((key, value.trim_start_matches(' ')));
     }
-    let get_all = |key: &str| -> Vec<String> {
-        text.lines()
-            .filter_map(|l| {
-                let (k, v) = l.split_once(':')?;
-                if k == key {
-                    Some(v.trim_start_matches(' ').to_string())
-                } else {
-                    None
-                }
-            })
-            .collect()
+    let get = |key: &str| -> Option<&str> {
+        fields.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
     };
-    let get = |key: &str| -> Option<String> { get_all(key).into_iter().next() };
     // Conflicting duplicate fields are spoofing: refuse the record
     // rather than letting whichever copy is read first win silently.
     for key in [
@@ -4250,9 +4282,11 @@ pub fn parse_netsh_rule(text: &str) -> Option<Rule> {
         "Description",
         "Rule source",
     ] {
-        let values = get_all(key);
-        if values.iter().any(|v| v != &values[0]) {
-            return None;
+        let mut values = fields.iter().filter(|(k, _)| *k == key).map(|(_, v)| *v);
+        if let Some(first) = values.next() {
+            if values.any(|v| v != first) {
+                return None;
+            }
         }
     }
     // Complete record required: missing scope fields defaulted
@@ -4284,7 +4318,7 @@ pub fn parse_netsh_rule(text: &str) -> Option<Rule> {
     // (both port fields required above: a missing one defaulted
     // to any-port in the truncated-record case)
     let name = get("Rule Name")?;
-    if name.is_empty() || name.trim() != name.as_str() || name.chars().count() > 512 {
+    if name.is_empty() || name.trim() != name || name.chars().count() > 512 {
         return None;
     }
     // Missing/garbage Action or Direction: refuse the record rather
@@ -4292,12 +4326,12 @@ pub fn parse_netsh_rule(text: &str) -> Option<Rule> {
     // netsh actions are Allow/Block only, exact case; aliases
     // (accept/allow) and Limit/Log here are spoofed or foreign
     // records, not Defender rules.
-    let action = match get("Action").as_deref() {
+    let action = match get("Action") {
         Some("Allow") => Action::Allow,
         Some("Block") => Action::Block,
         _ => return None,
     };
-    let direction = match get("Direction").as_deref() {
+    let direction = match get("Direction") {
         Some("Out") => Direction::Outbound,
         Some("In") => Direction::Inbound,
         _ => return None,
@@ -4310,7 +4344,7 @@ pub fn parse_netsh_rule(text: &str) -> Option<Rule> {
     // leniency (lowercase, all/both/icmp aliases) is for
     // backend tokens elsewhere, not this record shape -- an
     // "all" here must not widen the rule to Any.
-    let protocol = match get("Protocol").as_deref() {
+    let protocol = match get("Protocol") {
         None | Some("Any") => Protocol::Any,
         Some("TCP") => Protocol::Tcp,
         Some("UDP") => Protocol::Udp,
@@ -4332,7 +4366,7 @@ pub fn parse_netsh_rule(text: &str) -> Option<Rule> {
                         _ => Err(()),
                     }
                 } else {
-                    strict_port(&v).map(|p| Some((p, p))).ok_or(())
+                    strict_port(v).map(|p| Some((p, p))).ok_or(())
                 }
             }
         }
@@ -4389,7 +4423,7 @@ pub fn parse_netsh_rule(text: &str) -> Option<Rule> {
         return None; // app+port scope is not representable
     }
     if let Some(app) = &app {
-        if app.trim() != app.as_str()
+        if app.trim() != *app
             || app.chars().any(|c| c.is_control() || c == '"')
             || has_identity_format_char(app)
         {
@@ -4399,7 +4433,9 @@ pub fn parse_netsh_rule(text: &str) -> Option<Rule> {
     let remote = match get("RemoteIP") {
         None => None,
         Some(v) if v == "Any" => None,
-        Some(v) if valid_remote(&v) => Some(analysis::canonical_remote(&v).unwrap_or(v)),
+        Some(v) if valid_remote(v) => {
+            Some(analysis::canonical_remote(v).unwrap_or_else(|| v.to_string()))
+        }
         Some(_) => return None,
     };
     let profile = match get("Profiles") {
@@ -4438,7 +4474,7 @@ pub fn parse_netsh_rule(text: &str) -> Option<Rule> {
             }
         }
     };
-    let enabled = match get("Enabled").as_deref() {
+    let enabled = match get("Enabled") {
         None => false,
         Some("Yes") => true,
         Some("No") => false,
@@ -4449,13 +4485,13 @@ pub fn parse_netsh_rule(text: &str) -> Option<Rule> {
     }
     Some(Rule {
         id: format!("windows:{name}"),
-        name,
+        name: name.to_string(),
         enabled,
         action,
         direction,
         protocol,
         ports,
-        app,
+        app: app.map(str::to_string),
         remote,
         profile,
         backend: Backend::WindowsDefender,
@@ -12220,5 +12256,63 @@ mod firewall_residuals2_tests {
         let mut changed = big;
         *changed.warnings.last_mut().unwrap() = "different".into();
         assert_ne!(snapshot_fingerprint(&changed), base);
+    }
+
+    #[test]
+    fn target_label_caps_and_redacts_hostile_fields() {
+        let mut rule = Rule::new_app(
+            "x",
+            Action::Allow,
+            Direction::Inbound,
+            "/usr/bin/app",
+            Profile::All,
+            Backend::Ufw,
+        );
+        rule.app = Some(format!(
+            "/usr/bin/app token={} {}",
+            "s".repeat(40),
+            "y".repeat(5_000)
+        ));
+        let label = rule.target_label();
+        assert!(label.chars().count() <= 512, "{}", label.chars().count());
+        assert!(label.ends_with("[truncated]"), "{label}");
+        assert!(!label.contains(&"s".repeat(40)), "{label}");
+        // Remote-only label is bounded the same way.
+        rule.app = None;
+        rule.ports = None;
+        rule.remote = Some("z".repeat(5_000));
+        let label = rule.target_label();
+        assert!(label.chars().count() <= 512);
+        assert!(label.ends_with("[truncated]"));
+        // Ordinary labels are unchanged.
+        rule.remote = Some("192.168.1.0/24".into());
+        assert_eq!(rule.target_label(), "192.168.1.0/24");
+    }
+
+    #[test]
+    fn search_compiles_terms_once_with_same_results() {
+        let snap = demo_snapshot();
+        for query in ["", "ssh", "allow tcp", "nonexistent-thing", "  ALLOW   Tcp  "] {
+            let via_search: Vec<&str> = snap.search(query).iter().map(|r| r.id.as_str()).collect();
+            let via_matches: Vec<&str> = snap
+                .rules
+                .iter()
+                .filter(|r| r.matches(query))
+                .map(|r| r.id.as_str())
+                .collect();
+            assert_eq!(via_search, via_matches, "query {query:?}");
+        }
+    }
+
+    #[test]
+    fn netsh_rule_single_pass_duplicates_and_line_cap() {
+        let complete = "Rule Name: Web\nEnabled: Yes\nDirection: In\nProfiles: Public\nAction: Allow\nProtocol: TCP\nLocalIP: Any\nLocalPort: 80\nRemotePort: Any\nRemoteIP: Any\nProgram: Any\nInterfaceTypes: Any\nService: Any\nSecurity: NotRequired\nEdge traversal: No\n";
+        assert_eq!(parse_netsh_rule(complete).unwrap().name, "Web");
+        // Identical duplicate fields are tolerated, conflicting
+        // duplicates refuse the record (unchanged semantics).
+        assert!(parse_netsh_rule(&format!("{complete}Action: Allow\n")).is_some());
+        assert!(parse_netsh_rule(&format!("{complete}Action: Block\n")).is_none());
+        // Line-count cap still refuses a padded record.
+        assert!(parse_netsh_rule(&format!("{complete}{}", "\n".repeat(300))).is_none());
     }
 }

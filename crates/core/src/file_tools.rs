@@ -110,7 +110,7 @@ pub fn validate_bare_name(name: &str) -> ToolResult<()> {
 }
 
 fn is_sha256_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+    foundation::text::is_sha256_hex(s)
 }
 
 fn parse_u64_strict(s: &str) -> Option<u64> {

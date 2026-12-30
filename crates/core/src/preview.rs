@@ -23,6 +23,10 @@ use std::path::Path;
 pub struct Metadata {
     pub kind: &'static str,
     pub fields: Vec<(String, String)>,
+    /// True when any pushed value was clipped at the per-field
+    /// cap, even if that field is later dropped as a duplicate
+    /// during absorb: the clipping must stay reported.
+    pub truncated: bool,
 }
 
 impl Metadata {
@@ -30,11 +34,18 @@ impl Metadata {
         Self {
             kind,
             fields: Vec::new(),
+            truncated: false,
         }
     }
     fn push(&mut self, label: &str, value: impl Into<String>) {
         let value = value.into();
-        let value = value.trim().trim_matches('\0').trim().to_string();
+        let value = value.trim().trim_matches('\0').trim();
+        // Cap here, not only in PreviewDocument::absorb: the
+        // public metadata_from_bytes/metadata_for/parse_pdf
+        // family feeds the properties pane directly, so every
+        // sink must share the bound.
+        let (value, clipped) = cap_preview_line(value);
+        self.truncated |= clipped;
         if !value.is_empty() {
             self.fields.push((label.to_string(), value));
         }
@@ -741,18 +752,49 @@ pub fn decode_text(data: &[u8], encoding: TextEncoding) -> String {
     }
 }
 
+/// Per-line cap for preview display: one hostile line (a
+/// minified/blob file with no newline in the read head) must not
+/// be retained or handed to the UI whole.
+const MAX_PREVIEW_LINE_CHARS: usize = 4096;
+
+fn cap_preview_line(line: &str) -> (String, bool) {
+    if line.chars().count() <= MAX_PREVIEW_LINE_CHARS {
+        (line.to_string(), false)
+    } else {
+        (line.chars().take(MAX_PREVIEW_LINE_CHARS).collect(), true)
+    }
+}
+
 /// First `max_lines` lines of a text file's leading bytes.
 pub fn preview_text(data: &[u8], max_lines: usize) -> TextPreview {
     let encoding = detect_encoding(data);
     let text = decode_text(data, encoding);
-    let mut lines: Vec<String> = text
-        .lines()
-        .take(max_lines)
-        .map(|l| l.to_string())
-        .collect();
-    let truncated = text.lines().count() > max_lines;
+    if max_lines == 0 {
+        // "First 0 lines" is zero lines; non-empty input is
+        // entirely truncated away.
+        return TextPreview {
+            encoding,
+            lines: Vec::new(),
+            truncated: !text.is_empty(),
+        };
+    }
+    // Single pass: counting all lines first would rescan (and
+    // the retained lines are capped per line, above).
+    let mut lines: Vec<String> = Vec::new();
+    let mut truncated = false;
+    for line in text.lines() {
+        if lines.len() >= max_lines {
+            truncated = true;
+            break;
+        }
+        let (line, clipped) = cap_preview_line(line);
+        truncated |= clipped;
+        lines.push(line);
+    }
     if lines.is_empty() && !text.is_empty() {
-        lines.push(text);
+        let (line, clipped) = cap_preview_line(&text);
+        truncated |= clipped;
+        lines.push(line);
     }
     TextPreview {
         encoding,
@@ -914,19 +956,41 @@ impl PreviewDocument {
     }
     fn field(&mut self, label: &str, value: impl Into<String>) {
         let value = value.into();
-        let value = value.trim().trim_matches('\0').trim().to_string();
+        let value = value.trim().trim_matches('\0').trim();
+        // Metadata values come from hostile files (EXIF, tags,
+        // headers): cap what is retained/displayed per field.
+        let (value, clipped) = cap_preview_line(value);
+        // Report clipping even when the label already exists and
+        // this value is dropped as a duplicate: a clipped value
+        // was discarded, so the preview is truncated either way.
+        self.truncated |= clipped;
         if !value.is_empty() && !self.fields.iter().any(|(l, _)| l == label) {
             self.fields.push((label.to_string(), value));
         }
     }
     fn absorb(&mut self, meta: Metadata) {
+        // Clipping that happened at Metadata::push (where the
+        // value was already capped, so field() sees no further
+        // clipping) stays reported even if the clipped field is
+        // dropped here as a duplicate label.
+        self.truncated |= meta.truncated;
         for (label, value) in meta.fields {
             self.field(&label, value);
         }
     }
     fn set_lines(&mut self, lines: Vec<String>, max_lines: usize) {
-        self.truncated = lines.len() > max_lines;
-        self.lines = lines.into_iter().take(max_lines).collect();
+        // |=, not =: a field clipped before this call (or an
+        // earlier set_lines) must stay reported.
+        self.truncated |= lines.len() > max_lines;
+        self.lines = lines
+            .into_iter()
+            .take(max_lines)
+            .map(|l| {
+                let (l, clipped) = cap_preview_line(&l);
+                self.truncated |= clipped;
+                l
+            })
+            .collect();
     }
 }
 
@@ -1168,7 +1232,7 @@ pub fn preview_document(name: &str, data: &[u8], max_lines: usize) -> PreviewDoc
                     .collect(),
                 max_lines,
             );
-            doc.truncated = tp.truncated;
+            doc.truncated |= tp.truncated;
         }
         H::Font => {
             if let Some(meta) = font_metadata(data) {
@@ -1178,7 +1242,7 @@ pub fn preview_document(name: &str, data: &[u8], max_lines: usize) -> PreviewDoc
         H::Email => email_preview(name, data, max_lines, &mut doc),
         H::Calendar => calendar_preview(data, max_lines, &mut doc),
         H::Contact => contact_preview(data, max_lines, &mut doc),
-        H::Shortcut => shortcut_preview(name, data, &mut doc),
+        H::Shortcut => shortcut_preview(name, data, max_lines, &mut doc),
         H::Executable => {
             if let Some(meta) = executable_metadata(data) {
                 doc.absorb(meta);
@@ -1308,7 +1372,7 @@ fn archive_preview(data: &[u8], max_lines: usize, doc: &mut PreviewDocument) {
             doc.set_lines(lines, max_lines);
         }
         Err(e) => {
-            doc.lines = vec![format!("Cannot list archive: {e}")];
+            doc.set_lines(vec![format!("Cannot list archive: {e}")], max_lines);
         }
     }
 }
@@ -1966,10 +2030,10 @@ fn is_font_magic(data: &[u8]) -> bool {
 }
 
 fn be_u16(data: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_be_bytes(data.get(at..at + 2)?.try_into().ok()?))
+    foundation::checksum::be_u16(data, at)
 }
 fn be_u32(data: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?))
+    foundation::checksum::be_u32(data, at)
 }
 
 /// WOFF2 known table tags, in spec index order (flags low 6 bits;
@@ -2735,10 +2799,10 @@ fn le_u16(data: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_le_bytes(data.get(at..at + 2)?.try_into().ok()?))
 }
 fn le_u32(data: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?))
+    foundation::checksum::le_u32(data, at)
 }
 fn le_u64(data: &[u8], at: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(data.get(at..at + 8)?.try_into().ok()?))
+    foundation::checksum::le_u64(data, at)
 }
 
 impl<'a> Cfb<'a> {
@@ -3364,7 +3428,7 @@ fn contact_preview(data: &[u8], max_lines: usize, doc: &mut PreviewDocument) {
     doc.set_lines(lines, max_lines);
 }
 
-fn shortcut_preview(name: &str, data: &[u8], doc: &mut PreviewDocument) {
+fn shortcut_preview(name: &str, data: &[u8], max_lines: usize, doc: &mut PreviewDocument) {
     let ext = extension_of(name);
     let parsed = match ext.as_str() {
         "lnk" => crate::links::parse_lnk_shortcut(data).ok(),
@@ -3425,10 +3489,13 @@ fn shortcut_preview(name: &str, data: &[u8], doc: &mut PreviewDocument) {
             if let Some(v) = link.comment {
                 doc.field("Comment", v);
             }
-            doc.lines = vec![format!("→ {}", link.target)];
+            doc.set_lines(vec![format!("→ {}", link.target)], max_lines);
         }
         None => {
-            doc.lines = vec!["Shortcut target could not be read.".to_string()];
+            doc.set_lines(
+                vec!["Shortcut target could not be read.".to_string()],
+                max_lines,
+            );
         }
     }
 }
@@ -4700,5 +4767,118 @@ mod tests {
         assert!(xml_tag_text(&xml, "title").is_none());
         let xml = "<a".repeat(50_000);
         assert!(xml_tag_text(&xml, "title").is_none());
+    }
+}
+
+#[cfg(test)]
+mod chief1511_tests {
+    use super::*;
+
+    #[test]
+    fn preview_lines_and_fields_capped() {
+        let blob = vec![b'x'; 300_000];
+        let preview = preview_text(&blob, 10);
+        assert_eq!(preview.lines.len(), 1);
+        assert!(preview.lines[0].chars().count() <= MAX_PREVIEW_LINE_CHARS);
+        assert!(preview.truncated);
+
+        let many = b"one\ntwo\nthree\n";
+        let preview = preview_text(many, 2);
+        assert_eq!(preview.lines, vec!["one".to_string(), "two".to_string()]);
+        assert!(preview.truncated);
+        let preview = preview_text(many, 10);
+        assert_eq!(preview.lines.len(), 3);
+        assert!(!preview.truncated);
+
+        let mut doc = PreviewDocument::new(PreviewHandlerKind::Text);
+        doc.field("Title", "y".repeat(100_000));
+        assert!(doc.fields[0].1.chars().count() <= MAX_PREVIEW_LINE_CHARS);
+        assert!(doc.truncated, "field clipping is reported");
+        doc.set_lines(vec!["z".repeat(100_000)], 5);
+        assert!(doc.lines[0].chars().count() <= MAX_PREVIEW_LINE_CHARS);
+        assert!(doc.truncated);
+    }
+
+    #[test]
+    fn shortcut_and_metadata_sinks_capped_and_reported() {
+        // Shortcut display line goes through the same cap as the
+        // Target field.
+        let target = format!("https://example.com/{}", "a".repeat(30_000));
+        let url = format!("[InternetShortcut]\nURL={target}\n");
+        let doc = preview_document("link.url", url.as_bytes(), 10);
+        assert_eq!(doc.lines.len(), 1);
+        assert!(
+            doc.lines[0].chars().count() <= MAX_PREVIEW_LINE_CHARS,
+            "{} chars",
+            doc.lines[0].chars().count()
+        );
+        assert!(doc.truncated);
+
+        // Metadata::push itself caps, so direct parse_pdf /
+        // metadata_from_bytes callers never retain a hostile
+        // value whole.
+        let pdf = format!("%PDF-1.7\n<< /Title ({}) >>\n", "t".repeat(200_000));
+        let meta = parse_pdf(pdf.as_bytes());
+        assert!(meta.get("Title").unwrap().chars().count() <= MAX_PREVIEW_LINE_CHARS);
+        let meta = metadata_from_bytes(pdf.as_bytes()).expect("pdf metadata");
+        assert!(meta.get("Title").unwrap().chars().count() <= MAX_PREVIEW_LINE_CHARS);
+
+        // Tab expansion in the Text handler clips at set_lines;
+        // the flag must survive (not be overwritten by
+        // preview_text's own flag).
+        let tabs = "\t".repeat(2_000);
+        let doc = preview_document("tabs.txt", tabs.as_bytes(), 10);
+        assert!(doc.lines[0].chars().count() <= MAX_PREVIEW_LINE_CHARS);
+        assert!(doc.truncated);
+    }
+
+    #[test]
+    fn remy_2613_duplicate_field_clipping_reported() {
+        // Duplicate label dropped, but its clipping is reported:
+        // direct field() shape first.
+        let mut doc = PreviewDocument::new(PreviewHandlerKind::Text);
+        doc.field("Title", "short");
+        doc.field("Title", "t".repeat(100_000));
+        assert_eq!(doc.fields, vec![("Title".to_string(), "short".to_string())]);
+        assert!(doc.truncated, "dropped duplicate was clipped");
+
+        // The FLAC Vorbis shape: TITLE=short then TITLE=<100k>.
+        // Metadata::push caps the second value before absorb, so
+        // the clipping signal must travel with the Metadata.
+        let entries: Vec<Vec<u8>> = vec![
+            b"TITLE=short".to_vec(),
+            format!("TITLE={}", "t".repeat(100_000)).into_bytes(),
+        ];
+        let mut body = Vec::new();
+        body.extend_from_slice(&0u32.to_le_bytes()); // vendor length
+        body.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        for e in &entries {
+            body.extend_from_slice(&(e.len() as u32).to_le_bytes());
+            body.extend_from_slice(e);
+        }
+        let mut flac = b"fLaC".to_vec();
+        flac.push(0x84); // last block, type 4 (Vorbis comment)
+        flac.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+        flac.extend_from_slice(&body);
+        let meta = parse_flac(&flac).expect("flac metadata");
+        assert_eq!(meta.fields.len(), 2);
+        assert!(meta.truncated, "push clipping recorded");
+        let doc = preview_document("song.flac", &flac, 10);
+        assert!(
+            doc.fields.iter().any(|(l, v)| l == "Title" && v == "short"),
+            "{:?}",
+            doc.fields
+        );
+        assert!(doc.truncated, "duplicate Title clipping reported");
+    }
+
+    #[test]
+    fn preview_text_zero_lines() {
+        let preview = preview_text(b"hello\nworld\n", 0);
+        assert!(preview.lines.is_empty());
+        assert!(preview.truncated);
+        let preview = preview_text(b"", 0);
+        assert!(preview.lines.is_empty());
+        assert!(!preview.truncated);
     }
 }
