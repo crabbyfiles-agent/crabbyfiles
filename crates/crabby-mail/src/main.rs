@@ -5071,11 +5071,8 @@ fn invite_rects(app: &App, l: &Layout) -> Option<(Rect, [Rect; 3])> {
 /// body hash so decryption/verification runs once, not per
 /// frame.
 fn pgp_assessment(app: &App, msg: &Message) -> MessageSecurity {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for byte in msg.body_text.bytes().chain(msg.subject.bytes()) {
-        hash ^= byte as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
+    let hash =
+        foundation::checksum::fnv1a64_parts([msg.body_text.as_bytes(), msg.subject.as_bytes()]);
     if let Some((id, cached_hash, result)) = app.pgp_cache.borrow().as_ref() {
         if id == &msg.id && *cached_hash == hash {
             return result.clone();
@@ -5116,22 +5113,15 @@ fn pgp_banner_rect(app: &App, l: &Layout) -> Option<Rect> {
 /// Heuristic triage over metadata and visible text only:
 /// not antivirus, links are never fetched.
 fn safety_assessment(app: &App, msg: &Message) -> MessageSafety {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for byte in msg
-        .body_text
-        .bytes()
-        .chain(msg.subject.bytes())
-        .chain(msg.from.email.bytes())
-    {
-        hash ^= byte as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    for att in &msg.attachments {
-        for byte in att.filename.bytes() {
-            hash ^= byte as u64;
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
-    }
+    let hash = foundation::checksum::fnv1a64_parts(
+        [
+            msg.body_text.as_bytes(),
+            msg.subject.as_bytes(),
+            msg.from.email.as_bytes(),
+        ]
+        .into_iter()
+        .chain(msg.attachments.iter().map(|att| att.filename.as_bytes())),
+    );
     if let Some((id, cached_hash, result)) = app.safety_cache.borrow().as_ref() {
         if id == &msg.id && *cached_hash == hash {
             return result.clone();
