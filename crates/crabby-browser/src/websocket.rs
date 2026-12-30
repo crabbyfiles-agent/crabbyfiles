@@ -48,6 +48,19 @@ pub const MAX_SUBPROTOCOL_CHARS: usize = 128;
 /// RFC 6455: a close reason must fit a control frame, so at
 /// most 123 bytes of UTF-8 after the 2-byte code.
 pub const MAX_CLOSE_REASON_BYTES: usize = 123;
+/// Most frames one `feed`/`receive` call materializes. The
+/// byte cap alone let a 16 MiB chunk of empty 2-byte ping
+/// frames amplify into millions of `Frame`/`WsEvent` values,
+/// megabytes of pong replies, and one OS-RNG mask per ping.
+/// Past the cap the remaining bytes stay buffered; callers
+/// drain them with `feed(&[])` / `receive(&[])`, which also
+/// gives the transport natural backpressure (a peer cannot
+/// force unbounded per-call work or replies).
+pub const MAX_FRAMES_PER_FEED: usize = 8192;
+/// Most fragments one reassembled message may arrive in:
+/// empty continuation frames otherwise keep a message open
+/// (and the receiver working) without bound.
+pub const MAX_FRAGMENTS_PER_MESSAGE: usize = 8192;
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -712,6 +725,9 @@ impl FrameDecoder {
         self.buffer.extend_from_slice(chunk);
         let mut frames = Vec::new();
         loop {
+            if frames.len() >= MAX_FRAMES_PER_FEED {
+                break;
+            }
             match self.try_parse_one() {
                 Ok(Some(frame)) => frames.push(frame),
                 Ok(None) => break,
@@ -932,6 +948,7 @@ pub enum WsEvent {
 #[derive(Default)]
 pub struct MessageAssembler {
     fragment: Option<(Opcode, Vec<u8>)>,
+    fragments: usize,
 }
 
 impl MessageAssembler {
@@ -940,6 +957,20 @@ impl MessageAssembler {
     }
 
     pub fn push(&mut self, frame: Frame) -> Result<Option<WsEvent>> {
+        // Enforce the caps here too, not only in FrameDecoder:
+        // Frame fields are public, so a directly-constructed
+        // frame must not bypass the size/control limits (or
+        // overflow the reassembly sum).
+        if frame.opcode.is_control() && frame.payload.len() > 125 {
+            return Err(WsError::Protocol(
+                "control frame payload exceeds 125 bytes".into(),
+            ));
+        }
+        if frame.payload.len() > MAX_MESSAGE_BYTES {
+            return Err(WsError::TooBig(format!(
+                "frame payload exceeds cap {MAX_MESSAGE_BYTES}"
+            )));
+        }
         match frame.opcode {
             Opcode::Ping => Ok(Some(WsEvent::Ping(frame.payload))),
             Opcode::Pong => Ok(Some(WsEvent::Pong(frame.payload))),
@@ -951,11 +982,13 @@ impl MessageAssembler {
                     ));
                 }
                 if frame.fin {
+                    self.fragments = 0;
                     Ok(Some(WsEvent::Message(finish_message(
                         frame.opcode,
                         frame.payload,
                     )?)))
                 } else {
+                    self.fragments = 1;
                     self.fragment = Some((frame.opcode, frame.payload));
                     Ok(None)
                 }
@@ -966,13 +999,25 @@ impl MessageAssembler {
                         "continuation frame with no message in progress".into(),
                     ));
                 };
-                if data.len() + frame.payload.len() > MAX_MESSAGE_BYTES {
+                self.fragments += 1;
+                if self.fragments > MAX_FRAGMENTS_PER_MESSAGE {
+                    self.fragments = 0;
+                    return Err(WsError::TooBig(format!(
+                        "message exceeds {MAX_FRAGMENTS_PER_MESSAGE} fragments"
+                    )));
+                }
+                if data
+                    .len()
+                    .checked_add(frame.payload.len())
+                    .map_or(true, |total| total > MAX_MESSAGE_BYTES)
+                {
                     return Err(WsError::TooBig(format!(
                         "reassembled message exceeds cap {MAX_MESSAGE_BYTES}"
                     )));
                 }
                 data.extend_from_slice(&frame.payload);
                 if frame.fin {
+                    self.fragments = 0;
                     Ok(Some(WsEvent::Message(finish_message(kind, data)?)))
                 } else {
                     self.fragment = Some((kind, data));
@@ -1120,15 +1165,20 @@ impl WsConnection {
                 "send() while the WebSocket is still connecting".into(),
             ));
         }
-        self.buffered_amount = self.buffered_amount.saturating_add(payload.len());
         if self.state != ReadyState::Open {
+            self.buffered_amount = self.buffered_amount.saturating_add(payload.len());
             return Ok(Vec::new());
         }
         let mask = match mask {
             Some(m) => m,
             None => random_mask()?,
         };
-        encode_frame(Role::Client, true, opcode, payload, Some(mask))
+        // Count only accepted sends: an over-cap payload the
+        // encoder rejects must not inflate bufferedAmount
+        // permanently on every retry.
+        let encoded = encode_frame(Role::Client, true, opcode, payload, Some(mask))?;
+        self.buffered_amount = self.buffered_amount.saturating_add(payload.len());
+        Ok(encoded)
     }
 
     /// Queue a ping (browsers do not expose this to JS; it is
@@ -1180,7 +1230,10 @@ impl WsConnection {
         self.buffered_amount = self.buffered_amount.saturating_sub(n);
     }
 
-    /// Feed inbound bytes. On a protocol/UTF-8/size failure
+    /// Feed inbound bytes. At most [`MAX_FRAMES_PER_FEED`]
+    /// frames are processed per call; call again with an
+    /// empty chunk to drain frames already buffered. On a
+    /// protocol/UTF-8/size failure
     /// the connection fails: the outcome carries a failure
     /// close frame (1002/1007/1009) as `replies`, the state
     /// becomes Closed with event code 1006 unclean, and the
@@ -1285,6 +1338,70 @@ impl WsConnection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chief1341_tiny_frame_flood_bounded_per_feed() {
+        // Empty server pings: one feed materializes at most
+        // MAX_FRAMES_PER_FEED frames; the rest stay buffered
+        // and drain on empty feeds.
+        let chunk = [0x89u8, 0x00].repeat(MAX_FRAMES_PER_FEED + 100);
+        let mut dec = FrameDecoder::new(Role::Server);
+        let first = dec.feed(&chunk).unwrap();
+        assert_eq!(first.len(), MAX_FRAMES_PER_FEED);
+        let rest = dec.feed(&[]).unwrap();
+        assert_eq!(rest.len(), 100);
+        assert!(dec.feed(&[]).unwrap().is_empty());
+        // Same bound through the connection: events and pong
+        // replies per receive are capped.
+        let mut conn = WsConnection::new();
+        conn.mark_open(None).unwrap();
+        let out = conn.receive(&chunk).unwrap();
+        assert_eq!(out.events.len(), MAX_FRAMES_PER_FEED);
+        assert!(out.replies.len() <= MAX_FRAMES_PER_FEED * 6);
+        let out = conn.receive(&[]).unwrap();
+        assert_eq!(out.events.len(), 100);
+    }
+
+    #[test]
+    fn chief1341_fragment_flood_and_direct_frame_caps() {
+        let mut asm = MessageAssembler::new();
+        let start = Frame {
+            fin: false,
+            opcode: Opcode::Binary,
+            payload: Vec::new(),
+        };
+        assert!(asm.push(start).unwrap().is_none());
+        let mut refused = false;
+        for _ in 0..MAX_FRAGMENTS_PER_MESSAGE {
+            let cont = Frame {
+                fin: false,
+                opcode: Opcode::Continuation,
+                payload: Vec::new(),
+            };
+            if asm.push(cont).is_err() {
+                refused = true;
+                break;
+            }
+        }
+        assert!(refused, "empty continuation flood must be refused");
+        // Directly-constructed frames cannot bypass caps.
+        let mut asm = MessageAssembler::new();
+        let big_ping = Frame {
+            fin: true,
+            opcode: Opcode::Ping,
+            payload: vec![0u8; 126],
+        };
+        assert!(asm.push(big_ping).is_err());
+    }
+
+    #[test]
+    fn chief1341_rejected_send_does_not_inflate_buffered_amount() {
+        let mut conn = WsConnection::new();
+        conn.mark_open(None).unwrap();
+        let huge = vec![b'x'; MAX_MESSAGE_BYTES + 1];
+        assert!(conn.send_binary(&huge).is_err());
+        assert_eq!(conn.buffered_amount(), 0);
+    }
 
     #[test]
     fn chief1111_request_head_no_header_injection() {
@@ -1440,20 +1557,31 @@ mod tests {
         // whole remainder per frame, so one feed chunk of
         // minimal 2-byte frames (well under the 16 MiB cap)
         // was quadratic in chunk size. Half a million empty
-        // pings in a single 1 MiB chunk must decode in one
-        // linear pass, and a trailing partial frame must
-        // survive for the next feed.
+        // pings in a single 1 MiB chunk must decode in linear
+        // total work across bounded per-feed drains
+        // (MAX_FRAMES_PER_FEED each), and a trailing partial
+        // frame must survive for the next feed.
         let mut wire = Vec::with_capacity(1_000_001);
         for _ in 0..500_000 {
             wire.extend_from_slice(&[0x89, 0x00]);
         }
         wire.push(0x81);
         let mut dec = FrameDecoder::new(Role::Server);
-        let frames = dec.feed(&wire).unwrap();
-        assert_eq!(frames.len(), 500_000);
-        assert!(frames
-            .iter()
-            .all(|f| f.opcode == Opcode::Ping && f.payload.is_empty()));
+        let mut total = 0usize;
+        let mut frames = dec.feed(&wire).unwrap();
+        loop {
+            assert!(frames.len() <= MAX_FRAMES_PER_FEED);
+            assert!(frames
+                .iter()
+                .all(|f| f.opcode == Opcode::Ping && f.payload.is_empty()));
+            total += frames.len();
+            if total >= 500_000 {
+                break;
+            }
+            frames = dec.feed(&[]).unwrap();
+            assert!(!frames.is_empty());
+        }
+        assert_eq!(total, 500_000);
         let frames = dec.feed(&[0x02, b'h', b'i']).unwrap();
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].opcode, Opcode::Text);

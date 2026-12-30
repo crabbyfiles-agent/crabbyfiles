@@ -507,6 +507,15 @@ fn modifier_letter_ascii(c: char) -> Option<char> {
 /// by `host_is_valid`. Bracketed IPv6 hosts never pass
 /// through here (a `%` there is a zone id).
 pub(crate) fn decode_host_spelling(host: &str) -> Option<String> {
+    // A valid host is at most 253 bytes decoded; every
+    // spelling here shrinks by at most 3:1 (percent triplets,
+    // fullwidth/small forms), so a raw spelling past this
+    // bound can only be a trailing-dot flood or an invalid
+    // host. Refuse before allocating the decoded/mapped
+    // copies a hostile authority would otherwise force.
+    if host.len() > 4096 {
+        return None;
+    }
     let bytes = host.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -1186,43 +1195,49 @@ fn normalize_path(path: &str, is_file: bool) -> String {
     // Callers always pass an absolute path; the piece before
     // the leading `/` is not a segment, every piece after it
     // is (including the empty piece a trailing `/` leaves).
-    let pieces: Vec<&str> = path.split('/').collect();
-    let pieces = if pieces.first() == Some(&"") {
-        &pieces[1..]
-    } else {
-        &pieces[..]
-    };
+    // Iterated, not collected, and dot segments are matched
+    // in place: lowercasing + replacing every segment first
+    // allocated twice per segment, so a many-segment hostile
+    // path amplified far past its own size.
+    let mut pieces = path.split('/').peekable();
+    if path.starts_with('/') {
+        pieces.next();
+    }
     let mut segs: Vec<&str> = Vec::new();
-    for (i, seg) in pieces.iter().enumerate() {
-        let is_last = i + 1 == pieces.len();
+    while let Some(seg) = pieces.next() {
+        let is_last = pieces.peek().is_none();
         // Percent-encoded dot segments (%2e, .%2e, %2e., %2e%2e)
         // are dot segments too (WHATWG); leaving them in lets a
         // link escape the directory it appears to stay under
-        // when the server decodes them.
-        let decoded = seg.to_ascii_lowercase().replace("%2e", ".");
-        match decoded.as_str() {
-            "." => {
-                // A trailing dot segment leaves a trailing
-                // slash (`/a/.` -> `/a/`); a mid-path one
-                // simply vanishes, empty neighbours included.
-                if is_last {
-                    segs.push("");
-                }
+        // when the server decodes them. Those spellings are the
+        // only ones that can decode to `.`/`..`, so match them
+        // directly instead of decoding every segment.
+        let dot = seg == "." || seg.eq_ignore_ascii_case("%2e");
+        let dot_dot = seg == ".."
+            || seg.eq_ignore_ascii_case(".%2e")
+            || seg.eq_ignore_ascii_case("%2e.")
+            || seg.eq_ignore_ascii_case("%2e%2e");
+        if dot {
+            // A trailing dot segment leaves a trailing
+            // slash (`/a/.` -> `/a/`); a mid-path one
+            // simply vanishes, empty neighbours included.
+            if is_last {
+                segs.push("");
             }
-            ".." => {
-                let lone_drive = is_file
-                    && segs.len() == 1
-                    && segs[0].len() == 2
-                    && segs[0].as_bytes()[0].is_ascii_alphabetic()
-                    && segs[0].as_bytes()[1] == b':';
-                if !lone_drive {
-                    segs.pop();
-                }
-                if is_last {
-                    segs.push("");
-                }
+        } else if dot_dot {
+            let lone_drive = is_file
+                && segs.len() == 1
+                && segs[0].len() == 2
+                && segs[0].as_bytes()[0].is_ascii_alphabetic()
+                && segs[0].as_bytes()[1] == b':';
+            if !lone_drive {
+                segs.pop();
             }
-            _ => segs.push(seg),
+            if is_last {
+                segs.push("");
+            }
+        } else {
+            segs.push(seg);
         }
     }
     let mut out = String::from("/");
@@ -1597,6 +1612,26 @@ pub fn parse_address(input: &str, engine: SearchEngine) -> Address {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chief1341_dot_segment_spellings_and_host_flood() {
+        // Encoded dot segments still resolve after the
+        // allocation-free matcher; ordinary segments that
+        // merely contain dots/percent are untouched.
+        let u = parse_absolute("https://e.com/a/%2e%2e/b").unwrap();
+        assert_eq!(u.path, "/b");
+        let u = parse_absolute("https://e.com/a/.%2E/b").unwrap();
+        assert_eq!(u.path, "/b");
+        let u = parse_absolute("https://e.com/a/%2e/b").unwrap();
+        assert_eq!(u.path, "/a/b");
+        let u = parse_absolute("https://e.com/a..b/%2e%2e%2e/c").unwrap();
+        assert_eq!(u.path, "/a..b/%2e%2e%2e/c");
+        // Host spelling flood refused before decode copies.
+        let flood = format!("https://{}.com/", "a".repeat(100_000));
+        assert!(parse_absolute(&flood).is_none());
+        let dots = format!("https://example.com{}/", ".".repeat(100_000));
+        assert!(parse_absolute(&dots).is_none());
+    }
 
     #[test]
     fn omnibox_address_classification() {
