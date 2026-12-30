@@ -138,7 +138,7 @@ impl MailingListInfo {
 }
 
 fn percent_decode(s: &str) -> String {
-    foundation::text::percent_decode_plus_lossy(s)
+    foundation::text::percent_decode_plus_signed_lossy(s)
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect::<String>()
