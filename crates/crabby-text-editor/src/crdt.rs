@@ -1113,14 +1113,7 @@ impl Crdt {
         fn canonical_u64(s: &str) -> Option<u64> {
             // Length before scanning (proof23 batch 2): a
             // canonical u64 is at most 20 digits.
-            if s.is_empty()
-                || s.len() > 20
-                || !s.bytes().all(|b| b.is_ascii_digit())
-                || (s.len() > 1 && s.starts_with('0'))
-            {
-                return None;
-            }
-            s.parse().ok()
+            foundation::text::canonical_u64_len20_option(s)
         }
         // A canonical op line is well under 200 bytes; cap
         // before collecting fields (proof23 batch 2: a
