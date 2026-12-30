@@ -17,10 +17,7 @@
 #[cfg(test)]
 mod tests {
     fn close_rel(actual: f64, expected: f64, rel: f64) {
-        assert!(
-            actual.is_finite() && (actual - expected).abs() <= rel * expected.abs(),
-            "expected {expected}, got {actual}"
-        );
+        foundation::geometry::assert_close_rel(actual, expected, rel);
     }
 
     // ---- lineweaver_burk23: reciprocals of tiny
