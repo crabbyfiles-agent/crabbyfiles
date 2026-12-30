@@ -26,11 +26,7 @@ fn on_off(b: bool) -> &'static str {
 }
 
 fn parse_bool(v: &str) -> Option<bool> {
-    match v.trim().to_ascii_lowercase().as_str() {
-        "true" | "yes" | "on" | "1" => Some(true),
-        "false" | "no" | "off" | "0" => Some(false),
-        _ => None,
-    }
+    foundation::text::parse_bool_loose(v)
 }
 
 /// Hostname per RFC 1035 labels (also accepts a bare label / IPv4-ish
