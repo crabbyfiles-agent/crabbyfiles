@@ -2435,10 +2435,7 @@ fn check_import_fits(store: &Store, parsed: &[ImportedNote]) -> Result<()> {
     // Serialized-size estimate with exact escape expansion for
     // bodies/titles/tags plus generous per-record overhead.
     fn escaped_len(s: &str) -> usize {
-        s.len()
-            + s.bytes()
-                .filter(|b| matches!(b, b'\\' | b'\t' | b'\n' | b'\r'))
-                .count()
+        foundation::text::escaped_field_len(s)
     }
     let mut projected = serialize_store(store).len() as u64;
     for imported in parsed {
