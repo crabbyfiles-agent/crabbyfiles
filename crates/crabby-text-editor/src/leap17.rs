@@ -549,11 +549,7 @@ impl JsonError {
 
 impl fmt::Display for JsonError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.offset == usize::MAX {
-            write!(f, "{}", self.message)
-        } else {
-            write!(f, "{} (at byte {})", self.message, self.offset)
-        }
+        foundation::text::write_offset_error(f, &self.message, self.offset)
     }
 }
 impl std::error::Error for JsonError {}
