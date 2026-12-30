@@ -1402,25 +1402,11 @@ pub(crate) fn parse_netscape_links(html: &str) -> Vec<ImportedLink> {
 /// chained-`replace` spelling scanned and allocated five
 /// times per field, which bulk export paid per bookmark.
 pub(crate) fn html_escape_into(out: &mut String, s: &str) {
-    let mut rest = s;
-    while let Some(at) = rest.find(['&', '<', '>', '"', '\'']) {
-        out.push_str(&rest[..at]);
-        out.push_str(match &rest[at..at + 1] {
-            "&" => "&amp;",
-            "<" => "&lt;",
-            ">" => "&gt;",
-            "\"" => "&quot;",
-            _ => "&#39;",
-        });
-        rest = &rest[at + 1..];
-    }
-    out.push_str(rest);
+    foundation::text::html_escape_into(out, s)
 }
 
 pub fn html_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    html_escape_into(&mut out, s);
-    out
+    foundation::text::html_escape(s)
 }
 
 /// Single-pass entity decoding: named entities plus decimal
