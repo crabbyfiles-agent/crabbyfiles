@@ -75,11 +75,7 @@ pub fn line_fingerprint(line: &str) -> u64 {
     if t.is_empty() {
         return 0;
     }
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in t.bytes() {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
+    let hash = foundation::checksum::fnv1a64(t.as_bytes());
     // Keep 0 reserved for "unknown" (legacy persisted entries).
     if hash == 0 {
         1
