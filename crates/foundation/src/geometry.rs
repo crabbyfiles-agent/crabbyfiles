@@ -515,6 +515,30 @@ impl Rect {
     }
 }
 
+/// Assert two values are within an absolute tolerance (shared proof helper).
+pub fn assert_close(got: f64, want: f64, tol: f64, what: &str) {
+    assert!(
+        (got - want).abs() <= tol,
+        "{what}: got {got}, want {want} (tol {tol})"
+    );
+}
+
+/// Assert two values are within a relative tolerance (shared proof helper).
+pub fn assert_rel_close(got: f64, want: f64, rel: f64, what: &str) {
+    assert!(
+        (got - want).abs() <= rel * want.abs().max(1e-300),
+        "{what}: got {got}, want {want} (rel tol {rel})"
+    );
+}
+
+/// Assert a finite value is within a relative tolerance (shared proof helper).
+pub fn assert_close_rel(actual: f64, expected: f64, rel: f64) {
+    assert!(
+        actual.is_finite() && (actual - expected).abs() <= rel * expected.abs(),
+        "expected {expected}, got {actual}"
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -649,5 +673,18 @@ mod tests {
             Size::new(100.0, 50.0)
         );
         assert_eq!(Size::new(f32::NAN, -3.0).sanitized(), Size::ZERO);
+    }
+
+    #[test]
+    fn assert_close_helpers() {
+        assert_close(1.0, 1.05, 0.1, "abs");
+        assert_rel_close(105.0, 100.0, 0.1, "rel");
+        assert_close_rel(105.0, 100.0, 0.1);
+    }
+
+    #[test]
+    #[should_panic(expected = "abs: got 2, want 1 (tol 0.1)")]
+    fn assert_close_panics_outside_tolerance() {
+        assert_close(2.0, 1.0, 0.1, "abs");
     }
 }
