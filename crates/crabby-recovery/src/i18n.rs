@@ -142,12 +142,12 @@ impl Locale {
         }
     }
     pub fn code(self) -> &'static str {
-        match self {
-            Locale::En => "en",
-            Locale::Fr => "fr",
-            Locale::De => "de",
-            Locale::Es => "es",
-        }
+        foundation::i18n::locale_code(match self {
+            Locale::En => 0,
+            Locale::Fr => 1,
+            Locale::De => 2,
+            Locale::Es => 3,
+        })
     }
     /// System locale only (LC_ALL/LC_MESSAGES/LANG), for
     /// callers that layer explicit/persisted choices above it.
