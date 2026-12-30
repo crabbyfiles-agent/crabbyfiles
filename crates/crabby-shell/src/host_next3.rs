@@ -793,7 +793,7 @@ fn dbus_encode_string_reply(serial: u32, reply_serial: u32, value: &str) -> Vec<
         foundation::text::pad_align(buf, align)
     }
     fn put_u32(buf: &mut Vec<u8>, v: u32) {
-        buf.extend_from_slice(&v.to_le_bytes());
+        foundation::checksum::put_u32(buf, v)
     }
     let mut body = Vec::new();
     put_u32(&mut body, value.len() as u32);
