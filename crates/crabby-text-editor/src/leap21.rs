@@ -2474,12 +2474,7 @@ impl XorShift64 {
         }
     }
     fn next_u64(&mut self) -> u64 {
-        let mut x = self.state;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.state = x;
-        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        foundation::checksum::xorshift64star_next(&mut self.state)
     }
     /// Uniform in [0, 1).
     fn next_f64(&mut self) -> f64 {
