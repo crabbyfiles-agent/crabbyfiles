@@ -499,7 +499,7 @@ pub struct Date {
 }
 
 pub fn is_leap_year(y: i64) -> bool {
-    foundation::time::days_in_month(y, 2) == 29
+    foundation::time::is_leap_year(y)
 }
 
 pub fn days_in_month(y: i64, m: u32) -> u32 {
