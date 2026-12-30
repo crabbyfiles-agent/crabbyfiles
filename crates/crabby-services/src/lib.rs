@@ -611,14 +611,7 @@ fn parse_startup(word: &str) -> Startup {
 /// zeros (`+5`/`05` are not spellings systemctl/sc.exe/launchctl
 /// print, and accepting them lets garbled evidence read as real).
 pub(crate) fn parse_canonical_u64(s: &str) -> Option<u64> {
-    if s.is_empty()
-        || s.len() > 20
-        || !s.bytes().all(|b| b.is_ascii_digit())
-        || (s.len() > 1 && s.starts_with('0'))
-    {
-        return None;
-    }
-    s.parse().ok()
+    foundation::text::canonical_u64_len20_option(s)
 }
 
 /// Parse `systemctl list-unit-files --type=service --no-legend` output.
