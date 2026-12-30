@@ -71,7 +71,7 @@ pub const MAX_SCHEDULE_ITEMS: usize = 4_096;
 pub const MAX_BESSEL_ORDER: usize = 65_536;
 
 fn finite(x: f64) -> bool {
-    x.is_finite()
+    foundation::text::finite(x)
 }
 
 fn all_finite(xs: &[f64]) -> bool {
