@@ -63,14 +63,23 @@ pub const SLOTS: [&str; 6] = [
 fn valid_colour(text: &str, what: &str) -> Result<(), String> {
     let hex = text.strip_prefix('#').unwrap_or("");
     if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        // No echo: the rejected text is unbounded here.
         return Err(format!(
-            "theme variant {what} colour {text:?} wants #RRGGBB or -; refusing"
+            "theme variant {what} colour wants #RRGGBB or -; refusing"
         ));
     }
     Ok(())
 }
 fn luminance(colour: &str) -> f64 {
     let h = colour.trim_start_matches('#');
+    // Byte-slice only a validated #RRGGBB shape: slicing a
+    // short or multibyte colour panicked instead of
+    // treating it as black (a hand-built variant with
+    // unvalidated colours reaches findings()/contrast_ratio
+    // without validate() ever running).
+    if h.len() != 6 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return 0.0;
+    }
     let ch = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).unwrap_or(0) as f64 / 255.0;
     let lin = |v: f64| {
         if v <= 0.03928 {
@@ -104,9 +113,9 @@ impl ThemeVariant {
     pub fn validate(&self) -> Result<(), String> {
         valid_text(&self.name, "theme variant name", 80)?;
         if !VARIANT_KINDS.contains(&self.kind.as_str()) {
+            // No echo: kind is unbounded before validation.
             return Err(format!(
-                "theme variant kind {:?} wants one of {}; refusing",
-                self.kind,
+                "theme variant kind wants one of {}; refusing",
                 VARIANT_KINDS.join("|")
             ));
         }
@@ -128,9 +137,9 @@ impl ThemeVariant {
             }
         }
         if self.effects != "-" && !EFFECTS.contains(&self.effects.as_str()) {
+            // No echo: effects is unbounded before validation.
             return Err(format!(
-                "theme variant effects {:?} wants one of {} or -; refusing",
-                self.effects,
+                "theme variant effects wants one of {} or -; refusing",
                 EFFECTS.join("|")
             ));
         }
@@ -155,11 +164,13 @@ impl ThemeVariant {
     /// Spec: `name|kind|background|ink|accent|heading|body|effects`
     /// (any slot may be `-` for missing).
     pub fn parse_spec(spec: &str) -> Result<ThemeVariant, String> {
-        let parts: Vec<&str> = spec.split('|').collect();
+        let parts: Vec<&str> = spec.split('|').take(9).collect();
         if parts.len() != 8 {
-            return Err(format!(
-                "theme variant spec {spec:?} wants name|kind|background|ink|accent|heading-font|body-font|effects"
-            ));
+            // No echo: the rejected spec is unbounded here.
+            return Err(
+                "theme variant spec wants name|kind|background|ink|accent|heading-font|body-font|effects"
+                    .into(),
+            );
         }
         let variant = ThemeVariant {
             name: parts[0].trim().into(),
@@ -316,9 +327,8 @@ impl ThemeVariantsBook {
         if !header.trim().is_empty() {
             let parts: Vec<&str> = header.split('|').collect();
             if parts.len() != 2 {
-                return Err(format!(
-                    "theme variants header {header:?} wants base-theme|active"
-                ));
+                // No echo: the header is unbounded here.
+                return Err("theme variants header wants base-theme|active".into());
             }
             if !parts[0].trim().is_empty() {
                 book.base_theme = parts[0].trim().into();
@@ -352,7 +362,7 @@ impl ThemeVariantsBook {
                 .variants
                 .iter()
                 .find(|v| v.name.eq_ignore_ascii_case(name))
-                .ok_or_else(|| format!("theme variant {name:?} is not recorded; refusing"))?;
+                .ok_or_else(|| "theme variant is not recorded; refusing".to_string())?;
             let missing = variant.missing_slots();
             if !missing.is_empty() {
                 return Err(format!(
@@ -512,6 +522,14 @@ impl ThemeVariantsBook {
         out
     }
     pub fn decode(text: &str) -> Result<ThemeVariantsBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_BYTES {
+            return Err("theme-variants file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-office-theme-variants v1") {
             return Err("theme-variants file has an unknown header".into());
@@ -530,9 +548,8 @@ impl ThemeVariantsBook {
                     .ok_or("theme-variants entry before the book record")?;
                 book.record_entry_candidate(&unesc(rest)?)?;
             } else {
-                return Err(format!(
-                    "theme-variants file has an unknown record {line:?}"
-                ));
+                // No echo: the record line is attacker text.
+                return Err("theme-variants file has an unknown record".into());
             }
         }
         let book = book.ok_or("theme-variants file has no book record")?;
@@ -623,7 +640,45 @@ pub fn save_theme_variants(dir: &Path, book: &ThemeVariantsBook) -> Result<PathB
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decode_refuses_oversized_input_before_scanning() {
+        let err = ThemeVariantsBook::decode(&"x".repeat(MAX_BYTES + 1)).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
     use super::*;
+
+    #[test]
+    fn contrast_ratio_never_panics_on_unvalidated_colours() {
+        // Short, empty, non-hex and multibyte colours are
+        // treated as black, never sliced at a char boundary.
+        for bad in ["", "#", "#fff", "#gggggg", "ééé", "#éééééé", "not-a-colour"] {
+            let ratio = contrast_ratio(bad, "#FFFFFF");
+            assert!(ratio.is_finite() && ratio >= 1.0, "{bad:?} -> {ratio}");
+        }
+        // Benign neighbours keep their real ratio.
+        assert!(contrast_ratio("#000000", "#FFFFFF") > 20.0);
+        assert!((contrast_ratio("#FFFFFF", "#FFFFFF") - 1.0).abs() < 0.001);
+        // A hand-built book with unvalidated colours audits
+        // without panicking.
+        let mut book = ThemeVariantsBook::demo();
+        book.variants[0].background = "é".into();
+        book.variants[0].ink = String::new();
+        assert!(!book.findings().is_empty());
+        // Rejected colour/spec errors do not echo the input.
+        let long = "x".repeat(100_000);
+        let err = ThemeVariant::parse_spec(&long).unwrap_err();
+        assert!(err.len() < 200, "{err}");
+        // Huge kind/effects in an 8-field spec: the refusal
+        // must not echo the unbounded field whole.
+        for spec in [
+            format!("name|{long}|#000000|#FFFFFF|-|-|-|none"),
+            format!("name|light|#000000|#FFFFFF|-|-|-|{long}"),
+        ] {
+            let err = ThemeVariant::parse_spec(&spec).unwrap_err();
+            assert!(err.len() < 200, "error echoes input: {} chars", err.len());
+        }
+    }
     #[test]
     fn demo_audit_and_plan() {
         let book = ThemeVariantsBook::demo();

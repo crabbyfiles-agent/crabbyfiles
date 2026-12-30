@@ -125,24 +125,30 @@ impl UninstallTxn {
         // first-repeat error and order are unchanged.
         let mut seen_apps: std::collections::HashSet<String> = std::collections::HashSet::new();
         for line in lines {
-            let fields: Vec<&str> = line.split('\t').collect();
+            // Count cap during the parse, not after retaining
+            // every removal a crafted journal names.
+            if removals.len() >= MAX_UNINSTALL_BATCH {
+                return Err("uninstall journal removal count out of range".into());
+            }
+            // Bounded split: the widest record has 3 fields.
+            let fields: Vec<&str> = line.split('\t').take(4).collect();
             match fields.as_slice() {
                 ["remove", app, version] => {
                     if !valid_app_id(app) {
-                        return Err(format!("uninstall journal bad app id {app:?}"));
+                        return Err("uninstall journal bad app id".into());
                     }
                     // Case-insensitive: app ids become directory
                     // names, and case variants are one app on
                     // case-insensitive filesystems.
                     if !seen_apps.insert(app.to_ascii_lowercase()) {
-                        return Err(format!("uninstall journal repeats {app:?}"));
+                        return Err("uninstall journal repeats an app id".into());
                     }
                     let version = Version::parse(version)
                         .filter(|v| v.raw == *version)
-                        .ok_or_else(|| format!("uninstall journal bad version {version:?}"))?;
+                        .ok_or("uninstall journal bad version")?;
                     removals.push((app.to_string(), version));
                 }
-                _ => return Err(format!("bad uninstall journal line {line:?}")),
+                _ => return Err("bad uninstall journal line".into()),
             }
         }
         let txn = Self {
@@ -482,6 +488,24 @@ pub fn recover_uninstalls(home: &Path, now_unix: i64) -> Result<UninstallExecRep
 mod tests {
     use super::*;
     use crate::deps::{AppRelations, Dependency};
+
+    #[test]
+    fn journal_decode_bounds_echoes_and_removal_count() {
+        let head = format!("{HEADER}\nstarted-unix\t1\nfingerprint\tx\n");
+        let huge_app = "a".repeat(50_000);
+        let text = format!("{head}remove\t{huge_app}\t1.0.0\n");
+        let err = UninstallTxn::decode(&text).unwrap_err();
+        assert!(err.len() < 100, "{err}");
+        let text = format!("{head}{}\n", "\t".repeat(30_000));
+        let err = UninstallTxn::decode(&text).unwrap_err();
+        assert!(err.len() < 100, "{err}");
+        let mut text = head.clone();
+        for i in 0..=MAX_UNINSTALL_BATCH {
+            text.push_str(&format!("remove\tapp.{i}\t1.0.0\n"));
+        }
+        let err = UninstallTxn::decode(&text).unwrap_err();
+        assert!(err.contains("removal count"), "{err}");
+    }
 
     fn temp_home(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

@@ -813,7 +813,7 @@ pub fn filetime_to_unix(filetime: u64) -> i64 {
 }
 
 fn le_u64(bytes: &[u8], at: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?))
+    foundation::checksum::le_u64(bytes, at)
 }
 
 fn le_u32(bytes: &[u8], at: usize) -> Option<u32> {
