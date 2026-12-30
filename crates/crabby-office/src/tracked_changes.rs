@@ -809,6 +809,14 @@ impl TrackedChanges {
     }
 
     pub fn decode(text: &str) -> Result<TrackedChanges, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_TRACKED_BYTES {
+            return Err("tracked-changes file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-office-tracked-changes v1") {
             return Err("tracked-changes file has an unknown header".into());
@@ -990,6 +998,12 @@ pub fn save_tracked(dir: &Path, doc: &TrackedChanges) -> Result<PathBuf, String>
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decode_refuses_oversized_input_before_scanning() {
+        let err = TrackedChanges::decode(&"x".repeat(MAX_TRACKED_BYTES + 1)).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
     use super::*;
 
     fn doc() -> TrackedChanges {
@@ -1320,13 +1334,14 @@ mod lane3_pinning_tests {
         doc.changes = Vec::new();
         assert!(doc.validate().is_ok());
         assert!(doc.encode().len() > MAX_TRACKED_BYTES);
-        let dir = std::env::temp_dir()
-            .join(format!("crabby-office-tracked-chief2211-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-office-tracked-chief2211-{}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&dir);
         let err = save_tracked(&dir, &doc).unwrap_err();
         assert!(err.contains("refusing to save"), "{err}");
         assert!(!tracked_path(&dir).exists());
         let _ = fs::remove_dir_all(&dir);
     }
-
 }

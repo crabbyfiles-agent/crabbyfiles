@@ -728,6 +728,11 @@ pub fn finite_or_none(value: f64) -> Option<f64> {
     }
 }
 
+/// Whether every value in `values` is finite (vacuously true when empty).
+pub fn all_finite(values: &[f64]) -> bool {
+    values.iter().all(|v| v.is_finite())
+}
+
 /// Whether `value` is finite and inside `[lo, hi]`.
 pub fn finite_in(value: f64, lo: f64, hi: f64) -> bool {
     value.is_finite() && value >= lo && value <= hi
@@ -756,6 +761,15 @@ pub fn on_off(b: bool) -> &'static str {
         "on"
     } else {
         "off"
+    }
+}
+
+/// `"true"` when `b` is true, `"false"` otherwise.
+pub fn bool_str(b: bool) -> &'static str {
+    if b {
+        "true"
+    } else {
+        "false"
     }
 }
 
@@ -886,14 +900,14 @@ pub fn bounded_join(lines: Vec<String>, max_bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        argb_channels, bounded_field, bounded_join, canonical_i32_option, canonical_i64_option,
-        canonical_u32_option, canonical_u64_len20_option, canonical_u64_option,
-        canonical_usize_option, clamp_boundary, clean_line, escape_colon_equals_field,
-        escape_field, escape_field_replace_chain, escape_percent_field, escape_pipe_comma_field,
-        escape_pipe_field, find_bytes, finite_clamp, finite_in, finite_or_none, fold_line,
-        hex_encode, hex_val, is_format_char, is_sha256_hex, is_word_char, json_quote,
-        last_line_or_no_output, money, nonnegative, on_off, one_of_field, pad_align, parse_bool,
-        parse_canonical_u64_field, parse_trimmed_canonical_i64_field,
+        all_finite, argb_channels, bool_str, bounded_field, bounded_join, canonical_i32_option,
+        canonical_i64_option, canonical_u32_option, canonical_u64_len20_option,
+        canonical_u64_option, canonical_usize_option, clamp_boundary, clean_line,
+        escape_colon_equals_field, escape_field, escape_field_replace_chain, escape_percent_field,
+        escape_pipe_comma_field, escape_pipe_field, find_bytes, finite_clamp, finite_in,
+        finite_or_none, fold_line, hex_encode, hex_val, is_format_char, is_sha256_hex,
+        is_word_char, json_quote, last_line_or_no_output, money, nonnegative, on_off, one_of_field,
+        pad_align, parse_bool, parse_canonical_u64_field, parse_trimmed_canonical_i64_field,
         parse_trimmed_canonical_u64_field, parse_u64_field, plain_uint, positive, reject_duplicate,
         skip_ws, truncate_bytes, truncate_bytes_string, unescape_field, unhex, url_encode,
         utf8_len, valid_object_path, valid_record_text, valid_record_text_short, valid_store_text,
@@ -1409,6 +1423,17 @@ mod tests {
         assert_eq!(finite_or_none(f64::NAN), None);
         assert_eq!(finite_or_none(f64::INFINITY), None);
         assert_eq!(finite_or_none(f64::NEG_INFINITY), None);
+    }
+
+    #[test]
+    fn all_finite_and_bool_str_pin_copies() {
+        assert!(all_finite(&[]));
+        assert!(all_finite(&[0.0, -0.0, f64::MAX, f64::MIN]));
+        assert!(!all_finite(&[1.0, f64::NAN]));
+        assert!(!all_finite(&[f64::INFINITY]));
+        assert!(!all_finite(&[1.0, f64::NEG_INFINITY]));
+        assert_eq!(bool_str(true), "true");
+        assert_eq!(bool_str(false), "false");
     }
 
     #[test]

@@ -593,6 +593,14 @@ impl CfManagerBook {
         out
     }
     pub fn decode(text: &str) -> Result<CfManagerBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_BYTES {
+            return Err("cf-manager file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-office-cf-manager v1") {
             return Err("cf-manager file has an unknown header".into());
@@ -699,6 +707,12 @@ pub fn save_cf_manager(dir: &Path, book: &CfManagerBook) -> Result<PathBuf, Stri
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decode_refuses_oversized_input_before_scanning() {
+        let err = CfManagerBook::decode(&"x".repeat(MAX_BYTES + 1)).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
     use super::*;
     #[test]
     fn demo_audit_and_plan() {

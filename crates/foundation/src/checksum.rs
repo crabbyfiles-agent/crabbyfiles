@@ -271,13 +271,28 @@ pub fn le_u64(data: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_le_bytes(data.get(at..at + 8)?.try_into().ok()?))
 }
 
+/// Constant-time equality for digests/codes, matching the
+/// identical crabby-agent host/ipc and crabby-text-editor
+/// leap19 `constant_time_eq` copies this replaces. Length
+/// mismatch returns `false` up front, as in those copies.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         adler32, adler32_chunked, be_u16, be_u32, below_max1, below_with, compensated_add,
-        compensated_add_finite, crc32, decompose_f64, der_len, der_wrap, exp_neg_parts, le_u32,
-        le_u64, lit_code, norm360, png_chunk, union_find, unit_f64, xorshift64_below,
-        xorshift64_next, xorshift64star_next,
+        compensated_add_finite, constant_time_eq, crc32, decompose_f64, der_len, der_wrap,
+        exp_neg_parts, le_u32, le_u64, lit_code, norm360, png_chunk, union_find, unit_f64,
+        xorshift64_below, xorshift64_next, xorshift64star_next,
     };
 
     #[test]
@@ -557,5 +572,21 @@ mod tests {
         assert_eq!(le_u64(&data, 9), None);
         assert_eq!(le_u64(&[], 0), None);
         assert_eq!(le_u64(&[0x01, 0x02, 0x03], 0), None);
+    }
+
+    #[test]
+    fn constant_time_eq_pins_index_loop_copies() {
+        assert!(constant_time_eq(b"", b""));
+        assert!(constant_time_eq(b"digest", b"digest"));
+        assert!(constant_time_eq(&[0x00, 0xff, 0x80], &[0x00, 0xff, 0x80]));
+        // A difference anywhere, first or last byte, fails.
+        assert!(!constant_time_eq(b"digest", b"xigest"));
+        assert!(!constant_time_eq(b"digest", b"digesx"));
+        assert!(!constant_time_eq(&[0x00], &[0x01]));
+        // Length mismatch fails even on a shared prefix.
+        assert!(!constant_time_eq(b"digest", b"diges"));
+        assert!(!constant_time_eq(b"diges", b"digest"));
+        assert!(!constant_time_eq(b"", b"x"));
+        assert!(!constant_time_eq(b"x", b""));
     }
 }
