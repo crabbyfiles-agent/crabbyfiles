@@ -799,8 +799,9 @@ fn redact_secrets_prefix(text: &str, max_chars: usize) -> (String, bool) {
             // Scheme words excluded: `bearer <redacted> news`
             // is the benign planted-marker tail, judged below,
             // and `Authorization: Bearer ...` keeps its scheme
-            // word. A dotted/slashed token is a host or path,
-            // not a spaced key, unless flag-shaped.
+            // word. A dotted token is a host or unit
+            // identity unless the separated judgement
+            // calls it a config key or it is flag-shaped.
             if (crabby_services::unitfiles::SLASH_SECRET_KEYS.contains(&key.as_str())
                 && !matches!(key.as_str(), "bearer" | "basic" | "digest"))
                 || matches!(
@@ -813,9 +814,17 @@ fn redact_secrets_prefix(text: &str, max_chars: usize) -> (String, bool) {
                         key.as_str(),
                         "authorization" | "bearer" | "basic" | "digest"
                     )
-                    && ((!key.contains(['.', '/', '\\']) || tok.starts_with('-'))
-                        || (!key.contains(['/', '\\'])
-                            && crabby_services::unitfiles::separated_credential_key(&key))))
+                    // Joiner category, not joiner list:
+                    // a slash/backslash compound the
+                    // separated judgement calls a key
+                    // (`secretary\\data`, `magic/link`)
+                    // redacts the spaced value exactly
+                    // like its comma twin; benign
+                    // paths/hosts stand by that same
+                    // judgement (`theme/dark`,
+                    // `api.example.com`).
+                    && ((!key.contains('.') || tok.starts_with('-'))
+                        || crabby_services::unitfiles::separated_credential_key(&key)))
                 // Config key whose segment judgement alone
                 // is benign -- interleaved pair halves
                 // (`app.de.config.passe`,
@@ -826,12 +835,10 @@ fn redact_secrets_prefix(text: &str, max_chars: usize) -> (String, bool) {
                 // redacts the spaced value; host-shaped
                 // dotted tokens (`api.example.com`) stand
                 // by the same separated judgement.
-                || (!key.contains(['/', '\\'])
-                    && !matches!(
-                        key.as_str(),
-                        "authorization" | "bearer" | "basic" | "digest"
-                    )
-                    && crabby_services::unitfiles::separated_credential_key(&key))
+                || (!matches!(
+                    key.as_str(),
+                    "authorization" | "bearer" | "basic" | "digest"
+                ) && crabby_services::unitfiles::separated_credential_key(&key))
             {
                 redact_next = true;
             }
@@ -1164,7 +1171,7 @@ fn contains_secret(text: &str) -> bool {
             continue;
         };
         let (key, rest) = token.split_at(sep);
-        if key.contains([',', ';', '+', '|', '~', '#'])
+        if key.contains([',', ';', '+', '|', '~', '#', '\\'])
             && crabby_services::unitfiles::separated_credential_key(key)
             && rest[1..]
                 .trim_start_matches(['/', '\\', ' ', '\t', '"', '\'', '='])
@@ -7052,6 +7059,52 @@ mod remy_1910_main_tests {
             "xyzauthor",
             "xyzkeyboard",
             "xyzsecretary",
+            // Uppercase homoglyphs, small-caps /
+            // superscript / circled / mathematical
+            // presentation forms, and modifier-
+            // apostrophe splices judge like their
+            // lowercase/ASCII twins in every sink;
+            // backslash/slash joiner compounds and
+            // symbol-leet spellings judge spaced and
+            // on slash exactly as in display/contains;
+            // prefixed foundation/qualifier heads with
+            // a generative tail judge like segment
+            // heads.
+            "t\u{041e}kenx",
+            "magic\u{0425}",
+            "login\u{0415}",
+            "T\u{041e}KENX",
+            "\u{041c}agicx",
+            "p\u{0410}sswordx",
+            "\u{1d1b}\u{1d0f}\u{1d0b}\u{1d07}\u{0274}",
+            "\u{1d57}\u{1d52}\u{1d4f}\u{1d49}\u{207f}",
+            "\u{1d00}\u{1d1c}\u{1d1b}\u{029c}x",
+            "\u{1d43}\u{1d58}\u{1d57}\u{02b0}x",
+            "\u{24e3}\u{24de}\u{24da}\u{24d4}\u{24dd}",
+            "\u{1d42d}\u{1d428}\u{1d424}\u{1d41e}\u{1d427}",
+            "login\u{02bc}",
+            "magic\u{02bc}",
+            "token\u{02bc}",
+            "login\u{2019}",
+            "secretary\u{02bc}data",
+            "secretary\\data",
+            "secretary\\stuff",
+            "magic\\data",
+            "secretary/data",
+            "magic/link",
+            "log!nx",
+            "mag!cx",
+            "s!gnx",
+            "log|nx",
+            "s|gnx",
+            "+okenx",
+            "xyzdigestx",
+            "xyzhashx",
+            "xyzhash",
+            "xyzsaltx",
+            "xyzresponsex",
+            "xyzdatax",
+            "xyzlinkx",
         ] {
             judge_keys.push(key.to_string());
         }
@@ -7078,12 +7131,27 @@ mod remy_1910_main_tests {
             "xyzdemo:banana",
             "guide:banana",
             "shipping:8080",
+            // Qualifier-ending ordinary words and a
+            // benign word before a slash value stand.
+            "metadata:banana",
+            "context:banana",
+            "profile:banana",
+            "secretary/banana",
         ] {
             assert!(!contains_secret(input), "benign contains {input:?}");
         }
-        for input in ["secretary.example.com banana", "author banana"] {
+        for input in [
+            "secretary.example.com banana",
+            "author banana",
+            "metadata banana",
+            "context banana",
+            "profile banana",
+            "theme/dark banana",
+            "secretary/banana melon",
+        ] {
             let out = redact_secrets(input);
-            assert!(out.contains("banana"), "{input} -> {out}");
+            let value = input.rsplit(' ').next().unwrap();
+            assert!(out.contains(value), "{input} -> {out}");
         }
     }
 

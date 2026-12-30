@@ -426,7 +426,10 @@ pub fn decode_percent_rounds(s: &str, rounds: usize) -> String {
 }
 
 pub fn glued_secret_key(k: &str) -> bool {
-    let norm = decode_percent_rounds(k, 2);
+    // Folded spelling: a homoglyph/small-cap splice
+    // (`m\u{0443}sid`, `mys\u{026a}d`) judges as its
+    // ASCII form, like every other key judgement.
+    let norm = fold_key_accents(&decode_percent_rounds(k, 2));
     norm.trim_start_matches('-')
         .to_ascii_lowercase()
         .split(|c: char| !c.is_ascii_alphanumeric())
@@ -518,6 +521,18 @@ const VALUE_QUALIFIER_WORDS: &[&str] = &[
     "url", "phrase", "passe", "hash", "digest", "salt", "answer", "hint", "blob", "record",
     "entry", "id", "file", "path", "store", "ring", "pair", "material", "pem",
 ];
+
+/// Foundation/exact-table heads the segment vocabulary
+/// does not carry (`digest`, `hash`, `salt`,
+/// `response`): a prefixed form with a generative tail
+/// (`xyzdigestx`, `xyzhashx`) must judge like its
+/// segment-vocabulary twin (`xyzmagicx`), while the
+/// bare word keeps its surface semantics (`hash` /
+/// `digest` stand spaced and on slash). The prefixed
+/// and mega-label head judgements derive from this
+/// table plus the slash keys, so a foundation head
+/// cannot expire once a prefix and tail surround it.
+const FOUNDATION_HEADS: &[&str] = &["digest", "hash", "salt", "response"];
 
 /// Segment credential vocabulary: every word the
 /// segment judgement judges bare. The mega-label
@@ -653,150 +668,326 @@ const SEGMENT_CREDENTIAL_WORDS: &[&str] = &[
 /// itself. Shared by every key judgement and by the
 /// contains gate's decoded text, so the sinks cannot
 /// disagree on an accented key.
+///
+/// The fold is by letter category, not a finite list
+/// of spellings: every presentation form of a Latin
+/// letter (small caps, superscript/subscript and
+/// modifier letters, circled/parenthesised,
+/// mathematical alphanumeric, letterlike symbols,
+/// fullwidth) and every confusable script letter
+/// (Cyrillic/Greek/Armenian homoglyphs, either case)
+/// folds to the same base letter, so a spelling
+/// cannot shield a compound by changing the letter's
+/// costume. Case follows the neighbouring letters:
+/// an uppercase homoglyph inside a lowercase word
+/// (`tОkenx`) folds lowercase, or the camel split
+/// would cut it to `t`/`Okenx`; inside an uppercase
+/// word (`LOGINÉ`) it folds uppercase, or the
+/// acronym split would cut it to `LOGI`/`Ne`.
 pub fn fold_key_accents(s: &str) -> String {
-    s.chars()
-        .filter_map(|c| {
-            let base = match c {
-                // Combining marks and format splices: the
-                // base letters already emitted carry the
-                // word, so a zero-width / soft-hyphen /
-                // variation-selector splice cannot split
-                // a credential compound in any sink.
-                '\u{0300}'..='\u{036f}'
-                | '\u{00ad}'
-                | '\u{061c}'
-                | '\u{180e}'
-                | '\u{200b}'..='\u{200f}'
-                | '\u{202a}'..='\u{202e}'
-                | '\u{2060}'..='\u{2064}'
-                | '\u{2066}'..='\u{206f}'
-                | '\u{fe00}'..='\u{fe0f}'
-                | '\u{feff}'
-                | '\u{e0100}'..='\u{e01ef}' => return None,
-                '\u{ff21}'..='\u{ff3a}' => char::from_u32(c as u32 - 0xff21 + 0x41),
-                '\u{ff41}'..='\u{ff5a}' => char::from_u32(c as u32 - 0xff41 + 0x61),
-                '\u{ff10}'..='\u{ff19}' => char::from_u32(c as u32 - 0xff10 + 0x30),
-                '\u{ff3f}' => Some('_'),
-                '\u{ff0e}' => Some('.'),
-                '\u{ff0d}' => Some('-'),
-                'à'..='å' | 'À'..='Å' | 'ā' | 'ă' | 'ą' | 'Ā' | 'Ă' | 'Ą' | 'ɑ' | 'α' | 'а' => {
-                    Some('a')
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    for (i, &c) in chars.iter().enumerate() {
+        if is_splice_char(c) {
+            // A splice between letters joins them
+            // (`secretaryʼdata`, `logʼin`); a splice
+            // trailing a letter is a generative tail
+            // exactly like an accent splice
+            // (`loginʼ` judges as `loginx`, as
+            // `loginé` judges as `logine`), never a
+            // return to the bare head that stands.
+            let prev_letter = out.chars().next_back().is_some_and(|p| p.is_alphabetic());
+            let next_letter = chars[i + 1..]
+                .iter()
+                .find(|n| !is_splice_char(**n))
+                .is_some_and(|n| n.is_alphabetic());
+            if prev_letter && !next_letter {
+                out.push('x');
+            }
+            continue;
+        }
+        let Some(base) = fold_letter_base(c) else {
+            out.push(c);
+            continue;
+        };
+        let neighbour_case = |step: isize| -> Option<bool> {
+            let mut j = i as isize + step;
+            while j >= 0 && (j as usize) < chars.len() {
+                let n = chars[j as usize];
+                if n.is_alphabetic() {
+                    return Some(n.is_uppercase());
                 }
-                'ç' | 'Ç' | 'ć' | 'ĉ' | 'ċ' | 'č' | 'Ć' | 'Ĉ' | 'Ċ' | 'Č' | 'с' => {
-                    Some('c')
+                if !is_splice_char(n) {
+                    return None;
                 }
-                'ď' | 'đ' | 'Ď' | 'Đ' | 'ð' | 'Ð' => Some('d'),
-                'è'..='ë'
-                | 'È'..='Ë'
-                | 'ē'
-                | 'ĕ'
-                | 'ė'
-                | 'ę'
-                | 'ě'
-                | 'Ē'
-                | 'Ĕ'
-                | 'Ė'
-                | 'Ę'
-                | 'Ě'
-                | 'æ'
-                | 'Æ'
-                | 'œ'
-                | 'Œ'
-                | 'ə'
-                | 'ε'
-                | 'е' => Some('e'),
-                'ĝ' | 'ğ' | 'ġ' | 'ģ' | 'Ĝ' | 'Ğ' | 'Ġ' | 'Ģ' => Some('g'),
-                'ĥ' | 'ħ' | 'Ĥ' | 'Ħ' | 'һ' => Some('h'),
-                'ì'..='ï'
-                | 'Ì'..='Ï'
-                | 'ĩ'
-                | 'ī'
-                | 'ĭ'
-                | 'į'
-                | 'ı'
-                | 'İ'
-                | 'Ĩ'
-                | 'Ī'
-                | 'Ĭ'
-                | 'Į'
-                | 'ɪ'
-                | 'ι'
-                | 'і'
-                | 'ї' => Some('i'),
-                'ĵ' | 'Ĵ' | 'ј' => Some('j'),
-                'ķ' | 'Ķ' | 'к' => Some('k'),
-                'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' | 'Ĺ' | 'Ļ' | 'Ľ' | 'Ŀ' | 'Ł' => Some('l'),
-                'ñ' | 'Ñ' | 'ń' | 'ņ' | 'ň' | 'ŉ' | 'Ń' | 'Ņ' | 'Ň' | 'ŋ' | 'Ŋ' => {
-                    Some('n')
-                }
-                'ò'..='ö'
-                | 'ø'
-                | 'Ò'..='Ö'
-                | 'Ø'
-                | 'ō'
-                | 'ŏ'
-                | 'ő'
-                | 'Ō'
-                | 'Ŏ'
-                | 'Ő'
-                | 'ο'
-                | 'о' => Some('o'),
-                'ŕ' | 'ŗ' | 'ř' | 'Ŕ' | 'Ŗ' | 'Ř' | 'р' => Some('r'),
-                'ś' | 'ŝ' | 'ş' | 'š' | 'ș' | 'Ś' | 'Ŝ' | 'Ş' | 'Š' | 'Ș' | 'ß' | 'ѕ' => {
-                    Some('s')
-                }
-                'ţ' | 'ť' | 'ŧ' | 'ț' | 'Ţ' | 'Ť' | 'Ŧ' | 'Ț' | 'τ' | 'т' => Some('t'),
-                'ù'..='ü'
-                | 'Ù'..='Ü'
-                | 'ũ'
-                | 'ū'
-                | 'ŭ'
-                | 'ů'
-                | 'ű'
-                | 'ų'
-                | 'Ũ'
-                | 'Ū'
-                | 'Ŭ'
-                | 'Ů'
-                | 'Ű'
-                | 'Ų'
-                | 'ʊ'
-                | 'υ' => Some('u'),
-                'ý' | 'ÿ' | 'Ý' | 'ŷ' | 'Ŷ' | 'Ÿ' | 'у' => Some('y'),
-                'ź' | 'ż' | 'ž' | 'Ź' | 'Ż' | 'Ž' => Some('z'),
-                'þ' | 'Þ' | 'ρ' => Some('p'),
-                'х' | 'χ' => Some('x'),
-                c => Some(c),
-            };
-            // Preserve case: folding `É` to lowercase
-            // `e` inside `LOGINÉ` made the acronym camel
-            // split cut it to `LOGI`/`Ne` and display
-            // leaked while contains judged.
-            base.map(|b| {
-                if c.is_uppercase() {
-                    b.to_ascii_uppercase()
-                } else {
-                    b
-                }
-            })
-        })
-        .collect()
+                j += step;
+            }
+            None
+        };
+        let upper = c.is_uppercase()
+            && (neighbour_case(-1) == Some(true)
+                || neighbour_case(1) == Some(true)
+                || (neighbour_case(-1).is_none() && neighbour_case(1).is_none()));
+        out.push(if upper {
+            base.to_ascii_uppercase()
+        } else {
+            base
+        });
+    }
+    out
 }
 
-/// Leet/digit-substitution spellings judge as their
-/// base form (`t0kenx`, `p4ssword`, `s33dx`,
-/// `s3cretarydata`), like inserted-digit splices.
-/// `1` is ambiguous (`1ogin` / `s1gn`), so both
-/// readings are returned; digits with no letter
-/// reading (`2`, `6`, `9`) keep their spelling, so
-/// the digit-separator boundary (`token2fast`) and
-/// digit-containing heads (`2fa`, `sshed25519`)
-/// are untouched.
+/// Zero-width / format / combining / modifier-
+/// apostrophe splice characters: none of them may
+/// split a credential compound in any sink.
+fn is_splice_char(c: char) -> bool {
+    matches!(c,
+        '\u{0300}'..='\u{036f}'
+        | '\u{00ad}'
+        | '\u{02b9}'
+        | '\u{02bc}'..='\u{02bf}'
+        | '\u{055a}'
+        | '\u{05f3}'
+        | '\u{061c}'
+        | '\u{180b}'..='\u{180e}'
+        | '\u{200b}'..='\u{200f}'
+        | '\u{2018}' | '\u{2019}' | '\u{201b}'
+        | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}'
+        | '\u{fe00}'..='\u{fe0f}'
+        | '\u{feff}'
+        | '\u{ff07}'
+        | '\u{fff9}'..='\u{fffb}'
+        | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{e0001}'
+        | '\u{e0020}'..='\u{e007f}'
+        | '\u{e0100}'..='\u{e01ef}')
+}
+
+/// Base ASCII letter (or digit) for every Latin
+/// letter presentation form and confusable script
+/// letter, lowercase; case is the caller's call.
+fn fold_letter_base(c: char) -> Option<char> {
+    let n = c as u32;
+    // Range-coded presentation forms: fullwidth,
+    // circled, parenthesised, mathematical
+    // alphanumeric (thirteen 52-letter blocks from
+    // U+1D400, reserved gaps fold the same), and
+    // mathematical digits (five 10-digit blocks).
+    let ranged = match n {
+        0xff21..=0xff3a => Some(b'a' + (n - 0xff21) as u8),
+        0xff41..=0xff5a => Some(b'a' + (n - 0xff41) as u8),
+        0xff10..=0xff19 => Some(b'0' + (n - 0xff10) as u8),
+        0x24b6..=0x24cf => Some(b'a' + (n - 0x24b6) as u8),
+        0x24d0..=0x24e9 => Some(b'a' + (n - 0x24d0) as u8),
+        0x249c..=0x24b5 => Some(b'a' + (n - 0x249c) as u8),
+        0x1d400..=0x1d6a3 => {
+            let offset = (n - 0x1d400) % 52;
+            Some(if offset < 26 {
+                b'a' + offset as u8
+            } else {
+                b'a' + (offset - 26) as u8
+            })
+        }
+        0x1d7ce..=0x1d7ff => Some(b'0' + ((n - 0x1d7ce) % 10) as u8),
+        _ => None,
+    };
+    if let Some(b) = ranged {
+        return Some(b as char);
+    }
+    Some(match c {
+        '\u{ff3f}' => '_',
+        '\u{ff0e}' => '.',
+        '\u{ff0d}' => '-',
+        // Accented Latin, either case.
+        'à'..='å' | 'À'..='Å' | 'ā' | 'ă' | 'ą' | 'Ā' | 'Ă' | 'Ą' => 'a',
+        'ç' | 'Ç' | 'ć' | 'ĉ' | 'ċ' | 'č' | 'Ć' | 'Ĉ' | 'Ċ' | 'Č' => 'c',
+        'ď' | 'đ' | 'Ď' | 'Đ' | 'ð' | 'Ð' => 'd',
+        'è'..='ë'
+        | 'È'..='Ë'
+        | 'ē'
+        | 'ĕ'
+        | 'ė'
+        | 'ę'
+        | 'ě'
+        | 'Ē'
+        | 'Ĕ'
+        | 'Ė'
+        | 'Ę'
+        | 'Ě'
+        | 'æ'
+        | 'Æ'
+        | 'œ'
+        | 'Œ' => 'e',
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' | 'Ĝ' | 'Ğ' | 'Ġ' | 'Ģ' => 'g',
+        'ĥ' | 'ħ' | 'Ĥ' | 'Ħ' => 'h',
+        'ì'..='ï' | 'Ì'..='Ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' | 'İ' | 'Ĩ' | 'Ī' | 'Ĭ' | 'Į' => {
+            'i'
+        }
+        'ĵ' | 'Ĵ' => 'j',
+        'ķ' | 'Ķ' => 'k',
+        'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' | 'Ĺ' | 'Ļ' | 'Ľ' | 'Ŀ' | 'Ł' => 'l',
+        'ñ' | 'Ñ' | 'ń' | 'ņ' | 'ň' | 'ŉ' | 'Ń' | 'Ņ' | 'Ň' | 'ŋ' | 'Ŋ' => 'n',
+        'ò'..='ö' | 'ø' | 'Ò'..='Ö' | 'Ø' | 'ō' | 'ŏ' | 'ő' | 'Ō' | 'Ŏ' | 'Ő' => 'o',
+        'ŕ' | 'ŗ' | 'ř' | 'Ŕ' | 'Ŗ' | 'Ř' => 'r',
+        'ś' | 'ŝ' | 'ş' | 'š' | 'ș' | 'Ś' | 'Ŝ' | 'Ş' | 'Š' | 'Ș' | 'ß' => 's',
+        'ţ' | 'ť' | 'ŧ' | 'ț' | 'Ţ' | 'Ť' | 'Ŧ' | 'Ț' => 't',
+        'ù'..='ü'
+        | 'Ù'..='Ü'
+        | 'ũ'
+        | 'ū'
+        | 'ŭ'
+        | 'ů'
+        | 'ű'
+        | 'ų'
+        | 'Ũ'
+        | 'Ū'
+        | 'Ŭ'
+        | 'Ů'
+        | 'Ű'
+        | 'Ų' => 'u',
+        'ý' | 'ÿ' | 'Ý' | 'ŷ' | 'Ŷ' | 'Ÿ' => 'y',
+        'ź' | 'ż' | 'ž' | 'Ź' | 'Ż' | 'Ž' => 'z',
+        'þ' | 'Þ' => 'p',
+        // Confusable script letters, either case:
+        // Cyrillic, Greek, Armenian homoglyphs fold
+        // as the Latin letter they impersonate.
+        'а' | 'А' | 'α' | 'Α' | 'Ά' | 'ա' => 'a',
+        'в' | 'В' | 'β' | 'Β' => 'b',
+        'с' | 'С' | 'ϲ' | 'Ϲ' => 'c',
+        'ԁ' | 'δ' | 'Δ' => 'd',
+        'е' | 'Е' | 'ё' | 'Ё' | 'є' | 'Є' | 'э' | 'Э' | 'ә' | 'Ә' | 'ε' | 'Ε' | 'Έ' | 'ϵ' | 'ե' => {
+            'e'
+        }
+        'ґ' | 'Ґ' | 'γ' | 'Γ' => 'g',
+        'һ' | 'Һ' | 'н' | 'Н' | 'Η' | 'Ή' => 'h',
+        'і' | 'І' | 'ї' | 'Ї' | 'ι' | 'Ι' | 'Ί' | 'Ϊ' | 'ի' => 'i',
+        'ј' | 'Ј' => 'j',
+        'к' | 'К' | 'κ' | 'Κ' | 'ϰ' | 'կ' => 'k',
+        'λ' | 'Λ' => 'l',
+        'м' | 'М' | 'μ' | 'Μ' | 'մ' => 'm',
+        'η' | 'Ν' | 'ն' => 'n',
+        'о' | 'О' | 'ө' | 'Ө' | 'ο' | 'Ο' | 'Ό' | 'θ' | 'Θ' | 'ϑ' | 'ϴ' | 'օ' | 'Օ' => {
+            'o'
+        }
+        'р' | 'Р' | 'ρ' | 'Ρ' | 'ϱ' | 'ռ' => 'r',
+        'ѕ' | 'Ѕ' | 'σ' | 'ς' | 'ս' => 's',
+        'т' | 'Т' | 'τ' | 'Τ' | 'տ' => 't',
+        'υ' | 'Υ' | 'Ύ' | 'Ϋ' | 'ւ' => 'u',
+        'ν' => 'v',
+        'ω' | 'Ω' | 'Ώ' | 'Ω' => 'w',
+        'х' | 'Х' | 'χ' | 'Χ' | 'ξ' | 'Ξ' | 'խ' => 'x',
+        'у' | 'У' | 'ү' | 'Ү' | 'ψ' | 'Ψ' => 'y',
+        'ζ' | 'Ζ' => 'z',
+        'я' | 'Я' => 'r',
+        'ь' | 'Ь' => 'b',
+        'π' | 'Π' | 'ϖ' => 'n',
+        'φ' | 'Φ' | 'ϕ' => 'o',
+        'ո' | 'Ո' => 'n',
+        // Small caps and IPA letter forms.
+        'ᴀ' | 'ɐ' | 'ɑ' | 'ᴬ' | 'ₐ' => 'a',
+        'ʙ' | 'ɓ' | 'ᴮ' => 'b',
+        'ᴄ' | 'ɕ' => 'c',
+        'ᴅ' | 'ᴰ' | 'ɖ' | 'ɗ' => 'd',
+        'ᴇ' | 'ᴱ' | 'ə' | 'ɘ' | 'ɚ' | 'ɛ' | 'ɜ' | 'ɝ' | 'ₑ' => 'e',
+        'ꜰ' | 'ᶠ' => 'f',
+        'ɢ' | 'ᴳ' | 'ɡ' | 'ɠ' => 'g',
+        'ʜ' | 'ᴴ' | 'ɦ' | 'ₕ' => 'h',
+        'ɪ' | 'ᴵ' | 'ɨ' | 'ɩ' | 'ᵢ' => 'i',
+        'ᴊ' | 'ᴶ' | 'ɟ' | 'ⱼ' => 'j',
+        'ᴋ' | 'ᴷ' | 'ₖ' => 'k',
+        'ʟ' | 'ᴸ' | 'ɫ' | 'ɬ' | 'ɭ' | 'ₗ' => 'l',
+        'ᴍ' | 'ᴹ' | 'ɱ' | 'ₘ' => 'm',
+        'ɴ' | 'ᴺ' | 'ɲ' | 'ɳ' | 'ₙ' => 'n',
+        'ᴏ' | 'ᴼ' | 'ɒ' | 'ɔ' | 'ɤ' | 'ɵ' | 'ɷ' | 'ₒ' => 'o',
+        'ᴘ' | 'ᴾ' | 'ₚ' => 'p',
+        'ꞯ' => 'q',
+        'ʀ' | 'ᴿ' | 'ɹ' | 'ɻ' | 'ɾ' | 'ᵣ' => 'r',
+        'ꜱ' | 'ʂ' | 'ʃ' | 'ₛ' => 's',
+        'ᴛ' | 'ᵀ' | 'ʈ' | 'ₜ' => 't',
+        'ᴜ' | 'ᵁ' | 'ɯ' | 'ɰ' | 'ʉ' | 'ʊ' | 'ᵤ' => 'u',
+        'ᴠ' | 'ⱽ' | 'ʋ' | 'ʌ' | 'ᵥ' => 'v',
+        'ᴡ' | 'ᵂ' | 'ʍ' => 'w',
+        'ʏ' | 'ɣ' | 'ɥ' | 'ʎ' => 'y',
+        'ᴢ' | 'ʐ' | 'ʑ' | 'ʒ' | 'ʓ' => 'z',
+        // Superscript / modifier letters.
+        'ᵃ' | 'ª' => 'a',
+        'ᵇ' => 'b',
+        'ᶜ' => 'c',
+        'ᵈ' => 'd',
+        'ᵉ' => 'e',
+        'ᵍ' => 'g',
+        'ʰ' => 'h',
+        'ⁱ' => 'i',
+        'ʲ' => 'j',
+        'ᵏ' => 'k',
+        'ˡ' => 'l',
+        'ᵐ' => 'm',
+        'ⁿ' => 'n',
+        'ᵒ' | 'º' => 'o',
+        'ᵖ' => 'p',
+        'ʳ' => 'r',
+        'ˢ' => 's',
+        'ᵗ' => 't',
+        'ᵘ' => 'u',
+        'ᵛ' => 'v',
+        'ʷ' => 'w',
+        'ˣ' => 'x',
+        'ʸ' => 'y',
+        'ᶻ' => 'z',
+        'ʱ' => 'h',
+        'ʴ' | 'ʵ' | 'ʶ' => 'r',
+        'ˠ' => 'g',
+        // Letterlike symbols.
+        '℀' | '℁' | '℄' | '℅' | '℆' | 'ℭ' => 'c',
+        'ℇ' | '℮' | 'ℯ' | 'ℰ' | 'ⅇ' | '⅏' => 'e',
+        '℉' | 'ℱ' | 'Ⅎ' | '℻' => 'f',
+        'ℊ' | '⅁' => 'g',
+        'ℋ' | 'ℌ' | 'ℍ' | 'ℎ' | 'ℏ' | 'ⅎ' => 'h',
+        'ℐ' | 'ℑ' | 'ℹ' | 'ⅈ' => 'i',
+        'ℒ' | 'ℓ' | '℔' | '⅂' | '⅃' => 'l',
+        'ℳ' => 'm',
+        'ℕ' => 'n',
+        '℗' | 'ℙ' | '℘' | '⅊' | '⅋' => 'p',
+        'ℚ' => 'q',
+        'ℛ' | 'ℜ' | 'ℝ' | '℞' | '℟' => 'r',
+        '℠' | '⅀' => 's',
+        '℡' | '™' => 't',
+        '℣' => 'v',
+        'ℤ' | '℥' => 'z',
+        'K' => 'k',
+        'Å' => 'a',
+        'ℬ' => 'b',
+        'ℴ' => 'o',
+        'ℼ' => 'p',
+        'ℽ' | 'ℾ' => 'y',
+        'ℿ' => 'p',
+        'ⅅ' | 'ⅆ' => 'd',
+        'ⅉ' => 'j',
+        '⅌' => 'b',
+        '⅍' => 'c',
+        _ => return None,
+    })
+}
+
+/// Leet/digit/symbol-substitution spellings judge
+/// as their base form (`t0kenx`, `p4ssword`, `s33dx`,
+/// `s3cretarydata`, `log!nx`, `mag!cx`), like
+/// inserted-digit splices. `1` and `|` are ambiguous
+/// (`1ogin` / `s1gn`, `log|nx`), so both readings are
+/// returned; digits with no letter reading (`2`, `6`,
+/// `9`) keep their spelling, so the digit-separator
+/// boundary (`token2fast`) and digit-containing
+/// heads (`2fa`, `sshed25519`) are untouched. The
+/// spaced sink must not wave through what display
+/// and contains judge, so symbol substitutions are
+/// the same category as digit substitutions here,
+/// not a separate spelling list per sink.
 fn leet_variants(s: &str) -> Vec<String> {
-    if !s.bytes().any(|b| {
+    if !s.chars().any(|c| {
         matches!(
-            b,
-            b'0' | b'1' | b'3' | b'4' | b'5' | b'7' | b'8' | b'@' | b'$'
+            c,
+            '0' | '1' | '3' | '4' | '5' | '7' | '8' | '@' | '$' | '!' | '|' | '+' | '\u{20ac}'
         )
     }) {
         return Vec::new();
@@ -805,12 +996,13 @@ fn leet_variants(s: &str) -> Vec<String> {
         s.chars()
             .map(|c| match c {
                 '0' => 'o',
-                '1' => one,
-                '3' => 'e',
+                '1' | '|' => one,
+                '3' | '\u{20ac}' => 'e',
                 '4' | '@' => 'a',
                 '5' | '$' => 's',
-                '7' => 't',
+                '7' | '+' => 't',
                 '8' => 'b',
+                '!' => 'i',
                 c => c,
             })
             .collect()
@@ -886,16 +1078,41 @@ fn prefixed_credential_head(seg: &str) -> bool {
             continue;
         }
         let rest = &seg[start..];
-        for head in SEGMENT_CREDENTIAL_WORDS
+        // Head vocabulary derives from every
+        // judgement table, not the segment table
+        // alone: foundation heads (`digest`, `hash`)
+        // and slash keys judge prefixed exactly like
+        // segment/pair heads (`xyzdigestx` /
+        // `xyzhashx` as `xyzmagicx`), or the prefixed
+        // judgement expires for the words one table
+        // forgot. Value-qualifier and pair-tail words
+        // are heads only with a generative tail
+        // (`xyzdatax`, `xyzlinkx`): a bare qualifier
+        // ending an ordinary word (`metadata`,
+        // `context`, `profile`) stands.
+        let heads = SEGMENT_CREDENTIAL_WORDS
             .iter()
             .copied()
-            .chain(PAIR_COMPOUNDS.iter().map(|(head, _)| *head))
-            .filter(|h| h.as_bytes()[0] == rest.as_bytes()[0])
-        {
+            .map(|h| (h, true))
+            .chain(PAIR_COMPOUNDS.iter().map(|(head, _)| (*head, true)))
+            .chain(FOUNDATION_HEADS.iter().copied().map(|h| (h, true)))
+            .chain(
+                SLASH_SECRET_KEYS
+                    .iter()
+                    .copied()
+                    .filter(|h| h.bytes().all(|b| b.is_ascii_alphabetic()))
+                    .map(|h| (h, true)),
+            )
+            .chain(VALUE_QUALIFIER_WORDS.iter().copied().map(|h| (h, false)))
+            .chain(PAIR_COMPOUNDS.iter().map(|(_, tail)| (*tail, false)));
+        for (head, full_head) in heads.filter(|(h, _)| h.as_bytes()[0] == rest.as_bytes()[0]) {
             let Some(tail) = rest.strip_prefix(head) else {
                 continue;
             };
             if tail.is_empty() {
+                if !full_head {
+                    continue;
+                }
                 // Two-letter pair head `de` needs a
                 // consonant-final namespace prefix
                 // (`xyzde` judges; ordinary de-ending
@@ -1481,8 +1698,18 @@ fn separated_credential_key_inner(k: &str) -> bool {
             // per-offset segment calls made it
             // quadratic in practice.
             let mut head_words: Vec<&str> = SEGMENT_CREDENTIAL_WORDS.to_vec();
-            for (head, _) in PAIR_COMPOUNDS {
-                if !head_words.contains(head) {
+            for head in PAIR_COMPOUNDS
+                .iter()
+                .map(|(head, _)| *head)
+                .chain(FOUNDATION_HEADS.iter().copied())
+                .chain(
+                    SLASH_SECRET_KEYS
+                        .iter()
+                        .copied()
+                        .filter(|h| h.bytes().all(|b| b.is_ascii_alphabetic())),
+                )
+            {
+                if !head_words.contains(&head) {
                     head_words.push(head);
                 }
             }
@@ -1781,7 +2008,37 @@ fn separated_credential_key_inner(k: &str) -> bool {
         // judges. Callers that pass a bare key are
         // unaffected; the contains gate passes whole
         // identity-shaped text here.
-        let key_scope = dec.split([':', '/', '\\', '=']).next().unwrap_or(dec);
+        // Backslash is a joiner, not a value
+        // separator: `secretary\\data` and
+        // `secretary\\stuff` judge exactly like
+        // `secretary,data` / `secretary,stuff`, so
+        // the scope does not truncate there. Slash
+        // is a value separator (`secretary/banana`
+        // stands), but a value-unit segment behind
+        // it (`secretary/data`) is part of the key
+        // compound, not the value.
+        let before_value = dec.split([':', '=']).next().unwrap_or(dec);
+        let key_scope_owned: String;
+        let key_scope: &str = match before_value.split_once('/') {
+            Some((head, rest)) => {
+                let next_segment = rest.split('/').next().unwrap_or("");
+                let next_is_value_unit = segments_of(next_segment).iter().any(|seg| {
+                    let judged = judged_segment(seg);
+                    is_qualifier(&judged)
+                        || is_pair_head(&judged)
+                        || is_pair_tail(&judged)
+                        || segment_credential_key(&judged)
+                        || VALUE_QUALIFIER_WORDS.iter().any(|w| judged.starts_with(w))
+                });
+                if next_is_value_unit {
+                    key_scope_owned = format!("{head}/{next_segment}");
+                    &key_scope_owned
+                } else {
+                    head
+                }
+            }
+            None => before_value,
+        };
         let scope_dotted = key_scope.contains('.');
         let scope_segments: Vec<String> = key_scope
             .split('.')
@@ -2027,13 +2284,20 @@ pub fn slash_secret_key(k: &str) -> bool {
     if glued_secret_key(k) {
         return true;
     }
-    let dec = decode_percent_rounds(k, 2).to_ascii_lowercase();
+    // Folded spelling, like the segment judgement:
+    // an uppercase-homoglyph or small-cap exact key
+    // (`t\u{041e}ken`, small-cap `token`) is the
+    // same key on a slash separator.
+    let dec = fold_key_accents(&decode_percent_rounds(k, 2)).to_ascii_lowercase();
     let seg = dec
         .trim_start_matches('-')
         .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
         .rfind(|s| !s.is_empty())
         .unwrap_or("");
     SLASH_SECRET_KEYS.contains(&seg)
+        || leet_variants(seg)
+            .iter()
+            .any(|v| SLASH_SECRET_KEYS.contains(&v.as_str()))
 }
 
 /// Redact credential-looking ExecStart arguments before display.
@@ -2208,28 +2472,11 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
     };
     let secret_word = |k: &str| {
         let norm = decode_percent_rounds(k, 2);
-        let k: String = norm
-            .chars()
-            .map(|c| match c {
-                '\u{ff21}'..='\u{ff3a}' => char::from_u32(c as u32 - 0xff21 + 0x61).unwrap_or(c),
-                '\u{ff41}'..='\u{ff5a}' => char::from_u32(c as u32 - 0xff41 + 0x61).unwrap_or(c),
-                '\u{0430}' | '\u{03b1}' => 'a',
-                '\u{0435}' | '\u{03b5}' => 'e',
-                '\u{043e}' | '\u{03bf}' => 'o',
-                '\u{0440}' => 'p',
-                '\u{0441}' => 'c',
-                '\u{0445}' => 'x',
-                '\u{0456}' | '\u{03b9}' => 'i',
-                '\u{043a}' => 'k',
-                '\u{043c}' => 'm',
-                '\u{043d}' => 'h',
-                '\u{0442}' => 't',
-                '\u{0443}' => 'y',
-                '\u{0455}' => 's',
-                '\u{03b6}' => 'z',
-                c => c.to_ascii_lowercase(),
-            })
-            .collect();
+        // Shared fold, not a parallel homoglyph list:
+        // uppercase homoglyphs, small caps, and
+        // splice tails judge here exactly as in the
+        // segment/separated judgements.
+        let k: String = fold_key_accents(&norm).to_ascii_lowercase();
         let k = k.as_str();
         if matches!(
             k.trim_start_matches('-'),
@@ -8867,6 +9114,52 @@ mod remy_1910_unitfiles_tests {
             "xyzauthor",
             "xyzkeyboard",
             "xyzsecretary",
+            // Uppercase homoglyphs, small-caps /
+            // superscript / circled / mathematical
+            // presentation forms, and modifier-
+            // apostrophe splices judge like their
+            // lowercase/ASCII twins in every sink;
+            // backslash/slash joiner compounds and
+            // symbol-leet spellings judge spaced and
+            // on slash exactly as in display/contains;
+            // prefixed foundation/qualifier heads with
+            // a generative tail judge like segment
+            // heads.
+            "t\u{041e}kenx",
+            "magic\u{0425}",
+            "login\u{0415}",
+            "T\u{041e}KENX",
+            "\u{041c}agicx",
+            "p\u{0410}sswordx",
+            "\u{1d1b}\u{1d0f}\u{1d0b}\u{1d07}\u{0274}",
+            "\u{1d57}\u{1d52}\u{1d4f}\u{1d49}\u{207f}",
+            "\u{1d00}\u{1d1c}\u{1d1b}\u{029c}x",
+            "\u{1d43}\u{1d58}\u{1d57}\u{02b0}x",
+            "\u{24e3}\u{24de}\u{24da}\u{24d4}\u{24dd}",
+            "\u{1d42d}\u{1d428}\u{1d424}\u{1d41e}\u{1d427}",
+            "login\u{02bc}",
+            "magic\u{02bc}",
+            "token\u{02bc}",
+            "login\u{2019}",
+            "secretary\u{02bc}data",
+            "secretary\\data",
+            "secretary\\stuff",
+            "magic\\data",
+            "secretary/data",
+            "magic/link",
+            "log!nx",
+            "mag!cx",
+            "s!gnx",
+            "log|nx",
+            "s|gnx",
+            "+okenx",
+            "xyzdigestx",
+            "xyzhashx",
+            "xyzhash",
+            "xyzsaltx",
+            "xyzresponsex",
+            "xyzdatax",
+            "xyzlinkx",
         ] {
             display_keys.push(key.to_string());
         }
@@ -8901,6 +9194,10 @@ mod remy_1910_unitfiles_tests {
             ),
             ("/bin/app secretary.service:8080", "secretary.service:8080"),
             ("/bin/app secretary:banana", "banana"),
+            ("/bin/app metadata:banana", "banana"),
+            ("/bin/app context:banana", "banana"),
+            ("/bin/app profile:banana", "banana"),
+            ("/bin/app secretary/banana", "banana"),
             ("/bin/app monkey_data=banana", "[redacted]"),
             ("/bin/app secretary,data/hunter2secret", "[redacted]"),
             ("/bin/app secretary|data/hunter2secret", "[redacted]"),
