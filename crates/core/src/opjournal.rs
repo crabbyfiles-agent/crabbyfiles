@@ -1487,13 +1487,7 @@ fn path_from_bytes(bytes: Vec<u8>) -> Option<PathBuf> {
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0xf) as usize] as char);
-    }
-    out
+    foundation::text::hex_encode(bytes)
 }
 
 fn hex_decode(text: &str) -> Option<Vec<u8>> {
