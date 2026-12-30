@@ -106,6 +106,18 @@ pub fn escape_percent_field(s: &str) -> String {
         .replace('\r', "%0D")
 }
 
+/// Escape text for XML content/attributes: `&`, `<`, `>`, and
+/// `"` become `&amp;`, `&lt;`, `&gt;`, and `&quot;`; every
+/// other character passes through. Ampersand is escaped first
+/// so the entities the later replacements introduce are not
+/// themselves re-escaped.
+pub fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
 /// Last line of command output for an error message, trimmed;
 /// `"no output"` when the text is empty or whitespace only,
 /// exactly as the local copies behaved.
@@ -955,7 +967,8 @@ mod tests {
         parse_trimmed_canonical_u64_field, parse_u64_field, plain_uint, positive, reject_duplicate,
         skip_ws, truncate_bytes, truncate_bytes_string, unescape_field, unhex, url_encode,
         utf8_len, valid_object_path, valid_record_text, valid_record_text_short, valid_store_text,
-        valid_store_text_short, wide, write_json_string, write_offset_error, yes_no_field,
+        valid_store_text_short, wide, write_json_string, write_offset_error, xml_escape,
+        yes_no_field,
     };
 
     #[test]
@@ -1728,5 +1741,14 @@ mod tests {
         assert_eq!(E("boom", 0).to_string(), "boom (at byte 0)");
         assert_eq!(E("boom", 42).to_string(), "boom (at byte 42)");
         assert_eq!(E("", 7).to_string(), " (at byte 7)");
+    }
+
+    #[test]
+    fn xml_escape_pins_ampersand_first() {
+        assert_eq!(xml_escape(""), "");
+        assert_eq!(xml_escape("plain"), "plain");
+        assert_eq!(xml_escape("a&b<c>d\"e"), "a&amp;b&lt;c&gt;d&quot;e");
+        assert_eq!(xml_escape("&lt;"), "&amp;lt;");
+        assert_eq!(xml_escape("'"), "'");
     }
 }
