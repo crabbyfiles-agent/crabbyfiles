@@ -2698,13 +2698,8 @@ pub fn perm_sign(p: &[usize]) -> Option<i32> {
     Some(if (n - cycles) % 2 == 0 { 1 } else { -1 })
 }
 
-fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
-    while b != 0 {
-        let r = a % b;
-        a = b;
-        b = r;
-    }
-    a
+fn gcd_u128(a: u128, b: u128) -> u128 {
+    foundation::checksum::gcd_u128(a, b)
 }
 
 /// Element order: lcm of cycle lengths (checked `u128`).
