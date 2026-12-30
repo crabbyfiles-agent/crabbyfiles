@@ -87,13 +87,7 @@ fn push_capped(out: &mut String, piece: &str) -> Res<()> {
     Ok(())
 }
 fn hex_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut s = String::with_capacity(bytes.len().saturating_mul(2));
-    for b in bytes {
-        s.push(HEX[(b >> 4) as usize] as char);
-        s.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    s
+    foundation::text::hex_encode(bytes)
 }
 
 // =====================================================================
