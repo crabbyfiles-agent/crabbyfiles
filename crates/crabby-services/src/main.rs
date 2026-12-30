@@ -7567,8 +7567,17 @@ mod remy_1910_main_tests {
                 "flood contains slash"
             );
         }
+        // Timing bound: the linear form runs well
+        // under a second uncontended and the
+        // quadratic form it guards against cost
+        // ~a minute at this flood length, so a
+        // ten-second bound still separates the two
+        // by a wide margin while absorbing
+        // parallel-test scheduling load, which a
+        // two-second bound flaked on (2.50s /
+        // 2.21s under load, passing uncontended).
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(2),
+            started.elapsed() < std::time::Duration::from_secs(10),
             "splice flood must stay linear: {:?}",
             started.elapsed()
         );
@@ -7615,7 +7624,7 @@ mod remy_1910_main_tests {
             );
         }
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(2),
+            started.elapsed() < std::time::Duration::from_secs(10),
             "substitution flood must stay linear: {:?}",
             started.elapsed()
         );
