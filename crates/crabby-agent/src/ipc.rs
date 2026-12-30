@@ -68,14 +68,7 @@ pub fn request_json(
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for i in 0..a.len() {
-        diff |= a[i] ^ b[i];
-    }
-    diff == 0
+    foundation::checksum::constant_time_eq(a, b)
 }
 
 /// Dispatch one parsed IPC request through the host gate.
