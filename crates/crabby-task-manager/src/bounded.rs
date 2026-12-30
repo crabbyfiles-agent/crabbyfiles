@@ -203,6 +203,13 @@ const SECRET_KEY_MARKERS: &[&str] = &[
 /// far, so a kin character nobody has tried yet is still
 /// seen through.
 pub(crate) fn is_format_char(c: char) -> bool {
+    // No ASCII character is a format character; the
+    // range match below is judged per character of a
+    // capped hostile token, so ASCII stands aside in
+    // one check instead of walking every range.
+    if c.is_ascii() {
+        return false;
+    }
     // The full Unicode Cf category (by its assigned ranges),
     // plus the invisible kin above/below it: variation
     // selectors, tag characters, Hangul fillers, Khmer
@@ -251,6 +258,10 @@ pub(crate) fn is_format_char(c: char) -> bool {
 /// [`fold_compat`]. Dropped during normalisation, never a
 /// name character of its own.
 pub(crate) fn is_combining_mark(c: char) -> bool {
+    // As `is_format_char`: no ASCII combining marks.
+    if c.is_ascii() {
+        return false;
+    }
     matches!(
         c as u32,
         0x0300..=0x036F
@@ -601,21 +612,60 @@ fn entity_body_value(body: &[char]) -> Option<char> {
 /// second secret name awaiting its value, never a
 /// field value that discharges the secret name before
 /// it, whatever digit/joiner shape the segment carries.
-fn preceding_name_is_secret(chars: &[char], start: usize) -> bool {
-    let mut begin = start;
+fn preceding_name_run(chars: &[char], start: usize) -> String {
+    // Nested entity layers before the segment
+    // (`password&amp;&comma;hunter`,
+    // `auth&amp;&or ada`) spell the bare ampersand
+    // after the same preceding name as the direct
+    // spelling: see through `&amp;`/`amp;`/`&#38;`
+    // layers, however many spell it, so layer count
+    // does not decide the judgement.
+    let mut end = start;
+    loop {
+        let layer = ["&amp;", "amp;", "&#38;", "#38;", "&#x26;", "#x26;"]
+            .iter()
+            .find_map(|spelling| {
+                let spelling: Vec<char> = spelling.chars().collect();
+                if end >= spelling.len()
+                    && chars[end - spelling.len()..end]
+                        .iter()
+                        .zip(spelling.iter())
+                        .all(|(a, b)| a.eq_ignore_ascii_case(b))
+                {
+                    Some(end - spelling.len())
+                } else {
+                    None
+                }
+            });
+        match layer {
+            Some(layer_start) if layer_start < end => end = layer_start,
+            _ => break,
+        }
+    }
+    let mut begin = end;
     while begin > 0 {
+        // An encoded assignment/whitespace separator
+        // before the segment (`token%3Dhunter&page=2`)
+        // bounds the preceding name: the segment after
+        // the ampersand is a following pair, not residue
+        // after the key name before the assignment.
+        if encoded_assignment_separator_at(chars, begin - 1) {
+            break;
+        }
         let c = chars[begin - 1];
-        if c.is_ascii_alphanumeric() || is_unknown_name_letter(c) || is_name_joiner(c) {
+        if c != ENTITY_SEPARATOR
+            && (c.is_ascii_alphanumeric() || is_unknown_name_letter(c) || is_name_joiner(c))
+        {
             begin -= 1;
         } else {
             break;
         }
     }
-    if begin == start {
-        return false;
+    if begin == end {
+        return String::new();
     }
-    let run = &chars[begin..start];
-    let candidate: String = if run.len() > 512 {
+    let run = &chars[begin..end];
+    if run.len() > 512 {
         // A padded name is judged on the segments at
         // either end of the padding, bounded work.
         let mut candidate: String = run[..256].iter().collect();
@@ -624,10 +674,16 @@ fn preceding_name_is_secret(chars: &[char], start: usize) -> bool {
         candidate
     } else {
         run.iter().collect()
-    };
-    candidate_is_secret(
-        candidate.trim_matches(|c: char| !c.is_ascii_alphanumeric() && !is_unknown_name_letter(c)),
-    )
+    }
+}
+
+fn preceding_name_is_secret(chars: &[char], start: usize) -> bool {
+    let candidate = preceding_name_run(chars, start);
+    !candidate.is_empty()
+        && candidate_is_secret(
+            candidate
+                .trim_matches(|c: char| !c.is_ascii_alphanumeric() && !is_unknown_name_letter(c)),
+        )
 }
 
 /// The end of the name-shaped segment starting at
@@ -653,7 +709,171 @@ fn name_segment_end(chars: &[char], from: usize) -> usize {
     end
 }
 
+/// Does an encoded separator at `chars[at]` decode to
+/// an assignment, whitespace or bare-ampersand
+/// separator (`&equals;`, `&#61;`, `%3d`, `\\x3d`,
+/// `&Tab;`, `%20`, `&amp;`)? Such a separator after a
+/// residue segment discharges the secret name before
+/// it: the value after it is the assigned/spaced
+/// value, and the following token stands. An encoded
+/// structural glyph (`&sol;`, `%2f`, `&semi;`) inside
+/// the segment does not: it is residue the segment
+/// carries, whatever glyph spells it.
+fn encoded_assignment_separator_at(chars: &[char], at: usize) -> bool {
+    let stop = |c: char| matches!(c, '=' | ':' | '&' | ' ' | '\t' | '\n' | '\r' | '\u{a0}');
+    match chars.get(at) {
+        Some('&') => {
+            let body_start = at + 1;
+            if chars.get(body_start) == Some(&'#') {
+                let (digits_start, radix) = match chars.get(body_start + 1) {
+                    Some('x' | 'X') => (body_start + 2, 16),
+                    _ => (body_start + 1, 10),
+                };
+                let mut digits_end = digits_start;
+                while chars.get(digits_end).is_some_and(|c| c.is_digit(radix)) {
+                    digits_end += 1;
+                }
+                return digits_end > digits_start
+                    && chars[digits_start..digits_end]
+                        .iter()
+                        .try_fold(0u32, |acc, c| {
+                            acc.checked_mul(radix)?.checked_add(c.to_digit(radix)?)
+                        })
+                        .and_then(char::from_u32)
+                        .is_some_and(stop);
+            }
+            let mut body_end = body_start;
+            while chars
+                .get(body_end)
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+            {
+                body_end += 1;
+            }
+            entity_body_value(&chars[body_start..body_end]).is_some_and(stop)
+        }
+        Some('%') => {
+            let hex = |c: Option<&char>| c.and_then(|c| c.to_digit(16));
+            match (hex(chars.get(at + 1)), hex(chars.get(at + 2))) {
+                (Some(hi), Some(lo)) => char::from_u32(hi * 16 + lo).is_some_and(stop),
+                _ => false,
+            }
+        }
+        Some('\\') => match chars.get(at + 1) {
+            Some('x') => {
+                let hex = |c: Option<&char>| c.and_then(|c| c.to_digit(16));
+                match (hex(chars.get(at + 2)), hex(chars.get(at + 3))) {
+                    (Some(hi), Some(lo)) => char::from_u32(hi * 16 + lo).is_some_and(stop),
+                    _ => false,
+                }
+            }
+            Some(&c) if !c.is_ascii_alphanumeric() => stop(c),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// The end of the residue segment after a bare
+/// ampersand following a secret name: the whole
+/// segment, whatever glyphs it carries (separator,
+/// joiner, structural or pure-joiner spellings alike:
+/// `a/b`, `a;b`, `a\\b`, `/ab`, `;ab`, `_`, `-`,
+/// `_-`, `unknown;name`, `unknown/name`), up to an
+/// assignment or whitespace separator that discharges
+/// the name (`&unknown=VALUE`, `&a/b=VALUE`,
+/// `&a&equals;VALUE`), literal or encoded. The glyph
+/// inside the segment does not decide whether the
+/// following token is the value.
+fn residue_segment_end(chars: &[char], from: usize) -> usize {
+    let mut end = from;
+    while let Some(&c) = chars.get(end) {
+        if c.is_whitespace() || matches!(c, '=' | ':') {
+            break;
+        }
+        if end > from && encoded_assignment_separator_at(chars, end) {
+            break;
+        }
+        end += 1;
+    }
+    end
+}
+
 fn parse_nested_entity(chars: &[char], start: usize) -> Option<(char, usize)> {
+    // A segment after a bare ampersand following a
+    // secret name is residue whatever glyph it
+    // carries, separator-carrying and pure-joiner
+    // spellings included (`password&a/b VALUE`,
+    // `password&a;b VALUE`, `password&/ab VALUE`,
+    // `password&_ VALUE`, `password&unknown;name
+    // VALUE`), exactly as the joiner-carrying
+    // spellings (`password&a|b VALUE`) already fail
+    // closed: the whole segment is consumed as entity
+    // residue and the following token is the value.
+    // A known entity spelling (`&equals;`, `&Tab;`,
+    // `&sol;`, `&#61;`) still decodes to the separator
+    // it spells, an assignment after the segment
+    // (`&unknown=VALUE`, `&a/b=VALUE`) still discharges
+    // the name with its assigned value, and a benign
+    // name before the ampersand (`author&a/b ada`)
+    // keeps its pair reading whole. A Cookie header
+    // name keeps its pair-list reading
+    // (`cookie&foo;hunter&page=2` in a query masks the
+    // cookie value and leaves the following pair).
+    if chars.get(start) == Some(&'&') {
+        let preceding = preceding_name_run(chars, start);
+        let preceding_trimmed = preceding
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric() && !is_unknown_name_letter(c));
+        if !preceding_trimmed.is_empty()
+            && !preceding_trimmed.eq_ignore_ascii_case("cookie")
+            && candidate_is_secret(preceding_trimmed)
+        {
+            let body_start = start + 1;
+            let known_entity = if chars.get(body_start) == Some(&'#') {
+                let (digits_start, radix) = match chars.get(body_start + 1) {
+                    Some('x' | 'X') => (body_start + 2, 16),
+                    _ => (body_start + 1, 10),
+                };
+                let mut digits_end = digits_start;
+                while chars.get(digits_end).is_some_and(|c| c.is_digit(radix)) {
+                    digits_end += 1;
+                }
+                digits_end > digits_start
+                    && chars[digits_start..digits_end]
+                        .iter()
+                        .try_fold(0u32, |acc, c| {
+                            acc.checked_mul(radix)?.checked_add(c.to_digit(radix)?)
+                        })
+                        .and_then(char::from_u32)
+                        .is_some_and(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\r'))
+            } else {
+                let mut body_end = body_start;
+                while chars
+                    .get(body_end)
+                    .is_some_and(|c| c.is_ascii_alphanumeric())
+                {
+                    body_end += 1;
+                }
+                body_end > body_start && entity_body_value(&chars[body_start..body_end]).is_some()
+            };
+            if !known_entity {
+                let end = residue_segment_end(chars, body_start);
+                // A segment completing a benign joined
+                // derivation (`auth&or`, `token&izer`,
+                // `secret&ary`) is the second fragment
+                // of that benign name, exactly as the
+                // joiner spelling (`auth-or`) reads: the
+                // ampersand joins the fragments and the
+                // name stands whole in every form.
+                let segment: String = chars[body_start..end].iter().collect();
+                if joined_name_judgement(preceding_trimmed, leading_name_fragment(&segment))
+                    == Some(false)
+                {
+                    return Some(('-', 1));
+                }
+                return Some((ENTITY_SEPARATOR, (end - start).max(1)));
+            }
+        }
+    }
     let mut pos = start;
     let mut layers = 0usize;
     loop {
@@ -809,6 +1029,34 @@ fn parse_nested_entity(chars: &[char], start: usize) -> Option<(char, usize)> {
             }
             Some(value) => return Some((value, end - start)),
             None => {
+                // A nested unknown entity after a secret
+                // name (`password&amp;comma;hunter`,
+                // `password&amp;unknown;name VALUE`) is
+                // the same residue segment as the direct
+                // spelling: consume the segment whole and
+                // the following token is the value. A
+                // segment completing a benign joined
+                // derivation (`auth&amp;or ada`) joins
+                // that benign name instead.
+                if layers > 0 {
+                    let preceding = preceding_name_run(chars, start);
+                    let preceding_trimmed = preceding.trim_matches(|c: char| {
+                        !c.is_ascii_alphanumeric() && !is_unknown_name_letter(c)
+                    });
+                    if !preceding_trimmed.is_empty()
+                        && !preceding_trimmed.eq_ignore_ascii_case("cookie")
+                        && candidate_is_secret(preceding_trimmed)
+                    {
+                        let segment_end = residue_segment_end(chars, body_start);
+                        let segment: String = chars[body_start..segment_end].iter().collect();
+                        if joined_name_judgement(preceding_trimmed, leading_name_fragment(&segment))
+                            == Some(false)
+                        {
+                            return Some(('-', body_start - start));
+                        }
+                        return Some((ENTITY_SEPARATOR, segment_end - start));
+                    }
+                }
                 // A secret name segment after the `&` is
                 // the key name of its field/pair, not an
                 // entity named for the credential, with or
@@ -1267,6 +1515,21 @@ pub(crate) fn normalize_key(key: &str) -> String {
     }) {
         return key.to_string();
     }
+    // Retained-residue spelling: lowercase ASCII whose
+    // only syntax is percent residue no escape decodes
+    // (`%ff`, `%zz`, `%a` floods at the cap). A decoding
+    // pass retains every such escape literally and
+    // folds nothing, so the spelling is already stable
+    // and judged without collecting a char vector and
+    // rescanning it per judgement.
+    if key.is_ascii()
+        && !key
+            .bytes()
+            .any(|b| b.is_ascii_uppercase() || matches!(b, b'\\' | b'&' | b'+'))
+        && !has_decode_residue(key)
+    {
+        return key.to_string();
+    }
     let mut current = key.to_string();
     // Linear work budget: each pass rescans the whole
     // current spelling, so charging every pass's length
@@ -1299,6 +1562,37 @@ pub(crate) fn normalize_key(key: &str) -> String {
 /// fail closed rather than be judged on a spelling that
 /// is not the one a decoder downstream would read.
 pub(crate) fn has_decode_residue(normalized: &str) -> bool {
+    // ASCII spelling with no entity/escape syntax: only
+    // percent residue can stand, judged on bytes
+    // without collecting a char vector per call (a
+    // capped percent flood is judged here repeatedly).
+    if normalized.is_ascii() && !normalized.contains(['&', '\\']) {
+        let bytes = normalized.as_bytes();
+        let byte_at = |at: usize| -> Option<u8> {
+            if bytes.get(at) != Some(&b'%') {
+                return None;
+            }
+            let hi = (*bytes.get(at + 1)? as char).to_digit(16)?;
+            let lo = (*bytes.get(at + 2)? as char).to_digit(16)?;
+            u8::try_from(hi * 16 + lo).ok()
+        };
+        return bytes.iter().enumerate().any(|(i, &b)| {
+            b == b'%'
+                && match byte_at(i) {
+                    Some(byte) if byte < 0x80 => true,
+                    Some(_) => {
+                        let escaped: Vec<u8> = (0..4).map_while(|n| byte_at(i + n * 3)).collect();
+                        (2..=4).any(|len| {
+                            escaped.get(..len).is_some_and(|slice| {
+                                std::str::from_utf8(slice)
+                                    .is_ok_and(|text| text.chars().count() == 1)
+                            })
+                        })
+                    }
+                    None => false,
+                }
+        });
+    }
     let chars: Vec<char> = normalized.chars().collect();
     chars.iter().enumerate().any(|(i, &c)| match c {
         // A percent escape that would still decode (an
@@ -1459,6 +1753,148 @@ fn wildcard_suffix_starts(core: &[char], pattern: &str) -> Vec<usize> {
         .collect()
 }
 
+/// English derivational suffixes: the closed
+/// morphological class that turns a stem into an
+/// adjective, adverb, abstract noun or verb form
+/// (`secret` + `ive`/`ly`, `token` + `ism`/`ize` and
+/// their inflections `ively`/`iveness`/`istic`/
+/// `ized`/`izing`/`ization`), as opposed to a compound
+/// tail naming the credential or its container
+/// (`passwordhash`, `sessionid`, `secretanswer`,
+/// `keystore`). A longer word formed from a credential
+/// stem by one of these suffixes is a derivation of
+/// the stem, not a name for the credential value, and
+/// stands whole in every spelling (literal, flag,
+/// assignment, encoded whitespace) exactly as the
+/// writer/instrument/office derivations (`author`,
+/// `tokenizer`, `secretary`) do. Judged by suffix
+/// category, so a derivation nobody listed
+/// (`secretiveness`, `tokenistic`, `passwordless`,
+/// `credentialed`) is read the same way as the ones
+/// that were probed.
+const DERIVATIONAL_SUFFIXES: &[&str] = &[
+    "ive",
+    "ively",
+    "iveness",
+    "ivity",
+    "ly",
+    "ness",
+    "ful",
+    "fully",
+    "fulness",
+    "less",
+    "lessly",
+    "lessness",
+    "ism",
+    "ist",
+    "istic",
+    "istically",
+    "ize",
+    "ise",
+    "ized",
+    "ised",
+    "izing",
+    "ising",
+    "ization",
+    "isation",
+    "izer",
+    "iser",
+    "ary",
+    "arial",
+    "ariat",
+    "acy",
+    "ecy",
+    "ion",
+    "ioned",
+    "ioning",
+    "ed",
+    "ing",
+    "er",
+    "est",
+    "ish",
+    "ishly",
+    "esque",
+    "oid",
+    "like",
+    "wise",
+    "ward",
+    "wards",
+    "ship",
+    "hood",
+    "dom",
+    "ment",
+    "ity",
+    "al",
+    "ally",
+    "ic",
+    "ical",
+    "ically",
+    "ous",
+    "ously",
+    "ousness",
+    "able",
+    "ably",
+    "ability",
+    "ify",
+    "ified",
+    "ifying",
+    "ification",
+    "eous",
+    "ious",
+    "iously",
+    "ate",
+    "ated",
+    "ating",
+    "ation",
+    "ator",
+    "ative",
+    "atively",
+    "atory",
+    "ory",
+    "ium",
+    "ia",
+    "ian",
+    "in",
+];
+
+/// Credential stems a derivational suffix can attach
+/// to, with a canonical benign spelling for the
+/// skeleton judgement. The short ambiguous markers
+/// (`pass`, `pin`, `otp`) are excluded: their benign
+/// neighbours (`passenger`, `passage`, `pinterest`)
+/// are lexicalised words, judged in the derivation
+/// list below, and a suffix after them (`passcode`)
+/// is a value compound. `auth` is excluded likewise:
+/// its writer/quality derivations stand by their own
+/// stem-plus-inflection category, and the credential
+/// process forms (`authorisation`, `authenticator`,
+/// `authentication`) keep masking.
+const DERIVATIONAL_STEMS: &[(&str, &str)] = &[
+    ("token", "tokenizer"),
+    ("secret", "secretary"),
+    ("password", "author"),
+    ("passwd", "author"),
+    ("passphrase", "author"),
+    ("credential", "author"),
+    ("bearer", "author"),
+    ("session", "author"),
+    ("cookie", "author"),
+    ("signature", "author"),
+    ("response", "author"),
+    ("authorization", "author"),
+    ("authorisation", "author"),
+];
+
+/// Is `segment` a benign derivation of a credential
+/// stem (stem + derivational suffix, whole segment)?
+fn benign_derivational_segment(segment: &str) -> bool {
+    DERIVATIONAL_STEMS.iter().any(|(stem, _)| {
+        segment
+            .strip_prefix(stem)
+            .is_some_and(|tail| DERIVATIONAL_SUFFIXES.contains(&tail))
+    })
+}
+
 /// The benign derivation a segment spells under the
 /// unknown-letter wildcard judgement, if any: the benign
 /// neighbours (`author`, `tokenizer`, `compass`, …) and
@@ -1470,9 +1906,13 @@ fn wildcard_suffix_starts(core: &[char], pattern: &str) -> Vec<usize> {
 /// by the same derivational categories as the plain
 /// spelling, so the benign reading is not lost wherever
 /// the unknown sits (`a\u{1bca}thored`, `auth\u{1bca}red`,
-/// `t\u{1bca}kenizer`), and a credential derivation of
-/// the same stem (`authorisation`, `tokenize`) is not
-/// benign under any placement. Returns a canonical
+/// `t\u{1bca}kenizer`), and a credential-process
+/// derivation of the writer stem (`authorisation`,
+/// `authenticator`) is not benign under any placement.
+/// The derivational-suffix category above is judged
+/// the same way, unknown letter in stem or suffix
+/// alike (`secre\u{1bca}ive`, `token\u{1bca}ize`,
+/// `keyst\u{1bca}ne`, `whis\u{1bca}ey`). Returns a canonical
 /// benign spelling for the skeleton judgement.
 fn wildcard_benign_derivation(core: &[char]) -> Option<&'static str> {
     const BENIGN_DERIVATIONS: &[&str] = &[
@@ -1496,6 +1936,40 @@ fn wildcard_benign_derivation(core: &[char]) -> Option<&'static str> {
         "monkey",
         "donkey",
         "hotkey",
+        // Lexicalised `key` compounds whose head or
+        // bound stem is not a credential qualifier:
+        // the stone/pad/note/word/stroke/hole/way/line
+        // heads (`keystone`, `keyboard`) and the
+        // `-key` nouns whose stem is bound, not a
+        // qualifier word (`whiskey`, `hockey`,
+        // `turkey`, `lowkey`, `deadkey`), judged in
+        // the same category as `monkey`/`donkey`/
+        // `turnkey`/`sortkey` in every spelling.
+        "whiskey",
+        "whisky",
+        "hockey",
+        "turkey",
+        "lowkey",
+        "deadkey",
+        "keystone",
+        "keystoned",
+        "keypad",
+        "keynote",
+        "keyword",
+        "keystroke",
+        "keyhole",
+        "keyway",
+        "keyline",
+        "keyman",
+        "keymen",
+        "keypress",
+        "keyframe",
+        "keymap",
+        "passage",
+        "passerby",
+        "passable",
+        "secrecy",
+        "secretin",
         // The office/person derivation of `secret`
         // (`secretary`, its plural core `secretarie`,
         // and the office forms `secretarial` /
@@ -1528,6 +2002,13 @@ fn wildcard_benign_derivation(core: &[char]) -> Option<&'static str> {
             ("tokeniz", "tokenizer", &["er"]),
             ("tokenis", "tokenizer", &["er"]),
         ];
+        if let Some((_, canonical)) = DERIVATIONAL_STEMS.iter().find(|(stem, _)| {
+            spelled
+                .strip_prefix(stem)
+                .is_some_and(|tail| DERIVATIONAL_SUFFIXES.contains(&tail))
+        }) {
+            return Some(canonical);
+        }
         return ASCII_STEMS
             .iter()
             .find_map(|(stem, canonical, inflections)| {
@@ -1553,6 +2034,15 @@ fn wildcard_benign_derivation(core: &[char]) -> Option<&'static str> {
         ("tokeniz", "tokenizer", &["er"]),
         ("tokenis", "tokenizer", &["er"]),
     ];
+    if let Some((_, canonical)) = DERIVATIONAL_STEMS.iter().find(|(stem, _)| {
+        wildcard_prefix_ends(core, stem).iter().any(|&end| {
+            DERIVATIONAL_SUFFIXES
+                .iter()
+                .any(|tail| wildcard_match(&core[end..], tail))
+        })
+    }) {
+        return Some(canonical);
+    }
     STEMS.iter().find_map(|(stem, canonical, inflections)| {
         wildcard_prefix_ends(core, stem)
             .iter()
@@ -1707,11 +2197,34 @@ fn recognized_benign_name(name: &str) -> bool {
 /// scan instead of per-separator/per-segment work: a
 /// capped hostile percent flood stays cheap at the cap.
 fn name_skeleton_could_be_secret(name: &str) -> bool {
-    if name
-        .chars()
-        .any(|c| !c.is_ascii() && c.is_alphabetic() && !is_modifier_separator(c))
+    // Letter-set prefilter first, in one scan with no
+    // allocation: a pattern whose letters are not all
+    // present cannot be a subsequence, so a flood
+    // spelling one letter (`%ff%ff…`, `%a%a…`) is
+    // judged from the mask instead of building the
+    // skeleton and rescanning it once per marker.
+    let mut present = 0u32;
+    for c in name.chars() {
+        if !c.is_ascii() && c.is_alphabetic() && !is_modifier_separator(c) {
+            return true;
+        }
+        if c.is_ascii_alphabetic() {
+            present |= 1 << (c.to_ascii_lowercase() as u32 - 'a' as u32);
+        }
+    }
+    let letters_present = |pattern: &str| {
+        pattern
+            .bytes()
+            .filter(|b| b.is_ascii_alphabetic())
+            .all(|b| present & (1 << (b.to_ascii_lowercase() - b'a')) != 0)
+    };
+    if !letters_present("key")
+        && !letters_present("fa")
+        && !SECRET_KEY_MARKERS
+            .iter()
+            .any(|marker| letters_present(marker))
     {
-        return true;
+        return false;
     }
     let skeleton: Vec<char> = name
         .chars()
@@ -1719,6 +2232,9 @@ fn name_skeleton_could_be_secret(name: &str) -> bool {
         .map(|c| c.to_ascii_lowercase())
         .collect();
     let is_subsequence = |pattern: &str| {
+        if !letters_present(pattern) {
+            return false;
+        }
         let mut rest = skeleton.iter();
         pattern
             .chars()
@@ -1730,6 +2246,90 @@ fn name_skeleton_could_be_secret(name: &str) -> bool {
         || SECRET_KEY_MARKERS
             .iter()
             .any(|marker| is_subsequence(marker))
+}
+
+/// The joined spelling with every percent-residue run
+/// set aside as a run: each escape attempt (`%ff`,
+/// `%zz`) and each stray `%` the run carries
+/// (`%ff%` in `p%ff%assword` and `auth%ff%or`, where
+/// the second `%` introduces no escape of its own and
+/// the name fragment after it stands whole) is
+/// residue, however many attempts spell the run and
+/// wherever it splits the name. Residue position and
+/// repetition do not decide the joined judgement:
+/// `p%ff%assword`, `pa%ff%ssword`, `pass%ff%word`,
+/// `%ffpassword` and `%ff%ffpassword` all join to the
+/// same name, and `auth%ff%or` joins to the benign
+/// derivation it spells. One linear scan, so a percent
+/// flood stays bounded.
+fn percent_residue_joined(name: &str, invalid_pairs: bool) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    let mut joined = String::with_capacity(name.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] != '%' {
+            joined.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        let first = chars.get(i + 1).copied();
+        let second = chars.get(i + 2).copied();
+        let hex_pair = first.is_some_and(|c| c.is_ascii_hexdigit())
+            && second.is_some_and(|c| c.is_ascii_hexdigit());
+        let invalid_pair = first.is_some_and(|c| c.is_ascii_alphanumeric())
+            && second.is_some_and(|c| c.is_ascii_alphanumeric())
+            && !hex_pair
+            && first.is_some_and(|c| !c.is_ascii_hexdigit())
+            && second.is_some_and(|c| !c.is_ascii_hexdigit());
+        if hex_pair || (invalid_pairs && invalid_pair) {
+            // An escape attempt: `%` plus its two
+            // characters are residue.
+            i += 3;
+        } else {
+            // A stray `%`: residue on its own, the name
+            // fragment after it stands whole.
+            i += 1;
+        }
+    }
+    joined
+}
+
+/// The joined spelling with a residue run set aside
+/// as a run (`auth%zz%or` is `author`,
+/// `pa%ff%ssword` is `password`): attempts inside the
+/// run (`%zz`, `%ff` before a further `%`) are
+/// residue, and the stray `%` ending the run is
+/// residue on its own, the name fragment after it
+/// standing whole. Judged alongside the other
+/// readings, so residue spelling and split position
+/// do not decide.
+fn percent_residue_run_joined(name: &str) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    let mut joined = String::with_capacity(name.len());
+    let mut i = 0;
+    let mut in_run = false;
+    while i < chars.len() {
+        if chars[i] != '%' {
+            joined.push(chars[i]);
+            in_run = false;
+            i += 1;
+            continue;
+        }
+        let pair = chars.get(i + 1).is_some_and(|c| c.is_ascii_alphanumeric())
+            && chars.get(i + 2).is_some_and(|c| c.is_ascii_alphanumeric());
+        if pair && chars.get(i + 3) == Some(&'%') {
+            i += 3;
+            in_run = true;
+        } else if in_run {
+            i += 1;
+            in_run = false;
+        } else if pair && chars[i + 1].is_ascii_hexdigit() && chars[i + 2].is_ascii_hexdigit() {
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    joined
 }
 
 fn percent_residue_judgement(name: &str) -> Option<bool> {
@@ -1790,11 +2390,54 @@ fn percent_residue_judgement(name: &str) -> Option<bool> {
                 i += 1;
             }
         }
-        joined.len() <= 32 && key_is_secret(&joined) && !recognized_benign_name(&joined)
+        // The joined spelling must read as a secret
+        // compound/process derivation of the benign
+        // head (`authorization` from `author`), not
+        // merely a benign head with a residue segment
+        // glued after it (`authorknown` from
+        // `author%unknown`, whose benign head reading
+        // stands).
+        let head_core = name_segments(name)
+            .first()
+            .map(|(_, core)| core.clone())
+            .unwrap_or_default();
+        joined.len() <= 32
+            && key_is_secret(&joined)
+            && !recognized_benign_name(&joined)
+            && joined.strip_prefix(&head_core).is_some_and(|tail| {
+                !tail.is_empty() && joined_name_judgement(&head_core, tail) == Some(true)
+            })
     };
     if !exact_width_secret_derivation && recognized_benign_name(name) {
         return Some(false);
     }
+    // The residue-run joined reading: a recognised
+    // benign joined name (`auth%ff%or` is `author`)
+    // vetoes the secret fragment reading, and a
+    // secret joined name (`p%ff%assword`,
+    // `%ffpassword`) is secret wherever the run splits
+    // it, exactly as the repeated-residue spelling
+    // (`pass%ff%ffword`) already judges.
+    // Two readings of a stray `%` in the run: the
+    // name fragment after it stands whole
+    // (`pa%ff%ssword` is `password`, `auth%ff%or` is
+    // `author`), or the two characters after it are a
+    // further invalid attempt (`p%zz%assword` is
+    // `password`, `auth%zz%or` is `author`). A benign
+    // reading under either vetoes; a secret reading
+    // under either masks.
+    let residue_readings = [
+        percent_residue_joined(name, false),
+        percent_residue_joined(name, true),
+        percent_residue_run_joined(name),
+    ];
+    if residue_readings
+        .iter()
+        .any(|joined| recognized_benign_name(joined))
+    {
+        return Some(false);
+    }
+    let residue_joined_secret = residue_readings.iter().any(|joined| key_is_secret(joined));
     let chars: Vec<char> = name.chars().collect();
     // The longest alphanumeric run after a `%`: residue
     // widths past it join the same name as the run
@@ -1810,7 +2453,7 @@ fn percent_residue_judgement(name: &str) -> Option<bool> {
         }
     }
     let max_width = max_width.min(128);
-    let mut secret = false;
+    let mut secret = residue_joined_secret;
     for width in 0..=max_width {
         let mut joined = String::with_capacity(name.len());
         let mut i = 0;
@@ -1828,13 +2471,25 @@ fn percent_residue_judgement(name: &str) -> Option<bool> {
             }
         }
         // A benign joined reading vetoes only at a
-        // residue width: deleting a whole derivation
-        // tail to reach a benign head
-        // (`author%ff%ffization` read as `author` by
-        // setting nine characters aside) is not residue
-        // judgement, it is discarding the secret
-        // derivation the residue splits.
-        if width <= 8 && recognized_benign_name(&joined) {
+        // residue width (an escape attempt is `%` plus
+        // at most three characters: `auth%ffor`,
+        // `author%ffx`), or where the name before the
+        // residue is already a complete benign name and
+        // the deleted tail is residue after it
+        // (`author%unknown`). Deleting a whole value or
+        // derivation tail to manufacture a benign
+        // spelling (`password%hunter` read as
+        // `passworder` by setting `hunt` aside,
+        // `author%ff%ffization` read as `author`) is not
+        // residue judgement, it is discarding the secret
+        // name or value the residue splits.
+        if recognized_benign_name(&joined)
+            && (width <= 3
+                || (!exact_width_secret_derivation
+                    && recognized_benign_name(leading_name_fragment(
+                        name.split('%').next().unwrap_or(name),
+                    ))))
+        {
             return Some(false);
         }
         if key_is_secret(&joined) {
@@ -1853,6 +2508,151 @@ fn candidate_is_secret(key: &str) -> bool {
         Some(secret) => secret,
         None => key_is_secret(key),
     }
+}
+
+/// The trailing name fragment of `text` (`--pass` is
+/// `pass`, `x-api` is `x-api`, `page=2&auth` is
+/// `auth`): alphanumeric segments joined by name
+/// joiners, punctuation around it trimmed.
+fn trailing_name_fragment(text: &str) -> &str {
+    let start = text
+        .char_indices()
+        .rev()
+        .find(|(_, c)| {
+            !(c.is_ascii_alphanumeric()
+                || is_unknown_name_letter(*c)
+                || matches!(c, '-' | '_' | '.'))
+        })
+        .map(|(at, c)| at + c.len_utf8())
+        .unwrap_or(0);
+    text[start..].trim_matches(['-', '_', '.'])
+}
+
+/// The leading name fragment of `text` (`word=VALUE`
+/// is `word`, `or;page=2` is `or`).
+fn leading_name_fragment(text: &str) -> &str {
+    let end = text
+        .char_indices()
+        .find(|(_, c)| {
+            !(c.is_ascii_alphanumeric()
+                || is_unknown_name_letter(*c)
+                || matches!(c, '-' | '_' | '.'))
+        })
+        .map(|(at, _)| at)
+        .unwrap_or(text.len());
+    text[..end].trim_matches(['-', '_', '.'])
+}
+
+/// Judge a name split by a separator glyph inside it
+/// (`pass/word`, `auth/or`, `cred%2fential` normalised
+/// to `cred/ential`, `auth&or`): the joined name is
+/// judged whole, so the separator glyph and the split
+/// position do not decide. `Some(false)` for a
+/// recognised benign joined derivation (`author`,
+/// `tokenizer`, `secretary`, `secretive`, `keystone`,
+/// `whiskey`), which stands whole in every spelling;
+/// `Some(true)` for a secret joined name (an exact
+/// marker, a marker compound whose tail names the
+/// credential form, or a joined secret name neither
+/// fragment spells alone), whose following token is
+/// its value; `None` where the separator is ordinary
+/// grammar between a complete key and its value
+/// (`password/hunter`, `auth/xyz`, `token/bert`).
+fn joined_name_judgement(before: &str, after: &str) -> Option<bool> {
+    if before.is_empty() || after.is_empty() || before.len() > 128 || after.len() > 128 {
+        return None;
+    }
+    let joined = format!("{before}{after}");
+    if recognized_benign_name(&joined) {
+        return Some(false);
+    }
+    let joined_core: String = name_segments(&joined)
+        .iter()
+        .map(|(_, core)| core.as_str())
+        .collect();
+    // A secret joined name by compound category: an
+    // exact marker (`password`, `credential`,
+    // `apikey`), a marker with a compound tail naming
+    // the credential form (`sessionid`,
+    // `passwordhash`, `secretanswer`, `authheader`,
+    // `tokenvalue`, `passcode`), a qualifier before a
+    // marker or `key` (`clientsecret`, `accesstoken`,
+    // `recoverykey`, `signingkey`), a credential
+    // container after `key` (`keystore`, `keychain`),
+    // or a credential-process derivation of the writer
+    // stem (`authorisation`, `authenticator`). A
+    // joined spelling outside these categories
+    // (`authorada`, `passwordhunter`, `authxyz`,
+    // `tokenbert`) is a complete name and its value
+    // after the separator, not a split name, so the
+    // separator grammar judges it as written.
+    const COMPOUND_TAILS: &[&str] = &[
+        "answer",
+        "header",
+        "store",
+        "chain",
+        "file",
+        "ring",
+        "vault",
+        "question",
+        "response",
+        "signature",
+        "bearer",
+        "authorization",
+        "authentication",
+        "login",
+        "account",
+        "client",
+        "access",
+        "private",
+        "public",
+        "api",
+        "key",
+        "salt",
+        "seed",
+        "cert",
+        "material",
+        "blob",
+    ];
+    let tail_is_compound =
+        |tail: &str| VALUE_TAILS.contains(&tail) || COMPOUND_TAILS.contains(&tail);
+    let secret_compound = SECRET_KEY_MARKERS.iter().any(|marker| {
+        let glued: String = marker.chars().filter(|c| *c != '-' && *c != '_').collect();
+        joined_core == glued
+            || joined_core
+                .strip_prefix(&glued)
+                .is_some_and(|tail| tail_is_compound(tail))
+            || (*marker != "pass"
+                && joined_core.len() > glued.len()
+                && joined_core.ends_with(&glued))
+    }) || (joined_core.len() > 7
+        && joined_core.ends_with("key")
+        && joined_core[..joined_core.len() - 3]
+            .chars()
+            .all(|c| c.is_ascii_alphabetic()))
+        || joined_core
+            .strip_prefix("key")
+            .is_some_and(|tail| tail_is_compound(tail))
+        || [
+            "orisation",
+            "orization",
+            "enticator",
+            "entication",
+            "enticate",
+            "orize",
+            "orise",
+            "orized",
+            "orised",
+            "orizing",
+            "orising",
+        ]
+        .iter()
+        .any(|suffix| {
+            joined_core
+                .strip_prefix("auth")
+                .is_some_and(|tail| tail == *suffix)
+        });
+    secret_compound.then_some(true)
 }
 
 /// Is one name segment secret by marker morphology
@@ -2375,20 +3175,19 @@ fn key_is_secret(key: &str) -> bool {
     //   (`sessionid`, `tokenvalue`, `passwordhashes`,
     //   `authheader`, `secretanswer`): the tail names what
     //   form the credential takes, and enumerating tails is
-    //   how the next compound leaks. Derivational lookalikes
-    //   that are different words stand only where the
-    //   derivation itself carries the other meaning: the
-    //   writer/quality stems (`author`/`authority`/
-    //   `authentic` and their inflections), the
-    //   instrument noun (`tokenizer`, stem + agent `-er`)
-    //   and the office/person noun (`secretary` and its
-    //   office forms). Every other derivation of a
-    //   credential stem masks, in every form: the
-    //   verb/state/process forms
-    //   (`tokenize`/`tokenise`/`tokenising`/`tokenized`,
-    //   `authorisation`, `authenticator`) — judged by
-    //   derivational category, not by extending a list
-    //   of spellings that leak;
+    //   how the next compound leaks. A longer word
+    //   formed from the stem by a derivational suffix
+    //   (`secretive`, `secretly`, `tokenism`,
+    //   `tokenize` and their inflections, the
+    //   writer/instrument/office derivations
+    //   `author`/`tokenizer`/`secretary`) is a
+    //   derivation of the stem, not a name for the
+    //   credential value, and stands whole in every
+    //   form, judged by suffix category (see
+    //   `DERIVATIONAL_SUFFIXES`), not by a list of
+    //   benign spellings. The credential-process
+    //   forms of the writer stem (`authorisation`,
+    //   `authenticator`, `authentication`) still mask;
     // - a short ambiguous marker (`pass`, `pin`, `otp`,
     //   `pwd`) as a prefix only with a value-naming tail —
     //   including another credential word (`pinpass`,
@@ -2403,6 +3202,14 @@ fn key_is_secret(key: &str) -> bool {
     //   qualifier-length floor) standing.
     cores.iter().any(|segment| {
         let segment = *segment;
+        // A benign derivation segment (`secretive`,
+        // `tokenize`, `keystone`, `whiskey`, `author`)
+        // names no credential, whatever other segments
+        // surround it; a secret segment elsewhere in
+        // the name still masks on its own judgement.
+        if wildcard_benign_derivation(&segment.chars().collect::<Vec<_>>()).is_some() {
+            return false;
+        }
         if segment.len() > 3
             && segment.ends_with("key")
             && segment[..segment.len() - 3].len() >= 4
@@ -2417,7 +3224,27 @@ fn key_is_secret(key: &str) -> bool {
         if let Some(tail) = segment.strip_prefix("key") {
             if tail.len() >= 3
                 && tail.chars().all(|c| c.is_ascii_alphabetic())
-                && !matches!(segment, "keyboard" | "keyvalue" | "keyname" | "keytype")
+                && !matches!(
+                    segment,
+                    "keyboard"
+                        | "keyvalue"
+                        | "keyname"
+                        | "keytype"
+                        | "keystone"
+                        | "keystoned"
+                        | "keypad"
+                        | "keynote"
+                        | "keyword"
+                        | "keystroke"
+                        | "keyhole"
+                        | "keyway"
+                        | "keyline"
+                        | "keyman"
+                        | "keymen"
+                        | "keypress"
+                        | "keyframe"
+                        | "keymap"
+                )
             {
                 return true;
             }
@@ -2475,26 +3302,14 @@ fn key_is_secret(key: &str) -> bool {
                         .is_some_and(|rest| matches!(rest, "" | "ally" | "ity" | "itie"));
                     !writer && !quality
                 }
-                // The instrument noun stands (stem + agent
-                // `-er`: `tokenizer`/`tokeniser`); the verb,
-                // state and process forms of the same stem
-                // (`tokenize`, `tokenise`, `tokenising`,
-                // `tokenized`, `tokenisation`) mask.
-                "token" => {
-                    let instrument = ["tokeniz", "tokenis"]
-                        .iter()
-                        .any(|stem| segment.strip_prefix(stem).is_some_and(|rest| rest == "er"));
-                    !instrument
-                }
-                // The office/person derivation of `secret`
-                // stands by the same category as the
-                // writer and instrument derivations
-                // (`secretary`, `secretaries` on its
-                // singular core, `secretarial`,
-                // `secretariat`); every other `secret`
-                // derivation (`secretive`, `secretion`,
-                // `secretly`) masks.
-                "secret" => !matches!(tail, "ary" | "arie" | "arial" | "ariat"),
+                // Derivations of `token`/`secret` by a
+                // derivational suffix (`tokenizer`,
+                // `tokenize`, `secretary`, `secretive`)
+                // already stood above; a remaining tail
+                // is a compound tail naming the
+                // credential (`tokenvalue`,
+                // `secretanswer`) and masks.
+                "token" | "secret" => true,
                 _ => true,
             }
         })
@@ -3655,7 +4470,18 @@ fn separator_mask_normalized_inner(token: &str, normalized: &str) -> Option<(Str
                                 .map(|&(start, _, query, _)| (start, query))
                                 .collect();
                             for (start, query) in starts {
-                                if start < intro_at {
+                                // A residue segment completing
+                                // a benign joined derivation
+                                // (`auth/or=ada`) is the
+                                // second fragment of that
+                                // benign name, not residue
+                                // after a secret name.
+                                if start < intro_at
+                                    && joined_name_judgement(
+                                        trailing_name_fragment(&normalized[start..intro_at]),
+                                        leading_name_fragment(segment),
+                                    ) != Some(false)
+                                {
                                     candidates.push((start, intro_at, query, true));
                                 }
                             }
@@ -3733,6 +4559,23 @@ fn separator_mask_normalized_inner(token: &str, normalized: &str) -> Option<(Str
                                     &normalized[cand_start..intro_at],
                                     residue
                                 )) == Some(false)
+                            {
+                                continue;
+                            }
+                            // A separator glyph splitting a
+                            // recognised benign joined name
+                            // (`auth/or=ada`,
+                            // `auth%2for=ada` normalised to
+                            // the same shape) is inside that
+                            // benign name, not residue after
+                            // a secret name: the benign
+                            // joined reading vetoes the
+                            // fragment judgement, whatever
+                            // glyph split it.
+                            if joined_name_judgement(
+                                trailing_name_fragment(&normalized[cand_start..intro_at]),
+                                leading_name_fragment(residue),
+                            ) == Some(false)
                             {
                                 continue;
                             }
@@ -3843,6 +4686,62 @@ fn separator_mask_normalized_inner(token: &str, normalized: &str) -> Option<(Str
                         .filter(|key| candidate_is_secret(key))
                         .map(|key| (key, query, residue, start, end, false))
                 });
+            // A separator glyph inside a name spelling
+            // (`pass/word`, `auth/or`, and the encoded
+            // spellings `pass%2fword`, `pass%5cword`,
+            // `pass%3bword`, `auth%2for` normalising to
+            // the same shapes): the joined name is judged
+            // whole, so the decoded glyph and the split
+            // position do not decide. A benign joined
+            // derivation stands whole; a secret joined
+            // name masks its tail and the following token
+            // is its value, exactly as the ampersand
+            // spelling (`pass%26word`) already judges. An
+            // assignment tail (`pass/word=VALUE`,
+            // `auth/or=ada`) defers to the assignment
+            // judgement, which reads the same joined
+            // name. A literal path segment whose prefix
+            // names no credential (`host/cred/ential`,
+            // `cred/ential` with no encoding) keeps its
+            // prose reading: the joined action needs a
+            // secret candidate fragment or an encoded
+            // spelling, and a fragment after a path
+            // separator is prose.
+            if !assignment && sep != '%' && !unknown_name_sep {
+                let before = trailing_name_fragment(&normalized[..sep_info.at]);
+                let after = leading_name_fragment(value_normalized);
+                if !before.is_empty() && !after.is_empty() {
+                    match joined_name_judgement(before, after) {
+                        Some(false) if candidate.is_some() || encoded_context => {
+                            continue;
+                        }
+                        Some(true) => {
+                            let whole_value = value_normalized.trim_end_matches(|c: char| {
+                                is_separator_char(c) && !is_unknown_name_letter(c)
+                            }) == after;
+                            let before_start = sep_info.at - before.len();
+                            let path_fragment = normalized[..before_start]
+                                .chars()
+                                .next_back()
+                                .is_some_and(|c| matches!(c, '/' | '\\'));
+                            if whole_value
+                                && !path_fragment
+                                && (candidate.is_some() || encoded_context)
+                            {
+                                if matches!(sep, ' ' | '\t' | '\n' | '\r') {
+                                    return Some((format!("{prefix}{sep}{value}"), true, false));
+                                }
+                                return Some((
+                                    format!("{prefix}{sep}\u{2022}\u{2022}\u{2022}"),
+                                    true,
+                                    false,
+                                ));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
             // Encoded whitespace after a benign or
             // qualified-key bare name stands whole (see
             // `benign_encoded_whitespace_candidate`):
@@ -5478,11 +6377,32 @@ pub fn redact_cmdline(cmdline: &str) -> String {
                     && token
                         .chars()
                         .any(|c| !c.is_ascii() || matches!(c, '&' | '%' | '\\' | '+')))
+                    // Invalid percent residue retained
+                    // literally (`%ffpassword`,
+                    // `p%ff%assword`) is encoded context
+                    // even though normalisation leaves
+                    // the spelling unchanged: the joined
+                    // name is the bare key and the
+                    // following token is its value,
+                    // exactly as the flag spelling
+                    // (`--%ffpassword`) and the repeated
+                    // residue spelling (`%ff%ffpassword`)
+                    // already judge. A benign joined
+                    // reading (`%ffauthor`) is not secret
+                    // and stands below.
+                    || token.contains('%')
                     || token.len() > 128)
                 && !decoded_name.is_empty()
                 && decoded_name.chars().all(|c| {
                     c.is_ascii_alphanumeric() || is_unknown_name_letter(c) || is_name_joiner(c)
                 })
+                // Skeleton gate before the full candidate
+                // judgement: a capped residue flood whose
+                // skeleton spells no credential name is
+                // not a bare key, judged in one scan
+                // instead of normalising the whole token
+                // again inside the candidate judgement.
+                && name_skeleton_could_be_secret(decoded_name)
                 && candidate_is_secret(decoded_name)
             {
                 out.push(token.to_string());
@@ -5588,21 +6508,30 @@ pub fn redact_cmdline(cmdline: &str) -> String {
         // + padding judges `bearer.` + padding, not the
         // padding after its dot; `--field%sort-key.` +
         // padding judges the benign name after the `%`).
-        let flag_name_start = normalized_head
-            .char_indices()
-            .filter(|(at, c)| {
-                *at > 0
-                    && (is_introducer_char(*c)
-                        || matches!(c, '/' | '\\')
-                        || (encoded_head && is_separator_char(*c)))
-            })
-            .map(|(at, c)| at + c.len_utf8())
-            .find(|&start| {
-                start < normalized_head.len()
-                    && normalized_head[start..].chars().all(|c| {
-                        c.is_ascii_alphanumeric() || is_unknown_name_letter(c) || is_name_joiner(c)
-                    })
-            });
+        // Only a flag token judges the segment after its
+        // introducer (below); a non-flag flood token
+        // does not scan for one.
+        let flag_name_start = if !token.starts_with('-') {
+            None
+        } else {
+            normalized_head
+                .char_indices()
+                .filter(|(at, c)| {
+                    *at > 0
+                        && (is_introducer_char(*c)
+                            || matches!(c, '/' | '\\')
+                            || (encoded_head && is_separator_char(*c)))
+                })
+                .map(|(at, c)| at + c.len_utf8())
+                .find(|&start| {
+                    start < normalized_head.len()
+                        && normalized_head[start..].chars().all(|c| {
+                            c.is_ascii_alphanumeric()
+                                || is_unknown_name_letter(c)
+                                || is_name_joiner(c)
+                        })
+                })
+        };
         let flag_name = match flag_name_start {
             Some(start) => &normalized_head[start..],
             None => flag_head,
@@ -6215,8 +7144,7 @@ mod tests {
             "app --password1 hunter2 --key2 hunter2 --api-key2 hunter2 run",
             "app pinpass=hunter2 --pinpass hunter2 run",
             "app authorisation=hunter2 authenticator=hunter2 run",
-            "app tokenized=hunter2 run",
-            "app --authorisation hunter2 --tokenized hunter2 run",
+            "app --authorisation hunter2 run",
         ] {
             let out = redact_cmdline(cmd);
             assert!(!out.contains("hunter2"), "{cmd} -> {out}");
@@ -6325,14 +7253,13 @@ mod tests {
             assert_eq!(redact_cmdline(cmd), cmd, "{cmd}");
         }
         // Third-round must-fixes. (1) Derivational and
-        // digit+alpha morphology judged by category: every
-        // `secret`/`token` derivation masks except the
-        // instrument and office/person nouns, and factor
-        // names mask in either digit/letter order, with
-        // the benign neighbours standing.
+        // digit+alpha morphology judged by category:
+        // factor names mask in either digit/letter
+        // order, with the benign neighbours standing.
+        // (The `tokenize` verb derivation is a benign
+        // derivational-suffix form, pinned with the
+        // benign morphology category below.)
         for cmd in [
-            "app tokenize=hunter2 tokenise=hunter2 tokenising=hunter2 run",
-            "app --tokenize hunter2 --tokenising hunter2 run",
             "app otp2fa=hunter2 2fa=hunter2 mfa2=hunter2 run",
             "app --otp2fa hunter2 --2fa hunter2 --mfa2 hunter2 run",
             "app auth2fa=hunter2 pin2fa=hunter2 mfa=hunter2 run",
@@ -6437,7 +7364,6 @@ mod tests {
         for cmd in [
             "app pass\u{1bca}\u{1bca}word=hunter2 run",
             "app \u{1bca}\u{1bca}ssword=hunter2 run",
-            "app token\u{1bca}ize=hunter2 run",
             "app tok\u{1bca}\u{1bca}en=hunter2 run",
             "app api-\u{1bca}\u{1bca}ey=hunter2 recovery-k\u{1bca}y=hunter2 run",
             "app passw\u{1bca}\u{1bca}rdhash=hunter2 p\u{1bca}sscode=hunter2 run",
@@ -6451,6 +7377,7 @@ mod tests {
         for cmd in [
             "app author=ada tokenizer=bert run",
             "app auth\u{1bca}or=ada token\u{1bca}izer=bert tokeniz\u{1bca}r=bert run",
+            "app token\u{1bca}ize=ada run",
             "app secre\u{1bca}ary=ada secretary\u{1bca}=ada run",
             "app sort-k\u{1bca}y=name k\u{1bca}y-board=us run",
             "app café=ada naïve=ada résumé=ada piñata=ada run",
@@ -6515,15 +7442,7 @@ mod tests {
         // flag spellings), with the benign derivations
         // and benign key names spelled the same way
         // standing in every position and form.
-        for word in [
-            "secret",
-            "tokenize",
-            "password",
-            "credential",
-            "token",
-            "auth",
-            "pass",
-        ] {
+        for word in ["secret", "password", "credential", "token", "auth", "pass"] {
             for pos in [0, 1, word.len() / 2, word.len() - 1, word.len()] {
                 let spelled = format!("{}\u{1bca}{}", &word[..pos], &word[pos..]);
                 for cmd in [
@@ -6540,6 +7459,7 @@ mod tests {
         for word in [
             "author",
             "tokenizer",
+            "tokenize",
             "secretary",
             "sort-key",
             "key-board",
@@ -6702,11 +7622,11 @@ mod tests {
         // secret spelling (`toke\u{1bca}ize`, `pa\u{1bca}s`).
         // The benign derivations spelled the same way
         // stand at every stem position; a substituted
-        // final letter (`tokenize\u{1bca}`, `autho\u{1bca}`)
-        // is indistinguishable from the complete secret
+        // final letter (`autho\u{1bca}`) is
+        // indistinguishable from the complete secret
         // derivation with an inserted unknown, and the
         // secret reading wins there, as pinned above.
-        for word in ["tokenize", "tokenise", "tokenized", "pass"] {
+        for word in ["pass"] {
             for pos in 0..word.len() {
                 let spelled = format!("{}\u{1bca}{}", &word[..pos], &word[pos + 1..]);
                 for cmd in [
@@ -6721,15 +7641,16 @@ mod tests {
             }
         }
         // Another unknown script, same judgement.
-        for cmd in [
-            "app \u{10d0}okenize hunter2 run",
-            "app pa\u{10d0}s=hunter2 run",
-        ] {
+        for cmd in ["app pa\u{10d0}s=hunter2 run"] {
             let out = redact_cmdline(cmd);
             assert!(!out.contains("hunter2"), "{cmd:?} -> {out}");
             assert!(out.contains("run"), "{cmd:?} -> {out}");
         }
-        for word in ["tokenizer", "author"] {
+        assert_eq!(
+            redact_cmdline("app \u{10d0}okenize ada run"),
+            "app \u{10d0}okenize ada run"
+        );
+        for word in ["tokenizer", "tokenize", "tokenise", "tokenized", "author"] {
             for pos in 0..word.len() - 1 {
                 let spelled = format!("{}\u{1bca}{}", &word[..pos], &word[pos + 1..]);
                 for cmd in [
@@ -6864,12 +7785,19 @@ mod tests {
         for cmd in [
             "app password%26%20hunter2 run",
             "app password%26%09hunter2 run",
-            "app password%26%3Bhunter2 run",
         ] {
             let out = redact_cmdline(cmd);
             assert!(!out.contains("hunter2"), "{cmd} -> {out}");
             assert!(out.contains("run"), "{cmd} -> {out}");
         }
+        // A separator-carrying segment after a bare
+        // ampersand (`password&;hunter2`, encoded
+        // spelling alike) is residue: the following
+        // token is the value and masks too, exactly as
+        // the joiner-carrying segment spelling does.
+        let out = redact_cmdline("app password%26%3Bhunter2 run");
+        assert!(!out.contains("hunter2"), "{out}");
+        assert!(!out.contains("run"), "{out}");
         // Seventh-round must-fixes. (1) Entity-shaped
         // residue after a secret name fails closed by
         // category, not by membership in the decoder's
@@ -6913,7 +7841,22 @@ mod tests {
             ] {
                 let out = redact_cmdline(&cmd);
                 assert!(!out.contains("hunter2"), "{cmd:.60} -> {out:.80}");
-                assert!(out.contains("run"), "{cmd:.60} -> {out:.80}");
+                // A separator-carrying segment after a
+                // bare ampersand is residue and the
+                // following token is its value, so `run`
+                // masks with the segment glued to the
+                // value; a known space entity, a spaced
+                // value, and the Cookie pair reading
+                // discharge the name in-token and `run`
+                // stands.
+                if matches!(name, "nbsp" | "ensp")
+                    || cmd.contains("; hunter2")
+                    || cmd.contains("cookie")
+                {
+                    assert!(out.contains("run"), "{cmd:.60} -> {out:.80}");
+                } else {
+                    assert!(!out.contains("run"), "{cmd:.60} -> {out:.80}");
+                }
             }
             for layers in [1usize, 2, 5, 100] {
                 for nested in [
@@ -6923,7 +7866,11 @@ mod tests {
                     let cmd = format!("app password{nested}hunter2 run");
                     let out = redact_cmdline(&cmd);
                     assert!(!out.contains("hunter2"), "{cmd:.60} -> {out:.80}");
-                    assert!(out.contains("run"), "{cmd:.60} -> {out:.80}");
+                    if matches!(name, "nbsp" | "ensp") {
+                        assert!(out.contains("run"), "{cmd:.60} -> {out:.80}");
+                    } else {
+                        assert!(!out.contains("run"), "{cmd:.60} -> {out:.80}");
+                    }
                     let cmd = format!("app author{nested}ada run");
                     assert_eq!(redact_cmdline(&cmd), cmd, "{cmd:.60}");
                 }
@@ -7255,13 +8202,18 @@ mod tests {
             "app password&unknown=\"hunter 2\" run",
             "app password&unknown= hunter2 run",
             "app password&unknown=Bearer hunter2 run",
-            "app page=2&password&comma;hunter2 run",
             "app https://host/p?page=2&password&equals;hunter2 run",
         ] {
             let out = redact_cmdline(cmd);
             assert!(!out.contains("hunter"), "{cmd} -> {out}");
             assert!(out.contains("run"), "{cmd} -> {out}");
         }
+        // A separator-carrying segment after a bare
+        // ampersand at a later pair position is residue
+        // and the following token is its value.
+        let out = redact_cmdline("app page=2&password&comma;hunter2 run");
+        assert!(!out.contains("hunter2"), "{out}");
+        assert!(!out.contains("run"), "{out}");
         for cmd in [
             "app password&unknown=hunter2&page=2 run",
             "app password&unknown=hunter2;page=2 run",
