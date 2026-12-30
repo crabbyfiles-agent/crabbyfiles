@@ -2796,7 +2796,7 @@ struct Cfb<'a> {
 }
 
 fn le_u16(data: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(data.get(at..at + 2)?.try_into().ok()?))
+    foundation::checksum::le_u16(data, at)
 }
 fn le_u32(data: &[u8], at: usize) -> Option<u32> {
     foundation::checksum::le_u32(data, at)
