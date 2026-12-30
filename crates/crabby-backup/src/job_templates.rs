@@ -65,6 +65,11 @@ fn valid_label(text: &str, what: &str) -> Result<(), String> {
             ));
         }
     }
+    if crate::credential_shaped(text) {
+        return Err(format!(
+            "job template {what} carries credential-shaped material; refusing to store secrets"
+        ));
+    }
     if let Some(pos) = lower.find("://") {
         if lower[pos + 3..]
             .split('/')
@@ -144,6 +149,12 @@ impl JobTemplate {
 
     /// Spec: `name|source,source|destination|schedule|retention|exclusions`.
     pub fn parse_spec(spec: &str) -> Result<JobTemplate, String> {
+        if spec.len() > crate::MAX_SPEC_BYTES {
+            return Err(format!(
+                "spec over {} bytes; refusing, not truncating",
+                crate::MAX_SPEC_BYTES
+            ));
+        }
         let parts: Vec<&str> = spec.split('|').collect();
         if parts.len() != 6 {
             return Err(format!(

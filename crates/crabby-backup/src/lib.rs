@@ -500,6 +500,223 @@ fn invalid<T>(msg: impl Into<String>) -> Result<T> {
     Err(BackupError::Invalid(msg.into()))
 }
 
+/// Byte cap for one single-record `parse_spec` input.
+/// Record fields are individually capped at a few
+/// hundred chars, so a legitimate spec is far below
+/// this; the gate keeps a hostile spec from being
+/// split, scanned and echoed into an error unbounded
+/// before any field cap gets a chance to refuse it.
+/// Book-level `parse_spec` (many entries) keeps its
+/// own larger text cap and is not gated by this.
+pub(crate) const MAX_SPEC_BYTES: usize = 64 * 1024;
+
+/// Generative credential-shape scan, layered over the finite
+/// marker lists in the sidecar modules: a marker list only
+/// catches the spellings someone remembered, so this folds
+/// the whole category instead -- case, fullwidth forms,
+/// percent-encoded separators, invisible format characters,
+/// and separator variation inside a credential key
+/// (`api-key`, `api_key`, `api key`, `apikey` are one key) --
+/// then looks for a credential key stem carrying an
+/// assignment (`=`, `:`, `=>`, quoted/JSON forms included),
+/// an auth scheme carrying a token, a PEM private-key block,
+/// or URL userinfo. Benign neighbours stand: a stem that is
+/// only a prefix of a longer word (`secretary:`, `tokenizer:`)
+/// or carries no assignment (`password policy`, `token
+/// count`) is not credential-shaped. Callers keep their
+/// finite lists, so nothing previously refused is loosened.
+pub(crate) fn credential_shaped(text: &str) -> bool {
+    // Every caller caps its field well below this; past it,
+    // refuse rather than allocate an unbounded folded copy.
+    if text.len() > 4 * 1024 * 1024 {
+        return true;
+    }
+    // Fold: fullwidth to ASCII, drop invisible format chars,
+    // percent-decode ASCII, lowercase. Separators inside a
+    // key (`-`, `_`, `.`, space, tab) are removed so every
+    // spelling of one key folds to the same stem; assignment
+    // punctuation and quotes survive for the shape checks.
+    let mut folded = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            let hex = |b: u8| -> u8 {
+                match b {
+                    b'0'..=b'9' => b - b'0',
+                    b'a'..=b'f' => b - b'a' + 10,
+                    _ => b - b'A' + 10,
+                }
+            };
+            let decoded = hex(bytes[i + 1]) * 16 + hex(bytes[i + 2]);
+            if decoded.is_ascii() && !decoded.is_ascii_control() {
+                i += 3;
+                push_folded(&mut folded, decoded as char);
+                continue;
+            }
+        }
+        let ch = text[i..].chars().next().unwrap_or('\0');
+        i += ch.len_utf8();
+        let ch = match ch {
+            '\u{ff01}'..='\u{ff5e}' => char::from_u32(ch as u32 - 0xff01 + 0x21).unwrap_or(ch),
+            '\u{3000}' => ' ',
+            _ => ch,
+        };
+        if foundation::text::is_format_char(ch) {
+            continue;
+        }
+        push_folded(&mut folded, ch);
+    }
+    fn push_folded(out: &mut String, ch: char) {
+        match ch {
+            '-' | '_' | '.' | ' ' | '\t' => {}
+            _ => out.push(ch.to_ascii_lowercase()),
+        }
+    }
+    // Credential key stems (folded form) carrying an
+    // assignment, optionally quoted/bracketed (JSON, INI,
+    // shell, header and query spellings all land here).
+    const STEMS: &[&str] = &[
+        "password",
+        "passwd",
+        "passphrase",
+        "pwd",
+        "secret",
+        "token",
+        "apikey",
+        "privatekey",
+        "recoverykey",
+        "seedphrase",
+        "mnemonic",
+        "authorization",
+        "cookie",
+        "credential",
+        "sessionkey",
+        "authkey",
+        "accesskey",
+        "signingkey",
+        "encryptionkey",
+        "masterkey",
+    ];
+    for stem in STEMS {
+        let mut rest = folded.as_str();
+        while let Some(pos) = rest.find(stem) {
+            let after = &rest[pos + stem.len()..];
+            let after = after.trim_start_matches(['"', '\'', ']', ')', '}']);
+            if after.starts_with('=') || after.starts_with(':') {
+                return true;
+            }
+            rest = &rest[pos + stem.len()..];
+        }
+    }
+    // Auth scheme carrying a token-shaped value (`bearer
+    // <token>`, `basic <base64>`); the scheme word alone, or
+    // followed by an ordinary short word, stands.
+    for scheme in ["bearer", "basic"] {
+        let mut rest = folded.as_str();
+        while let Some(pos) = rest.find(scheme) {
+            let after = &rest[pos + scheme.len()..];
+            let token_len = after
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+                .count();
+            if token_len >= 12
+                && after.as_bytes()[..token_len]
+                    .iter()
+                    .any(|b| b.is_ascii_digit())
+            {
+                return true;
+            }
+            rest = &rest[pos + scheme.len()..];
+        }
+    }
+    // PEM private-key block in any separator spelling.
+    if folded.contains("begin") && folded.contains("privatekey") {
+        return true;
+    }
+    // URL userinfo, scheme or protocol-relative: an authority
+    // carrying '@' before the path/query/fragment.
+    let mut rest = folded.as_str();
+    while let Some(pos) = rest.find("//") {
+        let authority = rest[pos + 2..].split(['/', '?', '#']).next().unwrap_or("");
+        if authority.contains('@') {
+            return true;
+        }
+        rest = &rest[pos + 2..];
+    }
+    false
+}
+
+#[cfg(test)]
+mod credential_shaped_tests {
+    use super::credential_shaped;
+
+    #[test]
+    fn oversized_single_record_spec_refuses_without_echo() {
+        let huge = "x".repeat(super::MAX_SPEC_BYTES + 1);
+        let err = crate::hooks::Hook::parse_spec(&huge).unwrap_err();
+        assert!(err.contains("refusing, not truncating"), "{err}");
+        assert!(
+            err.len() < 200,
+            "error echoed the spec: {} bytes",
+            err.len()
+        );
+        assert!(crate::hooks::Hook::parse_spec("h1|pre|/usr/bin/a|30|continue|yes|FOO").is_ok());
+    }
+
+    #[test]
+    fn generative_spellings_refuse_and_benign_neighbours_stand() {
+        for bad in [
+            "password: hunter2",
+            "Passwd = hunter2",
+            "pwd=hunter2",
+            "api-key: abc",
+            "api key = abc",
+            "APIKEY=abc",
+            "x-api-key: abc",
+            "access token: abc",
+            "refresh-token=abc",
+            "client secret: abc",
+            "db_password=hunter2",
+            "\"password\": \"hunter2\"",
+            "token%3Dabc",
+            "token%3Aabc",
+            "ｔｏｋｅｎ＝abc",
+            "pass\u{200b}word=hunter2",
+            "Authorization: Bearer abc123def456",
+            "bearer abc123def456ghi",
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "https://user:pass@example.com/x",
+            "//user:pass@example.com/x",
+            "session_key: abc",
+            "seed phrase: word word word",
+            "cookie: session=abc",
+        ] {
+            assert!(credential_shaped(bad), "{bad}");
+        }
+        for ok in [
+            "password policy",
+            "token count",
+            "secretary: Jane",
+            "tokenizer: fast",
+            "api key management",
+            "cookie recipe",
+            "bearer bonds",
+            "basic training",
+            "https://example.com/path@version",
+            "private key management policy",
+            "recovery key ceremony notes",
+            "Quarterly report",
+        ] {
+            assert!(!credential_shaped(ok), "{ok}");
+        }
+    }
+}
+
 /// Bounded preview of an attacker-controlled value for an
 /// error message: echoes must never copy a whole hostile
 /// field (which can be hundreds of MiB inside the manifest
@@ -871,7 +1088,11 @@ impl BackupJob {
             .iter()
             .map(|p| ("source", p))
             .chain(std::iter::once(("destination", &self.destination)))
-            .chain(self.signing_key_file.iter().map(|p| ("signing key file", p)))
+            .chain(
+                self.signing_key_file
+                    .iter()
+                    .map(|p| ("signing key file", p)),
+            )
         {
             // Non-UTF8 paths cannot be recorded in the
             // manifest/jobs file without lossy rewriting
@@ -1417,8 +1638,7 @@ impl SnapshotManifest {
                 if raw.len() > cap.saturating_mul(3) {
                     return Err(bad("field is over-long; refusing to parse it"));
                 }
-                let value =
-                    unescape(raw).ok_or_else(|| bad("non-canonical percent escape"))?;
+                let value = unescape(raw).ok_or_else(|| bad("non-canonical percent escape"))?;
                 if value.len() > cap {
                     return Err(bad("field is over-long; refusing to parse it"));
                 }
@@ -1521,11 +1741,13 @@ impl SnapshotManifest {
                     if parts.len() != 2 {
                         return Err(bad("empty-dir needs exactly one rel path"));
                     }
-                    let rel_path =
-                        uncap(parts[1], 8192)?;
+                    let rel_path = uncap(parts[1], 8192)?;
                     check_rel_path(&rel_path)?;
                     if !seen_empty_dirs.insert(rel_path.clone()) {
-                        return Err(bad(&format!("duplicate empty-dir record {:?}", preview(&rel_path))));
+                        return Err(bad(&format!(
+                            "duplicate empty-dir record {:?}",
+                            preview(&rel_path)
+                        )));
                     }
                     m.empty_dirs.push(rel_path);
                 }
@@ -1533,8 +1755,7 @@ impl SnapshotManifest {
                     if parts.len() != 5 {
                         return Err(bad("symlink needs rel, kind, stored, target"));
                     }
-                    let rel_path =
-                        uncap(parts[1], 8192)?;
+                    let rel_path = uncap(parts[1], 8192)?;
                     check_rel_path(&rel_path)?;
                     let target_kind = LinkTargetKind::from_code(parts[2])
                         .ok_or_else(|| bad("symlink kind is not file/dir/unknown"))?;
@@ -1543,8 +1764,7 @@ impl SnapshotManifest {
                         "0" => false,
                         _ => return Err(bad("symlink stored flag is not 0/1")),
                     };
-                    let target =
-                        uncap(parts[4], MAX_LINK_TARGET_LEN)?;
+                    let target = uncap(parts[4], MAX_LINK_TARGET_LEN)?;
                     if target.is_empty()
                         || target.len() > MAX_LINK_TARGET_LEN
                         || target.contains('\0')
@@ -1552,7 +1772,10 @@ impl SnapshotManifest {
                         return Err(bad("symlink target is empty, over-long or NUL-bearing"));
                     }
                     if !seen_links.insert(rel_path.clone()) {
-                        return Err(bad(&format!("duplicate symlink record {:?}", preview(&rel_path))));
+                        return Err(bad(&format!(
+                            "duplicate symlink record {:?}",
+                            preview(&rel_path)
+                        )));
                     }
                     m.symlinks.push(SymlinkEntry {
                         rel_path,
@@ -1565,8 +1788,7 @@ impl SnapshotManifest {
                     if parts.len() != 4 {
                         return Err(bad("dir needs rel, mtime, mode"));
                     }
-                    let rel_path =
-                        uncap(parts[1], 8192)?;
+                    let rel_path = uncap(parts[1], 8192)?;
                     check_rel_path(&rel_path)?;
                     let modified_unix: u64 =
                         parse_canonical_u64(parts[2]).ok_or_else(|| bad("bad dir mtime"))?;
@@ -1588,7 +1810,10 @@ impl SnapshotManifest {
                         Some(mode)
                     };
                     if !seen_dirs.insert(rel_path.clone()) {
-                        return Err(bad(&format!("duplicate dir record {:?}", preview(&rel_path))));
+                        return Err(bad(&format!(
+                            "duplicate dir record {:?}",
+                            preview(&rel_path)
+                        )));
                     }
                     m.dirs.push(DirEntry {
                         rel_path,
@@ -1600,14 +1825,16 @@ impl SnapshotManifest {
                     if parts.len() != 5 {
                         return Err(bad("file needs rel, size, mtime, sha256"));
                     }
-                    let rel_path =
-                        uncap(parts[1], 8192)?;
+                    let rel_path = uncap(parts[1], 8192)?;
                     check_rel_path(&rel_path)?;
                     if !is_sha256_hex(parts[4]) {
                         return Err(bad("sha256 is not 64 hex digits"));
                     }
                     if !seen_files.insert(rel_path.clone()) {
-                        return Err(bad(&format!("duplicate file record {:?}", preview(&rel_path))));
+                        return Err(bad(&format!(
+                            "duplicate file record {:?}",
+                            preview(&rel_path)
+                        )));
                     }
                     m.files.push(FileEntry {
                         rel_path,
@@ -1624,8 +1851,7 @@ impl SnapshotManifest {
                     if parts.len() != 5 {
                         return Err(bad("chunk needs rel, index, sha256, len"));
                     }
-                    let rel_path =
-                        uncap(parts[1], 8192)?;
+                    let rel_path = uncap(parts[1], 8192)?;
                     check_rel_path(&rel_path)?;
                     if !is_sha256_hex(parts[3]) {
                         return Err(bad("chunk sha256 is not 64 hex digits"));
@@ -1641,7 +1867,8 @@ impl SnapshotManifest {
                     }
                     if !seen_chunks.insert((rel_path.clone(), index)) {
                         return Err(bad(&format!(
-                            "duplicate chunk record {:?} #{index}", preview(&rel_path)
+                            "duplicate chunk record {:?} #{index}",
+                            preview(&rel_path)
                         )));
                     }
                     chunk_records.push((
@@ -1657,8 +1884,7 @@ impl SnapshotManifest {
                     if parts.len() != 3 {
                         return Err(bad("mode needs rel and octal mode"));
                     }
-                    let rel_path =
-                        uncap(parts[1], 8192)?;
+                    let rel_path = uncap(parts[1], 8192)?;
                     check_rel_path(&rel_path)?;
                     // Strict octal, no sign/prefix, within the
                     // recorded range: anything else is splicing.
@@ -1672,7 +1898,10 @@ impl SnapshotManifest {
                         return Err(bad("mode exceeds 07777"));
                     }
                     if !seen_modes.insert(rel_path.clone()) {
-                        return Err(bad(&format!("duplicate mode record {:?}", preview(&rel_path))));
+                        return Err(bad(&format!(
+                            "duplicate mode record {:?}",
+                            preview(&rel_path)
+                        )));
                     }
                     mode_records.push((rel_path, mode));
                 }
@@ -1680,14 +1909,15 @@ impl SnapshotManifest {
                     if parts.len() != 3 {
                         return Err(bad("hardlink needs rel and primary rel"));
                     }
-                    let rel_path =
-                        uncap(parts[1], 8192)?;
+                    let rel_path = uncap(parts[1], 8192)?;
                     check_rel_path(&rel_path)?;
-                    let primary =
-                        uncap(parts[2], 8192)?;
+                    let primary = uncap(parts[2], 8192)?;
                     check_rel_path(&primary)?;
                     if !seen_hardlinks.insert(rel_path.clone()) {
-                        return Err(bad(&format!("duplicate hardlink record {:?}", preview(&rel_path))));
+                        return Err(bad(&format!(
+                            "duplicate hardlink record {:?}",
+                            preview(&rel_path)
+                        )));
                     }
                     hardlink_records.push((rel_path, primary));
                 }
@@ -2007,11 +2237,15 @@ pub fn check_rel_path(rel: &str) -> Result<()> {
     for component in rel.split('/') {
         if component.ends_with('.') || component.ends_with(' ') {
             return invalid(format!(
-                "relative path {:?} has a component ending in a dot or space", preview(rel)
+                "relative path {:?} has a component ending in a dot or space",
+                preview(rel)
             ));
         }
         if is_windows_reserved_component(component) {
-            return invalid(format!("relative path {:?} uses a reserved device name", preview(rel)));
+            return invalid(format!(
+                "relative path {:?} uses a reserved device name",
+                preview(rel)
+            ));
         }
     }
     Ok(())
@@ -2117,6 +2351,9 @@ pub(crate) fn parse_canonical_i32(s: &str) -> Option<i32> {
 /// single-token base64-ish material refuse. Ordinary labels
 /// and paths pass.
 pub(crate) fn looks_like_secret_material(text: &str) -> bool {
+    if credential_shaped(text) {
+        return true;
+    }
     let lower = text.to_ascii_lowercase();
     for marker in [
         "password",
@@ -3297,8 +3534,7 @@ impl HistoryEntry {
     fn from_line(line: &str) -> Option<Self> {
         // Bounded split + field caps before unescaping.
         let p: Vec<&str> = line.split('\t').take(8).collect();
-        if p.len() != 7 || p[1].len() > 256 * 3 || p[3].len() > 256 * 3 || p[6].len() > 16_384 * 3
-        {
+        if p.len() != 7 || p[1].len() > 256 * 3 || p[3].len() > 256 * 3 || p[6].len() > 16_384 * 3 {
             return None;
         }
         let entry = Self {
@@ -3418,8 +3654,7 @@ pub fn load_history(job_dir: &Path) -> Vec<HistoryEntry> {
         &text
     };
     // Retain only the newest entries while scanning.
-    let mut entries: std::collections::VecDeque<HistoryEntry> =
-        std::collections::VecDeque::new();
+    let mut entries: std::collections::VecDeque<HistoryEntry> = std::collections::VecDeque::new();
     for entry in text.lines().filter_map(HistoryEntry::from_line) {
         if entries.len() >= MAX_HISTORY_ENTRIES {
             entries.pop_front();
@@ -13766,11 +14001,7 @@ mod hardlink_tests {
         ] {
             assert!(check_rel_path(bad).is_err(), "{bad}");
         }
-        for ok in [
-            "0-docs/console.txt",
-            "0-docs/com10",
-            "0-docs/a.b",
-        ] {
+        for ok in ["0-docs/console.txt", "0-docs/com10", "0-docs/a.b"] {
             assert!(check_rel_path(ok).is_ok(), "{ok}");
         }
     }

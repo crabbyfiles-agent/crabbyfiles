@@ -111,6 +111,12 @@ impl Subscription {
     }
     /// Spec: `app-id|plan|period|price-cents|currency|state|renew-day|auto-renew|seats`.
     pub fn parse_spec(spec: &str) -> Result<Subscription, String> {
+        if spec.len() > crate::MAX_SPEC_BYTES {
+            return Err(format!(
+                "spec over {} bytes; refusing, not truncating",
+                crate::MAX_SPEC_BYTES
+            ));
+        }
         let parts: Vec<&str> = spec.split('|').collect();
         if parts.len() != 9 {
             return Err(format!(

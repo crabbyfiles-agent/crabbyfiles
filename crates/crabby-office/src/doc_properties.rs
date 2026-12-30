@@ -118,6 +118,12 @@ impl DocProperty {
     }
     /// Spec: `name|kind|value|scope|editable`.
     pub fn parse_spec(spec: &str) -> Result<DocProperty, String> {
+        if spec.len() > crate::MAX_SPEC_BYTES {
+            return Err(format!(
+                "spec over {} bytes; refusing, not truncating",
+                crate::MAX_SPEC_BYTES
+            ));
+        }
         let parts: Vec<&str> = spec.split('|').collect();
         if parts.len() != 5 {
             return Err(format!(

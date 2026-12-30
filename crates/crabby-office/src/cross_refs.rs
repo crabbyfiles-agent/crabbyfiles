@@ -83,6 +83,12 @@ impl XrefTarget {
     }
     /// Spec: `id|kind|label|page`.
     pub fn parse_spec(spec: &str) -> Result<XrefTarget, String> {
+        if spec.len() > crate::MAX_SPEC_BYTES {
+            return Err(format!(
+                "spec over {} bytes; refusing, not truncating",
+                crate::MAX_SPEC_BYTES
+            ));
+        }
         let parts: Vec<&str> = spec.split('|').collect();
         if parts.len() != 4 {
             return Err(format!(
@@ -141,6 +147,12 @@ impl XrefRef {
     }
     /// Spec: `source|target-id|page`.
     pub fn parse_spec(spec: &str) -> Result<XrefRef, String> {
+        if spec.len() > crate::MAX_SPEC_BYTES {
+            return Err(format!(
+                "spec over {} bytes; refusing, not truncating",
+                crate::MAX_SPEC_BYTES
+            ));
+        }
         let parts: Vec<&str> = spec.split('|').collect();
         if parts.len() != 3 {
             return Err(format!(

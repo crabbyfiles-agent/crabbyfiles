@@ -158,17 +158,40 @@ pub enum ImportError {
     Io(String),
 }
 
+/// Bounded echo for attacker-controlled text (part names,
+/// sheet names, attribute values) embedded in a warning or
+/// error: the count caps bound how many messages exist, not
+/// how long each one is, and one name can fill a whole part.
+/// The total length is stated, the tail is not copied.
+fn bounded_echo(text: &str) -> String {
+    const MAX_ECHO_CHARS: usize = 512;
+    let mut out: String = text.chars().take(MAX_ECHO_CHARS).collect();
+    if text.len() > out.len() {
+        out.push_str(&format!("... [{} bytes total]", text.len()));
+    }
+    out
+}
+
 impl fmt::Display for ImportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidPackage(m) => write!(f, "invalid Office package: {m}"),
-            Self::Unsupported(m) => write!(f, "unsupported: {m}"),
-            Self::MissingPart(m) => write!(f, "missing package part: {m}"),
-            Self::InvalidXml { part, message } => {
-                write!(f, "invalid XML in {part}: {message}")
+            Self::InvalidPackage(m) => {
+                write!(f, "invalid Office package: {}", bounded_echo(m))
             }
-            Self::TooLarge(m) => write!(f, "package too large: {m}"),
-            Self::Io(m) => write!(f, "io error: {m}"),
+            Self::Unsupported(m) => write!(f, "unsupported: {}", bounded_echo(m)),
+            Self::MissingPart(m) => {
+                write!(f, "missing package part: {}", bounded_echo(m))
+            }
+            Self::InvalidXml { part, message } => {
+                write!(
+                    f,
+                    "invalid XML in {}: {}",
+                    bounded_echo(part),
+                    bounded_echo(message)
+                )
+            }
+            Self::TooLarge(m) => write!(f, "package too large: {}", bounded_echo(m)),
+            Self::Io(m) => write!(f, "io error: {}", bounded_echo(m)),
         }
     }
 }
@@ -416,7 +439,11 @@ struct Warnings {
 
 impl Warnings {
     fn push(&mut self, msg: impl Into<String>) {
-        let msg = msg.into();
+        // Bound each message before it is stored or de-duped:
+        // warning text embeds attacker-controlled names, and
+        // the count cap alone would keep MAX_WARNINGS copies
+        // of a part-sized name.
+        let msg = bounded_echo(&msg.into());
         if self.seen.contains(&msg) {
             return;
         }
@@ -8283,6 +8310,28 @@ mod tests {
         let finished = w.finish();
         assert_eq!(finished.len(), MAX_WARNINGS + 1);
         assert!(finished.last().unwrap().contains("more unsupported"));
+    }
+
+    #[test]
+    fn warning_and_error_echoes_are_bounded() {
+        let long = "x".repeat(100_000);
+        let mut w = Warnings::default();
+        w.push(format!("sheet {long} not imported"));
+        assert!(w.list[0].len() < 600, "{}", w.list[0].len());
+        assert!(w.list[0].contains("bytes total"));
+        let err = ImportError::InvalidXml {
+            part: long.clone(),
+            message: long,
+        };
+        assert!(err.to_string().len() < 1_200);
+        // Benign neighbours stand verbatim.
+        let mut w = Warnings::default();
+        w.push("sheet Data not imported");
+        assert_eq!(w.list[0], "sheet Data not imported");
+        assert_eq!(
+            ImportError::MissingPart("word/document.xml".into()).to_string(),
+            "missing package part: word/document.xml"
+        );
     }
 
     #[test]

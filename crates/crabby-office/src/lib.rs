@@ -158,6 +158,222 @@ pub use writer::{
 /// mirroring the Backup/Store posture.
 pub(crate) use foundation::fs::open_regular_nofollow as open_regular_no_follow;
 
+/// Byte cap for one single-record `parse_spec` input.
+/// Record fields are individually capped at a few
+/// hundred chars, so a legitimate spec is far below
+/// this; the gate keeps a hostile spec from being
+/// split, scanned and echoed into an error unbounded
+/// before any field cap gets a chance to refuse it.
+/// Book-level `parse_spec` (many entries) keeps its
+/// own larger text cap and is not gated by this.
+pub(crate) const MAX_SPEC_BYTES: usize = 64 * 1024;
+
+/// Generative credential-shape scan, layered over the finite
+/// marker lists in the sidecar modules: a marker list only
+/// catches the spellings someone remembered, so this folds
+/// the whole category instead -- case, fullwidth forms,
+/// percent-encoded separators, invisible format characters,
+/// and separator variation inside a credential key
+/// (`api-key`, `api_key`, `api key`, `apikey` are one key) --
+/// then looks for a credential key stem carrying an
+/// assignment (`=`, `:`, `=>`, quoted/JSON forms included),
+/// an auth scheme carrying a token, a PEM private-key block,
+/// or URL userinfo. Benign neighbours stand: a stem that is
+/// only a prefix of a longer word (`secretary:`, `tokenizer:`)
+/// or carries no assignment (`password policy`, `token
+/// count`) is not credential-shaped. Callers keep their
+/// finite lists, so nothing previously refused is loosened.
+pub(crate) fn credential_shaped(text: &str) -> bool {
+    // Every caller caps its field well below this; past it,
+    // refuse rather than allocate an unbounded folded copy.
+    if text.len() > 4 * 1024 * 1024 {
+        return true;
+    }
+    // Fold: fullwidth to ASCII, drop invisible format chars,
+    // percent-decode ASCII, lowercase. Separators inside a
+    // key (`-`, `_`, `.`, space, tab) are removed so every
+    // spelling of one key folds to the same stem; assignment
+    // punctuation and quotes survive for the shape checks.
+    let mut folded = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            let hex = |b: u8| -> u8 {
+                match b {
+                    b'0'..=b'9' => b - b'0',
+                    b'a'..=b'f' => b - b'a' + 10,
+                    _ => b - b'A' + 10,
+                }
+            };
+            let decoded = hex(bytes[i + 1]) * 16 + hex(bytes[i + 2]);
+            if decoded.is_ascii() && !decoded.is_ascii_control() {
+                i += 3;
+                push_folded(&mut folded, decoded as char);
+                continue;
+            }
+        }
+        let ch = text[i..].chars().next().unwrap_or('\0');
+        i += ch.len_utf8();
+        let ch = match ch {
+            '\u{ff01}'..='\u{ff5e}' => char::from_u32(ch as u32 - 0xff01 + 0x21).unwrap_or(ch),
+            '\u{3000}' => ' ',
+            _ => ch,
+        };
+        if foundation::text::is_format_char(ch) {
+            continue;
+        }
+        push_folded(&mut folded, ch);
+    }
+    fn push_folded(out: &mut String, ch: char) {
+        match ch {
+            '-' | '_' | '.' | ' ' | '\t' => {}
+            _ => out.push(ch.to_ascii_lowercase()),
+        }
+    }
+    // Credential key stems (folded form) carrying an
+    // assignment, optionally quoted/bracketed (JSON, INI,
+    // shell, header and query spellings all land here).
+    const STEMS: &[&str] = &[
+        "password",
+        "passwd",
+        "passphrase",
+        "pwd",
+        "secret",
+        "token",
+        "apikey",
+        "privatekey",
+        "recoverykey",
+        "seedphrase",
+        "mnemonic",
+        "authorization",
+        "cookie",
+        "credential",
+        "sessionkey",
+        "authkey",
+        "accesskey",
+        "signingkey",
+        "encryptionkey",
+        "masterkey",
+    ];
+    for stem in STEMS {
+        let mut rest = folded.as_str();
+        while let Some(pos) = rest.find(stem) {
+            let after = &rest[pos + stem.len()..];
+            let after = after.trim_start_matches(['"', '\'', ']', ')', '}']);
+            if after.starts_with('=') || after.starts_with(':') {
+                return true;
+            }
+            rest = &rest[pos + stem.len()..];
+        }
+    }
+    // Auth scheme carrying a token-shaped value (`bearer
+    // <token>`, `basic <base64>`); the scheme word alone, or
+    // followed by an ordinary short word, stands.
+    for scheme in ["bearer", "basic"] {
+        let mut rest = folded.as_str();
+        while let Some(pos) = rest.find(scheme) {
+            let after = &rest[pos + scheme.len()..];
+            let token_len = after
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+                .count();
+            if token_len >= 12
+                && after.as_bytes()[..token_len]
+                    .iter()
+                    .any(|b| b.is_ascii_digit())
+            {
+                return true;
+            }
+            rest = &rest[pos + scheme.len()..];
+        }
+    }
+    // PEM private-key block in any separator spelling.
+    if folded.contains("begin") && folded.contains("privatekey") {
+        return true;
+    }
+    // URL userinfo, scheme or protocol-relative: an authority
+    // carrying '@' before the path/query/fragment.
+    let mut rest = folded.as_str();
+    while let Some(pos) = rest.find("//") {
+        let authority = rest[pos + 2..].split(['/', '?', '#']).next().unwrap_or("");
+        if authority.contains('@') {
+            return true;
+        }
+        rest = &rest[pos + 2..];
+    }
+    false
+}
+
+#[cfg(test)]
+mod credential_shaped_tests {
+    use super::credential_shaped;
+
+    #[test]
+    fn oversized_single_record_spec_refuses_without_echo() {
+        let huge = "x".repeat(super::MAX_SPEC_BYTES + 1);
+        let err = crate::autocorrect::AutocorrectEntry::parse_spec(&huge).unwrap_err();
+        assert!(err.contains("refusing, not truncating"), "{err}");
+        assert!(
+            err.len() < 200,
+            "error echoed the spec: {} bytes",
+            err.len()
+        );
+    }
+
+    #[test]
+    fn generative_spellings_refuse_and_benign_neighbours_stand() {
+        for bad in [
+            "password: hunter2",
+            "Passwd = hunter2",
+            "pwd=hunter2",
+            "api-key: abc",
+            "api key = abc",
+            "APIKEY=abc",
+            "x-api-key: abc",
+            "access token: abc",
+            "refresh-token=abc",
+            "client secret: abc",
+            "db_password=hunter2",
+            "\"password\": \"hunter2\"",
+            "token%3Dabc",
+            "token%3Aabc",
+            "ｔｏｋｅｎ＝abc",
+            "pass\u{200b}word=hunter2",
+            "Authorization: Bearer abc123def456",
+            "bearer abc123def456ghi",
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "https://user:pass@example.com/x",
+            "//user:pass@example.com/x",
+            "session_key: abc",
+            "seed phrase: word word word",
+            "cookie: session=abc",
+        ] {
+            assert!(credential_shaped(bad), "{bad}");
+        }
+        for ok in [
+            "password policy",
+            "token count",
+            "secretary: Jane",
+            "tokenizer: fast",
+            "api key management",
+            "cookie recipe",
+            "bearer bonds",
+            "basic training",
+            "https://example.com/path@version",
+            "private key management policy",
+            "recovery key ceremony notes",
+            "Quarterly report",
+        ] {
+            assert!(!credential_shaped(ok), "{ok}");
+        }
+    }
+}
+
 /// Escape a field for the line-oriented own formats
 /// (`\` -> `\\`, newline -> `\n`, tab -> `\t`, `|` -> `\|`).
 pub(crate) fn esc(s: &str) -> String {

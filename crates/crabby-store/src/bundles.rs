@@ -118,6 +118,12 @@ impl Bundle {
 
     /// Parse `id|title|USD|bundle_cents|app:cents,app:cents`.
     pub fn parse_spec(spec: &str) -> Result<Bundle, String> {
+        if spec.len() > crate::MAX_SPEC_BYTES {
+            return Err(format!(
+                "spec over {} bytes; refusing, not truncating",
+                crate::MAX_SPEC_BYTES
+            ));
+        }
         let parts: Vec<&str> = spec.split('|').collect();
         if parts.len() != 5 {
             return Err("bundle spec is id|title|USD|bundle_cents|app:cents,app:cents".into());

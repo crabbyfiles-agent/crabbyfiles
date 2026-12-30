@@ -177,6 +177,12 @@ impl CatalogQuery {
         Ok(())
     }
     pub fn parse_spec(spec: &str) -> Result<Self, String> {
+        if spec.len() > crate::MAX_SPEC_BYTES {
+            return Err(format!(
+                "spec over {} bytes; refusing, not truncating",
+                crate::MAX_SPEC_BYTES
+            ));
+        }
         let p: Vec<&str> = spec.split('|').collect();
         if p.len() != 6 {
             return Err(format!("catalog_search spec {spec:?} wants name|scope(files|snapshots|jobs)|pattern|matches|snapshot|state(saved|stale|empty)"));

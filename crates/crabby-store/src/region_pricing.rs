@@ -120,6 +120,12 @@ impl RegionPrice {
     }
     /// Spec: `app-id|region|currency|price-cents|tax(yes/no)|available(yes/no)|rate-milli`.
     pub fn parse_spec(spec: &str) -> Result<RegionPrice, String> {
+        if spec.len() > crate::MAX_SPEC_BYTES {
+            return Err(format!(
+                "spec over {} bytes; refusing, not truncating",
+                crate::MAX_SPEC_BYTES
+            ));
+        }
         let parts: Vec<&str> = spec.split('|').collect();
         if parts.len() != 7 {
             return Err(format!(
@@ -821,7 +827,10 @@ mod tests {
         };
         let exact = min / 5 * 6;
         assert!(
-            !book(exact).findings().iter().any(|l| l.contains("variance")),
+            !book(exact)
+                .findings()
+                .iter()
+                .any(|l| l.contains("variance")),
             "{:?}",
             book(exact).findings()
         );
