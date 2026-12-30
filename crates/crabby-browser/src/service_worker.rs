@@ -887,10 +887,7 @@ fn hex_decode(text: &str) -> Option<Vec<u8>> {
 
 /// Length of `escape_field(s)` without building it.
 fn escaped_len(s: &str) -> usize {
-    s.len()
-        + s.bytes()
-            .filter(|b| matches!(b, b'\\' | b'\t' | b'\n' | b'\r'))
-            .count()
+    foundation::text::escaped_field_len(s)
 }
 
 /// Estimated serialized size of one cache entry line: origin,
