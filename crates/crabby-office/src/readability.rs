@@ -567,6 +567,14 @@ impl ReadabilityBook {
     }
 
     pub fn decode(text: &str) -> Result<ReadabilityBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_READABILITY_BYTES {
+            return Err("readability file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-office-readability v1") {
             return Err("readability file has an unknown header".into());
@@ -723,6 +731,12 @@ pub fn save_readability(dir: &Path, book: &ReadabilityBook) -> Result<PathBuf, S
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decode_refuses_oversized_input_before_scanning() {
+        let err = ReadabilityBook::decode(&"x".repeat(MAX_READABILITY_BYTES + 1)).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
     use super::*;
 
     #[test]

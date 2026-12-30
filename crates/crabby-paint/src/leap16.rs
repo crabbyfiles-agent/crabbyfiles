@@ -154,17 +154,7 @@ fn luma_field(canvas: &Canvas) -> Vec<f32> {
 }
 
 fn rgb(px: u32) -> [f32; 3] {
-    // Fully transparent pixels are canonical transparent
-    // black: stored RGB is invisible and must not drive
-    // analysis (proof round 5).
-    if px >> 24 == 0 {
-        return [0.0; 3];
-    }
-    [
-        ((px >> 16) & 0xff) as f32 / 255.0,
-        ((px >> 8) & 0xff) as f32 / 255.0,
-        (px & 0xff) as f32 / 255.0,
-    ]
+    foundation::color::rgb(px)
 }
 
 fn argb(alpha: u32, r: f32, g: f32, b: f32) -> u32 {

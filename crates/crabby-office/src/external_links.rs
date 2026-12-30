@@ -515,6 +515,14 @@ impl ExternalLinks {
     }
 
     pub fn decode(text: &str) -> Result<ExternalLinks, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_EXTERNAL_LINKS_BYTES {
+            return Err("external-links file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-office-external-links v1") {
             return Err("external links file has an unknown header".into());
@@ -675,6 +683,12 @@ pub fn save_external_links(dir: &Path, links: &ExternalLinks) -> Result<PathBuf,
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decode_refuses_oversized_input_before_scanning() {
+        let err = ExternalLinks::decode(&"x".repeat(MAX_EXTERNAL_LINKS_BYTES + 1)).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
     use super::*;
 
     #[test]
