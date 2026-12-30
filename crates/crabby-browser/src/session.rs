@@ -1296,10 +1296,7 @@ fn restored_entry(url: &str, title: &str) -> NavEntry {
 }
 
 fn escape(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('\t', "\\t")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
+    foundation::text::escape_field_replace_chain(s)
 }
 
 fn unescape(s: &str) -> String {
