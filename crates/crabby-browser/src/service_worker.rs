@@ -845,10 +845,7 @@ fn lock_sw() -> std::sync::MutexGuard<'static, SwStore> {
 }
 
 fn escape_field(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('\t', "\\t")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
+    foundation::text::escape_field_replace_chain(s)
 }
 
 fn unescape_field(s: &str) -> String {
