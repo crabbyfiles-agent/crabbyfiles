@@ -396,7 +396,7 @@ fn dbus_pad(buf: &mut Vec<u8>, align: usize) {
 }
 
 fn dbus_put_u32(buf: &mut Vec<u8>, v: u32) {
-    buf.extend_from_slice(&v.to_le_bytes());
+    foundation::checksum::put_u32(buf, v);
 }
 
 fn dbus_put_string(buf: &mut Vec<u8>, s: &str) {
