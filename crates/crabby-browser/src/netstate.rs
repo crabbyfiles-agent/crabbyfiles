@@ -1810,21 +1810,24 @@ pub fn cacheable_status(status: u16) -> bool {
 /// cache: credentials, hop-by-hop fields, and the encoding of
 /// a body we store decoded.
 fn is_unstorable_header(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "set-cookie"
-            | "set-cookie2"
-            | "content-length"
-            | "transfer-encoding"
-            | "connection"
-            | "content-encoding"
-            | "keep-alive"
-            | "proxy-authenticate"
-            | "proxy-authorization"
-            | "te"
-            | "trailer"
-            | "upgrade"
-    )
+    // Allocation-free: this runs per line on peer-chosen header
+    // blocks, where lowercasing first would allocate a copy of
+    // every (possibly huge) name before any cap could refuse it.
+    const UNSTORABLE: [&str; 12] = [
+        "set-cookie",
+        "set-cookie2",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "content-encoding",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailer",
+        "upgrade",
+    ];
+    UNSTORABLE.iter().any(|u| name.eq_ignore_ascii_case(u))
 }
 
 /// Labeled subset caps for multi-variant storage: a hostile
@@ -1943,6 +1946,20 @@ fn selecting_values(
     Some(out)
 }
 
+/// Entries loaded between evictions during `open_disk`,
+/// beside the byte budget in [`load_evict_due`]: bounds the
+/// count overshoot of a flood of near-empty entries.
+const LOAD_EVICT_COUNT_BUDGET: usize = 1024;
+
+/// Whether `open_disk` must evict now: once the bytes loaded
+/// since the last eviction exceed a quarter of the cap (peak
+/// retention stays within cap + cap/4 + one max-size entry),
+/// or the count budget is reached. A tiny/zero cap still
+/// evicts after the first non-empty entry.
+fn load_evict_due(bytes_since_evict: u64, count_since_evict: usize, cap_bytes: u64) -> bool {
+    bytes_since_evict > (cap_bytes / 4).max(1) || count_since_evict >= LOAD_EVICT_COUNT_BUDGET
+}
+
 /// Merge update headers (304 / HEAD) into stored headers:
 /// every stored line of an updated name is replaced by the
 /// update's lines for that name (a split `Vary`/`Cache-Control`
@@ -1950,12 +1967,25 @@ fn selecting_values(
 /// credential headers are never merged.
 fn merge_update_headers(stored: &mut Vec<(String, String)>, update: &[(String, String)]) -> bool {
     // HashSet, not a Vec scan: distinct-name floods made the
-    // merge quadratic in header count.
+    // merge quadratic in header count. Bound while building:
+    // the update alone can never merge past the stored-header
+    // caps, so bail the moment its storable count/bytes exceed
+    // them instead of allocating/hashing every name of a
+    // 304/HEAD flood before the cap check below refuses it.
+    // Distinct names are then bounded by the count cap too.
     let mut names: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for (k, _) in update {
-        if !is_unstorable_header(k) {
-            names.insert(k.to_ascii_lowercase());
+    let mut update_count = 0usize;
+    let mut update_bytes = 0usize;
+    for (k, v) in update {
+        if is_unstorable_header(k) {
+            continue;
         }
+        update_count += 1;
+        update_bytes = update_bytes.saturating_add(k.len()).saturating_add(v.len());
+        if update_count > MAX_STORED_HEADERS || update_bytes > MAX_STORED_HEADER_BYTES {
+            return false;
+        }
+        names.insert(k.to_ascii_lowercase());
     }
     // Refuse (leaving `stored` untouched) a merge whose result
     // would exceed the stored-header caps, instead of growing
@@ -2041,7 +2071,12 @@ impl HttpCache {
         std::fs::create_dir_all(dir)?;
         let canon = dir.canonicalize()?;
         self.disk_dir = Some(canon.clone());
+        // Anything already held starts within cap, so the load
+        // budget below bounds peak retention, not just the end.
+        self.evict_to_cap();
         let mut loaded = 0;
+        let mut since_evict_bytes: u64 = 0;
+        let mut since_evict_count: usize = 0;
         if let Ok(read) = std::fs::read_dir(&canon) {
             for item in read.flatten() {
                 let path = item.path();
@@ -2097,13 +2132,18 @@ impl HttpCache {
                         // key and entry URL are the normalized
                         // form from here on.
                         entry.url = cache_key(&entry.url);
+                        since_evict_bytes = since_evict_bytes.saturating_add(entry.approx_bytes());
+                        since_evict_count += 1;
                         self.insert_variant(entry);
                         loaded += 1;
-                        // Bound load memory: a crafted cache dir
-                        // must not load every entry before the
-                        // byte/entry caps are enforced.
-                        if loaded % 256 == 0 {
+                        // Bound load memory by bytes loaded, not
+                        // by a count period: 255 max-size entries
+                        // retained against the default cap was
+                        // ~2.3GiB before the first eviction.
+                        if load_evict_due(since_evict_bytes, since_evict_count, self.cap_bytes) {
                             self.evict_to_cap();
+                            since_evict_bytes = 0;
+                            since_evict_count = 0;
                         }
                     }
                     _ => {
@@ -2647,6 +2687,15 @@ impl HttpCache {
         let Some(index) = self.select_index(&key, request_headers, false) else {
             return false;
         };
+        // Header flood: refuse before Cache-Control/Vary parsing
+        // pays for a block that can never merge. The merge below
+        // would refuse it and drop the variant; fail closed here
+        // first, whatever the status (a within-caps error HEAD
+        // still leaves the entry alone, below).
+        if !stored_headers_within_caps(headers.iter()) {
+            self.remove_variant(&key, index);
+            return true;
+        }
         let cc = parse_cache_control(headers);
         // A HEAD carrying its own Vary must be keyable; one
         // without inherits the stored variant's secondary key.
@@ -2716,36 +2765,48 @@ impl HttpCache {
     }
 
     fn evict_to_cap(&mut self) {
-        // Account once and decrement per eviction; rescanning
-        // `bytes()`/`len()` and cloning every URL key for each
-        // victim made eviction quadratic in entry count.
+        // Account once; under cap this is the whole cost.
         let mut total_bytes = self.bytes();
         let mut total_len = self.len();
-        while total_bytes > self.cap_bytes || total_len > MAX_CACHE_ENTRIES {
-            let mut victim: Option<(&String, usize, i64, i64)> = None;
-            for (key, variants) in &self.entries {
-                for (i, e) in variants.iter().enumerate() {
-                    let cand = (e.last_access, e.stored_at, i);
-                    let better = match victim {
-                        None => true,
-                        // `<=`: the old `min_by_key` returned the
-                        // last of equally-minimum candidates.
-                        Some((_, vi, v_access, v_stored)) => cand <= (v_access, v_stored, vi),
-                    };
-                    if better {
-                        victim = Some((key, i, e.last_access, e.stored_at));
-                    }
-                }
+        if total_bytes <= self.cap_bytes && total_len <= MAX_CACHE_ENTRIES {
+            return;
+        }
+        // Collect the victim order once and sort it: rescanning
+        // every entry to pick each victim made a flood evicting
+        // tens of thousands of entries quadratic past the cap.
+        let mut order: Vec<(i64, i64, &String, usize, u64)> = Vec::with_capacity(total_len);
+        for (key, variants) in &self.entries {
+            for (i, e) in variants.iter().enumerate() {
+                order.push((e.last_access, e.stored_at, key, i, e.approx_bytes()));
             }
-            let Some((key, index, _, _)) = victim else {
+        }
+        order.sort_by_key(|&(access, stored, _, i, _)| (access, stored, i));
+        // Victim prefix, identified by secondary key (stable
+        // under removal, unlike the variant index) while the
+        // borrows in `order` are live; only victims are cloned.
+        let mut victims: Vec<(String, Vec<String>, Vec<Option<String>>)> = Vec::new();
+        for &(_, _, key, i, bytes) in &order {
+            if total_bytes <= self.cap_bytes && total_len <= MAX_CACHE_ENTRIES {
                 break;
-            };
-            let key = key.clone();
-            if let Some(entry) = self.entries.get(&key).and_then(|v| v.get(index)) {
-                total_bytes = total_bytes.saturating_sub(entry.approx_bytes());
-                total_len = total_len.saturating_sub(1);
             }
-            self.remove_variant(&key, index);
+            let entry = &self.entries[key][i];
+            victims.push((
+                key.clone(),
+                entry.vary_fields.clone(),
+                entry.vary_values.clone(),
+            ));
+            total_bytes = total_bytes.saturating_sub(bytes);
+            total_len = total_len.saturating_sub(1);
+        }
+        drop(order);
+        for (key, fields, values) in victims {
+            if let Some(index) = self.entries.get(&key).and_then(|variants| {
+                variants
+                    .iter()
+                    .position(|e| e.vary_fields == fields && e.vary_values == values)
+            }) {
+                self.remove_variant(&key, index);
+            }
         }
     }
 }
@@ -3358,6 +3419,193 @@ mod tests {
         assert!(!crafted.is_fresh(i64::MAX));
         assert_eq!(crafted.age(i64::MAX), i64::MAX);
         assert!(crafted.staleness(i64::MAX) > 0);
+    }
+
+    #[test]
+    fn remy_2612_merge_flood_bails_while_building() {
+        // Distinct-name flood far past the cap: refused, stored
+        // untouched (the name set never grows past the cap).
+        let mut stored = headers(&[("Cache-Control", "max-age=600"), ("ETag", "\"v1\"")]);
+        let before = stored.clone();
+        let flood: Vec<(String, String)> = (0..100_000)
+            .map(|i| (format!("X-F{i}"), "v".into()))
+            .collect();
+        assert!(!merge_update_headers(&mut stored, &flood));
+        assert_eq!(stored, before);
+        // Duplicate-name flood and one huge value: same refusal.
+        let dup: Vec<(String, String)> = (0..100_000)
+            .map(|_| ("X-Dup".to_string(), "v".into()))
+            .collect();
+        assert!(!merge_update_headers(&mut stored, &dup));
+        assert_eq!(stored, before);
+        let huge = vec![("X-Big".to_string(), "x".repeat(MAX_STORED_HEADER_BYTES + 1))];
+        assert!(!merge_update_headers(&mut stored, &huge));
+        assert_eq!(stored, before);
+        // Benign neighbours: a normal update replaces by name,
+        // and a flood of unstorable lines (never counted, never
+        // stored) does not block a within-caps merge.
+        let mut update = headers(&[("Cache-Control", "max-age=900"), ("X-Rev", "2")]);
+        for _ in 0..5_000 {
+            update.push(("Set-Cookie".into(), "a=b".into()));
+        }
+        assert!(merge_update_headers(&mut stored, &update));
+        assert!(stored.iter().any(|(k, v)| k == "X-Rev" && v == "2"));
+        assert!(stored
+            .iter()
+            .any(|(k, v)| k == "Cache-Control" && v == "max-age=900"));
+        assert!(!stored.iter().any(|(k, _)| k == "Set-Cookie"));
+        // HEAD flood drops the variant (fail-closed, pre-parse);
+        // a within-caps error HEAD still leaves it alone.
+        let mut cache = HttpCache::default();
+        assert!(cache.store(
+            "https://e.com/h",
+            200,
+            &headers(&[("Cache-Control", "max-age=600")]),
+            b"body",
+            NOW,
+            false
+        ));
+        assert!(!cache.head_update("https://e.com/h", 500, &headers(&[]), NOW + 1));
+        assert!(!cache.is_empty());
+        assert!(cache.head_update("https://e.com/h", 200, &flood, NOW + 2));
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn remy_2612_open_disk_evicts_on_byte_budget() {
+        // The budget itself: two max-size entries already force
+        // an eviction under the default cap (not 255 of them),
+        // the count budget bounds near-empty floods, and a
+        // tiny cap evicts after the first entry.
+        let max_entry = (MAX_CACHE_ENTRY_BYTES + MAX_STORED_HEADER_BYTES) as u64;
+        assert!(load_evict_due(2 * max_entry, 2, DEFAULT_CACHE_CAP_BYTES));
+        assert!(!load_evict_due(
+            0,
+            LOAD_EVICT_COUNT_BUDGET - 1,
+            DEFAULT_CACHE_CAP_BYTES
+        ));
+        assert!(load_evict_due(
+            0,
+            LOAD_EVICT_COUNT_BUDGET,
+            DEFAULT_CACHE_CAP_BYTES
+        ));
+        assert!(load_evict_due(max_entry, 1, 1024));
+        // Crafted dir of max-size entries: load ends within the
+        // byte cap, newest survive, evicted files are gone.
+        let dir =
+            std::env::temp_dir().join(format!("crabby-cache-remy2612-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let body = vec![b'x'; MAX_CACHE_ENTRY_BYTES];
+        let h = headers(&[("Cache-Control", "max-age=60000")]);
+        {
+            let mut writer = HttpCache::new(u64::MAX / 4);
+            writer.open_disk(&dir).unwrap();
+            for i in 0..10 {
+                assert!(writer.store(
+                    &format!("https://e.com/big{i}"),
+                    200,
+                    &h,
+                    &body,
+                    NOW + i,
+                    false
+                ));
+            }
+        }
+        let mut reopened = HttpCache::default();
+        assert_eq!(reopened.open_disk(&dir).unwrap(), 10);
+        assert!(reopened.bytes() <= DEFAULT_CACHE_CAP_BYTES);
+        assert!(reopened.len() < 10);
+        assert!(matches!(
+            reopened.lookup("https://e.com/big9", NOW + 20),
+            CacheLookup::Fresh(_)
+        ));
+        assert!(matches!(
+            reopened.lookup("https://e.com/big0", NOW + 20),
+            CacheLookup::Miss
+        ));
+        let files = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "entry"))
+            .count();
+        assert_eq!(files, reopened.len());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remy_2612_eviction_flood_collects_victims_once() {
+        // Far past the entry cap: one evict_to_cap brings the
+        // cache to cap, LRU-first, newest retained.
+        let mut cache = HttpCache::new(DEFAULT_CACHE_CAP_BYTES);
+        let total = MAX_CACHE_ENTRIES * 4;
+        for i in 0..total {
+            cache.insert_variant(CacheEntry {
+                url: format!("https://e.com/{i}"),
+                status: 200,
+                headers: Vec::new(),
+                body: b"x".to_vec(),
+                stored_at: NOW + i as i64,
+                last_access: NOW + i as i64,
+                freshness_lifetime: 600,
+                etag: None,
+                last_modified: None,
+                must_revalidate: false,
+                initial_age: 0,
+                stale_while_revalidate: None,
+                stale_if_error: None,
+                no_cache_response: false,
+                authorized_reuse: false,
+                immutable: false,
+                vary_fields: Vec::new(),
+                vary_values: Vec::new(),
+            });
+        }
+        cache.evict_to_cap();
+        assert_eq!(cache.len(), MAX_CACHE_ENTRIES);
+        let at = NOW + total as i64 + 1;
+        assert!(matches!(
+            cache.lookup("https://e.com/0", at),
+            CacheLookup::Miss
+        ));
+        assert!(matches!(
+            cache.lookup(
+                &format!("https://e.com/{}", total - MAX_CACHE_ENTRIES - 1),
+                at
+            ),
+            CacheLookup::Miss
+        ));
+        assert!(matches!(
+            cache.lookup(&format!("https://e.com/{}", total - 1), at),
+            CacheLookup::Fresh(_)
+        ));
+        // Byte-cap eviction with variants of one URL: victims
+        // are removed by secondary key, siblings stay.
+        let mut small = HttpCache::new(200);
+        for (i, lang) in ["en", "fr", "de"].iter().enumerate() {
+            small.insert_variant(CacheEntry {
+                url: "https://e.com/v".into(),
+                status: 200,
+                headers: Vec::new(),
+                body: vec![b'x'; 50],
+                stored_at: NOW + i as i64,
+                last_access: NOW + i as i64,
+                freshness_lifetime: 600,
+                etag: None,
+                last_modified: None,
+                must_revalidate: false,
+                initial_age: 0,
+                stale_while_revalidate: None,
+                stale_if_error: None,
+                no_cache_response: false,
+                authorized_reuse: false,
+                immutable: false,
+                vary_fields: vec!["accept-language".into()],
+                vary_values: vec![Some(lang.to_string())],
+            });
+        }
+        small.evict_to_cap();
+        assert!(small.bytes() <= 200);
+        assert_eq!(small.len(), 2, "oldest variant evicted, siblings kept");
     }
 
     #[test]
