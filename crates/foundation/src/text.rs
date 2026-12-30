@@ -216,6 +216,16 @@ pub fn parse_bool(s: &str) -> Option<bool> {
     }
 }
 
+/// Loose boolean spelling: trimmed and case-insensitive, taking
+/// `true`/`yes`/`on`/`1` and `false`/`no`/`off`/`0`.
+pub fn parse_bool_loose(s: &str) -> Option<bool> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" | "1" => Some(true),
+        "false" | "no" | "off" | "0" => Some(false),
+        _ => None,
+    }
+}
+
 /// Loose unsigned field: surrounding whitespace is trimmed and
 /// any spelling `u64` parsing accepts (`+7`, `007`) is taken.
 /// The error quotes the original, untrimmed text.
@@ -937,6 +947,11 @@ pub fn json_number(json: &str, key: &str) -> Option<i64> {
     digits.parse::<i64>().ok()
 }
 
+/// Whether `value` is finite (neither NaN nor infinite).
+pub fn finite(value: f64) -> bool {
+    value.is_finite()
+}
+
 /// `Some(value)` when `value` is finite, `None` otherwise: the
 /// finite-or-None guard computed results pass through so an
 /// overflow to infinity or NaN is refused, never returned.
@@ -1168,11 +1183,11 @@ mod tests {
         canonical_u64_len20_option, canonical_u64_option, canonical_usize_option, clamp_boundary,
         clean_id, clean_label, clean_line, escape_colon_equals_field, escape_field,
         escape_field_replace_chain, escape_percent_field, escape_pipe_comma_field,
-        escape_pipe_field, find_bytes, finite_clamp, finite_in, finite_or_none, fold_line,
+        escape_pipe_field, find_bytes, finite, finite_clamp, finite_in, finite_or_none, fold_line,
         hex_encode, hex_val, html_escape, html_escape_into, is_format_char, is_sha256_hex,
         is_word_char, json_escape, json_number, json_quote, json_string, last_line_or_no_output,
         money, nonnegative, on_off, one_of_field, pad_align, param_or, parse_bool,
-        parse_canonical_u64_field, parse_trimmed_canonical_i64_field,
+        parse_bool_loose, parse_canonical_u64_field, parse_trimmed_canonical_i64_field,
         parse_trimmed_canonical_u64_field, parse_u64_field, percent_decode_lossy,
         percent_decode_plus_lossy, percent_encode_attr, plain_uint, positive, reject_duplicate,
         skip_ws, truncate_bytes, truncate_bytes_string, unescape_field, unhex, url_encode,
@@ -1695,6 +1710,25 @@ mod tests {
         assert_eq!(finite_or_none(f64::NAN), None);
         assert_eq!(finite_or_none(f64::INFINITY), None);
         assert_eq!(finite_or_none(f64::NEG_INFINITY), None);
+    }
+
+    #[test]
+    fn parse_bool_loose_and_finite_pin_copies() {
+        for s in ["true", "yes", "on", "1", " TRUE ", "Yes", "ON"] {
+            assert_eq!(parse_bool_loose(s), Some(true), "{s:?}");
+        }
+        for s in ["false", "no", "off", "0", " FALSE ", "No", "OFF"] {
+            assert_eq!(parse_bool_loose(s), Some(false), "{s:?}");
+        }
+        for s in ["", "2", "y", "enabled", "true false"] {
+            assert_eq!(parse_bool_loose(s), None, "{s:?}");
+        }
+        assert!(finite(0.0));
+        assert!(finite(-0.0));
+        assert!(finite(f64::MAX));
+        assert!(!finite(f64::NAN));
+        assert!(!finite(f64::INFINITY));
+        assert!(!finite(f64::NEG_INFINITY));
     }
 
     #[test]
