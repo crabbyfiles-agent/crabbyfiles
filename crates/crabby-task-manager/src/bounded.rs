@@ -657,14 +657,20 @@ fn normalize_once(key: &str) -> String {
 /// (`pass%2577ord`), nine-layer percent, double-escaped and
 /// entity-of-percent spellings are the same key as the
 /// plain one, generatively rather than by enumerating each
-/// layer count. The pass bound is derived from the input
-/// length (every changing pass either shrinks the name or
-/// folds a character toward ASCII, and a layer of encoding
-/// costs at least one input character), so however deep
-/// the layering, decoding reaches the stable spelling
-/// instead of stopping at a fixed depth with the secret
-/// still encoded. Callers cap the input first (a cmdline
-/// token, a bounded name candidate), which caps this work.
+/// layer count. The rescan work is charged against a
+/// linear budget (a constant multiple of the input
+/// length): a nested-layer flood (`&amp;amp;amp;…#61;`,
+/// nested percent) peels one layer per pass over a
+/// token-length string, which is quadratic in the token
+/// if every layer is rescanned, so past the budget
+/// decoding stops with decodable residue still standing
+/// and every caller fails closed on that residue (see
+/// [`has_decode_residue`]) instead of judging a spelling
+/// a downstream decoder would read differently. Ordinary
+/// layering (a handful of layers, however many
+/// independent escapes) converges well inside the budget.
+/// Callers cap the input first (a cmdline token, a
+/// bounded name candidate).
 pub(crate) fn normalize_key(key: &str) -> String {
     // Already-stable spelling (plain ASCII, no uppercase
     // to fold, no escape/entity/percent/plus syntax):
@@ -678,24 +684,37 @@ pub(crate) fn normalize_key(key: &str) -> String {
         return key.to_string();
     }
     let mut current = key.to_string();
-    for _ in 0..key.len().saturating_add(16) {
+    // Linear work budget: each pass rescans the whole
+    // current spelling, so charging every pass's length
+    // against a constant multiple of the input length caps
+    // total decoding work at O(input), however deep the
+    // nesting. Past the budget the partially decoded
+    // spelling keeps its decodable residue, which callers
+    // fail closed on.
+    let budget = key.len().saturating_mul(32).saturating_add(8192);
+    let mut spent = 0usize;
+    loop {
         let next = normalize_once(&current);
         if next == current {
             break;
         }
+        spent = spent.saturating_add(current.len());
         current = next;
+        if spent > budget {
+            break;
+        }
     }
     current
 }
 
 /// Does a *normalised* name still carry a decodable escape
 /// (`%XX`, `\xXX`, `\u…`, `&#…;`, `&name;`)? After
-/// [`normalize_key`] reaches its stable spelling that can
-/// only mean the decoding did not converge — an exotic
-/// layering past the pass bound, or a cycle — and the name
-/// must fail closed rather than be judged on a spelling
-/// that is not the one a decoder downstream would read.
-fn has_decode_residue(normalized: &str) -> bool {
+/// [`normalize_key`] that can only mean the decoding did
+/// not converge inside its linear work budget — nested
+/// layers past the budget, or a cycle — and the name must
+/// fail closed rather than be judged on a spelling that
+/// is not the one a decoder downstream would read.
+pub(crate) fn has_decode_residue(normalized: &str) -> bool {
     let chars: Vec<char> = normalized.chars().collect();
     chars.iter().enumerate().any(|(i, &c)| match c {
         '%' => {
@@ -704,9 +723,16 @@ fn has_decode_residue(normalized: &str) -> bool {
                 && chars[i + 2].is_ascii_hexdigit()
         }
         '\\' => {
-            i + 2 < chars.len()
-                && matches!(chars[i + 1], 'x' | 'u' | 'U')
-                && (chars[i + 2].is_ascii_hexdigit() || chars[i + 2] == '{')
+            i + 1 < chars.len()
+                && ((matches!(chars[i + 1], 'x' | 'u' | 'U')
+                    && i + 2 < chars.len()
+                    && (chars[i + 2].is_ascii_hexdigit() || chars[i + 2] == '{'))
+                    // An escaped punctuation still standing
+                    // is a layer the budget stopped before
+                    // peeling; a stable spelling never
+                    // carries one, because the decoder
+                    // resolves it in one pass.
+                    || !chars[i + 1].is_ascii_alphanumeric())
         }
         // A numeric entity, or a named one this decoder
         // knows, still standing after normalisation. An
@@ -716,14 +742,119 @@ fn has_decode_residue(normalized: &str) -> bool {
             let rest: String = chars[i + 1..].iter().take(12).collect();
             rest.starts_with('#')
                 || [
-                    "amp;", "lt;", "gt;", "quot;", "apos;", "equals;", "colon;", "semi;", "tab;",
-                    "newline;",
+                    "amp;", "lt;", "gt;", "quot;", "apos;", "equals;", "colon;", "semi;", "sol;",
+                    "bsol;", "percnt;", "plus;", "quest;", "num;", "dollar;", "ast;", "commat;",
+                    "lsqb;", "rsqb;", "lcub;", "rcub;", "verbar;", "tab;", "newline;",
                 ]
                 .iter()
                 .any(|name| rest.to_ascii_lowercase().starts_with(name))
         }
         _ => false,
     })
+}
+
+/// Value-naming tails for a short ambiguous marker
+/// (`passcode`, `pincode`, `otpcode`): see [`key_is_secret`].
+const VALUE_TAILS: &[&str] = &[
+    "id",
+    "code",
+    "key",
+    "value",
+    "hash",
+    "data",
+    "string",
+    "text",
+    "phrase",
+    "word",
+    "pass",
+    "pin",
+    "otp",
+    "totp",
+    "pwd",
+    "password",
+    "passwd",
+    "token",
+    "secret",
+    "auth",
+    "credential",
+    "session",
+    "cookie",
+    "fa",
+    "mfa",
+];
+
+/// Unknown-script letters in a segment, judged as
+/// wildcards: a non-ASCII letter the fold does not cover
+/// may stand for any one letter of the pattern, or for no
+/// letter at all (an inserted unknown), however many
+/// unknown letters the segment carries. Known letters
+/// must match the pattern exactly and in order. This is
+/// the generative form of the one-unknown-letter edit
+/// shape: `pass\u{1bca}\u{1bca}word`, `\u{1bca}\u{1bca}ssword`
+/// and `token\u{1bca}ize` are the marker/derivation their
+/// known letters spell once the unknowns are set aside or
+/// read as the letters they replace, while a wholly ASCII
+/// lookalike (`author`, `tokenizer`) has no wildcard and
+/// is untouched. Returns the end positions in `core`
+/// where a prefix of `core` matches `pattern` whole.
+fn wildcard_prefix_ends(core: &[char], pattern: &str) -> Vec<usize> {
+    let pattern: Vec<char> = pattern.chars().collect();
+    // dp[j] = pattern[..j] matches the core prefix consumed
+    // so far. One row, updated per core character; the
+    // unknown-skip transition keeps the same row.
+    let mut dp = vec![false; pattern.len() + 1];
+    dp[0] = true;
+    let mut ends = Vec::new();
+    if dp[pattern.len()] {
+        ends.push(0);
+    }
+    let mut next = vec![false; pattern.len() + 1];
+    for (i, &c) in core.iter().enumerate() {
+        next.iter_mut().for_each(|slot| *slot = false);
+        for j in 0..=pattern.len() {
+            if !dp[j] {
+                continue;
+            }
+            if !c.is_ascii() {
+                // Inserted unknown: matches no pattern letter.
+                next[j] = true;
+                // Substituted unknown: matches any one letter.
+                if j < pattern.len() {
+                    next[j + 1] = true;
+                }
+            } else if j < pattern.len() && c == pattern[j] {
+                next[j + 1] = true;
+            }
+        }
+        std::mem::swap(&mut dp, &mut next);
+        if dp[pattern.len()] {
+            ends.push(i + 1);
+        }
+        if dp.iter().all(|slot| !slot) {
+            break;
+        }
+    }
+    ends
+}
+
+/// Does `core` match `pattern` whole under the
+/// unknown-letter wildcard judgement above?
+fn wildcard_match(core: &[char], pattern: &str) -> bool {
+    wildcard_prefix_ends(core, pattern)
+        .last()
+        .is_some_and(|&end| end == core.len())
+}
+
+/// Start positions in `core` where the suffix from there
+/// matches `pattern` whole, under the same judgement
+/// (the prefix computation on the reversed segment).
+fn wildcard_suffix_starts(core: &[char], pattern: &str) -> Vec<usize> {
+    let reversed: Vec<char> = core.iter().rev().copied().collect();
+    let pattern_rev: String = pattern.chars().rev().collect();
+    wildcard_prefix_ends(&reversed, &pattern_rev)
+        .into_iter()
+        .map(|end| core.len() - end)
+        .collect()
 }
 
 fn key_is_secret(key: &str) -> bool {
@@ -828,44 +959,173 @@ fn key_is_secret(key: &str) -> bool {
     }) {
         return true;
     }
-    // One unknown letter in a marker spelling: a segment
-    // that differs from a marker in exactly one
-    // non-ASCII letter (`\u{2c88}assword`, a Coptic letter
-    // in the `p` position), or carries exactly one extra
-    // non-ASCII letter inside it (`pass\u{1bca}word`), is
-    // that marker in a script the fold does not cover.
-    // Judged by edit shape against every marker, not by
-    // listing the scripts probed so far; a wholly ASCII
-    // lookalike (`author`, `tokenizer`) is untouched.
-    if cores.iter().any(|core| {
-        let core_chars: Vec<char> = core.chars().collect();
-        if !core_chars.iter().any(|c| !c.is_ascii()) {
-            return false;
+    // Unknown-script material in a segment, however many
+    // unknown letters it carries: the segment is judged on
+    // the name its known letters spell once the unknowns
+    // are set aside (the ASCII skeleton, judged by this
+    // same grammar, so `token\u{1bca}ize` is the derivation
+    // `tokenize` and `auth\u{1bca}or`/`token\u{1bca}izer` keep
+    // standing as the benign derivations they spell), and
+    // on the wildcard reading where each unknown may
+    // replace one letter of a marker or be inserted
+    // (`pass\u{1bca}\u{1bca}word`, `\u{1bca}\u{1bca}ssword`,
+    // `secre\u{1bca}ary`, `recovery-k\u{1bca}y`). Judged by
+    // category against every marker and the benign
+    // derivations, not by listing the scripts probed so
+    // far; a wholly ASCII lookalike is untouched, and a
+    // benign non-ASCII name whose known letters spell no
+    // marker (`café` folded, `piñata` folded) stands.
+    if key.chars().any(|c| !c.is_ascii()) {
+        const BENIGN_DERIVATIONS: &[&str] = &[
+            "author",
+            "authorship",
+            "authority",
+            "authentic",
+            "authenticity",
+            "tokenizer",
+            "tokeniser",
+            "compass",
+            "bypass",
+            "passenger",
+            "pinterest",
+            "sortkey",
+            "turnkey",
+            "keyboard",
+            "keyvalue",
+            "keyname",
+            "keytype",
+            "monkey",
+            "donkey",
+            "hotkey",
+        ];
+        // Skeleton judgement, with a segment that spells a
+        // benign derivation under the wildcard reading
+        // (`tokeniz\u{1bca}r` is `tokenizer`, whose skeleton
+        // `tokenizr` would mask as a derivation) read as
+        // that benign word, so the benign reading is not
+        // lost by setting the unknowns aside.
+        let skeleton: String = cores
+            .iter()
+            .map(|core| {
+                let core_chars: Vec<char> = core.chars().collect();
+                if core_chars.iter().any(|c| !c.is_ascii()) {
+                    if let Some(word) = BENIGN_DERIVATIONS
+                        .iter()
+                        .find(|word| wildcard_match(&core_chars, word))
+                    {
+                        return (*word).to_string();
+                    }
+                }
+                core.chars().filter(|c| c.is_ascii()).collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("-");
+        if skeleton.chars().any(|c| c.is_ascii_alphabetic()) && key_is_secret(&skeleton) {
+            return true;
         }
-        SECRET_KEY_MARKERS.iter().any(|marker| {
-            let marker_chars: Vec<char> =
-                marker.chars().filter(|c| *c != '-' && *c != '_').collect();
-            if core_chars.len() == marker_chars.len() {
-                let diffs: Vec<usize> = (0..core_chars.len())
-                    .filter(|&i| core_chars[i] != marker_chars[i])
-                    .collect();
-                diffs.len() == 1 && !core_chars[diffs[0]].is_ascii()
-            } else if core_chars.len() == marker_chars.len() + 1 {
-                (0..core_chars.len()).any(|skip| {
-                    !core_chars[skip].is_ascii()
-                        && core_chars
-                            .iter()
-                            .enumerate()
-                            .filter(|(i, _)| *i != skip)
-                            .map(|(_, c)| *c)
-                            .eq(marker_chars.iter().copied())
-                })
-            } else {
-                false
+        // A qualified `key` spelled with unknowns
+        // (`api-\u{1bca}\u{1bca}ey`, `recovery-k\u{1bca}y`) is the
+        // qualified key it spells, unless the whole name is
+        // a benign key name under the same reading
+        // (`sort-k\u{1bca}y`, `k\u{1bca}y-board`).
+        let benign_wildcard_key = [["sort", "key"], ["key", "sort"], ["key", "board"]]
+            .iter()
+            .any(|pattern| {
+                cores.len() == pattern.len()
+                    && cores
+                        .iter()
+                        .zip(pattern.iter())
+                        .all(|(core, word)| wildcard_match(&core.chars().collect::<Vec<_>>(), word))
+            });
+        if !benign_wildcard_key
+            && cores.len() >= 2
+            && cores
+                .iter()
+                .any(|core| wildcard_match(&core.chars().collect::<Vec<_>>(), "key"))
+        {
+            return true;
+        }
+        // Factor names with an unknown letter (`2f\u{1bca}`).
+        if segments.iter().any(|(raw, _core)| {
+            let raw_chars: Vec<char> = raw.chars().collect();
+            raw_chars.iter().any(|c| !c.is_ascii()) && wildcard_match(&raw_chars, "2fa")
+        }) {
+            return true;
+        }
+        if cores.iter().any(|core| {
+            let core_chars: Vec<char> = core.chars().collect();
+            if !core_chars.iter().any(|c| !c.is_ascii()) {
+                return false;
             }
-        })
-    }) {
-        return true;
+            if BENIGN_DERIVATIONS
+                .iter()
+                .any(|word| wildcard_match(&core_chars, word))
+            {
+                return false;
+            }
+            // A glued qualified key with unknowns in the
+            // `key` spelling or the qualifier.
+            if wildcard_suffix_starts(&core_chars, "key")
+                .iter()
+                .any(|&start| start >= 4)
+            {
+                return true;
+            }
+            if wildcard_prefix_ends(&core_chars, "key")
+                .iter()
+                .any(|&end| core_chars.len() - end >= 3)
+            {
+                return true;
+            }
+            SECRET_KEY_MARKERS.iter().any(|marker| {
+                let marker: String = marker.chars().filter(|c| *c != '-' && *c != '_').collect();
+                if wildcard_match(&core_chars, &marker) {
+                    return true;
+                }
+                // A marker as a glued suffix with unknowns
+                // inside it (`clientsecr\u{1bca}t`); suffix
+                // `pass` stays excluded for `compass`.
+                if marker != "pass"
+                    && wildcard_suffix_starts(&core_chars, &marker)
+                        .iter()
+                        .any(|&start| start > 0)
+                {
+                    return true;
+                }
+                // A marker as a prefix with a derivation
+                // tail, unknowns in either part
+                // (`passw\u{1bca}\u{1bca}rdhash`,
+                // `secre\u{1bca}ary`, `p\u{1bca}sscode`). The
+                // `auth`/`token` derivations are judged on
+                // the skeleton above, where the writer and
+                // instrument forms keep standing.
+                wildcard_prefix_ends(&core_chars, &marker)
+                    .iter()
+                    .any(|&end| {
+                        if end >= core_chars.len() {
+                            return false;
+                        }
+                        match marker.as_str() {
+                            "auth" | "token" => false,
+                            "pass" | "pin" | "otp" | "totp" | "pwd" => {
+                                let tail = &core_chars[end..];
+                                let tail_skeleton: String =
+                                    tail.iter().filter(|c| c.is_ascii()).collect();
+                                let singular = tail_skeleton
+                                    .strip_suffix("es")
+                                    .or_else(|| tail_skeleton.strip_suffix('s'))
+                                    .unwrap_or(&tail_skeleton);
+                                VALUE_TAILS.contains(&tail_skeleton.as_str())
+                                    || VALUE_TAILS.contains(&singular)
+                                    || VALUE_TAILS.iter().any(|word| wildcard_match(tail, word))
+                            }
+                            _ => true,
+                        }
+                    })
+            })
+        }) {
+            return true;
+        }
     }
     // A numbered bare key (`key2`, `2key`) names a specific
     // key instance, unlike a bare `--key` lookup/layout
@@ -933,33 +1193,6 @@ fn key_is_secret(key: &str) -> bool {
     //   benign glued neighbours (`sortkey`, `keyboard`,
     //   `keyvalue`, `monkey`/`donkey`/`hotkey` by the
     //   qualifier-length floor) standing.
-    const VALUE_TAILS: &[&str] = &[
-        "id",
-        "code",
-        "key",
-        "value",
-        "hash",
-        "data",
-        "string",
-        "text",
-        "phrase",
-        "word",
-        "pass",
-        "pin",
-        "otp",
-        "totp",
-        "pwd",
-        "password",
-        "passwd",
-        "token",
-        "secret",
-        "auth",
-        "credential",
-        "session",
-        "cookie",
-        "fa",
-        "mfa",
-    ];
     cores.iter().any(|segment| {
         let segment = *segment;
         if segment.len() > 3
@@ -1200,12 +1433,15 @@ fn is_separator_char(c: char) -> bool {
 /// around it is trimmed (`--password`, `?token`,
 /// `{"password"`), the name itself is alphanumeric
 /// segments joined by `-`/`_`/`.`/space/tab (an encoded
-/// space inside a key, `api key`, `pass\tword`) or one
-/// unknown-script letter, and only its last 128 bytes are
-/// ever judged — a secret name is short, a qualified
-/// `<word>-key` keeps its `-key` in the suffix, and
-/// judging a growing prefix at every separator of a
-/// hostile token (`&#61;` repeated) would be quadratic.
+/// space inside a key, `api key`, `pass\tword`) or
+/// unknown-script letters, and only its last 128 bytes
+/// are judged here — judging a growing prefix at every
+/// separator of a hostile token (`&#61;` repeated) would
+/// be quadratic. A candidate longer than the bound is
+/// judged on its name-bearing segments by
+/// [`LongCandidateIndex`], so padding a secret name past
+/// the bound (`password-` + 200 letters + `/value`) does
+/// not expire the judgement.
 /// A candidate carrying path/URL/assignment structure
 /// (`https://host/password`, `a=password`) is not a key
 /// name and is rejected here, so ordinary path/URL prose
@@ -1243,6 +1479,170 @@ fn candidate_key(raw: &str) -> Option<&str> {
     form_ok.then_some(bounded)
 }
 
+/// Segment index over one normalised token, for judging
+/// candidates longer than [`candidate_key`]'s bound on
+/// their name-bearing part instead of letting the bound
+/// expire the judgement: a secret name padded past 128
+/// bytes (`password-` + 200 letters, `password-a-a-a…`,
+/// padding on both sides of the marker segment) still
+/// masks, and a benign long name (`author-` + 200
+/// letters, a long single segment, `sort---…---key`)
+/// still stands. Built once per token in linear time:
+/// every name segment is judged once, and a candidate
+/// query is two binary searches plus prefix-count checks
+/// that the candidate range is name-shaped (segments
+/// joined by `-`/`_`/`.`/space/tab, flag/query/JSON
+/// punctuation around it), so a candidate carrying
+/// path/URL/assignment structure (`https://host/password`,
+/// `a=password`) is rejected and path/URL prose stands,
+/// exactly as the bounded candidate rejects it.
+struct LongCandidateIndex {
+    /// Name segments as `(start, end)` byte ranges.
+    segments: Vec<(usize, usize)>,
+    /// Digit-free singular core of each segment.
+    cores: Vec<String>,
+    /// Prefix counts of secret segments / `key` segments.
+    secret_prefix: Vec<usize>,
+    key_prefix: Vec<usize>,
+    /// Per-byte prefix counts of characters that are not
+    /// name characters/joiners, not leading trim
+    /// punctuation, and not trailing quote/joiner
+    /// punctuation.
+    bad_name_prefix: Vec<usize>,
+    non_trim_prefix: Vec<usize>,
+    non_quote_prefix: Vec<usize>,
+}
+
+impl LongCandidateIndex {
+    fn build(normalized: &str) -> Self {
+        let mut segments: Vec<(usize, usize)> = Vec::new();
+        let mut segment_start: Option<usize> = None;
+        let mut bad_name = vec![false; normalized.len()];
+        let mut non_trim = vec![false; normalized.len()];
+        let mut non_quote = vec![false; normalized.len()];
+        for (at, c) in normalized.char_indices() {
+            let segment_char = c.is_ascii_alphanumeric() || (!c.is_ascii() && c.is_alphabetic());
+            if segment_char {
+                if segment_start.is_none() {
+                    segment_start = Some(at);
+                }
+            } else if let Some(start) = segment_start.take() {
+                segments.push((start, at));
+            }
+            bad_name[at] = !(segment_char || matches!(c, '-' | '_' | '.' | ' ' | '\t'));
+            non_trim[at] = !matches!(
+                c,
+                '-' | '"'
+                    | '\''
+                    | '{'
+                    | '['
+                    | '('
+                    | '?'
+                    | '#'
+                    | ';'
+                    | '&'
+                    | ','
+                    | '<'
+                    | '.'
+                    | '_'
+                    | ' '
+                    | '\t'
+            );
+            non_quote[at] = !matches!(
+                c,
+                '"' | '\'' | '}' | ']' | ')' | '-' | '_' | '.' | ' ' | '\t'
+            );
+        }
+        if let Some(start) = segment_start {
+            segments.push((start, normalized.len()));
+        }
+        let prefix = |flags: &[bool]| -> Vec<usize> {
+            let mut out = Vec::with_capacity(flags.len() + 1);
+            out.push(0);
+            for flag in flags {
+                out.push(out.last().copied().unwrap_or(0) + usize::from(*flag));
+            }
+            out
+        };
+        let mut cores = Vec::with_capacity(segments.len());
+        let mut secret_prefix = vec![0usize];
+        let mut key_prefix = vec![0usize];
+        for &(start, end) in &segments {
+            let segment = &normalized[start..end];
+            let mut core: String = segment.chars().filter(|c| !c.is_ascii_digit()).collect();
+            if core.len() > 3 && core.ends_with('s') && !core.ends_with("ss") {
+                core.truncate(core.len() - 1);
+            }
+            let is_key = core == "key" || wildcard_match(&core.chars().collect::<Vec<_>>(), "key");
+            secret_prefix.push(
+                secret_prefix.last().copied().unwrap_or(0) + usize::from(key_is_secret(segment)),
+            );
+            key_prefix.push(key_prefix.last().copied().unwrap_or(0) + usize::from(is_key));
+            cores.push(core);
+        }
+        Self {
+            segments,
+            cores,
+            secret_prefix,
+            key_prefix,
+            bad_name_prefix: prefix(&bad_name),
+            non_trim_prefix: prefix(&non_trim),
+            non_quote_prefix: prefix(&non_quote),
+        }
+    }
+
+    /// Judge the candidate range `start..end` of
+    /// `normalized` if it is longer than the bounded
+    /// candidate and name-shaped: `Some(key)` when a
+    /// secret segment stands anywhere in it, or a `key`
+    /// segment qualified by another segment (unless the
+    /// whole name is a benign key name), else `None`.
+    fn query<'a>(&self, normalized: &'a str, start: usize, end: usize) -> Option<&'a str> {
+        if end - start <= 128 {
+            return None;
+        }
+        let first = self.segments.partition_point(|seg| seg.0 < start);
+        let last = self.segments.partition_point(|seg| seg.1 <= end);
+        if first >= last {
+            return None;
+        }
+        let (first_start, _) = self.segments[first];
+        let (_, last_end) = self.segments[last - 1];
+        if last_end - first_start <= 128
+            || self.bad_name_prefix[last_end] - self.bad_name_prefix[first_start] > 0
+            || self.non_trim_prefix[first_start] - self.non_trim_prefix[start] > 0
+            || self.non_quote_prefix[end] - self.non_quote_prefix[last_end] > 0
+        {
+            return None;
+        }
+        if self.secret_prefix[last] - self.secret_prefix[first] > 0 {
+            // First secret segment in the range, by binary
+            // search on the prefix counts.
+            let base = self.secret_prefix[first];
+            let idx = self.secret_prefix.partition_point(|&count| count <= base) - 1;
+            let (seg_start, seg_end) = self.segments[idx];
+            return Some(&normalized[seg_start..seg_end]);
+        }
+        if self.key_prefix[last] - self.key_prefix[first] > 0 && last - first >= 2 {
+            let benign = last - first == 2
+                && [["sort", "key"], ["key", "sort"], ["key", "board"]]
+                    .iter()
+                    .any(|pattern| {
+                        pattern.iter().enumerate().all(|(offset, word)| {
+                            wildcard_match(
+                                &self.cores[first + offset].chars().collect::<Vec<_>>(),
+                                word,
+                            )
+                        })
+                    });
+            if !benign {
+                return Some("key");
+            }
+        }
+        None
+    }
+}
+
 /// A secret-named key followed by a separator inside one
 /// token, with the value glued after it: an assignment
 /// whose separator or key spelling is encoded
@@ -1278,17 +1678,28 @@ fn candidate_key(raw: &str) -> Option<&str> {
 ///
 /// Work is linear in the token: one scan collects the
 /// separator positions with the last field/assignment
-/// introducer before each, and every candidate judged is
-/// bounded by [`candidate_key`], so a token of repeated
-/// entities (`&#61;` × 800) decodes and judges in one
-/// pass instead of rescanning a growing prefix at every
-/// separator.
+/// introducer before each, every candidate judged is
+/// bounded by [`candidate_key`] or answered from the
+/// [`LongCandidateIndex`] segment index, and decoding
+/// itself is charged against a linear budget, so a token
+/// of repeated entities (`&#61;` × 800) or nested layers
+/// decodes and judges in one pass instead of rescanning
+/// a growing prefix at every separator or layer.
 fn separator_mask(token: &str) -> Option<(String, bool, bool)> {
     let normalized = normalize_key(token);
     separator_mask_normalized(token, &normalized)
 }
 
 fn separator_mask_normalized(token: &str, normalized: &str) -> Option<(String, bool, bool)> {
+    // Decoding stopped at the linear work budget with
+    // layers still nested (`&amp;amp;amp;…#61;`, nested
+    // percent): the spelling in front of us is not the one
+    // a downstream decoder reads, so the token fails
+    // closed whole, and the following token masks too in
+    // case this token was a bare key whose value follows.
+    if has_decode_residue(normalized) {
+        return Some(("\u{2022}\u{2022}\u{2022}".to_string(), true, false));
+    }
     // An introduced separator, by class: an entity spelling
     // (`password&#61;hunter`, `password&amp;hunter`) trades
     // its literal `&…;` syntax for the separator it encodes,
@@ -1353,6 +1764,10 @@ fn separator_mask_normalized(token: &str, normalized: &str) -> Option<(String, b
             _ => {}
         }
     }
+    // Segment index for candidates past the bounded
+    // candidate's 128 bytes, built once for a long token
+    // so each separator query stays logarithmic.
+    let long_index = (normalized.len() > 128).then(|| LongCandidateIndex::build(normalized));
     // Assignment separators first, so a key with an
     // encoded field separator inside it
     // (`pass&Tab;word=hunter`) is judged whole at its
@@ -1396,35 +1811,101 @@ fn separator_mask_normalized(token: &str, normalized: &str) -> Option<(String, b
             // before an auth scheme word
             // (`Authorization:Bearer …`), and a single
             // leading path separator (`/password=…`).
-            let mut candidates: Vec<(&str, bool)> = vec![(prefix, false)];
+            let mut candidates: Vec<(usize, usize, bool)> = vec![(0, sep_info.at, false)];
             if let Some((field_at, field_sep)) = sep_info.last_field {
                 candidates.push((
-                    &prefix[field_at + field_sep.len_utf8()..],
+                    field_at + field_sep.len_utf8(),
+                    sep_info.at,
                     matches!(field_sep, '?' | '#'),
                 ));
             }
             if matches!(sep, ':' | ' ' | '\t') {
                 if let Some(equals_at) = sep_info.last_equals {
-                    candidates.push((&prefix[equals_at + 1..], false));
+                    candidates.push((equals_at + 1, sep_info.at, false));
                 }
             }
             if matches!(sep, ' ' | '\t') {
                 if let Some(colon_at) = sep_info.last_colon {
                     if is_auth_scheme(&prefix[colon_at + 1..]) {
-                        candidates.push((&prefix[..colon_at], false));
+                        candidates.push((0, colon_at, false));
                     }
                 }
             }
             if assignment && (prefix.starts_with('/') || prefix.starts_with('\\')) {
-                candidates.push((&prefix[1..], false));
+                candidates.push((1, sep_info.at, false));
             }
-            let Some((key, query_context)) = candidates.into_iter().find_map(|(raw, query)| {
-                candidate_key(raw)
-                    .filter(|key| key_is_secret(key))
-                    .map(|key| (key, query))
-            }) else {
+            let Some((key, query_context)) =
+                candidates.into_iter().find_map(|(start, end, query)| {
+                    candidate_key(&normalized[start..end])
+                        .filter(|key| key_is_secret(key))
+                        .or_else(|| {
+                            long_index
+                                .as_ref()
+                                .and_then(|index| index.query(normalized, start, end))
+                        })
+                        .map(|key| (key, query))
+                })
+            else {
                 continue;
             };
+            // An unknown-script letter is a name letter,
+            // not only a separator: in `pass\u{1bca}word
+            // hunter` it sits inside the key spelling, and
+            // masking only the part after it would leak the
+            // value that follows the whole key. Judge the
+            // joined name: a benign joined derivation
+            // (`token\u{1bca}izer`, `auth\u{1bca}or`) does not
+            // fire here at all, and a secret joined name
+            // masks both the in-token tail and the next
+            // token, since either may be the value.
+            // Spacing modifier letters (the modifier-letter
+            // colon class) are separator-shaped, not name
+            // letters, and keep the generic-separator
+            // judgement below.
+            let modifier_separator = matches!(
+                sep as u32,
+                0x02B0..=0x02FF
+                    | 0x1D2B
+                    | 0x1D78
+                    | 0x2071
+                    | 0x207F
+                    | 0x2090..=0x209C
+                    | 0x2C7C..=0x2C7D
+                    | 0xA69C..=0xA69D
+                    | 0xA700..=0xA71F
+                    | 0xA770
+                    | 0xA7F8..=0xA7F9
+            );
+            if !sep.is_ascii() && sep.is_alphabetic() && !modifier_separator {
+                let run_len = value
+                    .char_indices()
+                    .find(|(_, c)| {
+                        !(c.is_ascii_alphanumeric()
+                            || matches!(c, '-' | '_' | '.')
+                            || (!c.is_ascii() && c.is_alphabetic()))
+                    })
+                    .map(|(at, _)| at)
+                    .unwrap_or(value.len());
+                if run_len > 0 {
+                    // The joined name is an assignment key
+                    // (`auth\u{1bca}or=ada`,
+                    // `pass\u{1bca}word=hunter`): the
+                    // assignment grammar judges it whole,
+                    // benign or secret, not this separator.
+                    if value[run_len..].starts_with(['=', ':']) {
+                        continue;
+                    }
+                    let joined = format!("{key}{sep}{}", &value[..run_len]);
+                    if !key_is_secret(&joined) {
+                        continue;
+                    }
+                    return Some((
+                        format!("{prefix}{sep}\u{2022}\u{2022}\u{2022}"),
+                        true,
+                        false,
+                    ));
+                }
+            }
             let is_cookie = key
                 .trim_matches(|c: char| !c.is_ascii_alphanumeric())
                 .eq_ignore_ascii_case("cookie");
@@ -3253,6 +3734,83 @@ mod tests {
         let out = redact_cmdline(&flood);
         assert!(!out.contains("hunter2"), "percent flood -> {out:.80}");
         assert!(out.contains("run"), "percent flood -> {out:.80}");
+        // Fourth-round must-fixes. (1) Unknown-script
+        // material is judged however many unknown letters
+        // the segment carries, in markers, derivations and
+        // qualified keys, with the benign derivations and
+        // benign non-ASCII names standing.
+        for cmd in [
+            "app pass\u{1bca}\u{1bca}word=hunter2 run",
+            "app \u{1bca}\u{1bca}ssword=hunter2 run",
+            "app token\u{1bca}ize=hunter2 run",
+            "app tok\u{1bca}\u{1bca}en=hunter2 secre\u{1bca}ary=hunter2 run",
+            "app api-\u{1bca}\u{1bca}ey=hunter2 recovery-k\u{1bca}y=hunter2 run",
+            "app passw\u{1bca}\u{1bca}rdhash=hunter2 p\u{1bca}sscode=hunter2 run",
+            "app clientsecr\u{1bca}t=hunter2 2f\u{1bca}=hunter2 run",
+            "app --pass\u{1bca}\u{1bca}word hunter2 run",
+        ] {
+            let out = redact_cmdline(cmd);
+            assert!(!out.contains("hunter2"), "{cmd:?} -> {out}");
+            assert!(out.contains("run"), "{cmd:?} -> {out}");
+        }
+        for cmd in [
+            "app author=ada tokenizer=bert run",
+            "app auth\u{1bca}or=ada token\u{1bca}izer=bert tokeniz\u{1bca}r=bert run",
+            "app sort-k\u{1bca}y=name k\u{1bca}y-board=us run",
+            "app café=ada naïve=ada résumé=ada piñata=ada run",
+        ] {
+            assert_eq!(redact_cmdline(cmd), cmd, "{cmd:?}");
+        }
+        // (2) The separator candidate bound does not expire
+        // judgement: a secret name padded past 128 bytes
+        // before a generic separator masks on its
+        // name-bearing segments, wherever the padding sits,
+        // with benign long names and path/URL prose
+        // standing.
+        let pad = "a".repeat(200);
+        for cmd in [
+            format!("app password-{pad}/hunter2 run"),
+            format!("app password{}/hunter2 run", "-a".repeat(100)),
+            format!("app {pad}-password-{pad}/hunter2 run"),
+            format!("app key-{pad}/hunter2 run"),
+            format!("app {pad}-key/hunter2 run"),
+            format!("app Server=db;Password-{pad}/hunter2 run"),
+        ] {
+            let out = redact_cmdline(&cmd);
+            assert!(!out.contains("hunter2"), "{cmd:.60} -> {out:.80}");
+            assert!(out.contains("run"), "{cmd:.60} -> {out:.80}");
+        }
+        for cmd in [
+            format!("app author-{pad}/ada run"),
+            format!("app tokenizer-{pad}/bert run"),
+            format!("app {}/ada run", "a".repeat(300)),
+            format!("app sort{}key/name run", "-".repeat(200)),
+            "app /usr/bin/password-tool https://host/password/page run".to_string(),
+        ] {
+            assert_eq!(redact_cmdline(&cmd), cmd, "{cmd:.60}");
+        }
+        // (3) Nested decoding layers are charged against a
+        // linear budget and fail closed past it: a
+        // nested-entity and a nested-percent flood at the
+        // cmdline cap mask whole (and the following token,
+        // in case the flood was a bare key), a secret after
+        // the flood still masks, and the non-nested
+        // repeated-entity flood and ordinary encodings
+        // above keep standing.
+        let nested_entity = format!("&{}#61;", "amp;".repeat(700));
+        let out = redact_cmdline(&format!("app {nested_entity} password=hunter2 run"));
+        assert!(!out.contains("hunter2"), "nested entity -> {out:.80}");
+        assert!(out.contains("run"), "nested entity -> {out:.80}");
+        let nested_percent = format!("%{}3D", "25".repeat(700));
+        let out = redact_cmdline(&format!("app {nested_percent} password=hunter2 run"));
+        assert!(!out.contains("hunter2"), "nested percent -> {out:.80}");
+        assert!(out.contains("run"), "nested percent -> {out:.80}");
+        let out = redact_cmdline(&format!("app password{nested_entity}hunter2 run"));
+        assert!(!out.contains("hunter2"), "nested secret -> {out:.80}");
+        assert_eq!(
+            redact_cmdline("app a%3Db author=ada run"),
+            "app a%3Db author=ada run"
+        );
     }
 
     #[cfg(unix)]

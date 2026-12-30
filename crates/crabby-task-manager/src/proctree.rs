@@ -176,27 +176,47 @@ pub fn protected_reason(row: &ProcRow, self_pid: u32) -> Option<&'static str> {
     // (`lsass` + invisible padding + `.exe`), trailing
     // separator/dot/space padding, and a long ADS stream
     // (`lsass.exe::$DATA…`) must still classify as
-    // protected. So two bounded candidates are collected
-    // without scanning the whole name:
+    // protected. So bounded candidates are collected
+    // without decode-scanning the whole name:
     // - from the tail, scanning backwards over
     //   significant characters (format/combining dropped,
     //   tag characters decoded) until `MAX_NAME_CHARS`
     //   are collected — where a critical basename at the
     //   end of any long path sits, however the path or
     //   the padding before it is spelled;
+    // - the basename itself, after the last path
+    //   separator in the padding-trimmed name — where a
+    //   critical stem sits when a long path before it, a
+    //   long ADS stream after it, and trailing padding
+    //   after that push it out of both end candidates;
     // - from the head, the first `2 * MAX_NAME_CHARS`
     //   significant characters — where an ADS stem sits
     //   when a long stream name pushes it out of the
     //   tail candidate.
-    // Each scan examines at most `MAX_EXAMINED_NAME_CHARS`
-    // characters (skipping insignificant padding is the
-    // only reason to examine more than the candidate
-    // holds), so per-row work is constant however long
-    // the hostile name is. Normalisation then runs on
-    // the bounded candidates, and the basename is taken
-    // again for encoded separators (`C:%5Clsass.exe`).
-    let tail = bounded_name_tail(&p.name);
-    if name_is_critical(&tail) {
+    // Pure trailing padding (separators, dots, spaces,
+    // format/combining characters) is skipped without
+    // counting against the examined/decode budget, so a
+    // long path plus `lsass.exe` plus 300k trailing dots
+    // still judges the basename and a benign
+    // `editor.exe` under the same padding still stands;
+    // padding past its own generous cap fails closed
+    // (protected) instead of expiring the judgement.
+    // Each candidate scan otherwise examines at most
+    // `MAX_EXAMINED_NAME_CHARS` characters, so per-row
+    // decode work is constant however long the hostile
+    // name is. Normalisation then runs on the bounded
+    // candidates, and the basename is taken again for
+    // encoded separators (`C:%5Clsass.exe`).
+    let (tail, tail_incomplete) = bounded_name_tail(&p.name);
+    if tail_incomplete || name_is_critical(&tail) {
+        return Some("critical system process");
+    }
+    let (basename, basename_incomplete) = bounded_name_basename(&p.name);
+    if basename_incomplete
+        || basename
+            .as_deref()
+            .is_some_and(|candidate| candidate != tail && name_is_critical(candidate))
+    {
         return Some("critical system process");
     }
     let head = bounded_name_head(&p.name);
@@ -214,10 +234,24 @@ pub fn protected_reason(row: &ProcRow, self_pid: u32) -> Option<&'static str> {
 /// as a short one.
 const MAX_EXAMINED_NAME_CHARS: usize = 262_144;
 
+/// Pure trailing padding skipped without counting against
+/// the examined/decode budget above: generous enough for
+/// the multi-megabyte padding spellings, capped so the
+/// skip itself is bounded per row. Past it the judgement
+/// fails closed (protected) rather than expiring.
+const MAX_TRAILING_PADDING_CHARS: usize = 2_097_152;
+
 /// Is this bounded candidate a critical process name?
 /// See [`protected_reason`].
 fn name_is_critical(candidate: &str) -> bool {
     let normalized = crate::bounded::normalize_key(candidate);
+    // Nested encoding past the linear decode budget: the
+    // spelling a downstream decoder reads is not the one
+    // in front of us, so classification fails closed
+    // (protected) instead of expiring.
+    if crate::bounded::has_decode_residue(&normalized) {
+        return true;
+    }
     let normalized = normalized.trim_end_matches(|c: char| {
         matches!(c, '/' | '\\' | '.' | ' ' | '\t') || crate::bounded::is_format_char(c)
     });
@@ -251,31 +285,120 @@ fn name_is_critical(candidate: &str) -> bool {
 /// significant characters of `name`, collected scanning
 /// backwards so the examined work is capped (see
 /// [`protected_reason`]). Trailing separators, dots,
-/// spaces and format characters are insignificant and
-/// skipped before collection starts; format/combining
-/// characters throughout are dropped and tag characters
-/// decoded, so a format-padded critical stem is
-/// collected whole.
-fn bounded_name_tail(name: &str) -> String {
+/// spaces and format/combining characters are pure
+/// padding: skipped without counting against the
+/// examined budget (up to
+/// `MAX_TRAILING_PADDING_CHARS`, past which the second
+/// return value reports the judgement incomplete and the
+/// caller fails closed), so trailing padding cannot
+/// spend the budget before the basename is reached.
+/// Format/combining characters throughout are dropped
+/// and tag characters decoded, so a format-padded
+/// critical stem is collected whole.
+fn bounded_name_tail(name: &str) -> (String, bool) {
     let mut collected: Vec<char> = Vec::new();
     let mut started = false;
-    for c in name.chars().rev().take(MAX_EXAMINED_NAME_CHARS) {
+    let mut examined = 0usize;
+    let mut padding = 0usize;
+    for c in name.chars().rev() {
+        if !started
+            && (crate::bounded::is_combining_mark(c)
+                || crate::bounded::decode_format_char(c)
+                    .is_none_or(|decoded| matches!(decoded, '/' | '\\' | '.' | ' ' | '\t')))
+        {
+            padding += 1;
+            if padding > MAX_TRAILING_PADDING_CHARS {
+                return (String::new(), true);
+            }
+            continue;
+        }
+        examined += 1;
+        if examined > MAX_EXAMINED_NAME_CHARS {
+            break;
+        }
         if crate::bounded::is_combining_mark(c) {
             continue;
         }
         let Some(decoded) = crate::bounded::decode_format_char(c) else {
             continue;
         };
-        if !started && matches!(decoded, '/' | '\\' | '.' | ' ' | '\t') {
-            continue;
-        }
         started = true;
         collected.push(decoded);
         if collected.len() >= crate::bounded::MAX_NAME_CHARS {
             break;
         }
     }
-    collected.iter().rev().collect()
+    (collected.iter().rev().collect(), false)
+}
+
+/// The basename candidate: the first `2 * MAX_NAME_CHARS`
+/// significant characters after the last path separator
+/// in the padding-trimmed name (see [`protected_reason`]).
+/// Trailing padding is skipped under the same padding
+/// cap as the tail candidate, with the same fail-closed
+/// incomplete report past it; leading format/combining
+/// padding inside the basename is likewise skipped
+/// without counting against the examined budget. A name
+/// with no separator is its own basename, judged from
+/// its head here and from its tail by the tail
+/// candidate, so a glued long prefix (`aaaa…lsass.exe`)
+/// still stands as the ordinary name it is.
+fn bounded_name_basename(name: &str) -> (Option<String>, bool) {
+    let mut padding = 0usize;
+    let mut trimmed_end = 0usize;
+    for (at, c) in name.char_indices().rev() {
+        if crate::bounded::is_combining_mark(c)
+            || crate::bounded::decode_format_char(c)
+                .is_none_or(|decoded| matches!(decoded, '/' | '\\' | '.' | ' ' | '\t'))
+        {
+            padding += 1;
+            if padding > MAX_TRAILING_PADDING_CHARS {
+                return (None, true);
+            }
+            continue;
+        }
+        trimmed_end = at + c.len_utf8();
+        break;
+    }
+    if trimmed_end == 0 {
+        return (None, false);
+    }
+    let trimmed = &name[..trimmed_end];
+    let basename = match trimmed.rfind(['\\', '/']) {
+        Some(at) => &trimmed[at + 1..],
+        None => trimmed,
+    };
+    let mut candidate = String::new();
+    let mut candidate_chars = 0usize;
+    let mut examined = 0usize;
+    let mut padding = 0usize;
+    for c in basename.chars() {
+        if candidate_chars == 0
+            && (crate::bounded::is_combining_mark(c)
+                || crate::bounded::decode_format_char(c).is_none())
+        {
+            padding += 1;
+            if padding > MAX_TRAILING_PADDING_CHARS {
+                return (None, true);
+            }
+            continue;
+        }
+        examined += 1;
+        if examined > MAX_EXAMINED_NAME_CHARS {
+            break;
+        }
+        if crate::bounded::is_combining_mark(c) {
+            continue;
+        }
+        if let Some(decoded) = crate::bounded::decode_format_char(c) {
+            candidate.push(decoded);
+            candidate_chars += 1;
+            if candidate_chars >= crate::bounded::MAX_NAME_CHARS * 2 {
+                break;
+            }
+        }
+    }
+    (Some(candidate), false)
 }
 
 /// The head candidate: the first `2 * MAX_NAME_CHARS`
@@ -966,6 +1089,44 @@ mod tests {
             assert!(
                 protected_reason(&row(4242, 1, &name), 999).is_none(),
                 "huge benign name must stand: {}…",
+                &name[..name.len().min(40)]
+            );
+        }
+        // Fourth-round must-fix (4): trailing padding past
+        // the examined cap does not expire the judgement.
+        // Pure padding is skipped without counting against
+        // the decode budget, so a long path plus a critical
+        // basename plus over-cap trailing padding still
+        // classifies protected (including a long ADS stream
+        // between basename and padding), and the benign
+        // huge names under the same padding stand.
+        for name in [
+            format!("C:\\{long_dir}\\lsass.exe{}", ".".repeat(300_000)),
+            format!("C:\\{long_dir}\\lsass.exe{}", ".".repeat(1_000_000)),
+            format!("/{long_dir}/lsass.exe{}", " ".repeat(300_000)),
+            format!("C:\\{long_dir}\\lsass.exe{}", "\u{200b}".repeat(300_000)),
+            format!(
+                "C:\\{long_dir}\\lsass.exe::$DATA{}{}",
+                "x".repeat(100_000),
+                ".".repeat(300_000)
+            ),
+        ] {
+            assert!(
+                protected_reason(&row(4242, 1, &name), 999).is_some(),
+                "long path plus over-cap padding must classify: {}…",
+                &name[..name.len().min(40)]
+            );
+        }
+        for name in [
+            format!("C:\\{long_dir}\\editor.exe{}", ".".repeat(300_000)),
+            format!("C:\\{long_dir}\\lsass-helper.exe{}", ".".repeat(300_000)),
+            format!("editor.exe{}", ".".repeat(300_000)),
+            "a".repeat(2_000_000),
+            format!("C:\\{huge_dir}\\editor.exe"),
+        ] {
+            assert!(
+                protected_reason(&row(4242, 1, &name), 999).is_none(),
+                "benign huge name under padding must stand: {}…",
                 &name[..name.len().min(40)]
             );
         }
