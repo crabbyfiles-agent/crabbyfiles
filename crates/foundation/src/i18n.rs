@@ -1479,9 +1479,29 @@ pub fn format_date_long(locale: &Locale, date: Date) -> String {
     shape_digits(&out, number_style(locale).digits)
 }
 
+/// Short code for the shipped locale set by index: 0 en, 1 fr,
+/// 2 de, 3 es. The fallback arm is totality only; consumers pass
+/// 0..=3 from their own locale enums.
+pub fn locale_code(index: usize) -> &'static str {
+    match index {
+        0 => "en",
+        1 => "fr",
+        2 => "de",
+        _ => "es",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn locale_code_shipped_set() {
+        assert_eq!(locale_code(0), "en");
+        assert_eq!(locale_code(1), "fr");
+        assert_eq!(locale_code(2), "de");
+        assert_eq!(locale_code(3), "es");
+    }
 
     #[test]
     fn locale_parse_and_fallback() {
