@@ -144,7 +144,7 @@ pub(crate) fn parse_csi_intermediate(
 /// Fetch parameter `index`, substituting `default` for a
 /// missing or empty slot.
 pub(crate) fn param_or(params: &[Option<u32>], index: usize, default: u32) -> u32 {
-    params.get(index).copied().flatten().unwrap_or(default)
+    foundation::text::param_or(params, index, default)
 }
 
 /// Strip `ESC P … ESC \` (DCS … ST) framing, returning the
