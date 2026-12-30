@@ -197,7 +197,7 @@ pub fn checked_unix_from_civil(c: &Civil, offset_min: i32) -> Option<i64> {
 }
 
 pub fn is_leap_year(y: i64) -> bool {
-    foundation::time::days_in_month(y, 2) == 29
+    foundation::time::is_leap_year(y)
 }
 
 pub fn days_in_month(y: i64, m: u32) -> u32 {
