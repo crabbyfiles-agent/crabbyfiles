@@ -39,14 +39,18 @@ The macOS beta is not Developer ID signed or notarized and has not yet
 been run on a real Mac by us; CI GUI smoke on an Apple Silicon runner
 passed. See the [direct download links](#download) for the suite and
 individual apps.
-The agent API catalog carries **1,305 typed actions**; there are
+The agent API catalog count is **unreconciled**: the facade catalog
+pin (`CATALOG_PIN` in `crates/crabby-agent/src/apps.rs`, measured
+2026-12-26) records **1,305 descriptors**, while the bus, host and
+ttev registries still assert **1,295**; which number a real client
+sees is recorded as owed in
+[`docs/TESTING_BACKLOG.md`](docs/TESTING_BACKLOG.md), so neither
+figure is presented here as settled. There are
 **52 crates** (51 workspace + quarantined `tls-rustls`) and
 **3,238 screenshots** in [`screenshots/`](screenshots/README.md), organized
 by OS function and verified in Light, Dark and Glass. Signing, standalone
 installers, and real-Mac, Wayland-compositor and real-LAN proof are still
-owed. Catalog count is the `CATALOG_PIN` in
-`crates/crabby-agent/src/apps.rs`, measured 2026-12-26; screenshot
-count (3,238 PNGs) recounted on `main` 2026-12-29.
+owed. Screenshot count (3,238 PNGs) recounted on `main` 2026-12-29.
 Crabby is built by AI agents under human direction — see the disclosure below.
 
 | Platform | State |
@@ -428,7 +432,9 @@ development (ISO boot-tested); compatibility via Proton/Wine and seamless
 VM fallback is planned; an own Rust kernel is long-term research, sequenced
 last and never blocking launch.
 
-Agents operate Crabby through **1,305 typed actions** — semantic operations
+Agents operate Crabby through typed actions (catalog count
+unreconciled: 1,305 facade descriptors vs 1,295 in the bus, host
+and ttev registries, reconciliation owed) — semantic operations
 with verification, not screenshot-clicking — behind deny-by-default
 permissions, host-owned sessions, confirmation tokens bound to plans,
 audit logs and undo. See [docs/AGENT_API.md](docs/AGENT_API.md) and
@@ -549,7 +555,7 @@ submission/update procedure: [`docs/PACKAGING.md`](docs/PACKAGING.md).
 - `docs/ECOSYSTEM.md` — Rust GUI collaborators and principles
 - `docs/spec/BLUEPRINT.md` — full product blueprint
 - `docs/spec/FEATURES.md` — researched feature catalogue
-- `docs/ARCHITECTURE.md` — crate map (51 workspace crates), dependency policy, honest status
+- `docs/ARCHITECTURE.md` — crate map, dependency policy, honest status (its crate and action figures predate the 2026-12-29 recount and are pending refresh)
 - `docs/AGENT_API.md` — agent-native semantic API (deny-by-default registry)
 - `screenshots/README.md` — 3,238 screenshots organized by OS function
 - `docs/USER_GUIDE.md` — features and keyboard shortcuts
