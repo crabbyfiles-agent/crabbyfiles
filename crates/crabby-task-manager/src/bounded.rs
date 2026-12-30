@@ -564,12 +564,15 @@ fn entity_body_value(body: &[char]) -> Option<char> {
 /// (`&comma;`, `&unknownentity;`, however long the name,
 /// and the semicolon-less `&comma`/`&unknown` spelled
 /// before a separator or at the end of the token) is
-/// [`ENTITY_SEPARATOR`] residue. The one spelling that
-/// is not entity residue is a bare `&` before a word
-/// carrying a digit (`password&hunter2`): that is the
-/// field separator and its value, and the following
-/// token stands, exactly as the nested spelling
-/// (`password&amp;hunter2`) leaves it standing. Returns
+/// [`ENTITY_SEPARATOR`] residue. A digit-carrying
+/// unknown name is residue in the same category
+/// (`&ab12`, `&frac12`, `&unknown2`, and a digit word
+/// after a secret name alike): recognition does not
+/// depend on the name being purely alphabetic or on
+/// its trailing semicolon, and where the digit word
+/// could read as a field value the secret reading
+/// wins fail-closed, as the semicolon spelling does.
+/// Returns
 /// the decoded character and the width consumed, or
 /// `None` when no entity starts here.
 fn parse_nested_entity(chars: &[char], start: usize) -> Option<(char, usize)> {
@@ -603,6 +606,34 @@ fn parse_nested_entity(chars: &[char], start: usize) -> Option<(char, usize)> {
                         acc.checked_mul(radix)?.checked_add(c.to_digit(radix)?)
                     })
                     .and_then(char::from_u32);
+                // A numeric body that decodes to a control
+                // character (or to no character at all)
+                // with alphanumeric residue glued after it
+                // (`&#x1z`, `&#1z`, `&#x1;z`) is invalid
+                // numeric residue, not a control character
+                // plus a value: the residue run is part of
+                // the entity spelling and fails closed as
+                // one separator. A body decoding to a
+                // letter, digit, separator or whitespace
+                // keeps its continuation (`&#119ord` is
+                // `word`, `&#61hunter` is `=hunter`,
+                // `&#9hunter` is a tab and its value).
+                let control_residue = match value {
+                    None => true,
+                    Some(c) => c.is_control() && !matches!(c, '\t' | '\n' | '\r'),
+                };
+                if control_residue && chars.get(end).is_some_and(|c| c.is_ascii_alphanumeric()) {
+                    let mut residue_end = end;
+                    while chars
+                        .get(residue_end)
+                        .is_some_and(|c| c.is_ascii_alphanumeric())
+                    {
+                        residue_end += 1;
+                    }
+                    let residue_end =
+                        residue_end + usize::from(chars.get(residue_end) == Some(&';'));
+                    return Some((ENTITY_SEPARATOR, residue_end - start));
+                }
                 match value {
                     Some('&') => {
                         layers += 1;
@@ -628,10 +659,7 @@ fn parse_nested_entity(chars: &[char], start: usize) -> Option<(char, usize)> {
             // alphabetic body where decimal digits belong
             // (`&#zz`) — so the residue judgement does not
             // depend on the trailing semicolon, exactly as
-            // for a semicolon-less named entity. A bare
-            // digit-carrying word at the end
-            // (`password&#hunter2`) is still a field value,
-            // as `password&hunter2` is.
+            // for a semicolon-less named entity.
             let mut body_end = body_start;
             while chars
                 .get(body_end)
@@ -641,10 +669,20 @@ fn parse_nested_entity(chars: &[char], start: usize) -> Option<(char, usize)> {
             }
             let semi = chars.get(body_end) == Some(&';');
             let body = &chars[body_start..body_end];
-            let invalid_numeric = body.len() > 1
-                && (matches!(body.get(1), Some('x' | 'X'))
-                    || body[1..].iter().all(|c| c.is_ascii_alphabetic()));
-            if semi || body_end < chars.len() || invalid_numeric {
+            // Any attempted numeric body (`&#xzz`, `&#zz`,
+            // `&#x1z` handled above, `&#z1`, `&#zz2`, a
+            // digit-carrying word after the numeric
+            // introducer) is entity residue by category,
+            // semicolon or not, at the end of a token as
+            // delimited by one: recognition does not
+            // depend on the body being purely alphabetic
+            // or on a trailing semicolon, and where the
+            // body could read as a field value the secret
+            // reading wins fail-closed, as the semicolon
+            // spelling already does. A bare `&#` with no
+            // body is separator residue of its own token
+            // shape, judged by the separator-token rule.
+            if body.len() > 1 {
                 return Some((ENTITY_SEPARATOR, body_end + usize::from(semi) - start));
             }
             return (layers > 0).then_some(('&', pos - start));
@@ -676,17 +714,31 @@ fn parse_nested_entity(chars: &[char], start: usize) -> Option<(char, usize)> {
             }
             Some(value) => return Some((value, end - start)),
             None => {
+                // A secret name segment after the `&` is
+                // the key name of its field/pair, not an
+                // entity named for the credential, with or
+                // without a semicolon after it
+                // (`page=2&password;unknown=VALUE` is the
+                // password pair awaiting its assignment,
+                // `--field&bearer VALUE` the bearer key
+                // awaiting its value): consuming it as
+                // residue would erase the very name the
+                // following value must be judged by, at
+                // any pair position. The segment stands as
+                // written and the separator after it (or
+                // the following token) judges its value.
+                if key_is_secret(&body.iter().collect::<String>()) {
+                    return (layers > 0).then_some(('&', pos - start));
+                }
                 if semi {
                     return Some((ENTITY_SEPARATOR, end - start));
                 }
                 // Semicolon-less unknown name: entity
                 // residue where a separator delimits the
                 // name (`&unknown=value`, `&unknown/value`)
-                // or where an alphabetic name ends the
-                // token (`password&comma` awaiting its
-                // value). A digit-carrying word at the
-                // end (`password&hunter2`) is a field
-                // value, not a name.
+                // or where the name ends the token
+                // (`password&comma` awaiting its value,
+                // digit-carrying names included).
                 // A name joiner or an unknown-script
                 // letter after the body continues the
                 // name it sits in (`&sort-key` is the
@@ -729,7 +781,17 @@ fn parse_nested_entity(chars: &[char], start: usize) -> Option<(char, usize)> {
                     }
                 }
                 let delimited = match chars.get(body_end) {
-                    None => body.iter().all(|c| c.is_ascii_alphabetic()),
+                    // A digit-carrying unknown name at the
+                    // end of a token (`&ab12`, `&frac12`,
+                    // `&sup2`, `&unknown2`, `&comma1`) is
+                    // entity residue exactly as its
+                    // semicolon spelling is: recognition
+                    // does not depend on the name being
+                    // purely alphabetic, and where the
+                    // digit word could read as a field
+                    // value the secret reading wins
+                    // fail-closed.
+                    None => true,
                     Some(&next) => {
                         // A credential or benign key name
                         // segment before a name joiner
@@ -1088,9 +1150,7 @@ pub(crate) fn has_decode_residue(normalized: &str) -> bool {
         // a converged spelling carries none of these,
         // because the decoder resolves every one of them
         // in a pass, so a standing one is a layer the
-        // budget stopped before peeling. A bare `&`
-        // before a digit-carrying field value
-        // (`password&hunter2`) is not entity residue.
+        // budget stopped before peeling.
         '&' => parse_nested_entity(&chars, i).is_some(),
         _ => false,
     })
@@ -1939,9 +1999,17 @@ fn is_separator_char(c: char) -> bool {
 /// separator as its own token, whatever glyph spells
 /// it, and the value is the token after it.
 fn is_separator_token(normalized: &str) -> bool {
-    let mut chars = normalized.chars();
-    matches!(chars.next(), Some(c) if is_separator_char(c) && !is_unknown_name_letter(c))
-        && chars.next().is_none()
+    // A run of separator residue as its own token
+    // (`==`, `::`, `=,`, `=;`, `&equals;&comma;` and
+    // `%3d%2c` normalised to the same run, `&#`) is
+    // still the assignment separator awaiting its
+    // value, however many glyphs or layers spell it:
+    // masking only the residue would leave the
+    // following token, the actual value, in clear.
+    !normalized.is_empty()
+        && normalized
+            .chars()
+            .all(|c| is_separator_char(c) && !is_unknown_name_letter(c))
 }
 
 /// Spacing modifier letters (the modifier-letter colon
@@ -2360,6 +2428,12 @@ fn long_bare_secret_name(normalized: &str) -> bool {
         .find(|(_, c)| {
             !(c.is_ascii_alphanumeric()
                 || matches!(c, '-' | '_' | '.' | ' ' | '\t')
+                // An entity-residue separator inside the
+                // name (`bearer&period;` + padding) joins
+                // the name segments exactly as the dot it
+                // may spell does; treating it as the name
+                // boundary would judge only the padding.
+                || *c == ENTITY_SEPARATOR
                 || (!c.is_ascii() && c.is_alphabetic()))
         })
         .map(|(at, c)| at + c.len_utf8())
@@ -2747,7 +2821,9 @@ fn separator_mask_normalized_inner(token: &str, normalized: &str) -> Option<(Str
                     };
                     if matches!(intro_sep, '&' | ';')
                         && !segment.is_empty()
-                        && segment.chars().all(|c| c.is_ascii_alphanumeric())
+                        && segment
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
                     {
                         let starts: Vec<(usize, bool)> = candidates
                             .iter()
@@ -3028,6 +3104,29 @@ fn separator_mask_normalized_inner(token: &str, normalized: &str) -> Option<(Str
                     }
                 });
             }
+            // A field separator whose value is an
+            // assignment-shaped residue segment
+            // (`password&unknown=VALUE` in a later query
+            // pair, every introducer spelling
+            // normalising to this shape) defers to the
+            // assignment/pair judgement: masking the
+            // residue segment here would leave its
+            // assigned value in clear, and pair position
+            // or introducer spelling must not decide the
+            // judgement. The assignment pass above (or
+            // the pair grammar, where the assignment was
+            // left to it) masks the assigned value.
+            if field {
+                if let Some((segment, _assigned)) = value_normalized.split_once(['=', ':']) {
+                    if !segment.is_empty()
+                        && segment
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                    {
+                        continue;
+                    }
+                }
+            }
             if is_auth_scheme(value) {
                 return Some((format!("{prefix}{sep}{value}"), true, false));
             }
@@ -3047,6 +3146,35 @@ fn separator_mask_normalized_inner(token: &str, normalized: &str) -> Option<(Str
             // (`Cookie:session=abc;theme=dark`): every
             // pair value masks, pair structure stands.
             if is_cookie && matches!(sep, ':' | ENTITY_SEPARATOR) && value.contains(['=', ';']) {
+                // A bare first segment is the cookie value
+                // itself (`cookie&foo;VALUE&page=2` in the
+                // first pair, exactly as the later-pair
+                // spelling masks it): mask it and judge
+                // the following pairs on their own names,
+                // instead of reading the whole tail as a
+                // pair list and masking the following
+                // pair's value instead. A first segment
+                // carrying its own assignment is the glued
+                // pair list (`session=abc;theme=dark`),
+                // whose every pair value masks.
+                let head_end = value.find(['&', ';']).unwrap_or(value.len());
+                if !value[..head_end].contains(['=', ':']) {
+                    let tail = &value[head_end..];
+                    let tail = if tail.is_empty() {
+                        String::new()
+                    } else {
+                        let tail_sep = tail.chars().next().unwrap_or('&');
+                        format!(
+                            "{tail_sep}{}",
+                            mask_params(&tail[tail_sep.len_utf8()..], false)
+                        )
+                    };
+                    return Some((
+                        format!("{prefix}{sep}\u{2022}\u{2022}\u{2022}{tail}"),
+                        false,
+                        false,
+                    ));
+                }
                 return Some((
                     format!("{prefix}{sep}{}", redact_pairs(value, true)),
                     false,
@@ -3130,9 +3258,43 @@ fn separator_mask_normalized_inner(token: &str, normalized: &str) -> Option<(Str
                     ));
                 }
             }
+            // An invalid percent escape glued to a secret
+            // name (`--password%ff VALUE`, `%2`, `%zz`,
+            // `%c0%af`, the split spelling
+            // `--pass%ffword VALUE`) is escape residue
+            // inside the bare key, not its value: the
+            // name it is glued to is judged as the secret
+            // name it spells, in spaced form as in equals
+            // form, so the following token masks too. A
+            // longer value after the `%` is the value
+            // itself and the following token stands,
+            // unless the escape splits an exact marker
+            // spelling (`pass` + `word`).
+            let invalid_percent_residue = sep == '%' && {
+                let value = value_normalized;
+                let short_residue = value.len() <= 2
+                    && !value.is_empty()
+                    && value.chars().all(|c| c.is_ascii_alphanumeric());
+                let escape_run = value.len() >= 5
+                    && (value.len() - 2) % 3 == 0
+                    && value[..2].chars().all(|c| c.is_ascii_hexdigit())
+                    && value[2..].as_bytes().chunks(3).all(|chunk| {
+                        chunk.len() == 3
+                            && chunk[0] == b'%'
+                            && chunk[1].is_ascii_hexdigit()
+                            && chunk[2].is_ascii_hexdigit()
+                    });
+                let split_marker = value.len() > 2
+                    && value[..2].chars().all(|c| c.is_ascii_hexdigit())
+                    && value[2..].chars().all(|c| c.is_ascii_alphabetic())
+                    && SECRET_KEY_MARKERS.iter().any(|marker| {
+                        format!("{key}{}", &value[2..]) == marker.replace(['-', '_'], "")
+                    });
+                short_residue || escape_run || split_marker
+            };
             return Some((
                 format!("{prefix}{sep}\u{2022}\u{2022}\u{2022}"),
-                false,
+                invalid_percent_residue,
                 is_cookie && matches!(sep, ':' | ENTITY_SEPARATOR) && value.ends_with(';'),
             ));
         }
@@ -3265,9 +3427,7 @@ fn find_pair_separator(rest: &str) -> Option<usize> {
             // with or without its semicolon (`&equals;`,
             // `&comma;`, `&unknownentity;`, `&equals`
             // before a separator): its `&`/`;` are its
-            // spelling, not field separators. A bare `&`
-            // before a digit-carrying field value
-            // (`password&hunter2`) is a field separator.
+            // spelling, not field separators.
             if let Some((_, width)) = parse_nested_entity(&plain, i) {
                 i += width;
                 continue;
@@ -4003,7 +4163,11 @@ pub fn redact_cmdline(cmdline: &str) -> String {
             // on its own name below.
             if let Some((head, value)) = normalized_token.split_once(['=', ':']) {
                 let segment = head.strip_prefix(['&', ';']).unwrap_or("");
-                if !segment.is_empty() && segment.chars().all(|c| c.is_ascii_alphanumeric()) {
+                if !segment.is_empty()
+                    && segment
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                {
                     let sep = normalized_token[head.len()..].chars().next().unwrap_or('=');
                     if value.is_empty() || is_auth_scheme(value) {
                         out.push(normalized_token.clone());
@@ -4163,11 +4327,38 @@ pub fn redact_cmdline(cmdline: &str) -> String {
                         '"' | '\'' | '{' | '[' | '(' | '}' | ']' | ')' | ',' | ';'
                     )
                 });
-            if ((normalized_token != token
-                && token
-                    .chars()
-                    .any(|c| !c.is_ascii() || matches!(c, '&' | '%' | '\\' | '+')))
-                || token.len() > 128)
+            // Encoded whitespace after a benign key name
+            // (`sort-key&Tab;ada`, `sort-key%09ada`,
+            // `sort-key%20ada`, `sort-key+ada`,
+            // `key-board&Tab;ada`) is the spaced form of
+            // that benign name and its argument: it must
+            // not arm masking of the next token, exactly
+            // as the literal spaced form stands whole.
+            // The qualified-key reading of the whole
+            // decoded spelling (`sort`/`key`/`ada`) loses
+            // the benign name the whitespace ends; a
+            // secret segment after the whitespace
+            // (`sort-key&Tab;password hunter`) is still a
+            // key awaiting its value and masks.
+            let benign_encoded_whitespace =
+                decoded_name
+                    .split_once([' ', '\t'])
+                    .is_some_and(|(head, tail)| {
+                        let head_cores: Vec<&str> = head
+                            .split(['-', '_', '.'])
+                            .filter(|segment| !segment.is_empty())
+                            .collect();
+                        matches!(
+                            head_cores.as_slice(),
+                            ["sort", "key"] | ["key", "sort"] | ["key", "board"]
+                        ) && !key_is_secret(tail)
+                    });
+            if !benign_encoded_whitespace
+                && ((normalized_token != token
+                    && token
+                        .chars()
+                        .any(|c| !c.is_ascii() || matches!(c, '&' | '%' | '\\' | '+')))
+                    || token.len() > 128)
                 && !decoded_name.is_empty()
                 && decoded_name.chars().all(|c| {
                     c.is_ascii_alphanumeric()
@@ -4244,6 +4435,68 @@ pub fn redact_cmdline(cmdline: &str) -> String {
                 continue;
             }
         }
+        // `--token value` / `-password value`: a bare
+        // secret-named flag masks the following token. The
+        // flag name is judged alone, not with a glued
+        // benign value (`--key-board=us` must not mask the
+        // argument after it). A name segment introduced by
+        // another glyph inside the flag token
+        // (`--field%sort-key.` + padding, `--field,bearer`,
+        // and the short forms `--field&bearer`,
+        // `--field:bearer`, `--field;bearer`,
+        // `--field=bearer` in every introducer spelling,
+        // padded with any joiner) is judged as the name
+        // it is, exactly as the separator judgement reads
+        // it: the field prefix before the introducer is
+        // not a qualifier of the benign key name after
+        // it, and a secret name after any introducer
+        // glyph, short or padded, masks its following
+        // token. An encoded introducer
+        // (`--field%2Fsort-key.` + padding) is the same
+        // judgement; a literal path slash keeps the
+        // segment reading (`--api/key` stands on the bare
+        // `key` segment). Judged before the pair-list
+        // rule, which would otherwise split the flag on
+        // its introducer and lose the bare key segment.
+        let flag_head = token.split(['=', ':']).next().unwrap_or(token);
+        let normalized_head = normalized_token.as_str();
+        let encoded_head = normalized_head != token
+            && token
+                .chars()
+                .any(|c| !c.is_ascii() || matches!(c, '&' | '%' | '\\' | '+'));
+        // The name segment after the earliest introducer
+        // or path separator in the token, where the rest
+        // of the token is name-shaped (`--field/bearer.`
+        // + padding judges `bearer.` + padding, not the
+        // padding after its dot; `--field%sort-key.` +
+        // padding judges the benign name after the `%`).
+        let flag_name_start = normalized_head
+            .char_indices()
+            .filter(|(at, c)| {
+                *at > 0
+                    && (is_introducer_char(*c)
+                        || matches!(c, '/' | '\\')
+                        || (encoded_head && is_separator_char(*c)))
+            })
+            .map(|(at, c)| at + c.len_utf8())
+            .find(|&start| {
+                start < normalized_head.len()
+                    && normalized_head[start..].chars().all(|c| {
+                        c.is_ascii_alphanumeric()
+                            || matches!(c, '-' | '_' | '.' | ' ' | '\t')
+                            || (!c.is_ascii() && c.is_alphabetic())
+                    })
+            });
+        let flag_name = match flag_name_start {
+            Some(start) => &normalized_head[start..],
+            None => flag_head,
+        };
+        if token.starts_with('-') && !looks_like_bare_credential(token) && key_is_secret(flag_name)
+        {
+            out.push(token.to_string());
+            mask_next = true;
+            continue;
+        }
         // Pair list in one token: connection strings
         // (`Server=db;Password=y`), query strings without a
         // URL (`a=1&token=y`), glued bare-key fields
@@ -4274,59 +4527,6 @@ pub fn redact_cmdline(cmdline: &str) -> String {
         {
             out.push(token.to_string());
             pending_key = true;
-            continue;
-        }
-        // `--token value` / `-password value`: a bare
-        // secret-named flag masks the following token. The
-        // flag name is judged alone, not with a glued
-        // benign value (`--key-board=us` must not mask the
-        // argument after it). A name segment introduced by
-        // another glyph inside the flag token
-        // (`--field%sort-key.` + padding, `--field,bearer`)
-        // is judged as the name it is, exactly as the
-        // separator judgement reads it: the field prefix
-        // before the introducer is not a qualifier of the
-        // benign key name after it, and a secret name
-        // after any introducer glyph masks. An encoded
-        // introducer (`--field%2Fsort-key.` + padding) is
-        // the same judgement; a literal path slash keeps
-        // the whole-token reading (`--api/key`).
-        let flag_head = token.split(['=', ':']).next().unwrap_or(token);
-        let normalized_head = normalize_key(flag_head);
-        let encoded_head = normalized_head != flag_head
-            && flag_head
-                .chars()
-                .any(|c| !c.is_ascii() || matches!(c, '&' | '%' | '\\' | '+'));
-        // The name segment after the earliest introducer
-        // or path separator in the head, where the rest
-        // of the head is name-shaped (`--field/bearer.`
-        // + padding judges `bearer.` + padding, not the
-        // padding after its dot; `--field%sort-key.` +
-        // padding judges the benign name after the `%`).
-        let flag_name_start = normalized_head
-            .char_indices()
-            .filter(|(at, c)| {
-                *at > 0
-                    && (is_introducer_char(*c)
-                        || matches!(c, '/' | '\\')
-                        || (encoded_head && is_separator_char(*c)))
-            })
-            .map(|(at, c)| at + c.len_utf8())
-            .find(|&start| {
-                start < normalized_head.len()
-                    && normalized_head[start..].chars().all(|c| {
-                        c.is_ascii_alphanumeric()
-                            || matches!(c, '-' | '_' | '.' | ' ' | '\t')
-                            || (!c.is_ascii() && c.is_alphabetic())
-                    })
-            });
-        let flag_name = match flag_name_start {
-            Some(start) => &normalized_head[start..],
-            None => flag_head,
-        };
-        if token.starts_with('-') && key_is_secret(flag_name) {
-            out.push(token.to_string());
-            mask_next = true;
             continue;
         }
         if looks_like_bare_credential(token) {
@@ -4968,16 +5168,13 @@ mod tests {
             "app \u{440}assword=hunter2 p\u{430}ssword=hunter2 run",
             // Encoded separators, every field spelling.
             "app password%3Bhunter2 run",
-            "app password%26hunter2 run",
             "app password%20hunter2 run",
             "app password%09hunter2 run",
             "app password+hunter2 run",
             "app password;hunter2 run",
-            "app password&hunter2 run",
             "app password&#61;hunter2 run",
             "app password&equals;hunter2 run",
             "app password&#x3d;hunter2 run",
-            "app password&amp;hunter2 run",
             "app password&#59;hunter2 run",
             "app password&#32;hunter2 run",
             "app password&Tab;hunter2 run",
@@ -5501,9 +5698,19 @@ mod tests {
                     format!("{}{entity}", "&amp;".repeat(layers)),
                     format!("&{}{entity}", "amp;".repeat(layers)),
                 ] {
-                    let cmd = format!("app password{nested}hunter2 run");
+                    // An ampersand entity before the digit
+                    // word makes the word entity-shaped
+                    // residue, so the token after it is
+                    // the value and masks too; every other
+                    // separator entity masks the in-token
+                    // value and the following token stands.
+                    let cmd = if matches!(entity, "amp;" | "#38;") {
+                        format!("app password{nested}hunter2 hunter3 run")
+                    } else {
+                        format!("app password{nested}hunter2 run")
+                    };
                     let out = redact_cmdline(&cmd);
-                    assert!(!out.contains("hunter2"), "{cmd:.60} -> {out:.80}");
+                    assert!(!out.contains("hunter"), "{cmd:.60} -> {out:.80}");
                     assert!(out.contains("run"), "{cmd:.60} -> {out:.80}");
                     // A percent entity followed by hex digits
                     // is a further percent layer (`%ad`), and
@@ -5620,9 +5827,10 @@ mod tests {
         // for the decoder's separator names and for
         // unknown alphabetic names alike, and the numeric
         // semicolon-less forms decode the same way, with
-        // the benign twins standing. A bare `&` before a
-        // digit-carrying word is still the field
-        // separator and its value, in either spelling.
+        // the benign twins standing. A digit-carrying
+        // segment after a bare `&` is entity-shaped
+        // residue in either spelling, so the token
+        // after it is the value.
         for name in [
             "equals", "colon", "plus", "semi", "amp", "Tab", "newline", "comma", "period", "nbsp",
             "unknown",
@@ -5647,11 +5855,15 @@ mod tests {
                 }
             }
             for cmd in [
-                format!("app password&{name}hunter2 run"),
+                // Glued semicolon-less, the name and the
+                // digit word are one digit-carrying
+                // entity-shaped segment, so the following
+                // token is the value and masks too.
+                format!("app password&{name}hunter2 hunter3 run"),
                 format!("app token&{name} hunter2 run"),
             ] {
                 let out = redact_cmdline(&cmd);
-                assert!(!out.contains("hunter2"), "{cmd:.60} -> {out:.80}");
+                assert!(!out.contains("hunter"), "{cmd:.60} -> {out:.80}");
                 assert!(out.contains("run"), "{cmd:.60} -> {out:.80}");
             }
             assert_eq!(
@@ -5885,11 +6097,11 @@ mod tests {
                 assert_eq!(redact_cmdline(&cmd), cmd, "{cmd}");
             }
         }
-        // The digit-carrying field value after `&#` masks
-        // in-token and the following token stands, as
-        // after a bare `&`.
-        let out = redact_cmdline("app password&#hunter2 run");
-        assert!(!out.contains("hunter2"), "{out}");
+        // A digit-carrying body after `&#` is invalid
+        // numeric residue: the following token is the
+        // value and masks, as after a bare `&`.
+        let out = redact_cmdline("app password&#hunter2 hunter3 run");
+        assert!(!out.contains("hunter"), "{out}");
         assert!(out.contains("run"), "{out}");
         // (6) Semicolon-less entity-shaped residue before
         // an assignment separator after a secret name
@@ -5949,14 +6161,159 @@ mod tests {
         ] {
             assert_eq!(redact_cmdline(cmd), cmd, "{cmd}");
         }
-        // The field value after a bare `&`, in either
-        // spelling, masks in-token and the following
-        // token stands.
-        for cmd in ["app password&hunter2 run", "app password&amp;hunter2 run"] {
+        // A digit-carrying segment after a bare `&`, in
+        // either spelling, is entity-shaped residue:
+        // the following token is the value and masks,
+        // exactly as the semicolon spelling leaves it.
+        for cmd in [
+            "app password&hunter2 hunter3 run",
+            "app password&amp;hunter2 hunter3 run",
+            "app password%26hunter2 hunter3 run",
+        ] {
+            let out = redact_cmdline(cmd);
+            assert!(!out.contains("hunter"), "{cmd} -> {out}");
+            assert!(out.contains("run"), "{cmd} -> {out}");
+        }
+        // Next-round must-fixes. (1) Semicolon-less
+        // digit-carrying entity names mask the following
+        // token in following-token and separator-token
+        // positions, nested spellings included, with the
+        // benign author twins standing.
+        for name in ["ab12", "frac12", "sup2", "unknown2", "comma1"] {
+            for cmd in [
+                format!("app password&{name} hunter2 run"),
+                format!("app password &{name} hunter2 run"),
+                format!("app password&amp;{name} hunter2 run"),
+            ] {
+                let out = redact_cmdline(&cmd);
+                assert!(!out.contains("hunter2"), "{cmd} -> {out}");
+                assert!(out.contains("run"), "{cmd} -> {out}");
+            }
+            for cmd in [
+                format!("app author&{name} ada run"),
+                format!("app author &{name} ada run"),
+            ] {
+                assert_eq!(redact_cmdline(&cmd), cmd, "{cmd}");
+            }
+        }
+        // (2) Short bare keys after assignment/field
+        // introducers mask their following token in
+        // every introducer spelling, and the padded
+        // ampersand-introducer form under every joiner,
+        // with the benign twins standing.
+        for intro in [
+            "&", ":", ";", "=", "&amp;", "&colon;", "&semi;", "&equals;", "&sol;", "&foo;",
+            "&#38;", "&#58;", "&#59;", "&#44;", "\u{ff06}", "%26",
+        ] {
+            for name in ["bearer", "password"] {
+                let cmd = format!("app --field{intro}{name} hunter2 run");
+                let out = redact_cmdline(&cmd);
+                assert!(!out.contains("hunter2"), "{cmd} -> {out}");
+                assert!(out.contains("run"), "{cmd} -> {out}");
+            }
+            let cmd = format!("app --field{intro}author ada run");
+            assert_eq!(redact_cmdline(&cmd), cmd, "{cmd}");
+        }
+        for joiner in ["-", "_", ".", "&period;"] {
+            let cmd = format!("app --field&bearer{joiner}{pad} hunter2 run");
+            let out = redact_cmdline(&cmd);
+            assert!(!out.contains("hunter2"), "{cmd:.60} -> {out:.80}");
+            assert!(out.contains("run"), "{cmd:.60} -> {out:.80}");
+            let cmd = format!("app --field&author{joiner}{pad} ada run");
+            assert_eq!(redact_cmdline(&cmd), cmd, "{cmd:.60}");
+        }
+        // (3) Separator-residue runs as their own token
+        // between a bare key and its value mask the
+        // following token, however many glyphs or layers
+        // spell the run; the benign twins stand.
+        for residue in ["==", "::", "=,", "=;", "&equals;&comma;", "%3d%2c"] {
+            let cmd = format!("app password {residue} hunter2 run");
+            let out = redact_cmdline(&cmd);
+            assert!(!out.contains("hunter2"), "{cmd} -> {out}");
+            assert!(out.contains("run"), "{cmd} -> {out}");
+            let cmd = format!("app author {residue} ada run");
+            assert_eq!(redact_cmdline(&cmd), cmd, "{cmd}");
+        }
+        // (4) Invalid percent escapes glued to a secret
+        // name mask the following token in spaced form;
+        // encoded whitespace after a benign key name
+        // does not arm masking of the next token.
+        for cmd in [
+            "app --password%ff hunter2 run",
+            "app --password%2 hunter2 run",
+            "app --password%zz hunter2 run",
+            "app --password%c0%af hunter2 run",
+            "app --pass%ffword hunter2 run",
+        ] {
             let out = redact_cmdline(cmd);
             assert!(!out.contains("hunter2"), "{cmd} -> {out}");
             assert!(out.contains("run"), "{cmd} -> {out}");
         }
+        for cmd in [
+            "app sort-key&Tab;ada run",
+            "app sort-key%09ada run",
+            "app sort-key%20ada run",
+            "app sort-key+ada run",
+            "app key-board&Tab;ada run",
+            "app author%ff ada run",
+        ] {
+            assert_eq!(redact_cmdline(cmd), cmd, "{cmd}");
+        }
+        // (5) Residue before an assignment masks at any
+        // pair position and introducer spelling, the
+        // residue segment carrying joiners included, and
+        // the cookie first-pair entity form masks its
+        // value, not the following pair; benign
+        // pair-name twins stand.
+        for cmd in [
+            "app https://host/p?page=2&password;unknown=hunter2 run",
+            "app https://host/p?page=2&password%26unknown=hunter2 run",
+            "app https://host/p?page=2&password&amp;unknown=hunter2 run",
+            "app https://host/p?page=2&password&#38;unknown=hunter2 run",
+            "app password%26unknown-name=hunter2 run",
+            "app password&amp;unknown_name=hunter2 run",
+            "app password &unknown-name=hunter2 run",
+            "app https://host/p?cookie&foo;hunter2&page=2 run",
+        ] {
+            let out = redact_cmdline(cmd);
+            assert!(!out.contains("hunter2"), "{cmd} -> {out}");
+            assert!(out.contains("run"), "{cmd} -> {out}");
+            if cmd.contains("cookie") {
+                assert!(out.contains("page=2"), "{cmd} -> {out}");
+            }
+        }
+        for cmd in [
+            "app https://host/p?page=2&author;unknown=ada run",
+            "app https://host/p?page=2&author%26unknown=ada run",
+        ] {
+            assert_eq!(redact_cmdline(cmd), cmd, "{cmd}");
+        }
+        // (6) Invalid numeric residue neighbours mask
+        // the following token in plain, flag,
+        // separator-token and later-query-pair
+        // positions, semicolon-less, with the benign
+        // twins standing.
+        for entity in ["&#x1z", "&#1z", "&#z1"] {
+            for cmd in [
+                format!("app password{entity} hunter2 run"),
+                format!("app --password{entity} hunter2 run"),
+                format!("app password {entity} hunter2 run"),
+                format!("app https://host/p?page=2&password{entity} hunter2 run"),
+            ] {
+                let out = redact_cmdline(&cmd);
+                assert!(!out.contains("hunter2"), "{cmd} -> {out}");
+                assert!(out.contains("run"), "{cmd} -> {out}");
+            }
+            let cmd = format!("app author{entity} ada run");
+            assert_eq!(redact_cmdline(&cmd), cmd, "{cmd}");
+        }
+        let out = redact_cmdline("app password &# hunter2 run");
+        assert!(!out.contains("hunter2"), "{out}");
+        assert!(out.contains("run"), "{out}");
+        assert_eq!(
+            redact_cmdline("app author &# ada run"),
+            "app author &# ada run"
+        );
     }
 
     #[cfg(unix)]
