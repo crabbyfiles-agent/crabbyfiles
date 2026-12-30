@@ -1950,11 +1950,72 @@ pub fn looks_sensitive(text: &str) -> bool {
                 .zip(word.bytes())
                 .all(|(t, w)| t == b'?' || t == w)
     }
-    fn starts_with_pattern(text: &str, word: &str) -> bool {
-        text.len() >= word.len() && pattern_eq(&text[..word.len()], word)
+    /// A credential-noun match containing splice
+    /// placeholders (`?` from an unfolded letter, a
+    /// symbol splice, or a digit reading) must be
+    /// anchored by literal letters of the noun
+    /// itself, by category across all readings: a
+    /// wildcard run at a segment edge, or constituting
+    /// most of the matched noun, is not by itself
+    /// credential-shaped (`abc123=`, `item99=` reading
+    /// `m??` as `mfa`, `2024=`, `50%off=`, `hello$$=`
+    /// reading `o??` as `otp`, `photo$$=` reading
+    /// `to??` as `totp`, `x$$y=`/`$$y=` reading `??y`
+    /// as `key`, and `$$$$=` all stand). Literal
+    /// anchors must outnumber placeholders when the
+    /// placeholders are framed by literals inside the
+    /// match (`pa$$word=`, `t00ken=`) or the match is
+    /// the whole segment (`$ecret=`, `2tp=`), and must
+    /// exceed them by two when a placeholder run sits
+    /// unframed at a match edge inside a longer
+    /// segment (`vaultsecre$=` judges, `bike9=`
+    /// reading `ke?` as `key` stands). The one
+    /// single-anchor form is a whole-segment
+    /// three-letter noun whose initial letter is
+    /// literal (`kẇẇ=`/`pẇẇ=` judge; `$$y=` and
+    /// `a123=` reading `a???` as `auth` stand). A
+    /// split-compound tail segment carries its
+    /// preceding segment as context, so two literal
+    /// anchors suffice there (`pass-ẇẇrd=` judges as
+    /// `pass-word=` does, `vault-$$y=` stands).
+    fn anchored_pattern_eq(
+        text: &str,
+        word: &str,
+        whole_segment: bool,
+        compound_tail: bool,
+    ) -> bool {
+        if !pattern_eq(text, word) {
+            return false;
+        }
+        let bytes = text.as_bytes();
+        let wildcards = bytes.iter().filter(|b| **b == b'?').count();
+        if wildcards == 0 {
+            return true;
+        }
+        let anchors = bytes.len() - wildcards;
+        if anchors == 1 && whole_segment && word.len() == 3 && bytes[0] != b'?' {
+            return true;
+        }
+        if anchors < 2 {
+            return false;
+        }
+        if compound_tail {
+            return true;
+        }
+        let framed = bytes[0] != b'?' && bytes[bytes.len() - 1] != b'?';
+        if framed || whole_segment {
+            anchors > wildcards
+        } else {
+            anchors >= wildcards + 2
+        }
     }
-    fn ends_with_pattern(text: &str, word: &str) -> bool {
-        text.len() >= word.len() && pattern_eq(&text[text.len() - word.len()..], word)
+    fn starts_with_anchored(text: &str, word: &str, whole_segment: bool) -> bool {
+        text.len() >= word.len()
+            && anchored_pattern_eq(&text[..word.len()], word, whole_segment, false)
+    }
+    fn ends_with_anchored(text: &str, word: &str, whole_segment: bool) -> bool {
+        text.len() >= word.len()
+            && anchored_pattern_eq(&text[text.len() - word.len()..], word, whole_segment, false)
     }
 
     /// One key segment with capped storage: the first
@@ -2009,12 +2070,12 @@ pub fn looks_sensitive(text: &str) -> bool {
                 .iter()
                 .chain(MEDIUM_NOUNS)
                 .chain(["key", "otp", "totp", "pwd", "jwt", "mfa"].iter())
-                .any(|noun| self.len > noun.len() && ends_with_pattern(&self.tail, noun))
+                .any(|noun| self.len > noun.len() && ends_with_anchored(&self.tail, noun, false))
             {
                 self.pending_medial = true;
             }
             if self.len > 3
-                && ends_with_pattern(&self.tail, "pin")
+                && ends_with_anchored(&self.tail, "pin", false)
                 && !self.tail[..self.tail.len() - 3].ends_with('p')
             {
                 self.pending_pin_medial = true;
@@ -2030,7 +2091,7 @@ pub fn looks_sensitive(text: &str) -> bool {
             self.prev_digit = false;
         }
         fn is_exact(&self, word: &str) -> bool {
-            self.len == word.len() && pattern_eq(&self.head, word)
+            self.len == word.len() && anchored_pattern_eq(&self.head, word, true, true)
         }
         /// Tail segment of a split compound
         /// (`pass-word=`, `recovery-code=`,
@@ -2066,9 +2127,26 @@ pub fn looks_sensitive(text: &str) -> bool {
             // not rename ordinary exact words.
             if self.head.contains('?') {
                 let stripped: String = self.head.chars().filter(|c| *c != '?').collect();
-                if BENIGN_SEGMENTS
+                // Plural views of the stripped form too
+                // (`key?boards=` is `keyboards=`,
+                // `auth?ors=` is `authors=`): insertion
+                // splices do not rename ordinary exact
+                // words in either number.
+                let mut views = vec![stripped.as_str()];
+                if stripped.ends_with('s') && stripped.len() > 1 {
+                    views.push(&stripped[..stripped.len() - 1]);
+                }
+                if stripped.ends_with("es") && stripped.len() > 2 {
+                    views.push(&stripped[..stripped.len() - 2]);
+                }
+                let ies_y;
+                if stripped.ends_with("ies") && stripped.len() > 3 {
+                    ies_y = format!("{}y", &stripped[..stripped.len() - 3]);
+                    views.push(&ies_y);
+                }
+                if views
                     .iter()
-                    .any(|word| pattern_eq(&stripped, word))
+                    .any(|view| BENIGN_SEGMENTS.iter().any(|word| pattern_eq(view, word)))
                 {
                     return true;
                 }
@@ -2092,6 +2170,79 @@ pub fn looks_sensitive(text: &str) -> bool {
                     .any(|word| pattern_eq(&candidate, word))
                 {
                     return true;
+                }
+            }
+            false
+        }
+        /// Whether this segment is an exact benign
+        /// word (plural forms included) under the
+        /// spliced reading, anchored by its literal
+        /// letters: a placeholder replacing a letter
+        /// (`m?nkey=` is `monkey=`, `secretar?=` is
+        /// `secretary=`) or inserted between letters
+        /// (`key?board=` is `keyboard=`, `auth?or=`
+        /// is `author=`, `key?boards=` is
+        /// `keyboards=`) does not rename the ordinary
+        /// word, so plain-fragment arming accrued
+        /// inside this segment is suppressed by the
+        /// caller. Literal letters must outnumber
+        /// placeholders, so a mostly-placeholder
+        /// segment that merely pattern-matches a
+        /// benign word (`key?????=` pattern-matching
+        /// `keyboard`) does not suppress the plain
+        /// `key` fragment. The derivational
+        /// `-iser`/`-izer` form is the one exception:
+        /// splicing at that boundary (`token$izer=`)
+        /// re-exposes the credential noun the exact
+        /// spelling `tokenizer=` shields, so it never
+        /// suppresses.
+        fn is_exact_benign_spliced(&self) -> bool {
+            if self.len == 0 || self.len > 48 {
+                return false;
+            }
+            let wildcards = self.head.bytes().filter(|b| *b == b'?').count();
+            if wildcards == 0 {
+                // No splice placeholder: an exact benign
+                // literal segment arms no plain fragment
+                // in the first place.
+                return false;
+            }
+            // Views of a form: itself, `-s`/`-es`
+            // plural stripped, and `-ies` plural as
+            // `-y`, mirroring `is_benign`.
+            fn views(form: &str) -> Vec<String> {
+                let mut views = vec![form.to_string()];
+                if form.ends_with('s') && form.len() > 1 {
+                    views.push(form[..form.len() - 1].to_string());
+                }
+                if form.ends_with("es") && form.len() > 2 {
+                    views.push(form[..form.len() - 2].to_string());
+                }
+                if form.ends_with("ies") && form.len() > 3 {
+                    views.push(format!("{}y", &form[..form.len() - 3]));
+                }
+                views
+            }
+            let pattern_views = views(&self.head);
+            // Placeholder-as-insertion reading: the
+            // literal letters alone are the benign word,
+            // and they outnumber the placeholders
+            // inserted among them.
+            let stripped: String = self.head.chars().filter(|c| *c != '?').collect();
+            let stripped_views = views(&stripped);
+            for word in BENIGN_SEGMENTS.iter().filter(|word| **word != "tokeniser") {
+                for view in &pattern_views {
+                    if pattern_eq(view, word) {
+                        let anchors = view.bytes().filter(|b| *b != b'?').count();
+                        if anchors > view.len() - anchors {
+                            return true;
+                        }
+                    }
+                }
+                for view in &stripped_views {
+                    if view == *word && view.len() > wildcards {
+                        return true;
+                    }
                 }
             }
             false
@@ -2143,9 +2294,11 @@ pub fn looks_sensitive(text: &str) -> bool {
                 // vocabulary gates any of them; ordinary
                 // collisions stand only as exact benign
                 // words, checked above.
-                if (len == noun.len() && pattern_eq(head, noun))
+                let whole = len == noun.len();
+                if (whole && anchored_pattern_eq(head, noun, true, false))
                     || (len > noun.len()
-                        && (starts_with_pattern(head, noun) || ends_with_pattern(tail, noun)))
+                        && (starts_with_anchored(head, noun, false)
+                            || ends_with_anchored(tail, noun, false)))
                 {
                     return true;
                 }
@@ -2158,7 +2311,7 @@ pub fn looks_sensitive(text: &str) -> bool {
             // (`barcode=`, `zipcode=`, `catchphrase=`)
             // were excepted above.
             for tail_word in ["code", "phrase", "word", "words", "pair"] {
-                if len > tail_word.len() && ends_with_pattern(tail, tail_word) {
+                if len > tail_word.len() && ends_with_anchored(tail, tail_word, false) {
                     return true;
                 }
             }
@@ -2248,6 +2401,11 @@ pub fn looks_sensitive(text: &str) -> bool {
         }
         fn is_benign(&self) -> bool {
             self.variants.iter().any(|variant| variant.is_benign())
+        }
+        fn is_exact_benign_spliced(&self) -> bool {
+            self.variants
+                .iter()
+                .any(|variant| variant.is_exact_benign_spliced())
         }
         fn is_credential(&self) -> bool {
             !self.is_benign() && self.variants.iter().any(|variant| variant.is_credential())
@@ -2999,6 +3157,17 @@ pub fn looks_sensitive(text: &str) -> bool {
             // separators split both.
             let mut spliced = KeySegmentGroup::default();
             let mut context_credential = false;
+            // Plain-fragment arming accrued inside the
+            // current spliced segment, deferred until
+            // that segment completes: a symbol separates
+            // the plain segment (`key` in `key$board=`)
+            // before the completed spliced segment can
+            // be recognised as an exact benign word
+            // (`keyboard=`), and the fragment must not
+            // override it. Arming from earlier completed
+            // segments is already in `context_credential`
+            // and is never suppressed.
+            let mut pending_plain_credential = false;
             // Previous completed segment's readings, when
             // short enough to be a compound prefix
             // (`pass-word=`, `recovery-code=`,
@@ -3026,6 +3195,28 @@ pub fn looks_sensitive(text: &str) -> bool {
                                     && segment.heads().iter().any(|t| pattern_eq(t, second))
                             }))
                 };
+            // Whether completing the current spliced
+            // segment arms the context: the spliced
+            // segment itself, or deferred plain-fragment
+            // arming (including the final plain fragment)
+            // unless the completed spliced segment is an
+            // exact benign word under the spliced
+            // reading (`m$nkey=`/`key$board=`/`auth$or=`
+            // stand; `token$=`/`token$izer=`/`pa$$word=`
+            // still judge).
+            let completion_arms =
+                |segment: &KeySegmentGroup,
+                 spliced: &KeySegmentGroup,
+                 prev_segment: &[String; 10],
+                 prev_has_letter: bool,
+                 prev_spliced: &[String; 10],
+                 prev_spliced_has_letter: bool,
+                 pending_plain_credential: bool| {
+                    segment_judges(spliced, prev_spliced, prev_spliced_has_letter)
+                        || ((pending_plain_credential
+                            || segment_judges(segment, prev_segment, prev_has_letter))
+                            && !spliced.is_exact_benign_spliced())
+                };
             for (idx, &c) in chars.iter().enumerate() {
                 if c == '=' || c == ':' {
                     // A value must follow, past any
@@ -3037,8 +3228,15 @@ pub fn looks_sensitive(text: &str) -> bool {
                     let has_value = last_value_pos.is_some_and(|pos| pos > idx);
                     if has_value
                         && (context_credential
-                            || segment_judges(&segment, &prev_segment, prev_has_letter)
-                            || segment_judges(&spliced, &prev_spliced, prev_spliced_has_letter))
+                            || completion_arms(
+                                &segment,
+                                &spliced,
+                                &prev_segment,
+                                prev_has_letter,
+                                &prev_spliced,
+                                prev_spliced_has_letter,
+                                pending_plain_credential,
+                            ))
                     {
                         return true;
                     }
@@ -3048,6 +3246,7 @@ pub fn looks_sensitive(text: &str) -> bool {
                     segment.clear();
                     spliced.clear();
                     context_credential = false;
+                    pending_plain_credential = false;
                     prev_segment = Default::default();
                     prev_has_letter = false;
                     prev_spliced = Default::default();
@@ -3091,9 +3290,16 @@ pub fn looks_sensitive(text: &str) -> bool {
                                     && next.is_some_and(|n| n.is_ascii_lowercase()))
                         });
                     if camel_boundary {
-                        context_credential |=
-                            segment_judges(&segment, &prev_segment, prev_has_letter)
-                                || segment_judges(&spliced, &prev_spliced, prev_spliced_has_letter);
+                        context_credential |= completion_arms(
+                            &segment,
+                            &spliced,
+                            &prev_segment,
+                            prev_has_letter,
+                            &prev_spliced,
+                            prev_spliced_has_letter,
+                            pending_plain_credential,
+                        );
+                        pending_plain_credential = false;
                         prev_segment = segment.heads();
                         prev_has_letter = segment.has_letter_segment();
                         segment.clear();
@@ -3154,7 +3360,8 @@ pub fn looks_sensitive(text: &str) -> bool {
                     // symbol-leet spellings judge by
                     // category (`pa$$word=`, `k\u{20ac}y=`)
                     // without a finite symbol table.
-                    context_credential |= segment_judges(&segment, &prev_segment, prev_has_letter);
+                    pending_plain_credential |=
+                        segment_judges(&segment, &prev_segment, prev_has_letter);
                     prev_segment = segment.heads();
                     prev_has_letter = segment.has_letter_segment();
                     segment.clear();
@@ -3162,8 +3369,16 @@ pub fn looks_sensitive(text: &str) -> bool {
                 } else {
                     // Any other character is a segment
                     // separator inside the key context.
-                    context_credential |= segment_judges(&segment, &prev_segment, prev_has_letter)
-                        || segment_judges(&spliced, &prev_spliced, prev_spliced_has_letter);
+                    context_credential |= completion_arms(
+                        &segment,
+                        &spliced,
+                        &prev_segment,
+                        prev_has_letter,
+                        &prev_spliced,
+                        prev_spliced_has_letter,
+                        pending_plain_credential,
+                    );
+                    pending_plain_credential = false;
                     prev_segment = segment.heads();
                     prev_has_letter = segment.has_letter_segment();
                     segment.clear();
@@ -4318,6 +4533,133 @@ mod tests {
             "{}=v",
             "pass\\000167ord ".repeat(4_000)
         )));
+    }
+
+    #[test]
+    fn remy_2586_anchored_wildcards_and_spliced_benign() {
+        // Fix-forward at head 06592af, residual 1: an
+        // unanchored wildcard run (digit, symbol, or
+        // unfolded reading alike) over-redacted ordinary
+        // keys. Wildcard noun matches are anchored by
+        // literal letters of the noun by category, so
+        // ordinary numeric/symbol-final keys stand while
+        // framed splices and whole-segment short forms
+        // still judge. Residual 2: an exact benign word
+        // under the spliced reading was overridden by
+        // its plain fragment; plain-fragment arming is
+        // deferred until the spliced segment completes
+        // and suppressed when it is exact benign
+        // (plurals included), without losing the
+        // credential twins. Short values throughout, so
+        // no other layer rescues.
+        for t in [
+            // Preserved framed splices and whole-segment
+            // short forms, with their symbol twins.
+            "k\u{1e87}\u{1e87}=v",
+            "p\u{1e87}\u{1e87}=v",
+            "2tp=v",
+            "$ecret=v",
+            "t00ken=v",
+            "pa$$word=v",
+            "k$$=v",
+            "p$$=v",
+            "j$$=v",
+            "o$$=v",
+            "m$$=v",
+            "secre$=v",
+            "vaultsecre$=v",
+            "vaultk$y=v",
+            "my-p!n=v",
+            "vault-c$de=v",
+            "pass-\u{1e87}\u{1e87}rd=v",
+            // Credential twins of the spliced benign
+            // shapes below: the plain fragment arms and
+            // the completed spliced segment is not an
+            // exact benign word.
+            "token$=v",
+            "token$izer=v",
+            "token$izers=v",
+            "token$$$$=v",
+            "key$=v",
+            "key$$$$$=v",
+            "auth$=v",
+            "hash$=v",
+            "secret$=v",
+            "key$chain=v",
+            "master$key=v",
+            "auth$token=v",
+            "hash$value=v",
+            "pin$code=v",
+            "secret$value=v",
+            "vault$code=v",
+            // A credential segment before the benign
+            // spliced segment is never suppressed.
+            "token key$board=v",
+            "key$board-token=v",
+        ] {
+            assert!(looks_sensitive(t), "{t}");
+        }
+        for t in [
+            // Unanchored wildcard runs: numeric-final
+            // and pure numeric keys, percent text, and
+            // m/o/p/k/j/t-final words plus two digits.
+            "abc123=v",
+            "order123=v",
+            "order1234=v",
+            "item99=v",
+            "item2024=v",
+            "year2024=v",
+            "123=v",
+            "1234=v",
+            "2024=v",
+            "2024: v",
+            "50%off=v",
+            "100%free=v",
+            "12%abc=v",
+            "shop99=v",
+            "desk99=v",
+            "jump99=v",
+            "exam99=v",
+            "task99=v",
+            "maj99=v",
+            "photo99=v",
+            "auto99=v",
+            "bike9=v",
+            "a123=v",
+            "p123=v",
+            // The same shape in the symbol and unfolded
+            // readings.
+            "hello$$=v",
+            "photo$$=v",
+            "go$$=v",
+            "x$$y=v",
+            "$$y=v",
+            "$$$$=v",
+            "!!!!=v",
+            "\u{1e87}\u{1e87}\u{1e87}\u{1e87}=v",
+            "vault-$$y=v",
+            // Exact benign words under the spliced
+            // reading, replacement and insertion forms,
+            // plurals included.
+            "m$nkey=v",
+            "key$board=v",
+            "auth$or=v",
+            "hash$tag=v",
+            "hasht$g=v",
+            "pinb$ll=v",
+            "autho$=v",
+            "secretar$=v",
+            "m$nkeys=v",
+            "key$boards=v",
+            "auth$ors=v",
+            "hash$tags=v",
+            "pinb$lls=v",
+            "secretar$es=v",
+            "my-key$board=v",
+            "key$board-value=v",
+        ] {
+            assert!(!looks_sensitive(t), "{t}");
+        }
     }
 
     #[test]
