@@ -2438,6 +2438,645 @@ pub fn looks_sensitive(text: &str) -> bool {
         }
     }
 
+    /// Separator-splice parallel reading: structural
+    /// separators (the finite list that splits the
+    /// plain and spliced segments, plus whitespace of
+    /// every kind and camel-case boundaries) are also
+    /// read as splice positions inside the key
+    /// spelling, by category like the symbol splice,
+    /// not as a finite exclusion list. Two readings
+    /// share one item sequence per variant (the same
+    /// ten digit/unfolded variants as the segment
+    /// group): the joined reading drops each
+    /// separator, so a credential noun whose letters
+    /// cross a separator boundary judges
+    /// (`sec-ret=`, `log-in=`, `passw-ord=`), and the
+    /// substitution reading reads each separator
+    /// character as a one-letter wildcard, so a
+    /// separator replacing a noun letter judges
+    /// (`p-n=`, `k-y=`, `t-ken=`, `pa--word=`).
+    /// A match must involve a separator: a noun that
+    /// merely sits inside one fragment
+    /// (`secretary-general=` reading `secret`,
+    /// `monkey_business=` reading `key`) is the plain
+    /// segment's business and does not arm here, and
+    /// a match contained in an exact benign word
+    /// aligned to fragment boundaries stands
+    /// (`secre-tary=`, `ha-shtag=`, `dress-co-de=`),
+    /// so separator joining two ordinary words
+    /// (`hello-world=`, `check-in=`, `example.com=`)
+    /// stands while separator spliced inside a
+    /// credential noun judges. Matches are detected
+    /// streaming over a bounded item window and held
+    /// pending until a benign alignment covering them
+    /// can no longer complete, so hostile text stays
+    /// linear with bounded memory.
+    #[derive(Clone, Copy, PartialEq)]
+    enum SepItemKind {
+        Letter,
+        Leet,
+        Wildcard,
+    }
+    #[derive(Clone, Copy)]
+    struct SepItem {
+        ch: u8,
+        kind: SepItemKind,
+        boundary_before: bool,
+        sep_run_before: u8,
+    }
+    #[derive(Clone, Copy)]
+    struct SepPending {
+        start: usize,
+        end: usize,
+        pattern: &'static str,
+        is_tail: bool,
+        anchors: usize,
+        wildcards: usize,
+        framed: bool,
+        first_literal: bool,
+        start_aligned: bool,
+        end_aligned: Option<bool>,
+        prefix_letter: bool,
+    }
+    impl SepPending {
+        /// Anchored-wildcard judgement, mirroring
+        /// `anchored_pattern_eq`: `whole` here is a
+        /// fragment-aligned match (start at a fragment
+        /// start or at a leading separator with no
+        /// prefix fragment, end at a fragment end or
+        /// at a trailing separator), so `ke-value=`
+        /// and `vault-ke-value=` judge as the symbol
+        /// twin `ke$-value=` does, while `check-in=`
+        /// reading `?in` and `bike-value=` reading
+        /// `ke?` stand as their symbol twins do.
+        /// `None` while the end alignment is unknown
+        /// and the verdict depends on it.
+        fn anchored(&self) -> Option<bool> {
+            if self.wildcards == 0 {
+                return Some(true);
+            }
+            if self.anchors < 2 {
+                if self.anchors == 1 && self.pattern.len() == 3 && self.first_literal {
+                    let whole = self.start_aligned && self.end_aligned?;
+                    return Some(whole);
+                }
+                return Some(false);
+            }
+            if self.is_tail && self.prefix_letter {
+                return Some(true);
+            }
+            if self.framed {
+                return Some(self.anchors > self.wildcards);
+            }
+            if self.anchors >= self.wildcards + 2 {
+                return Some(true);
+            }
+            if self.anchors <= self.wildcards {
+                return Some(false);
+            }
+            let whole = self.start_aligned && self.end_aligned?;
+            Some(whole)
+        }
+    }
+    #[derive(Default)]
+    struct SepVariant {
+        items: std::collections::VecDeque<SepItem>,
+        start_index: usize,
+        total_len: usize,
+        pending: Vec<SepPending>,
+        armed: bool,
+        pending_boundary: bool,
+        sep_run: u8,
+        prev_digit: bool,
+        first_letter: Option<usize>,
+        last_boundary_pos: Option<usize>,
+    }
+    impl SepVariant {
+        fn item_at(&self, index: usize) -> Option<SepItem> {
+            if index < self.start_index {
+                return None;
+            }
+            self.items.get(index - self.start_index).copied()
+        }
+        fn prefix_letter(&self, start: usize) -> bool {
+            self.first_letter.is_some_and(|first| first < start)
+        }
+        fn push_item(&mut self, ch: u8, kind: SepItemKind) {
+            // A pending match ending at the previous
+            // item is fragment-final only if a boundary
+            // intervened (that boundary already marked
+            // it); a following item in the same fragment
+            // makes it a head/medial match.
+            if !self.pending_boundary {
+                for pending in &mut self.pending {
+                    if pending.end == self.total_len && pending.end_aligned.is_none() {
+                        pending.end_aligned = Some(false);
+                    }
+                }
+            }
+            let item = SepItem {
+                ch,
+                kind,
+                boundary_before: self.pending_boundary,
+                sep_run_before: self.sep_run,
+            };
+            self.pending_boundary = false;
+            self.sep_run = 0;
+            self.prev_digit = false;
+            if kind == SepItemKind::Letter && self.first_letter.is_none() {
+                self.first_letter = Some(self.total_len);
+            }
+            self.items.push_back(item);
+            self.total_len += 1;
+            while self.items.len() > 96 {
+                self.items.pop_front();
+                self.start_index += 1;
+            }
+            self.detect_on_item();
+            if kind == SepItemKind::Wildcard {
+                // A benign word may end before a wildcard
+                // item (`secre-tary$=`, `secre-tary2=` in
+                // the wildcard digit readings).
+                self.shield_check(self.total_len - 1);
+            }
+            self.cleanup();
+        }
+        fn push_letter(&mut self, c: char) {
+            let c = if c == 'z' { 's' } else { c };
+            self.push_item(c as u8, SepItemKind::Letter);
+        }
+        fn boundary(&mut self, structural: bool) {
+            if structural {
+                self.sep_run = self.sep_run.saturating_add(1).min(32);
+            }
+            self.pending_boundary = true;
+            self.last_boundary_pos = Some(self.total_len);
+            for pending in &mut self.pending {
+                if pending.end == self.total_len && pending.end_aligned.is_none() {
+                    pending.end_aligned = Some(true);
+                }
+            }
+            // A benign word may end at this boundary
+            // (`secre-tary-general=`).
+            self.shield_check(self.total_len);
+            self.cleanup();
+        }
+        fn finish_assignment(&mut self) -> bool {
+            if self.sep_run > 0 {
+                let run = self.sep_run as usize;
+                let end = self.total_len;
+                self.detect_boundary_end(run, end);
+            }
+            for pending in &mut self.pending {
+                if pending.end_aligned.is_none() {
+                    pending.end_aligned = Some(true);
+                }
+            }
+            self.shield_check(self.total_len);
+            let armed = self.armed
+                || self
+                    .pending
+                    .iter()
+                    .any(|pending| pending.anchored() == Some(true));
+            *self = SepVariant::default();
+            armed
+        }
+        fn cleanup(&mut self) {
+            let total = self.total_len;
+            let mut armed = self.armed;
+            self.pending.retain(|pending| match pending.anchored() {
+                Some(false) => false,
+                // Held pending while a benign alignment
+                // covering the match could still complete
+                // (a benign span is at most 34 items:
+                // anchors outnumber wildcards over at
+                // most a 17-letter plural form).
+                Some(true) => {
+                    if total.saturating_sub(pending.start) > 40 {
+                        armed = true;
+                        false
+                    } else {
+                        true
+                    }
+                }
+                None => true,
+            });
+            self.armed = armed;
+        }
+        fn add_pending(
+            &mut self,
+            start: usize,
+            end: usize,
+            pattern: &'static str,
+            is_tail: bool,
+            wildcards: usize,
+            framed: bool,
+            first_literal: bool,
+            start_aligned: bool,
+            end_aligned: Option<bool>,
+        ) {
+            let prefix_letter = self.prefix_letter(start);
+            if is_tail && !prefix_letter {
+                return;
+            }
+            if self
+                .pending
+                .iter()
+                .any(|p| p.start == start && p.end == end && p.pattern == pattern)
+            {
+                return;
+            }
+            self.pending.push(SepPending {
+                start,
+                end,
+                pattern,
+                is_tail,
+                anchors: pattern.len() - wildcards,
+                wildcards,
+                framed,
+                first_literal,
+                start_aligned,
+                end_aligned,
+                prefix_letter,
+            });
+            // A trailing-boundary match is detected only
+            // once the following fragment starts, after
+            // the boundary that could end a benign span
+            // at its end; check that span now.
+            let end_boundary_known = end_aligned == Some(true)
+                || self
+                    .item_at(end)
+                    .is_some_and(|it| it.boundary_before || it.kind == SepItemKind::Wildcard);
+            if end_boundary_known {
+                self.shield_check(end);
+            }
+        }
+        /// Walk pattern tokens backwards from item
+        /// `end` (exclusive), consuming items and the
+        /// separator runs before them as wildcard
+        /// tokens. Returns the first item index, the
+        /// wildcard count, whether a separator token
+        /// was consumed, whether the match starts on a
+        /// separator token, and whether its first token
+        /// is a literal letter.
+        fn walk_back(&self, end: usize, pattern: &str) -> Option<(usize, usize, bool, bool, bool)> {
+            let bytes = pattern.as_bytes();
+            let mut p = bytes.len();
+            let mut i = end;
+            let mut wildcards = 0usize;
+            let mut boundary_included = false;
+            loop {
+                if i == 0 {
+                    return None;
+                }
+                let item = self.item_at(i - 1)?;
+                p -= 1;
+                if item.ch == b'?' {
+                    wildcards += 1;
+                } else if item.ch != bytes[p] {
+                    return None;
+                }
+                if p == 0 {
+                    return Some((i - 1, wildcards, boundary_included, false, item.ch != b'?'));
+                }
+                let run = item.sep_run_before as usize;
+                if run > 0 {
+                    let take = run.min(p);
+                    wildcards += take;
+                    boundary_included = true;
+                    p -= take;
+                    if p == 0 {
+                        return Some((i - 1, wildcards, boundary_included, true, false));
+                    }
+                }
+                i -= 1;
+            }
+        }
+        fn start_aligned(&self, start: usize, start_on_boundary: bool) -> bool {
+            if start_on_boundary {
+                // A leading separator consumed as a
+                // letter is fragment-aligned only with
+                // no prefix fragment (`-in=` judges,
+                // `check-in=` reading `?in` stands).
+                start == 0
+            } else {
+                start == 0 || self.item_at(start).is_some_and(|item| item.boundary_before)
+            }
+        }
+        fn detect_on_item(&mut self) {
+            let n = self.total_len;
+            if n == 0 {
+                return;
+            }
+            let Some(cur) = self.item_at(n - 1) else {
+                return;
+            };
+            // A separator-involving match is at most 14
+            // items long, so detection only runs near a
+            // boundary.
+            let near_boundary = self
+                .last_boundary_pos
+                .is_some_and(|pos| n.saturating_sub(pos) <= 18);
+            if !near_boundary && cur.sep_run_before == 0 {
+                return;
+            }
+            const TAIL_WORDS: &[&str] = &["word", "words", "code", "phrase", "pair"];
+            let patterns = STRONG_NOUNS
+                .iter()
+                .map(|p| (*p, false))
+                .chain(MEDIUM_NOUNS.iter().map(|p| (*p, false)))
+                .chain(WEAK_NOUNS.iter().map(|p| (*p, false)))
+                .chain(TAIL_WORDS.iter().map(|p| (*p, true)));
+            for (pattern, is_tail) in patterns {
+                let last = pattern.as_bytes()[pattern.len() - 1];
+                if cur.ch != b'?' && cur.ch != last {
+                    continue;
+                }
+                // Joined reading: the noun letters cross
+                // a separator boundary inside the span.
+                let len = pattern.len();
+                if len <= n && n - len >= self.start_index {
+                    let start = n - len;
+                    let mut ok = true;
+                    let mut boundary_inside = false;
+                    let mut wildcards = 0usize;
+                    for index in start..n {
+                        let Some(item) = self.item_at(index) else {
+                            ok = false;
+                            break;
+                        };
+                        if item.ch == b'?' {
+                            wildcards += 1;
+                        } else if item.ch != pattern.as_bytes()[index - start] {
+                            ok = false;
+                            break;
+                        }
+                        if index > start && item.boundary_before {
+                            boundary_inside = true;
+                        }
+                    }
+                    if ok && boundary_inside {
+                        let first_literal = self.item_at(start).is_some_and(|item| item.ch != b'?');
+                        let start_aligned = self.start_aligned(start, false);
+                        self.add_pending(
+                            start,
+                            n,
+                            pattern,
+                            is_tail,
+                            wildcards,
+                            first_literal && cur.ch != b'?',
+                            first_literal,
+                            start_aligned,
+                            None,
+                        );
+                    }
+                }
+                // Substitution reading: separator
+                // characters are one-letter wildcard
+                // tokens inside the match.
+                if let Some((start, wildcards, boundary_included, on_boundary, first_literal)) =
+                    self.walk_back(n, pattern)
+                {
+                    if boundary_included {
+                        let start_aligned = self.start_aligned(start, on_boundary);
+                        self.add_pending(
+                            start,
+                            n,
+                            pattern,
+                            is_tail,
+                            wildcards,
+                            first_literal && cur.ch != b'?',
+                            first_literal,
+                            start_aligned,
+                            None,
+                        );
+                    }
+                }
+            }
+            if cur.sep_run_before > 0 {
+                let run = cur.sep_run_before as usize;
+                self.detect_boundary_end(run, n - 1);
+            }
+        }
+        /// Matches ending on the separator run before
+        /// item `end` (`ke-value=` reading `ke?`,
+        /// `secre-value=` reading `secre?`,
+        /// `p--value=` reading `p??`): the trailing
+        /// separator is a wildcard token and the match
+        /// is fragment-final, as the symbol twin
+        /// `ke$-value=` is a whole spliced segment.
+        fn detect_boundary_end(&mut self, run: usize, end: usize) {
+            if end == 0 {
+                return;
+            }
+            let Some(prev) = self.item_at(end - 1) else {
+                return;
+            };
+            const TAIL_WORDS: &[&str] = &["word", "words", "code", "phrase", "pair"];
+            let patterns = STRONG_NOUNS
+                .iter()
+                .map(|p| (*p, false))
+                .chain(MEDIUM_NOUNS.iter().map(|p| (*p, false)))
+                .chain(WEAK_NOUNS.iter().map(|p| (*p, false)))
+                .chain(TAIL_WORDS.iter().map(|p| (*p, true)));
+            for (pattern, is_tail) in patterns {
+                for take in 1..=run.min(pattern.len() - 1) {
+                    let prefix = &pattern[..pattern.len() - take];
+                    let last = prefix.as_bytes()[prefix.len() - 1];
+                    if prev.ch != b'?' && prev.ch != last {
+                        continue;
+                    }
+                    if let Some((start, wildcards, _, on_boundary, first_literal)) =
+                        self.walk_back(end, prefix)
+                    {
+                        let start_aligned = self.start_aligned(start, on_boundary);
+                        self.add_pending(
+                            start,
+                            end,
+                            pattern,
+                            is_tail,
+                            wildcards + take,
+                            false,
+                            first_literal,
+                            start_aligned,
+                            Some(true),
+                        );
+                    }
+                }
+            }
+        }
+        /// Discard pending matches contained in an exact
+        /// benign word (plural forms included) whose
+        /// span ends at `be`, where the caller has
+        /// established that `be` is an alignment point
+        /// (a boundary, a wildcard item, or the
+        /// assignment). The benign span itself may be
+        /// split by separators or wildcards
+        /// (`secre-tary=`, `dress-co-de=`), with literal
+        /// anchors outnumbering wildcards, mirroring
+        /// the spliced benign judgement.
+        fn shield_check(&mut self, be: usize) {
+            if self.pending.is_empty() || be == 0 {
+                return;
+            }
+            // Only spans that could contain a pending
+            // match are worth checking.
+            let max_start = self.pending.iter().map(|p| p.start).max().unwrap_or(0);
+            if self.pending.iter().all(|p| p.end > be) {
+                return;
+            }
+            let mut shields: Vec<(usize, usize)> = Vec::new();
+            for bs in be.saturating_sub(40)..be {
+                if bs > max_start {
+                    break;
+                }
+                if bs < self.start_index {
+                    continue;
+                }
+                let aligned = bs == 0
+                    || self.item_at(bs).is_some_and(|item| item.boundary_before)
+                    || (bs > 0
+                        && self
+                            .item_at(bs - 1)
+                            .is_some_and(|item| item.kind == SepItemKind::Wildcard));
+                if aligned && self.span_is_benign(bs, be) {
+                    shields.push((bs, be));
+                }
+            }
+            if !shields.is_empty() {
+                self.pending.retain(|pending| {
+                    !shields
+                        .iter()
+                        .any(|(bs, be)| *bs <= pending.start && pending.end <= *be)
+                });
+            }
+        }
+        fn span_is_benign(&self, bs: usize, be: usize) -> bool {
+            let len = be - bs;
+            if !(6..=40).contains(&len) {
+                return false;
+            }
+            // Allocation-free: separator floods reach
+            // this check at every boundary while a
+            // match is pending.
+            let mut form = [0u8; 40];
+            let mut stripped = [0u8; 40];
+            let mut stripped_len = 0usize;
+            let mut wildcards = 0usize;
+            for index in bs..be {
+                let Some(item) = self.item_at(index) else {
+                    return false;
+                };
+                form[index - bs] = item.ch;
+                if item.ch == b'?' {
+                    wildcards += 1;
+                } else {
+                    stripped[stripped_len] = item.ch;
+                    stripped_len += 1;
+                }
+            }
+            if len - wildcards <= wildcards || stripped_len > 17 {
+                return false;
+            }
+            fn form_matches_benign(form: &[u8], pattern: bool) -> bool {
+                fn eq(form: &[u8], expected: impl Iterator<Item = u8>, pattern: bool) -> bool {
+                    form.iter()
+                        .copied()
+                        .zip(expected)
+                        .all(|(f, e)| f == e || (pattern && f == b'?'))
+                }
+                BENIGN_SEGMENTS.iter().any(|word| {
+                    let word = word.as_bytes();
+                    ["", "s", "es"].iter().any(|suffix| {
+                        form.len() == word.len() + suffix.len()
+                            && eq(form, word.iter().copied().chain(suffix.bytes()), pattern)
+                    }) || (word.ends_with(b"y")
+                        && form.len() == word.len() + 2
+                        && eq(
+                            form,
+                            word[..word.len() - 1]
+                                .iter()
+                                .copied()
+                                .chain(b"ies".iter().copied()),
+                            pattern,
+                        ))
+                })
+            }
+            form_matches_benign(&stripped[..stripped_len], false)
+                || (len <= 17 && form_matches_benign(&form[..len], true))
+        }
+    }
+    /// The separator-splice reading under the same
+    /// ten digit/unfolded variants as the segment
+    /// group, so digit and unfolded splices compose
+    /// with separator splices (`s3cre-t=`,
+    /// `secr\u{e9}-t=` judge; `m0n-key=` stands).
+    #[derive(Default)]
+    struct SepReading {
+        variants: [SepVariant; 10],
+    }
+    impl SepReading {
+        fn push_letter(&mut self, c: char) {
+            for variant in &mut self.variants {
+                variant.push_letter(c);
+            }
+        }
+        fn push_symbol(&mut self) {
+            for variant in &mut self.variants {
+                variant.push_item(b'?', SepItemKind::Wildcard);
+            }
+        }
+        fn push_unfolded(&mut self) {
+            for (index, variant) in self.variants.iter_mut().enumerate() {
+                if index & 1 == 0 {
+                    variant.push_item(b'?', SepItemKind::Wildcard);
+                } else {
+                    variant.prev_digit = false;
+                }
+            }
+        }
+        fn push_digit(&mut self, c: char) {
+            let leet = match c {
+                '0' => 'o',
+                '1' => 'i',
+                '3' => 'e',
+                '4' => 'a',
+                '5' => 's',
+                '7' => 't',
+                _ => '?',
+            };
+            for (index, variant) in self.variants.iter_mut().enumerate() {
+                let collapsed = variant.prev_digit;
+                let leet_kind = if leet == '?' {
+                    SepItemKind::Wildcard
+                } else {
+                    SepItemKind::Leet
+                };
+                match index / 2 {
+                    0 => {}
+                    1 => variant.push_item(leet as u8, leet_kind),
+                    2 => variant.push_item(b'?', SepItemKind::Wildcard),
+                    3 if !collapsed => variant.push_item(leet as u8, leet_kind),
+                    4 if !collapsed => variant.push_item(b'?', SepItemKind::Wildcard),
+                    _ => {}
+                }
+                variant.prev_digit = true;
+            }
+        }
+        fn boundary(&mut self, structural: bool) {
+            for variant in &mut self.variants {
+                variant.boundary(structural);
+            }
+        }
+        fn finish_assignment(&mut self) -> bool {
+            let mut armed = false;
+            for variant in &mut self.variants {
+                armed |= variant.finish_assignment();
+            }
+            armed
+        }
+    }
+
     /// Fold an accented Latin letter to its base
     /// letter(s); `None` for anything else.
     fn fold_accent(c: char) -> Option<&'static str> {
@@ -3156,6 +3795,12 @@ pub fn looks_sensitive(text: &str) -> bool {
             // separating (`pa$$word=`); structural
             // separators split both.
             let mut spliced = KeySegmentGroup::default();
+            // Parallel separator-splice reading:
+            // structural separators splice inside the
+            // key spelling instead of only splitting it
+            // (`p-n=`, `sec-ret=` judge like their
+            // symbol twins; `hello-world=` stands).
+            let mut sep_reading = SepReading::default();
             let mut context_credential = false;
             // Plain-fragment arming accrued inside the
             // current spliced segment, deferred until
@@ -3226,8 +3871,10 @@ pub fn looks_sensitive(text: &str) -> bool {
                     // `password=<LF>abc123` is an
                     // assignment.
                     let has_value = last_value_pos.is_some_and(|pos| pos > idx);
+                    let sep_armed = sep_reading.finish_assignment();
                     if has_value
-                        && (context_credential
+                        && (sep_armed
+                            || context_credential
                             || completion_arms(
                                 &segment,
                                 &spliced,
@@ -3264,6 +3911,7 @@ pub fn looks_sensitive(text: &str) -> bool {
                     // transitions.
                     segment.push_digit(c);
                     spliced.push_digit(c);
+                    sep_reading.push_digit(c);
                     prev = Some(c);
                     continue;
                 }
@@ -3290,6 +3938,7 @@ pub fn looks_sensitive(text: &str) -> bool {
                                     && next.is_some_and(|n| n.is_ascii_lowercase()))
                         });
                     if camel_boundary {
+                        sep_reading.boundary(false);
                         context_credential |= completion_arms(
                             &segment,
                             &spliced,
@@ -3311,14 +3960,17 @@ pub fn looks_sensitive(text: &str) -> bool {
                         Some((first, second)) => {
                             segment.push_letter(first);
                             spliced.push_letter(first);
+                            sep_reading.push_letter(first);
                             if let Some(second) = second {
                                 segment.push_letter(second);
                                 spliced.push_letter(second);
+                                sep_reading.push_letter(second);
                             }
                         }
                         None => {
                             segment.push_letter(c.to_ascii_lowercase());
                             spliced.push_letter(c.to_ascii_lowercase());
+                            sep_reading.push_letter(c.to_ascii_lowercase());
                         }
                     }
                 } else if c.is_alphabetic() {
@@ -3332,6 +3984,7 @@ pub fn looks_sensitive(text: &str) -> bool {
                     // reading and stand.
                     segment.push_unfolded();
                     spliced.push_unfolded();
+                    sep_reading.push_unfolded();
                 } else if !c.is_whitespace()
                     && !matches!(
                         c,
@@ -3366,9 +4019,13 @@ pub fn looks_sensitive(text: &str) -> bool {
                     prev_has_letter = segment.has_letter_segment();
                     segment.clear();
                     spliced.push_symbol();
+                    sep_reading.push_symbol();
                 } else {
                     // Any other character is a segment
-                    // separator inside the key context.
+                    // separator inside the key context,
+                    // and a splice position in the
+                    // separator-splice reading.
+                    sep_reading.boundary(true);
                     context_credential |= completion_arms(
                         &segment,
                         &spliced,
@@ -4660,6 +5317,146 @@ mod tests {
         ] {
             assert!(!looks_sensitive(t), "{t}");
         }
+        // Separator splices inside the key spelling
+        // judge by the same category as symbol splices:
+        // a structural separator replacing a noun letter
+        // (`p-n=`) or inserted between noun letters
+        // (`sec-ret=`) is a splice position, for every
+        // excluded separator, at every split position,
+        // doubled, and in whitespace/fullwidth/
+        // typographic/NBSP spellings. Short values, so
+        // no other layer rescues.
+        for sep in [
+            '_', '-', '.', '/', '\\', '(', ')', '[', ']', '{', '}', '<', '>', '"', '\'', '`', ',',
+            ';', ' ', '\t',
+        ] {
+            for word in ["pin", "key", "otp", "token", "secret", "password", "login"] {
+                for split in 1..word.len() {
+                    // Inserted between noun letters.
+                    let inserted = format!("{}{}{}=v", &word[..split], sep, &word[split..]);
+                    assert!(looks_sensitive(&inserted), "{inserted:?}");
+                    // Replacing the noun letter at the split.
+                    let replaced = format!("{}{}{}=v", &word[..split], sep, &word[split + 1..]);
+                    assert!(looks_sensitive(&replaced), "{replaced:?}");
+                }
+            }
+        }
+        for t in [
+            // Doubled separators, colon forms, and
+            // canonical kin (fullwidth, typographic,
+            // NBSP) of the excluded list.
+            "pa__word=v",
+            "pa--word=v",
+            "pa..word=v",
+            "pa//word=v",
+            "pa  word=v",
+            "sec--ret=v",
+            "p-n: v",
+            "sec-ret: v",
+            "p\u{ff3f}n=v",
+            "p\u{ff0e}n=v",
+            "p\u{2019}n=v",
+            "p\u{201c}n=v",
+            "p\u{2013}n=v",
+            "p\u{ff0f}n=v",
+            "p\u{ff3c}n=v",
+            "p\u{ff1b}n=v",
+            "p\u{ff0c}n=v",
+            "p\u{a0}n=v",
+            "sec\u{a0}ret=v",
+            "tok\u{2013}en=v",
+            "log\u{2013}in=v",
+            "p n=v",
+            "k y=v",
+            "t ken=v",
+            "s cret=v",
+            "sec ret=v",
+            "tok en=v",
+            // Separator splices inside compounds and
+            // at fragment edges, with their neighbours.
+            "vault-secre-t=v",
+            "secre-t-value=v",
+            "my-p-n=v",
+            "vault-p-n=v",
+            "ke-value=v",
+            "vault-ke-value=v",
+            "p--value=v",
+            "vault-p--value=v",
+            "-in=v",
+            "-in-value=v",
+            "-ecret=v",
+            "vault-ecret=v",
+            "vault-co-de=v",
+            "vault-c-de=v",
+            "x-co-de=v",
+            "logIn=v",
+            "s3cre-t=v",
+            "secre-t2=v",
+            "p-!n=v",
+            "pa$-word=v",
+            "pa-$word=v",
+        ] {
+            assert!(looks_sensitive(t), "{t:?}");
+        }
+        for t in [
+            // Benign split spellings stand: a separator
+            // joining two ordinary words is not a splice
+            // inside a credential noun, including where
+            // a naive joined reading would over-judge
+            // (`secretary-general` via the `secret`
+            // head, `monkey_business` via the `key`
+            // medial, `check-in`/`sign-in` via `?in`).
+            "secretary-general=v",
+            "secretary_general=v",
+            "monkey_business=v",
+            "monkey-business=v",
+            "hello-world=v",
+            "well-known=v",
+            "mother-in-law=v",
+            "state-of-the-art=v",
+            "check-in=v",
+            "sign-in=v",
+            "my_document=v",
+            "user_name=v",
+            "file_name=v",
+            "example.com=v",
+            "config.json=v",
+            "home/user=v",
+            "dress-code=v",
+            "zip-code=v",
+            "dress code=v",
+            "zip code=v",
+            "hello world=v",
+            "secretary general=v",
+            "hello-world: v",
+            "check-in: v",
+            "secretary-general: v",
+            // A separator inside an exact benign word
+            // does not rename it, alone or in a compound.
+            "secre-tary=v",
+            "secre-taries=v",
+            "secre-tary-general=v",
+            "ha-shtag=v",
+            "dress-co-de=v",
+            "zip-co-de=v",
+            "keyboard-shortcut=v",
+            "author-general=v",
+            "hashtag-value=v",
+            "pinball-value=v",
+            // Unanchored separator shapes stand like
+            // their symbol twins.
+            "bike-value=v",
+            "vault-$$y=v",
+            "x-in=v",
+            "mon-ey=v",
+        ] {
+            assert!(!looks_sensitive(t), "{t:?}");
+        }
+        // Separator floods stay bounded and benign.
+        let flood = format!("{}=v", "hello-world-".repeat(8000));
+        assert!(!looks_sensitive(&flood));
+        let flood = format!("{}=v", "secre-t-".repeat(8000));
+        assert!(looks_sensitive(&flood));
     }
 
     #[test]
