@@ -372,13 +372,26 @@ pub fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
     a
 }
 
+/// Greatest common divisor of `a` and `b`, matching the
+/// identical calculator leap21/leap7 `gcd_u128` copies
+/// this replaces. `gcd_u128(0, 0)` is zero, as the
+/// copies had it; mixed-type gcd variants stay held.
+pub fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         adler32, adler32_chunked, be_u16, be_u32, be_uint, below_max1, below_with, compensated_add,
         compensated_add_finite, constant_time_eq, crc32, decompose_f64, der_len, der_wrap,
-        exp_neg_parts, fnv1a64, gcd_u64, le_u32, le_u64, leb_u32, lit_code, norm360, png_chunk,
-        put_string, put_u32, splitmix64_next, union_find, unit_f64, xorshift64_below,
+        exp_neg_parts, fnv1a64, gcd_u128, gcd_u64, le_u32, le_u64, leb_u32, lit_code, norm360,
+        png_chunk, put_string, put_u32, splitmix64_next, union_find, unit_f64, xorshift64_below,
         xorshift64_next, xorshift64star_next,
     };
 
@@ -772,5 +785,15 @@ mod tests {
         assert_eq!(gcd_u64(48, 36), 12);
         assert_eq!(gcd_u64(17, 13), 1);
         assert_eq!(gcd_u64(u64::MAX, u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn gcd_u128_pins_calculator_copies() {
+        assert_eq!(gcd_u128(0, 0), 0);
+        assert_eq!(gcd_u128(0, 5), 5);
+        assert_eq!(gcd_u128(5, 0), 5);
+        assert_eq!(gcd_u128(48, 36), 12);
+        assert_eq!(gcd_u128(17, 13), 1);
+        assert_eq!(gcd_u128(u128::MAX, u128::MAX), u128::MAX);
     }
 }
