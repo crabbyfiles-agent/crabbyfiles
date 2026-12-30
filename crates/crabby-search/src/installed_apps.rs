@@ -38,6 +38,13 @@ pub const MAX_INSTALLED_APPS: usize = 2_000;
 pub const MAX_APP_DIRS_VISITED: usize = 512;
 pub const MAX_APP_SCAN_DEPTH: usize = 4;
 pub const MAX_ENTRY_FILE_BYTES: u64 = 256 * 1024;
+/// Aggregate entry-file bytes read per enumeration:
+/// the per-file cap times the entries-seen cap let
+/// tens of thousands of symlinks to one max-size
+/// hidden entry multiply into gigabytes of read/parse
+/// at startup, because rejected entries advanced no
+/// budget. Past this, the scan reports truncation.
+pub const MAX_APP_SCAN_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct InstalledApp {
@@ -841,6 +848,7 @@ struct Scanner {
     seen_ids: HashSet<String>,
     dirs_visited: usize,
     entries_seen: usize,
+    bytes_read: usize,
     desktop_env: Option<String>,
 }
 
@@ -933,6 +941,15 @@ impl Scanner {
                 continue;
             };
             if lower.ends_with(".app") && (meta.is_dir() || meta.file_type().is_symlink()) {
+                if self.bytes_read >= MAX_APP_SCAN_BYTES {
+                    self.report.truncated = true;
+                    return true;
+                }
+                // Charge the per-file cap: bundle_app may
+                // read one capped Info.plist.
+                self.bytes_read = self
+                    .bytes_read
+                    .saturating_add(MAX_ENTRY_FILE_BYTES as usize);
                 let app = bundle_app(dir, &name_os, &path, &meta);
                 self.push(app);
             } else if meta.is_dir() {
@@ -951,6 +968,10 @@ impl Scanner {
                     Err(_) => self.report.truncated = true,
                 }
             } else if lower.ends_with(".desktop") {
+                if self.bytes_read >= MAX_APP_SCAN_BYTES {
+                    self.report.truncated = true;
+                    return true;
+                }
                 let text = if meta.is_file() {
                     // Open through the pinned parent without
                     // following a swapped-in symlink.
@@ -968,6 +989,9 @@ impl Scanner {
                 } else {
                     None
                 };
+                if let Some(text) = &text {
+                    self.bytes_read = self.bytes_read.saturating_add(text.len());
+                }
                 let app = text.and_then(|text| {
                     parse_desktop_entry(&text, &path, self.desktop_env.as_deref())
                 });
@@ -1021,6 +1045,7 @@ pub fn scan_installed_apps_with_env(
         seen_ids: HashSet::new(),
         dirs_visited: 0,
         entries_seen: 0,
+        bytes_read: 0,
         desktop_env: desktop_env
             .map(str::trim)
             .filter(|e| !e.is_empty())

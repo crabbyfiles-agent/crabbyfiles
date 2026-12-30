@@ -723,6 +723,13 @@ impl SavedSearchStore {
         out
     }
     pub fn get(&self, name: &str) -> Option<&SavedSearch> {
+        // Reject over-long names before folding: folding
+        // allocates/copies the whole supplied name, so a
+        // multi-MB lookup name must not be folded just to
+        // miss. Stored names are at most 80 chars.
+        if crate::char_count_exceeds(name.trim(), 80) {
+            return None;
+        }
         let key = saved_name_key(name);
         self.searches
             .iter()
@@ -791,6 +798,9 @@ impl SavedSearchStore {
         Ok(self.searches.last().unwrap())
     }
     pub fn remove(&mut self, name: &str) -> bool {
+        if crate::char_count_exceeds(name.trim(), 80) {
+            return false;
+        }
         let before = self.searches.len();
         let key = saved_name_key(name);
         self.searches.retain(|s| saved_name_key(&s.name) != key);
@@ -798,6 +808,9 @@ impl SavedSearchStore {
     }
     /// Mark a saved search as run now. Returns its query.
     pub fn record_run(&mut self, name: &str, now_unix: i64) -> Option<String> {
+        if crate::char_count_exceeds(name.trim(), 80) {
+            return None;
+        }
         let key = saved_name_key(name);
         let entry = self
             .searches

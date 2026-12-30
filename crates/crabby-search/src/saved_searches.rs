@@ -536,7 +536,10 @@ impl SavedSearches {
         let mut inner = self.lock();
         inner.refresh_if_changed();
         let Some(entry) = inner.store.get(name).cloned() else {
-            return Err(format!("no saved search named {name:?}"));
+            // Bounded echo: the supplied name is
+            // untrusted and may be megabytes.
+            let (shown, _) = crate::bounded_char_prefix(name, 80);
+            return Err(format!("no saved search named {shown:?}"));
         };
         if inner.status == SourceStatus::NotWired {
             return Ok(AppliedSavedSearch {

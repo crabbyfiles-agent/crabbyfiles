@@ -264,19 +264,45 @@ pub fn pattern_matches(pattern: &str, label: &str) -> bool {
 type FoldedComponent = Vec<char>;
 
 fn fold_component(s: &str) -> FoldedComponent {
+    // Filesystem-equivalence folding, applied to pattern
+    // and label alike (case already folds universally,
+    // even on case-sensitive filesystems): Win32 strips
+    // trailing dots/spaces per component and treats
+    // `name:stream` as an alternate data stream of
+    // `name`, and normalization-insensitive filesystems
+    // (APFS) equate composed/decomposed spellings. An
+    // exclusion that folds more narrowly than the
+    // filesystem is evadable by respelling (`id.key `,
+    // `server.key::$DATA`, decomposed `private`), which
+    // leaks exactly the files it exists to hide.
+    // `.`/`..` keep their path meaning.
+    let s = if s == "." || s == ".." {
+        s
+    } else {
+        let s = s.split(':').next().unwrap_or(s);
+        let trimmed = s.trim_end_matches(['.', ' ']);
+        if trimmed.is_empty() {
+            s
+        } else {
+            trimmed
+        }
+    };
     let mut out: FoldedComponent = Vec::with_capacity(s.len());
     for c in s.chars() {
-        if matches!(c, 'ß' | 'ẞ') {
-            out.push('s');
-            out.push('s');
-        } else if c == 'ς' {
-            // Final sigma: Σ lowercases to σ, so a
-            // naturally spelled Greek exclusion ending
-            // in ς must fold to the same form.
-            out.push('σ');
-        } else {
-            out.extend(c.to_lowercase());
+        if crate::model::is_format_char(c) {
+            continue;
         }
+        // Shared matching fold: lowercase, diacritic and
+        // combining-mark stripping, ß/ligature expansion,
+        // final sigma, fullwidth -- one fold, so composed
+        // and decomposed spellings cannot drift apart.
+        crate::model::fold_char(c, &mut |f| out.push(f));
+    }
+    // Folding can itself produce trailing spaces (NBSP
+    // and friends fold to space); Win32 equivalence
+    // applies to the folded form too.
+    while out.len() > 1 && matches!(out.last(), Some('.' | ' ')) {
+        out.pop();
     }
     out
 }
@@ -1085,6 +1111,11 @@ pub fn plan_index_maintenance(
         conditions.disk_free_bytes as u128 >= need
     };
 
+    // Prepare exclusions once for the whole run:
+    // refolding every pattern per root multiplied
+    // planner work by the root count for identical
+    // verdicts.
+    let prepared_exclusions = PreparedExclusions::new(&policy.exclusion_patterns);
     for root in roots.iter().take(MAX_ROOTS) {
         let label: String = root.label.chars().take(MAX_LABEL_CHARS).collect();
         if !seen_labels.insert(label.to_ascii_lowercase()) {
@@ -1095,7 +1126,9 @@ pub fn plan_index_maintenance(
             .last_indexed_at
             .map(|at| conditions.now.saturating_sub(at));
         let stale_pm = staleness_permille(age, policy);
-        let excluded_root = exclusion_for(&policy.exclusion_patterns, &label);
+        let excluded_root = prepared_exclusions
+            .exclusion_index(&PreparedExclusionLabel::new(&label))
+            .map(|i| policy.exclusion_patterns[i].as_str());
         let mut plan = RootPlan {
             label: label.clone(),
             kind: root.kind,
@@ -1120,10 +1153,15 @@ pub fn plan_index_maintenance(
             (
                 RootAction::PurgeExcluded,
                 match excluded_root {
-                    Some(p) => format!(
-                        "root matches exclusion pattern {p:?}; its {} indexed file(s) must be purged",
-                        root.indexed_files
-                    ),
+                    Some(p) => {
+                        // Bounded echo: patterns are
+                        // host-supplied and may be huge.
+                        let (shown, _) = crate::bounded_char_prefix(p, 128);
+                        format!(
+                            "root matches exclusion pattern {shown:?}; its {} indexed file(s) must be purged",
+                            root.indexed_files
+                        )
+                    }
                     None => format!(
                         "{} indexed file(s) now match exclusion patterns and must be purged",
                         root.excluded_indexed_files
@@ -1450,6 +1488,17 @@ mod tests {
         assert!(pattern_matches("Home/Secret", "home/secret/file.txt"));
         assert!(!pattern_matches("", "x"));
         assert!(!pattern_matches(".ssh", ""));
+    }
+
+    #[test]
+    fn exclusion_respelled_components_still_match() {
+        // Win32 trailing dot/space and ADS respellings.
+        assert!(pattern_matches("*.key", "certs/id.key "));
+        assert!(pattern_matches("*.key", "certs/server.key::$DATA"));
+        assert!(pattern_matches("private", "home/private./notes.txt"));
+        // Decomposed spelling folds like composed.
+        assert!(pattern_matches("caf\u{e9}", "home/cafe\u{301}/notes.txt"));
+        assert!(!pattern_matches("*.key", "certs/keyring.txt"));
     }
 
     #[test]
