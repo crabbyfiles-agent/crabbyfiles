@@ -2378,7 +2378,18 @@ impl HttpCache {
             self.entries.remove(key);
         }
         if let Some(dir) = &self.disk_dir {
-            let _ = std::fs::remove_file(disk_path_for(dir, &entry));
+            // A surviving variant of this URL with the identical
+            // secondary key shares this disk file (the re-key
+            // collision shape): deleting it would orphan the
+            // survivor. Same-URL variants are capped, so this
+            // check stays bounded.
+            let path = disk_path_for(dir, &entry);
+            let survivor_shares = self.entries.get(key).map_or(false, |variants| {
+                variants.iter().any(|e| disk_path_for(dir, e) == path)
+            });
+            if !survivor_shares {
+                let _ = std::fs::remove_file(path);
+            }
         }
     }
 
@@ -2759,6 +2770,27 @@ impl HttpCache {
             }
             let _ = write_entry_file(dir, &out);
         }
+        // Drop siblings the re-key now collides with (the
+        // updated variant itself, at `index`, stays), exactly
+        // as `revalidated_for_request` does. Without this two
+        // variants share one secondary key and one disk file,
+        // and eviction accounting can remove the wrong one
+        // and end over the byte cap.
+        let mut self_index = index;
+        let mut i = 0;
+        while i < self.entries[&key].len() {
+            let collides = i != self_index
+                && self.entries[&key][i].vary_fields == out.vary_fields
+                && self.entries[&key][i].vary_values == out.vary_values;
+            if collides {
+                self.remove_variant(&key, i);
+                if i < self_index {
+                    self_index -= 1;
+                }
+            } else {
+                i += 1;
+            }
+        }
         // Merged headers can grow the entry past either cap.
         self.evict_to_cap();
         true
@@ -2781,32 +2813,27 @@ impl HttpCache {
             }
         }
         order.sort_by_key(|&(access, stored, _, i, _)| (access, stored, i));
-        // Victim prefix, identified by secondary key (stable
-        // under removal, unlike the variant index) while the
-        // borrows in `order` are live; only victims are cloned.
-        let mut victims: Vec<(String, Vec<String>, Vec<Option<String>>)> = Vec::new();
+        // Victim prefix, identified by (URL, variant index):
+        // the secondary key alone is not a unique identity
+        // (a re-key collision can leave two variants sharing
+        // it), and removing the first key match instead of
+        // the accounted LRU victim can end over the byte cap.
+        // Only victim keys are cloned while `order` borrows.
+        let mut victims: Vec<(String, usize)> = Vec::new();
         for &(_, _, key, i, bytes) in &order {
             if total_bytes <= self.cap_bytes && total_len <= MAX_CACHE_ENTRIES {
                 break;
             }
-            let entry = &self.entries[key][i];
-            victims.push((
-                key.clone(),
-                entry.vary_fields.clone(),
-                entry.vary_values.clone(),
-            ));
+            victims.push((key.clone(), i));
             total_bytes = total_bytes.saturating_sub(bytes);
             total_len = total_len.saturating_sub(1);
         }
         drop(order);
-        for (key, fields, values) in victims {
-            if let Some(index) = self.entries.get(&key).and_then(|variants| {
-                variants
-                    .iter()
-                    .position(|e| e.vary_fields == fields && e.vary_values == values)
-            }) {
-                self.remove_variant(&key, index);
-            }
+        // Remove highest index first per URL so earlier
+        // removals never shift a later victim's index.
+        victims.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+        for (key, index) in victims {
+            self.remove_variant(&key, index);
         }
     }
 }
@@ -3578,8 +3605,8 @@ mod tests {
             cache.lookup(&format!("https://e.com/{}", total - 1), at),
             CacheLookup::Fresh(_)
         ));
-        // Byte-cap eviction with variants of one URL: victims
-        // are removed by secondary key, siblings stay.
+        // Byte-cap eviction with variants of one URL: the
+        // accounted victim is removed, siblings stay.
         let mut small = HttpCache::new(200);
         for (i, lang) in ["en", "fr", "de"].iter().enumerate() {
             small.insert_variant(CacheEntry {
@@ -3606,6 +3633,142 @@ mod tests {
         small.evict_to_cap();
         assert!(small.bytes() <= 200);
         assert_eq!(small.len(), 2, "oldest variant evicted, siblings kept");
+    }
+
+    #[test]
+    fn remy_2612_head_rekey_drops_colliding_sibling() {
+        // Duplicate secondary-key shape, both size orders:
+        // variant A (Vary: Accept-Language, en, newer) and
+        // sibling B (Vary: Accept-Encoding, gzip, older
+        // last_access). A HEAD selecting A carrying
+        // `Vary: Accept-Encoding` for a gzip request re-keys
+        // A onto B's exact secondary key. The colliding
+        // sibling must be dropped (as on the 304 path), not
+        // left sharing the key/disk file for eviction to
+        // misidentify. (10, 1000) is the over-cap shape:
+        // accounting the large oldest B as sole victim while
+        // removing small A first would end over cap_bytes.
+        let url = "https://e.com/dup";
+        for (a_len, b_len) in [(10usize, 1000usize), (1000, 10)] {
+            let dir = std::env::temp_dir().join(format!(
+                "crabby-cache-remy2612-dup{a_len}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut cache = HttpCache::new(100_000);
+            assert_eq!(cache.open_disk(&dir).unwrap(), 0);
+            assert!(cache.store_for_request(
+                url,
+                200,
+                &headers(&[
+                    ("Cache-Control", "max-age=600"),
+                    ("Vary", "Accept-Language")
+                ]),
+                &vec![b'a'; a_len],
+                NOW + 10,
+                false,
+                &headers(&[("Accept-Language", "en")]),
+            ));
+            assert!(cache.store_for_request(
+                url,
+                200,
+                &headers(&[
+                    ("Cache-Control", "max-age=600"),
+                    ("Vary", "Accept-Encoding")
+                ]),
+                &vec![b'b'; b_len],
+                NOW,
+                false,
+                &headers(&[("Accept-Encoding", "gzip")]),
+            ));
+            assert_eq!(cache.len(), 2);
+            assert!(cache.head_update_for_request(
+                url,
+                200,
+                &headers(&[
+                    ("Cache-Control", "max-age=600"),
+                    ("Vary", "Accept-Encoding")
+                ]),
+                NOW + 20,
+                &headers(&[("Accept-Language", "en"), ("Accept-Encoding", "gzip")]),
+            ));
+            // Sibling B (the older variant) is gone, A alone
+            // survives under B's old key, within cap, with
+            // exactly its one disk file.
+            assert_eq!(cache.len(), 1, "colliding sibling dropped");
+            assert!(cache.bytes() <= cache.cap_bytes);
+            let survivor = &cache.entries[url][0];
+            assert_eq!(survivor.body, vec![b'a'; a_len]);
+            assert_eq!(survivor.vary_fields, vec!["accept-encoding".to_string()]);
+            assert_eq!(survivor.vary_values, vec![Some("gzip".to_string())]);
+            let files = std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.path().extension().is_some_and(|x| x == "entry"))
+                .count();
+            assert_eq!(files, 1, "survivor disk file kept, sibling's not shared");
+            // Disk round-trip serves A, never the dropped B.
+            let mut reopened = HttpCache::new(100_000);
+            assert_eq!(reopened.open_disk(&dir).unwrap(), 1);
+            match reopened.lookup_for_request(
+                url,
+                NOW + 21,
+                &headers(&[("Accept-Encoding", "gzip")]),
+            ) {
+                CacheLookup::Fresh(entry) => assert_eq!(entry.body, vec![b'a'; a_len]),
+                other => panic!("expected fresh survivor, got {other:?}"),
+            }
+            // Forced eviction removes the accounted victim
+            // and its disk file, ending within the new cap.
+            cache.cap_bytes = 10;
+            cache.evict_to_cap();
+            assert_eq!(cache.len(), 0);
+            assert!(cache.bytes() <= 10);
+            let files = std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.path().extension().is_some_and(|x| x == "entry"))
+                .count();
+            assert_eq!(files, 0, "evicted victim disk file removed");
+            let _ = std::fs::remove_dir_all(&dir);
+
+            // Eviction identity itself, duplicate key already
+            // present (defense in depth): A first in the vec,
+            // older B second, identical secondary key. The
+            // cap is set so removing exactly B reaches it;
+            // removing first-match A instead either ends over
+            // cap (small A, large B) or evicts the newest
+            // variant (large A, small B).
+            let mut dup = HttpCache::new(100_000);
+            assert!(dup.store_for_request(
+                url,
+                200,
+                &headers(&[
+                    ("Cache-Control", "max-age=600"),
+                    ("Vary", "Accept-Encoding")
+                ]),
+                &vec![b'a'; a_len],
+                NOW + 10,
+                false,
+                &headers(&[("Accept-Encoding", "gzip")]),
+            ));
+            let mut sibling = dup.entries[url][0].clone();
+            sibling.body = vec![b'b'; b_len];
+            sibling.stored_at = NOW;
+            sibling.last_access = NOW;
+            let sibling_bytes = sibling.approx_bytes();
+            dup.entries.get_mut(url).unwrap().push(sibling);
+            assert_eq!(dup.len(), 2);
+            dup.cap_bytes = dup.bytes() - sibling_bytes;
+            dup.evict_to_cap();
+            assert!(dup.bytes() <= dup.cap_bytes, "eviction ends within cap");
+            assert_eq!(dup.len(), 1);
+            assert_eq!(
+                dup.entries[url][0].body,
+                vec![b'a'; a_len],
+                "LRU victim B removed, newest A kept"
+            );
+        }
     }
 
     #[test]
