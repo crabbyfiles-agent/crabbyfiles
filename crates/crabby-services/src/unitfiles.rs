@@ -524,15 +524,32 @@ const VALUE_QUALIFIER_WORDS: &[&str] = &[
 
 /// Foundation/exact-table heads the segment vocabulary
 /// does not carry (`digest`, `hash`, `salt`,
-/// `response`): a prefixed form with a generative tail
-/// (`xyzdigestx`, `xyzhashx`) must judge like its
-/// segment-vocabulary twin (`xyzmagicx`), while the
-/// bare word keeps its surface semantics (`hash` /
-/// `digest` stand spaced and on slash). The prefixed
-/// and mega-label head judgements derive from this
-/// table plus the slash keys, so a foundation head
-/// cannot expire once a prefix and tail surround it.
-const FOUNDATION_HEADS: &[&str] = &["digest", "hash", "salt", "response"];
+/// `response`, `cipher`, `hmac`, `kdf`, `entropy`,
+/// `fingerprint`, `checksum`, `iv`, `pem`): a prefixed
+/// or tailed form (`xyzdigestx`, `xyzcipherx`,
+/// `digestx`, `cipherx`) must judge like its
+/// segment-vocabulary twin (`xyzmagicx`, `noncex`),
+/// while the bare word keeps its surface semantics
+/// (`hash` / `digest` stand spaced and on slash). The
+/// prefixed, mega-label, and glued head judgements
+/// derive from this table plus the slash keys, so a
+/// foundation head cannot expire once a prefix or a
+/// tail surrounds it, nor bare with a tail while its
+/// prefixed twin judges.
+const FOUNDATION_HEADS: &[&str] = &[
+    "digest",
+    "hash",
+    "salt",
+    "response",
+    "cipher",
+    "hmac",
+    "kdf",
+    "entropy",
+    "fingerprint",
+    "checksum",
+    "iv",
+    "pem",
+];
 
 /// Segment credential vocabulary: every word the
 /// segment judgement judges bare. The mega-label
@@ -686,22 +703,60 @@ const SEGMENT_CREDENTIAL_WORDS: &[&str] = &[
 /// acronym split would cut it to `LOGI`/`Ne`.
 pub fn fold_key_accents(s: &str) -> String {
     let chars: Vec<char> = s.chars().collect();
+    // Neighbour facts precomputed in two linear passes:
+    // rescanning the remaining splice run for every
+    // splice character made a trailing splice flood
+    // quadratic (`login` + 4,000 modifier apostrophes
+    // cost seconds in the spaced/contains sinks).
+    // `next_non_splice[i]` is the first non-splice char
+    // at or after `i`; the case arrays are the nearest
+    // alphabetic neighbour's case on each side, splice
+    // runs skipped.
+    let mut next_non_splice: Vec<Option<char>> = vec![None; chars.len() + 1];
+    for i in (0..chars.len()).rev() {
+        next_non_splice[i] = if is_splice_char(chars[i]) {
+            next_non_splice[i + 1]
+        } else {
+            Some(chars[i])
+        };
+    }
+    let mut prev_case: Vec<Option<bool>> = vec![None; chars.len()];
+    let mut seen: Option<bool> = None;
+    for (i, &c) in chars.iter().enumerate() {
+        prev_case[i] = seen;
+        if c.is_alphabetic() {
+            seen = Some(c.is_uppercase());
+        } else if !is_splice_char(c) {
+            seen = None;
+        }
+    }
+    let mut next_case: Vec<Option<bool>> = vec![None; chars.len()];
+    let mut seen: Option<bool> = None;
+    for i in (0..chars.len()).rev() {
+        next_case[i] = seen;
+        let c = chars[i];
+        if c.is_alphabetic() {
+            seen = Some(c.is_uppercase());
+        } else if !is_splice_char(c) {
+            seen = None;
+        }
+    }
     let mut out = String::with_capacity(s.len());
     for (i, &c) in chars.iter().enumerate() {
         if is_splice_char(c) {
             // A splice between letters joins them
-            // (`secretaryʼdata`, `logʼin`); a splice
-            // trailing a letter is a generative tail
-            // exactly like an accent splice
-            // (`loginʼ` judges as `loginx`, as
-            // `loginé` judges as `logine`), never a
-            // return to the bare head that stands.
+            // (`secretary\u{02bc}data`, `log\u{02bc}in`); a splice
+            // run trailing a letter is one generative
+            // tail exactly like an accent splice
+            // (`login\u{02bc}` judges as `loginx`, as
+            // `login\u{00e9}` judges as `logine`), never a
+            // return to the bare head that stands. One
+            // tail per run, however long the run: a
+            // splice flood must not mint a mega-label.
+            let run_start = i == 0 || !is_splice_char(chars[i - 1]);
             let prev_letter = out.chars().next_back().is_some_and(|p| p.is_alphabetic());
-            let next_letter = chars[i + 1..]
-                .iter()
-                .find(|n| !is_splice_char(**n))
-                .is_some_and(|n| n.is_alphabetic());
-            if prev_letter && !next_letter {
+            let next_letter = next_non_splice[i + 1].is_some_and(|n| n.is_alphabetic());
+            if run_start && prev_letter && !next_letter {
                 out.push('x');
             }
             continue;
@@ -710,24 +765,10 @@ pub fn fold_key_accents(s: &str) -> String {
             out.push(c);
             continue;
         };
-        let neighbour_case = |step: isize| -> Option<bool> {
-            let mut j = i as isize + step;
-            while j >= 0 && (j as usize) < chars.len() {
-                let n = chars[j as usize];
-                if n.is_alphabetic() {
-                    return Some(n.is_uppercase());
-                }
-                if !is_splice_char(n) {
-                    return None;
-                }
-                j += step;
-            }
-            None
-        };
         let upper = c.is_uppercase()
-            && (neighbour_case(-1) == Some(true)
-                || neighbour_case(1) == Some(true)
-                || (neighbour_case(-1).is_none() && neighbour_case(1).is_none()));
+            && (prev_case[i] == Some(true)
+                || next_case[i] == Some(true)
+                || (prev_case[i].is_none() && next_case[i].is_none()));
         out.push(if upper {
             base.to_ascii_uppercase()
         } else {
@@ -737,24 +778,80 @@ pub fn fold_key_accents(s: &str) -> String {
     out
 }
 
+/// A splice flood (a run of eight or more splice
+/// characters, the padding-filler length every other
+/// judgement uses) inside or behind a credential /
+/// pair / foundation head fails closed: padding a
+/// head with thousands of modifier apostrophes
+/// (`log` + flood + `in`) is filler around the head,
+/// not a spelling of a benign word, so it judges
+/// like the filler-padded mega-label. A flood inside
+/// a benign word alone (`mon` + flood + `key`) still
+/// stands: head occurrences inside a benign word are
+/// covered, exactly as in the mega judgement.
+pub fn splice_flood_credential_key(k: &str) -> bool {
+    let mut run = 0usize;
+    let mut flood = false;
+    for c in k.chars() {
+        if is_splice_char(c) {
+            run += 1;
+            if run >= 8 {
+                flood = true;
+                break;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    if !flood {
+        return false;
+    }
+    let folded = fold_key_accents(k).to_ascii_lowercase();
+    let alpha: String = folded.chars().filter(|c| c.is_ascii_alphabetic()).collect();
+    let mut covered = vec![false; alpha.len()];
+    for word in BENIGN_COMPOUND_WORDS {
+        for (start, _) in alpha.match_indices(word) {
+            covered[start..start + word.len()].fill(true);
+        }
+    }
+    SEGMENT_CREDENTIAL_WORDS
+        .iter()
+        .copied()
+        .chain(PAIR_COMPOUNDS.iter().map(|(head, _)| *head))
+        .chain(PAIR_COMPOUNDS.iter().map(|(_, tail)| *tail))
+        .chain(FOUNDATION_HEADS.iter().copied())
+        .chain(VALUE_QUALIFIER_WORDS.iter().copied())
+        .any(|head| alpha.match_indices(head).any(|(start, _)| !covered[start]))
+}
+
 /// Zero-width / format / combining / modifier-
 /// apostrophe splice characters: none of them may
 /// split a credential compound in any sink.
 fn is_splice_char(c: char) -> bool {
     matches!(c,
         '\u{0300}'..='\u{036f}'
-        | '\u{00ad}'
-        | '\u{02b9}'
-        | '\u{02bc}'..='\u{02bf}'
+        | '\u{00a8}' | '\u{00ad}' | '\u{00b4}' | '\u{00b8}'
+        | '\u{02b9}'..='\u{02bf}'
+        | '\u{02c6}'..='\u{02cc}'
+        | '\u{02d8}'..='\u{02dd}'
+        | '\u{02f4}'..='\u{02f7}'
         | '\u{055a}'
         | '\u{05f3}'
         | '\u{061c}'
+        | '\u{0640}'
         | '\u{180b}'..='\u{180e}'
+        | '\u{1ab0}'..='\u{1aff}'
+        | '\u{1dc0}'..='\u{1dff}'
         | '\u{200b}'..='\u{200f}'
-        | '\u{2018}' | '\u{2019}' | '\u{201b}'
+        | '\u{2018}'..='\u{201f}'
         | '\u{202a}'..='\u{202e}'
+        | '\u{2032}'..='\u{2037}'
+        | '\u{2057}'
         | '\u{2060}'..='\u{206f}'
+        | '\u{20d0}'..='\u{20f0}'
+        | '\u{275b}' | '\u{275c}' | '\u{275f}' | '\u{2760}'
         | '\u{fe00}'..='\u{fe0f}'
+        | '\u{fe20}'..='\u{fe2f}'
         | '\u{feff}'
         | '\u{ff07}'
         | '\u{fff9}'..='\u{fffb}'
@@ -781,6 +878,16 @@ fn fold_letter_base(c: char) -> Option<char> {
         0x24b6..=0x24cf => Some(b'a' + (n - 0x24b6) as u8),
         0x24d0..=0x24e9 => Some(b'a' + (n - 0x24d0) as u8),
         0x249c..=0x24b5 => Some(b'a' + (n - 0x249c) as u8),
+        // Enclosed alphanumeric supplement: regional
+        // indicators, squared, negative circled, and
+        // negative squared capitals are the same letter
+        // costume as the circled forms above, so a
+        // token spelled in them judges like its circled
+        // twin in every sink.
+        0x1f1e6..=0x1f1ff => Some(b'a' + (n - 0x1f1e6) as u8),
+        0x1f130..=0x1f149 => Some(b'a' + (n - 0x1f130) as u8),
+        0x1f150..=0x1f169 => Some(b'a' + (n - 0x1f150) as u8),
+        0x1f170..=0x1f189 => Some(b'a' + (n - 0x1f170) as u8),
         0x1d400..=0x1d6a3 => {
             let offset = (n - 0x1d400) % 52;
             Some(if offset < 26 {
@@ -972,47 +1079,156 @@ fn fold_letter_base(c: char) -> Option<char> {
 
 /// Leet/digit/symbol-substitution spellings judge
 /// as their base form (`t0kenx`, `p4ssword`, `s33dx`,
-/// `s3cretarydata`, `log!nx`, `mag!cx`), like
-/// inserted-digit splices. `1` and `|` are ambiguous
-/// (`1ogin` / `s1gn`, `log|nx`), so both readings are
-/// returned; digits with no letter reading (`2`, `6`,
-/// `9`) keep their spelling, so the digit-separator
-/// boundary (`token2fast`) and digit-containing
-/// heads (`2fa`, `sshed25519`) are untouched. The
-/// spaced sink must not wave through what display
-/// and contains judge, so symbol substitutions are
-/// the same category as digit substitutions here,
-/// not a separate spelling list per sink.
+/// `s3cretarydata`, `log!nx`, `mag!cx`, `log\u{00a1}nx`,
+/// `\u{2020}okenx`, `t\u{00a2}kenx`, `\u{00a7}ecretx`,
+/// `p\u{00a3}sswordx`, `log\u{00a6}nx`, `s6gnx`, `2ecretx`,
+/// `6earerx`), like inserted-digit splices. Ambiguous
+/// substitutions (`1`/`|`/`\u{00a6}` as i or l, `2` as s
+/// or z, `6` as b, g, or i, `9` as g or q, `\u{00a3}` as
+/// a or l) return every reading, bounded: combinations
+/// are capped, and past the cap the primary reading
+/// plus each single-position alternative still judge,
+/// so a hostile substitution flood stays linear. A
+/// digit behind a complete head word is a separator,
+/// not a substitution (`token2fast` stands, matching
+/// the digit+qualifier boundary), so `2`/`6`/`9` keep
+/// their spelling there; the spaced sink must not wave
+/// through what display and contains judge, so symbol
+/// substitutions are the same category as digit
+/// substitutions here, not a separate spelling list
+/// per sink.
 fn leet_variants(s: &str) -> Vec<String> {
-    if !s.chars().any(|c| {
-        matches!(
-            c,
-            '0' | '1' | '3' | '4' | '5' | '7' | '8' | '@' | '$' | '!' | '|' | '+' | '\u{20ac}'
-        )
-    }) {
+    // Readings per substitution character; the first
+    // is the primary reading.
+    fn readings(c: char) -> Option<&'static [char]> {
+        Some(match c {
+            '0' => &['o'],
+            '1' | '|' | '\u{00a6}' => &['i', 'l'],
+            '2' => &['s', 'z'],
+            '3' | '\u{20ac}' => &['e'],
+            '4' | '@' => &['a'],
+            '5' | '$' | '\u{00a7}' => &['s'],
+            '6' => &['b', 'g', 'i'],
+            '7' | '+' | '\u{2020}' | '\u{2021}' => &['t'],
+            '8' => &['b'],
+            '9' => &['g', 'q'],
+            '!' | '\u{00a1}' => &['i'],
+            '\u{00a2}' => &['o', 'c'],
+            '\u{00a9}' => &['c', 'o'],
+            '\u{00a3}' => &['a', 'l'],
+            '\u{00a5}' => &['y'],
+            '\u{00ae}' => &['r'],
+            '\u{20bd}' => &['p'],
+            '\u{20b9}' => &['r'],
+            _ => return None,
+        })
+    }
+    let chars: Vec<char> = s.chars().collect();
+    // Substitution positions, with the digit-separator
+    // guard: a `2`/`6`/`9` immediately behind a
+    // complete credential/pair/foundation/benign head
+    // (`token2fast`, `secretary2data`) is a separator
+    // or splice the digit judgement already owns, and
+    // rewriting it to a letter would glue the next
+    // word onto the head and expire that boundary.
+    let mut positions: Vec<usize> = Vec::new();
+    for (i, &c) in chars.iter().enumerate() {
+        if readings(c).is_none() {
+            continue;
+        }
+        if matches!(c, '2' | '6' | '9') {
+            // Bounded suffix: head words are short, and
+            // an unbounded back-scan per digit is
+            // quadratic on a digit flood.
+            let run: String = chars[..i]
+                .iter()
+                .rev()
+                .take_while(|p| p.is_ascii_alphabetic())
+                .take(16)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect::<String>()
+                .to_ascii_lowercase();
+            let behind_head = SEGMENT_CREDENTIAL_WORDS
+                .iter()
+                .copied()
+                .chain(PAIR_COMPOUNDS.iter().map(|(head, _)| *head))
+                .chain(FOUNDATION_HEADS.iter().copied())
+                .chain(BENIGN_COMPOUND_WORDS.iter().copied())
+                .any(|head| head.len() >= 3 && run.ends_with(head));
+            if behind_head {
+                continue;
+            }
+        }
+        positions.push(i);
+    }
+    if positions.is_empty() {
         return Vec::new();
     }
-    let fold = |one: char| -> String {
-        s.chars()
-            .map(|c| match c {
-                '0' => 'o',
-                '1' | '|' => one,
-                '3' | '\u{20ac}' => 'e',
-                '4' | '@' => 'a',
-                '5' | '$' => 's',
-                '7' | '+' => 't',
-                '8' => 'b',
-                '!' => 'i',
-                c => c,
+    let build = |choice: &dyn Fn(usize, char) -> char| -> String {
+        chars
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| {
+                if positions.binary_search(&i).is_ok() {
+                    choice(i, c)
+                } else {
+                    c
+                }
             })
             .collect()
     };
-    let mut out = vec![fold('i')];
-    let alt = fold('l');
-    if alt != out[0] {
-        out.push(alt);
+    let mut out: Vec<String> = Vec::new();
+    let combos: usize = positions.iter().fold(1usize, |acc, &i| {
+        acc.saturating_mul(readings(chars[i]).map_or(1, |r| r.len()))
+    });
+    if combos <= 64 {
+        // Every reading combination, odometer order.
+        let mut indices = vec![0usize; positions.len()];
+        loop {
+            let variant = build(&|i, c| {
+                let slot = positions.binary_search(&i).unwrap_or(0);
+                readings(c).map_or(c, |r| r[indices[slot]])
+            });
+            if variant != s && !out.contains(&variant) {
+                out.push(variant);
+            }
+            let mut slot = positions.len();
+            loop {
+                if slot == 0 {
+                    return out;
+                }
+                slot -= 1;
+                indices[slot] += 1;
+                if indices[slot] < readings(chars[positions[slot]]).map_or(1, |r| r.len()) {
+                    break;
+                }
+                indices[slot] = 0;
+            }
+        }
     }
-    out.retain(|v| v != s);
+    // Past the combination cap: the primary reading
+    // plus each single-position alternative, so the
+    // variant count stays linear in the input.
+    let primary = build(&|_, c| readings(c).map_or(c, |r| r[0]));
+    if primary != s {
+        out.push(primary);
+    }
+    for &pos in &positions {
+        for &alt in readings(chars[pos]).unwrap_or(&[]).iter().skip(1) {
+            let variant = build(&|i, c| {
+                if i == pos {
+                    alt
+                } else {
+                    readings(c).map_or(c, |r| r[0])
+                }
+            });
+            if variant != s && !out.contains(&variant) {
+                out.push(variant);
+            }
+        }
+    }
     out
 }
 
@@ -1095,7 +1311,13 @@ fn prefixed_credential_head(seg: &str) -> bool {
             .copied()
             .map(|h| (h, true))
             .chain(PAIR_COMPOUNDS.iter().map(|(head, _)| (*head, true)))
-            .chain(FOUNDATION_HEADS.iter().copied().map(|h| (h, true)))
+            .chain(
+                FOUNDATION_HEADS
+                    .iter()
+                    .copied()
+                    .filter(|h| *h != "iv")
+                    .map(|h| (h, true)),
+            )
             .chain(
                 SLASH_SECRET_KEYS
                     .iter()
@@ -1460,6 +1682,13 @@ pub fn separated_credential_key(k: &str) -> bool {
 }
 
 fn separated_credential_key_inner(k: &str) -> bool {
+    // A splice flood around a head fails closed
+    // before the fold collapses it to the bare head
+    // that stands (`log` + flood + `in` is padded
+    // `login`, not a benign spelling).
+    if splice_flood_credential_key(k) {
+        return true;
+    }
     let dec = decode_percent_rounds(k, 2);
     // Accented spellings judge as their folded form
     // (`loginé` as `logine`, middle-padded
@@ -1513,6 +1742,7 @@ fn separated_credential_key_inner(k: &str) -> bool {
         // leaked while `redis_url` judged.
         if SEGMENT_CREDENTIAL_WORDS.contains(&seg)
             || VALUE_QUALIFIER_WORDS.contains(&seg)
+            || FOUNDATION_HEADS.contains(&seg)
             || PAIR_COMPOUNDS
                 .iter()
                 .any(|(head, tail)| *head == seg || *tail == seg)
@@ -1825,14 +2055,36 @@ fn separated_credential_key_inner(k: &str) -> bool {
         if BENIGN_GLUED.contains(&seg) {
             return 0;
         }
-        let whole_is_unit = segment_credential_key(seg) || is_pair_head(seg) || is_qualifier(seg);
+        let whole_is_unit = segment_credential_key(seg)
+            || is_pair_head(seg)
+            || is_qualifier(seg)
+            || FOUNDATION_HEADS.contains(&seg);
         for i in 2..seg.len() {
             if !seg.is_char_boundary(i) {
                 continue;
             }
             let (left, right) = (&seg[..i], &seg[i..]);
             let (left, right) = (base_of(left), base_of(right));
-            let head = segment_credential_key(&left) || is_pair_head(&left);
+            // A foundation head is a full head here
+            // (`digestx`, `hashx`, `cipherx` judge bare
+            // with a tail exactly as prefixed
+            // `xyzdigestx` judges). The two-letter
+            // foundation head `iv` judges ending a
+            // prefixed left (`xyzivx`) except behind an
+            // ordinary stem ending (`activ`,
+            // `interactiv`, `exclusiv`, `archiv` stand),
+            // which the prefixed segment judgement
+            // cannot distinguish.
+            let iv_head = left == "iv"
+                || (left.ends_with("iv")
+                    && left[..left.len() - 2]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| !matches!(c, 't' | 's' | 'c' | 'm' | 'h')));
+            let head = segment_credential_key(&left)
+                || is_pair_head(&left)
+                || FOUNDATION_HEADS.contains(&left.as_str())
+                || iv_head;
             if !head {
                 continue;
             }
@@ -1978,6 +2230,30 @@ fn separated_credential_key_inner(k: &str) -> bool {
         || segments
             .last()
             .is_some_and(|last| last.len() == 2 && last.chars().all(|c| c.is_ascii_alphabetic()));
+    // Mixed-case spellings judge by their unsplit
+    // lowercased piece as well as by camel segments:
+    // a homoglyph or ASCII case flip inside the head
+    // (`T\u{03bf}KENX`, `t\u{041e}KENX`, `p\u{0410}SSWORDX`,
+    // `tOKENX`, `LOGINx`) camel-splits the head apart
+    // (`t`/`OKENX`, `to`/`KENX`) and expired on slash
+    // while spaced judged, so the piece the split cut
+    // must still be judged whole. A host-shaped dotted
+    // run keeps its guard (`apiExample.com`,
+    // `passwordExample.com` stand): the unsplit piece
+    // is a config-key judgement, not a host label.
+    if !(dotted && host_shaped) {
+        for label in &labels {
+            for piece in label.split(|c: char| !c.is_ascii_alphanumeric()) {
+                if piece.len() < 3 || !piece.bytes().any(|b| b.is_ascii_uppercase()) {
+                    continue;
+                }
+                let lower = piece.to_ascii_lowercase();
+                if glued_units(&base_of(&lower)) >= 2 {
+                    return true;
+                }
+            }
+        }
+    }
     // A benign occurrence carrying any other content
     // unit judges in every spelling and position:
     // glued (`secretarydata`, `monkeydata`), camel
@@ -9160,6 +9436,66 @@ mod remy_1910_unitfiles_tests {
             "xyzresponsex",
             "xyzdatax",
             "xyzlinkx",
+            // Regional-indicator and squared /
+            // negative-circled presentation forms,
+            // modifier-apostrophe splice neighbours
+            // (U+02BB, primes, spacing accents),
+            // mixed-case homoglyphs and their ASCII
+            // twins, symbol/digit leet neighbours,
+            // and foundation heads prefixed and bare
+            // with a generative tail judge like their
+            // circled / U+02BC / symbol-leet /
+            // prefixed twins in every sink.
+            "\u{1f1f9}\u{1f1f4}\u{1f1f0}\u{1f1ea}\u{1f1f3}",
+            "\u{1f163}\u{1f15e}\u{1f15a}\u{1f134}\u{1f15d}",
+            "\u{1f183}\u{1f17e}\u{1f17a}\u{1f174}\u{1f17d}",
+            "login\u{02bb}",
+            "login\u{2032}",
+            "login\u{00b4}",
+            "login\u{02cb}",
+            "login\u{02ca}",
+            "magic\u{02bb}",
+            "log\u{02bb}inx",
+            "log\u{2032}inx",
+            "T\u{03bf}KENX",
+            "t\u{041e}KENX",
+            "p\u{0410}SSWORDX",
+            "tOKENX",
+            "toKENX",
+            "LOGINx",
+            "log\u{00a1}nx",
+            "\u{2020}okenx",
+            "t\u{00a2}kenx",
+            "\u{00a7}ecretx",
+            "p\u{00a3}sswordx",
+            "log\u{00a6}nx",
+            "s\u{00a6}gnx",
+            "mag\u{00a6}cx",
+            "s6gnx",
+            "2ecretx",
+            "6earerx",
+            "lo6inx",
+            "lo9inx",
+            "xyzcipherx",
+            "xyzhmacx",
+            "xyzkdfx",
+            "xyzentropyx",
+            "xyzfingerprintx",
+            "xyzchecksumx",
+            "xyzivx",
+            "xyzpemx",
+            "digestx",
+            "hashx",
+            "saltx",
+            "responsex",
+            "cipherx",
+            "hmacx",
+            "kdfx",
+            "entropyx",
+            "fingerprintx",
+            "checksumx",
+            "ivx",
+            "pemx",
         ] {
             display_keys.push(key.to_string());
         }
@@ -9201,6 +9537,14 @@ mod remy_1910_unitfiles_tests {
             ("/bin/app monkey_data=banana", "[redacted]"),
             ("/bin/app secretary,data/hunter2secret", "[redacted]"),
             ("/bin/app secretary|data/hunter2secret", "[redacted]"),
+            ("/bin/app apiExample.com/guide", "apiExample.com/guide"),
+            (
+                "/bin/app passwordExample.com/guide",
+                "passwordExample.com/guide",
+            ),
+            ("/bin/app filepath:banana", "banana"),
+            ("/bin/app database:banana", "banana"),
+            ("/bin/app token2fast:banana", "banana"),
             ("/bin/app loginà hunter2secret", "[redacted]"),
             ("/bin/app monkeyé hunter2secret", "[redacted]"),
             ("/bin/app monkey_author hunter2secret", "[redacted]"),
@@ -9208,6 +9552,35 @@ mod remy_1910_unitfiles_tests {
             let out = redact_exec(exec);
             assert!(out.contains(keep), "{exec} -> {out}");
         }
+        // Splice flood: the fold is linear and the
+        // flood fails closed in display colon, slash,
+        // and capped forms, trailing and internal.
+        let flood_key = format!("log{}in", "\u{02bc}".repeat(4000));
+        let trail_key = format!("login{}", "\u{02bc}".repeat(4000));
+        let started = std::time::Instant::now();
+        for exec in [
+            format!("/bin/app {flood_key}:hunter2secret"),
+            format!("/bin/app {flood_key}/hunter2secret"),
+            format!("/bin/app {trail_key}:hunter2secret"),
+            format!("/bin/app {trail_key}/hunter2secret"),
+        ] {
+            let out = redact_exec(&exec);
+            assert!(!out.contains("hunter2secret"), "flood display leaked");
+            let capped = redact_exec_capped(&exec, 512);
+            assert!(!capped.contains("hunter2secret"), "flood capped leaked");
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "splice flood fold must stay linear: {:?}",
+            started.elapsed()
+        );
+        // A flood inside a benign word alone is not a
+        // flood judgement (display may still fail
+        // closed on the `key:` substring behind it).
+        assert!(!splice_flood_credential_key(&format!(
+            "mon{}key",
+            "\u{02bc}".repeat(64)
+        )));
     }
 
     #[test]

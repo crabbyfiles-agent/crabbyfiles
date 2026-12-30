@@ -1165,13 +1165,21 @@ fn contains_secret(text: &str) -> bool {
     // the key-run scan above stops at the joiner,
     // so the persist gate waved through what
     // display redacts. Judge the candidate key
-    // before its value separator whole.
+    // before its value separator whole. The joiner
+    // is a category, not a list: any non-key
+    // character inside the candidate (symbol-leet
+    // `log\u{00a1}nx`, `p\u{00a3}sswordx`, a splice run)
+    // takes the same whole-key judgement, or the
+    // next symbol spelling expires here while
+    // display and spaced judge it.
     for token in decoded.split_whitespace() {
         let Some(sep) = token.find([':', '=', '/']) else {
             continue;
         };
         let (key, rest) = token.split_at(sep);
-        if key.contains([',', ';', '+', '|', '~', '#', '\\'])
+        if key
+            .chars()
+            .any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
             && crabby_services::unitfiles::separated_credential_key(key)
             && rest[1..]
                 .trim_start_matches(['/', '\\', ' ', '\t', '"', '\'', '='])
@@ -1179,6 +1187,33 @@ fn contains_secret(text: &str) -> bool {
                 .next()
                 .is_some_and(|c| c.is_ascii_alphanumeric())
         {
+            return true;
+        }
+    }
+    // A splice flood around a head with a spaced
+    // value (`log` + flood + `in <value>`) judges
+    // here exactly as the spaced sink redacts it;
+    // the fold collapses the flood to the bare head,
+    // so no key-run scan above can see it.
+    {
+        let toks: Vec<&str> = text.split_whitespace().collect();
+        let flood_key = |tok: &str| {
+            crabby_services::unitfiles::splice_flood_credential_key(
+                tok.trim_start_matches('-')
+                    .split([':', '=', '/'])
+                    .next()
+                    .unwrap_or(tok)
+                    .trim_end_matches([':', '=']),
+            )
+        };
+        if toks.iter().any(|tok| {
+            flood_key(tok)
+                && tok.split_once([':', '=', '/']).is_some_and(|(_, rest)| {
+                    rest.chars().next().is_some_and(|c| c.is_alphanumeric())
+                })
+        }) || toks.windows(2).any(|pair| {
+            flood_key(pair[0]) && pair[1].chars().next().is_some_and(|c| c.is_alphanumeric())
+        }) {
             return true;
         }
     }
@@ -7105,6 +7140,66 @@ mod remy_1910_main_tests {
             "xyzresponsex",
             "xyzdatax",
             "xyzlinkx",
+            // Regional-indicator and squared /
+            // negative-circled presentation forms,
+            // modifier-apostrophe splice neighbours
+            // (U+02BB, primes, spacing accents),
+            // mixed-case homoglyphs and their ASCII
+            // twins, symbol/digit leet neighbours,
+            // and foundation heads prefixed and bare
+            // with a generative tail judge like their
+            // circled / U+02BC / symbol-leet /
+            // prefixed twins in every sink.
+            "\u{1f1f9}\u{1f1f4}\u{1f1f0}\u{1f1ea}\u{1f1f3}",
+            "\u{1f163}\u{1f15e}\u{1f15a}\u{1f134}\u{1f15d}",
+            "\u{1f183}\u{1f17e}\u{1f17a}\u{1f174}\u{1f17d}",
+            "login\u{02bb}",
+            "login\u{2032}",
+            "login\u{00b4}",
+            "login\u{02cb}",
+            "login\u{02ca}",
+            "magic\u{02bb}",
+            "log\u{02bb}inx",
+            "log\u{2032}inx",
+            "T\u{03bf}KENX",
+            "t\u{041e}KENX",
+            "p\u{0410}SSWORDX",
+            "tOKENX",
+            "toKENX",
+            "LOGINx",
+            "log\u{00a1}nx",
+            "\u{2020}okenx",
+            "t\u{00a2}kenx",
+            "\u{00a7}ecretx",
+            "p\u{00a3}sswordx",
+            "log\u{00a6}nx",
+            "s\u{00a6}gnx",
+            "mag\u{00a6}cx",
+            "s6gnx",
+            "2ecretx",
+            "6earerx",
+            "lo6inx",
+            "lo9inx",
+            "xyzcipherx",
+            "xyzhmacx",
+            "xyzkdfx",
+            "xyzentropyx",
+            "xyzfingerprintx",
+            "xyzchecksumx",
+            "xyzivx",
+            "xyzpemx",
+            "digestx",
+            "hashx",
+            "saltx",
+            "responsex",
+            "cipherx",
+            "hmacx",
+            "kdfx",
+            "entropyx",
+            "fingerprintx",
+            "checksumx",
+            "ivx",
+            "pemx",
         ] {
             judge_keys.push(key.to_string());
         }
@@ -7137,6 +7232,45 @@ mod remy_1910_main_tests {
             "context:banana",
             "profile:banana",
             "secretary/banana",
+        ] {
+            assert!(!contains_secret(input), "benign contains {input:?}");
+        }
+        // Splice flood fails closed spaced and in
+        // contains, in linear time; a flood inside a
+        // benign word alone stands.
+        let flood_key = format!("log{}in", "\u{02bc}".repeat(4000));
+        let trail_key = format!("login{}", "\u{02bc}".repeat(4000));
+        let started = std::time::Instant::now();
+        for key in [&flood_key, &trail_key] {
+            let spaced = format!("{key} hunter2secret");
+            assert!(
+                !redact_secrets(&spaced).contains("hunter2secret"),
+                "flood spaced leaked"
+            );
+            assert!(contains_secret(&spaced), "flood contains spaced");
+            assert!(
+                contains_secret(&format!("{key}:hunter2secret")),
+                "flood contains colon"
+            );
+            assert!(
+                contains_secret(&format!("{key}/hunter2secret")),
+                "flood contains slash"
+            );
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "splice flood must stay linear: {:?}",
+            started.elapsed()
+        );
+        assert!(!crabby_services::unitfiles::splice_flood_credential_key(
+            &format!("mon{}key", "\u{02bc}".repeat(64))
+        ));
+        for input in [
+            "apiExample.com/guide",
+            "passwordExample.com/guide",
+            "filepath:banana",
+            "database:banana",
+            "token2fast:banana",
         ] {
             assert!(!contains_secret(input), "benign contains {input:?}");
         }
