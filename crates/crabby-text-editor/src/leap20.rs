@@ -85,17 +85,7 @@ pub fn crc32(data: &[u8]) -> u32 {
 }
 /// Adler-32 (RFC 1950).
 pub fn adler32(data: &[u8]) -> u32 {
-    const MOD: u32 = 65521;
-    let (mut a, mut b) = (1u32, 0u32);
-    for chunk in data.chunks(5552) {
-        for &x in chunk {
-            a += x as u32;
-            b += a;
-        }
-        a %= MOD;
-        b %= MOD;
-    }
-    (b << 16) | a
+    foundation::checksum::adler32_chunked(data)
 }
 struct BitReader<'a> {
     data: &'a [u8],
