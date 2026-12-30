@@ -270,18 +270,8 @@ fn tar_seed() -> Vec<u8> {
 /// Minimal spec-crafted RAR5 archive with one stored file, mirroring the
 /// fixture builder in `rar.rs` tests (no rar writer exists in-tree).
 fn rar5_seed() -> Vec<u8> {
-    fn vint(out: &mut Vec<u8>, mut value: u64) {
-        loop {
-            let mut byte = (value & 0x7f) as u8;
-            value >>= 7;
-            if value != 0 {
-                byte |= 0x80;
-            }
-            out.push(byte);
-            if value == 0 {
-                break;
-            }
-        }
+    fn vint(out: &mut Vec<u8>, value: u64) {
+        foundation::checksum::put_vint_u64(out, value);
     }
     fn block(header_type: u64, fields: &[u8], data: &[u8]) -> Vec<u8> {
         let mut body = Vec::new();
