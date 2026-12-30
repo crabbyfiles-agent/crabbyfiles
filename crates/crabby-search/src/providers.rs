@@ -1728,9 +1728,11 @@ pub fn looks_sensitive(text: &str) -> bool {
     // `tenantcookie=`), and a credential noun glued
     // medially arms with filler on both sides
     // (`fillerkeyfiller=`). The only exceptions are
-    // derivational morphology (`secretary=`,
+    // exact benign words by name (`secretary=`,
     // `tokenizer=`, `author=`, `authority=` are
-    // different words, not noun+tail compounds) and a
+    // different words, not noun+tail compounds; a
+    // derivational ending borrowed by any other noun,
+    // `passwordary=`/`tokenary=`, still arms) and a
     // short list of exact benign compounds whose
     // spelling collides with the category (`monkey=`,
     // `donkey=`, `turkey=`, `hotkey=`, `sortkey=`,
@@ -1772,131 +1774,54 @@ pub fn looks_sensitive(text: &str) -> bool {
         "mnemonic",
         "seedphrase",
         "keypair",
+        // Credential-material kin of the nouns above:
+        // a bare `seed=`/`salt=`/`hash=`/`private=`/
+        // `signing=`/`encryption=` assignment is the
+        // same category as `seedphrase=`/`privatekey=`,
+        // not a benign neighbour of it.
+        "seed",
+        "salt",
+        "hash",
+        "signature",
+        "certificate",
+        "private",
+        "signing",
+        "encryption",
     ];
     // Exact/plural, noun head with any tail, glued
     // tail behind any prefix, and glued medial all
     // judge; `obsession=`/`possession=` stand only as
     // exact benign compounds (below).
     const MEDIUM_NOUNS: &[&str] = &["session", "cookie", "bearer"];
-    // `key` also takes a generic tail (`keyvalue=`),
-    // but `keyboard=`/`keyring=` stand; the short
-    // nouns are exact/plural only.
+    // Weak nouns judge by the same category as strong
+    // and medium ones (head with any tail, tail behind
+    // any prefix, medial): a generic-tail vocabulary
+    // for `key`/`otp`/`pwd` heads expires on the next
+    // filler word (`keybanana=`, `otpbanana=`), and a
+    // prefix vocabulary for `pin` tails expires the
+    // same way (`vaultpin=`). Ordinary collisions
+    // (`keyboard=`, `keyring=`, `hairpin=`) stand only
+    // as exact benign words below.
     const WEAK_NOUNS: &[&str] = &["key", "otp", "totp", "pwd", "jwt", "pin", "mfa"];
-    // Generic compound tails: a credential noun glued
-    // to one of these is still the credential
-    // (`passwordhash=`, `sessionid=`, `authcode=`,
-    // `tokenvalue=`), where a derivational ending is a
-    // different word (`secretary=`, `tokenizer=`).
-    const GENERIC_TAILS: &[&str] = &[
-        "value",
-        "hash",
-        "code",
-        "header",
-        "id",
-        "key",
-        "data",
-        "info",
-        "text",
-        "string",
-        "field",
-        "store",
-        "name",
-        "type",
-        "fa",
-        "mfa",
-        "salt",
-        "seed",
-        "signature",
-        "cert",
-        "certificate",
-        "token",
-        "secret",
-        "password",
-        "credential",
-        "auth",
-        "session",
-        "cookie",
-        "bearer",
-        "passcode",
-        "passkey",
-        // Filler tails for weak heads (`keystuff=`);
-        // strong/medium heads arm with any tail and do
-        // not consult this list.
-        "stuff",
-        "thing",
-        "item",
-        "note",
-        "chain",
-        "pair",
-        "material",
-        "content",
-        "blob",
-        "digest",
-    ];
-    // Prefixes that make a glued `code`/`phrase`/
-    // `word` tail (or a split `recovery-code` segment
-    // pair) a credential compound, where the tail
-    // alone is an ordinary word (`barcode=`,
-    // `zipcode=`, `zip code=` stand). Medium/weak
-    // noun tails no longer consult this list: any
-    // prefix arms them, with exact benign compounds
-    // (`sortkey=`, `publickey=`) excepted by name.
-    const COMPOUND_PREFIXES: &[&str] = &[
-        "my",
-        "client",
-        "user",
-        "account",
-        "login",
-        "access",
-        "auth",
-        "secret",
-        "session",
-        "cookie",
-        "master",
-        "ssh",
-        "signing",
-        "encryption",
-        "api",
-        "private",
-        "pass",
-        "security",
-        "secure",
-        "shared",
-        "host",
-        "server",
-        "app",
-        "application",
-        "service",
-        "consumer",
-        "developer",
-        "license",
-        "activation",
-        "recovery",
-        "reset",
-        "verification",
-        "otp",
-        "totp",
-        "pin",
-        "certificate",
-        "cert",
-        "bearer",
-        "token",
-        "credential",
-        "password",
-        "backup",
-        "seed",
-        "mnemonic",
-    ];
-    // Exact benign compounds whose spelling collides
-    // with the category: a medium/weak noun glued
-    // behind any prefix arms, so these ordinary words
-    // stand only by exact name (plural forms included
-    // via the plural views). Deliberate benign-conflict
-    // acceptance, flagged for a chief call in the
-    // fix-forward; anything glued to them
-    // (`monkeybusiness=`) still arms medially.
+    // Exact benign words whose spelling collides with
+    // the category: every noun head arms with any tail
+    // and every noun/`code`/`phrase`/`word`/`pair`
+    // tail arms behind any prefix, so these ordinary
+    // words stand only by exact name (plural forms
+    // included via the plural views, which agree with
+    // this list: `secretaries=`/`authorities=` stand,
+    // `passwordness=`/`passwordless=` arm). This is
+    // the one deliberate benign-conflict list, flagged
+    // for a chief call in the fix-forward; additions
+    // are deliberate, and anything glued to a listed
+    // word (`monkeybusiness=`) still arms medially.
+    // `keychain=` is deliberately not listed: a
+    // keychain assignment is credential material.
     const BENIGN_SEGMENTS: &[&str] = &[
         "monkey",
+        "jockey",
+        "lackey",
+        "malarkey",
         "donkey",
         "turkey",
         "hockey",
@@ -1908,30 +1833,63 @@ pub fn looks_sensitive(text: &str) -> bool {
         "publickey",
         "obsession",
         "possession",
+        "intersession",
+        "supersession",
+        "standardbearer",
+        "torchbearer",
+        "pallbearer",
         "secretary",
         "tokeniser",
         "author",
+        "authority",
+        "authentic",
+        "authenticity",
+        "secretion",
         "keyboard",
         "keyring",
         "keynote",
         "keyword",
         "keystone",
         "keypad",
+        "keyhole",
+        "keyframe",
+        "keystroke",
+        "hairpin",
+        "shopping",
+        "spinach",
+        "opinion",
+        "alpine",
+        "barcode",
+        // Segments fold `z` to `s`, so `zipcode=`
+        // is judged in this canonical form.
+        "sipcode",
+        "postcode",
+        "areacode",
+        "encode",
+        "decode",
+        "catchphrase",
+        "foreword",
+        "afterword",
+        "crossword",
+        "repair",
+        "despair",
+        "basalt",
+        "seedling",
+        "privately",
+        "designing",
+        "assigning",
     ];
-    // Derivational morphology: a strong/medium noun
-    // head followed by exactly one of these endings is
-    // a different word (`secretary=`, `tokenizer=`,
-    // `author=`, `authority=`, `authentic=`,
-    // `secretion=`), not a noun+tail compound. Any
-    // other tail arms (`passwordstuff=`,
-    // `passwordbanana=`).
-    const DERIVATIONAL_TAILS: &[&str] = &[
-        "s", "ary", "or", "ority", "orship", "orial", "orise", "orised", "er", "ist", "ism", "ity",
-        "ic", "ical", "ive", "ness", "ly", "y", "ise", "iser", "isation", "ion", "ia", "al", "ous",
-        "eous", "able", "ible", "ful", "less", "ment", "ence", "ency", "ant", "ent", "ance", "age",
-        "ure", "entic", "enticity", "ising", "ised", "orising",
+    // Exact benign split compounds: a `code`/`phrase`/
+    // `word`/`pair` segment behind any other segment
+    // arms (`vault-code=`, `tenant-phrase=`), so the
+    // ordinary split spellings stand only as exact
+    // pairs, like the glued exact words above.
+    const BENIGN_SPLIT_PAIRS: &[(&str, &str)] = &[
+        ("sip", "code"), // `zip code=`, z folded
+        ("bar", "code"),
+        ("post", "code"),
+        ("area", "code"),
     ];
-
     /// One key segment with capped storage: the first
     /// and last 48 folded letters, the full length, and
     /// whether a credential noun occurred glued medially
@@ -1944,6 +1902,7 @@ pub fn looks_sensitive(text: &str) -> bool {
         len: usize,
         medial_credential: bool,
         pending_medial: bool,
+        pending_pin_medial: bool,
     }
     impl KeySegment {
         fn push(&mut self, c: char) {
@@ -1952,9 +1911,10 @@ pub fn looks_sensitive(text: &str) -> bool {
             // and `authorization=`, `tokeniser=` and
             // `tokenizer=`).
             let c = if c == 'z' { 's' } else { c };
-            if self.pending_medial {
+            if self.pending_medial || self.pending_pin_medial {
                 self.medial_credential = true;
                 self.pending_medial = false;
+                self.pending_pin_medial = false;
             }
             if self.head.len() < 48 {
                 self.head.push(c);
@@ -1969,8 +1929,14 @@ pub fn looks_sensitive(text: &str) -> bool {
             // letter follows; at the segment end it is
             // the tail case, judged separately. A noun
             // at the very start (`secretary=`) never
-            // arms medially. `pin` is excluded: it is
-            // medial in ordinary words (`shopping=`).
+            // arms medially. `pin` arms medially too
+            // (`fillerpinfiller=`), except when the
+            // letter before it is another `p`: that is
+            // the doubled-consonant `-pping` class
+            // (`shopping=`, `shipping=`), where `pin`
+            // is not a morpheme. Remaining ordinary
+            // collisions (`spinach=`, `opinion=`) stand
+            // as exact benign words.
             if STRONG_NOUNS
                 .iter()
                 .chain(MEDIUM_NOUNS)
@@ -1979,6 +1945,12 @@ pub fn looks_sensitive(text: &str) -> bool {
             {
                 self.pending_medial = true;
             }
+            if self.len > 3
+                && self.tail.ends_with("pin")
+                && !self.tail[..self.tail.len() - 3].ends_with('p')
+            {
+                self.pending_pin_medial = true;
+            }
         }
         fn clear(&mut self) {
             self.head.clear();
@@ -1986,16 +1958,18 @@ pub fn looks_sensitive(text: &str) -> bool {
             self.len = 0;
             self.medial_credential = false;
             self.pending_medial = false;
+            self.pending_pin_medial = false;
         }
         fn is_exact(&self, word: &str) -> bool {
             self.len == word.len() && self.head == word
         }
         /// Tail segment of a split compound
         /// (`pass-word=`, `recovery-code=`,
-        /// `seed-phrase=`): neither half judges alone,
-        /// the compound does. The preceding segment
-        /// must be a credential-ish prefix, so
-        /// `zip code=` stands.
+        /// `seed-phrase=`, `vault-code=`): neither
+        /// half judges alone, the compound does,
+        /// behind any preceding segment; ordinary
+        /// split spellings (`zip code=`) stand only
+        /// as exact benign pairs.
         fn is_compound_tail(&self) -> bool {
             ["word", "words", "code", "key", "phrase", "pair"]
                 .iter()
@@ -2069,89 +2043,32 @@ pub fn looks_sensitive(text: &str) -> bool {
                 &self.head
             };
             for noun in STRONG_NOUNS.iter().chain(MEDIUM_NOUNS).chain(WEAK_NOUNS) {
-                // Exact segment.
-                if len == noun.len() && head == *noun {
+                // Exact segment, head with any tail
+                // (`passwordstuff=`, `keybanana=`,
+                // `otpbanana=`, `passwordary=`), and
+                // glued tail behind any prefix
+                // (`vaultkey=`, `vaultpin=`,
+                // `tenantcookie=`) all judge, for every
+                // noun class alike. No tail or prefix
+                // vocabulary gates any of them; ordinary
+                // collisions stand only as exact benign
+                // words, checked above.
+                if (len == noun.len() && head == *noun)
+                    || (len > noun.len() && (head.starts_with(noun) || tail.ends_with(noun)))
+                {
                     return true;
-                }
-                if len > noun.len() && head.starts_with(noun) {
-                    let rest_visible = &head[noun.len()..];
-                    let rest_len = len - noun.len();
-                    if STRONG_NOUNS.contains(noun) || MEDIUM_NOUNS.contains(noun) {
-                        // Strong/medium head arms with
-                        // any tail (`passwordstuff=`,
-                        // `sessionstuff=`), except exact
-                        // derivational morphology
-                        // (`secretary=`, `authority=`).
-                        // A tail too long to be fully
-                        // visible is not a derivational
-                        // ending, so it arms.
-                        let derivational = rest_len == rest_visible.len()
-                            && DERIVATIONAL_TAILS.contains(&rest_visible);
-                        if !derivational {
-                            return true;
-                        }
-                    } else if (rest_len == 1 && rest_visible.len() == 1)
-                        || GENERIC_TAILS
-                            .iter()
-                            .any(|tail_word| rest_visible.starts_with(tail_word))
-                    {
-                        // Weak head with a generic tail
-                        // (`keyvalue=`, `keystuff=`,
-                        // `otpcode=`) or a one-letter
-                        // respelling tail (`keyx=`), where
-                        // `keyboard=`/`keyring=` stand.
-                        return true;
-                    }
-                }
-                // Glued tail (`mytoken=`, `vaultkey=`,
-                // `tenantcookie=`).
-                if len > noun.len() && tail.ends_with(noun) {
-                    if STRONG_NOUNS.contains(noun) || MEDIUM_NOUNS.contains(noun) {
-                        // Any prefix arms a medium tail;
-                        // exact benign compounds
-                        // (`obsession=`, `possession=`)
-                        // were excepted above. A
-                        // one-letter prefix still arms a
-                        // strong tail.
-                        if len > noun.len() {
-                            return true;
-                        }
-                    } else if *noun == "pin" {
-                        // `pin` tails arm only behind a
-                        // credential-ish prefix or filler
-                        // length, so `hairpin=` stands.
-                        if len > 32
-                            || COMPOUND_PREFIXES
-                                .iter()
-                                .any(|prefix| tail[..tail.len() - noun.len()].ends_with(prefix))
-                        {
-                            return true;
-                        }
-                    } else {
-                        // Weak tail (`key`, `otp`, ...)
-                        // behind any prefix; exact benign
-                        // compounds (`monkey=`, `sortkey=`,
-                        // `publickey=`, `hotkey=`) were
-                        // excepted above.
-                        return true;
-                    }
                 }
             }
             // Glued `code`/`phrase`/`word`/`pair` tail
-            // behind a credential-ish prefix
-            // (`recoverycode=`, `seedphrase=` is also a
-            // strong noun, `backupphrase=`), where the
-            // tail alone is ordinary (`barcode=`,
-            // `zipcode=` stand).
+            // behind any prefix (`recoverycode=`,
+            // `vaultcode=`, `tenantphrase=`,
+            // `vaultpair=`), where the tail alone is an
+            // ordinary word and exact benign compounds
+            // (`barcode=`, `zipcode=`, `catchphrase=`)
+            // were excepted above.
             for tail_word in ["code", "phrase", "word", "words", "pair"] {
                 if len > tail_word.len() && tail.ends_with(tail_word) {
-                    let prefix_part = &tail[..tail.len() - tail_word.len()];
-                    if COMPOUND_PREFIXES
-                        .iter()
-                        .any(|prefix| prefix_part.ends_with(prefix))
-                    {
-                        return true;
-                    }
+                    return true;
                 }
             }
             false
@@ -2287,6 +2204,39 @@ pub fn looks_sensitive(text: &str) -> bool {
             '\u{2136}' => 'g',
             '\u{2138}' => 'k',
             '\u{2139}' => 'i',
+            // Small-capital letters (phonetic/IPA
+            // extensions and Latin Extended-D): the
+            // small-cap alphabet is scattered across
+            // blocks, so it folds by letter, not range
+            // (`\u{1d18}assword=` is `password=`).
+            '\u{1d00}' => 'a',
+            '\u{299}' => 'b',
+            '\u{1d04}' => 'c',
+            '\u{1d05}' => 'd',
+            '\u{1d07}' => 'e',
+            '\u{a730}' => 'f',
+            '\u{262}' => 'g',
+            '\u{29c}' => 'h',
+            '\u{1d0a}' => 'j',
+            '\u{1d0b}' => 'k',
+            '\u{29f}' => 'l',
+            '\u{1d0d}' => 'm',
+            '\u{274}' => 'n',
+            '\u{1d0f}' => 'o',
+            '\u{1d18}' | '\u{1d28}' => 'p',
+            '\u{a7af}' => 'q',
+            '\u{280}' => 'r',
+            '\u{a731}' => 's',
+            '\u{1d1b}' => 't',
+            '\u{1d1c}' => 'u',
+            '\u{1d20}' => 'v',
+            '\u{1d21}' => 'w',
+            '\u{28f}' => 'y',
+            '\u{1d22}' => 'z',
+            '\u{1d26}' => 'g',
+            '\u{1d27}' => 'l',
+            '\u{1d29}' => 'p',
+            '\u{1d2a}' => 'y',
             // Modifier / superscript small letters.
             '\u{1d43}' => 'a',
             '\u{1d47}' => 'b',
@@ -2372,6 +2322,45 @@ pub fn looks_sensitive(text: &str) -> bool {
                 _ => None,
             }
         }
+        /// Fixed-width hex escape value at `start`
+        /// (`\uXXXX`, `\xXX`, `%uXXXX`), with the
+        /// over-long zero-padded form folded in: when
+        /// the fixed-width value is still a control
+        /// character and more hex digits follow, the
+        /// escape is the longer zero-padded spelling
+        /// of a later character (`pass\\u00077ord=`
+        /// is `password=`, the four-digit form alone
+        /// would leave `7ord`), so digits are consumed
+        /// until the value leaves the control range.
+        /// A fixed-width value that is already a
+        /// printable character never extends, so
+        /// following hex letters stay text. Returns
+        /// the character and digits consumed.
+        fn fixed_width(bytes: &[u8], start: usize, digits: usize) -> (Option<char>, usize) {
+            let mut value: u32 = 0;
+            let mut consumed = 0;
+            while consumed < digits {
+                match bytes.get(start + consumed).and_then(|d| hex_val(*d)) {
+                    Some(v) => {
+                        value = value.saturating_mul(16).saturating_add(v);
+                        consumed += 1;
+                    }
+                    None => return (None, consumed),
+                }
+            }
+            if bytes[start] == b'0' {
+                while value < 0x20 {
+                    match bytes.get(start + consumed).and_then(|d| hex_val(*d)) {
+                        Some(v) => {
+                            value = value.saturating_mul(16).saturating_add(v);
+                            consumed += 1;
+                        }
+                        None => break,
+                    }
+                }
+            }
+            (char::from_u32(value), consumed)
+        }
         /// Named HTML entity to its character, judged
         /// case-insensitively (fail-closed): separator
         /// names, math-letter names (`wopf`, `afr`,
@@ -2425,6 +2414,36 @@ pub fn looks_sensitive(text: &str) -> bool {
                 "oslash" => 'ø',
                 "aring" => 'å',
                 "ccedil" => 'ç',
+                // Greek letter names decode to the
+                // Greek letter, which the segment fold
+                // then maps to its Latin base
+                // (`p&alpha;ssword=`, `&pi;assword=`,
+                // `pass&omega;rd=` judge as `password=`).
+                "alpha" => 'α',
+                "beta" => 'β',
+                "gamma" => 'γ',
+                "delta" => 'δ',
+                "epsilon" => 'ε',
+                "zeta" => 'ζ',
+                "eta" => 'η',
+                "theta" | "thetasym" => 'θ',
+                "iota" => 'ι',
+                "kappa" => 'κ',
+                "lambda" => 'λ',
+                "mu" => 'μ',
+                "nu" => 'ν',
+                "xi" => 'ξ',
+                "omicron" => 'ο',
+                "pi" | "piv" => 'π',
+                "rho" => 'ρ',
+                "sigma" => 'σ',
+                "sigmaf" => 'ς',
+                "tau" => 'τ',
+                "upsilon" | "upsih" => 'υ',
+                "phi" => 'φ',
+                "chi" => 'χ',
+                "psi" => 'ψ',
+                "omega" => 'ω',
                 _ => {
                     let bytes = lower.as_bytes();
                     if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() {
@@ -2463,6 +2482,24 @@ pub fn looks_sensitive(text: &str) -> bool {
             let mut i = 0;
             while i < bytes.len() {
                 let b = bytes[i];
+                // Percent-u escape: `%u0077` is `w`
+                // (and the over-long zero-padded
+                // `%u00077` likewise, via the shared
+                // fixed-width extension below).
+                if b == b'%'
+                    && i + 6 <= bytes.len()
+                    && matches!(bytes[i + 1], b'u' | b'U')
+                    && bytes[i + 2..i + 6].iter().all(|d| hex_val(*d).is_some())
+                {
+                    let (c, consumed) = fixed_width(bytes, i + 2, 4);
+                    if let Some(c) = c {
+                        let mut buf = [0u8; 4];
+                        out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                        i += 2 + consumed;
+                        changed = true;
+                        continue;
+                    }
+                }
                 // Percent escape: `%5f`, `%3d`.
                 if b == b'%' && i + 2 < bytes.len() {
                     if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
@@ -2486,7 +2523,16 @@ pub fn looks_sensitive(text: &str) -> bool {
                         let mut value: u32 = 0;
                         let mut j = i + 3;
                         let mut digits = 0;
-                        while j < bytes.len() && bytes[j] != b'}' && digits < 8 {
+                        // Digit count is unbounded (value
+                        // saturates): a nine-digit
+                        // zero-padded brace escape
+                        // (`\u{000000077}`) is the same
+                        // character, not a leak past a
+                        // finite digit cap. The scan is
+                        // linear: it stops at the first
+                        // non-digit, and a digit run is
+                        // walked once.
+                        while j < bytes.len() && bytes[j] != b'}' {
                             match hex_val(bytes[j]).filter(|v| *v < radix) {
                                 Some(v) => {
                                     value = value
@@ -2510,7 +2556,11 @@ pub fn looks_sensitive(text: &str) -> bool {
                             b'U' => 8,
                             _ => 2,
                         };
-                        if i + 2 + digits <= bytes.len() {
+                        if i + 2 + digits <= bytes.len()
+                            && bytes[i + 2..i + 2 + digits]
+                                .iter()
+                                .all(|d| hex_val(*d).is_some())
+                        {
                             let value =
                                 bytes[i + 2..i + 2 + digits]
                                     .iter()
@@ -2540,7 +2590,10 @@ pub fn looks_sensitive(text: &str) -> bool {
                                         })
                                         .map(|c| (c, 12))
                                 }
-                                Some(value) => char::from_u32(value).map(|c| (c, 2 + digits)),
+                                Some(_) => {
+                                    let (c, consumed) = fixed_width(bytes, i + 2, digits);
+                                    c.map(|c| (c, 2 + consumed))
+                                }
                                 None => None,
                             }
                         } else {
@@ -2666,11 +2719,12 @@ pub fn looks_sensitive(text: &str) -> bool {
         Some((current, residual))
     }
 
+    let decoded: String;
+    let scan_text: &str;
     {
         // Only pay for decoding/scanning when an
         // assignment or an escape marker is present.
-        let decoded;
-        let scan_text: &str = if t.contains(['%', '\\', '&']) {
+        scan_text = if t.contains(['%', '\\', '&']) {
             match decode_escapes(t) {
                 Some((d, residual)) => {
                     // Escape markers still decodable past
@@ -2680,7 +2734,15 @@ pub fn looks_sensitive(text: &str) -> bool {
                     if residual {
                         return true;
                     }
-                    decoded = d;
+                    // Re-canonicalise the revealed text the
+                    // same way literal text was
+                    // canonicalised at entry: an encoded
+                    // combining mark or format character
+                    // (`pa%cc%81ssword=`,
+                    // `p%e2%80%8bassword=`) must not splice
+                    // the key where its literal form would
+                    // have been stripped before judging.
+                    decoded = d.chars().filter_map(canonical_char).collect();
                     &decoded
                 }
                 None => t,
@@ -2704,13 +2766,16 @@ pub fn looks_sensitive(text: &str) -> bool {
             // `seed-phrase=`).
             let mut prev_segment = String::new();
             let mut prev: Option<char> = None;
-            // A segment judges alone, or as the tail of
-            // a split compound behind a credential-ish
-            // prefix segment.
+            // A segment judges alone, or as the tail of a
+            // split compound behind any preceding segment
+            // (`vault-code=`, `tenant-phrase=`), with
+            // ordinary split spellings (`zip code=`)
+            // excepted only as exact benign pairs.
             let segment_judges = |segment: &KeySegment, prev_segment: &str| {
                 segment.is_credential()
                     || (segment.is_compound_tail()
-                        && (prev_segment == "pass" || COMPOUND_PREFIXES.contains(&prev_segment)))
+                        && !prev_segment.is_empty()
+                        && !BENIGN_SPLIT_PAIRS.contains(&(prev_segment, segment.head.as_str())))
             };
             for (idx, &c) in chars.iter().enumerate() {
                 if c == '=' || c == ':' {
@@ -2793,43 +2858,62 @@ pub fn looks_sensitive(text: &str) -> bool {
     }
     // `api_key <value>` / `password is <value>` shapes: a
     // credential keyword followed by a long value token.
+    // Judged on the same decoded, re-canonicalised text
+    // as the assignment scan, so an encoded keyword
+    // cannot evade this layer either.
     for keyword in ["api_key", "apikey", "password", "secret", "access_token"] {
         let mut from = 0;
-        while let Some(pos) = find_ascii_case_insensitive(t.as_bytes(), keyword.as_bytes(), from) {
-            // A keyword glued into a derivational or
-            // exact benign word (`secretary=`,
-            // `secretaries=`, `passwordless`) is that
-            // word, not a keyword with a value; the
-            // assignment scan above already judged any
-            // glued compound that should judge.
-            let glued: String = t[pos + keyword.len()..]
+        while let Some(pos) =
+            find_ascii_case_insensitive(scan_text.as_bytes(), keyword.as_bytes(), from)
+        {
+            // A keyword glued into an exact benign word
+            // (`secretary`, `secretaries`) is that word,
+            // not a keyword with a value; the assignment
+            // scan above already judged any glued
+            // compound that should judge (`passwordless`
+            // arms there, and here). The glued run is
+            // capped: an exact benign word is short, so
+            // a longer run cannot be the exception, and
+            // collecting the whole run per occurrence
+            // would be quadratic on text like
+            // `secretary` repeated with no separator.
+            let glued: String = scan_text[pos + keyword.len()..]
                 .chars()
                 .take_while(|c| c.is_ascii_alphabetic())
+                .take(17)
                 .map(|c| c.to_ascii_lowercase())
                 .collect();
-            if !glued.is_empty() {
+            if !glued.is_empty() && glued.len() <= 16 {
                 let word = format!("{keyword}{glued}");
                 let ies_y = word
                     .strip_suffix("ies")
                     .map(|stem| format!("{stem}y"))
                     .unwrap_or_default();
-                if DERIVATIONAL_TAILS.contains(&glued.as_str())
-                    || BENIGN_SEGMENTS.contains(&word.as_str())
+                if BENIGN_SEGMENTS.contains(&word.as_str())
                     || BENIGN_SEGMENTS.contains(&ies_y.as_str())
                 {
                     from = pos + keyword.len();
                     continue;
                 }
             }
-            let rest = t[pos + keyword.len()..].trim_start_matches([' ', '\t', ':', '=']);
+            let rest = scan_text[pos + keyword.len()..].trim_start_matches([' ', '\t', ':', '=']);
             let (rest, explicit_is) = match rest.strip_prefix("is ") {
                 Some(r) => (r, true),
                 None => (rest, false),
             };
-            let value = rest.split_whitespace().next().unwrap_or("");
+            // Only the value length up to the threshold
+            // matters; scanning the whole token per
+            // keyword occurrence would be quadratic on
+            // a long unbroken run.
+            let value_len: usize = rest
+                .chars()
+                .take_while(|c| !c.is_whitespace())
+                .take(12)
+                .map(|c| c.len_utf8())
+                .sum();
             // `password is hunter2`: explicit credential
             // assignment is sensitive at any value length.
-            if value.len() >= 12 || (explicit_is && !value.is_empty()) {
+            if value_len >= 12 || (explicit_is && value_len > 0) {
                 return true;
             }
             from = pos + keyword.len();
@@ -3567,6 +3651,183 @@ mod tests {
         ] {
             assert!(!looks_sensitive(t), "{t}");
         }
+    }
+
+    #[test]
+    fn remy_2586_exact_benign_and_weak_head_category() {
+        // Round at head ca49186: the derivational
+        // exception, weak-head tails, and pin/code
+        // prefixes were still finite vocabularies, seed
+        // kin leaked, and Greek/small-cap/percent-u/
+        // over-long escapes leaked. All judge by
+        // category now; benign words stand only as
+        // exact names. Short values throughout, so no
+        // other layer rescues.
+        for t in [
+            // Derivational endings borrowed by any noun.
+            "passwordary=v",
+            "passwordor=v",
+            "passworder=v",
+            "passwordist=v",
+            "passwordism=v",
+            "passwordity=v",
+            "passwordic=v",
+            "passwordive=v",
+            "passwordly=v",
+            "passwordy=v",
+            "passwordion=v",
+            "passwordal=v",
+            "passwordable=v",
+            "passwordful=v",
+            "passwordment=v",
+            "passwordence=v",
+            "passwordant=v",
+            "passwordance=v",
+            "passwordage=v",
+            "passwordure=v",
+            "passwordness=v",
+            "passwordless=v",
+            "tokenion=v",
+            "tokenary=v",
+            "secretive=v",
+            "secretor=v",
+            "secretist=v",
+            "credentialism=v",
+            "credentialary=v",
+            "sessional=v",
+            "sessionary=v",
+            "cookieary=v",
+            "bearerly=v",
+            "bearerary=v",
+            "authary=v",
+            // Weak heads with any tail.
+            "keybanana=v",
+            "keywidget=v",
+            "keygadget=v",
+            "otpbanana=v",
+            "otpgadget=v",
+            "pwdwidget=v",
+            "pwdbanana=v",
+            "jwtbanana=v",
+            "mfabana=v",
+            "pinbanana=v",
+            "totpbanana=v",
+            // Pin/code/phrase/word/pair tails behind any
+            // prefix, glued and split.
+            "vaultpin=v",
+            "tenantpin=v",
+            "deploypin=v",
+            "productpin=v",
+            "workspacepin=v",
+            "dbpin=v",
+            "fillerpin=v",
+            "fillerpinfiller=v",
+            "vaultcode=v",
+            "tenantcode=v",
+            "deploycode=v",
+            "projectcode=v",
+            "productcode=v",
+            "workspacecode=v",
+            "domaincode=v",
+            "dbcode=v",
+            "vaultphrase=v",
+            "tenantphrase=v",
+            "workspacephrase=v",
+            "vaultword=v",
+            "tenantpair=v",
+            "vaultpair=v",
+            "vault-code=v",
+            "tenant-phrase=v",
+            "vault-pair=v",
+            "vault-pin=v",
+            // Credential-material noun kin.
+            "seed=v",
+            "vaultseed=v",
+            "tenantseed=v",
+            "seedvalue=v",
+            "salt=v",
+            "hash=v",
+            "signature=v",
+            "certificate=v",
+            "private=v",
+            "signing=v",
+            "encryption=v",
+            "signingkey=v",
+            "encryptionkey=v",
+            // Encoding/script bounds: Greek named
+            // entities, small capitals, percent-u,
+            // over-long fixed-width and brace escapes,
+            // percent-encoded combining/format splices.
+            "p&alpha;ssword=v",
+            "passw&omega;rd=v",
+            "&pi;assword=v",
+            "\u{1d18}assword=v",
+            "pass%u0077ord=v",
+            "pass%u00077ord=v",
+            "pass\\u00077ord=v",
+            "pass\\u{000000077}ord=v",
+            "pa%cc%81ssword=v",
+            "p%e2%80%8bassword=v",
+        ] {
+            assert!(looks_sensitive(t), "{t}");
+        }
+        // Benign neighbours stand by exact name only,
+        // plurals agreeing with the exact list.
+        for t in [
+            "secretary=v",
+            "secretaries=v",
+            "tokenizer=v",
+            "author=v",
+            "authority=v",
+            "authorities=v",
+            "authentic=v",
+            "secretion=v",
+            "jockey=v",
+            "lackey=v",
+            "malarkey=v",
+            "intersession=v",
+            "supersession=v",
+            "standardbearer=v",
+            "torchbearer=v",
+            "pallbearer=v",
+            "keyhole=v",
+            "keyframe=v",
+            "keystroke=v",
+            "keyboard=v",
+            "keyring=v",
+            "barcode=v",
+            "zipcode=v",
+            "postcode=v",
+            "areacode=v",
+            "zip code=v",
+            "area code=v",
+            "hairpin=v",
+            "shopping=v",
+            "shipping=v",
+            "spinach=v",
+            "opinion=v",
+            "monkey=v",
+            "sortkey=v",
+            "publickey=v",
+            "obsession=v",
+            "encode=v",
+            "decode=v",
+            "catchphrase=v",
+            "crossword=v",
+            "repair=v",
+            "seedling=v",
+            "privately=v",
+            "designing=v",
+            "basalt=v",
+            "the token economy grew",
+        ] {
+            assert!(!looks_sensitive(t), "{t}");
+        }
+        // Keyword layer stays linear on the repeated
+        // glued run that used to collect the whole
+        // alphabetic tail per occurrence.
+        assert!(looks_sensitive(&"secretary".repeat(20_000)));
+        assert!(!looks_sensitive(&"secretary ".repeat(20_000)));
     }
 
     #[test]
