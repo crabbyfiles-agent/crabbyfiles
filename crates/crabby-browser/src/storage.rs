@@ -172,10 +172,7 @@ pub fn open_web_storage(dir: &Path) -> std::io::Result<()> {
 }
 
 fn escape(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('\t', "\\t")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
+    foundation::text::escape_field_replace_chain(s)
 }
 
 fn unescape(s: &str) -> String {
