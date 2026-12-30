@@ -818,6 +818,78 @@ pub fn url_encode(s: &str) -> String {
     out
 }
 
+/// RFC 8187/5987 attr-char percent-encoding, as used for
+/// Digest `username*` / DAV userinfo values: attr-chars pass
+/// through, every other byte is `%XX` uppercase hex.
+pub fn percent_encode_attr(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        let attr_char = byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+            );
+        if attr_char {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Bounded flat-JSON string field reader. Copies at most
+/// `max_bytes`: with `truncate` the copy stops there
+/// (display-only error text); without it an over-long
+/// value is refused whole (`None`) as soon as the cap is
+/// exceeded, without scanning or copying the rest of a
+/// hostile value. Handles `\"` and `\` escapes; nested
+/// objects are not expected in token responses.
+pub fn json_string(json: &str, key: &str, max_bytes: usize, truncate: bool) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let at = json.find(&needle)? + needle.len();
+    let rest = json[at..].trim_start().strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        let c = match c {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                other => other,
+            },
+            c => c,
+        };
+        if out.len() + c.len_utf8() > max_bytes {
+            return if truncate { Some(out) } else { None };
+        }
+        out.push(c);
+    }
+    None
+}
+
+/// Bounded flat-JSON integer field reader. An i64 needs at
+/// most 20 chars; a longer digit run is not a valid i64,
+/// so collection stops at 21 chars instead of copying a
+/// hostile megabyte digit run just to fail parsing.
+pub fn json_number(json: &str, key: &str) -> Option<i64> {
+    let needle = format!("\"{key}\"");
+    let at = json.find(&needle)? + needle.len();
+    let rest = json[at..].trim_start().strip_prefix(':')?.trim_start();
+    let digits: String = rest
+        .chars()
+        .take(21)
+        .take_while(|c| c.is_ascii_digit() || *c == '-')
+        .collect();
+    if digits.len() > 20 {
+        return None;
+    }
+    digits.parse::<i64>().ok()
+}
+
 /// `Some(value)` when `value` is finite, `None` otherwise: the
 /// finite-or-None guard computed results pass through so an
 /// overflow to infinity or NaN is refused, never returned.
@@ -1051,14 +1123,15 @@ mod tests {
         escape_field_replace_chain, escape_percent_field, escape_pipe_comma_field,
         escape_pipe_field, find_bytes, finite_clamp, finite_in, finite_or_none, fold_line,
         hex_encode, hex_val, html_escape, html_escape_into, is_format_char, is_sha256_hex,
-        is_word_char, json_escape, json_quote, last_line_or_no_output, money, nonnegative, on_off,
-        one_of_field, pad_align, param_or, parse_bool, parse_canonical_u64_field,
-        parse_trimmed_canonical_i64_field, parse_trimmed_canonical_u64_field, parse_u64_field,
-        plain_uint, positive, reject_duplicate, skip_ws, truncate_bytes, truncate_bytes_string,
-        unescape_field, unhex, url_encode, utf8_args, utf8_len, valid_object_path,
-        valid_record_text, valid_record_text_short, valid_store_text, valid_store_text_short, wide,
-        write_json_string, write_json_string_with_bf, write_offset_error, xml_escape,
-        xml_escape_with_apos, yes_no_field,
+        is_word_char, json_escape, json_number, json_quote, json_string, last_line_or_no_output,
+        money, nonnegative, on_off, one_of_field, pad_align, param_or, parse_bool,
+        parse_canonical_u64_field, parse_trimmed_canonical_i64_field,
+        parse_trimmed_canonical_u64_field, parse_u64_field, percent_encode_attr, plain_uint,
+        positive, reject_duplicate, skip_ws, truncate_bytes, truncate_bytes_string, unescape_field,
+        unhex, url_encode, utf8_args, utf8_len, valid_object_path, valid_record_text,
+        valid_record_text_short, valid_store_text, valid_store_text_short, wide, write_json_string,
+        write_json_string_with_bf, write_offset_error, xml_escape, xml_escape_with_apos,
+        yes_no_field,
     };
 
     #[test]
@@ -1891,5 +1964,34 @@ mod tests {
                 Err("argument is not valid UTF-8".to_string())
             );
         }
+    }
+
+    #[test]
+    fn oauth_flat_json_and_attr_encoding_pins() {
+        let json = r#"{"access_token":"a\"b\\c\nd","expires_in":3600,"neg":-42}"#;
+        assert_eq!(
+            json_string(json, "access_token", 64, false).as_deref(),
+            Some("a\"b\\c\nd")
+        );
+        assert_eq!(json_string(json, "access_token", 3, false), None);
+        assert_eq!(
+            json_string(json, "access_token", 3, true).as_deref(),
+            Some("a\"b")
+        );
+        assert_eq!(json_string(json, "missing", 64, false), None);
+        assert_eq!(json_string(r#"{"k":"unterminated"#, "k", 64, false), None);
+        assert_eq!(json_number(json, "expires_in"), Some(3600));
+        assert_eq!(json_number(json, "neg"), Some(-42));
+        assert_eq!(json_number(json, "missing"), None);
+        let long = format!(r#"{{"n":{}}}"#, "9".repeat(64));
+        assert_eq!(json_number(&long, "n"), None);
+        // Attr-chars pass through; space, quote, percent, and
+        // non-ASCII bytes percent-encode uppercase.
+        assert_eq!(
+            percent_encode_attr("a!#$&+-.^_`|~09azAZ"),
+            "a!#$&+-.^_`|~09azAZ"
+        );
+        assert_eq!(percent_encode_attr("a b\"c%d\u{e9}"), "a%20b%22c%25d%C3%A9");
+        assert_eq!(percent_encode_attr(""), "");
     }
 }

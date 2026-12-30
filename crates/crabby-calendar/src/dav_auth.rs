@@ -557,22 +557,8 @@ fn quoted(value: &str) -> String {
     out
 }
 
-/// RFC 5987 attr-char percent-encoding for `username*`.
 fn percent_encode_userinfo(value: &str) -> String {
-    let mut out = String::new();
-    for byte in value.bytes() {
-        let attr_char = byte.is_ascii_alphanumeric()
-            || matches!(
-                byte,
-                b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
-            );
-        if attr_char {
-            out.push(byte as char);
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
+    foundation::text::percent_encode_attr(value)
 }
 
 /// `Authorization: Bearer <token>` (RFC 6750). The token is

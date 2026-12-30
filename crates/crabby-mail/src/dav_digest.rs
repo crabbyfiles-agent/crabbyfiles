@@ -645,22 +645,8 @@ fn quoted(value: &str) -> String {
     out
 }
 
-/// RFC 8187 attr-char percent-encoding for `username*`.
 fn percent_encode_attr(value: &str) -> String {
-    let mut out = String::new();
-    for byte in value.bytes() {
-        let attr_char = byte.is_ascii_alphanumeric()
-            || matches!(
-                byte,
-                b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
-            );
-        if attr_char {
-            out.push(byte as char);
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
+    foundation::text::percent_encode_attr(value)
 }
 
 pub fn hex(bytes: &[u8]) -> String {
