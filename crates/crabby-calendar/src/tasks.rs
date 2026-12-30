@@ -1227,12 +1227,7 @@ pub fn task_dependency_cycles(tasks: &[Task]) -> Vec<Vec<String>> {
 /// hash, and never sent to a server as one.
 pub fn task_content_hash(task: &Task) -> String {
     let body = write_tasks_ics(std::slice::from_ref(task));
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in body.bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("{hash:016x}")
+    format!("{:016x}", foundation::checksum::fnv1a64(body.as_bytes()))
 }
 
 /// One resource in a remote CalDAV task collection, as a
@@ -1304,11 +1299,7 @@ pub fn task_resource_href(collection_href: &str, uid: &str) -> String {
         // Truncating alone would collide distinct long UIDs
         // sharing a prefix onto one href (last upload wins);
         // bind the full UID in with a hash suffix instead.
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for byte in uid.bytes() {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
+        let hash = foundation::checksum::fnv1a64(uid.as_bytes());
         name.truncate(180);
         name.push_str(&format!("-{hash:016x}"));
     }
