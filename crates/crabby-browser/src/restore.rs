@@ -2160,10 +2160,7 @@ pub struct RestoredWindow {
 /// planned tabs exactly as to a profile restore.
 pub fn apply_restore_plan(plan: &RestorePlan) -> Vec<RestoredWindow> {
     fn escape(s: &str) -> String {
-        s.replace('\\', "\\\\")
-            .replace('\t', "\\t")
-            .replace('\n', "\\n")
-            .replace('\r', "\\r")
+        foundation::text::escape_field_replace_chain(s)
     }
     let mut out = Vec::new();
     for window in &plan.windows {
@@ -2240,10 +2237,7 @@ pub fn apply_restore_plan(plan: &RestorePlan) -> Vec<RestoredWindow> {
 }
 
 fn escape(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('\t', "\\t")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
+    foundation::text::escape_field_replace_chain(s)
 }
 
 fn unescape(s: &str) -> String {
