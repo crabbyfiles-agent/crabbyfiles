@@ -94,12 +94,7 @@ enum Fingerprint {
 }
 
 fn fnv1a(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in bytes {
-        hash ^= u64::from(*b);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
+    foundation::checksum::fnv1a64(bytes)
 }
 
 struct Snapshot {

@@ -351,12 +351,32 @@ pub fn fnv1a64(data: &[u8]) -> u64 {
 pub fn fnv1a64_parts<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for part in parts {
-        for &b in part {
-            hash ^= b as u64;
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
+        hash = fnv1a64_seeded(hash, part);
     }
     hash
+}
+
+/// Continue an FNV-1a 64-bit hash from a caller-held state,
+/// matching the chained mail PGP fingerprint copy this
+/// replaces: seeding with the offset basis and feeding
+/// fields in order equals hashing their concatenation, so
+/// existing fingerprints are unchanged. Integrity and
+/// grouping aid only, not cryptographic.
+pub fn fnv1a64_seeded(mut hash: u64, data: &[u8]) -> u64 {
+    for &b in data {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// FNV-1a 64-bit as 16 lowercase hex digits, matching the
+/// identical mail/calendar `fnv1a_hex`/`fnv_hash` copies
+/// this replaces, so queue ids, handoff file names, sync
+/// hashes and manifest checksums are unchanged. Integrity
+/// and grouping aid only, not cryptographic.
+pub fn fnv1a64_hex(data: &[u8]) -> String {
+    format!("{:016x}", fnv1a64(data))
 }
 
 /// Advance a splitmix64 state in place and return the next
@@ -410,16 +430,20 @@ mod tests {
     use super::{
         adler32, adler32_chunked, be_u16, be_u32, be_uint, below_max1, below_with, compensated_add,
         compensated_add_finite, constant_time_eq, crc32, decompose_f64, der_len, der_wrap,
-        exp_neg_parts, fnv1a64, fnv1a64_parts, gcd_u128, gcd_u64, le_u16, le_u32, le_u64, leb_u32,
-        lit_code, norm360, png_chunk, put_string, put_u32, splitmix64_next, union_find, unit_f64,
-        xorshift64_below, xorshift64_next, xorshift64star_next,
+        exp_neg_parts, fnv1a64, fnv1a64_hex, fnv1a64_parts, fnv1a64_seeded, gcd_u128, gcd_u64,
+        le_u16, le_u32, le_u64, leb_u32, lit_code, norm360, png_chunk, put_string, put_u32,
+        splitmix64_next, union_find, unit_f64, xorshift64_below, xorshift64_next,
+        xorshift64star_next,
     };
 
     #[test]
     fn known_vectors() {
         assert_eq!(crc32(b""), 0);
         assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
-        assert_eq!(crc32(b"The quick brown fox jumps over the lazy dog"), 0x414f_a339);
+        assert_eq!(
+            crc32(b"The quick brown fox jumps over the lazy dog"),
+            0x414f_a339
+        );
         assert_eq!(adler32(b""), 1);
         assert_eq!(adler32(b"Wikipedia"), 0x11e6_0398);
     }
@@ -782,6 +806,23 @@ mod tests {
         assert_eq!(fnv1a64(b"a"), 0xaf63_dc4c_8601_ec8c);
         assert_eq!(fnv1a64(b"foobar"), 0x8594_4171_f739_67e8);
         assert_eq!(fnv1a64(&[0]), 0xaf63_bd4c_8601_b7df);
+    }
+
+    #[test]
+    fn fnv1a64_seeded_and_hex_pin_mail_calendar_copies() {
+        // Seeding with the offset basis equals fnv1a64, and
+        // chaining fields equals hashing the concatenation.
+        let basis = 0xcbf2_9ce4_8422_2325u64;
+        assert_eq!(fnv1a64_seeded(basis, b""), basis);
+        assert_eq!(fnv1a64_seeded(basis, b"foobar"), fnv1a64(b"foobar"));
+        let chained = fnv1a64_seeded(fnv1a64_seeded(basis, b"from"), &7i64.to_le_bytes());
+        assert_eq!(
+            chained,
+            fnv1a64(&[b"from".as_slice(), &7i64.to_le_bytes()].concat())
+        );
+        // 16 lowercase hex digits, zero-padded.
+        assert_eq!(fnv1a64_hex(b""), "cbf29ce484222325");
+        assert_eq!(fnv1a64_hex(b"foobar"), "85944171f73967e8");
     }
 
     #[test]

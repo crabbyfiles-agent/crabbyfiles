@@ -838,6 +838,53 @@ pub fn percent_encode_attr(value: &str) -> String {
     out
 }
 
+/// Lossy percent-decoding: `%XX` hex escapes become bytes,
+/// anything else (including a bare `%` or a truncated
+/// escape) passes through literally, and the result is
+/// decoded as UTF-8 with replacement. Byte-based, so an
+/// escape splitting a multi-byte char never panics.
+/// Matching the identical mail PGP, browser library and
+/// app migration copies this replaces.
+pub fn percent_decode_lossy(s: &str) -> String {
+    percent_decode_lossy_inner(s, false)
+}
+
+/// [`percent_decode_lossy`] with `+` read as a space, for
+/// form/query-style values. Matching the identical mail
+/// interop and list-header copies this replaces.
+pub fn percent_decode_plus_lossy(s: &str) -> String {
+    percent_decode_lossy_inner(s, true)
+}
+
+fn percent_decode_lossy_inner(s: &str, plus_as_space: bool) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let decoded = if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+            match (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                (Some(hi), Some(lo)) => Some(hi * 16 + lo),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(v) = decoded {
+            out.push(v);
+            i += 3;
+        } else {
+            out.push(if plus_as_space && bytes[i] == b'+' {
+                b' '
+            } else {
+                bytes[i]
+            });
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Bounded flat-JSON string field reader. Copies at most
 /// `max_bytes`: with `truncate` the copy stops there
 /// (display-only error text); without it an over-long
@@ -1126,10 +1173,11 @@ mod tests {
         is_word_char, json_escape, json_number, json_quote, json_string, last_line_or_no_output,
         money, nonnegative, on_off, one_of_field, pad_align, param_or, parse_bool,
         parse_canonical_u64_field, parse_trimmed_canonical_i64_field,
-        parse_trimmed_canonical_u64_field, parse_u64_field, percent_encode_attr, plain_uint,
-        positive, reject_duplicate, skip_ws, truncate_bytes, truncate_bytes_string, unescape_field,
-        unhex, url_encode, utf8_args, utf8_len, valid_object_path, valid_record_text,
-        valid_record_text_short, valid_store_text, valid_store_text_short, wide, write_json_string,
+        parse_trimmed_canonical_u64_field, parse_u64_field, percent_decode_lossy,
+        percent_decode_plus_lossy, percent_encode_attr, plain_uint, positive, reject_duplicate,
+        skip_ws, truncate_bytes, truncate_bytes_string, unescape_field, unhex, url_encode,
+        utf8_args, utf8_len, valid_object_path, valid_record_text, valid_record_text_short,
+        valid_store_text, valid_store_text_short, wide, write_json_string,
         write_json_string_with_bf, write_offset_error, xml_escape, xml_escape_with_apos,
         yes_no_field,
     };
@@ -1993,5 +2041,26 @@ mod tests {
         );
         assert_eq!(percent_encode_attr("a b\"c%d\u{e9}"), "a%20b%22c%25d%C3%A9");
         assert_eq!(percent_encode_attr(""), "");
+    }
+
+    #[test]
+    fn percent_decode_lossy_pins_mail_browser_app_copies() {
+        assert_eq!(percent_decode_lossy(""), "");
+        assert_eq!(percent_decode_lossy("plain"), "plain");
+        assert_eq!(percent_decode_lossy("My%20Docs"), "My Docs");
+        assert_eq!(percent_decode_lossy("%41%42%63"), "ABc");
+        // Bare/truncated/non-hex escapes pass through literally.
+        assert_eq!(percent_decode_lossy("100%"), "100%");
+        assert_eq!(percent_decode_lossy("%2"), "%2");
+        assert_eq!(percent_decode_lossy("%zz"), "%zz");
+        assert_eq!(percent_decode_lossy("%2G"), "%2G");
+        // '+' is literal without the plus variant, space with it.
+        assert_eq!(percent_decode_lossy("a+b"), "a+b");
+        assert_eq!(percent_decode_plus_lossy("a+b"), "a b");
+        assert_eq!(percent_decode_plus_lossy("a%2Bb"), "a+b");
+        // Decoded bytes are lossy UTF-8; multibyte input is safe.
+        assert_eq!(percent_decode_lossy("%C3%A9"), "\u{e9}");
+        assert_eq!(percent_decode_lossy("%FF"), "\u{fffd}");
+        assert_eq!(percent_decode_lossy("%\u{e9}"), "%\u{e9}");
     }
 }
