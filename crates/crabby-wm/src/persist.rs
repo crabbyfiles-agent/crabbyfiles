@@ -1329,13 +1329,7 @@ pub fn save_wm(wm: &Wm, path: &Path) -> std::io::Result<()> {
     // hashed name instead.
     let stem_hash = path
         .file_name()
-        .map(|n| {
-            n.to_string_lossy()
-                .bytes()
-                .fold(0xcbf2_9ce4_8422_2325u64, |a, b| {
-                    (a ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3)
-                })
-        })
+        .map(|n| foundation::checksum::fnv1a64(n.to_string_lossy().as_bytes()))
         .unwrap_or(0);
     let mut last_err = None;
     for attempt in 0..16u64 {
