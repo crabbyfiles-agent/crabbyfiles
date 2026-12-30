@@ -310,10 +310,7 @@ fn esc(s: &str) -> String {
 /// Length of `esc(s)` without allocating, so an oversized
 /// entry is rejected before any copy of it is made.
 fn escaped_len(s: &str) -> usize {
-    s.len()
-        + s.bytes()
-            .filter(|b| matches!(b, b'\\' | b'\t' | b'\n' | b'\r'))
-            .count()
+    foundation::text::escaped_field_len(s)
 }
 
 /// Inverse of [`esc`]. `None` on an invalid/dangling escape:
