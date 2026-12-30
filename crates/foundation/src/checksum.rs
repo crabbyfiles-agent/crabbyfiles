@@ -351,10 +351,18 @@ pub fn splitmix64_next(state: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
+/// Big-endian unsigned integer from `bytes`, matching the
+/// identical core xattr and task-manager startup_binary
+/// `be_uint` copies this replaces. Empty input is zero;
+/// bytes past the eighth shift out of the u64.
+pub fn be_uint(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0u64, |acc, b| (acc << 8) | u64::from(*b))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        adler32, adler32_chunked, be_u16, be_u32, below_max1, below_with, compensated_add,
+        adler32, adler32_chunked, be_u16, be_u32, be_uint, below_max1, below_with, compensated_add,
         compensated_add_finite, constant_time_eq, crc32, decompose_f64, der_len, der_wrap,
         exp_neg_parts, fnv1a64, le_u32, le_u64, leb_u32, lit_code, norm360, png_chunk, put_string,
         put_u32, splitmix64_next, union_find, unit_f64, xorshift64_below, xorshift64_next,
@@ -731,5 +739,15 @@ mod tests {
         let mut seeded = 0x9e37_79b9_7f4a_7c15;
         assert_eq!(splitmix64_next(&mut seeded), 0x6e78_9e6a_a1b9_65f4);
         assert_eq!(splitmix64_next(&mut seeded), 0x06c4_5d18_8009_454f);
+    }
+
+    #[test]
+    fn be_uint_pins_xattr_and_startup_binary_copies() {
+        assert_eq!(be_uint(&[]), 0);
+        assert_eq!(be_uint(&[0x2a]), 0x2a);
+        assert_eq!(be_uint(&[0x01, 0x02, 0x03]), 0x01_0203);
+        assert_eq!(be_uint(&[0xff; 8]), u64::MAX);
+        // A ninth byte shifts the first out, as the copies did.
+        assert_eq!(be_uint(&[0x01, 0, 0, 0, 0, 0, 0, 0, 0]), 0);
     }
 }
