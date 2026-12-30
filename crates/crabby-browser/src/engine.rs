@@ -9930,19 +9930,43 @@ fn apply_flex_basis(style: &mut ComputedStyle, v: &str) {
 /// track repeated by the layout based on container width is out
 /// of subset scope: it degrades to one `1fr` column.
 pub fn parse_tracks(v: &str, font_size: f32) -> Vec<TrackSize> {
+    parse_tracks_depth(v, font_size, 0)
+}
+
+/// Track-list cap shared by `parse_tracks`/`parse_grid_areas`:
+/// the layout only ever materializes this many tracks/rows/
+/// area columns, so parsing stops there instead of building
+/// (then truncating) an unbounded list from a hostile value.
+const MAX_GRID_TRACKS: usize = 24;
+/// `repeat()` nesting cap. Nested `repeat()` is invalid CSS,
+/// but the recursive descent used to follow it to whatever
+/// depth the stylesheet spelled (`repeat(1,repeat(1,...` x
+/// 100k), overflowing the stack. Past the cap the repeat
+/// degrades to one flexible track, like auto-fill.
+const MAX_REPEAT_DEPTH: usize = 4;
+
+fn parse_tracks_depth(v: &str, font_size: f32, depth: usize) -> Vec<TrackSize> {
     let mut out = Vec::new();
     let mut rest = v.trim();
-    while !rest.is_empty() {
+    while !rest.is_empty() && out.len() < MAX_GRID_TRACKS {
         if let Some(inner) = rest.strip_prefix("repeat(") {
             let Some(close) = matching_paren(inner) else {
                 break;
             };
             let args = &inner[..close];
-            if let Some((count, tracks)) = args.split_once(',') {
-                let tracks = parse_tracks(tracks.trim(), font_size);
+            if depth >= MAX_REPEAT_DEPTH {
+                out.push(TrackSize::Fr(1.0));
+            } else if let Some((count, tracks)) = args.split_once(',') {
+                let tracks = parse_tracks_depth(tracks.trim(), font_size, depth + 1);
                 if let Ok(n) = count.trim().parse::<usize>() {
-                    for _ in 0..n.min(24) {
-                        out.extend(tracks.iter().copied());
+                    for _ in 0..n.min(MAX_GRID_TRACKS) {
+                        // Stop at the cap instead of extending
+                        // 24x past it and truncating after.
+                        let room = MAX_GRID_TRACKS - out.len();
+                        out.extend(tracks.iter().take(room).copied());
+                        if out.len() >= MAX_GRID_TRACKS {
+                            break;
+                        }
                     }
                 } else {
                     // auto-fill / auto-fit: one flexible column.
@@ -9974,11 +9998,10 @@ pub fn parse_tracks(v: &str, font_size: f32) -> Vec<TrackSize> {
             continue;
         }
         // One track token; whitespace inside a calc() sum does
-        // not end it.
-        let token_end = split_value_tokens(rest)
-            .first()
-            .map(|t| t.len())
-            .unwrap_or(rest.len());
+        // not end it. Scan only that first token: splitting
+        // the whole remaining value per token made a long
+        // track list quadratic in its length.
+        let token_end = first_value_token_len(rest);
         let token = &rest[..token_end];
         if !token.starts_with('[') {
             // Named lines `[name]` are skipped.
@@ -9986,8 +10009,34 @@ pub fn parse_tracks(v: &str, font_size: f32) -> Vec<TrackSize> {
         }
         rest = rest[token_end..].trim_start();
     }
-    out.truncate(24);
+    out.truncate(MAX_GRID_TRACKS);
     out
+}
+
+/// Length of the first top-level value token in `v` (which
+/// must not start with whitespace): ends at whitespace
+/// outside parens/quotes, matching `split_value_tokens`'
+/// first element without scanning the rest of the value.
+fn first_value_token_len(v: &str) -> usize {
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    for (i, c) in v.char_indices() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                '"' | '\'' => quote = Some(c),
+                '(' => depth += 1,
+                ')' => depth = (depth - 1).max(0),
+                c if c.is_whitespace() && depth == 0 => return i,
+                _ => {}
+            },
+        }
+    }
+    v.len()
 }
 
 /// Parse one side of a grid line pair: `2`, `-1`, `span 3`,
@@ -10048,15 +10097,20 @@ fn parse_grid_areas(v: &str) -> Vec<Vec<String>> {
         let Some(close) = after.find(quote) else {
             break;
         };
+        // Cap cells per row like rows/tracks: an uncapped row
+        // (`"a a a ..."` x 1M) became an area span that sized
+        // the layout occupancy grid, even though only
+        // MAX_GRID_TRACKS columns are ever materialized.
         let row: Vec<String> = after[..close]
             .split_whitespace()
+            .take(MAX_GRID_TRACKS)
             .map(|c| c.to_string())
             .collect();
         if !row.is_empty() {
             rows.push(row);
         }
         rest = &after[close + 1..];
-        if rows.len() >= 24 {
+        if rows.len() >= MAX_GRID_TRACKS {
             break;
         }
     }
@@ -22661,6 +22715,34 @@ mod tests {
             parse_tracks("minmax(120px, 2fr) 25%", 16.0),
             vec![TrackSize::Fr(2.0), TrackSize::Pct(25.0)]
         );
+    }
+
+    #[test]
+    fn hostile_grid_values_stay_bounded() {
+        // Deeply nested repeat() recursed once per level and
+        // overflowed the stack; it now degrades past the
+        // nesting cap and still yields a bounded track list.
+        let nested = format!("{}1fr{}", "repeat(1, ".repeat(10_000), ")".repeat(10_000));
+        let tracks = parse_tracks(&nested, 16.0);
+        assert!(!tracks.is_empty() && tracks.len() <= MAX_GRID_TRACKS);
+        // A long plain track list stops at the cap (and no
+        // longer rescans the whole value per token).
+        let long = "1fr ".repeat(100_000);
+        assert_eq!(parse_tracks(&long, 16.0).len(), MAX_GRID_TRACKS);
+        // repeat() expansion stops at the cap too.
+        assert_eq!(
+            parse_tracks("repeat(24, 1fr 2fr 3fr)", 16.0).len(),
+            MAX_GRID_TRACKS
+        );
+        // Calc tokens with inner whitespace still parse as one
+        // track via the first-token scan.
+        assert_eq!(parse_tracks("calc(100px + 20px) 1fr", 16.0).len(), 2);
+        // Grid-area rows cap cells like rows/tracks, so a wide
+        // row cannot size the occupancy grid.
+        let wide = format!("\"{}\"", "a ".repeat(100_000));
+        let areas = parse_grid_areas(&wide);
+        assert_eq!(areas.len(), 1);
+        assert_eq!(areas[0].len(), MAX_GRID_TRACKS);
     }
 
     #[test]
