@@ -293,6 +293,17 @@ pub fn put_u32(buf: &mut Vec<u8>, v: u32) {
     buf.extend_from_slice(&v.to_le_bytes());
 }
 
+/// Append `s` as a little-endian length, its bytes, and a
+/// NUL terminator, matching the identical shell
+/// host_next4/host_next5/host_next6 `put_string` copies
+/// this replaces. No alignment padding is added; callers
+/// that pad first keep doing so.
+pub fn put_string(buf: &mut Vec<u8>, s: &str) {
+    buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+    buf.extend_from_slice(s.as_bytes());
+    buf.push(0);
+}
+
 /// Read one unsigned LEB128 `u32` at `*at`, advancing `at`
 /// past it, matching the identical shell
 /// host_next/host_next2/host_next3 copies this replaces.
@@ -321,8 +332,8 @@ mod tests {
     use super::{
         adler32, adler32_chunked, be_u16, be_u32, below_max1, below_with, compensated_add,
         compensated_add_finite, constant_time_eq, crc32, decompose_f64, der_len, der_wrap,
-        exp_neg_parts, le_u32, le_u64, leb_u32, lit_code, norm360, png_chunk, put_u32, union_find,
-        unit_f64, xorshift64_below, xorshift64_next, xorshift64star_next,
+        exp_neg_parts, le_u32, le_u64, leb_u32, lit_code, norm360, png_chunk, put_string, put_u32,
+        union_find, unit_f64, xorshift64_below, xorshift64_next, xorshift64star_next,
     };
 
     #[test]
@@ -630,6 +641,22 @@ mod tests {
             buf,
             vec![0xaa, 0, 0, 0, 0, 0x04, 0x03, 0x02, 0x01, 0xff, 0xff, 0xff, 0xff]
         );
+    }
+
+    #[test]
+    fn put_string_pins_shell_copies() {
+        // Append after a prefix: LE byte length, bytes, NUL.
+        let mut buf = vec![0xaa];
+        put_string(&mut buf, "hi");
+        assert_eq!(buf, vec![0xaa, 2, 0, 0, 0, b'h', b'i', 0]);
+        // Empty string is a zero length plus the terminator.
+        let mut buf = Vec::new();
+        put_string(&mut buf, "");
+        assert_eq!(buf, vec![0, 0, 0, 0, 0]);
+        // Length counts bytes, not chars; no padding added.
+        let mut buf = Vec::new();
+        put_string(&mut buf, "é");
+        assert_eq!(buf, vec![2, 0, 0, 0, 0xc3, 0xa9, 0]);
     }
 
     #[test]
