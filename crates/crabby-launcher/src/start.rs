@@ -462,7 +462,12 @@ pub fn recommended(
     // path (displayed as one file, opened as another) is
     // skipped, not repaired.
     for f in recent_files.iter().take(4_096) {
-        if f.path.trim().is_empty()
+        // Byte-length gate before `trim`: a path past
+        // 4,096 * 4 bytes necessarily exceeds the 4,096-char
+        // cap below, and `trim` would otherwise walk a
+        // megabyte all-space path whole before refusing it.
+        if f.path.len() > 4_096 * 4
+            || f.path.trim().is_empty()
             || f.path.trim() != f.path
             || f.path.chars().take(4_097).count() > 4_096
             || f.path.contains("://")
@@ -1123,5 +1128,30 @@ mod lane3_1511_tests {
         let rec = recommended(&reg, &[], 10_000, 10, true);
         assert_eq!(rec.len(), 1);
         assert_eq!(rec[0].id, id);
+    }
+
+    #[test]
+    fn remy_2615_recommended_path_byte_gate_before_trim() {
+        let reg = Registry::with_suite();
+        // Megabyte all-space paths are refused by the byte
+        // gate before `trim` can walk them; a normal recent
+        // file still surfaces.
+        let files = vec![
+            RecentFile {
+                path: " ".repeat(1_000_000),
+                opened_unix: 100,
+            },
+            RecentFile {
+                path: format!("/docs/{}.pdf", "a".repeat(20_000)),
+                opened_unix: 100,
+            },
+            RecentFile {
+                path: "/docs/report.pdf".into(),
+                opened_unix: 100,
+            },
+        ];
+        let rec = recommended(&reg, &files, 1_000, 10, false);
+        assert_eq!(rec.len(), 1, "{rec:?}");
+        assert_eq!(rec[0].id, "/docs/report.pdf");
     }
 }
