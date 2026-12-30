@@ -497,9 +497,7 @@ pub fn dbus_encode_signal(
         foundation::text::pad_align(buf, align)
     }
     fn put_string(buf: &mut Vec<u8>, s: &str) {
-        buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
-        buf.extend_from_slice(s.as_bytes());
-        buf.push(0);
+        foundation::checksum::put_string(buf, s)
     }
     let mut probe = vec![0u8; 16];
     let start = probe.len();
@@ -666,9 +664,7 @@ fn dbus_fixture_nested_body() -> Vec<u8> {
     }
     fn put_string(buf: &mut Vec<u8>, s: &str) {
         pad(buf, 4);
-        buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
-        buf.extend_from_slice(s.as_bytes());
-        buf.push(0);
+        foundation::checksum::put_string(buf, s)
     }
     fn put_sig(buf: &mut Vec<u8>, sig: &str) {
         buf.push(sig.len() as u8);
