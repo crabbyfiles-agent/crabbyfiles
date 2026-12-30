@@ -876,7 +876,7 @@ fn unescape_field(s: &str) -> String {
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    foundation::text::hex_encode(bytes)
 }
 
 fn hex_decode(text: &str) -> Option<Vec<u8>> {
