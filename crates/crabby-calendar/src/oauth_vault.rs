@@ -336,54 +336,12 @@ pub fn parse_token_response(json: &str, now_unix: i64) -> Result<MintedToken, St
     })
 }
 
-/// Bounded flat-JSON string field reader. Copies at most
-/// `max_bytes`: with `truncate` the copy stops there
-/// (display-only error text); without it an over-long
-/// value is refused whole (`None`) as soon as the cap is
-/// exceeded, without scanning or copying the rest of a
-/// hostile value. Handles \" and \ escapes; nested
-/// objects are not expected in token responses.
 fn json_string(json: &str, key: &str, max_bytes: usize, truncate: bool) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let at = json.find(&needle)? + needle.len();
-    let rest = json[at..].trim_start().strip_prefix(':')?.trim_start();
-    let rest = rest.strip_prefix('"')?;
-    let mut out = String::new();
-    let mut chars = rest.chars();
-    while let Some(c) = chars.next() {
-        let c = match c {
-            '"' => return Some(out),
-            '\\' => match chars.next()? {
-                'n' => '\n',
-                't' => '\t',
-                'r' => '\r',
-                other => other,
-            },
-            c => c,
-        };
-        if out.len() + c.len_utf8() > max_bytes {
-            return if truncate { Some(out) } else { None };
-        }
-        out.push(c);
-    }
-    None
+    foundation::text::json_string(json, key, max_bytes, truncate)
 }
 
 fn json_number(json: &str, key: &str) -> Option<i64> {
-    let needle = format!("\"{key}\"");
-    let at = json.find(&needle)? + needle.len();
-    let rest = json[at..].trim_start().strip_prefix(':')?.trim_start();
-    // Bounded: an i64 needs at most 20 chars; a longer
-    // digit run is not a valid i64 (same bound as Mail).
-    let digits: String = rest
-        .chars()
-        .take(21)
-        .take_while(|c| c.is_ascii_digit() || *c == '-')
-        .collect();
-    if digits.len() > 20 {
-        return None;
-    }
-    digits.parse::<i64>().ok()
+    foundation::text::json_number(json, key)
 }
 
 pub fn is_invalid_grant(error: &str) -> bool {
