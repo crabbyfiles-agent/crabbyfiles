@@ -766,6 +766,26 @@ pub fn write_json_string(out: &mut String, s: &str) {
     out.push('"');
 }
 
+/// Append `s` to `out` as a quoted, escaped JSON string, using the short
+/// `\b` and `\f` escapes for backspace and form feed.
+pub fn write_json_string_with_bf(out: &mut String, s: &str) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
 /// Return `s` as a quoted, escaped JSON string.
 pub fn json_quote(s: &str) -> String {
     let mut out = String::from("\"");
@@ -1037,7 +1057,8 @@ mod tests {
         plain_uint, positive, reject_duplicate, skip_ws, truncate_bytes, truncate_bytes_string,
         unescape_field, unhex, url_encode, utf8_args, utf8_len, valid_object_path,
         valid_record_text, valid_record_text_short, valid_store_text, valid_store_text_short, wide,
-        write_json_string, write_offset_error, xml_escape, xml_escape_with_apos, yes_no_field,
+        write_json_string, write_json_string_with_bf, write_offset_error, xml_escape,
+        xml_escape_with_apos, yes_no_field,
     };
 
     #[test]
@@ -1073,6 +1094,9 @@ mod tests {
         assert_eq!(json_quote("\u{1}"), "\"\\u0001\"");
         // DEL and non-ASCII pass through unescaped.
         assert_eq!(json_quote("\u{7f}é"), "\"\u{7f}é\"");
+        let mut bf = String::new();
+        write_json_string_with_bf(&mut bf, "a\u{8}b\u{c}c\u{1}");
+        assert_eq!(bf, "\"a\\bb\\fc\\u0001\"");
     }
 
     #[test]
