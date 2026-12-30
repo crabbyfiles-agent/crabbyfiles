@@ -69,7 +69,7 @@ fn finite(v: f64) -> bool {
 }
 
 fn all_finite(vs: &[f64]) -> bool {
-    vs.iter().all(|v| v.is_finite())
+    foundation::text::all_finite(vs)
 }
 
 /// Finite-or-None guard for computed results: a result that

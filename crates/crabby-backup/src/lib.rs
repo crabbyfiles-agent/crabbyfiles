@@ -1934,6 +1934,44 @@ impl SnapshotManifest {
     }
 }
 
+/// Whether one path component names a Windows reserved
+/// device, with any extension. Shared by recorded-path and
+/// bundle-id validation so the judgement cannot diverge:
+/// CON/PRN/AUX/NUL, CONIN$/CONOUT$, and COM/LPT followed by
+/// one digit — ASCII 0-9 (COM0/LPT0 included), the
+/// superscript forms Microsoft lists as reserved
+/// (COM¹²³/LPT¹²³), or a fullwidth digit. Spaces before the
+/// first dot are stripped by Win32 (`con .txt` lands as
+/// `con`), so the stem is judged with trailing spaces
+/// removed. Benign neighbours (`com10`, `console`,
+/// `docs.v2`) are not reserved.
+pub(crate) fn is_windows_reserved_component(component: &str) -> bool {
+    let stem = component
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches([' ', '.'])
+        .to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    let mut chars = stem.chars();
+    let prefix: String = chars.by_ref().take(3).collect();
+    if prefix != "COM" && prefix != "LPT" {
+        return false;
+    }
+    let Some(digit) = chars.next() else {
+        return false;
+    };
+    chars.next().is_none()
+        && (digit.is_ascii_digit()
+            || matches!(digit, '¹' | '²' | '³')
+            || ('０'..='９').contains(&digit))
+}
+
 /// A snapshot-relative path must stay inside the snapshot: no
 /// absolute paths, no `..`, no backslashes, no empty components.
 pub fn check_rel_path(rel: &str) -> Result<()> {
@@ -1961,27 +1999,18 @@ pub fn check_rel_path(rel: &str) -> Result<()> {
     // Windows restore safety: a component ending in a dot or
     // space is silently stripped by Win32 (`file.` lands as
     // `file`, colliding with a real `file`), and the reserved
-    // device names (CON/PRN/AUX/NUL/COM1-9/LPT1-9, with any
-    // extension) do not name files at all. A snapshot holding
-    // one could never restore identically on Windows, so the
-    // path is refused everywhere, at scan and at parse alike.
+    // device names (see `is_windows_reserved_component`, with
+    // any extension) do not name files at all. A snapshot
+    // holding one could never restore identically on
+    // Windows, so the path is refused everywhere, at scan
+    // and at parse alike.
     for component in rel.split('/') {
         if component.ends_with('.') || component.ends_with(' ') {
             return invalid(format!(
                 "relative path {:?} has a component ending in a dot or space", preview(rel)
             ));
         }
-        let stem = component
-            .split('.')
-            .next()
-            .unwrap_or("")
-            .to_ascii_uppercase();
-        let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-            || (stem.len() == 4
-                && (stem.starts_with("COM") || stem.starts_with("LPT"))
-                && stem.as_bytes()[3].is_ascii_digit()
-                && stem.as_bytes()[3] != b'0');
-        if reserved {
+        if is_windows_reserved_component(component) {
             return invalid(format!("relative path {:?} uses a reserved device name", preview(rel)));
         }
     }
@@ -13726,6 +13755,11 @@ mod hardlink_tests {
             "0-docs/NUL",
             "0-docs/com1.log",
             "0-docs/LPT9",
+            "0-docs/COM0",
+            "0-docs/LPT0.txt",
+            "0-docs/COM¹",
+            "0-docs/CONIN$",
+            "0-docs/con .txt",
             "0-docs/file.",
             "0-docs/file ",
             "0-docs/dir./a.txt",
@@ -13736,7 +13770,6 @@ mod hardlink_tests {
             "0-docs/console.txt",
             "0-docs/com10",
             "0-docs/a.b",
-            "0-docs/COM0",
         ] {
             assert!(check_rel_path(ok).is_ok(), "{ok}");
         }

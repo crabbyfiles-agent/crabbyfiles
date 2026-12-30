@@ -563,6 +563,35 @@ pub fn argb_u8(a: u8, r: u8, g: u8, b: u8) -> u32 {
     ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | b as u32
 }
 
+/// Straight (non-premultiplied) `[A, R, G, B]` channels of a
+/// `0xAARRGGBB` word as floats in `0.0..=255.0`.
+pub fn channels(px: u32) -> [f32; 4] {
+    [
+        ((px >> 24) & 0xff) as f32,
+        ((px >> 16) & 0xff) as f32,
+        ((px >> 8) & 0xff) as f32,
+        (px & 0xff) as f32,
+    ]
+}
+
+/// Unit `[R, G, B]` channels of a `0xAARRGGBB` word. Fully
+/// transparent pixels are canonical transparent black, so their
+/// stored RGB does not drive analysis; semi-transparent RGB is
+/// not premultiplied.
+pub fn rgb(px: u32) -> [f32; 3] {
+    // Fully transparent pixels are canonical transparent
+    // black: stored RGB is invisible and must not drive
+    // analysis (proof round 5).
+    if px >> 24 == 0 {
+        return [0.0; 3];
+    }
+    [
+        ((px >> 16) & 0xff) as f32 / 255.0,
+        ((px >> 8) & 0xff) as f32 / 255.0,
+        (px & 0xff) as f32 / 255.0,
+    ]
+}
+
 impl Default for Color {
     fn default() -> Self {
         Color::TRANSPARENT
@@ -833,5 +862,16 @@ mod tests {
         assert_eq!(argb_u8(0, 0, 0, 0), 0x0000_0000);
         assert_eq!(argb_u8(0xff, 0x12, 0x34, 0x56), 0xff12_3456);
         assert_eq!(argb_u8(0x80, 0, 0xff, 0), 0x8000_ff00);
+    }
+
+    #[test]
+    fn channels_and_rgb_pins() {
+        assert_eq!(channels(0x8012_3456), [128.0, 18.0, 52.0, 86.0]);
+        assert_eq!(channels(0x00ff_8040), [0.0, 255.0, 128.0, 64.0]);
+        assert_eq!(rgb(0x00ff_8040), [0.0; 3]);
+        assert_eq!(rgb(0xff00_0000), [0.0; 3]);
+        assert_eq!(rgb(0xffff_ffff), [1.0; 3]);
+        // Semi-transparent RGB stays straight, not premultiplied.
+        assert_eq!(rgb(0x80ff_8040), [1.0, 128.0 / 255.0, 64.0 / 255.0]);
     }
 }

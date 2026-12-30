@@ -15088,8 +15088,12 @@ pub fn redact_before_cap(text: &str, max_chars: usize) -> String {
         .saturating_mul(4)
         .saturating_add(1024)
         .min(crabby_redact::MAX_SCAN_CHARS);
-    let mut head: String = text.chars().take(budget).collect();
-    let truncated = head.chars().count() < text.chars().count();
+    // Bounded truncation check: counting every char of the
+    // hostile input defeated the scan budget this head exists
+    // to enforce (a multi-MiB field was walked whole per row).
+    let mut chars = text.chars();
+    let mut head: String = chars.by_ref().take(budget).collect();
+    let truncated = chars.next().is_some();
     if truncated {
         let tail_start = head
             .rfind(char::is_whitespace)
@@ -27680,5 +27684,19 @@ mod remy_mustfix_bundle_tests {
             & 0o777;
         assert_eq!(mode, 0o700);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn redact_before_cap_bounded_on_huge_input() {
+        let huge = format!("token={} {}", "s".repeat(40), "word ".repeat(100_000));
+        let out = redact_before_cap(&huge, 64);
+        assert!(!out.contains(&"s".repeat(40)), "{out}");
+        // Head is budget-bounded (4*64+1024 chars), never the
+        // whole hostile input.
+        assert!(
+            out.chars().count() <= 4 * 64 + 1024,
+            "{}",
+            out.chars().count()
+        );
     }
 }
