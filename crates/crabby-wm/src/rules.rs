@@ -703,18 +703,15 @@ fn subject_fingerprint(app: &str, title: &str) -> u64 {
     if app.len() > MAX_SUBJECT_BYTES || title.len() > MAX_SUBJECT_BYTES {
         return SEAL_REFUSED;
     }
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut mix = |bytes: &[u8]| {
-        for b in bytes {
-            hash ^= u64::from(*b);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    };
-    mix(&app.len().to_le_bytes());
-    mix(app.as_bytes());
-    mix(&[0xff]);
-    mix(&title.len().to_le_bytes());
-    mix(title.as_bytes());
+    let app_len = app.len().to_le_bytes();
+    let title_len = title.len().to_le_bytes();
+    let hash = foundation::checksum::fnv1a64_parts([
+        app_len.as_slice(),
+        app.as_bytes(),
+        &[0xff],
+        title_len.as_slice(),
+        title.as_bytes(),
+    ]);
     if hash == 0 || hash == SEAL_REFUSED {
         1
     } else {
