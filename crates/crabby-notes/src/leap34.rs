@@ -291,58 +291,111 @@ pub fn tag_counts(store: &Store) -> BTreeMap<String, usize> {
 /// (`-`/`_`/none), or edit distance 1 on tags of 4+ chars.
 /// The larger tag wins as the merge target.
 pub fn tag_merge_suggestions(store: &Store) -> Vec<TagMergeSuggestion> {
-    let counts = tag_counts(store);
-    let tags: Vec<&String> = counts.keys().collect();
+    // Borrowed counts: cloning every tag occurrence (the
+    // `tag_counts` shape) is a full extra copy of the tag
+    // text per redraw, before any budget below applies.
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for note in store.notes.iter().filter(|n| !n.trashed) {
+        for tag in &note.tags {
+            *counts.entry(tag.as_str()).or_default() += 1;
+        }
+    }
+    let mut tags: Vec<&str> = counts.keys().copied().collect();
+    tags.sort_unstable();
     // Candidate pairs only, instead of comparing every pair of
     // distinct tags (millions of norm allocations + full
     // Levenshtein DP at a few thousand tags). Each rule below
     // indexes exactly the pairs it can match, and candidates
     // are then judged by the original rules in the original
-    // precedence, so the output is unchanged:
+    // precedence, so the output is unchanged for tag sets
+    // inside the budgets:
     // - separator variant: same norm with `-`/`_` removed;
     // - plural/singular: one tag is the other plus `s`;
     // - edit distance 1: the tags share a single-deletion
     //   variant (or one is a deletion variant of the other).
     // Work budgets: this runs per GUI redraw and via the
-    // agent, over tags that arrive by sync/import. A huge
-    // same-norm bucket (separator variants of one tag) is
-    // quadratic in bucket size, and deletion variants of a
-    // max-length tag copy kilobytes per character. Cap
-    // candidate pairs in total, and only index/judge
-    // edit-distance for tags up to a typo-plausible length
-    // (separator/plural rules still apply to long tags).
+    // agent, over tags that arrive by sync/import, so every
+    // materialisation is charged in aggregate, not only the
+    // candidate-pair count. A huge same-norm bucket
+    // (separator variants of one tag) is quadratic in bucket
+    // size; deletion variants of a max-length tag copy
+    // ~16 KiB per 128-byte tag, so indexing every distinct
+    // tag first would copy hundreds of MiB before the pair
+    // cap is ever consulted; separator norms are a full copy
+    // of every tag however long; and each emitted suggestion
+    // clones both tag names. Past a budget the affected rule
+    // simply stops indexing/emitting (tags are visited in
+    // sorted order, so degradation is deterministic) while
+    // the other rules keep working, mirroring how the pair
+    // cap already degrades. Only index/judge edit-distance
+    // for tags up to a typo-plausible length (separator and
+    // plural rules still apply to long tags).
     const MAX_TAG_CANDIDATE_PAIRS: usize = 100_000;
     const MAX_TAG_EDIT_CHARS: usize = 128;
+    const MAX_TAG_DELETION_VARIANTS: usize = 262_144;
+    const MAX_TAG_DELETION_BYTES: usize = 16 * 1024 * 1024;
+    const MAX_TAG_NORM_BYTES: usize = 8 * 1024 * 1024;
+    const MAX_TAG_SUGGESTION_BYTES: usize = 32 * 1024 * 1024;
     let mut candidates: std::collections::BTreeSet<(usize, usize)> = Default::default();
-    let mut add_pair =
+    let add_pair =
         |candidates: &mut std::collections::BTreeSet<(usize, usize)>, i: usize, j: usize| {
             if i != j {
                 candidates.insert((i.min(j), i.max(j)));
             }
         };
-    let index_of: HashMap<&str, usize> = tags
-        .iter()
-        .enumerate()
-        .map(|(i, t)| (t.as_str(), i))
-        .collect();
-    let mut by_norm: HashMap<String, Vec<usize>> = HashMap::new();
-    let mut by_deletion: HashMap<String, Vec<usize>> = HashMap::new();
-    for (i, tag) in tags.iter().enumerate() {
-        by_norm
-            .entry(tag.replace(['-', '_'], ""))
-            .or_default()
-            .push(i);
-        if let Some(&j) = index_of.get(format!("{tag}s").as_str()) {
-            add_pair(&mut candidates, i, j);
+    let index_of: HashMap<&str, usize> = tags.iter().enumerate().map(|(i, t)| (*t, i)).collect();
+    // Separator norms built once, under an aggregate byte
+    // budget (a norm is never longer than its tag, so the
+    // tag length is charged before allocating); `by_norm`
+    // borrows them instead of holding a second copy.
+    let mut norms: Vec<Option<String>> = Vec::with_capacity(tags.len());
+    let mut norm_bytes = 0usize;
+    for tag in &tags {
+        if norm_bytes.saturating_add(tag.len()) <= MAX_TAG_NORM_BYTES {
+            norm_bytes += tag.len();
+            norms.push(Some(tag.replace(['-', '_'], "")));
+        } else {
+            norms.push(None);
         }
-        if tag.len() >= 4 && tag.chars().take(MAX_TAG_EDIT_CHARS + 1).count() <= MAX_TAG_EDIT_CHARS
-        {
-            by_deletion.entry((*tag).clone()).or_default().push(i);
-            for (pos, ch) in tag.char_indices() {
-                let mut variant = String::with_capacity(tag.len() - ch.len_utf8());
-                variant.push_str(&tag[..pos]);
-                variant.push_str(&tag[pos + ch.len_utf8()..]);
-                by_deletion.entry(variant).or_default().push(i);
+    }
+    let mut by_norm: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut by_deletion: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut deletion_variants = 0usize;
+    let mut deletion_bytes = 0usize;
+    for (i, tag) in tags.iter().enumerate() {
+        if let Some(norm) = &norms[i] {
+            by_norm.entry(norm.as_str()).or_default().push(i);
+        }
+        // Plural pair by suffix lookup: formatting `{tag}s`
+        // per tag would copy every tag however long.
+        if let Some(singular) = tag.strip_suffix('s') {
+            if let Some(&j) = index_of.get(singular) {
+                add_pair(&mut candidates, i, j);
+            }
+        }
+        if tag.len() >= 4 {
+            let chars = tag.chars().take(MAX_TAG_EDIT_CHARS + 1).count();
+            if chars <= MAX_TAG_EDIT_CHARS {
+                // This tag plus every single deletion:
+                // `chars + 1` entries copying `chars *
+                // tag.len()` bytes in total. Index the tag
+                // only if its whole variant set fits the
+                // remaining aggregate budget.
+                let variant_entries = chars + 1;
+                let variant_bytes = chars.saturating_mul(tag.len());
+                if deletion_variants.saturating_add(variant_entries) <= MAX_TAG_DELETION_VARIANTS
+                    && deletion_bytes.saturating_add(variant_bytes) <= MAX_TAG_DELETION_BYTES
+                {
+                    deletion_variants += variant_entries;
+                    deletion_bytes += variant_bytes;
+                    by_deletion.entry((*tag).to_string()).or_default().push(i);
+                    for (pos, ch) in tag.char_indices() {
+                        let mut variant = String::with_capacity(tag.len() - ch.len_utf8());
+                        variant.push_str(&tag[..pos]);
+                        variant.push_str(&tag[pos + ch.len_utf8()..]);
+                        by_deletion.entry(variant).or_default().push(i);
+                    }
+                }
             }
         }
     }
@@ -356,18 +409,13 @@ pub fn tag_merge_suggestions(store: &Store) -> Vec<TagMergeSuggestion> {
             }
         }
     }
-    // Separator-stripped forms were already built for the
-    // candidate index; rebuild the per-tag vec once instead
-    // of re-replacing both tags per candidate pair, and test
-    // the plural rule by suffix instead of formatting.
-    let norms: Vec<String> = tags.iter().map(|t| t.replace(['-', '_'], "")).collect();
     let mut out = Vec::new();
+    let mut suggestion_bytes = 0usize;
     for (i, j) in candidates {
         let (a, b) = (tags[i], tags[j]);
-        let reason = if norms[i] == norms[j] {
+        let reason = if matches!((&norms[i], &norms[j]), (Some(x), Some(y)) if x == y) {
             Some("separator variant".to_string())
-        } else if b.strip_suffix('s') == Some(a.as_str()) || a.strip_suffix('s') == Some(b.as_str())
-        {
+        } else if b.strip_suffix('s') == Some(a) || a.strip_suffix('s') == Some(b) {
             Some("plural/singular variant".to_string())
         } else if a.len() >= 4
             && b.len() >= 4
@@ -380,14 +428,22 @@ pub fn tag_merge_suggestions(store: &Store) -> Vec<TagMergeSuggestion> {
             None
         };
         if let Some(reason) = reason {
+            // Emitting clones both names; charge them so a
+            // pair of huge tags cannot materialise unbounded
+            // output past the candidate cap.
+            let pair_bytes = a.len().saturating_add(b.len());
+            if suggestion_bytes.saturating_add(pair_bytes) > MAX_TAG_SUGGESTION_BYTES {
+                continue;
+            }
+            suggestion_bytes += pair_bytes;
             let (from, to) = if counts[a] <= counts[b] {
                 (a, b)
             } else {
                 (b, a)
             };
             out.push(TagMergeSuggestion {
-                from_tag: from.clone(),
-                to_tag: to.clone(),
+                from_tag: from.to_string(),
+                to_tag: to.to_string(),
                 from_notes: counts[from],
                 to_notes: counts[to],
                 reason,
@@ -876,5 +932,59 @@ mod tests {
         assert!(suggestions
             .iter()
             .all(|s| s.reason.contains("edit distance")));
+    }
+
+    #[test]
+    fn remy_2599_tag_merge_index_construction_is_budgeted() {
+        // 5_000 distinct 128-char tags: indexing every tag's
+        // deletion variants up front would copy ~80 MiB per
+        // call before the candidate-pair cap applies. Index
+        // construction is charged in aggregate, so edit-
+        // distance indexing stops once the budget is spent
+        // (tags are visited in sorted order) while the
+        // separator and plural rules keep working.
+        let mut store = demo_store(1_800_000_000);
+        let template = store.notes[0].clone();
+        store.notes.clear();
+        let push = |store: &mut Store, id: u64, tag: String| {
+            let mut note = template.clone();
+            note.id = id;
+            note.trashed = false;
+            note.tags = vec![tag];
+            store.notes.push(note);
+        };
+        // Benign typo pair sorting before the flood: still
+        // indexed and suggested.
+        push(&mut store, 700_001, format!("{}b", "a".repeat(127)));
+        push(&mut store, 700_002, format!("{}c", "a".repeat(127)));
+        for i in 0..5_000usize {
+            push(&mut store, 701_000 + i as u64, format!("m{i:0127}"));
+        }
+        // Past the deletion budget: this typo pair is no
+        // longer edit-distance indexed, but separator and
+        // plural neighbours sorting just as late still are.
+        push(&mut store, 710_001, format!("{}a", "z".repeat(127)));
+        push(&mut store, 710_002, format!("{}b", "z".repeat(127)));
+        push(&mut store, 710_003, "zz-top".into());
+        push(&mut store, 710_004, "zztop".into());
+        push(&mut store, 710_005, "zebra".into());
+        push(&mut store, 710_006, "zebras".into());
+        let suggestions = tag_merge_suggestions(&store);
+        assert!(suggestions.len() <= 100_000, "{}", suggestions.len());
+        let pair = |x: &str, y: &str| {
+            suggestions
+                .iter()
+                .any(|s| (s.from_tag == x && s.to_tag == y) || (s.from_tag == y && s.to_tag == x))
+        };
+        assert!(pair(
+            &format!("{}b", "a".repeat(127)),
+            &format!("{}c", "a".repeat(127))
+        ));
+        assert!(!pair(
+            &format!("{}a", "z".repeat(127)),
+            &format!("{}b", "z".repeat(127))
+        ));
+        assert!(pair("zz-top", "zztop"));
+        assert!(pair("zebra", "zebras"));
     }
 }
