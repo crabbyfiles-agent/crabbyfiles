@@ -238,10 +238,7 @@ pub struct CalDavRequest {
 }
 
 fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
+    foundation::text::xml_escape(s)
 }
 
 fn xml_request(
