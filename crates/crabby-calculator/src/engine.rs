@@ -2377,13 +2377,8 @@ fn mulmod_u64(a: u64, b: u64, m: u64) -> u64 {
     ((a as u128 * b as u128) % m as u128) as u64
 }
 
-fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
-    while b != 0 {
-        let r = a % b;
-        a = b;
-        b = r;
-    }
-    a
+fn gcd_u64(a: u64, b: u64) -> u64 {
+    foundation::checksum::gcd_u64(a, b)
 }
 
 /// One Pollard-rho (Brent) factor of composite `n`, or `None`
