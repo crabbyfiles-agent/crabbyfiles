@@ -247,6 +247,14 @@ pub fn be_u16(data: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_be_bytes(data.get(at..at + 2)?.try_into().ok()?))
 }
 
+/// Little-endian `u16` at byte offset `at`, or `None` when
+/// fewer than two bytes remain, matching the core preview
+/// `le_u16` copy this replaces verbatim and the
+/// output-identical image-viewer hostile copy.
+pub fn le_u16(data: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(data.get(at..at + 2)?.try_into().ok()?))
+}
+
 /// Big-endian `u32` at byte offset `at`, or `None` when
 /// fewer than four bytes remain, matching the identical
 /// core preview, image-viewer hostile, and media
@@ -390,9 +398,9 @@ mod tests {
     use super::{
         adler32, adler32_chunked, be_u16, be_u32, be_uint, below_max1, below_with, compensated_add,
         compensated_add_finite, constant_time_eq, crc32, decompose_f64, der_len, der_wrap,
-        exp_neg_parts, fnv1a64, gcd_u128, gcd_u64, le_u32, le_u64, leb_u32, lit_code, norm360,
-        png_chunk, put_string, put_u32, splitmix64_next, union_find, unit_f64, xorshift64_below,
-        xorshift64_next, xorshift64star_next,
+        exp_neg_parts, fnv1a64, gcd_u128, gcd_u64, le_u16, le_u32, le_u64, leb_u32, lit_code,
+        norm360, png_chunk, put_string, put_u32, splitmix64_next, union_find, unit_f64,
+        xorshift64_below, xorshift64_next, xorshift64star_next,
     };
 
     #[test]
@@ -657,6 +665,18 @@ mod tests {
         assert_eq!(be_u16(&data, 4), None);
         assert_eq!(be_u16(&[], 0), None);
         assert_eq!(be_u16(&[0x01], 0), None);
+    }
+
+    #[test]
+    fn le_u16_pins_option_copies() {
+        let data = [0x01, 0x02, 0xff, 0x00];
+        assert_eq!(le_u16(&data, 0), Some(0x0201));
+        assert_eq!(le_u16(&data, 2), Some(0x00ff));
+        assert_eq!(le_u16(&data[..2], 0), Some(0x0201));
+        assert_eq!(le_u16(&data, 3), None);
+        assert_eq!(le_u16(&data, 4), None);
+        assert_eq!(le_u16(&[], 0), None);
+        assert_eq!(le_u16(&[0x01], 0), None);
     }
 
     #[test]
