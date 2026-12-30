@@ -1692,26 +1692,7 @@ pub fn parse_keyserver_index(text: &str) -> Vec<KeyserverIndexEntry> {
 }
 
 fn percent_decode(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        let decoded = if bytes[i] == b'%' && i + 2 < bytes.len() {
-            value
-                .get(i + 1..i + 3)
-                .and_then(|h| u8::from_str_radix(h, 16).ok())
-        } else {
-            None
-        };
-        if let Some(n) = decoded {
-            out.push(n);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    foundation::text::percent_decode_lossy(value)
 }
 
 /// Validate a fetched key against the lookup query and
@@ -1866,12 +1847,8 @@ pub struct HarvestWatermark {
     pub skipped_total: u64,
 }
 
-fn fnv1a(bytes: &[u8], mut hash: u64) -> u64 {
-    for &b in bytes {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
+fn fnv1a(bytes: &[u8], hash: u64) -> u64 {
+    foundation::checksum::fnv1a64_seeded(hash, bytes)
 }
 
 pub fn harvest_message_fingerprint(msg: &Message) -> u64 {

@@ -82,7 +82,7 @@ pub struct ItipQueueRequest {
 }
 
 fn fnv1a_hex(text: &str) -> String {
-    format!("{:016x}", foundation::checksum::fnv1a64(text.as_bytes()))
+    foundation::checksum::fnv1a64_hex(text.as_bytes())
 }
 
 impl ItipQueueRequest {

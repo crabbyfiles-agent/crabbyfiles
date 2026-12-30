@@ -559,7 +559,7 @@ impl ComponentSyncState {
 }
 
 fn fnv_hash(text: &str) -> String {
-    format!("{:016x}", foundation::checksum::fnv1a64(text.as_bytes()))
+    foundation::checksum::fnv1a64_hex(text.as_bytes())
 }
 
 pub fn task_sync_hash(task: &Task) -> String {

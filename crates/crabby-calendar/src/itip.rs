@@ -2753,7 +2753,7 @@ pub fn build_reply_handoff(
 // ------------------------------------------------------------ invite handoffs (Leap-18)
 
 fn fnv1a_hex(text: &str) -> String {
-    format!("{:016x}", foundation::checksum::fnv1a64(text.as_bytes()))
+    foundation::checksum::fnv1a64_hex(text.as_bytes())
 }
 
 /// Deterministic handoff inbox file name, mirrored by
