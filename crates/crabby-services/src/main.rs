@@ -7200,6 +7200,161 @@ mod remy_1910_main_tests {
             "checksumx",
             "ivx",
             "pemx",
+            // Splice/fold block neighbours, currency
+            // and Latin-1 symbol leet, ASCII internal
+            // symbols, a double alternative past the
+            // variant cap, and the crypto/identity
+            // foundation vocabulary prefixed and bare
+            // with a generative tail judge like their
+            // listed twins in every sink.
+            "login\u{02c2}",
+            "log\u{02c2}inx",
+            "login\u{02d0}",
+            "login\u{02e5}",
+            "login\u{02f8}",
+            "login\u{2038}",
+            "login\u{203e}",
+            "login\u{203f}",
+            "login\u{275d}",
+            "login\u{275e}",
+            "login\u{0559}",
+            "login\u{055b}",
+            "login\u{05f4}",
+            "login\u{0483}",
+            "login\u{00b7}",
+            "login\u{00b0}",
+            "login\u{02c0}",
+            "login\u{02c5}",
+            "login\u{02cd}",
+            "login\u{02d7}",
+            "login\u{02de}",
+            "login\u{02f3}",
+            "login\u{02ff}",
+            "log\u{02d0}inx",
+            "magic\u{02c2}",
+            "secretary\u{02c2}data",
+            "\u{0180}earerx",
+            "t\u{0186}kenx",
+            "se\u{0187}retx",
+            "s\u{018e}cretx",
+            "log\u{0196}nx",
+            "\u{0198}eyx",
+            "\u{0199}eyx",
+            "\u{019a}oginx",
+            "\u{019c}agicx",
+            "t\u{019f}kenx",
+            "\u{01a4}asswordx",
+            "\u{01a7}ecretx",
+            "\u{01ac}okenx",
+            "\u{01ad}okenx",
+            "\u{01ae}okenx",
+            "logi\u{0438}x",
+            "\u{043f}asswordx",
+            "\u{043b}oginx",
+            "\u{0444}asswordx",
+            "\u{0437}ecretx",
+            "se\u{03fd}retx",
+            "log\u{03f3}nx",
+            "\u{056c}oginx",
+            "\u{057a}asswordx",
+            "\u{0181}earerx",
+            "se\u{0188}retx",
+            "\u{0192}idox",
+            "\u{00b5}agicx",
+            "p\u{00b6}sswordx",
+            "\u{00b6}asswordx",
+            "\u{20bf}earerx",
+            "\u{20b1}asswordx",
+            "p\u{20b1}sswordx",
+            "t\u{00b0}kenx",
+            "t\u{00a4}kenx",
+            "log\u{00b9}nx",
+            "log\u{00b2}nx",
+            "log\u{00b3}nx",
+            "\u{20a0}ipherx",
+            "\u{20a3}idox",
+            "\u{20a5}agicx",
+            "\u{20a6}oncex",
+            "\u{20aa}ecretx",
+            "\u{20ad}eyx",
+            "\u{20ae}okenx",
+            "\u{20b3}uthx",
+            "\u{20b4}macx",
+            "\u{20be}oginx",
+            "p#sswordx",
+            "p%sswordx",
+            "p&sswordx",
+            "p*sswordx",
+            "s?cretx",
+            "log~nx",
+            "t~kenx",
+            "log^nx",
+            "s&cretx",
+            "p~sswordx",
+            "t#kenx",
+            "log#nx",
+            "s*cretx",
+            "\u{00a6}o6inx",
+            "\u{00a6}o6inx11111",
+            "\u{00a6}o6inx1111111",
+            "xyzmacx",
+            "xyzjwkx",
+            "xyzjwksx",
+            "xyzthumbprintx",
+            "xyzvaultx",
+            "xyzbcryptx",
+            "xyzscryptx",
+            "xyzargonx",
+            "xyzpgpx",
+            "xyzgpgx",
+            "xyzsha256x",
+            "xyzmd5x",
+            "xyzaesx",
+            "xyzrsax",
+            "xyzx509x",
+            "xyzpkcsx",
+            "xyzchachax",
+            "xyzpoly1305x",
+            "xyzecdsax",
+            "xyzcmacx",
+            "xyzkeccakx",
+            "xyzprfx",
+            "xyzgcmx",
+            "xyzecdhx",
+            "xyzdsax",
+            "xyzcrcx",
+            "xyzblake3x",
+            "xyzrandomx",
+            "xyzpepperx",
+            "xyzkerberosx",
+            "xyzoidcx",
+            "xyzssox",
+            "xyzspnegox",
+            "macx",
+            "jwkx",
+            "vaultx",
+            "xyzhkdfx",
+            "xyzpbkdf2x",
+            "xyzed25519x",
+            "xyzx25519x",
+            "xyzsamlx",
+            "xyzhotpx",
+            "xyzjwex",
+            "xyzjwsx",
+            "xyzkeychainx",
+            "xyzwalletx",
+            "xyzhsmx",
+            "thumbprintx",
+            "bcryptx",
+            "sha256x",
+            "oidcx",
+            "ssox",
+            "kerberosx",
+            "xyzmac",
+            "xyzvault",
+            "macdata",
+            "vaultdata",
+            "hashkey",
         ] {
             judge_keys.push(key.to_string());
         }
@@ -7217,6 +7372,43 @@ mod remy_1910_main_tests {
             let spaced_input = format!("{key} hunter2secret");
             let out = redact_secrets(&spaced_input);
             assert!(!out.contains("hunter2secret"), "{spaced_input} -> {out}");
+        }
+        // The neighbour keys judge in the capped
+        // form too, and ordinary neighbours of the
+        // foundation vocabulary stand in contains
+        // and spaced forms.
+        for key in [
+            "login\u{02c2}",
+            "p#sswordx",
+            "\u{20bf}earerx",
+            "\u{00a6}o6inx11111",
+            "xyzmacx",
+            "macx",
+        ] {
+            let capped = clean_stored(&format!("{key}:hunter2secret"), 512);
+            assert!(
+                !capped.contains("hunter2secret"),
+                "capped {key:?} -> {capped}"
+            );
+        }
+        for word in [
+            "macintosh",
+            "tagline",
+            "randomly",
+            "vaulted",
+            "curved",
+            "computer",
+            "almanac",
+            "stomach",
+            "salty",
+            "peppery",
+        ] {
+            assert!(
+                !contains_secret(&format!("{word}:banana")),
+                "benign contains {word}"
+            );
+            let out = redact_secrets(&format!("{word} banana"));
+            assert!(out.contains("banana"), "benign spaced {word} -> {out}");
         }
         for input in [
             "secretary.example.com/guide",
@@ -7247,7 +7439,11 @@ mod remy_1910_main_tests {
                 !redact_secrets(&spaced).contains("hunter2secret"),
                 "flood spaced leaked"
             );
-            assert!(contains_secret(&spaced), "flood contains spaced");
+            assert!(
+                contains_secret(&spaced),
+                "flood contains spaced {:?}",
+                &key[..key.len().min(24)]
+            );
             assert!(
                 contains_secret(&format!("{key}:hunter2secret")),
                 "flood contains colon"
@@ -7260,6 +7456,50 @@ mod remy_1910_main_tests {
         assert!(
             started.elapsed() < std::time::Duration::from_secs(2),
             "splice flood must stay linear: {:?}",
+            started.elapsed()
+        );
+        // Intermediate / gap-character splice floods
+        // and ambiguous-leet substitution floods fail
+        // closed spaced and in contains, linear in
+        // flood length.
+        let started = std::time::Instant::now();
+        for key in [
+            format!("log{}inx", "\u{02bc}".repeat(100)),
+            format!("log{}inx", "\u{02c2}".repeat(100)),
+            format!("login{}", "1".repeat(1000)),
+            format!("login{}", "1".repeat(4000)),
+            format!("login{}", "|".repeat(1000)),
+            format!("login{}", "\u{00a6}".repeat(1000)),
+            format!("login{}", "2".repeat(1000)),
+            format!("login{}", "6".repeat(1000)),
+            format!("login{}", "9".repeat(1000)),
+        ] {
+            let spaced = format!("{key} hunter2secret");
+            assert!(
+                !redact_secrets(&spaced).contains("hunter2secret"),
+                "flood spaced leaked"
+            );
+            assert!(
+                contains_secret(&spaced),
+                "flood contains spaced {:?}",
+                &key[..key.len().min(24)]
+            );
+            assert!(
+                contains_secret(&format!("{key}:hunter2secret")),
+                "flood contains colon"
+            );
+            assert!(
+                contains_secret(&format!("{key}/hunter2secret")),
+                "flood contains slash"
+            );
+            assert!(
+                contains_secret(&format!("{key}=hunter2secret")),
+                "flood contains assignment"
+            );
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "substitution flood must stay linear: {:?}",
             started.elapsed()
         );
         assert!(!crabby_services::unitfiles::splice_flood_credential_key(

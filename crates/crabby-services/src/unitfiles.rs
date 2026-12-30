@@ -426,6 +426,9 @@ pub fn decode_percent_rounds(s: &str, rounds: usize) -> String {
 }
 
 pub fn glued_secret_key(k: &str) -> bool {
+    if pattern_credential_key(k, true) {
+        return true;
+    }
     // Folded spelling: a homoglyph/small-cap splice
     // (`m\u{0443}sid`, `mys\u{026a}d`) judges as its
     // ASCII form, like every other key judgement.
@@ -507,6 +510,26 @@ const BENIGN_COMPOUND_WORDS: &[&str] = &[
     "tokenize",
     "tokenized",
     "pinboard",
+    // Ordinary words containing a foundation head
+    // (`mac` in `macintosh`/`almanac`/`stomach`,
+    // `random` in `randomly`, `vault` in `vaulted`,
+    // `salt` in `salty`, `pepper` in `peppery`,
+    // `hash` in `hashbrown`, `digest` in
+    // `digestible`): the exact word and its padded
+    // form stand, extra content beside it judges.
+    "macintosh",
+    "randomly",
+    "randomised",
+    "randomized",
+    "vaulted",
+    "almanac",
+    "tarmac",
+    "sumac",
+    "stomach",
+    "salty",
+    "peppery",
+    "hashbrown",
+    "digestible",
 ];
 
 /// Value/qualifier words: content that denotes the
@@ -549,6 +572,126 @@ const FOUNDATION_HEADS: &[&str] = &[
     "checksum",
     "iv",
     "pem",
+    // Crypto / identity vocabulary of the same
+    // category: a prefixed or tailed form
+    // (`xyzmacx`, `xyzjwkx`, `xyzvaultx`,
+    // `xyzsha256x`, `macx`, `vaultx`) judges like
+    // `xyzcipherx` / `cipherx`, while the bare word
+    // keeps its surface semantics and ordinary
+    // neighbours (`macintosh`, `randomly`,
+    // `vaulted`, `tagline`, `curved`, `computer`)
+    // stand. The table is the vocabulary, not the
+    // judgement: prefixed/tailed judgement derives
+    // from it generatively, so a head cannot expire
+    // once a prefix or a generative tail surrounds
+    // it.
+    "mac",
+    "jwk",
+    "jwks",
+    "thumbprint",
+    "vault",
+    "bcrypt",
+    "scrypt",
+    "argon",
+    "argon2",
+    "argon2id",
+    "pgp",
+    "gpg",
+    "sha256",
+    "sha512",
+    "sha384",
+    "sha224",
+    "sha1",
+    "sha3",
+    "md5",
+    "aes",
+    "aes128",
+    "aes192",
+    "aes256",
+    "rsa",
+    "x509",
+    "pkcs",
+    "chacha",
+    "chacha20",
+    "poly1305",
+    "ecdsa",
+    "cmac",
+    "keccak",
+    "prf",
+    "gcm",
+    "ecdh",
+    "dsa",
+    "crc",
+    "blake3",
+    "blake2",
+    "blake2b",
+    "blake2s",
+    "random",
+    "pepper",
+    "kerberos",
+    "oidc",
+    "sso",
+    "spnego",
+    "hkdf",
+    "pbkdf2",
+    "ed25519",
+    "x25519",
+    "curve25519",
+    "secp256k1",
+    "saml",
+    "openid",
+    "ldap",
+    "radius",
+    "hotp",
+    "jwe",
+    "jws",
+    "paseto",
+    "keychain",
+    "keystore",
+    "truststore",
+    "wallet",
+    "hsm",
+    "tpm",
+    "enclave",
+    "blowfish",
+    "twofish",
+    "camellia",
+    "salsa20",
+    "nacl",
+    "ocsp",
+    "crl",
+    "csr",
+    "pki",
+    "u2f",
+    "yubikey",
+    "smartcard",
+    "macaroon",
+    "gmac",
+    "ccm",
+    "eax",
+    "ocb",
+    "siv",
+    "xts",
+    "cbc",
+    "ecb",
+    "cfb",
+    "ofb",
+    "ctr",
+    "des",
+    "tripledes",
+    "rc4",
+    "ripemd160",
+    "whirlpool",
+    "shake128",
+    "shake256",
+    "kmac",
+    "xchacha",
+    "xsalsa",
+    "attestation",
+    "credentialstore",
+    "secretstore",
+    "keyvault",
+    "passwordmanager",
 ];
 
 /// Segment credential vocabulary: every word the
@@ -653,6 +796,54 @@ const SEGMENT_CREDENTIAL_WORDS: &[&str] = &[
     "sshrsa",
     "sshdss",
     "sshed25519",
+    // Unambiguous crypto / identity acronyms judge
+    // bare as whole segments, like `jwt` / `ntlm`:
+    // no ordinary word is spelled this way, so the
+    // bare form is a credential key in every sink.
+    "jwk",
+    "jwks",
+    "oidc",
+    "sso",
+    "spnego",
+    "kerberos",
+    "bcrypt",
+    "scrypt",
+    "ecdsa",
+    "ecdh",
+    "cmac",
+    "keccak",
+    "poly1305",
+    "blake3",
+    "blake2",
+    "sha256",
+    "sha512",
+    "sha384",
+    "sha224",
+    "sha1",
+    "md5",
+    "x509",
+    "pkcs",
+    "hkdf",
+    "pbkdf2",
+    "ed25519",
+    "x25519",
+    "curve25519",
+    "secp256k1",
+    "thumbprint",
+    "argon2",
+    "chacha20",
+    "salsa20",
+    "aes128",
+    "aes192",
+    "aes256",
+    "saml",
+    "hotp",
+    "jwe",
+    "jws",
+    "paseto",
+    "openid",
+    "ldap",
+    "u2f",
     // Password in other languages, as whole segments:
     // a key named for a password is a password key
     // whatever language named it.
@@ -778,6 +969,44 @@ pub fn fold_key_accents(s: &str) -> String {
     out
 }
 
+/// A flood character: a splice character, a digit,
+/// or any non-ASCII-alphanumeric character that is
+/// not a hard separator. A run of these is padding
+/// filler whatever costume it wears (modifier
+/// apostrophes, an unlisted splice neighbour,
+/// ambiguous leet digits, unknown punctuation,
+/// a run of `|` / `#` / `&` / `?`), so
+/// the flood judgement cannot expire on the
+/// character chosen to pad with.
+fn is_flood_char(c: char) -> bool {
+    is_splice_char(c)
+        || c.is_ascii_digit()
+        || (!c.is_ascii_alphanumeric()
+            && !c.is_whitespace()
+            && !matches!(
+                c,
+                '.' | '_'
+                    | '-'
+                    | '/'
+                    | ':'
+                    | '='
+                    | ';'
+                    | ','
+                    | '\\'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '<'
+                    | '>'
+                    | '"'
+                    | '\''
+                    | '`'
+            ))
+}
+
 /// A splice flood (a run of eight or more splice
 /// characters, the padding-filler length every other
 /// judgement uses) inside or behind a credential /
@@ -793,7 +1022,7 @@ pub fn splice_flood_credential_key(k: &str) -> bool {
     let mut run = 0usize;
     let mut flood = false;
     for c in k.chars() {
-        if is_splice_char(c) {
+        if is_flood_char(c) {
             run += 1;
             if run >= 8 {
                 flood = true;
@@ -828,32 +1057,50 @@ pub fn splice_flood_credential_key(k: &str) -> bool {
 /// apostrophe splice characters: none of them may
 /// split a credential compound in any sink.
 fn is_splice_char(c: char) -> bool {
+    // Whole blocks, not listed neighbours: the
+    // modifier-letter block (U+02B0..U+02FF, minus
+    // the modifier letters that fold to a base
+    // letter), combining-mark blocks, quote /
+    // prime / punctuation blocks, and format blocks
+    // splice as a category, so the next character
+    // in the block cannot leak trailing or internal
+    // while its neighbour judges as a joiner.
     matches!(c,
         '\u{0300}'..='\u{036f}'
-        | '\u{00a8}' | '\u{00ad}' | '\u{00b4}' | '\u{00b8}'
-        | '\u{02b9}'..='\u{02bf}'
-        | '\u{02c6}'..='\u{02cc}'
-        | '\u{02d8}'..='\u{02dd}'
-        | '\u{02f4}'..='\u{02f7}'
-        | '\u{055a}'
-        | '\u{05f3}'
-        | '\u{061c}'
-        | '\u{0640}'
+        | '\u{00a8}' | '\u{00ab}' | '\u{00ad}' | '\u{00b4}' | '\u{00b7}'
+        | '\u{00b8}' | '\u{00bb}' | '\u{00bf}'
+        | '\u{02b9}'..='\u{02c5}'
+        | '\u{02c6}'..='\u{02d7}'
+        | '\u{02d8}'..='\u{02df}'
+        | '\u{02e5}'..='\u{02ff}'
+        | '\u{0483}'..='\u{0489}'
+        | '\u{0559}'..='\u{055f}'
+        | '\u{0591}'..='\u{05bd}' | '\u{05bf}' | '\u{05c1}'..='\u{05c2}'
+        | '\u{05c4}'..='\u{05c7}' | '\u{05f3}'..='\u{05f5}'
+        | '\u{0610}'..='\u{061a}' | '\u{061c}'
+        | '\u{0640}' | '\u{064b}'..='\u{065f}' | '\u{0670}'
+        | '\u{06d6}'..='\u{06ed}'
+        | '\u{0711}' | '\u{0730}'..='\u{074a}'
+        | '\u{07a6}'..='\u{07b0}' | '\u{07eb}'..='\u{07f3}'
+        | '\u{0816}'..='\u{082d}' | '\u{0859}'..='\u{085b}'
+        | '\u{08e3}'..='\u{0902}'
         | '\u{180b}'..='\u{180e}'
         | '\u{1ab0}'..='\u{1aff}'
         | '\u{1dc0}'..='\u{1dff}'
         | '\u{200b}'..='\u{200f}'
         | '\u{2018}'..='\u{201f}'
         | '\u{202a}'..='\u{202e}'
-        | '\u{2032}'..='\u{2037}'
-        | '\u{2057}'
+        | '\u{2032}'..='\u{2043}'
+        | '\u{204e}' | '\u{2050}'..='\u{205e}'
         | '\u{2060}'..='\u{206f}'
         | '\u{20d0}'..='\u{20f0}'
-        | '\u{275b}' | '\u{275c}' | '\u{275f}' | '\u{2760}'
+        | '\u{275b}'..='\u{2762}'
+        | '\u{3008}'..='\u{3011}' | '\u{3014}'..='\u{301f}'
         | '\u{fe00}'..='\u{fe0f}'
         | '\u{fe20}'..='\u{fe2f}'
+        | '\u{fe41}'..='\u{fe44}'
         | '\u{feff}'
-        | '\u{ff07}'
+        | '\u{ff02}' | '\u{ff07}'
         | '\u{fff9}'..='\u{fffb}'
         | '\u{1bca0}'..='\u{1bca3}'
         | '\u{e0001}'
@@ -1073,10 +1320,256 @@ fn fold_letter_base(c: char) -> Option<char> {
         'ⅉ' => 'j',
         '⅌' => 'b',
         '⅍' => 'c',
+        // Latin Extended-B, IPA remainder, Cyrillic /
+        // Greek / Armenian alphabet sweeps, Greek
+        // Extended, and Latin Extended Additional:
+        // every letter in these blocks folds to the
+        // base letter it impersonates or derives
+        // from, either case, so a position-correct
+        // neighbour (`\u{0180}earerx`, `t\u{0186}kenx`,
+        // `logi\u{0438}x`, `\u{056c}oginx`) judges like
+        // its ASCII twin in every sink.
+        '\u{01cd}' | '\u{01ce}' | '\u{01de}' | '\u{01df}' | '\u{01e0}' | '\u{01e1}'
+        | '\u{01fa}' | '\u{01fb}' | '\u{0200}' | '\u{0201}' | '\u{0202}' | '\u{0203}'
+        | '\u{0226}' | '\u{0227}' | '\u{023a}' | '\u{03ac}' | '\u{04d0}' | '\u{04d1}'
+        | '\u{04d2}' | '\u{04d3}' | '\u{0531}' | '\u{1e00}' | '\u{1e01}' | '\u{1e9a}'
+        | '\u{1ea0}' | '\u{1ea1}' | '\u{1ea2}' | '\u{1ea3}' | '\u{1ea4}' | '\u{1ea5}'
+        | '\u{1ea6}' | '\u{1ea7}' | '\u{1ea8}' | '\u{1ea9}' | '\u{1eaa}' | '\u{1eab}'
+        | '\u{1eac}' | '\u{1ead}' | '\u{1eae}' | '\u{1eaf}' | '\u{1eb0}' | '\u{1eb1}'
+        | '\u{1eb2}' | '\u{1eb3}' | '\u{1eb4}' | '\u{1eb5}' | '\u{1eb6}' | '\u{1eb7}'
+        | '\u{1f00}' | '\u{1f01}' | '\u{1f02}' | '\u{1f03}' | '\u{1f04}' | '\u{1f05}'
+        | '\u{1f06}' | '\u{1f07}' | '\u{1f08}' | '\u{1f09}' | '\u{1f0a}' | '\u{1f0b}'
+        | '\u{1f0c}' | '\u{1f0d}' | '\u{1f0e}' | '\u{1f0f}' | '\u{1f80}' | '\u{1f81}'
+        | '\u{1f82}' | '\u{1f83}' | '\u{1f84}' | '\u{1f85}' | '\u{1f86}' | '\u{1f87}'
+        | '\u{1f88}' | '\u{1f89}' | '\u{1f8a}' | '\u{1f8b}' | '\u{1f8c}' | '\u{1f8d}'
+        | '\u{1f8e}' | '\u{1f8f}' | '\u{1fb0}' | '\u{1fb1}' | '\u{1fb2}' | '\u{1fb3}'
+        | '\u{1fb4}' | '\u{1fb5}' | '\u{1fb6}' | '\u{1fb7}' | '\u{1fb8}' | '\u{1fb9}'
+        | '\u{1fba}' | '\u{1fbb}' | '\u{1fbc}' => 'a',
+        '\u{0180}' | '\u{0181}' | '\u{0182}' | '\u{0183}' | '\u{0184}' | '\u{0185}'
+        | '\u{0243}' | '\u{02ac}' | '\u{02ad}' | '\u{03d0}' | '\u{0411}' | '\u{042a}'
+        | '\u{0431}' | '\u{044a}' | '\u{0532}' | '\u{0562}' | '\u{1e02}' | '\u{1e03}'
+        | '\u{1e04}' | '\u{1e05}' | '\u{1e06}' | '\u{1e07}' => 'b',
+        '\u{0187}' | '\u{0188}' | '\u{023b}' | '\u{023c}' | '\u{03f7}' | '\u{03fd}'
+        | '\u{04aa}' | '\u{04ab}' | '\u{04b6}' | '\u{04b7}' | '\u{04b8}' | '\u{04b9}'
+        | '\u{04cc}' | '\u{04cd}' | '\u{04cf}' | '\u{04f4}' | '\u{04f5}' | '\u{053e}'
+        | '\u{0543}' | '\u{0549}' | '\u{0551}' | '\u{056e}' | '\u{0573}' | '\u{0579}'
+        | '\u{0581}' | '\u{1e08}' | '\u{1e09}' => 'c',
+        '\u{0189}' | '\u{018a}' | '\u{018b}' | '\u{018c}' | '\u{018d}' | '\u{01c4}'
+        | '\u{01c5}' | '\u{01c6}' | '\u{01f1}' | '\u{01f2}' | '\u{01f3}' | '\u{0221}'
+        | '\u{0238}' | '\u{02a3}' | '\u{02a4}' | '\u{02a5}' | '\u{0414}' | '\u{0434}'
+        | '\u{0534}' | '\u{0564}' | '\u{1e0a}' | '\u{1e0b}' | '\u{1e0c}' | '\u{1e0d}'
+        | '\u{1e0e}' | '\u{1e0f}' | '\u{1e10}' | '\u{1e11}' | '\u{1e12}' | '\u{1e13}' => 'd',
+        '\u{018e}' | '\u{018f}' | '\u{0190}' | '\u{01dd}' | '\u{01e2}' | '\u{01e3}'
+        | '\u{01fc}' | '\u{01fd}' | '\u{0204}' | '\u{0205}' | '\u{0206}' | '\u{0207}'
+        | '\u{0228}' | '\u{0229}' | '\u{0246}' | '\u{0247}' | '\u{025e}' | '\u{029a}'
+        | '\u{03ad}' | '\u{03f6}' | '\u{0472}' | '\u{0473}' | '\u{0475}' | '\u{04d4}'
+        | '\u{04d5}' | '\u{04d6}' | '\u{04d7}' | '\u{04da}' | '\u{04db}' | '\u{04dc}'
+        | '\u{04dd}' | '\u{04de}' | '\u{04df}' | '\u{04ec}' | '\u{04ed}' | '\u{0535}'
+        | '\u{0537}' | '\u{0538}' | '\u{0567}' | '\u{0568}' | '\u{0587}' | '\u{1e14}'
+        | '\u{1e15}' | '\u{1e16}' | '\u{1e17}' | '\u{1e18}' | '\u{1e19}' | '\u{1e1a}'
+        | '\u{1e1b}' | '\u{1e1c}' | '\u{1e1d}' | '\u{1eb8}' | '\u{1eb9}' | '\u{1eba}'
+        | '\u{1ebb}' | '\u{1ebc}' | '\u{1ebd}' | '\u{1ebe}' | '\u{1ebf}' | '\u{1ec0}'
+        | '\u{1ec1}' | '\u{1ec2}' | '\u{1ec3}' | '\u{1ec4}' | '\u{1ec5}' | '\u{1ec6}'
+        | '\u{1ec7}' | '\u{1f10}' | '\u{1f11}' | '\u{1f12}' | '\u{1f13}' | '\u{1f14}'
+        | '\u{1f15}' | '\u{1f16}' | '\u{1f17}' | '\u{1f18}' | '\u{1f19}' | '\u{1f1a}'
+        | '\u{1f1b}' | '\u{1f1c}' | '\u{1f1d}' | '\u{1f1e}' | '\u{1f1f}' => 'e',
+        '\u{0191}' | '\u{0192}' | '\u{02a9}' | '\u{03dc}' | '\u{03dd}' | '\u{0556}'
+        | '\u{0586}' | '\u{1e1e}' | '\u{1e1f}' => 'f',
+        '\u{0193}' | '\u{01e4}' | '\u{01e5}' | '\u{01e6}' | '\u{01e7}' | '\u{01f4}'
+        | '\u{01f5}' | '\u{029b}' | '\u{0413}' | '\u{0433}' | '\u{0492}' | '\u{0493}'
+        | '\u{049a}' | '\u{049b}' | '\u{0533}' | '\u{0563}' | '\u{1e20}' | '\u{1e21}' => 'g',
+        '\u{0195}' | '\u{01f6}' | '\u{021e}' | '\u{021f}' | '\u{0267}' | '\u{0540}'
+        | '\u{0570}' | '\u{1e22}' | '\u{1e23}' | '\u{1e24}' | '\u{1e25}' | '\u{1e26}'
+        | '\u{1e27}' | '\u{1e28}' | '\u{1e29}' | '\u{1e2a}' | '\u{1e2b}' | '\u{1e96}' => 'h',
+        '\u{0196}' | '\u{0197}' | '\u{01cf}' | '\u{01d0}' | '\u{0208}' | '\u{0209}'
+        | '\u{020a}' | '\u{020b}' | '\u{0390}' | '\u{03af}' | '\u{03ca}' | '\u{03f3}'
+        | '\u{04e2}' | '\u{04e3}' | '\u{04e4}' | '\u{04e5}' | '\u{053b}' | '\u{1e2c}'
+        | '\u{1e2d}' | '\u{1e2e}' | '\u{1e2f}' | '\u{1ec8}' | '\u{1ec9}' | '\u{1eca}'
+        | '\u{1ecb}' | '\u{1f30}' | '\u{1f31}' | '\u{1f32}' | '\u{1f33}' | '\u{1f34}'
+        | '\u{1f35}' | '\u{1f36}' | '\u{1f37}' | '\u{1f38}' | '\u{1f39}' | '\u{1f3a}'
+        | '\u{1f3b}' | '\u{1f3c}' | '\u{1f3d}' | '\u{1f3e}' | '\u{1f3f}' | '\u{1fd0}'
+        | '\u{1fd1}' | '\u{1fd2}' | '\u{1fd3}' | '\u{1fd4}' | '\u{1fd5}' | '\u{1fd6}'
+        | '\u{1fd7}' | '\u{1fd8}' | '\u{1fd9}' | '\u{1fda}' | '\u{1fdb}' => 'i',
+        '\u{01f0}' | '\u{0237}' | '\u{0248}' | '\u{0249}' | '\u{0284}' | '\u{029d}'
+        | '\u{054b}' | '\u{057b}' => 'j',
+        '\u{0198}' | '\u{0199}' | '\u{01e8}' | '\u{01e9}' | '\u{029e}' | '\u{049c}'
+        | '\u{049d}' | '\u{049e}' | '\u{049f}' | '\u{04a0}' | '\u{04a1}' | '\u{04c2}'
+        | '\u{053f}' | '\u{1e30}' | '\u{1e31}' | '\u{1e32}' | '\u{1e33}' | '\u{1e34}'
+        | '\u{1e35}' => 'k',
+        '\u{019a}' | '\u{01ab}' | '\u{01c7}' | '\u{01c8}' | '\u{01c9}' | '\u{0234}'
+        | '\u{023d}' | '\u{026e}' | '\u{041b}' | '\u{043b}' | '\u{04c0}' | '\u{04c1}'
+        | '\u{04c3}' | '\u{04c4}' | '\u{053c}' | '\u{056c}' | '\u{1e36}' | '\u{1e37}'
+        | '\u{1e38}' | '\u{1e39}' | '\u{1e3a}' | '\u{1e3b}' | '\u{1e3c}' | '\u{1e3d}' => 'l',
+        '\u{00b5}' | '\u{019c}' | '\u{04ce}' | '\u{0544}' | '\u{1e3e}' | '\u{1e3f}'
+        | '\u{1e40}' | '\u{1e41}' | '\u{1e42}' | '\u{1e43}' => 'm',
+        '\u{019d}' | '\u{019e}' | '\u{01ca}' | '\u{01cb}' | '\u{01cc}' | '\u{01f8}'
+        | '\u{01f9}' | '\u{0220}' | '\u{0235}' | '\u{03ae}' | '\u{0418}' | '\u{0419}'
+        | '\u{0438}' | '\u{0439}' | '\u{04a2}' | '\u{04a3}' | '\u{04a4}' | '\u{04a5}'
+        | '\u{04c5}' | '\u{04c6}' | '\u{04c7}' | '\u{04c8}' | '\u{04ca}' | '\u{04cb}'
+        | '\u{0546}' | '\u{1e44}' | '\u{1e45}' | '\u{1e46}' | '\u{1e47}' | '\u{1e48}'
+        | '\u{1e49}' | '\u{1e4a}' | '\u{1e4b}' | '\u{1f20}' | '\u{1f21}' | '\u{1f22}'
+        | '\u{1f23}' | '\u{1f24}' | '\u{1f25}' | '\u{1f26}' | '\u{1f27}' | '\u{1f28}'
+        | '\u{1f29}' | '\u{1f2a}' | '\u{1f2b}' | '\u{1f2c}' | '\u{1f2d}' | '\u{1f2e}'
+        | '\u{1f2f}' | '\u{1f90}' | '\u{1f91}' | '\u{1f92}' | '\u{1f93}' | '\u{1f94}'
+        | '\u{1f95}' | '\u{1f96}' | '\u{1f97}' | '\u{1f98}' | '\u{1f99}' | '\u{1f9a}'
+        | '\u{1f9b}' | '\u{1f9c}' | '\u{1f9d}' | '\u{1f9e}' | '\u{1f9f}' | '\u{1fc2}'
+        | '\u{1fc3}' | '\u{1fc4}' | '\u{1fc5}' | '\u{1fc6}' | '\u{1fc7}' | '\u{1fc8}'
+        | '\u{1fc9}' | '\u{1fca}' | '\u{1fcb}' | '\u{1fcc}' | '\u{04c9}' => 'n',
+        '\u{0186}' | '\u{019f}' | '\u{01a0}' | '\u{01a1}' | '\u{01a2}' | '\u{01a3}'
+        | '\u{01d1}' | '\u{01d2}' | '\u{01ea}' | '\u{01eb}' | '\u{01ec}' | '\u{01ed}'
+        | '\u{01fe}' | '\u{01ff}' | '\u{020c}' | '\u{020d}' | '\u{020e}' | '\u{020f}'
+        | '\u{0222}' | '\u{0223}' | '\u{022a}' | '\u{022b}' | '\u{022c}' | '\u{022d}'
+        | '\u{022e}' | '\u{022f}' | '\u{0230}' | '\u{0231}' | '\u{0276}' | '\u{0278}'
+        | '\u{03cc}' | '\u{03ce}' | '\u{042e}' | '\u{044e}' | '\u{0460}' | '\u{0461}'
+        | '\u{0462}' | '\u{0463}' | '\u{0464}' | '\u{0465}' | '\u{0466}' | '\u{0467}'
+        | '\u{0468}' | '\u{0469}' | '\u{046a}' | '\u{046b}' | '\u{046c}' | '\u{046d}'
+        | '\u{0478}' | '\u{0479}' | '\u{047a}' | '\u{047b}' | '\u{047c}' | '\u{047d}'
+        | '\u{047e}' | '\u{047f}' | '\u{0480}' | '\u{0481}' | '\u{04a8}' | '\u{04a9}'
+        | '\u{1e4c}' | '\u{1e4d}' | '\u{1e4e}' | '\u{1e4f}' | '\u{1e50}' | '\u{1e51}'
+        | '\u{1e52}' | '\u{1e53}' | '\u{1ecc}' | '\u{1ecd}' | '\u{1ece}' | '\u{1ecf}'
+        | '\u{1ed0}' | '\u{1ed1}' | '\u{1ed2}' | '\u{1ed3}' | '\u{1ed4}' | '\u{1ed5}'
+        | '\u{1ed6}' | '\u{1ed7}' | '\u{1ed8}' | '\u{1ed9}' | '\u{1eda}' | '\u{1edb}'
+        | '\u{1edc}' | '\u{1edd}' | '\u{1ede}' | '\u{1edf}' | '\u{1ee0}' | '\u{1ee1}'
+        | '\u{1ee2}' | '\u{1ee3}' | '\u{1f40}' | '\u{1f41}' | '\u{1f42}' | '\u{1f43}'
+        | '\u{1f44}' | '\u{1f45}' | '\u{1f46}' | '\u{1f47}' | '\u{1f48}' | '\u{1f49}'
+        | '\u{1f4a}' | '\u{1f4b}' | '\u{1f4c}' | '\u{1f4d}' | '\u{1f4e}' | '\u{1f4f}' => 'o',
+        '\u{01a4}' | '\u{01a5}' | '\u{041f}' | '\u{0424}' | '\u{043f}' | '\u{0444}'
+        | '\u{054a}' | '\u{0553}' | '\u{057a}' | '\u{0583}' | '\u{1e54}' | '\u{1e55}'
+        | '\u{1e56}' | '\u{1e57}' => 'p',
+        '\u{0239}' | '\u{024a}' | '\u{024b}' | '\u{02a0}' | '\u{03d8}' | '\u{03d9}'
+        | '\u{03de}' | '\u{03df}' | '\u{0554}' | '\u{0584}' => 'q',
+        '\u{01a6}' | '\u{0210}' | '\u{0211}' | '\u{0212}' | '\u{0213}' | '\u{024c}'
+        | '\u{024d}' | '\u{027a}' | '\u{027c}' | '\u{027d}' | '\u{027f}' | '\u{0281}'
+        | '\u{03fc}' | '\u{0542}' | '\u{054c}' | '\u{0550}' | '\u{0572}' | '\u{0580}'
+        | '\u{1e58}' | '\u{1e59}' | '\u{1e5a}' | '\u{1e5b}' | '\u{1e5c}' | '\u{1e5d}'
+        | '\u{1e5e}' | '\u{1e5f}' | '\u{1fec}' => 'r',
+        '\u{01a7}' | '\u{01a8}' | '\u{01a9}' | '\u{01aa}' | '\u{023f}' | '\u{0286}'
+        | '\u{02aa}' | '\u{02ab}' | '\u{03a3}' | '\u{03fe}' | '\u{03ff}' | '\u{0417}'
+        | '\u{0437}' | '\u{0498}' | '\u{0499}' | '\u{04e0}' | '\u{04e1}' | '\u{0536}'
+        | '\u{0541}' | '\u{0547}' | '\u{054d}' | '\u{0566}' | '\u{0571}' | '\u{0577}'
+        | '\u{1e60}' | '\u{1e61}' | '\u{1e62}' | '\u{1e63}' | '\u{1e64}' | '\u{1e65}'
+        | '\u{1e66}' | '\u{1e67}' | '\u{1e68}' | '\u{1e69}' | '\u{1e9b}' => 's',
+        '\u{01ac}' | '\u{01ad}' | '\u{01ae}' | '\u{0236}' | '\u{023e}' | '\u{0287}'
+        | '\u{02a6}' | '\u{02a7}' | '\u{02a8}' | '\u{04ac}' | '\u{04ad}' | '\u{04b4}'
+        | '\u{04b5}' | '\u{0539}' | '\u{054f}' | '\u{0569}' | '\u{1e6a}' | '\u{1e6b}'
+        | '\u{1e6c}' | '\u{1e6d}' | '\u{1e6e}' | '\u{1e6f}' | '\u{1e70}' | '\u{1e71}'
+        | '\u{1e97}' => 't',
+        '\u{01af}' | '\u{01b0}' | '\u{01b1}' | '\u{01d3}' | '\u{01d4}' | '\u{01d5}'
+        | '\u{01d6}' | '\u{01d7}' | '\u{01d8}' | '\u{01d9}' | '\u{01da}' | '\u{01db}'
+        | '\u{01dc}' | '\u{0214}' | '\u{0215}' | '\u{0216}' | '\u{0217}' | '\u{0244}'
+        | '\u{02ae}' | '\u{02af}' | '\u{03b0}' | '\u{03cb}' | '\u{03cd}' | '\u{0426}'
+        | '\u{0446}' | '\u{0552}' | '\u{1e72}' | '\u{1e73}' | '\u{1e74}' | '\u{1e75}'
+        | '\u{1e76}' | '\u{1e77}' | '\u{1e78}' | '\u{1e79}' | '\u{1e7a}' | '\u{1e7b}'
+        | '\u{1ee4}' | '\u{1ee5}' | '\u{1ee6}' | '\u{1ee7}' | '\u{1ee8}' | '\u{1ee9}'
+        | '\u{1eea}' | '\u{1eeb}' | '\u{1eec}' | '\u{1eed}' | '\u{1eee}' | '\u{1eef}'
+        | '\u{1ef0}' | '\u{1ef1}' | '\u{1f50}' | '\u{1f51}' | '\u{1f52}' | '\u{1f53}'
+        | '\u{1f54}' | '\u{1f55}' | '\u{1f56}' | '\u{1f57}' | '\u{1f58}' | '\u{1f59}'
+        | '\u{1f5a}' | '\u{1f5b}' | '\u{1f5c}' | '\u{1f5d}' | '\u{1f5e}' | '\u{1f5f}'
+        | '\u{1fe0}' | '\u{1fe1}' | '\u{1fe2}' | '\u{1fe3}' | '\u{1fe4}' | '\u{1fe5}'
+        | '\u{1fe6}' | '\u{1fe7}' | '\u{1fe8}' | '\u{1fe9}' | '\u{1fea}' | '\u{1feb}' => 'u',
+        '\u{01b2}' | '\u{0245}' | '\u{054e}' | '\u{057e}' | '\u{1e7c}' | '\u{1e7d}'
+        | '\u{1e7e}' | '\u{1e7f}' => 'v',
+        '\u{01bf}' | '\u{01f7}' | '\u{0428}' | '\u{0429}' | '\u{0448}' | '\u{0449}'
+        | '\u{1e80}' | '\u{1e81}' | '\u{1e82}' | '\u{1e83}' | '\u{1e84}' | '\u{1e85}'
+        | '\u{1e86}' | '\u{1e87}' | '\u{1e88}' | '\u{1e89}' | '\u{1e98}' | '\u{1f60}'
+        | '\u{1f61}' | '\u{1f62}' | '\u{1f63}' | '\u{1f64}' | '\u{1f65}' | '\u{1f66}'
+        | '\u{1f67}' | '\u{1f68}' | '\u{1f69}' | '\u{1f6a}' | '\u{1f6b}' | '\u{1f6c}'
+        | '\u{1f6d}' | '\u{1f6e}' | '\u{1f6f}' | '\u{1fa0}' | '\u{1fa1}' | '\u{1fa2}'
+        | '\u{1fa3}' | '\u{1fa4}' | '\u{1fa5}' | '\u{1fa6}' | '\u{1fa7}' | '\u{1fa8}'
+        | '\u{1fa9}' | '\u{1faa}' | '\u{1fab}' | '\u{1fac}' | '\u{1fad}' | '\u{1fae}'
+        | '\u{1faf}' | '\u{1ff0}' | '\u{1ff1}' | '\u{1ff2}' | '\u{1ff3}' | '\u{1ff4}'
+        | '\u{1ff5}' | '\u{1ff6}' | '\u{1ff7}' | '\u{1ff8}' | '\u{1ff9}' | '\u{1ffa}'
+        | '\u{1ffb}' | '\u{1ffc}' => 'w',
+        '\u{0416}' | '\u{0436}' | '\u{0496}' | '\u{0497}' | '\u{04a6}' | '\u{04a7}'
+        | '\u{04b2}' | '\u{04b3}' | '\u{04bc}' | '\u{04bd}' | '\u{04be}' | '\u{04bf}'
+        | '\u{053a}' | '\u{053d}' | '\u{056a}' | '\u{1e8a}' | '\u{1e8b}' | '\u{1e8c}'
+        | '\u{1e8d}' => 'x',
+        '\u{0194}' | '\u{01b3}' | '\u{01b4}' | '\u{021c}' | '\u{021d}' | '\u{0232}'
+        | '\u{0233}' | '\u{024e}' | '\u{024f}' | '\u{0474}' | '\u{0482}' | '\u{0484}'
+        | '\u{0485}' | '\u{04b0}' | '\u{04b1}' | '\u{04f8}' | '\u{04f9}' | '\u{0545}'
+        | '\u{0575}' | '\u{1e8e}' | '\u{1e8f}' | '\u{1e99}' | '\u{1ef2}' | '\u{1ef3}'
+        | '\u{1ef4}' | '\u{1ef5}' | '\u{1ef6}' | '\u{1ef7}' | '\u{1ef8}' | '\u{1ef9}' => 'y',
+        '\u{01b5}' | '\u{01b6}' | '\u{01b7}' | '\u{01b8}' | '\u{01b9}' | '\u{01ba}'
+        | '\u{01bb}' | '\u{01ee}' | '\u{01ef}' | '\u{0224}' | '\u{0225}' | '\u{0240}'
+        | '\u{1e90}' | '\u{1e91}' | '\u{1e92}' | '\u{1e93}' | '\u{1e94}' | '\u{1e95}' => 'z',
         _ => return None,
     })
 }
 
+fn leet_readings(c: char) -> Option<&'static [char]> {
+    Some(match c {
+        '0' => &['o'],
+        '1' | '|' | '\u{00a6}' => &['i', 'l'],
+        '2' => &['s', 'z'],
+        '3' | '\u{20ac}' => &['e'],
+        '4' | '@' => &['a'],
+        '5' | '$' | '\u{00a7}' => &['s'],
+        '6' => &['b', 'g', 'i'],
+        '7' | '+' | '\u{2020}' | '\u{2021}' => &['t'],
+        '8' => &['b'],
+        '9' => &['g', 'q'],
+        '!' | '\u{00a1}' => &['i'],
+        '\u{00a2}' => &['o', 'c'],
+        '\u{00a9}' => &['c', 'o'],
+        '\u{00a3}' => &['a', 'l'],
+        '\u{00a5}' => &['y'],
+        '\u{00ae}' => &['r'],
+        '\u{20bd}' => &['p'],
+        '\u{20b9}' => &['r'],
+        // Currency block as a category, not the
+        // listed kin: every currency sign reads as
+        // the letter it is built from (`\u{20bf}` b,
+        // `\u{20b1}` p), so a gap in the block
+        // cannot leak while its neighbour judges.
+        '\u{20a0}' | '\u{20a1}' | '\u{20a2}' | '\u{20b5}' => &['c'],
+        '\u{20a3}' => &['f'],
+        '\u{20a4}' | '\u{20b6}' | '\u{20be}' => &['l'],
+        '\u{20a5}' | '\u{20bc}' => &['m'],
+        '\u{20a6}' | '\u{20bb}' => &['n'],
+        '\u{20a7}' | '\u{20b0}' => &['p'],
+        '\u{20a8}' => &['r'],
+        '\u{20a9}' => &['w'],
+        '\u{20aa}' | '\u{20b7}' => &['s'],
+        '\u{20ab}' | '\u{20af}' => &['d'],
+        '\u{20ad}' => &['k'],
+        '\u{20ae}' | '\u{20b8}' | '\u{20ba}' => &['t'],
+        '\u{20b1}' => &['p'],
+        '\u{20b2}' => &['g'],
+        '\u{20b3}' => &['a'],
+        '\u{20b4}' => &['h'],
+        '\u{20bf}' => &['b'],
+        // Latin-1 symbol kin and superscript /
+        // subscript digits: `t\u{00b0}kenx`,
+        // `t\u{00a4}kenx`, `log\u{00b9}nx` /
+        // `log\u{00b2}nx` / `log\u{00b3}nx` judge
+        // like their listed twins. A superscript
+        // digit also reads as the splice letter
+        // `i`, matching its position in the word.
+        '\u{00b0}' | '\u{00a4}' => &['o'],
+        '\u{00b6}' => &['p', 'a'],
+        '\u{00b9}' => &['i', 'l'],
+        '\u{00b2}' => &['s', 'z', 'i'],
+        '\u{00b3}' => &['e', 'i'],
+        '\u{2070}' => &['o'],
+        '\u{2074}' => &['a', 'i'],
+        '\u{2075}' => &['s', 'i'],
+        '\u{2076}' => &['b', 'g', 'i'],
+        '\u{2077}' => &['t', 'i'],
+        '\u{2078}' => &['b', 'i'],
+        '\u{2079}' => &['g', 'q', 'i'],
+        '\u{2080}' => &['o'],
+        '\u{2081}' => &['i', 'l'],
+        '\u{2082}' => &['s', 'z', 'i'],
+        '\u{2083}' => &['e', 'i'],
+        '\u{2084}' => &['a', 'i'],
+        '\u{2085}' => &['s', 'i'],
+        '\u{2086}' => &['b', 'g', 'i'],
+        '\u{2087}' => &['t', 'i'],
+        '\u{2088}' => &['b', 'i'],
+        '\u{2089}' => &['g', 'q', 'i'],
+        _ => return None,
+    })
+}
 /// Leet/digit/symbol-substitution spellings judge
 /// as their base form (`t0kenx`, `p4ssword`, `s33dx`,
 /// `s3cretarydata`, `log!nx`, `mag!cx`, `log\u{00a1}nx`,
@@ -1100,29 +1593,6 @@ fn fold_letter_base(c: char) -> Option<char> {
 fn leet_variants(s: &str) -> Vec<String> {
     // Readings per substitution character; the first
     // is the primary reading.
-    fn readings(c: char) -> Option<&'static [char]> {
-        Some(match c {
-            '0' => &['o'],
-            '1' | '|' | '\u{00a6}' => &['i', 'l'],
-            '2' => &['s', 'z'],
-            '3' | '\u{20ac}' => &['e'],
-            '4' | '@' => &['a'],
-            '5' | '$' | '\u{00a7}' => &['s'],
-            '6' => &['b', 'g', 'i'],
-            '7' | '+' | '\u{2020}' | '\u{2021}' => &['t'],
-            '8' => &['b'],
-            '9' => &['g', 'q'],
-            '!' | '\u{00a1}' => &['i'],
-            '\u{00a2}' => &['o', 'c'],
-            '\u{00a9}' => &['c', 'o'],
-            '\u{00a3}' => &['a', 'l'],
-            '\u{00a5}' => &['y'],
-            '\u{00ae}' => &['r'],
-            '\u{20bd}' => &['p'],
-            '\u{20b9}' => &['r'],
-            _ => return None,
-        })
-    }
     let chars: Vec<char> = s.chars().collect();
     // Substitution positions, with the digit-separator
     // guard: a `2`/`6`/`9` immediately behind a
@@ -1133,10 +1603,10 @@ fn leet_variants(s: &str) -> Vec<String> {
     // word onto the head and expire that boundary.
     let mut positions: Vec<usize> = Vec::new();
     for (i, &c) in chars.iter().enumerate() {
-        if readings(c).is_none() {
+        if leet_readings(c).is_none() {
             continue;
         }
-        if matches!(c, '2' | '6' | '9') {
+        if matches!(c, '2' | '6' | '9') && i > 0 && chars[i - 1].is_ascii_alphabetic() {
             // Bounded suffix: head words are short, and
             // an unbounded back-scan per digit is
             // quadratic on a digit flood.
@@ -1167,29 +1637,34 @@ fn leet_variants(s: &str) -> Vec<String> {
         return Vec::new();
     }
     let build = |choice: &dyn Fn(usize, char) -> char| -> String {
-        chars
-            .iter()
-            .enumerate()
-            .map(|(i, &c)| {
-                if positions.binary_search(&i).is_ok() {
-                    choice(i, c)
-                } else {
-                    c
-                }
-            })
-            .collect()
+        // Pointer walk over the sorted positions: a
+        // binary search per character made building
+        // the primary variant of a substitution
+        // flood `n log n` with a large constant,
+        // repeated by every sink that asks.
+        let mut out = String::with_capacity(s.len());
+        let mut next = 0usize;
+        for (i, &c) in chars.iter().enumerate() {
+            if next < positions.len() && positions[next] == i {
+                out.push(choice(i, c));
+                next += 1;
+            } else {
+                out.push(c);
+            }
+        }
+        out
     };
     let mut out: Vec<String> = Vec::new();
     let combos: usize = positions.iter().fold(1usize, |acc, &i| {
-        acc.saturating_mul(readings(chars[i]).map_or(1, |r| r.len()))
+        acc.saturating_mul(leet_readings(chars[i]).map_or(1, |r| r.len()))
     });
-    if combos <= 64 {
+    if combos <= 64 && positions.len() <= 16 && s.len() <= 256 {
         // Every reading combination, odometer order.
         let mut indices = vec![0usize; positions.len()];
         loop {
             let variant = build(&|i, c| {
                 let slot = positions.binary_search(&i).unwrap_or(0);
-                readings(c).map_or(c, |r| r[indices[slot]])
+                leet_readings(c).map_or(c, |r| r[indices[slot]])
             });
             if variant != s && !out.contains(&variant) {
                 out.push(variant);
@@ -1201,35 +1676,857 @@ fn leet_variants(s: &str) -> Vec<String> {
                 }
                 slot -= 1;
                 indices[slot] += 1;
-                if indices[slot] < readings(chars[positions[slot]]).map_or(1, |r| r.len()) {
+                if indices[slot] < leet_readings(chars[positions[slot]]).map_or(1, |r| r.len()) {
                     break;
                 }
                 indices[slot] = 0;
             }
         }
     }
-    // Past the combination cap: the primary reading
-    // plus each single-position alternative, so the
-    // variant count stays linear in the input.
-    let primary = build(&|_, c| readings(c).map_or(c, |r| r[0]));
+    // Past the combination cap, or on a long /
+    // substitution-flood input: the primary reading
+    // only. Materialising one whole-string variant
+    // per alternative position (plus a dedupe scan
+    // per variant, plus a whole-string judgement per
+    // variant) made an ambiguous flood quadratic
+    // (`login` + 1,000 `1` cost seconds, + 4,000
+    // cost ~a minute); alternative readings past
+    // the cap are judged positionally by
+    // `pattern_credential_key`, which matches heads
+    // against per-character reading sets in time
+    // linear in the flood length, so a double
+    // alternative (`\u{00a6}o6inx11111`) still judges
+    // without minting variants.
+    let primary = build(&|_, c| leet_readings(c).map_or(c, |r| r[0]));
     if primary != s {
         out.push(primary);
     }
-    for &pos in &positions {
-        for &alt in readings(chars[pos]).unwrap_or(&[]).iter().skip(1) {
-            let variant = build(&|i, c| {
-                if i == pos {
-                    alt
-                } else {
-                    readings(c).map_or(c, |r| r[0])
+    out
+}
+
+/// Positional substitution judgement: match
+/// credential / pair / foundation heads against
+/// per-character reading sets instead of
+/// materialising spelling variants. A substitution
+/// character (digit leet, ASCII symbol, currency /
+/// Latin-1 symbol kin, an unknown alphabetic or
+/// punctuation character) reads as the letter it
+/// stands for in the head -- or is deleted as a
+/// splice -- so `p#sswordx`, `s?cretx`, `log~nx`,
+/// `\u{20bf}earerx`, `t\u{00b0}kenx`, an unlisted
+/// fold/splice neighbour, and a double alternative
+/// past the variant cap (`\u{00a6}o6inx11111`) all
+/// judge in time linear in the input: the match
+/// state is two bitmasks over head positions, the
+/// span per attempt is bounded by the head length
+/// plus a deletion allowance (longer floods are
+/// judged by the flood judgement), and attempts
+/// start only near a substitution character. A
+/// plain spelling never fires here (the segment /
+/// separated judgements own it), a benign or
+/// ordinary word spelled with a substitution
+/// (`m0nkey`, `t0kenize`, `cap!tal`, `rap!d`)
+/// stands by exact cover, a digit separator before
+/// a different word (`token2fast`) stands, and a
+/// host-shaped dotted run stands where the caller
+/// asks for the host guard (`p4ssword.example.com`
+/// on slash/colon, while assignment still judges).
+fn pattern_credential_key(k: &str, host_guard: bool) -> bool {
+    // The sinks judge the same key repeatedly
+    // (display, separated, segment, slash, glued,
+    // contains), and the positional match is the
+    // expensive judgement: memoise short keys per
+    // thread, bounded, so a hostile stream of
+    // distinct keys cannot grow it without limit.
+    if k.len() > 256 {
+        return pattern_credential_key_uncached(k, host_guard);
+    }
+    thread_local! {
+        static CACHE: std::cell::RefCell<
+            std::collections::HashMap<String, [Option<bool>; 2]>,
+        > = std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    if let Some(verdict) = CACHE.with(|cache| {
+        cache
+            .borrow()
+            .get(k)
+            .and_then(|slots| slots[host_guard as usize])
+    }) {
+        return verdict;
+    }
+    let verdict = pattern_credential_key_uncached(k, host_guard);
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 512 {
+            cache.clear();
+        }
+        cache.entry(k.to_string()).or_insert([None, None])[host_guard as usize] = Some(verdict);
+    });
+    verdict
+}
+
+fn pattern_credential_key_uncached(k: &str, host_guard: bool) -> bool {
+    // Plain letters / spaces only: no substitution
+    // participates, the plain judgements own it.
+    if k.bytes().all(|b| b.is_ascii_alphabetic() || b == b' ') {
+        return false;
+    }
+    let dec = decode_percent_rounds(k, 2);
+    // Keep splice characters visible to the pattern
+    // judgement as a generic substitution: the fold
+    // deletes an internal splice and turns a trailing
+    // run into a plain `x` (`login\u{02c2}` -> `loginx`),
+    // which erases the substitution the segment sink
+    // needs to judge a pair head with a splice tail,
+    // while display/separated judge the folded form.
+    let dec: String = dec
+        .chars()
+        .map(|c| if is_splice_char(c) { '\u{00a6}' } else { c })
+        .collect();
+    let folded = fold_key_accents(dec.trim_start_matches('-'));
+    // Compress long same-character runs before
+    // judging: a substitution flood (`login` + 4,000
+    // `1`) otherwise mints a candidate start per
+    // flood character, each rescanning the head
+    // table, which is quadratic in flood length
+    // across the sinks that call this judgement.
+    // Eight copies preserve every verdict: a head
+    // span is bounded by its length plus the
+    // deletion allowance, a sole-substitution tail
+    // stays sole, and a buried head keeps its
+    // spelling (`111` + `loginx` + `111`).
+    let mut chars: Vec<char> = Vec::new();
+    let mut run = 0usize;
+    for c in folded.chars().map(|c| c.to_ascii_lowercase()) {
+        if chars.last() == Some(&c) {
+            run += 1;
+        } else {
+            run = 1;
+        }
+        if run <= 8 {
+            chars.push(c);
+        }
+    }
+    let n = chars.len();
+    if n == 0 {
+        return false;
+    }
+    let is_plain = |c: char| c.is_ascii_lowercase();
+    let is_hard_sep = |c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '.' | '_'
+                    | '-'
+                    | '/'
+                    | ':'
+                    | '='
+                    | ';'
+                    | ','
+                    | '&'
+                    | '?'
+                    | '#'
+                    | '|'
+                    | '\\'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '<'
+                    | '>'
+                    | '"'
+                    | '\''
+                    | '`'
+            )
+    };
+    // A substitution character is anything that is
+    // not a plain letter and not whitespace: digit
+    // / symbol leet, an unknown letter or punct, a
+    // joiner that may delete inside a compound.
+    let is_sub = |c: char| !is_plain(c) && !c.is_whitespace();
+    if !chars.iter().any(|&c| is_sub(c)) {
+        return false;
+    }
+    if host_guard && folded.contains('.') {
+        let final_label = folded.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+        let host_shaped = (final_label.len() == 2
+            && final_label.chars().all(|c| c.is_ascii_alphabetic()))
+            || matches!(
+                final_label.as_str(),
+                "com"
+                    | "org"
+                    | "net"
+                    | "edu"
+                    | "gov"
+                    | "mil"
+                    | "int"
+                    | "info"
+                    | "biz"
+                    | "name"
+                    | "pro"
+                    | "museum"
+                    | "travel"
+                    | "cloud"
+                    | "app"
+                    | "dev"
+                    | "page"
+                    | "site"
+                    | "online"
+                    | "store"
+                    | "tech"
+                    | "xyz"
+                    | "top"
+                    | "club"
+                    | "service"
+                    | "socket"
+                    | "timer"
+                    | "mount"
+                    | "automount"
+                    | "target"
+                    | "path"
+                    | "slice"
+                    | "scope"
+                    | "device"
+                    | "swap"
+            );
+        if host_shaped {
+            return false;
+        }
+    }
+    // Head vocabulary by kind: 0 full (segment /
+    // slash / pair compound), 1 pair head, 2
+    // foundation, 3 qualifier-only.
+    const COMPOUND_HEADS: &[&str] = &[
+        "magiclink",
+        "magicurl",
+        "signedurl",
+        "signedlink",
+        "presignedurl",
+        "presignedlink",
+        "loginlink",
+        "loginurl",
+        "signinlink",
+        "signinurl",
+        "passwordlesslink",
+        "passwordlessurl",
+        "resetlink",
+        "reseturl",
+        "seedphrase",
+        "mnemonicphrase",
+        "recoveryphrase",
+        "recoverykey",
+        "backupkey",
+        "backupphrase",
+        "databaseurl",
+        "redisurl",
+        "connectionstring",
+        "depasse",
+        "securityanswer",
+        "authenticationinfo",
+        "wwwauthenticate",
+        "proxyauthenticate",
+        "truststore",
+    ];
+    static HEADS: std::sync::OnceLock<[Vec<(&'static str, u8, [u32; 26], [u32; 10])>; 26]> =
+        std::sync::OnceLock::new();
+    let heads_by_first = HEADS.get_or_init(|| {
+        let mut heads: Vec<(&str, u8)> = Vec::new();
+        for h in SEGMENT_CREDENTIAL_WORDS
+            .iter()
+            .copied()
+            .chain(COMPOUND_HEADS.iter().copied())
+            .chain(
+                SLASH_SECRET_KEYS
+                    .iter()
+                    .copied()
+                    .filter(|h| h.bytes().all(|b| b.is_ascii_alphabetic())),
+            )
+        {
+            if !heads.iter().any(|(x, _)| *x == h) {
+                heads.push((h, 0));
+            }
+        }
+        for (head, _) in PAIR_COMPOUNDS {
+            if !heads.iter().any(|(x, _)| x == head) {
+                heads.push((head, 1));
+            }
+        }
+        for h in FOUNDATION_HEADS {
+            if !heads.iter().any(|(x, _)| x == h) {
+                heads.push((h, 2));
+            }
+        }
+        for h in VALUE_QUALIFIER_WORDS
+            .iter()
+            .copied()
+            .chain(PAIR_COMPOUNDS.iter().map(|(_, tail)| *tail))
+        {
+            if !heads.iter().any(|(x, _)| *x == h) {
+                heads.push((h, 3));
+            }
+        }
+        heads.sort_by_key(|(h, _)| std::cmp::Reverse(h.len()));
+        let mut by_first: [Vec<(&'static str, u8, [u32; 26], [u32; 10])>; 26] =
+            std::array::from_fn(|_| Vec::new());
+        for (h, kind) in heads {
+            // Per-letter / per-digit head-position
+            // masks, built once.
+            let mut letter_masks = [0u32; 26];
+            let mut digit_masks = [0u32; 10];
+            for (j, letter) in h.bytes().enumerate() {
+                if letter.is_ascii_lowercase() {
+                    letter_masks[(letter - b'a') as usize] |= 1u32 << j;
+                } else if letter.is_ascii_digit() {
+                    digit_masks[(letter - b'0') as usize] |= 1u32 << j;
+                    if let Some(readings) = leet_readings(letter as char) {
+                        for r in readings {
+                            letter_masks[(*r as u8 - b'a') as usize] |= 1u32 << j;
+                        }
+                    }
                 }
-            });
-            if variant != s && !out.contains(&variant) {
-                out.push(variant);
+            }
+            let entry = (h, kind, letter_masks, digit_masks);
+            let first = h.as_bytes()[0];
+            if first.is_ascii_lowercase() {
+                by_first[(first - b'a') as usize].push(entry);
+            } else if let Some(readings) = leet_readings(first as char) {
+                // Digit-start head (`2fa`): filed under
+                // each reading letter, so a digit or a
+                // reading-letter spelling reaches it.
+                for r in readings {
+                    by_first[(*r as u8 - b'a') as usize].push(entry);
+                }
+            }
+        }
+        by_first
+    });
+    // Candidate starts: near a substitution
+    // character (the match must use one, in the
+    // head or as its sole tail).
+    let mut candidate_intervals: Vec<(usize, usize)> = Vec::new();
+    for (q, &c) in chars.iter().enumerate() {
+        if is_sub(c) {
+            let lo = q.saturating_sub(56);
+            match candidate_intervals.last_mut() {
+                Some((_, hi)) if lo <= *hi + 1 => *hi = q,
+                _ => candidate_intervals.push((lo, q)),
             }
         }
     }
-    out
+    // Exact benign / ordinary cover: the segment
+    // spelled with substitutions is exactly that
+    // word (plural allowed), so its inner head
+    // stands (`m0nkey`, `s3cretary`, `cap!tal`).
+    const ORDINARY_COVER: &[&str] = &[
+        "metadata",
+        "context",
+        "profile",
+        "filepath",
+        "database",
+        "activ",
+        "active",
+        "archiv",
+        "archive",
+        "archival",
+        "macintosh",
+        "tagline",
+        "randomly",
+        "vaulted",
+        "curved",
+        "computer",
+        "almanac",
+        "tarmac",
+        "sumac",
+        "stomach",
+        "salty",
+        "peppery",
+        "rapid",
+        "capital",
+        "shipping",
+        "signal",
+        "opinion",
+        "passage",
+        "vintage",
+        "hostage",
+        "outside",
+        "democracy",
+        "keystone",
+        "hotkey",
+        "demo",
+        "theme",
+        "guide",
+        "include",
+    ];
+    static COVER_TARGETS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let cover_targets = COVER_TARGETS.get_or_init(|| {
+        BENIGN_COMPOUND_WORDS
+            .iter()
+            .copied()
+            .chain(ORDINARY_COVER.iter().copied())
+            .flat_map(|word| [word.to_string(), format!("{word}s"), format!("{word}es")])
+            .collect()
+    });
+    let segment_covered_inner = |seg: &[char]| -> bool {
+        if seg.len() > 48 {
+            return false;
+        }
+        cover_targets.iter().any(|target| {
+            seg.len() <= target.len() + 32 && pattern_exact(seg, target, &is_plain, &is_hard_sep)
+        })
+    };
+    let mut cover_cache: Vec<(usize, usize, bool)> = Vec::new();
+    let segment_covered = |seg: &[char],
+                           cache: &mut Vec<(usize, usize, bool)>,
+                           seg_start: usize,
+                           tail_end: usize|
+     -> bool {
+        if let Some((_, _, verdict)) = cache
+            .iter()
+            .find(|(a, b, _)| *a == seg_start && *b == tail_end)
+        {
+            return *verdict;
+        }
+        let verdict = segment_covered_inner(seg);
+        cache.push((seg_start, tail_end, verdict));
+        verdict
+    };
+    for (interval_lo, interval_hi) in candidate_intervals {
+        for start in interval_lo..=interval_hi {
+            let first = chars[start];
+            if first.is_whitespace()
+                || matches!(
+                    first,
+                    '.' | '_'
+                        | '-'
+                        | '/'
+                        | ':'
+                        | '='
+                        | ';'
+                        | ','
+                        | '\\'
+                        | '('
+                        | ')'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | '<'
+                        | '>'
+                        | '"'
+                        | '\''
+                        | '`'
+                )
+            {
+                continue;
+            }
+            // Segment bounds around the attempt.
+            let seg_start = (0..start)
+                .rev()
+                .find(|&i| is_hard_sep(chars[i]))
+                .map_or(0, |i| i + 1);
+            let prefix_len = start - seg_start;
+            // Heads whose first letter this character
+            // can read as; a wildcard substitution can
+            // start any head.
+            let relevant: std::borrow::Cow<'_, [(&str, u8, [u32; 26], [u32; 10])]> =
+                if first.is_ascii_lowercase() {
+                    std::borrow::Cow::Borrowed(&heads_by_first[(first as u8 - b'a') as usize])
+                } else if first.is_ascii_digit() {
+                    let mut owned = Vec::new();
+                    if let Some(readings) = leet_readings(first) {
+                        for r in readings {
+                            owned.extend_from_slice(&heads_by_first[(*r as u8 - b'a') as usize]);
+                        }
+                    }
+                    std::borrow::Cow::Owned(owned)
+                } else {
+                    // A wildcard symbol may start a
+                    // head it does not read as
+                    // (`#asswordx`), but not a short
+                    // head: `@example` is not the pair
+                    // head `de` spelled with a symbol,
+                    // and counting it redacted the
+                    // benign word after a redacted URL.
+                    // Short heads still start on a
+                    // listed reading (`\u{20b1}asswordx`
+                    // is the long-head case; a symbol
+                    // reading as the first letter is
+                    // included below), and an unknown
+                    // alphabetic character keeps every
+                    // head, like a fold neighbour.
+                    let readings = leet_readings(first);
+                    let mut owned = Vec::new();
+                    for group in heads_by_first {
+                        owned.extend(group.iter().copied().filter(|(head, ..)| {
+                            first.is_alphabetic()
+                                || head.len() >= 4
+                                || readings.is_some_and(|r| {
+                                    r.iter().any(|letter| head.as_bytes()[0] == *letter as u8)
+                                })
+                        }));
+                    }
+                    std::borrow::Cow::Owned(owned)
+                };
+            for &(head, kind, letter_masks, digit_masks) in relevant.iter() {
+                // Bitmask DP over head positions, split
+                // by whether a substitution has been
+                // used. Span bounded: head length plus
+                // a deletion allowance.
+                let hlen = head.len();
+                let span_end = (start + hlen + 32).min(n);
+                let all_positions = (1u32 << hlen) - 1;
+                // Masks by (substitution used, separator
+                // crossing): 0 no crossing, 1 crossed
+                // with fewer than two head letters on a
+                // side (`password.example` must not match
+                // pair head `de` across the dot), 2
+                // crossed as a compound (`seed.phrase`,
+                // `magic_link`, `pass-word`).
+                let mut masks = [[1u32, 0, 0], [0u32, 0, 0]];
+                let mut i = start;
+                loop {
+                    // Completion at i: head matched
+                    // chars[start..i].
+                    for (used_idx, row) in masks.iter().enumerate() {
+                        for (crossed, &mask) in row.iter().enumerate() {
+                            if crossed == 1 || mask & (1u32 << hlen) == 0 {
+                                continue;
+                            }
+                            let used_sub = used_idx == 1;
+                            let tail_end = (i..n).find(|&j| is_hard_sep(chars[j])).unwrap_or(n);
+                            let tail = &chars[i..tail_end];
+                            // A value separator behind a
+                            // plain head (`user:` in a URL
+                            // authority) is not a
+                            // substitution tail: the
+                            // separator judgements own it,
+                            // and counting it here redacted
+                            // the benign word after a
+                            // redacted URL.
+                            let sole_sub_tail = (tail.is_empty()
+                                && i < n
+                                && is_sub(chars[i])
+                                && !is_hard_sep(chars[i])
+                                && (i + 1 >= n || is_hard_sep(chars[i + 1])))
+                                || (!tail.is_empty()
+                                    && tail.iter().all(|&c| is_sub(c) && !is_plain(c)));
+                            if !used_sub && !sole_sub_tail {
+                                continue;
+                            }
+                            // Digit separator before a
+                            // different word stands
+                            // (`token2fast`, `token2keyboard`).
+                            if tail.len() >= 4
+                                && matches!(tail[0], '2' | '6' | '9')
+                                && tail[1..].iter().all(|&c| is_plain(c))
+                            {
+                                let word: String = tail[1..].iter().collect();
+                                if !VALUE_QUALIFIER_WORDS.contains(&word.as_str())
+                                    && !SEGMENT_CREDENTIAL_WORDS.contains(&word.as_str())
+                                    && !PAIR_COMPOUNDS.iter().any(|(h, t)| *h == word || *t == word)
+                                {
+                                    continue;
+                                }
+                            }
+                            // A digit-start head buried in a
+                            // longer word (`token2fast` contains
+                            // `2fa` + `st`) is the digit
+                            // separator boundary, not a head.
+                            if head.as_bytes()[0].is_ascii_digit()
+                                && prefix_len > 0
+                                && tail.len() >= 2
+                                && tail.iter().all(|&c| is_plain(c))
+                            {
+                                continue;
+                            }
+                            if segment_covered(
+                                &chars[seg_start..tail_end],
+                                &mut cover_cache,
+                                seg_start,
+                                tail_end,
+                            ) {
+                                continue;
+                            }
+                            let qualifier_tail = if kind == 1 || kind == 2 {
+                                let tail_str: String = tail.iter().collect();
+                                let next_segment: String = if i < n && is_hard_sep(chars[i]) {
+                                    chars[i + 1..]
+                                        .iter()
+                                        .take_while(|&&c| !is_hard_sep(c))
+                                        .collect()
+                                } else {
+                                    String::new()
+                                };
+                                VALUE_QUALIFIER_WORDS
+                                    .iter()
+                                    .any(|w| tail_str.starts_with(w) || next_segment == *w)
+                                    || PAIR_COMPOUNDS.iter().any(|(h, t)| {
+                                        *h == head
+                                            && (tail_str.starts_with(t) || next_segment == *t)
+                                    })
+                                    || SEGMENT_CREDENTIAL_WORDS
+                                        .iter()
+                                        .any(|w| tail_str.starts_with(w))
+                            } else {
+                                false
+                            };
+                            let tail_starts_x = tail.first() == Some(&'x');
+                            let fire = match kind {
+                                // Full head: bare, tailed, or
+                                // prefixed, once a substitution
+                                // participates.
+                                0 => true,
+                                // Pair head: needs a prefix, a
+                                // tail, or its pair tail; the
+                                // bare head stands.
+                                1 => {
+                                    prefix_len > 0
+                                        || !tail.is_empty()
+                                        || sole_sub_tail
+                                        || qualifier_tail
+                                }
+                                // Foundation: prefixed, or a
+                                // generative / qualifier tail;
+                                // bare and ordinary-suffix
+                                // forms stand.
+                                2 => {
+                                    prefix_len > 0
+                                        || sole_sub_tail
+                                        || tail_starts_x
+                                        || qualifier_tail
+                                }
+                                // Qualifier-only: prefixed.
+                                _ => prefix_len > 0,
+                            };
+                            if fire {
+                                return true;
+                            }
+                        }
+                    }
+                    if i >= span_end {
+                        break;
+                    }
+                    let c = chars[i];
+                    let mut next = [[0u32, 0, 0], [0u32, 0, 0]];
+                    for (used_idx, row) in masks.iter().enumerate() {
+                        for (crossed, &mask) in row.iter().enumerate() {
+                            if mask == 0 {
+                                continue;
+                            }
+                            // Consume c as the next head
+                            // letter.
+                            let consume_mask = if c.is_ascii_lowercase() {
+                                letter_masks[(c as u8 - b'a') as usize]
+                            } else if c.is_ascii_digit() {
+                                digit_masks[(c as u8 - b'0') as usize]
+                                    | leet_readings(c).map_or(0, |readings| {
+                                        readings.iter().fold(0u32, |acc, r| {
+                                            acc | letter_masks[(*r as u8 - b'a') as usize]
+                                        })
+                                    })
+                            } else if pattern_char_matches(c, 'a') {
+                                all_positions
+                            } else {
+                                0
+                            };
+                            let consumed =
+                                ((mask & consume_mask) << 1) & ((1u32 << (hlen + 1)) - 1);
+                            if consumed != 0 {
+                                let slot = if used_idx == 1 || is_sub(c) { 1 } else { 0 };
+                                next[slot][crossed] |= consumed;
+                            }
+                            // Delete c as a splice / joiner.
+                            if pattern_deletable(c, &is_plain, &is_hard_sep) {
+                                let next_crossed = if is_hard_sep(c) && crossed == 0 {
+                                    // Compound crossing only
+                                    // with at least two head
+                                    // letters on each side.
+                                    let good = (2..=hlen.saturating_sub(2))
+                                        .fold(0u32, |acc, j| acc | (1u32 << j));
+                                    if mask & good != 0 {
+                                        2
+                                    } else {
+                                        1
+                                    }
+                                } else {
+                                    crossed
+                                };
+                                // A mask may hold both good and
+                                // bad crossing positions; keep
+                                // the bad bucket too when the
+                                // mask has positions outside
+                                // the good range.
+                                // Deleting past a completed head
+                                // is tail, not head: the
+                                // completion was judged at its
+                                // own end (digit-separator guard
+                                // included), so it does not carry.
+                                next[1][next_crossed] |= mask & !(1u32 << hlen);
+                                if is_hard_sep(c) && crossed == 0 && next_crossed == 2 {
+                                    let good = (2..=hlen.saturating_sub(2))
+                                        .fold(0u32, |acc, j| acc | (1u32 << j));
+                                    if mask & !good != 0 {
+                                        next[1][1] |= mask & !good;
+                                        next[1][2] &= !(mask & !good);
+                                        next[1][2] |= mask & good;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if next == [[0, 0, 0], [0, 0, 0]] {
+                        break;
+                    }
+                    masks = next;
+                    i += 1;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether `c` can read as head letter `letter`:
+/// plain equality, a leet reading, or a wildcard
+/// substitution (ASCII symbol, unknown letter or
+/// punctuation) standing for that letter.
+fn pattern_char_matches(c: char, letter: char) -> bool {
+    if c.is_ascii_lowercase() {
+        return c == letter;
+    }
+    if c.is_ascii_digit() {
+        return leet_readings(c).is_some_and(|r| r.contains(&letter));
+    }
+    // Digits without a reading for this letter do
+    // not wildcard; symbols and unknown letters do.
+    // A symbol's listed reading is only its most
+    // common costume: internal `p\u{20b1}sswordx`
+    // stands for `a`, not the `p` it reads as at
+    // the head (`\u{20b1}asswordx`), exactly like an
+    // ASCII internal symbol (`p#sswordx`), so a
+    // finite per-symbol reading list cannot expire
+    // at the next position or the next sign.
+    // Value / segment separators never consume as a
+    // letter (they may only delete as joiners);
+    // the internal symbols `#` / `?` / `&` / `|`
+    // are substitution characters inside a word.
+    !c.is_ascii_digit()
+        && !c.is_whitespace()
+        && !matches!(
+            c,
+            '.' | '_'
+                | '-'
+                | '/'
+                | ':'
+                | '='
+                | ';'
+                | ','
+                | '\\'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '<'
+                | '>'
+                | '"'
+                | '\''
+                | '`'
+        )
+}
+
+/// Bitmask of head positions `c` can consume.
+fn pattern_consume_mask(c: char, head: &str) -> u32 {
+    let mut mask = 0u32;
+    for (j, letter) in head.chars().enumerate() {
+        if pattern_char_matches(c, letter) {
+            mask |= 1u32 << j;
+        }
+    }
+    mask
+}
+
+/// A character that may delete inside a compound:
+/// substitution characters and the joiner
+/// separators `-` / `_` / `.`, never a plain
+/// letter, whitespace, or a value separator.
+fn pattern_deletable(
+    c: char,
+    is_plain: &dyn Fn(char) -> bool,
+    is_hard_sep: &dyn Fn(char) -> bool,
+) -> bool {
+    if is_plain(c) || c.is_whitespace() {
+        return false;
+    }
+    if is_hard_sep(c) {
+        return matches!(c, '-' | '_' | '.');
+    }
+    true
+}
+
+/// Whether `seg` spells exactly `target` under
+/// substitution readings / deletions, consuming
+/// every character.
+fn pattern_exact(
+    seg: &[char],
+    target: &str,
+    is_plain: &dyn Fn(char) -> bool,
+    is_hard_sep: &dyn Fn(char) -> bool,
+) -> bool {
+    let tlen = target.len();
+    if tlen > 30 {
+        return false;
+    }
+    let mut mask = 1u32;
+    for &c in seg {
+        let consumed = (mask & pattern_consume_mask(c, target)) << 1;
+        let deleted = if pattern_deletable(c, is_plain, is_hard_sep) {
+            mask
+        } else {
+            0
+        };
+        mask = consumed | deleted;
+        if mask == 0 {
+            return false;
+        }
+    }
+    mask & (1u32 << tlen) != 0
+}
+
+/// A foundation head with a generative /
+/// qualifier / credential tail, bare or prefixed
+/// (`macx`, `xyzmacx`, `vaultdata`, `hashkey`):
+/// the plain-spelling twin of the pattern
+/// judgement's foundation rule, for sinks that
+/// judge a single segment. Ordinary suffixes
+/// (`randomly`, `vaulted`, `macintosh`, `salty`)
+/// do not fire.
+fn foundation_head_tailed(seg: &str) -> bool {
+    if seg.len() < 3 {
+        return false;
+    }
+    let seg_owned: String;
+    let seg: &str = if seg.bytes().any(|b| b.is_ascii_uppercase()) {
+        seg_owned = seg.to_ascii_lowercase();
+        &seg_owned
+    } else {
+        seg
+    };
+    if !seg.chars().all(|c| c.is_ascii_alphabetic()) {
+        return false;
+    }
+    FOUNDATION_HEADS.iter().any(|head| {
+        seg.match_indices(head).any(|(start, _)| {
+            let tail = &seg[start + head.len()..];
+            !tail.is_empty()
+                && (tail.starts_with('x')
+                    || VALUE_QUALIFIER_WORDS.iter().any(|w| tail.starts_with(w))
+                    || SEGMENT_CREDENTIAL_WORDS.iter().any(|w| tail.starts_with(w)))
+        })
+    })
 }
 
 /// A credential/pair/foundation head carrying any
@@ -1249,6 +2546,9 @@ fn leet_variants(s: &str) -> Vec<String> {
 /// a value/qualifier tail, or carry a short
 /// generative tail like its bare twin (`magicx`).
 fn prefixed_credential_head(seg: &str) -> bool {
+    if seg.len() < 3 {
+        return false;
+    }
     let seg_owned: String;
     let seg: &str = if seg.bytes().any(|b| b.is_ascii_uppercase()) {
         seg_owned = seg.to_ascii_lowercase();
@@ -1306,33 +2606,61 @@ fn prefixed_credential_head(seg: &str) -> bool {
         // (`xyzdatax`, `xyzlinkx`): a bare qualifier
         // ending an ordinary word (`metadata`,
         // `context`, `profile`) stands.
-        let heads = SEGMENT_CREDENTIAL_WORDS
-            .iter()
-            .copied()
-            .map(|h| (h, true))
-            .chain(PAIR_COMPOUNDS.iter().map(|(head, _)| (*head, true)))
-            .chain(
-                FOUNDATION_HEADS
-                    .iter()
-                    .copied()
-                    .filter(|h| *h != "iv")
-                    .map(|h| (h, true)),
-            )
-            .chain(
-                SLASH_SECRET_KEYS
-                    .iter()
-                    .copied()
-                    .filter(|h| h.bytes().all(|b| b.is_ascii_alphabetic()))
-                    .map(|h| (h, true)),
-            )
-            .chain(VALUE_QUALIFIER_WORDS.iter().copied().map(|h| (h, false)))
-            .chain(PAIR_COMPOUNDS.iter().map(|(_, tail)| (*tail, false)));
-        for (head, full_head) in heads.filter(|(h, _)| h.as_bytes()[0] == rest.as_bytes()[0]) {
+        // Kind: 0 full head, 1 foundation head,
+        // 2 qualifier / pair-tail only.
+        // Heads grouped by first byte once: rescanning
+        // every table at every offset made each
+        // judgement quadratic in segment length.
+        static HEADS_BY_FIRST: std::sync::OnceLock<[Vec<(&'static str, u8)>; 26]> =
+            std::sync::OnceLock::new();
+        let heads_by_first = HEADS_BY_FIRST.get_or_init(|| {
+            let mut grouped: [Vec<(&'static str, u8)>; 26] = Default::default();
+            let mut push = |head: &'static str, kind: u8| {
+                if let Some(slot) = head
+                    .as_bytes()
+                    .first()
+                    .and_then(|b| b.checked_sub(b'a'))
+                    .filter(|i| *i < 26)
+                {
+                    grouped[slot as usize].push((head, kind));
+                }
+            };
+            for h in SEGMENT_CREDENTIAL_WORDS.iter().copied() {
+                push(h, 0);
+            }
+            for (head, _) in PAIR_COMPOUNDS.iter() {
+                push(head, 0);
+            }
+            for h in FOUNDATION_HEADS.iter().copied().filter(|h| *h != "iv") {
+                push(h, 1);
+            }
+            for h in SLASH_SECRET_KEYS
+                .iter()
+                .copied()
+                .filter(|h| h.bytes().all(|b| b.is_ascii_alphabetic()))
+            {
+                push(h, 0);
+            }
+            for h in VALUE_QUALIFIER_WORDS.iter().copied() {
+                push(h, 2);
+            }
+            for (_, tail) in PAIR_COMPOUNDS.iter() {
+                push(tail, 2);
+            }
+            grouped
+        });
+        let first = rest.as_bytes()[0];
+        let heads: &[(&str, u8)] = if first.is_ascii_lowercase() {
+            &heads_by_first[(first - b'a') as usize]
+        } else {
+            &[]
+        };
+        for &(head, kind) in heads {
             let Some(tail) = rest.strip_prefix(head) else {
                 continue;
             };
             if tail.is_empty() {
-                if !full_head {
+                if kind == 2 {
                     continue;
                 }
                 // Two-letter pair head `de` needs a
@@ -1348,11 +2676,25 @@ fn prefixed_credential_head(seg: &str) -> bool {
                 }
                 continue;
             }
+            // Foundation heads take a generative /
+            // qualifier / credential tail only
+            // (`xyzmacx`, `xyzvaultdata`): an ordinary
+            // suffix (`xyzrandomly`, `xyzvaulted`,
+            // `xyzmacintosh`) stands. Full heads keep
+            // the short generative tail, and a
+            // three-letter full/foundation head takes
+            // the one-letter `x` tail (`xyzapix`,
+            // `xyzmacx`) without eating ordinary
+            // words (`rapid`, `stomach`).
             if VALUE_QUALIFIER_WORDS.iter().any(|t| tail.starts_with(t))
                 || PAIR_COMPOUNDS
                     .iter()
                     .any(|(h, t)| *h == head && tail.starts_with(t))
-                || (head.len() >= 4 && tail.len() <= 2)
+                || (kind == 1
+                    && (tail.starts_with('x')
+                        || SEGMENT_CREDENTIAL_WORDS.iter().any(|w| tail.starts_with(w))))
+                || (kind != 1 && head.len() >= 4 && tail.len() <= 2)
+                || (kind == 0 && head.len() == 3 && tail == "x")
             {
                 return true;
             }
@@ -1379,7 +2721,36 @@ fn prefixed_credential_head(seg: &str) -> bool {
 /// fusion repair and `contains_secret`, so the gates
 /// cannot wave through what display redacts.
 pub fn segment_credential_key(k: &str) -> bool {
+    // The sinks judge the same key repeatedly and
+    // the table scans are the expensive part:
+    // memoise short keys per thread, bounded, so a
+    // hostile stream of distinct keys cannot grow
+    // it without limit (same shape as the pattern
+    // judgement cache).
+    if k.len() > 512 {
+        return segment_credential_key_uncached(k);
+    }
+    thread_local! {
+        static CACHE: std::cell::RefCell<std::collections::HashMap<String, bool>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    if let Some(verdict) = CACHE.with(|cache| cache.borrow().get(k).copied()) {
+        return verdict;
+    }
+    let verdict = segment_credential_key_uncached(k);
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 4096 {
+            cache.clear();
+        }
+        cache.insert(k.to_string(), verdict);
+    });
+    verdict
+}
+
+fn segment_credential_key_uncached(k: &str) -> bool {
     segment_credential_key_inner(k)
+        || pattern_credential_key(k, false)
         || leet_variants(k)
             .iter()
             .any(|v| segment_credential_key_inner(v))
@@ -1542,7 +2913,7 @@ fn segment_credential_key_inner(k: &str) -> bool {
         if BENIGN.contains(&seg) {
             return false;
         }
-        if prefixed_credential_head(seg) {
+        if prefixed_credential_head(seg) || foundation_head_tailed(seg) {
             return true;
         }
         bases(seg).iter().any(|base| {
@@ -1675,7 +3046,33 @@ fn digit_splice_is_glue(seg: &str) -> bool {
 /// config key, not a host, and judges, literal and
 /// percent-encoded dot alike.
 pub fn separated_credential_key(k: &str) -> bool {
+    // Memoised like the segment judgement: the
+    // same key is judged by every sink, and a
+    // template preview judges thousands of lines.
+    if k.len() > 512 {
+        return separated_credential_key_uncached(k);
+    }
+    thread_local! {
+        static CACHE: std::cell::RefCell<std::collections::HashMap<String, bool>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    if let Some(verdict) = CACHE.with(|cache| cache.borrow().get(k).copied()) {
+        return verdict;
+    }
+    let verdict = separated_credential_key_uncached(k);
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 4096 {
+            cache.clear();
+        }
+        cache.insert(k.to_string(), verdict);
+    });
+    verdict
+}
+
+fn separated_credential_key_uncached(k: &str) -> bool {
     separated_credential_key_inner(k)
+        || pattern_credential_key(k, true)
         || leet_variants(k)
             .iter()
             .any(|v| separated_credential_key_inner(v))
@@ -1740,13 +3137,25 @@ fn separated_credential_key_inner(k: &str) -> bool {
         // plural trim rewrote pair head `redis` to
         // `redi`, so `app.redis.url` / `redisdata`
         // leaked while `redis_url` judged.
-        if SEGMENT_CREDENTIAL_WORDS.contains(&seg)
-            || VALUE_QUALIFIER_WORDS.contains(&seg)
-            || FOUNDATION_HEADS.contains(&seg)
-            || PAIR_COMPOUNDS
+        // Exact-unit set built once: linear table
+        // scans per segment made a hostile token of
+        // many short segments quadratic in practice.
+        static EXACT_UNITS: std::sync::OnceLock<std::collections::HashSet<&'static str>> =
+            std::sync::OnceLock::new();
+        let exact_units = EXACT_UNITS.get_or_init(|| {
+            SEGMENT_CREDENTIAL_WORDS
                 .iter()
-                .any(|(head, tail)| *head == seg || *tail == seg)
-        {
+                .copied()
+                .chain(VALUE_QUALIFIER_WORDS.iter().copied())
+                .chain(FOUNDATION_HEADS.iter().copied())
+                .chain(
+                    PAIR_COMPOUNDS
+                        .iter()
+                        .flat_map(|(head, tail)| [*head, *tail]),
+                )
+                .collect()
+        });
+        if exact_units.contains(seg) {
             return seg.to_string();
         }
         let mut cur = seg
@@ -1859,6 +3268,9 @@ fn separated_credential_key_inner(k: &str) -> bool {
             seg
         };
         if !seg.chars().all(|c| c.is_ascii_alphabetic()) {
+            return 0;
+        }
+        if seg.len() < 3 && orig.len() < 3 {
             return 0;
         }
         // A mega-label is judged by head/tail, not by
@@ -2081,6 +3493,9 @@ fn separated_credential_key_inner(k: &str) -> bool {
                         .chars()
                         .next_back()
                         .is_some_and(|c| !matches!(c, 't' | 's' | 'c' | 'm' | 'h')));
+            let foundation_only = !segment_credential_key(&left)
+                && !is_pair_head(&left)
+                && (FOUNDATION_HEADS.contains(&left.as_str()) || iv_head);
             let head = segment_credential_key(&left)
                 || is_pair_head(&left)
                 || FOUNDATION_HEADS.contains(&left.as_str())
@@ -2098,7 +3513,8 @@ fn separated_credential_key_inner(k: &str) -> bool {
                 || PAIR_COMPOUNDS
                     .iter()
                     .any(|(head, tail)| *head == left && *tail == right)
-                || (is_pair_head(&left) && segment_credential_key(&right));
+                || (is_pair_head(&left) && segment_credential_key(&right))
+                || (foundation_only && segment_credential_key(&right));
             if tail {
                 return 2;
             }
@@ -2114,11 +3530,17 @@ fn separated_credential_key_inner(k: &str) -> bool {
             // length judges, one letter included
             // (`magicx`, `loginx`, `app.magicx`), or the
             // judgement expires at an arbitrary length.
+            // A foundation-only head takes a
+            // generative `x` tail only here
+            // (`macx`, `cipherx`): ordinary suffixes
+            // (`randomly`, `vaulted`, `macintosh`,
+            // `salty`, `peppery`) stand.
             if !whole_is_unit
                 && !right.is_empty()
                 && !(left.ends_with("de") && right == "mo")
                 && right.chars().all(|c| c.is_ascii_alphabetic())
                 && !segment_credential_key(&right)
+                && (!foundation_only || right.starts_with('x'))
             {
                 return 2;
             }
@@ -2571,9 +3993,153 @@ pub fn slash_secret_key(k: &str) -> bool {
         .rfind(|s| !s.is_empty())
         .unwrap_or("");
     SLASH_SECRET_KEYS.contains(&seg)
+        || pattern_credential_key(&dec, true)
+        || foundation_head_tailed(seg)
+        || prefixed_credential_head(seg)
         || leet_variants(seg)
             .iter()
             .any(|v| SLASH_SECRET_KEYS.contains(&v.as_str()))
+}
+
+/// Compress runs in a long key for judgement:
+/// splice-category runs, digit runs, and same-char
+/// runs collapse to eight, so a flood-padded key
+/// (`log` + 100 splices + `inx`, `login` + 1,000
+/// `1`, `magic` + 500 `x`) judges on its compressed
+/// form in time linear in the key, instead of the
+/// display key window truncating the head away at
+/// intermediate flood lengths while shorter and
+/// longer floods judge.
+/// Compressed form, or `None` once it exceeds
+/// `cap` bytes: a candidate that stays long after
+/// run compression is many distinct segments, not
+/// a flood-padded head, and judging every growing
+/// prefix of it per separator is quadratic
+/// (`x:` + `a=` x8000). The repair loop's bounded
+/// window still judges the tail at each separator.
+fn compress_key_runs_capped(key: &str, cap: usize) -> Option<String> {
+    let mut out = String::with_capacity(key.len().min(512));
+    let mut run_char: Option<char> = None;
+    let mut run_len = 0usize;
+    for c in key.chars() {
+        let category = if is_splice_char(c) {
+            '\u{0}'
+        } else if c.is_ascii_digit() {
+            '\u{1}'
+        } else {
+            c
+        };
+        if run_char == Some(category) {
+            run_len += 1;
+        } else {
+            run_char = Some(category);
+            run_len = 1;
+        }
+        if run_len <= 8 {
+            out.push(c);
+            if out.len() > cap {
+                return None;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Value-separator positions in `folded` whose key
+/// is long or flood-padded and judges on its
+/// compressed form. The display repair loop judges
+/// a bounded key window per separator (a whole
+/// prefix per separator is quadratic on a hostile
+/// token); a long/flood key's head can sit outside
+/// that window (`log` + 100 splices + `inx:value`
+/// leaked while 8 and 4,000 splices judged), so
+/// each joiner segment's long/flood candidate keys
+/// are judged once here, compressed, and their
+/// separators marked for the repair loop. A flood
+/// segment with no value separator of its own
+/// (`log` + flood + `in,data:value`) marks the
+/// next segment's first value separator, matching
+/// the joiner-compound judgement.
+fn long_key_marked_seps(folded: &str) -> Vec<usize> {
+    let bytes = folded.as_bytes();
+    let mut marked: Vec<usize> = Vec::new();
+    let mut seg_start = 0usize;
+    let mut carry = false;
+    let mut i = 0usize;
+    loop {
+        let seg_end = if i >= bytes.len() {
+            bytes.len()
+        } else if matches!(bytes[i], b';' | b',' | b'|' | b'&' | b'#' | b'?') {
+            i
+        } else {
+            i += 1;
+            continue;
+        };
+        // One joiner segment [seg_start, seg_end).
+        let segment = &folded[seg_start..seg_end];
+        let mut first_value_sep: Option<usize> = None;
+        let mut judged_carry = false;
+        // Flood run tracked incrementally as the
+        // candidate grows: rescanning the whole
+        // candidate per separator is quadratic.
+        let mut flood_run = 0usize;
+        let mut flood_found = false;
+        let mut scanned = 0usize;
+        for (rel, &b) in segment.as_bytes().iter().enumerate() {
+            if !matches!(b, b':' | b'/' | b'=' | b'\\' | b'%') {
+                continue;
+            }
+            let sep_pos = seg_start + rel;
+            if first_value_sep.is_none() {
+                first_value_sep = Some(sep_pos);
+                if carry {
+                    marked.push(sep_pos);
+                    judged_carry = true;
+                }
+            }
+            let candidate = &folded[seg_start..sep_pos];
+            for c in candidate[scanned..].chars() {
+                if is_flood_char(c) {
+                    flood_run += 1;
+                    if flood_run >= 8 {
+                        flood_found = true;
+                    }
+                } else {
+                    flood_run = 0;
+                }
+            }
+            scanned = candidate.len();
+            if (candidate.len() > 160 || flood_found)
+                && compress_key_runs_capped(candidate, 320)
+                    .is_some_and(|compressed| separated_credential_key(&compressed))
+            {
+                marked.push(sep_pos);
+            }
+        }
+        if first_value_sep.is_none() {
+            for c in segment[scanned..].chars() {
+                if is_flood_char(c) {
+                    flood_run += 1;
+                    if flood_run >= 8 {
+                        flood_found = true;
+                    }
+                } else {
+                    flood_run = 0;
+                }
+            }
+            carry = (segment.len() > 160 || flood_found)
+                && compress_key_runs_capped(segment, 320)
+                    .is_some_and(|compressed| separated_credential_key(&compressed));
+        } else if judged_carry {
+            carry = false;
+        }
+        if seg_end >= bytes.len() {
+            break;
+        }
+        seg_start = seg_end + 1;
+        i = seg_end + 1;
+    }
+    marked
 }
 
 /// Redact credential-looking ExecStart arguments before display.
@@ -3590,6 +5156,7 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
             // second credential in the same token cannot
             // ride through inside the protected segment.
             let glued_pieces = {
+                let marked_seps = long_key_marked_seps(&folded);
                 let mut pieces = String::new();
                 let mut plain_start = 0usize;
                 let mut scan = 0usize;
@@ -3736,7 +5303,9 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                     let segment_key = separated_credential_key(key_seg)
                         || separated_credential_key(trimmed)
                         || joiner_compound;
-                    let key_secret = if sep_kind == b'=' {
+                    let key_secret = if marked_seps.contains(&sep_pos) {
+                        true
+                    } else if sep_kind == b'=' {
                         // Segment judgement too: a separator
                         // run before the assignment
                         // (`password2fa; =<v>`,
@@ -9496,6 +11065,161 @@ mod remy_1910_unitfiles_tests {
             "checksumx",
             "ivx",
             "pemx",
+            // Splice/fold block neighbours, currency
+            // and Latin-1 symbol leet, ASCII internal
+            // symbols, a double alternative past the
+            // variant cap, and the crypto/identity
+            // foundation vocabulary prefixed and bare
+            // with a generative tail judge like their
+            // listed twins in every sink.
+            "login\u{02c2}",
+            "log\u{02c2}inx",
+            "login\u{02d0}",
+            "login\u{02e5}",
+            "login\u{02f8}",
+            "login\u{2038}",
+            "login\u{203e}",
+            "login\u{203f}",
+            "login\u{275d}",
+            "login\u{275e}",
+            "login\u{0559}",
+            "login\u{055b}",
+            "login\u{05f4}",
+            "login\u{0483}",
+            "login\u{00b7}",
+            "login\u{00b0}",
+            "login\u{02c0}",
+            "login\u{02c5}",
+            "login\u{02cd}",
+            "login\u{02d7}",
+            "login\u{02de}",
+            "login\u{02f3}",
+            "login\u{02ff}",
+            "log\u{02d0}inx",
+            "magic\u{02c2}",
+            "secretary\u{02c2}data",
+            "\u{0180}earerx",
+            "t\u{0186}kenx",
+            "se\u{0187}retx",
+            "s\u{018e}cretx",
+            "log\u{0196}nx",
+            "\u{0198}eyx",
+            "\u{0199}eyx",
+            "\u{019a}oginx",
+            "\u{019c}agicx",
+            "t\u{019f}kenx",
+            "\u{01a4}asswordx",
+            "\u{01a7}ecretx",
+            "\u{01ac}okenx",
+            "\u{01ad}okenx",
+            "\u{01ae}okenx",
+            "logi\u{0438}x",
+            "\u{043f}asswordx",
+            "\u{043b}oginx",
+            "\u{0444}asswordx",
+            "\u{0437}ecretx",
+            "se\u{03fd}retx",
+            "log\u{03f3}nx",
+            "\u{056c}oginx",
+            "\u{057a}asswordx",
+            "\u{0181}earerx",
+            "se\u{0188}retx",
+            "\u{0192}idox",
+            "\u{00b5}agicx",
+            "p\u{00b6}sswordx",
+            "\u{00b6}asswordx",
+            "\u{20bf}earerx",
+            "\u{20b1}asswordx",
+            "p\u{20b1}sswordx",
+            "t\u{00b0}kenx",
+            "t\u{00a4}kenx",
+            "log\u{00b9}nx",
+            "log\u{00b2}nx",
+            "log\u{00b3}nx",
+            "\u{20a0}ipherx",
+            "\u{20a3}idox",
+            "\u{20a5}agicx",
+            "\u{20a6}oncex",
+            "\u{20aa}ecretx",
+            "\u{20ad}eyx",
+            "\u{20ae}okenx",
+            "\u{20b3}uthx",
+            "\u{20b4}macx",
+            "\u{20be}oginx",
+            "p#sswordx",
+            "p%sswordx",
+            "p&sswordx",
+            "p*sswordx",
+            "s?cretx",
+            "log~nx",
+            "t~kenx",
+            "log^nx",
+            "s&cretx",
+            "p~sswordx",
+            "t#kenx",
+            "log#nx",
+            "s*cretx",
+            "\u{00a6}o6inx",
+            "\u{00a6}o6inx11111",
+            "\u{00a6}o6inx1111111",
+            "xyzmacx",
+            "xyzjwkx",
+            "xyzjwksx",
+            "xyzthumbprintx",
+            "xyzvaultx",
+            "xyzbcryptx",
+            "xyzscryptx",
+            "xyzargonx",
+            "xyzpgpx",
+            "xyzgpgx",
+            "xyzsha256x",
+            "xyzmd5x",
+            "xyzaesx",
+            "xyzrsax",
+            "xyzx509x",
+            "xyzpkcsx",
+            "xyzchachax",
+            "xyzpoly1305x",
+            "xyzecdsax",
+            "xyzcmacx",
+            "xyzkeccakx",
+            "xyzprfx",
+            "xyzgcmx",
+            "xyzecdhx",
+            "xyzdsax",
+            "xyzcrcx",
+            "xyzblake3x",
+            "xyzrandomx",
+            "xyzpepperx",
+            "xyzkerberosx",
+            "xyzoidcx",
+            "xyzssox",
+            "xyzspnegox",
+            "macx",
+            "jwkx",
+            "vaultx",
+            "xyzhkdfx",
+            "xyzpbkdf2x",
+            "xyzed25519x",
+            "xyzx25519x",
+            "xyzsamlx",
+            "xyzhotpx",
+            "xyzjwex",
+            "xyzjwsx",
+            "xyzkeychainx",
+            "xyzwalletx",
+            "xyzhsmx",
+            "thumbprintx",
+            "bcryptx",
+            "sha256x",
+            "oidcx",
+            "ssox",
+            "kerberosx",
+            "xyzmac",
+            "xyzvault",
+            "macdata",
+            "vaultdata",
+            "hashkey",
         ] {
             display_keys.push(key.to_string());
         }
@@ -9512,6 +11236,53 @@ mod remy_1910_unitfiles_tests {
             ] {
                 let out = redact_exec(&exec);
                 assert!(!out.contains("hunter2secret"), "{exec} -> {out}");
+            }
+        }
+        // The same neighbour keys judge in the
+        // separated / segment judgements and in the
+        // capped display form, not only colon /
+        // assignment / slash.
+        for key in [
+            "login\u{02c2}",
+            "p#sswordx",
+            "\u{20bf}earerx",
+            "\u{00a6}o6inx11111",
+            "xyzmacx",
+            "macx",
+            "xyzsha256x",
+        ] {
+            assert!(separated_credential_key(key), "separated {key:?}");
+            assert!(segment_credential_key(key), "segment {key:?}");
+            let exec = format!("/bin/app {key}:hunter2secret");
+            let capped = redact_exec_capped(&exec, 512);
+            assert!(
+                !capped.contains("hunter2secret"),
+                "capped {exec} -> {capped}"
+            );
+        }
+        // Ordinary neighbours of the foundation
+        // vocabulary stand in every display form.
+        for word in [
+            "macintosh",
+            "tagline",
+            "randomly",
+            "vaulted",
+            "curved",
+            "computer",
+            "almanac",
+            "stomach",
+            "salty",
+            "peppery",
+        ] {
+            assert!(!separated_credential_key(word), "separated benign {word}");
+            assert!(!segment_credential_key(word), "segment benign {word}");
+            for exec in [
+                format!("/bin/app {word}:banana"),
+                format!("/bin/app {word}=banana"),
+                format!("/bin/app {word}/banana"),
+            ] {
+                let out = redact_exec(&exec);
+                assert!(out.contains("banana"), "{exec} -> {out}");
             }
         }
         // Padded benign words and benign hosts stand.
@@ -9572,6 +11343,45 @@ mod remy_1910_unitfiles_tests {
         assert!(
             started.elapsed() < std::time::Duration::from_secs(2),
             "splice flood fold must stay linear: {:?}",
+            started.elapsed()
+        );
+        // Intermediate and gap-character splice
+        // floods, and ambiguous-leet substitution
+        // floods, fail closed at every length in
+        // colon / slash / capped forms, in time
+        // linear in the flood length: variant
+        // materialisation made `login` + 1,000 `1`
+        // cost seconds and + 4,000 cost ~a minute.
+        let started = std::time::Instant::now();
+        for key in [
+            format!("log{}inx", "\u{02bc}".repeat(100)),
+            format!("log{}inx", "\u{02c2}".repeat(100)),
+            format!("log{}inx", "\u{02bc}".repeat(7)),
+            format!("log{}inx", "\u{02bc}".repeat(8)),
+            format!("login{}", "1".repeat(1000)),
+            format!("login{}", "1".repeat(4000)),
+            format!("login{}", "|".repeat(1000)),
+            format!("login{}", "\u{00a6}".repeat(1000)),
+            format!("login{}", "2".repeat(1000)),
+            format!("login{}", "6".repeat(1000)),
+            format!("login{}", "9".repeat(1000)),
+            format!("{}loginx", "1".repeat(1000)),
+        ] {
+            for exec in [
+                format!("/bin/app {key}:hunter2secret"),
+                format!("/bin/app {key}/hunter2secret"),
+                format!("/bin/app {key}=hunter2secret"),
+            ] {
+                let out = redact_exec(&exec);
+                assert!(!out.contains("hunter2secret"), "flood display leaked");
+                let capped = redact_exec_capped(&exec, 512);
+                assert!(!capped.contains("hunter2secret"), "flood capped leaked");
+            }
+            assert!(separated_credential_key(&key), "flood separated");
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "substitution flood must stay linear: {:?}",
             started.elapsed()
         );
         // A flood inside a benign word alone is not a
