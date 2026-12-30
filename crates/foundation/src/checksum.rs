@@ -293,13 +293,36 @@ pub fn put_u32(buf: &mut Vec<u8>, v: u32) {
     buf.extend_from_slice(&v.to_le_bytes());
 }
 
+/// Read one unsigned LEB128 `u32` at `*at`, advancing `at`
+/// past it, matching the identical shell
+/// host_next/host_next2/host_next3 copies this replaces.
+/// `None` on truncation, an overlong encoding, or a value
+/// past `u32::MAX`.
+pub fn leb_u32(buf: &[u8], at: &mut usize) -> Option<u32> {
+    let mut result: u64 = 0;
+    let mut shift = 0;
+    loop {
+        let byte = *buf.get(*at)?;
+        *at += 1;
+        result |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            break;
+        }
+        shift += 7;
+        if shift > 28 {
+            return None;
+        }
+    }
+    u32::try_from(result).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         adler32, adler32_chunked, be_u16, be_u32, below_max1, below_with, compensated_add,
         compensated_add_finite, constant_time_eq, crc32, decompose_f64, der_len, der_wrap,
-        exp_neg_parts, le_u32, le_u64, lit_code, norm360, png_chunk, put_u32, union_find, unit_f64,
-        xorshift64_below, xorshift64_next, xorshift64star_next,
+        exp_neg_parts, le_u32, le_u64, leb_u32, lit_code, norm360, png_chunk, put_u32, union_find,
+        unit_f64, xorshift64_below, xorshift64_next, xorshift64star_next,
     };
 
     #[test]
@@ -607,5 +630,30 @@ mod tests {
             buf,
             vec![0xaa, 0, 0, 0, 0, 0x04, 0x03, 0x02, 0x01, 0xff, 0xff, 0xff, 0xff]
         );
+    }
+
+    #[test]
+    fn leb_u32_pins_shell_copies() {
+        let mut at = 0;
+        assert_eq!(leb_u32(&[0x00], &mut at), Some(0));
+        assert_eq!(at, 1);
+        // Multi-byte value advances past exactly its encoding.
+        let mut at = 1;
+        assert_eq!(leb_u32(&[0xaa, 0xac, 0x02, 0xbb], &mut at), Some(300));
+        assert_eq!(at, 3);
+        // Widest in-range encoding is u32::MAX.
+        let mut at = 0;
+        assert_eq!(
+            leb_u32(&[0xff, 0xff, 0xff, 0xff, 0x0f], &mut at),
+            Some(u32::MAX)
+        );
+        assert_eq!(at, 5);
+        // Past u32::MAX, truncated, overlong, and empty are None.
+        assert_eq!(leb_u32(&[0xff, 0xff, 0xff, 0xff, 0x1f], &mut 0), None);
+        assert_eq!(leb_u32(&[0x80], &mut 0), None);
+        assert_eq!(leb_u32(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x00], &mut 0), None);
+        let mut at = 0;
+        assert_eq!(leb_u32(&[], &mut at), None);
+        assert_eq!(at, 0);
     }
 }
