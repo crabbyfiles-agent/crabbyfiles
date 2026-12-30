@@ -784,6 +784,22 @@ pub fn param_or(params: &[Option<u32>], index: usize, default: u32) -> u32 {
     params.get(index).copied().flatten().unwrap_or(default)
 }
 
+/// Trimmed `id` when 1..=128 bytes with no control characters.
+pub fn clean_id(id: &str) -> Option<String> {
+    let id = id.trim();
+    let ok = (1..=128).contains(&id.len()) && !id.chars().any(|c| c.is_control());
+    ok.then(|| id.to_string())
+}
+
+/// Trimmed `label` when non-empty, at most `max` chars, with no
+/// control characters.
+pub fn clean_label(label: &str, max: usize) -> Option<String> {
+    let label = label.trim();
+    let ok =
+        !label.is_empty() && label.chars().count() <= max && !label.chars().any(|c| c.is_control());
+    ok.then(|| label.to_string())
+}
+
 /// Clamp finite `v` into `[lo, hi]`; non-finite values yield `fallback`.
 pub fn finite_clamp(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
     if v.is_finite() {
@@ -914,16 +930,16 @@ mod tests {
         all_finite, argb_channels, argv_strings, bool_str, bounded_field, bounded_join,
         canonical_i32_option, canonical_i64_option, canonical_u32_option,
         canonical_u64_len20_option, canonical_u64_option, canonical_usize_option, clamp_boundary,
-        clean_line, escape_colon_equals_field, escape_field, escape_field_replace_chain,
-        escape_percent_field, escape_pipe_comma_field, escape_pipe_field, find_bytes, finite_clamp,
-        finite_in, finite_or_none, fold_line, hex_encode, hex_val, is_format_char, is_sha256_hex,
-        is_word_char, json_quote, last_line_or_no_output, money, nonnegative, on_off, one_of_field,
-        pad_align, param_or, parse_bool, parse_canonical_u64_field,
-        parse_trimmed_canonical_i64_field, parse_trimmed_canonical_u64_field, parse_u64_field,
-        plain_uint, positive, reject_duplicate, skip_ws, truncate_bytes, truncate_bytes_string,
-        unescape_field, unhex, url_encode, utf8_len, valid_object_path, valid_record_text,
-        valid_record_text_short, valid_store_text, valid_store_text_short, wide, write_json_string,
-        yes_no_field,
+        clean_id, clean_label, clean_line, escape_colon_equals_field, escape_field,
+        escape_field_replace_chain, escape_percent_field, escape_pipe_comma_field,
+        escape_pipe_field, find_bytes, finite_clamp, finite_in, finite_or_none, fold_line,
+        hex_encode, hex_val, is_format_char, is_sha256_hex, is_word_char, json_quote,
+        last_line_or_no_output, money, nonnegative, on_off, one_of_field, pad_align, param_or,
+        parse_bool, parse_canonical_u64_field, parse_trimmed_canonical_i64_field,
+        parse_trimmed_canonical_u64_field, parse_u64_field, plain_uint, positive, reject_duplicate,
+        skip_ws, truncate_bytes, truncate_bytes_string, unescape_field, unhex, url_encode,
+        utf8_len, valid_object_path, valid_record_text, valid_record_text_short, valid_store_text,
+        valid_store_text_short, wide, write_json_string, yes_no_field,
     };
 
     #[test]
@@ -1666,5 +1682,21 @@ mod tests {
         assert_eq!(param_or(&params, 2, 9), 0);
         assert_eq!(param_or(&params, 3, 9), 9);
         assert_eq!(param_or(&[], 0, 9), 9);
+    }
+
+    #[test]
+    fn clean_id_and_label_trim_and_reject_controls() {
+        assert_eq!(clean_id("  app.one  ").as_deref(), Some("app.one"));
+        assert_eq!(clean_id(""), None);
+        assert_eq!(clean_id("   "), None);
+        assert_eq!(clean_id(&"x".repeat(128)).map(|s| s.len()), Some(128));
+        assert_eq!(clean_id(&"x".repeat(129)), None);
+        assert_eq!(clean_id("a\tb"), None);
+        assert_eq!(clean_label("  Files  ", 10).as_deref(), Some("Files"));
+        assert_eq!(clean_label("", 10), None);
+        assert_eq!(clean_label("   ", 10), None);
+        assert_eq!(clean_label("éé", 2).as_deref(), Some("éé"));
+        assert_eq!(clean_label("ééé", 2), None);
+        assert_eq!(clean_label("a\nb", 10), None);
     }
 }
