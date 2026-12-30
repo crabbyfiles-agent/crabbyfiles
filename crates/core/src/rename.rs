@@ -29,6 +29,23 @@ use crate::ops::{rename_path, OpError, OpResult};
 /// silently becoming usable after a later stage shrinks it.
 const MAX_EXPANDED_NAME_BYTES: usize = 4096;
 
+/// Per-row budget on pattern bytes the expander will scan, with
+/// slack over the output cap. The output cap alone does not bound
+/// scan work: placeholders that expand empty (`{ext}` on a
+/// no-extension file, `{parent}` on a relative path) never fill
+/// the output and never overflow, so `"{ext}"` repeated millions
+/// of times would be iterated whole for every row, and a
+/// multi-megabyte `{n:000...}` digit arg would be searched and
+/// parsed whole. A pattern longer than this budget can only
+/// produce a non-overflowed result by spending the excess on
+/// empty expansions or leading-zero digits, so scanning stops
+/// at the budget and the excess is recorded as overflow: the
+/// planned name stays invalid (padded back over 255 bytes by
+/// [`new_name_for`]) instead of silently truncating to whatever
+/// the scanned prefix produced. Ordinary patterns, including
+/// empty expansions at normal lengths, are unaffected.
+const MAX_PATTERN_SCAN_BYTES: usize = MAX_EXPANDED_NAME_BYTES * 4;
+
 /// Append `s` up to the cap; returns true when any of `s` was cut.
 fn push_capped(out: &mut String, s: &str) -> bool {
     if out.len() >= MAX_EXPANDED_NAME_BYTES {
@@ -96,7 +113,24 @@ fn expand_pattern(
     n: u64,
 ) -> (String, bool) {
     let mut out = String::new();
-    let mut overflow = false;
+    // Bound total scan work per row, not just output: only the
+    // first MAX_PATTERN_SCAN_BYTES of the pattern are ever
+    // scanned. Empty-expansion placeholders (`{ext}` with no
+    // extension, `{parent}` with no parent) and a huge
+    // `{n:000...}` digit arg otherwise keep the scanner busy
+    // for the whole pattern on every row without ever filling
+    // the output cap. A pattern past the budget records
+    // overflow up front, so the result stays invalid rather
+    // than silently truncating to the scanned prefix.
+    let (pattern, mut overflow) = if pattern.len() > MAX_PATTERN_SCAN_BYTES {
+        let mut end = MAX_PATTERN_SCAN_BYTES;
+        while end > 0 && !pattern.is_char_boundary(end) {
+            end -= 1;
+        }
+        (&pattern[..end], true)
+    } else {
+        (pattern, false)
+    };
     // Slice scanner, no token allocation: a placeholder token is
     // borrowed from the pattern, never retained whole, and the
     // search for its closing brace (or for the next brace after
@@ -123,8 +157,9 @@ fn expand_pattern(
             // Window the closing-brace search: no `}` within the
             // room left means the token alone overflows the cap
             // (known keys are <= 8 chars; the one exception, an
-            // `{n:...}` with a huge digit arg, still gets a full
-            // search so its width semantics are preserved).
+            // `{n:...}` digit arg, still gets a search of the
+            // whole scanned slice so its width semantics are
+            // preserved within the scan budget).
             let room = MAX_EXPANDED_NAME_BYTES - out.len();
             // At least 16 so a known key (<= 8 chars) closing
             // just past a full output is still recognized: an
@@ -1573,6 +1608,90 @@ mod chief1511_tests {
             new_name_for(&path, &spec, 7),
             format!("{{{stem}}} {{bogus}} 007 }} {{")
         );
+    }
+
+    #[test]
+    fn remy_2613_empty_expansion_scan_budgeted() {
+        // Placeholders that expand empty never fill the output
+        // cap, so scan work itself is budgeted per row: a pattern
+        // past MAX_PATTERN_SCAN_BYTES records overflow and the
+        // planned name stays invalid instead of silently
+        // truncating to the scanned prefix (or to a usable
+        // suffix after millions of empty placeholders).
+        let no_ext = PathBuf::from("/tmp/stem");
+        let relative = PathBuf::from("stem");
+        let start = std::time::Instant::now();
+        for (path, pattern) in [
+            (&no_ext, "{ext}".repeat(2_000_000)),
+            (&relative, format!("{}ok", "{parent}".repeat(2_000_000))),
+            (&relative, "{ext}{parent}".repeat(1_000_000)),
+            // Multi-megabyte {n:...} digit arg: searched/parsed
+            // only within the scan budget, not whole per row.
+            (&no_ext, format!("{{n:{}3}}", "0".repeat(5_000_000))),
+        ] {
+            let spec = RenameSpec {
+                pattern,
+                ..Default::default()
+            };
+            for _ in 0..20 {
+                let name = new_name_for(path, &spec, 1);
+                assert!(
+                    validate_new_name(&name).is_err(),
+                    "over-budget pattern became usable: {name:?}"
+                );
+                assert!(name.len() > 255, "{} bytes", name.len());
+                assert!(name.len() <= MAX_EXPANDED_NAME_BYTES);
+            }
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "bounded scan expected, took {:?}",
+            start.elapsed()
+        );
+        // Deleting the retained prefix afterwards does not
+        // resurrect an over-budget pattern as usable.
+        let spec = RenameSpec {
+            pattern: format!("{}ok", "{ext}".repeat(100_000)),
+            find: "ok".into(),
+            replace: String::new(),
+            ..Default::default()
+        };
+        assert!(validate_new_name(&new_name_for(&no_ext, &spec, 1)).is_err());
+        // Ordinary empty expansions at normal lengths, and many
+        // of them within the budget, stay usable and unchanged.
+        for (path, pattern, expected) in [
+            (&no_ext, "{ext}report".to_string(), "report"),
+            (&relative, "{parent}report".to_string(), "report"),
+            (
+                &no_ext,
+                format!("{}report", "{ext}".repeat(1_000)),
+                "report",
+            ),
+            // Exactly at the scan budget: no overflow recorded.
+            (&no_ext, format!("{}okay", "{ext}".repeat(3_276)), "okay"),
+            // A long-but-in-budget {n:...} leading-zero arg keeps
+            // its width semantics.
+            (&no_ext, format!("{{n:{}3}}", "0".repeat(1_000)), "007"),
+        ] {
+            assert!(pattern.len() <= MAX_PATTERN_SCAN_BYTES);
+            let spec = RenameSpec {
+                pattern,
+                ..Default::default()
+            };
+            let name = new_name_for(path, &spec, 7);
+            assert_eq!(name, expected);
+            assert!(validate_new_name(&name).is_ok(), "{name:?}");
+        }
+        // One byte past the budget is overflow, even though the
+        // scanned prefix alone would be a usable name.
+        let spec = RenameSpec {
+            pattern: format!("{}okay!", "{ext}".repeat(3_276)),
+            ..Default::default()
+        };
+        assert_eq!(spec.pattern.len(), MAX_PATTERN_SCAN_BYTES + 1);
+        let name = new_name_for(&no_ext, &spec, 1);
+        assert!(validate_new_name(&name).is_err(), "{name:?}");
+        assert!(name.len() > 255, "{} bytes", name.len());
     }
 
     #[test]
