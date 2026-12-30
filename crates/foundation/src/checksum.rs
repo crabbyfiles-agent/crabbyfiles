@@ -327,13 +327,25 @@ pub fn leb_u32(buf: &[u8], at: &mut usize) -> Option<u32> {
     u32::try_from(result).ok()
 }
 
+/// FNV-1a 64-bit, matching the identical image-viewer tools
+/// and paint project copies this replaces. Integrity and
+/// grouping aid only, not cryptographic.
+pub fn fnv1a64(data: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &b in data {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         adler32, adler32_chunked, be_u16, be_u32, below_max1, below_with, compensated_add,
         compensated_add_finite, constant_time_eq, crc32, decompose_f64, der_len, der_wrap,
-        exp_neg_parts, le_u32, le_u64, leb_u32, lit_code, norm360, png_chunk, put_string, put_u32,
-        union_find, unit_f64, xorshift64_below, xorshift64_next, xorshift64star_next,
+        exp_neg_parts, fnv1a64, le_u32, le_u64, leb_u32, lit_code, norm360, png_chunk, put_string,
+        put_u32, union_find, unit_f64, xorshift64_below, xorshift64_next, xorshift64star_next,
     };
 
     #[test]
@@ -682,5 +694,14 @@ mod tests {
         let mut at = 0;
         assert_eq!(leb_u32(&[], &mut at), None);
         assert_eq!(at, 0);
+    }
+
+    #[test]
+    fn fnv1a64_pins_image_and_paint_copies() {
+        // Empty input is the offset basis.
+        assert_eq!(fnv1a64(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a64(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(fnv1a64(b"foobar"), 0x8594_4171_f739_67e8);
+        assert_eq!(fnv1a64(&[0]), 0xaf63_bd4c_8601_b7df);
     }
 }
