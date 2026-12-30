@@ -607,7 +607,12 @@ pub fn reset_plan(dir: &Path, module: &str) -> Result<(PanelKind, String), Strin
     let kind = all_panel_kinds()
         .into_iter()
         .find(|k| k.module() == module)
-        .ok_or_else(|| format!("reset refused: unknown state module {module:?}"))?;
+        .ok_or_else(|| {
+            format!(
+                "reset refused: unknown state module {module:?}",
+                module = crate::core::bounded_echo(module)
+            )
+        })?;
     let current = read_scoped_file(&dir.join(format!("{module}.txt")))
         .unwrap_or(None)
         .unwrap_or_default();
@@ -1000,7 +1005,12 @@ fn parse_bundle(bundle: &str) -> Result<Vec<(PanelKind, String)>, String> {
             let kind = layout_kinds()
                 .into_iter()
                 .find(|k| k.module() == module)
-                .ok_or_else(|| format!("layout bundle refused: unknown module {module:?}"))?;
+                .ok_or_else(|| {
+                    format!(
+                        "layout bundle refused: unknown module {module:?}",
+                        module = crate::core::bounded_echo(module)
+                    )
+                })?;
             let bytes: usize = parts
                 .next()
                 .and_then(|p| p.strip_prefix("bytes="))
@@ -1435,16 +1445,20 @@ pub fn verify_extension(ext_dir: &Path) -> Result<ExtensionVerify, String> {
         if line.is_empty() {
             continue;
         }
-        let (key, value) = line
-            .split_once('=')
-            .ok_or_else(|| format!("extension verify refused: malformed manifest line {line:?}"))?;
+        let (key, value) = line.split_once('=').ok_or_else(|| {
+            format!(
+                "extension verify refused: malformed manifest line {line:?}",
+                line = crate::core::bounded_echo(line)
+            )
+        })?;
         let (key, value) = (key.trim(), value.trim());
         // Duplicate keys flip identity/capabilities
         // last-wins (id=ext-demo ... id=other): refuse the
         // manifest outright instead of guessing which wins.
         if seen_keys.iter().any(|seen| seen == key) {
             return Err(format!(
-                "extension verify refused: duplicate manifest key {key:?}"
+                "extension verify refused: duplicate manifest key {key:?}",
+                key = crate::core::bounded_echo(key)
             ));
         }
         seen_keys.push(key.to_string());
@@ -1473,7 +1487,8 @@ pub fn verify_extension(ext_dir: &Path) -> Result<ExtensionVerify, String> {
             "signature" => signature = Some(value.to_string()),
             other => {
                 return Err(format!(
-                    "extension verify refused: unknown manifest key {other:?}"
+                    "extension verify refused: unknown manifest key {other:?}",
+                    other = crate::core::bounded_echo(other)
                 ))
             }
         }
@@ -1500,7 +1515,8 @@ pub fn verify_extension(ext_dir: &Path) -> Result<ExtensionVerify, String> {
         }
         if !EXTENSION_CAPABILITIES.contains(&cap.as_str()) {
             return Err(format!(
-                "extension verify refused: unknown capability {cap:?}"
+                "extension verify refused: unknown capability {cap:?}",
+                cap = crate::core::bounded_echo(cap)
             ));
         }
     }
@@ -1519,7 +1535,8 @@ pub fn verify_extension(ext_dir: &Path) -> Result<ExtensionVerify, String> {
     for (name, declared) in &files {
         if name.contains('/') || name.contains('\\') || name == ".." || name.is_empty() {
             return Err(format!(
-                "extension verify refused: declared file {name:?} escapes the extension dir"
+                "extension verify refused: declared file {name:?} escapes the extension dir",
+                name = crate::core::bounded_echo(name)
             ));
         }
         match read_scoped_file(&ext_dir.join(name)) {
@@ -1605,7 +1622,7 @@ pub fn record_grant(
     }
     if capability == "credentials" || !verify.capabilities.iter().any(|c| c == capability) {
         return Err(format!(
-            "grant refused: capability {capability:?} was not declared by the manifest (credentials are never grantable)"
+            "grant refused: capability {capability:?} was not declared by the manifest (credentials are never grantable)", capability = crate::core::bounded_echo(capability)
         ));
     }
     let decision = if grant { "grant" } else { "revoke" };
@@ -1668,8 +1685,8 @@ pub fn grant_token(verify: &ExtensionVerify, capability: &str, grant: bool) -> S
 }
 
 pub fn ledger_rows(state_dir: &Path) -> Vec<String> {
-    let text =
-        crate::read_text_capped(&state_dir.join(GRANT_LEDGER_FILE), 1024 * 1024).unwrap_or_default();
+    let text = crate::read_text_capped(&state_dir.join(GRANT_LEDGER_FILE), 1024 * 1024)
+        .unwrap_or_default();
     let entries: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     let grants = entries.iter().filter(|l| l.contains("|grant|")).count();
     let revokes = entries.iter().filter(|l| l.contains("|revoke|")).count();
@@ -2078,8 +2095,8 @@ pub fn session_power_rows(env: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
             Ok(entries) => {
                 let (mut battery, mut mains, mut ups, mut other) = (0, 0, 0, 0);
                 for entry in entries.filter_map(|e| e.ok()) {
-                    let kind =
-                        crate::read_text_capped(&entry.path().join("type"), 4 * 1024).unwrap_or_default();
+                    let kind = crate::read_text_capped(&entry.path().join("type"), 4 * 1024)
+                        .unwrap_or_default();
                     match kind.trim() {
                         "Battery" => battery += 1,
                         "Mains" => mains += 1,
@@ -3096,8 +3113,8 @@ pub fn sandbox_decision(
 }
 
 fn granted_capabilities(state_dir: &Path, ext_id: &str, verify_hash: &str) -> Vec<String> {
-    let text =
-        crate::read_text_capped(&state_dir.join(GRANT_LEDGER_FILE), 1024 * 1024).unwrap_or_default();
+    let text = crate::read_text_capped(&state_dir.join(GRANT_LEDGER_FILE), 1024 * 1024)
+        .unwrap_or_default();
     let mut granted: Vec<String> = Vec::new();
     for line in text.lines() {
         let parts: Vec<&str> = line.split('|').collect();
@@ -3276,7 +3293,7 @@ pub fn agent_assess(op: &str) -> Result<Vec<String>, String> {
             "assess:guest wipe is host-confirmed only inside the scoped guest dir; agents cannot wipe guest state, switch users or handle credentials".into(),
         ]),
         other => Err(format!(
-            "hostexec assess refused: {other:?} is not an assess op (repair-plan|probe-plan|layout-plan|perf-plan|extension-plan|guest-plan|session-plan|cups-plan|indexer-plan|ime-plan|compositor-plan|kiosk-plan|sandbox-plan); execution verbs do not exist for agents"
+            "hostexec assess refused: {other:?} is not an assess op (repair-plan|probe-plan|layout-plan|perf-plan|extension-plan|guest-plan|session-plan|cups-plan|indexer-plan|ime-plan|compositor-plan|kiosk-plan|sandbox-plan); execution verbs do not exist for agents", other = crate::core::bounded_echo(other)
         )),
     }
 }
@@ -3375,9 +3392,7 @@ mod tests {
         assert_eq!(read_scoped_file(&dir).unwrap_err(), "not-a-regular-file");
         let bad = dir.join("bad.txt");
         std::fs::write(&bad, [0xff, 0xfe]).unwrap();
-        assert!(read_scoped_file(&bad)
-            .unwrap_err()
-            .contains("valid UTF-8"));
+        assert!(read_scoped_file(&bad).unwrap_err().contains("valid UTF-8"));
         #[cfg(unix)]
         {
             let link = dir.join("link.txt");
@@ -3393,10 +3408,7 @@ mod tests {
                 .map(|s| s.success())
                 .unwrap_or(false);
             if made {
-                assert_eq!(
-                    read_scoped_file(&fifo).unwrap_err(),
-                    "not-a-regular-file"
-                );
+                assert_eq!(read_scoped_file(&fifo).unwrap_err(), "not-a-regular-file");
                 assert!(read_journal(&fifo).is_none());
             }
         }

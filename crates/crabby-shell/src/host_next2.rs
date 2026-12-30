@@ -367,9 +367,12 @@ pub fn dbus_validate_match_rule(rule: &str) -> Result<MatchRule, String> {
     let mut parsed = MatchRule::default();
     let mut seen_type = false;
     for part in rule.split(',') {
-        let (key, raw) = part
-            .split_once('=')
-            .ok_or_else(|| format!("match rule refused: malformed component {part:?}"))?;
+        let (key, raw) = part.split_once('=').ok_or_else(|| {
+            format!(
+                "match rule refused: malformed component {part:?}",
+                part = crate::core::bounded_echo(part)
+            )
+        })?;
         let value = raw
             .strip_prefix('\'')
             .and_then(|v| v.strip_suffix('\''))
@@ -402,7 +405,7 @@ pub fn dbus_validate_match_rule(rule: &str) -> Result<MatchRule, String> {
             }
             other => {
                 return Err(format!(
-                    "match rule refused: key {other:?} is not allowed (no eavesdrop/arg/namespace rules)"
+                    "match rule refused: key {other:?} is not allowed (no eavesdrop/arg/namespace rules)", other = crate::core::bounded_echo(other)
                 ));
             }
         }
@@ -2185,12 +2188,14 @@ pub fn atspi_action_plan(actions: &[&str], requested: &str) -> Result<Vec<String
     if !actions.contains(&requested) {
         return Err(format!(
             "atspi action refused: {requested:?} is not an action of this node ({} available)",
-            actions.len()
+            actions.len(),
+            requested = crate::core::bounded_echo(requested)
         ));
     }
     Ok(vec![
         format!(
-            "plan:action {requested:?} would be invoked via org.a11y.atspi.Action.DoAction on the host"
+            "plan:action {requested:?} would be invoked via org.a11y.atspi.Action.DoAction on the host",
+            requested = crate::core::bounded_echo(requested)
         ),
         "plan:execution is host/screen-reader owned; this leg never performs actions or injects input".to_string(),
     ])

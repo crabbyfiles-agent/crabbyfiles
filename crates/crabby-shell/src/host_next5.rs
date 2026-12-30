@@ -135,7 +135,10 @@ pub fn query_parse(raw: &str) -> Result<QueryKind, String> {
     }
     if let Some((field, value)) = raw.split_once(':') {
         if !QUERY_FIELDS.contains(&field) {
-            return Err(format!("query refused: field {field:?} not allowlisted"));
+            return Err(format!(
+                "query refused: field {field:?} not allowlisted",
+                field = crate::core::bounded_echo(field)
+            ));
         }
         let value = value.to_lowercase();
         if value.is_empty() || value.len() > 32 || !value.chars().all(|c| c.is_ascii_alphanumeric())
@@ -924,7 +927,10 @@ pub struct DragModel {
 impl DragModel {
     pub fn offer(&mut self, mime: &str) -> Result<(), String> {
         if !DND_MIME_ALLOWLIST.contains(&mime) {
-            return Err(format!("drag offer refused: mime {mime:?} not allowlisted"));
+            return Err(format!(
+                "drag offer refused: mime {mime:?} not allowlisted",
+                mime = crate::core::bounded_echo(mime)
+            ));
         }
         if self.offered.len() >= 16 {
             return Err("drag offer refused: mime cap".into());
@@ -1219,7 +1225,8 @@ pub fn wayland_fake_dnd_roundtrip(state_dir: &Path) -> Result<(usize, usize), St
                 }
                 _ => {
                     return Err(format!(
-                        "fake compositor refused: op {op:?} not allowlisted"
+                        "fake compositor refused: op {op:?} not allowlisted",
+                        op = crate::core::bounded_echo(op)
                     ))
                 }
             }
@@ -2170,7 +2177,7 @@ impl JobTemplate {
         {
             return Err(format!(
                 "job template refused: sides {:?} not supported",
-                self.sides
+                crate::core::bounded_echo(&self.sides)
             ));
         }
         if !IPP_MEDIA_ALLOWLIST.contains(&self.media.as_str())
@@ -2178,7 +2185,7 @@ impl JobTemplate {
         {
             return Err(format!(
                 "job template refused: media {:?} not supported",
-                self.media
+                crate::core::bounded_echo(&self.media)
             ));
         }
         if !IPP_QUALITY_ALLOWLIST.contains(&self.quality)
@@ -2540,13 +2547,13 @@ impl SessionClassType {
         if !SESSION_CLASSES.contains(&self.class.as_str()) {
             return Err(format!(
                 "session refused: class {:?} not allowlisted",
-                self.class
+                crate::core::bounded_echo(&self.class)
             ));
         }
         if !SESSION_TYPES.contains(&self.session_type.as_str()) {
             return Err(format!(
                 "session refused: type {:?} not allowlisted",
-                self.session_type
+                crate::core::bounded_echo(&self.session_type)
             ));
         }
         match self.class.as_str() {

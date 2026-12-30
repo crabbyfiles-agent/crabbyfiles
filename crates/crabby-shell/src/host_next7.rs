@@ -427,9 +427,12 @@ pub fn dbus_parse_match_rule(rule: &str) -> Result<Vec<(String, String)>, String
         if part.is_empty() {
             return Err("match rule refused: empty component".into());
         }
-        let (key, value) = part
-            .split_once('=')
-            .ok_or_else(|| format!("match rule refused: {part:?} has no ="))?;
+        let (key, value) = part.split_once('=').ok_or_else(|| {
+            format!(
+                "match rule refused: {part:?} has no =",
+                part = crate::core::bounded_echo(part)
+            )
+        })?;
         if !DBUS_MATCH_KEYS.contains(&key) && !key.starts_with("arg") {
             return Err(format!("match rule refused: unknown key {key}"));
         }

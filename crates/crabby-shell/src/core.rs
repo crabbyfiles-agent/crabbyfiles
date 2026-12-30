@@ -25,6 +25,21 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+/// Bound a hostile string before echoing it in an error or
+/// refusal row: at most 128 chars on a char boundary, with an
+/// explicit `…` marker so a truncated value never looks
+/// complete. Callers keep `{:?}` formatting on the result so
+/// control characters stay escaped.
+pub(crate) fn bounded_echo(s: &str) -> String {
+    const MAX_ECHO_CHARS: usize = 128;
+    if s.chars().count() <= MAX_ECHO_CHARS {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(MAX_ECHO_CHARS).collect();
+    out.push('…');
+    out
+}
+
 // ---------- panels / flyouts ----------
 
 /// A shell surface that can be open over the desktop.
@@ -4703,5 +4718,22 @@ mod lane3_1511_tests {
         r.cols = 0;
         r.index = usize::MAX;
         assert_eq!(r.down(), Some(1));
+    }
+
+    #[test]
+    fn bounded_echo_caps_hostile_strings_with_marker() {
+        assert_eq!(bounded_echo("short"), "short");
+        let exact = "a".repeat(128);
+        assert_eq!(bounded_echo(&exact), exact);
+        let long = "b".repeat(100_000);
+        let out = bounded_echo(&long);
+        assert_eq!(out.chars().count(), 129);
+        assert!(out.ends_with('…'));
+        // Multibyte input truncates on a char boundary.
+        let wide = "é".repeat(500);
+        assert_eq!(bounded_echo(&wide).chars().count(), 129);
+        // Debug formatting at call sites still escapes controls.
+        let ctrl = format!("{:?}", bounded_echo("a\nb\u{1b}[31m"));
+        assert!(!ctrl.contains('\u{1b}'));
     }
 }
