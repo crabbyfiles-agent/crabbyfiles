@@ -6479,11 +6479,7 @@ mod render_dest_tests {
 /// (rc101) on a non-UTF8 argument; a usage error is the honest
 /// refusal, so collect via `args_os` and convert explicitly.
 fn utf8_args<I: Iterator<Item = std::ffi::OsString>>(args: I) -> Result<Vec<String>, String> {
-    args.map(|a| {
-        a.into_string()
-            .map_err(|_| "argument is not valid UTF-8".to_string())
-    })
-    .collect()
+    foundation::text::utf8_args(args)
 }
 
 #[cfg(test)]
