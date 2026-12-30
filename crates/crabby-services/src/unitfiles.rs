@@ -425,6 +425,68 @@ pub fn decode_percent_rounds(s: &str, rounds: usize) -> String {
     cur
 }
 
+/// Final label of a dotted host/unit run (`com`,
+/// `service`, a two-letter country label): the
+/// host guard every sink shares, so a dotted
+/// identity cannot stand in one judgement while
+/// judging as a config key in another.
+fn host_final_label(last: &str) -> bool {
+    (last.len() == 2 && last.bytes().all(|b| b.is_ascii_alphabetic()))
+        || matches!(
+            last,
+            "com"
+                | "org"
+                | "net"
+                | "edu"
+                | "gov"
+                | "mil"
+                | "int"
+                | "info"
+                | "biz"
+                | "name"
+                | "pro"
+                | "aero"
+                | "asia"
+                | "cat"
+                | "coop"
+                | "jobs"
+                | "mobi"
+                | "museum"
+                | "travel"
+                | "cloud"
+                | "app"
+                | "dev"
+                | "page"
+                | "site"
+                | "online"
+                | "store"
+                | "tech"
+                | "xyz"
+                | "top"
+                | "club"
+                | "vip"
+                | "work"
+                | "life"
+                | "world"
+                | "today"
+                | "company"
+                | "network"
+                | "systems"
+                | "solutions"
+                | "service"
+                | "socket"
+                | "timer"
+                | "mount"
+                | "automount"
+                | "target"
+                | "path"
+                | "slice"
+                | "scope"
+                | "device"
+                | "swap"
+        )
+}
+
 pub fn glued_secret_key(k: &str) -> bool {
     if pattern_credential_key(k, true) {
         return true;
@@ -433,13 +495,49 @@ pub fn glued_secret_key(k: &str) -> bool {
     // (`m\u{0443}sid`, `mys\u{026a}d`) judges as its
     // ASCII form, like every other key judgement.
     let norm = fold_key_accents(&decode_percent_rounds(k, 2));
-    norm.trim_start_matches('-')
-        .to_ascii_lowercase()
+    let lower = norm.trim_start_matches('-').to_ascii_lowercase();
+    // The synthetic-marker shape judges in its
+    // separated spelling too (`xyz_unknown_x`), not
+    // only glued (`xyzunknownx`): the joined
+    // segments are the same marker compound. A
+    // dotted host keeps its guard
+    // (`unknown.example.com/guide` stands).
+    let joined: String = lower
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    let host_shaped = lower.contains('.')
+        && lower
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or(&lower)
+            .rsplit('.')
+            .next()
+            .is_some_and(host_final_label);
+    if !host_shaped && synthetic_marker_key(&joined) {
+        return true;
+    }
+    lower
         .split(|c: char| !c.is_ascii_alphanumeric())
         .any(|seg| {
             ["sid", "pass", "code", "pw", "jwt", "sig", "mfa", "cert"]
                 .iter()
                 .any(|w| seg.len() > w.len() && seg.ends_with(w))
+                // A head carrying a generative tail, a
+                // prefixed head, or a synthetic-marker
+                // segment judges here exactly as in
+                // the segment/separated sinks
+                // (`loginx`, `wireguardx`,
+                // `xyzunknownx`, and their padded
+                // forms), or the glued sink waves
+                // through what display redacts.
+                // Benign neighbours (`linux`,
+                // `firefox`, `secretary`, `author`,
+                // `theme`/`dark`) carry no such tail
+                // and stand.
+                || synthetic_marker_key(seg)
+                || prefixed_credential_head(seg)
+                || head_tailed_key(seg)
         })
 }
 
@@ -1623,6 +1721,20 @@ fn leet_variants(s: &str) -> Vec<String> {
         if leet_readings(c).is_none() {
             continue;
         }
+        // A digit run is a number, not a string of
+        // leet letters (`opt12=value12` is not
+        // `optls=valueis` spelling `tls` across the
+        // numbering, and a port is not a head): only
+        // a single digit substitutes here, exactly
+        // as in the pattern judgement, where a digit
+        // run keeps its letter-for-letter readings
+        // (`p455wordx`) without the wildcard.
+        if c.is_ascii_digit()
+            && ((i > 0 && chars[i - 1].is_ascii_digit())
+                || chars.get(i + 1).is_some_and(|n| n.is_ascii_digit()))
+        {
+            continue;
+        }
         if matches!(c, '2' | '6' | '9') && i > 0 && chars[i - 1].is_ascii_alphabetic() {
             // Bounded suffix: head words are short, and
             // an unbounded back-scan per digit is
@@ -1721,6 +1833,23 @@ fn leet_variants(s: &str) -> Vec<String> {
     out
 }
 
+/// Internal marker for a structural separator
+/// (`/ . : = ? & ; ,` and kin) that sits inside
+/// or at the head of a key spelling: it deletes
+/// as a splice (`log/inx` as `loginx`) or reads
+/// as the head letter it replaces (`p/sswordx`
+/// as `passwordx`), exactly like a generic
+/// substitution, while still counting as a
+/// segment boundary for cover/host judgement so
+/// a benign path or host (`theme/dark`,
+/// `hello/world`, `data/guide`,
+/// `docs/secretary`) cannot mint a fake head
+/// across it. Private-use, so no folded spelling
+/// collides with it; a literal private-use
+/// character in a key is splice material of the
+/// same category.
+const STRUCTURAL_SPLICE: char = '\u{e000}';
+
 /// Positional substitution judgement: match
 /// credential / pair / foundation heads against
 /// per-character reading sets instead of
@@ -1801,28 +1930,40 @@ fn pattern_credential_key_uncached(k: &str, host_guard: bool) -> bool {
         .map(|c| if is_splice_char(c) { '\u{00a6}' } else { c })
         .collect();
     let folded = fold_key_accents(dec.trim_start_matches('-'));
-    // Category judgement for internal splices: a
-    // run of non-letter characters flanked by head
-    // letters is substitution material whatever
-    // costume it wears -- a hard separator
-    // (`log'inx`, `log"inx`, `log<inx`, `log(inx`,
-    // `p'sswordx`), a whitespace-class splice
-    // (`log\u{a0}inx`, `log\u{2028}inx`), or a digit
-    // standing for an unlisted letter
-    // (`p2sswordx`, `t2kenx`, `log2nx`) -- exactly
-    // like the internal symbol `p#sswordx`. Judge
-    // the run by position, not by a separator /
-    // whitespace / leet-reading list: normalise it
-    // to the generic substitution before the DP.
-    // A run containing ASCII whitespace is a token
-    // boundary, not a splice, and a run at either
-    // end keeps its spelling (`#asswordx`,
-    // `login#`), so benign neighbours stand by
-    // exact cover (`sec'retary`, `m0nkey`,
-    // `cap1tal`) and a digit separator before a
+    // Category judgement for splices by position,
+    // not by a separator / whitespace / leet list:
+    // a run of non-letter characters followed by a
+    // letter is substitution material whatever
+    // costume it wears and wherever it sits --
+    // internal (`log'inx`, `p#sswordx`, `p2sswordx`,
+    // a whitespace-class splice `log\u{a0}inx`), a
+    // structural separator spliced inside the head
+    // (`log/inx`, `log?inx`, `p/sswordx`,
+    // `p.sswordx`, `t/kenx`, percent-encoded forms
+    // decoded above), or leading, completing the
+    // head at its first letter (`2oginx`,
+    // `9asswordx`, `'loginx`, `"tokenx`, exactly
+    // like internal `p2sswordx` and leading
+    // `1loginx`). Normalise the run before the DP:
+    // structural separators to the structural
+    // marker (deletable/wildcard in the match,
+    // still a segment boundary for cover/host
+    // judgement, so `theme/dark`, `hello/world`,
+    // `data/guide`, and dotted hosts cannot mint a
+    // fake head across it), everything else to the
+    // generic substitution. A run with no letter
+    // behind it keeps its spelling, so benign
+    // numbering (`opt10`, `system32`) and a
+    // trailing separator (`login#`) stand, benign
+    // neighbours stand by exact cover
+    // (`sec'retary`, `'secretary`, `m0nkey`,
+    // `cap1tal`), and a digit separator before a
     // different word stands (`token2fast`: the
     // substitution sits behind the complete head,
-    // with no qualifier tail behind it).
+    // with no qualifier tail behind it). ASCII
+    // whitespace is a token boundary: only the
+    // sub-run behind the last whitespace (the next
+    // token's leading substitution) normalises.
     let raw: Vec<char> = folded.chars().map(|c| c.to_ascii_lowercase()).collect();
     let mut normalised = raw.clone();
     {
@@ -1836,25 +1977,64 @@ fn pattern_credential_key_uncached(k: &str, host_guard: bool) -> bool {
             while i < raw.len() && !raw[i].is_ascii_lowercase() {
                 i += 1;
             }
-            let flanked = start > 0
-                && raw[start - 1].is_ascii_lowercase()
-                && i < raw.len()
-                && raw[i].is_ascii_lowercase();
-            let token_boundary = raw[start..i].iter().any(|c| c.is_ascii_whitespace());
-            if flanked && !token_boundary {
-                for slot in &mut normalised[start..i] {
-                    // Structural separators keep their
-                    // spelling: a slash/dot/colon/equal
-                    // is a path/host/value boundary with
-                    // its own judgement, and turning it
-                    // into a wildcard letter mints fake
-                    // heads across the boundary
-                    // (`theme/dark` -> `id` across `/`,
-                    // `password.example.com/guide`).
-                    if !matches!(*slot, '/' | '.' | ':' | '=' | '?' | '&' | ';' | ',') {
-                        *slot = '\u{00a6}';
-                    }
+            if i >= raw.len() {
+                break;
+            }
+            let suffix_start = raw[start..i]
+                .iter()
+                .rposition(|c| c.is_ascii_whitespace())
+                .map_or(start, |pos| start + pos + 1);
+            for idx in suffix_start..i {
+                // A digit run is a number, not a
+                // string of wildcard letters: a port
+                // (`example.com:8080/path`) or a year
+                // must not spell most of a head
+                // (`m` + `8080` as `magic`) across a
+                // host boundary. A single digit still
+                // substitutes (`p2sswordx`, `2oginx`),
+                // and a digit run keeps its leet
+                // readings in the DP (`p455wordx`
+                // reads `password` letter for letter),
+                // so only the wildcard reading of a
+                // number expires.
+                if raw[idx].is_ascii_digit()
+                    && ((idx > 0 && raw[idx - 1].is_ascii_digit())
+                        || (idx + 1 < raw.len() && raw[idx + 1].is_ascii_digit()))
+                {
+                    continue;
                 }
+                let slot = &mut normalised[idx];
+                *slot = if matches!(
+                    *slot,
+                    '.' | '_'
+                        | '-'
+                        | '/'
+                        | ':'
+                        | '='
+                        | ';'
+                        | ','
+                        | '&'
+                        | '?'
+                        | '#'
+                        | '|'
+                        | '\\'
+                        | '('
+                        | ')'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | '<'
+                        | '>'
+                        | '"'
+                        | '\''
+                        | '`'
+                ) || *slot == STRUCTURAL_SPLICE
+                {
+                    STRUCTURAL_SPLICE
+                } else {
+                    '\u{00a6}'
+                };
             }
         }
     }
@@ -1880,6 +2060,20 @@ fn pattern_credential_key_uncached(k: &str, host_guard: bool) -> bool {
     let mut run = 0usize;
     let mut sub_run = 0usize;
     for c in normalised {
+        // A run of structural separators is one
+        // boundary, however many separator
+        // characters spell it (`https://`,
+        // `C:\`, `log//inx`): collapsing it to a
+        // single marker keeps a separator run from
+        // wildcarding most of a head across a
+        // path/host boundary (`https://example`
+        // spelling a foreign password head out of
+        // `s` + `://` + `e`), while a single
+        // structural splice inside a head still
+        // deletes/wildcards exactly as before.
+        if c == STRUCTURAL_SPLICE && chars.last() == Some(&STRUCTURAL_SPLICE) {
+            continue;
+        }
         if chars.last() == Some(&c) {
             run += 1;
         } else {
@@ -1900,7 +2094,8 @@ fn pattern_credential_key_uncached(k: &str, host_guard: bool) -> bool {
     }
     let is_plain = |c: char| c.is_ascii_lowercase();
     let is_hard_sep = |c: char| {
-        c.is_whitespace()
+        c == STRUCTURAL_SPLICE
+            || c.is_whitespace()
             || matches!(
                 c,
                 '.' | '_'
@@ -1937,65 +2132,38 @@ fn pattern_credential_key_uncached(k: &str, host_guard: bool) -> bool {
         return false;
     }
     if host_guard && folded.contains('.') {
-        // A dotted host keeps its shape when a path,
-        // port, query, or fragment follows it
-        // (`password.example.com/guide`,
+        // A dotted host keeps its shape when a
+        // scheme, userinfo, path, port, query, or
+        // fragment surrounds it
+        // (`https://example.com:8080/path`,
+        // `https://[redacted]@example.com/x`,
+        // `password.example.com/guide`,
         // `api.example.org:8443/v1`): judge the
-        // final label of the host part alone, not
-        // the text after the last dot overall.
-        let host_part = folded
+        // final label of the authority's host part
+        // alone, not the scheme or the text after
+        // the last dot overall. The authority is
+        // what sits between `://` (when a scheme
+        // spells one) and the first path/query/
+        // fragment separator; userinfo ends at the
+        // last `@`, the port starts at the first
+        // `:` behind the host.
+        let after_scheme = folded
+            .split_once("://")
+            .map_or(folded.as_str(), |(_, rest)| rest);
+        let authority = after_scheme
             .split(['/', '?', '#'])
             .next()
-            .unwrap_or(&folded)
-            .split(':')
-            .next()
-            .unwrap_or(&folded);
+            .unwrap_or(after_scheme);
+        let host_port = authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, rest)| rest);
+        let host_part = host_port.split(':').next().unwrap_or(host_port);
         let final_label = host_part
             .rsplit('.')
             .next()
             .unwrap_or("")
             .to_ascii_lowercase();
-        let host_shaped = (final_label.len() == 2
-            && final_label.chars().all(|c| c.is_ascii_alphabetic()))
-            || matches!(
-                final_label.as_str(),
-                "com"
-                    | "org"
-                    | "net"
-                    | "edu"
-                    | "gov"
-                    | "mil"
-                    | "int"
-                    | "info"
-                    | "biz"
-                    | "name"
-                    | "pro"
-                    | "museum"
-                    | "travel"
-                    | "cloud"
-                    | "app"
-                    | "dev"
-                    | "page"
-                    | "site"
-                    | "online"
-                    | "store"
-                    | "tech"
-                    | "xyz"
-                    | "top"
-                    | "club"
-                    | "service"
-                    | "socket"
-                    | "timer"
-                    | "mount"
-                    | "automount"
-                    | "target"
-                    | "path"
-                    | "slice"
-                    | "scope"
-                    | "device"
-                    | "swap"
-            );
-        if host_shaped {
+        if host_final_label(&final_label) {
             return false;
         }
     }
@@ -2196,10 +2364,44 @@ fn pattern_credential_key_uncached(k: &str, host_guard: bool) -> bool {
         cache.push((seg_start, tail_end, verdict));
         verdict
     };
+    // A substitution at the head of its segment
+    // (start of key, or behind whitespace / a
+    // structural boundary) is a leading
+    // substitution completing the head at its
+    // first letter; one buried behind letters is
+    // an internal splice. The category is the
+    // position, not the character.
+    let leading_sub_start = |start: usize| {
+        start == 0 || chars[start - 1].is_whitespace() || is_hard_sep(chars[start - 1])
+    };
+    // A generative `x` tail is a tail unit -- an
+    // `x` run, a short `xy` tail, or `x` plus a
+    // qualifier/credential word -- not an ordinary
+    // word that merely starts with `x`
+    // (`@example` is not `de` + `xample`,
+    // `mac/xample` is not `macx`).
+    let generative_x_word = |word: &str| {
+        word.starts_with('x')
+            && (word.bytes().all(|b| b == b'x')
+                || word.len() <= 2
+                || VALUE_QUALIFIER_WORDS
+                    .iter()
+                    .any(|w| word[1..].starts_with(w))
+                || SEGMENT_CREDENTIAL_WORDS
+                    .iter()
+                    .any(|w| word[1..].starts_with(w)))
+    };
     for (interval_lo, interval_hi) in candidate_intervals {
         for start in interval_lo..=interval_hi {
             let first = chars[start];
             if first.is_whitespace()
+                // A structural marker behind letters
+                // is a path/host boundary, not a head
+                // start (`docs/secretary`,
+                // `theme/dark` stand); a leading one
+                // is the head's first-letter
+                // substitution (`'loginx`).
+                || (first == STRUCTURAL_SPLICE && !leading_sub_start(start))
                 || matches!(
                     first,
                     '.' | '_'
@@ -2249,22 +2451,30 @@ fn pattern_credential_key_uncached(k: &str, host_guard: bool) -> bool {
                     // A wildcard symbol may start a
                     // head it does not read as
                     // (`#asswordx`), but not a short
-                    // head: `@example` is not the pair
-                    // head `de` spelled with a symbol,
-                    // and counting it redacted the
-                    // benign word after a redacted URL.
-                    // Short heads still start on a
-                    // listed reading (`\u{20b1}asswordx`
-                    // is the long-head case; a symbol
-                    // reading as the first letter is
-                    // included below), and an unknown
+                    // head buried behind letters:
+                    // `@example` is not the pair head
+                    // `de` spelled with a symbol, and
+                    // counting it redacted the benign
+                    // word after a redacted URL. A
+                    // leading substitution keeps every
+                    // head, short ones included
+                    // (`'keyx`, `2oginx`): it completes
+                    // the head at its first letter by
+                    // position, whatever digit or quote
+                    // spells it, and the short-head
+                    // guard below still requires the
+                    // rest of the head spelled exact.
+                    // Short heads also start on a
+                    // listed reading, and an unknown
                     // alphabetic character keeps every
                     // head, like a fold neighbour.
                     let readings = leet_readings(first);
+                    let leading = leading_sub_start(start);
                     let mut owned = Vec::new();
                     for group in heads_by_first {
                         owned.extend(group.iter().copied().filter(|(head, ..)| {
-                            first.is_alphabetic()
+                            leading
+                                || first.is_alphabetic()
                                 || head.len() >= 4
                                 || readings.is_some_and(|r| {
                                     r.iter().any(|letter| head.as_bytes()[0] == *letter as u8)
@@ -2294,8 +2504,25 @@ fn pattern_credential_key_uncached(k: &str, host_guard: bool) -> bool {
                     // Completion at i: head matched
                     // chars[start..i].
                     for (used_idx, row) in masks.iter().enumerate() {
-                        for (crossed, &mask) in row.iter().enumerate() {
-                            if crossed == 1 || mask & (1u32 << hlen) == 0 {
+                        for (_crossed, &mask) in row.iter().enumerate() {
+                            // A structural separator
+                            // crossed with fewer than two
+                            // head letters on a side
+                            // (`p/sswordx`, `t/kenx`,
+                            // `s/cretx`) completes the
+                            // head exactly like a compound
+                            // crossing (`seed.phrase`):
+                            // the separator position is
+                            // not a spelling boundary the
+                            // judgement may expire on.
+                            // Fake short heads across a
+                            // boundary (`theme/dark` ->
+                            // `id`, `password.example` ->
+                            // `de`) are stopped by the
+                            // short-head guard and exact
+                            // cover below, not by expiring
+                            // the crossing category.
+                            if mask & (1u32 << hlen) == 0 {
                                 continue;
                             }
                             let used_sub = used_idx == 1;
@@ -2320,16 +2547,31 @@ fn pattern_credential_key_uncached(k: &str, host_guard: bool) -> bool {
                             // head carrying a generative /
                             // qualifier / credential tail
                             // (`mac'x`, `secretary\u{a0}data`,
-                            // `login'link`) participates
-                            // exactly like a substitution
-                            // inside the head; a benign
-                            // remainder (`mac'intosh`,
-                            // `password.example`) does not.
-                            let tail_after_subs: String =
-                                tail.iter().skip_while(|&&c| is_sub(c)).collect();
-                            let sub_tail_qualifier = tail.first().is_some_and(|&c| is_sub(c))
+                            // `login'link`, and the
+                            // structural spelling of the
+                            // same tail `login/x`,
+                            // `magic/data`, `mac/x`)
+                            // participates exactly like a
+                            // substitution inside the head;
+                            // a benign remainder
+                            // (`mac'intosh`,
+                            // `password.example`,
+                            // `data/guide`) does not. The
+                            // tail word is read past the
+                            // substitution run, bounded:
+                            // qualifier words are short,
+                            // and a padded tail
+                            // (`login/` + `x`x200) judges
+                            // on its first letters.
+                            let tail_after_subs: String = chars[i..]
+                                .iter()
+                                .skip_while(|&&c| is_sub(c))
+                                .take_while(|&&c| is_plain(c))
+                                .take(48)
+                                .collect();
+                            let sub_tail_qualifier = chars.get(i).is_some_and(|&c| is_sub(c))
                                 && !tail_after_subs.is_empty()
-                                && (tail_after_subs.starts_with('x')
+                                && (generative_x_word(&tail_after_subs)
                                     || VALUE_QUALIFIER_WORDS
                                         .iter()
                                         .any(|w| tail_after_subs.starts_with(w))
@@ -2340,6 +2582,21 @@ fn pattern_credential_key_uncached(k: &str, host_guard: bool) -> bool {
                                         *h == head && tail_after_subs.starts_with(t)
                                     }));
                             if !used_sub && !sole_sub_tail && !sub_tail_qualifier {
+                                continue;
+                            }
+                            // A qualifier-only word behind
+                            // a structural boundary is a
+                            // separate segment word, not a
+                            // prefixed qualifier
+                            // (`--opt0=value0` is not
+                            // `opt` + `value`): qualifier
+                            // heads judge prefixed inside
+                            // one segment (`xyzdatax`,
+                            // `secretary\u{a0}data`), never by
+                            // deleting across a path/value
+                            // separator to reach the next
+                            // segment's word.
+                            if kind == 3 && chars[start..i].contains(&STRUCTURAL_SPLICE) {
                                 continue;
                             }
                             // Digit separator before a
@@ -2382,6 +2639,8 @@ fn pattern_credential_key_uncached(k: &str, host_guard: bool) -> bool {
                             {
                                 continue;
                             }
+                            let tail_starts_x =
+                                chars[i..].iter().skip_while(|&&c| is_sub(c)).next() == Some(&'x');
                             // A short head completed by a
                             // normalised substitution as a
                             // wildcard letter is a fake head
@@ -2391,27 +2650,80 @@ fn pattern_credential_key_uncached(k: &str, host_guard: bool) -> bool {
                             // `theme/dark` -> `id`): short
                             // heads judge on their spelling
                             // or a sole substitution tail,
-                            // not on a wildcard letter.
-                            if head.len() <= 4
-                                && chars[start..i].iter().any(|&c| is_sub(c))
-                                // A four-letter head spelled
-                                // exact but for a leading
-                                // splice (`secretary\u{a0}data`:
-                                // splice + `dat`) is a real
-                                // qualifier tail, not a fake
-                                // head across numbering.
-                                && !(head.len() == 4
-                                    && is_sub(chars[start])
-                                    && chars[start + 1..i]
+                            // not on a wildcard letter
+                            // buried behind other letters.
+                            // Three positional shapes are
+                            // real heads, not fakes: a
+                            // four-letter head spelled exact
+                            // but for a leading splice
+                            // (`secretary\u{a0}data`: splice +
+                            // `dat`); a leading substitution
+                            // with the rest of the head
+                            // spelled exact (`'keyx`,
+                            // `2apix`); and a single splice
+                            // inside a short head at its
+                            // segment start carrying a
+                            // generative tail (`k/eyx`,
+                            // `s/shx`, `a/pix`), where no
+                            // benign prefix letters mint
+                            // the head across a boundary.
+                            if head.len() <= 4 && chars[start..i].iter().any(|&c| is_sub(c)) {
+                                let rest: String = chars[start + 1..i].iter().collect();
+                                let tail_word: String =
+                                    tail.iter().take_while(|&&c| is_plain(c)).take(48).collect();
+                                // A leading short head needs
+                                // a generative tail or no
+                                // tail (`'keyx`, `'key`): an
+                                // ordinary word behind a
+                                // quote/boundary (`'windows`
+                                // is not `pw` + `indows`)
+                                // stands.
+                                let generative_tail = tail.is_empty()
+                                    || generative_x_word(&tail_word)
+                                    || sub_tail_qualifier
+                                    || VALUE_QUALIFIER_WORDS
                                         .iter()
-                                        .collect::<String>()
-                                        == head[1..]
-                                    || chars[start + 1..i]
+                                        .any(|w| tail_word.starts_with(w))
+                                    || SEGMENT_CREDENTIAL_WORDS
                                         .iter()
-                                        .collect::<String>()
-                                        == head)
-                            {
-                                continue;
+                                        .any(|w| tail_word.starts_with(w));
+                                let legacy_exact =
+                                    (head.len() == 4 && is_sub(chars[start]) && rest == head[1..])
+                                        || rest == head;
+                                let leading_exact = is_sub(chars[start])
+                                    && leading_sub_start(start)
+                                    && (rest == head || rest == head[1..])
+                                    && generative_tail;
+                                let segment_start_splice = prefix_len == 0
+                                    && chars[start..i].iter().filter(|&&c| is_sub(c)).count() == 1
+                                    && generative_tail
+                                    && !tail.is_empty();
+                                // A short head at its segment
+                                // start spelled letter-for-letter
+                                // by substitution readings
+                                // (`s33dx` is `seed` + `x`, each
+                                // digit reading as the head
+                                // letter it replaces) is a real
+                                // spelling, not a wildcard fake:
+                                // the same readings buried behind
+                                // benign prefix letters
+                                // (`opt12=value12` minting `tls`)
+                                // stay blocked by the prefix
+                                // condition.
+                                let spelled_by_readings = prefix_len == 0
+                                    && i - start == head.len()
+                                    && generative_tail
+                                    && !tail.is_empty()
+                                    && chars[start..i].iter().zip(head.chars()).all(|(&c, h)| {
+                                        c == h || leet_readings(c).is_some_and(|r| r.contains(&h))
+                                    });
+                                if !(legacy_exact
+                                    || leading_exact
+                                    || segment_start_splice
+                                    || spelled_by_readings)
+                                {
+                                    continue;
+                                }
                             }
                             if segment_covered(
                                 &chars[seg_start..tail_end],
@@ -2422,12 +2734,18 @@ fn pattern_credential_key_uncached(k: &str, host_guard: bool) -> bool {
                                 continue;
                             }
                             let qualifier_tail = if kind == 1 || kind == 2 {
+                                // Bounded tail reads: a
+                                // padded tail judges on its
+                                // first letters, and exact
+                                // next-segment equality only
+                                // needs qualifier length.
                                 let tail_str: String =
-                                    tail.iter().skip_while(|&&c| is_sub(c)).collect();
+                                    tail.iter().skip_while(|&&c| is_sub(c)).take(64).collect();
                                 let next_segment: String = if i < n && is_hard_sep(chars[i]) {
                                     chars[i + 1..]
                                         .iter()
                                         .take_while(|&&c| !is_hard_sep(c))
+                                        .take(64)
                                         .collect()
                                 } else {
                                     String::new()
@@ -2445,8 +2763,6 @@ fn pattern_credential_key_uncached(k: &str, host_guard: bool) -> bool {
                             } else {
                                 false
                             };
-                            let tail_starts_x =
-                                tail.iter().skip_while(|&&c| is_sub(c)).next() == Some(&'x');
                             let fire = match kind {
                                 // Full head: bare, tailed, or
                                 // prefixed, once a substitution
@@ -2459,6 +2775,7 @@ fn pattern_credential_key_uncached(k: &str, host_guard: bool) -> bool {
                                     prefix_len > 0
                                         || !tail.is_empty()
                                         || sole_sub_tail
+                                        || sub_tail_qualifier
                                         || qualifier_tail
                                 }
                                 // Foundation: prefixed, or a
@@ -2469,6 +2786,7 @@ fn pattern_credential_key_uncached(k: &str, host_guard: bool) -> bool {
                                     prefix_len > 0
                                         || sole_sub_tail
                                         || tail_starts_x
+                                        || sub_tail_qualifier
                                         || qualifier_tail
                                 }
                                 // Qualifier-only: prefixed.
@@ -2567,6 +2885,16 @@ fn pattern_credential_key_uncached(k: &str, host_guard: bool) -> bool {
 /// substitution (ASCII symbol, unknown letter or
 /// punctuation) standing for that letter.
 fn pattern_char_matches(c: char, letter: char) -> bool {
+    if c == STRUCTURAL_SPLICE {
+        // A structural separator spliced inside a
+        // head reads as the letter it replaces
+        // (`p/sswordx`, `t/kenx`), exactly like a
+        // generic substitution; the raw separator
+        // spelling below never reaches the DP in
+        // that position, only as a trailing or
+        // value boundary.
+        return true;
+    }
     if c.is_ascii_lowercase() {
         return c == letter;
     }
@@ -2624,14 +2952,20 @@ fn pattern_consume_mask(c: char, head: &str) -> u32 {
 }
 
 /// A character that may delete inside a compound:
-/// substitution characters and the joiner
-/// separators `-` / `_` / `.`, never a plain
-/// letter, whitespace, or a value separator.
+/// substitution characters, the structural
+/// marker (a separator inserted between head
+/// letters, `log/inx` as `loginx`), and the
+/// joiner separators `-` / `_` / `.`, never a
+/// plain letter, whitespace, or a raw value
+/// separator.
 fn pattern_deletable(
     c: char,
     is_plain: &dyn Fn(char) -> bool,
     is_hard_sep: &dyn Fn(char) -> bool,
 ) -> bool {
+    if c == STRUCTURAL_SPLICE {
+        return true;
+    }
     if is_plain(c) || c.is_whitespace() {
         return false;
     }
@@ -2670,52 +3004,194 @@ fn pattern_exact(
     mask & (1u32 << tlen) != 0
 }
 
-/// A foundation head with a generative /
-/// qualifier / credential tail, bare or prefixed
-/// (`macx`, `xyzmacx`, `vaultdata`, `hashkey`):
-/// the plain-spelling twin of the pattern
-/// judgement's foundation rule, for sinks that
-/// judge a single segment. Ordinary suffixes
-/// (`randomly`, `vaulted`, `macintosh`, `salty`)
-/// do not fire.
-/// Chief call on unknown foundation heads: an
-/// unknown head carrying BOTH synthetic markers
-/// -- a filler prefix (`xyz`, a repeated-char
-/// run, an alphabet run) and a generative `x`
-/// tail (`xyzwireguardx`, `xyzunknownx`,
-/// `abcdefgunknownx`) -- judges generatively,
-/// whatever the head spells, so the next
-/// protocol/tool name cannot leak by being
-/// absent from the vocabulary table. A bare
-/// unknown head with only the `x` tail is the
-/// explicit accepted boundary: it is
-/// indistinguishable from an ordinary x-ending
-/// word (`linux`, `firefox`, `matrix`, `unix`
-/// stand), so bare forms judge only for the
-/// named credential-adjacent vocabulary
-/// (`wireguardx`, `agex`, `tlsx`).
-fn unknown_filler_tailed_key(seg: &str) -> bool {
-    if seg.len() < 6 || !seg.ends_with('x') {
+/// Compress same-character runs to at most
+/// `max_run` copies, in one linear pass: padding
+/// (`login` + `x`x200, `wireguard` + `x`x200) is
+/// filler around the judgement the short form
+/// makes, so the compressed form judges exactly
+/// like its unpadded twin without scanning every
+/// head over every flood character.
+fn compress_char_runs(seg: &str, max_run: usize) -> String {
+    let mut out = String::with_capacity(seg.len().min(512));
+    let mut run_char: Option<char> = None;
+    let mut run_len = 0usize;
+    for c in seg.chars() {
+        if run_char == Some(c) {
+            run_len += 1;
+        } else {
+            run_char = Some(c);
+            run_len = 1;
+        }
+        if run_len <= max_run {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Placeholder vocabulary: words whose only job in
+/// a key spelling is to mark it synthetic (`foo`,
+/// `test`, `tmp`, the metasyntactic variables).
+/// The table is the vocabulary, not the judgement:
+/// a placeholder prefix judges generatively with
+/// any head and generative tail behind it
+/// (`foosopsx`, `testheadx`), exactly as the
+/// foundation table judges with any tail, while
+/// ordinary words merely starting with one
+/// (`testing`, `temporary`, `template`,
+/// `foobar`, `testdata`) stand.
+const PLACEHOLDER_PREFIXES: &[&str] = &[
+    "placeholder",
+    "lorem",
+    "ipsum",
+    "dummy",
+    "mock",
+    "stub",
+    "fake",
+    "test",
+    "temp",
+    "tmp",
+    "foo",
+    "bar",
+    "baz",
+    "qux",
+    "quux",
+    "corge",
+    "grault",
+    "garply",
+    "waldo",
+    "fred",
+    "plugh",
+    "xyzzy",
+    "thud",
+];
+
+/// Strong synthetic prefix shape at the start of
+/// `seg`, by category rather than spelling: a
+/// repeated-char run (`aaaunknownz`), an alphabet
+/// run (`abcunknownx`, `abcdefgunknownx`,
+/// `xyzunknownz`, reverse `zyxheadz`), or a
+/// keyboard-row run (`qwertyunknownx`,
+/// `asdfheadx`). An alphabet run of three only
+/// counts at an alphabet endpoint (`abc`, `xyz`,
+/// `cba`, `zyx`): `def`/`stu` start ordinary
+/// words (`default`, `study`) and are not markers
+/// alone. Returns the prefix length.
+fn strong_synthetic_prefix(seg: &str) -> Option<usize> {
+    let bytes = seg.as_bytes();
+    if bytes.len() < 3 {
+        return None;
+    }
+    let same_run = bytes.iter().take_while(|&&b| b == bytes[0]).count();
+    if same_run >= 3 {
+        return Some(same_run);
+    }
+    let forward = bytes
+        .windows(2)
+        .take_while(|pair| pair[1] == pair[0] + 1)
+        .count()
+        + 1;
+    if forward >= 4 || (forward == 3 && (bytes[0] == b'a' || bytes[2] == b'z')) {
+        return Some(forward);
+    }
+    let reverse = bytes
+        .windows(2)
+        .take_while(|pair| pair[0] == pair[1] + 1)
+        .count()
+        + 1;
+    if reverse >= 4 || (reverse == 3 && (bytes[0] == b'z' || bytes[2] == b'a')) {
+        return Some(reverse);
+    }
+    // Keyboard-row run, either direction: the
+    // geometry is the category, so the next row
+    // spelling (`asdfgh`, `zxcvbn`, `poiuy`) is
+    // the same marker as `qwerty`.
+    for row in ["1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm"] {
+        let row = row.as_bytes();
+        let Some(pos) = row.iter().position(|&b| b == bytes[0]) else {
+            continue;
+        };
+        for step in [1isize, -1] {
+            let mut len = 1usize;
+            loop {
+                let next = pos as isize + step * len as isize;
+                if next < 0
+                    || next as usize >= row.len()
+                    || len >= bytes.len()
+                    || bytes[len] != row[next as usize]
+                {
+                    break;
+                }
+                len += 1;
+            }
+            if len >= 4 {
+                return Some(len);
+            }
+        }
+    }
+    None
+}
+
+/// Weak synthetic prefix: a placeholder word, a
+/// marker-letter repeat (`zzunknownx`,
+/// `aaheadx`, `xxheadx`), or an endpoint alphabet
+/// pair (`xyunknownx`, `yzheadx`, `abheadx`). A
+/// weak prefix judges only with a generative tail
+/// behind the head (see `synthetic_marker_key`),
+/// so ordinary neighbours (`oopsx`, `eeriex`,
+/// `about`, `testing`) stand.
+fn weak_synthetic_prefix(seg: &str) -> Option<usize> {
+    let bytes = seg.as_bytes();
+    if bytes.len() >= 2 && bytes[0] == bytes[1] && matches!(bytes[0], b'a' | b'z' | b'x' | b'q') {
+        return Some(2);
+    }
+    if matches!(&seg[..seg.len().min(2)], "xy" | "yz" | "ab") {
+        return Some(2);
+    }
+    PLACEHOLDER_PREFIXES
+        .iter()
+        .find(|prefix| seg.starts_with(**prefix))
+        .map(|prefix| prefix.len())
+}
+
+/// Synthetic-marker shape judgement for an unknown
+/// head, generatively: the next synthetic prefix
+/// or generative tail spelling cannot leak by
+/// being absent from a list. A segment judges
+/// when it carries the `unknown` marker unit with
+/// any other content (`abcunknownx`,
+/// `foounknownx`, `testunknownx`,
+/// `xyzunknownz`, `xyzunknown9`,
+/// `xyzunknowndata`, `aaaunknownz` -- any prefix
+/// and any tail spelling), a strong synthetic
+/// prefix with a head and generative tail behind
+/// it (`xyzheadz`, `aaaheadq`, `qwertyhead9`;
+/// `xyzdemo` stands), or a
+/// weak synthetic prefix with a generative tail
+/// (`foosopsx`, `testheadx`, `zzheadx`).
+///
+/// Chief call on the exact boundary, recorded
+/// here and in the PR: a bare unknown head with
+/// only a generative tail (`sopsx`) and an
+/// ordinary-word prefix with an unknown head and
+/// tail stand, because both are indistinguishable
+/// from ordinary x-ending words (`linux`,
+/// `firefox`, `matrix`, `unix`, `letterbox`,
+/// `chickenpox` stand); bare forms judge only for
+/// the named credential-adjacent vocabulary
+/// (`wireguardx`, `agex`, `tlsx`). Fail-closed
+/// cost, flagged: a compound carrying the
+/// `unknown` unit (`unknownhost`, `unknownuser`)
+/// and a strong-prefix ordinary word (`eeerie`)
+/// judge too.
+fn synthetic_marker_key(seg: &str) -> bool {
+    if seg.len() < 6
+        || !seg
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    {
         return false;
     }
-    let bytes = seg.as_bytes();
-    let prefix_len = if seg.starts_with("xyz") {
-        3
-    } else {
-        let same_run = bytes.iter().take_while(|&&b| b == bytes[0]).count();
-        let alphabet_run = bytes
-            .windows(2)
-            .take_while(|pair| pair[1] == pair[0] + 1)
-            .count()
-            + 1;
-        if same_run >= 3 {
-            same_run
-        } else if alphabet_run >= 4 {
-            alphabet_run
-        } else {
-            return false;
-        }
-    };
     // A benign compound word carrying only filler
     // padding (`x`x40 + `monkey` + `x`x40) is the
     // padded benign neighbour, not an unknown
@@ -2737,32 +3213,138 @@ fn unknown_filler_tailed_key(seg: &str) -> bool {
     }) {
         return false;
     }
-    // Unknown middle of at least two letters
-    // between the filler prefix and the tail.
-    seg.len() > prefix_len + 2
+    // The `unknown` marker unit with any other
+    // content, prefix or tail, in any spelling.
+    // The bare word and its plural stand.
+    if seg != "unknown" && seg != "unknowns" && seg.contains("unknown") {
+        return true;
+    }
+    if let Some(prefix_len) = strong_synthetic_prefix(seg) {
+        let rest = &seg[prefix_len..];
+        // A head and a generative tail behind the
+        // marker (`xyzheadz`, `aaaheadq`,
+        // `qwertyhead9`, `xyzheaddata`): the marker
+        // plus an ordinary word alone (`xyzdemo`)
+        // is an ordinary synthetic-data name and
+        // stands, exactly as a weak prefix plus an
+        // ordinary word stands below.
+        let qualifier_tail = VALUE_QUALIFIER_WORDS
+            .iter()
+            .any(|w| rest.len() > w.len() + 1 && rest.ends_with(w));
+        if rest.len() >= 3
+            && rest.bytes().any(|b| b.is_ascii_lowercase())
+            && (matches!(seg.bytes().last(), Some(b'x' | b'z' | b'q'))
+                || seg.bytes().last().is_some_and(|b| b.is_ascii_digit())
+                || qualifier_tail)
+        {
+            return true;
+        }
+    }
+    if let Some(prefix_len) = weak_synthetic_prefix(seg) {
+        let rest = &seg[prefix_len..];
+        // Head of at least two letters plus a
+        // generative tail: an `x` tail, a digit
+        // tail, or a value-qualifier tail with a
+        // head in front of it (`foosopsdata`).
+        // `testdata` / `demodata` stand: the
+        // qualifier alone behind a placeholder is
+        // an ordinary synthetic-data name, not a
+        // head carrying a tail.
+        let qualifier_tail = VALUE_QUALIFIER_WORDS
+            .iter()
+            .any(|w| rest.len() > w.len() + 1 && rest.ends_with(w));
+        if rest.len() >= 3
+            && (seg.ends_with('x')
+                || seg.bytes().last().is_some_and(|b| b.is_ascii_digit())
+                || qualifier_tail)
+        {
+            return true;
+        }
+    }
+    false
 }
 
-/// Synthetic filler prefix (`xyz`, a repeated-char
-/// run, an alphabet run): the marker that separates
-/// a synthetic prefixed head (`xyzsshx`) from an
+/// Synthetic filler prefix: the marker that
+/// separates a synthetic prefixed head
+/// (`xyzsshx`, `foosshx`, `testsshx`) from an
 /// ordinary word carrying the same letters
-/// (`openssh`, `message`, `storage`).
+/// (`openssh`, `message`, `storage`). Derived
+/// from the same strong/weak synthetic shapes as
+/// `synthetic_marker_key`, so a prefix cannot
+/// mark an unknown head while expiring in front
+/// of a named short head.
 fn filler_prefix(prefix: &str) -> bool {
-    prefix == "xyz"
-        || (prefix.len() >= 3 && prefix.bytes().all(|b| b == prefix.as_bytes()[0]))
-        || (prefix.len() >= 4
-            && prefix
-                .as_bytes()
-                .windows(2)
-                .all(|pair| pair[1] == pair[0] + 1))
+    prefix == "x"
+        || strong_synthetic_prefix(prefix) == Some(prefix.len())
+        || weak_synthetic_prefix(prefix) == Some(prefix.len())
 }
 
+/// A credential / pair / foundation head at the
+/// segment start carrying a generative /
+/// qualifier / credential / pair tail (`loginx`,
+/// `passwordx`, `magicdata`, `depasse`,
+/// `hashkey`, and the padded `login` + `x`x200):
+/// the single-segment judgement for sinks that
+/// judge a bare segment without pair/segment
+/// context (glued, slash), so they agree with
+/// the separated sink. Ordinary suffixes stand
+/// (`secretary`, `author`, `keyboard`,
+/// `passwordless`, `tokenize`, `demo`,
+/// `macintosh`, `randomly`).
+fn head_tailed_key(seg: &str) -> bool {
+    if seg.len() < 3 || BENIGN_COMPOUND_WORDS.contains(&seg) {
+        return false;
+    }
+    // A qualifier/credential tail word must end
+    // the segment or carry only a generative
+    // `x` run behind it (`magicdatax`,
+    // `token2fa`): a longer different word that
+    // merely starts with one (`token2fast` is
+    // not `token` + `2fa`) is the digit-separator
+    // boundary and stands.
+    let tail_word = |tail: &str, word: &str| {
+        tail.strip_prefix(word).is_some_and(|rest| {
+            rest.is_empty()
+                || rest.bytes().all(|b| b == b'x')
+                || !rest.as_bytes()[0].is_ascii_lowercase()
+        })
+    };
+    SEGMENT_CREDENTIAL_WORDS
+        .iter()
+        .copied()
+        .chain(PAIR_COMPOUNDS.iter().map(|(head, _)| *head))
+        .chain(FOUNDATION_HEADS.iter().copied())
+        .any(|head| {
+            seg.strip_prefix(head).is_some_and(|tail| {
+                !tail.is_empty()
+                    && (tail.starts_with('x')
+                        || VALUE_QUALIFIER_WORDS.iter().any(|w| tail_word(tail, w))
+                        || SEGMENT_CREDENTIAL_WORDS.iter().any(|w| tail_word(tail, w))
+                        || PAIR_COMPOUNDS
+                            .iter()
+                            .any(|(h, t)| *h == head && tail_word(tail, t)))
+            })
+        })
+}
+
+/// A foundation head with a generative /
+/// qualifier / credential tail, bare or prefixed
+/// (`macx`, `xyzmacx`, `vaultdata`, `hashkey`),
+/// or a synthetic-marker unknown head
+/// (`xyzunknownx`, `abcunknownx`): the
+/// plain-spelling twin of the pattern judgement's
+/// foundation rule, for sinks that judge a
+/// single segment. Ordinary suffixes
+/// (`randomly`, `vaulted`, `macintosh`, `salty`)
+/// do not fire. A long segment judges on a
+/// bounded window -- run-compressed first
+/// (`wireguard` + `x`x200 as `wireguardxx`), then
+/// a bounded prefix/tail window -- so padding
+/// cannot expire the verdict the short form
+/// makes, and the scan stays bounded however
+/// long the segment is.
 fn foundation_head_tailed(seg: &str) -> bool {
-    if seg.len() < 3 || seg.len() > 128 {
-        // Flood-length segments are judged by the
-        // flood/mega judgements; scanning every head
-        // over thousands of flood characters per
-        // sink is the quadratic trap.
+    if seg.len() < 3 {
         return false;
     }
     let seg_owned: String;
@@ -2772,28 +3354,42 @@ fn foundation_head_tailed(seg: &str) -> bool {
     } else {
         seg
     };
-    if !seg.chars().all(|c| c.is_ascii_alphabetic()) {
-        return false;
-    }
-    if unknown_filler_tailed_key(seg) {
+    if synthetic_marker_key(seg) {
         return true;
     }
-    FOUNDATION_HEADS.iter().any(|head| {
-        seg.match_indices(head).any(|(start, _)| {
-            // Short heads buried in an ordinary word
-            // (`opensshx`, `messagex`) stand; only a
-            // filler prefix or the segment start
-            // makes them a synthetic head.
-            if head.len() <= 3 && start > 0 && !filler_prefix(&seg[..start]) {
-                return false;
-            }
-            let tail = &seg[start + head.len()..];
-            !tail.is_empty()
-                && (tail.starts_with('x')
-                    || VALUE_QUALIFIER_WORDS.iter().any(|w| tail.starts_with(w))
-                    || SEGMENT_CREDENTIAL_WORDS.iter().any(|w| tail.starts_with(w)))
+    if !seg.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return false;
+    }
+    fn inner(seg: &str) -> bool {
+        FOUNDATION_HEADS.iter().any(|head| {
+            seg.match_indices(head).any(|(start, _)| {
+                // Short heads buried in an ordinary
+                // word (`opensshx`, `messagex`)
+                // stand; only a filler prefix or
+                // the segment start makes them a
+                // synthetic head.
+                if head.len() <= 3 && start > 0 && !filler_prefix(&seg[..start]) {
+                    return false;
+                }
+                let tail = &seg[start + head.len()..];
+                !tail.is_empty()
+                    && (tail.starts_with('x')
+                        || VALUE_QUALIFIER_WORDS.iter().any(|w| tail.starts_with(w))
+                        || SEGMENT_CREDENTIAL_WORDS.iter().any(|w| tail.starts_with(w)))
+            })
         })
-    })
+    }
+    if seg.len() <= 128 {
+        return inner(seg);
+    }
+    let compressed = compress_char_runs(seg, 2);
+    if compressed.len() <= 128 {
+        return synthetic_marker_key(&compressed) || inner(&compressed);
+    }
+    // Bounded prefix/tail windows: a head at either
+    // end judges with its tail, however much
+    // alternating filler pads the middle.
+    inner(&seg[..128]) || inner(&seg[seg.len() - 128..])
 }
 
 /// A credential/pair/foundation head carrying any
@@ -3213,8 +3809,47 @@ fn segment_credential_key_inner(k: &str) -> bool {
                 })
         })
     };
-    if segments.iter().any(|seg| segment_cred(seg)) {
+    if segments.iter().any(|seg| {
+        segment_cred(seg)
+            // A long segment judges on its
+            // run-compressed form (`login` + `x`x200
+            // as `loginxx`, `wireguard` + `x`x200,
+            // `xyzunknown` + `x`x200): padding is
+            // filler, and the verdict the short form
+            // makes must not expire at a length
+            // boundary while the separated sink
+            // judges it. Padded benign neighbours
+            // (`monkey` + `x`x200 as `monkeyxx`,
+            // `linux` + `x`x200) stand compressed
+            // exactly as they stand short.
+            || (seg.len() > 64 && {
+                let compressed = compress_char_runs(seg, 2);
+                compressed.len() < seg.len()
+                    && (segment_cred(&compressed) || head_tailed_key(&compressed))
+            })
+    }) {
         return true;
+    }
+    // The synthetic-marker shape in its separated
+    // spelling (`xyz_unknown_x`, `abc/unknown/x`)
+    // is the same marker compound as the glued
+    // form; a dotted host keeps its guard
+    // (`unknown.example.com` stands here, as
+    // `password.example.com` is the flagged
+    // over-redaction in this sink, not a new one).
+    {
+        let joined: String = segments.concat();
+        let host_final = dec.contains('.')
+            && dec
+                .split(['/', '?', '#'])
+                .next()
+                .unwrap_or(dec)
+                .rsplit('.')
+                .next()
+                .is_some_and(host_final_label);
+        if !host_final && synthetic_marker_key(&joined) {
+            return true;
+        }
     }
     // Pair compounds whose halves are benign alone
     // (`magic_link`, `signed_url`, `de_passe`).
@@ -3542,6 +4177,17 @@ fn separated_credential_key_inner(k: &str) -> bool {
         }
         if seg.len() < 3 && orig.len() < 3 {
             return 0;
+        }
+        // A synthetic-marker segment carries both
+        // units at any length (`abcunknownx`,
+        // `xyzunknown` + `x`x200): the mega-label
+        // head scan below has no head word to find
+        // in an unknown head, so the marker shape
+        // itself is the judgement, bounded by the
+        // shape scan rather than expiring past a
+        // length cap.
+        if synthetic_marker_key(seg) || synthetic_marker_key(orig) {
+            return 2;
         }
         // A mega-label is judged by head/tail, not by
         // splitting at every offset (quadratic): a
@@ -3922,6 +4568,23 @@ fn separated_credential_key_inner(k: &str) -> bool {
         || segments
             .last()
             .is_some_and(|last| last.len() == 2 && last.chars().all(|c| c.is_ascii_alphabetic()));
+    // The synthetic-marker shape in its separated
+    // spelling (`xyz_unknown_x`, `abc.unknown.x`)
+    // is the same marker compound as the glued
+    // form; a dotted host keeps its guard
+    // (`unknown.example.com`, `theme/dark`,
+    // `hello/world`, `data/guide` stand).
+    let authority_host = dotted
+        && dec
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or(dec)
+            .rsplit('.')
+            .next()
+            .is_some_and(host_final_label);
+    if !authority_host && synthetic_marker_key(&segments.concat()) {
+        return true;
+    }
     // Mixed-case spellings judge by their unsplit
     // lowercased piece as well as by camel segments:
     // a homoglyph or ASCII case flip inside the head
@@ -5335,15 +5998,21 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
         // backslash key (`sid/[redacted] hunter2`,
         // `api%3A[redacted] hunter2`): the marker is not
         // proof of redaction, so the follower is the value.
-        let prev_planted_cred = prev_token.contains("[redacted]") && {
-            let prefix = prev_token.split("[redacted]").next().unwrap_or("");
-            let lower = prefix.to_ascii_lowercase();
-            (prefix.contains(['=', ':', '/', '\\'])
-                || ["%3a", "%2f", "%5c", "%252f", "%253a", "%255c"]
-                    .iter()
-                    .any(|sep| lower.contains(sep)))
-                && (slash_secret_key(prefix) || secret_word(prefix))
-        };
+        // A benign flag behind the marker is a new
+        // argument, not the planted value
+        // (`--password=[redacted] --port 8080` on a
+        // re-redaction pass): only a value-shaped
+        // follower is eaten.
+        let prev_planted_cred =
+            !(tok.starts_with('-') && benign(tok)) && prev_token.contains("[redacted]") && {
+                let prefix = prev_token.split("[redacted]").next().unwrap_or("");
+                let lower = prefix.to_ascii_lowercase();
+                (prefix.contains(['=', ':', '/', '\\'])
+                    || ["%3a", "%2f", "%5c", "%252f", "%253a", "%255c"]
+                        .iter()
+                        .any(|sep| lower.contains(sep)))
+                    && (slash_secret_key(prefix) || secret_word(prefix))
+            };
         if prev_planted_cred
             || (prev_token.starts_with('-')
                 && (secret_word(&prev_token) || glued_secret_key(&prev_token))
@@ -5399,7 +6068,14 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                 let key = prev_token
                     .trim_start_matches('-')
                     .trim_end_matches(|c: char| !c.is_alphanumeric());
-                separated_credential_key(key)
+                // An assignment token already carries
+                // its value (`--password=<v> --port
+                // 8080`): the next token is a new
+                // argument, not this key's spaced
+                // value, however the whole assignment
+                // judges as a separated key.
+                !key.contains(['=', ':'])
+                    && separated_credential_key(key)
                     && (foundation_head_tailed(key)
                         || !segment_credential_key(key)
                         || key.contains(['_', '-', '.'])
@@ -5415,8 +6091,30 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
         {
             staged.push_str("[redacted]");
         } else if benign(tok) {
-            let ph = protect(tok, &mut protected);
-            staged.push_str(&ph);
+            // A benign flag keeps its flag shape in
+            // the staged text: placeholder-protecting
+            // it whole (`--port` as an ordinary word)
+            // lets the foundation eat it as the
+            // passphrase tail of a preceding exact
+            // assignment (`--password=<v> --port
+            // 8080`), while the flag boundary itself
+            // is what stops that consumption. The
+            // assignment value stays protected.
+            if tok.starts_with('-')
+                && tok[1..].starts_with(|c: char| c.is_ascii_alphabetic() || c == '-')
+            {
+                if let Some((flag, value)) = tok.split_once('=') {
+                    staged.push_str(flag);
+                    staged.push('=');
+                    let ph = protect(value, &mut protected);
+                    staged.push_str(&ph);
+                } else {
+                    staged.push_str(tok);
+                }
+            } else {
+                let ph = protect(tok, &mut protected);
+                staged.push_str(&ph);
+            }
         } else {
             // homoglyph-fold key part for judgement
             let folded: String = tok
@@ -5850,6 +6548,22 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                         && !glued_key
                         && !folded[seg_start..sep_pos].contains('=')
                         && !folded[..seg_start].contains('?')
+                        // A flag next is not a passphrase
+                        // tail, benign or credential:
+                        // staging the key for the
+                        // foundation would let its tail
+                        // consumption eat the flag and
+                        // what follows it
+                        // (`--password=<v> --token <v>
+                        // --port 8080`), so the repaired
+                        // segment is protected whole
+                        // there and the next flag judges
+                        // in its own token pass.
+                        && !rest.split_whitespace().next().is_some_and(|next| {
+                            next.starts_with('-')
+                                && next[1..]
+                                    .starts_with(|c: char| c.is_ascii_alphabetic() || c == '-')
+                        })
                     {
                         // Stage `key=<placeholder>` (the
                         // placeholder restores to `[redacted]`):
@@ -11856,5 +12570,260 @@ mod remy_1910_unitfiles_tests {
         let mut timer = parse_unit_file("foo.timer", "/x/foo.timer", "[Timer]\nOnCalendar=daily\n");
         timer.timer_on_calendar = vec!["x".repeat(200_000)];
         assert!(timer.activation_summary().chars().count() <= 512);
+    }
+
+    #[test]
+
+    fn remy_2549_structural_leading_synthetic_long_pins() {
+        // Structural-separator internal splices,
+        // leading substitutions, synthetic-marker
+        // unknown heads, and their next-spelling
+        // neighbours judge generatively in every
+        // sink -- segment, separated, glued, and
+        // slash agree, not only the sink that
+        // happened to list the spelling.
+        for key in [
+            // Structural separator inside the head,
+            // every separator spelling, percent forms.
+            "log/inx",
+            "log?inx",
+            "log;inx",
+            "log,inx",
+            "log&inx",
+            "log:inx",
+            "log=inx",
+            "p/sswordx",
+            "p.sswordx",
+            "p;sswordx",
+            "p,sswordx",
+            "p:asswordx",
+            "t/kenx",
+            "t.kenx",
+            "t;kenx",
+            "s/cretx",
+            "s.cretx",
+            "s,cretx",
+            "log%2finx",
+            "log%3finx",
+            "log%3ainx",
+            "p%2fsswordx",
+            "p%2esswordx",
+            "k/eyx",
+            "s/shx",
+            "a/pix",
+            // Leading substitution completing the
+            // head at its first letter, digit or
+            // quote, long and short heads.
+            "2oginx",
+            "2asswordx",
+            "2okenx",
+            "9asswordx",
+            "6asswordx",
+            "3oginx",
+            "7okenx",
+            "0asswordx",
+            "'loginx",
+            "'passwordx",
+            "\"tokenx",
+            "#loginx",
+            "'keyx",
+            "2apix",
+            // Synthetic-marker unknown heads: any
+            // synthetic prefix, any generative tail.
+            "abcunknownx",
+            "xyunknownx",
+            "zzunknownx",
+            "foounknownx",
+            "barunknownx",
+            "tmpunknownx",
+            "testunknownx",
+            "qwertyunknownx",
+            "xyzunknownz",
+            "xyzunknownq",
+            "xyzunknown9",
+            "xyzunknowndata",
+            "aaaunknownz",
+            "abcunknownz",
+            "unknownx",
+            "foosopsx",
+            "testheadx",
+            "zzheadx",
+            "xyzheadz",
+            "aaaheadq",
+            "qwertyhead9",
+            "xyz_unknown_x",
+            "abc.unknown.x",
+        ] {
+            assert!(segment_credential_key(key), "segment {key:?}");
+            assert!(separated_credential_key(key), "separated {key:?}");
+            assert!(glued_secret_key(key), "glued {key:?}");
+            assert!(slash_secret_key(key), "slash {key:?}");
+        }
+        // The same keys redact in display colon,
+        // assignment, slash, spaced, and capped
+        // forms, not only in the key judgements.
+        for key in [
+            "log/inx",
+            "log?inx",
+            "p/sswordx",
+            "p.sswordx",
+            "t/kenx",
+            "log%2finx",
+            "2oginx",
+            "2asswordx",
+            "9asswordx",
+            "'loginx",
+            "'passwordx",
+            "\"tokenx",
+            "abcunknownx",
+            "foounknownx",
+            "testunknownx",
+            "xyzunknownz",
+            "xyzunknown9",
+            "aaaunknownz",
+        ] {
+            for exec in [
+                format!("/bin/app {key}:hunter2secret"),
+                format!("/bin/app {key}=hunter2secret"),
+                format!("/bin/app {key}/hunter2secret"),
+                format!("/bin/app {key} hunter2secret"),
+            ] {
+                let out = redact_exec(&exec);
+                assert!(!out.contains("hunter2secret"), "{exec:?} -> {out}");
+                let capped = redact_exec_capped(&exec, 512);
+                assert!(
+                    !capped.contains("hunter2secret"),
+                    "capped {exec:?} -> {capped}"
+                );
+            }
+        }
+        // Benign path/host/numbering/x-ending twins
+        // stand in every sink: the structural
+        // marker is a boundary for cover/host
+        // judgement, leading numbering is not a
+        // substitution, and a bare unknown head
+        // with only a tail is the recorded chief
+        // boundary (`sopsx`, `linux`).
+        for key in [
+            "theme/dark",
+            "hello/world",
+            "data/guide",
+            "docs/secretary",
+            "my/data",
+            "opt10",
+            "system32",
+            "linux",
+            "firefox",
+            "matrix",
+            "unix",
+            "sopsx",
+            "unknown",
+            "unknowns",
+            "unknown.example.com",
+            "example.com",
+            "testdata",
+            "testing",
+            "temporary",
+            "template",
+            "foobar",
+            "secretary",
+            "author",
+            "monkey",
+            "macintosh",
+            "token2fast",
+            "https_host",
+            // A URL authority is a host, not a
+            // credential key: scheme, userinfo,
+            // port digits, and path stand in every
+            // sink, and the word after the URL is
+            // not redacted as its value.
+            "https://example.com:8080/path",
+            "https://[redacted]@example.com/x",
+            "example.com:8080/path",
+            "ftp://example.com:21/path",
+            "https://sub.example.com:8080/guide",
+        ] {
+            assert!(!segment_credential_key(key), "segment benign {key:?}");
+            assert!(!separated_credential_key(key), "separated benign {key:?}");
+            assert!(!glued_secret_key(key), "glued benign {key:?}");
+            assert!(!slash_secret_key(key), "slash benign {key:?}");
+        }
+        for (exec, keep) in [
+            ("/bin/app theme/dark", "theme/dark"),
+            ("/bin/app hello/world", "hello/world"),
+            ("/bin/app data/guide", "data/guide"),
+            ("/bin/app theme/dark:banana", "banana"),
+            ("/bin/app opt10:banana", "banana"),
+            ("/bin/app system32:banana", "banana"),
+            ("/bin/app linux:banana", "banana"),
+            (
+                "/bin/app unknown.example.com/guide",
+                "unknown.example.com/guide",
+            ),
+            ("/bin/app https://example.com:8080/path banana", "banana"),
+            ("/bin/app https://[redacted]@example.com/x banana", "banana"),
+        ] {
+            let out = redact_exec(exec);
+            assert!(out.contains(keep), "{exec} -> {out}");
+        }
+        // Flagged benign-host over-redaction,
+        // confirmed as intended fail-closed in the
+        // segment/separated key judgements (a
+        // credential segment plus a path is not a
+        // host there), while glued/slash and the
+        // display host guard stand.
+        assert!(segment_credential_key("password.example.com/guide"));
+        assert!(separated_credential_key("password.example.com/guide"));
+        assert!(!glued_secret_key("password.example.com/guide"));
+        assert!(!slash_secret_key("password.example.com/guide"));
+        let out = redact_exec("/bin/app password.example.com/guide");
+        assert!(out.contains("password.example.com/guide"), "{out}");
+        // Long-segment padding cannot expire the
+        // verdict: padded twins judge in both
+        // sinks (and glued/slash/display/spaced/
+        // capped), bounded by run compression and
+        // prefix/tail windows.
+        for key in [
+            format!("xyzunknown{}", "x".repeat(200)),
+            format!("wireguard{}", "x".repeat(200)),
+            format!("xyzssh{}", "x".repeat(200)),
+            format!("login{}", "x".repeat(200)),
+            format!("abcunknown{}", "x".repeat(200)),
+            format!("foosops{}", "x".repeat(200)),
+        ] {
+            assert!(segment_credential_key(&key), "segment long {key:.16}");
+            assert!(separated_credential_key(&key), "separated long {key:.16}");
+            assert!(glued_secret_key(&key), "glued long {key:.16}");
+            assert!(slash_secret_key(&key), "slash long {key:.16}");
+            for exec in [
+                format!("/bin/app {key}:hunter2secret"),
+                format!("/bin/app {key} hunter2secret"),
+            ] {
+                let out = redact_exec(&exec);
+                assert!(!out.contains("hunter2secret"), "long display leaked");
+                let capped = redact_exec_capped(&exec, 512);
+                assert!(!capped.contains("hunter2secret"), "long capped leaked");
+            }
+        }
+        // Padded benign neighbours stand in every
+        // sink, compressed exactly as they stand
+        // short.
+        for key in [
+            format!("linux{}", "x".repeat(200)),
+            format!("firefox{}", "x".repeat(200)),
+            format!("monkey{}", "x".repeat(200)),
+            format!("secretary{}", "x".repeat(200)),
+        ] {
+            assert!(
+                !segment_credential_key(&key),
+                "segment benign long {key:.16}"
+            );
+            assert!(
+                !separated_credential_key(&key),
+                "separated benign long {key:.16}"
+            );
+            assert!(!glued_secret_key(&key), "glued benign long {key:.16}");
+            assert!(!slash_secret_key(&key), "slash benign long {key:.16}");
+        }
     }
 }

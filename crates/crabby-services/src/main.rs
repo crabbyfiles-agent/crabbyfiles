@@ -1191,29 +1191,40 @@ fn contains_secret(text: &str) -> bool {
     // the key-run scan above stops at the joiner,
     // so the persist gate waved through what
     // display redacts. Judge the candidate key
-    // before its value separator whole. The joiner
-    // is a category, not a list: any non-key
-    // character inside the candidate (symbol-leet
-    // `log\u{00a1}nx`, `p\u{00a3}sswordx`, a splice run)
-    // takes the same whole-key judgement, or the
-    // next symbol spelling expires here while
-    // display and spaced judge it.
+    // before its value separator whole: the last
+    // separator of each kind, so a structural
+    // splice inside the key (`log/inx:hunter`,
+    // `p/sswordx=hunter`, `log/inx/hunter`) is
+    // judged as the whole key it spells, not as
+    // the benign-looking run before its first
+    // separator. The joiner is a category, not a
+    // list: any non-key character inside the
+    // candidate (symbol-leet `log\u{00a1}nx`,
+    // `p\u{00a3}sswordx`, a leading substitution
+    // `'loginx:hunter`, a splice run) takes the
+    // same whole-key judgement, or the next
+    // symbol spelling expires here while display
+    // and spaced judge it. Benign candidates stand
+    // by the same judgements (`theme/dark:banana`,
+    // `hello/world:banana`, `data/guide:banana`,
+    // `monkey=banana`, `code.service:8080`).
     for token in decoded.split_whitespace() {
-        let Some(sep) = token.find([':', '=', '/']) else {
-            continue;
-        };
-        let (key, rest) = token.split_at(sep);
-        if key
-            .chars()
-            .any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
-            && crabby_services::unitfiles::separated_credential_key(key)
-            && rest[1..]
-                .trim_start_matches(['/', '\\', ' ', '\t', '"', '\'', '='])
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_alphanumeric())
-        {
-            return true;
+        for sep_char in [':', '=', '/', '\\'] {
+            let Some(sep) = token.rfind(sep_char) else {
+                continue;
+            };
+            let (key, rest) = token.split_at(sep);
+            if !key.is_empty()
+                && (crabby_services::unitfiles::separated_credential_key(key)
+                    || crabby_services::unitfiles::glued_secret_key(key))
+                && rest[1..]
+                    .trim_start_matches(['/', '\\', ' ', '\t', '"', '\'', '='])
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric())
+            {
+                return true;
+            }
         }
     }
     // Spaced credential key the shared judgements
@@ -7674,5 +7685,104 @@ mod remy_1910_main_tests {
         // bounded prefix, normal text unchanged.
         assert_eq!(sanitize_query_text(&"\u{200b}".repeat(500_000), 16), "");
         assert_eq!(sanitize_query_text("cron", 16), "cron");
+    }
+    #[test]
+    fn remy_2549_contains_structural_leading_synthetic_long_pins() {
+        // The persist/confirm gate and the spaced
+        // sink judge the same structural-splice,
+        // leading-substitution, synthetic-marker,
+        // and padded long-segment keys the display
+        // redactor repairs, in colon, assignment,
+        // slash, and spaced forms.
+        for key in [
+            "log/inx",
+            "log?inx",
+            "log;inx",
+            "p/sswordx",
+            "p.sswordx",
+            "t/kenx",
+            "s/cretx",
+            "log%2finx",
+            "p%2fsswordx",
+            "2oginx",
+            "2asswordx",
+            "9asswordx",
+            "6asswordx",
+            "'loginx",
+            "'passwordx",
+            "\"tokenx",
+            "abcunknownx",
+            "foounknownx",
+            "testunknownx",
+            "qwertyunknownx",
+            "xyzunknownz",
+            "xyzunknown9",
+            "xyzunknowndata",
+            "aaaunknownz",
+        ] {
+            for input in [
+                format!("{key}:hunter2secret"),
+                format!("{key}=hunter2secret"),
+                format!("{key}/hunter2secret"),
+                format!("{key} hunter2secret"),
+            ] {
+                assert!(contains_secret(&input), "contains {input:?}");
+                let out = redact_secrets(&input);
+                assert!(!out.contains("hunter2secret"), "{input:?} -> {out}");
+            }
+        }
+        // Padded long-segment twins judge in the
+        // persist gate and spaced sink too; padding
+        // does not expire the verdict.
+        for key in [
+            format!("xyzunknown{}", "x".repeat(200)),
+            format!("wireguard{}", "x".repeat(200)),
+            format!("xyzssh{}", "x".repeat(200)),
+            format!("login{}", "x".repeat(200)),
+        ] {
+            for input in [
+                format!("{key}:hunter2secret"),
+                format!("{key} hunter2secret"),
+            ] {
+                assert!(contains_secret(&input), "contains long {input:.24}");
+                let out = redact_secrets(&input);
+                assert!(!out.contains("hunter2secret"), "long redact leaked");
+            }
+        }
+        // Benign path/host/numbering/x-ending twins
+        // stand in the persist gate and spaced sink.
+        for input in [
+            "theme/dark",
+            "hello/world",
+            "data/guide",
+            "theme/dark:banana",
+            "hello/world:banana",
+            "data/guide:banana",
+            "opt10:banana",
+            "system32:banana",
+            "linux:banana",
+            "firefox:banana",
+            "sopsx:banana",
+            "password.example.com/guide",
+            "unknown.example.com/guide",
+            "monkey=banana",
+            "author=alice",
+            "code.service:8080",
+            "example.com:8080",
+            "token2fast:banana",
+        ] {
+            assert!(!contains_secret(input), "benign contains {input:?}");
+        }
+        for (input, keep) in [
+            ("theme/dark banana", "theme/dark"),
+            ("hello/world banana", "hello/world"),
+            ("data/guide banana", "data/guide"),
+            ("opt10 banana", "opt10"),
+            ("linux banana", "linux"),
+        ] {
+            let out = redact_secrets(input);
+            assert!(out.contains(keep), "{input} -> {out}");
+            assert!(out.contains("banana"), "{input} -> {out}");
+        }
     }
 }
