@@ -131,6 +131,36 @@ pub fn xml_escape_with_apos(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
+/// Append `s` HTML-escaped to `out` in one pass: `&`, `<`,
+/// `>`, `"`, and `'` become `&amp;`, `&lt;`, `&gt;`,
+/// `&quot;`, and `&#39;`; every other character passes
+/// through unchanged (including newlines and controls).
+/// This is the exact mapping the mail, calendar, and
+/// browser copies used; it differs from
+/// [`xml_escape_with_apos`] only in the apostrophe entity.
+pub fn html_escape_into(out: &mut String, s: &str) {
+    let mut rest = s;
+    while let Some(at) = rest.find(['&', '<', '>', '"', '\'']) {
+        out.push_str(&rest[..at]);
+        out.push_str(match &rest[at..at + 1] {
+            "&" => "&amp;",
+            "<" => "&lt;",
+            ">" => "&gt;",
+            "\"" => "&quot;",
+            _ => "&#39;",
+        });
+        rest = &rest[at + 1..];
+    }
+    out.push_str(rest);
+}
+
+/// Return `s` HTML-escaped; see [`html_escape_into`].
+pub fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    html_escape_into(&mut out, s);
+    out
+}
+
 /// Last line of command output for an error message, trimmed;
 /// `"no output"` when the text is empty or whitespace only,
 /// exactly as the local copies behaved.
@@ -1000,14 +1030,14 @@ mod tests {
         clean_id, clean_label, clean_line, escape_colon_equals_field, escape_field,
         escape_field_replace_chain, escape_percent_field, escape_pipe_comma_field,
         escape_pipe_field, find_bytes, finite_clamp, finite_in, finite_or_none, fold_line,
-        hex_encode, hex_val, is_format_char, is_sha256_hex, is_word_char, json_escape, json_quote,
-        last_line_or_no_output, money, nonnegative, on_off, one_of_field, pad_align, param_or,
-        parse_bool, parse_canonical_u64_field, parse_trimmed_canonical_i64_field,
-        parse_trimmed_canonical_u64_field, parse_u64_field, plain_uint, positive, reject_duplicate,
-        skip_ws, truncate_bytes, truncate_bytes_string, unescape_field, unhex, url_encode,
-        utf8_args, utf8_len, valid_object_path, valid_record_text, valid_record_text_short,
-        valid_store_text, valid_store_text_short, wide, write_json_string, write_offset_error,
-        xml_escape, xml_escape_with_apos, yes_no_field,
+        hex_encode, hex_val, html_escape, html_escape_into, is_format_char, is_sha256_hex,
+        is_word_char, json_escape, json_quote, last_line_or_no_output, money, nonnegative, on_off,
+        one_of_field, pad_align, param_or, parse_bool, parse_canonical_u64_field,
+        parse_trimmed_canonical_i64_field, parse_trimmed_canonical_u64_field, parse_u64_field,
+        plain_uint, positive, reject_duplicate, skip_ws, truncate_bytes, truncate_bytes_string,
+        unescape_field, unhex, url_encode, utf8_args, utf8_len, valid_object_path,
+        valid_record_text, valid_record_text_short, valid_store_text, valid_store_text_short, wide,
+        write_json_string, write_offset_error, xml_escape, xml_escape_with_apos, yes_no_field,
     };
 
     #[test]
@@ -1802,6 +1832,23 @@ mod tests {
         );
         assert_eq!(xml_escape_with_apos("&apos;"), "&amp;apos;");
         assert_eq!(xml_escape_with_apos("&lt;"), "&amp;lt;");
+    }
+
+    #[test]
+    fn html_escape_pins_numeric_apostrophe_and_passthrough() {
+        assert_eq!(html_escape(""), "");
+        assert_eq!(html_escape("plain"), "plain");
+        assert_eq!(
+            html_escape("a&b<c>d\"e'f"),
+            "a&amp;b&lt;c&gt;d&quot;e&#39;f"
+        );
+        assert_eq!(html_escape("&#39;"), "&amp;#39;");
+        // Newlines, tabs, controls, and non-ASCII pass through
+        // exactly as the mail/calendar/browser copies behaved.
+        assert_eq!(html_escape("a\nb\tc\u{1}é"), "a\nb\tc\u{1}é");
+        let mut out = String::from("prefix:");
+        html_escape_into(&mut out, "<x>");
+        assert_eq!(out, "prefix:&lt;x&gt;");
     }
 
     #[test]
