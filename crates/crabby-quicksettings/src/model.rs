@@ -791,18 +791,7 @@ pub fn is_leap(y: i64) -> bool {
     foundation::time::is_leap_year(y)
 }
 pub fn days_in_month(y: i64, m: u32) -> u32 {
-    match m {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if is_leap(y) {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 0,
-    }
+    foundation::time::days_in_month(y, m)
 }
 /// Days since 1970-01-01 for a civil date (Howard Hinnant's algorithm).
 pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
