@@ -364,8 +364,17 @@ pub fn unique_new_name(existing: &[String], base: &str, ext: &str) -> String {
     // Index once: rescanning `existing` per candidate was
     // quadratic when many numbered names were taken. The
     // fold is ASCII-only, matching eq_ignore_ascii_case.
-    let taken_set: std::collections::HashSet<String> =
-        existing.iter().map(|e| e.to_ascii_lowercase()).collect();
+    // Only a name that could equal a candidate is folded:
+    // candidates are `base+ext` or `base N ext` with N at
+    // most existing.len()+1, so anything longer than that
+    // shape is length-rejected in O(1) instead of folding
+    // (and allocating) a megabyte existing name per call.
+    let max_candidate = base.len() + 1 + (existing.len() + 1).to_string().len() + ext.len();
+    let taken_set: std::collections::HashSet<String> = existing
+        .iter()
+        .filter(|e| e.len() <= max_candidate)
+        .map(|e| e.to_ascii_lowercase())
+        .collect();
     let taken = |n: &str| taken_set.contains(&n.to_ascii_lowercase());
     let first = format!("{base}{ext}");
     if !taken(&first) {
@@ -1178,6 +1187,23 @@ mod lane3_1511_tests {
         assert_eq!(
             unique_new_name(&existing, "New folder", ""),
             "New folder 5000"
+        );
+    }
+
+    #[test]
+    fn remy_2615_unique_new_name_skips_overlong_existing() {
+        // Megabyte existing names are length-rejected before
+        // folding; numbering still resolves case-insensitively.
+        let existing = vec![
+            "x".repeat(1_000_000),
+            "new folder".to_string(),
+            "NEW FOLDER 2".to_string(),
+            "y".repeat(1_000_000),
+        ];
+        assert_eq!(unique_new_name(&existing, "New folder", ""), "New folder 3");
+        assert_eq!(
+            unique_new_name(&existing, "New file", ".txt"),
+            "New file.txt"
         );
     }
 }

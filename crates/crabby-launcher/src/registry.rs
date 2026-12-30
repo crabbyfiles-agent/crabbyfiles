@@ -671,9 +671,18 @@ impl Registry {
     /// First-entry-per-id index for bulk lookups; resolution
     /// matches [`Registry::get`] exactly (first match wins).
     pub(crate) fn by_id_index(&self) -> std::collections::HashMap<&str, &AppEntry> {
-        let mut by_id = std::collections::HashMap::with_capacity(self.apps.len());
-        for a in &self.apps {
-            by_id.entry(a.id.as_str()).or_insert(a);
+        // Bounded like the registry itself: a forged registry
+        // past MAX_REGISTRY_APPS, or with megabyte ids, must
+        // not reserve/hash unbounded state for one lookup
+        // table. Clean ids are at most MAX_ID_CHARS, so an id
+        // past the byte ceiling below can never be looked up
+        // by a clean caller and is skipped before hashing.
+        let mut by_id =
+            std::collections::HashMap::with_capacity(self.apps.len().min(MAX_REGISTRY_APPS));
+        for a in self.apps.iter().take(MAX_REGISTRY_APPS) {
+            if a.id.len() <= crate::persist::MAX_ID_CHARS * 4 {
+                by_id.entry(a.id.as_str()).or_insert(a);
+            }
         }
         by_id
     }
@@ -857,6 +866,7 @@ impl Registry {
         let mut rows: Vec<(&AppEntry, Usage)> = self
             .usage
             .iter()
+            .take(crate::persist::MAX_USAGE_ROWS)
             .filter(|(_, u)| u.launches > 0 && u.last_launched_unix > 0)
             .filter_map(|(id, u)| by_id.get(id.as_str()).map(|a| (*a, *u)))
             .collect();
@@ -875,6 +885,7 @@ impl Registry {
         let mut rows: Vec<(&AppEntry, Usage)> = self
             .usage
             .iter()
+            .take(crate::persist::MAX_USAGE_ROWS)
             .filter(|(_, u)| u.launches > 0)
             .filter_map(|(id, u)| by_id.get(id.as_str()).map(|a| (*a, *u)))
             .collect();
@@ -894,13 +905,19 @@ impl Registry {
     /// their own section); never-launched apps are not suggested.
     pub fn suggested(&self, limit: usize, now_unix: i64) -> Vec<&AppEntry> {
         let by_id = self.by_id_index();
-        let pinned: std::collections::HashSet<&str> =
-            self.pinned.iter().map(String::as_str).collect();
+        let pinned: std::collections::HashSet<&str> = self
+            .pinned
+            .iter()
+            .take(crate::persist::MAX_PINS)
+            .filter(|id| id.len() <= crate::persist::MAX_ID_CHARS * 4)
+            .map(String::as_str)
+            .collect();
         // Fold each name once for the tiebreak instead of
         // re-lowercasing both names on every comparison.
         let mut rows: Vec<(f64, String, &AppEntry)> = self
             .usage
             .iter()
+            .take(crate::persist::MAX_USAGE_ROWS)
             .filter(|(id, u)| u.launches > 0 && !pinned.contains(id.as_str()))
             .filter_map(|(id, u)| {
                 by_id

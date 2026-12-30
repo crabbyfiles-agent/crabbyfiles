@@ -407,8 +407,24 @@ pub fn recommended(
     // Index once: per-usage-row linear pin/app scans were
     // quadratic in a forged registry (usage x pinned/apps).
     let by_id = reg.by_id_index();
-    let pinned: std::collections::HashSet<&str> = reg.pinned.iter().map(String::as_str).collect();
-    for (id, usage) in &reg.usage {
+    // Cap every scan at the registry's own bounds: fields
+    // are pub, so a forged registry (megabyte pin/usage ids,
+    // a million usage rows) must not make one Recommended
+    // call hash/clone/sort unbounded state to return at
+    // most 256 items. With usage capped, `out` is bounded
+    // by MAX_USAGE_ROWS + the 4,096 recent-file scan below
+    // before the sort.
+    let pinned: std::collections::HashSet<&str> = reg
+        .pinned
+        .iter()
+        .take(crate::persist::MAX_PINS)
+        .filter(|id| id.len() <= crate::persist::MAX_ID_CHARS * 4)
+        .map(String::as_str)
+        .collect();
+    for (id, usage) in reg.usage.iter().take(crate::persist::MAX_USAGE_ROWS) {
+        if id.len() > crate::persist::MAX_ID_CHARS * 4 {
+            continue;
+        }
         if usage.last_launched_unix <= 0 || usage.launches == 0 {
             continue;
         }
@@ -1063,5 +1079,49 @@ mod lane3_1511_tests {
             vec![('#', 0), ('B', 1)]
         );
         assert_eq!(letter_index(&["  Alpha"]), vec![('A', 0)]);
+    }
+
+    #[test]
+    fn remy_2615_recommended_forged_registry_is_bounded() {
+        let mut reg = Registry::with_suite();
+        let id = reg.apps[0].id.clone();
+        // Megabyte pin/usage ids and a usage flood past the
+        // registry cap: none may be hashed/cloned/sorted
+        // whole, and the real row still surfaces.
+        reg.pinned = vec!["p".repeat(1_000_000)];
+        for i in 0..(crate::persist::MAX_USAGE_ROWS + 64) {
+            reg.usage.insert(
+                format!("forged:{i:06}"),
+                Usage {
+                    launches: 1,
+                    last_launched_unix: 9_999,
+                },
+            );
+        }
+        reg.usage.insert(
+            "u".repeat(1_000_000),
+            Usage {
+                launches: 1,
+                last_launched_unix: 9_999,
+            },
+        );
+        reg.usage.insert(
+            id.clone(),
+            Usage {
+                launches: 3,
+                last_launched_unix: 1_000,
+            },
+        );
+        // Usage iteration is by id: "forged:..." rows fill
+        // the cap before "suite:..." is reached, so the
+        // result is bounded and empty rather than a flood.
+        let rec = recommended(&reg, &[], 10_000, 256, true);
+        assert!(rec.len() <= 256);
+        // Without the flood, the real row surfaces and a
+        // megabyte pin does not hide it.
+        reg.usage.retain(|k, _| k == &id);
+        let rec = recommended(&reg, &[], 10_000, 10, true);
+        assert_eq!(rec.len(), 1);
+        assert_eq!(rec[0].id, id);
     }
 }

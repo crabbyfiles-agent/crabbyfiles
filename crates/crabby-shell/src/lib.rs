@@ -1434,10 +1434,18 @@ impl ClipboardHistory {
         self.entries.clear();
     }
     pub fn search(&self, query: &str) -> Vec<&String> {
+        // Bounded query scan, as in filter_apps: an overlong
+        // query matches nothing, never a truncated prefix.
+        // A megabyte of spaces must not trim to empty and
+        // fail open to every entry. Entries past the push
+        // cap (forged state) are not folded whole either.
+        if query.chars().take(257).count() > 256 {
+            return Vec::new();
+        }
         let q = query.trim().to_lowercase();
         self.entries
             .iter()
-            .filter(|e| q.is_empty() || e.to_lowercase().contains(&q))
+            .filter(|e| q.is_empty() || (e.len() <= 64 * 1024 && e.to_lowercase().contains(&q)))
             .collect()
     }
 }
@@ -2405,5 +2413,22 @@ mod lane3_1511_tests {
         // the scan stops before ever reaching the second dir.
         assert!(discover_apps_in(&[flooded, valid]).is_empty());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn remy_2615_clipboard_search_overlong_query_fails_closed() {
+        let mut h = ClipboardHistory::new(10);
+        assert!(h.push("hello world"));
+        assert!(h.push("another entry"));
+        assert_eq!(h.search("hello").len(), 1);
+        assert_eq!(h.search("").len(), 2);
+        // A megabyte of spaces trims to empty but must not
+        // fail open to every entry.
+        assert!(h.search(&" ".repeat(1_000_000)).is_empty());
+        assert!(h.search(&"x".repeat(257)).is_empty());
+        // Exactly 256 chars is scanned, not refused.
+        let mut h2 = ClipboardHistory::new(10);
+        assert!(h2.push(&"a".repeat(300)));
+        assert_eq!(h2.search(&"a".repeat(256)).len(), 1);
     }
 }
