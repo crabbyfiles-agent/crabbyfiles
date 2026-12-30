@@ -1516,6 +1516,15 @@ pub fn looks_sensitive(text: &str) -> bool {
     // case-significant below).
     fn canonical_char(c: char) -> Option<char> {
         match c {
+            // Line/paragraph separators are whitespace,
+            // not format characters, for judgement:
+            // stripping them would glue the fragments
+            // and hide the separator-splice reading
+            // (`p\u{2028}n=` must judge like `p<LF>n=`,
+            // while `hello\u{2028}world=` stands), so
+            // canonicalise them to a space separator
+            // before the format-char strip below.
+            '\u{2028}' | '\u{2029}' => Some(' '),
             c if crate::model::is_format_char(c) => None,
             '\u{0300}'..='\u{036f}' | '\u{1ab0}'..='\u{1aff}' | '\u{20d0}'..='\u{20ff}' => None,
             '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0),
@@ -2023,7 +2032,7 @@ pub fn looks_sensitive(text: &str) -> bool {
     /// whether a credential noun occurred glued medially
     /// (tracked streaming, so filler of any length on
     /// either side cannot shield it).
-    #[derive(Default)]
+    #[derive(Default, Clone)]
     struct KeySegment {
         head: String,
         tail: String,
@@ -2342,15 +2351,36 @@ pub fn looks_sensitive(text: &str) -> bool {
     #[derive(Default)]
     struct KeySegmentGroup {
         variants: [KeySegment; 10],
+        // The ten readings differ only on digits and
+        // unfolded letters; until the first of either,
+        // they are identical, so only variant 0 is fed
+        // (separator/letter floods must not pay the
+        // per-letter noun scan ten times) and the rest
+        // are cloned from it at divergence.
+        diverged: bool,
     }
     impl KeySegmentGroup {
+        fn diverge(&mut self) {
+            if !self.diverged {
+                for index in 1..10 {
+                    self.variants[index] = self.variants[0].clone();
+                }
+                self.diverged = true;
+            }
+        }
         fn push_letter(&mut self, c: char) {
+            if !self.diverged {
+                self.variants[0].push(c);
+                self.variants[0].prev_digit = false;
+                return;
+            }
             for variant in &mut self.variants {
                 variant.push(c);
                 variant.prev_digit = false;
             }
         }
         fn push_unfolded(&mut self) {
+            self.diverge();
             for (index, variant) in self.variants.iter_mut().enumerate() {
                 if index & 1 == 0 {
                     variant.push('?');
@@ -2366,12 +2396,18 @@ pub fn looks_sensitive(text: &str) -> bool {
             // parallel segment where symbols separate,
             // so benign symbol shapes (`hello!=`,
             // `price$5=`, `a+b=`) stand.
+            if !self.diverged {
+                self.variants[0].push('?');
+                self.variants[0].prev_digit = false;
+                return;
+            }
             for variant in &mut self.variants {
                 variant.push('?');
                 variant.prev_digit = false;
             }
         }
         fn push_digit(&mut self, c: char) {
+            self.diverge();
             let leet = match c {
                 '0' => 'o',
                 '1' => 'i',
@@ -2395,23 +2431,29 @@ pub fn looks_sensitive(text: &str) -> bool {
             }
         }
         fn clear(&mut self) {
-            for variant in &mut self.variants {
-                variant.clear();
+            self.variants[0].clear();
+            self.diverged = false;
+        }
+        fn active(&self) -> &[KeySegment] {
+            if self.diverged {
+                &self.variants
+            } else {
+                &self.variants[..1]
             }
         }
         fn is_benign(&self) -> bool {
-            self.variants.iter().any(|variant| variant.is_benign())
+            self.active().iter().any(|variant| variant.is_benign())
         }
         fn is_exact_benign_spliced(&self) -> bool {
-            self.variants
+            self.active()
                 .iter()
                 .any(|variant| variant.is_exact_benign_spliced())
         }
         fn is_credential(&self) -> bool {
-            !self.is_benign() && self.variants.iter().any(|variant| variant.is_credential())
+            !self.is_benign() && self.active().iter().any(|variant| variant.is_credential())
         }
         fn is_compound_tail(&self) -> bool {
-            self.variants
+            self.active()
                 .iter()
                 .any(|variant| variant.is_compound_tail())
         }
@@ -2419,7 +2461,7 @@ pub fn looks_sensitive(text: &str) -> bool {
         /// to be a compound prefix; empty otherwise.
         fn heads(&self) -> [String; 10] {
             std::array::from_fn(|index| {
-                let variant = &self.variants[index];
+                let variant = &self.variants[if self.diverged { index } else { 0 }];
                 if variant.len <= 16 {
                     variant.head.clone()
                 } else {
@@ -2434,7 +2476,9 @@ pub fn looks_sensitive(text: &str) -> bool {
         /// digit run or an unfolded-only word
         /// (`123 code=`, `密码 code=` stand).
         fn has_letter_segment(&self) -> bool {
-            self.variants[1].len > 0
+            // Undiverged, variant 0 is every reading and
+            // no digit/unfolded letter has been seen.
+            self.variants[usize::from(self.diverged)].len > 0
         }
     }
 
@@ -2538,7 +2582,7 @@ pub fn looks_sensitive(text: &str) -> bool {
             Some(whole)
         }
     }
-    #[derive(Default)]
+    #[derive(Default, Clone)]
     struct SepVariant {
         items: std::collections::VecDeque<SepItem>,
         start_index: usize,
@@ -2562,6 +2606,18 @@ pub fn looks_sensitive(text: &str) -> bool {
             self.first_letter.is_some_and(|first| first < start)
         }
         fn push_item(&mut self, ch: u8, kind: SepItemKind) {
+            // Once armed, no further detect/shield work
+            // in this variant can change the assignment
+            // verdict; separator-dense floods
+            // (`p-n-` repeated) must not pay for it per
+            // item. `finish_assignment` still resets.
+            if self.armed {
+                self.pending_boundary = false;
+                self.sep_run = 0;
+                self.prev_digit = false;
+                self.total_len += 1;
+                return;
+            }
             // A pending match ending at the previous
             // item is fragment-final only if a boundary
             // intervened (that boundary already marked
@@ -2606,6 +2662,14 @@ pub fn looks_sensitive(text: &str) -> bool {
             self.push_item(c as u8, SepItemKind::Letter);
         }
         fn boundary(&mut self, structural: bool) {
+            if self.armed {
+                if structural {
+                    self.sep_run = self.sep_run.saturating_add(1).min(32);
+                }
+                self.pending_boundary = true;
+                self.last_boundary_pos = Some(self.total_len);
+                return;
+            }
             if structural {
                 self.sep_run = self.sep_run.saturating_add(1).min(32);
             }
@@ -2622,6 +2686,10 @@ pub fn looks_sensitive(text: &str) -> bool {
             self.cleanup();
         }
         fn finish_assignment(&mut self) -> bool {
+            if self.armed {
+                *self = SepVariant::default();
+                return true;
+            }
             if self.sep_run > 0 {
                 let run = self.sep_run as usize;
                 let end = self.total_len;
@@ -2916,7 +2984,7 @@ pub fn looks_sensitive(text: &str) -> bool {
         /// anchors outnumbering wildcards, mirroring
         /// the spliced benign judgement.
         fn shield_check(&mut self, be: usize) {
-            if self.pending.is_empty() || be == 0 {
+            if self.pending.is_empty() || be == 0 || self.armed {
                 return;
             }
             // Only spans that could contain a pending
@@ -2925,21 +2993,54 @@ pub fn looks_sensitive(text: &str) -> bool {
             if self.pending.iter().all(|p| p.end > be) {
                 return;
             }
+            // Materialise the at-most-40-item window
+            // once, with prefix letter counts, instead
+            // of re-walking overlapping spans through
+            // the deque at every boundary while a match
+            // is pending (separator floods reach this
+            // check constantly). A benign span's literal
+            // letters number 4..=17 (the pattern form
+            // can carry wildcards, `auth??` for
+            // `author`) and outnumber its
+            // wildcards, which the prefix counts judge
+            // in O(1) per candidate start.
+            let window_start = be.saturating_sub(40).max(self.start_index);
+            let mut window = [SepItem {
+                ch: b'?',
+                kind: SepItemKind::Wildcard,
+                boundary_before: false,
+                sep_run_before: 0,
+            }; 40];
+            let mut letters_prefix = [0usize; 41];
+            let window_len = be - window_start;
+            for offset in 0..window_len {
+                let Some(item) = self.item_at(window_start + offset) else {
+                    return;
+                };
+                window[offset] = item;
+                letters_prefix[offset + 1] = letters_prefix[offset] + usize::from(item.ch != b'?');
+            }
             let mut shields: Vec<(usize, usize)> = Vec::new();
-            for bs in be.saturating_sub(40)..be {
+            for bs in window_start..be {
                 if bs > max_start {
                     break;
                 }
-                if bs < self.start_index {
+                let offset = bs - window_start;
+                let len = be - bs;
+                if len < 6 {
+                    break;
+                }
+                let letters = letters_prefix[window_len] - letters_prefix[offset];
+                if !(4..=17).contains(&letters) || letters * 2 <= len {
                     continue;
                 }
                 let aligned = bs == 0
-                    || self.item_at(bs).is_some_and(|item| item.boundary_before)
+                    || window[offset].boundary_before
                     || (bs > 0
                         && self
                             .item_at(bs - 1)
                             .is_some_and(|item| item.kind == SepItemKind::Wildcard));
-                if aligned && self.span_is_benign(bs, be) {
+                if aligned && Self::span_is_benign(&window[offset..window_len]) {
                     shields.push((bs, be));
                 }
             }
@@ -2951,8 +3052,8 @@ pub fn looks_sensitive(text: &str) -> bool {
                 });
             }
         }
-        fn span_is_benign(&self, bs: usize, be: usize) -> bool {
-            let len = be - bs;
+        fn span_is_benign(items: &[SepItem]) -> bool {
+            let len = items.len();
             if !(6..=40).contains(&len) {
                 return false;
             }
@@ -2963,11 +3064,8 @@ pub fn looks_sensitive(text: &str) -> bool {
             let mut stripped = [0u8; 40];
             let mut stripped_len = 0usize;
             let mut wildcards = 0usize;
-            for index in bs..be {
-                let Some(item) = self.item_at(index) else {
-                    return false;
-                };
-                form[index - bs] = item.ch;
+            for (index, item) in items.iter().enumerate() {
+                form[index] = item.ch;
                 if item.ch == b'?' {
                     wildcards += 1;
                 } else {
@@ -3014,19 +3112,40 @@ pub fn looks_sensitive(text: &str) -> bool {
     #[derive(Default)]
     struct SepReading {
         variants: [SepVariant; 10],
+        // As in `KeySegmentGroup`: identical readings
+        // are fed once until a digit/unfolded letter
+        // diverges them.
+        diverged: bool,
     }
     impl SepReading {
+        fn diverge(&mut self) {
+            if !self.diverged {
+                for index in 1..10 {
+                    self.variants[index] = self.variants[0].clone();
+                }
+                self.diverged = true;
+            }
+        }
         fn push_letter(&mut self, c: char) {
+            if !self.diverged {
+                self.variants[0].push_letter(c);
+                return;
+            }
             for variant in &mut self.variants {
                 variant.push_letter(c);
             }
         }
         fn push_symbol(&mut self) {
+            if !self.diverged {
+                self.variants[0].push_item(b'?', SepItemKind::Wildcard);
+                return;
+            }
             for variant in &mut self.variants {
                 variant.push_item(b'?', SepItemKind::Wildcard);
             }
         }
         fn push_unfolded(&mut self) {
+            self.diverge();
             for (index, variant) in self.variants.iter_mut().enumerate() {
                 if index & 1 == 0 {
                     variant.push_item(b'?', SepItemKind::Wildcard);
@@ -3036,6 +3155,7 @@ pub fn looks_sensitive(text: &str) -> bool {
             }
         }
         fn push_digit(&mut self, c: char) {
+            self.diverge();
             let leet = match c {
                 '0' => 'o',
                 '1' => 'i',
@@ -3064,15 +3184,24 @@ pub fn looks_sensitive(text: &str) -> bool {
             }
         }
         fn boundary(&mut self, structural: bool) {
+            if !self.diverged {
+                self.variants[0].boundary(structural);
+                return;
+            }
             for variant in &mut self.variants {
                 variant.boundary(structural);
             }
         }
         fn finish_assignment(&mut self) -> bool {
             let mut armed = false;
-            for variant in &mut self.variants {
-                armed |= variant.finish_assignment();
+            if self.diverged {
+                for variant in &mut self.variants {
+                    armed |= variant.finish_assignment();
+                }
+            } else {
+                armed = self.variants[0].finish_assignment();
             }
+            self.diverged = false;
             armed
         }
     }
@@ -5328,7 +5457,7 @@ mod tests {
         // no other layer rescues.
         for sep in [
             '_', '-', '.', '/', '\\', '(', ')', '[', ']', '{', '}', '<', '>', '"', '\'', '`', ',',
-            ';', ' ', '\t',
+            ';', ' ', '\t', '\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
         ] {
             for word in ["pin", "key", "otp", "token", "secret", "password", "login"] {
                 for split in 1..word.len() {
@@ -5427,6 +5556,10 @@ mod tests {
             "dress code=v",
             "zip code=v",
             "hello world=v",
+            "hello\u{2028}world=v",
+            "hello\u{2029}world=v",
+            "check\u{2028}in=v",
+            "check\u{2029}in=v",
             "secretary general=v",
             "hello-world: v",
             "check-in: v",
@@ -5452,11 +5585,15 @@ mod tests {
         ] {
             assert!(!looks_sensitive(t), "{t:?}");
         }
-        // Separator floods stay bounded and benign.
+        // Separator floods stay bounded and benign;
+        // armed variants short-circuit, so judging
+        // floods do not pay detect/shield per item.
         let flood = format!("{}=v", "hello-world-".repeat(8000));
         assert!(!looks_sensitive(&flood));
-        let flood = format!("{}=v", "secre-t-".repeat(8000));
-        assert!(looks_sensitive(&flood));
+        for shape in ["secre-t-", "p-n-", "ke-"] {
+            let flood = format!("{}=v", shape.repeat(8000));
+            assert!(looks_sensitive(&flood), "{shape}");
+        }
     }
 
     #[test]
