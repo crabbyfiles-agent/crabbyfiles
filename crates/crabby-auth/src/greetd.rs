@@ -972,239 +972,752 @@ fn utf8_len(lead: u8) -> usize {
     foundation::text::utf8_len(lead)
 }
 
-/// Normalise prompt text by category before classification,
-/// so spelling variants cannot evade it: Unicode lowercase,
-/// compatibility folds (fullwidth, mathematical alphanumeric,
-/// circled), combining/format marks stripped, accented Latin
-/// folded to its base letter, and Cyrillic/Greek confusables
-/// skeletonised to the Latin letter they imitate. A finite
-/// homoglyph table alone loses to the next unlisted kin
-/// (fullwidth, math-bold, ZWSP-spliced, accented, leet), so
-/// classification below judges this normalised form and a
-/// leet-skeleton variant of each word.
-fn normalise_prompt(lower: &str) -> String {
-    let mut out = String::with_capacity(lower.len());
-    for c in lower.to_lowercase().chars() {
-        let cp = c as u32;
-        // Combining marks and format characters splice words
-        // invisibly (pass<ZWSP>word, p\u{301}assword); drop them.
-        if (0x0300..=0x036f).contains(&cp)
-            || (0x0483..=0x0489).contains(&cp)
-            || (0x200b..=0x200f).contains(&cp)
-            || (0x202a..=0x202e).contains(&cp)
-            || (0x2060..=0x2064).contains(&cp)
-            || (0xfe00..=0xfe0f).contains(&cp)
-            || matches!(cp, 0x00ad | 0x061c | 0x180e | 0xfeff)
-        {
-            continue;
+/// Prompt classification, judged generatively and failing
+/// closed on the unknown.
+///
+/// A `visible` prompt naming a secret would collect a
+/// credential echoed on screen; a `secret` prompt naming the
+/// account identity would mask the username the user is
+/// trying to verify. Judging by a finite phrase list loses
+/// to the next unlisted neighbour — plurals, prefix
+/// compounds, credential words in another language/script,
+/// homoglyph/leet spellings — so classification here is
+/// inverted: every content word of a prompt must positively
+/// classify as secret, identity, or benign/filler, and the
+/// prompt kind must match that judgement. An unknown word
+/// refuses both answer kinds (info/error prompts collect no
+/// answer and stay unrestricted). Words classify by stem
+/// (plural/derivational folding), by compound segmentation
+/// (`codeword`, `benutzername`, `gebruikersnaam`), and over
+/// normalised forms: compatibility decomposition of Latin,
+/// compatibility folds (fullwidth, mathematical, circled,
+/// parenthesised, squared, regional-indicator, small-caps),
+/// combining/format marks dropped without splitting the
+/// word they splice, Cyrillic/Greek/Armenian confusable
+/// skeleton, symbol/digit leet variants, and the original
+/// script form (so a credential word in its own script
+/// still judges). Benign neighbours ("Welcome", "Session:")
+/// positively classify and stand; an obfuscated benign word
+/// that no longer classifies refuses, which is the
+/// fail-closed direction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum PromptClass {
+    Neutral = 0,
+    Benign = 1,
+    Identity = 2,
+    Secret = 3,
+}
+
+#[rustfmt::skip]
+const SECRET_WORDS: &[&str] = &[
+    "password", "passphrase", "passcode", "passkey", "passwd", "pwd", "pass", "pin", "otp", "totp",
+    "2fa", "mfa", "secret", "token", "credential", "authenticator", "verification", "auth",
+    "authentication", "authorization", "authorisation", "factor", "answer", "question", "mnemonic",
+    "seed", "code", "key", "phrase", "unlock", "recovery", "backup", "security", "private",
+    "response", "challenge", "fingerprint", "biometric", "smartcard",
+    // Credential words in other languages (Latin script,
+    // skeleton-folded spellings).
+    "passwort", "kennwort", "contrasena", "clave", "wachtwoord", "senha", "chave", "passe",
+    "parola", "chiave", "sifre", "haslo", "passord", "losenord", "salasana", "avain", "heslo",
+    "jelszo", "adgangskode", "lozinka", "geslo", "sifra", "cle", "schlussel", "nyckel", "nokkel",
+    "toegangscode", "zugangscode",
+    // Credential words in their own script (original form).
+    "пароль", "пароля", "парола", "лозинка", "шифра", "κωδικος", "κωδικός", "密码", "パスワード", "暗証番号",
+    "비밀번호", "סיסמה", "رمز", "पासवर्ड", "รหัสผ่าน",
+];
+
+#[rustfmt::skip]
+const IDENTITY_WORDS: &[&str] = &[
+    "username", "userid", "user", "account", "name", "email", "mail", "identity", "identifier",
+    "handle", "login", "logon", "signin", "surname", "nickname", "alias", "customer", "member",
+    "guest", "root", "client", "employee", "operator", "admin", "administrator", "id",
+    // Identity words in other languages (Latin script,
+    // skeleton-folded spellings).
+    "benutzer", "benutzername", "usuario", "nombre", "identifiant", "utilisateur", "gebruiker",
+    "gebruikersnaam", "naam", "namn", "anvandare", "anvandarnamn", "kayttaja", "kayttajatunnus",
+    "bruker", "brukernavn", "brugernavn", "notandi", "felhasznalo", "felhasznalonev", "uzytkownik",
+    "uzivatel", "uporabnik", "korisnik", "kullanici", "adi", "utente", "utilizador", "brukare",
+    // Identity words in their own script (original form).
+    "логин", "логина", "пользователь", "користувач", "χρηστης", "ονομα", "ユーザー名", "사용자", "用户",
+];
+
+#[rustfmt::skip]
+const BENIGN_WORDS: &[&str] = &[
+    // Benign prompt nouns: these positively stand as visible
+    // prompts and never collect a secret.
+    "welcome", "session", "domain", "realm", "host", "server", "language", "keyboard", "layout",
+    "desktop", "display", "address", "card", "device", "computer", "system", "network", "location",
+    "region", "screen", "phone", "type", "method", "mode", "option", "attempt",
+];
+
+/// Grammar/filler around a classified word ("enter your
+/// password", "retype new password", "mot de passe").
+/// Filler alone ("Enter:") names nothing and refuses both
+/// answer kinds; it never makes a prompt benign by itself.
+#[rustfmt::skip]
+const FILLER_WORDS: &[&str] = &[
+    "enter", "your", "you", "please", "input", "provide", "for", "of", "to", "the", "a", "an",
+    "current", "new", "old", "retype", "repeat", "confirm", "again", "change", "expired",
+    "expires", "soon", "must", "at", "least", "characters", "long", "one", "two", "three", "first",
+    "second", "third", "step", "press", "insert", "touch", "with", "without", "using", "use",
+    "via", "and", "or", "is", "are", "be", "will", "now", "then", "below", "above", "following",
+    "required", "optional", "select", "choose", "try", "failed", "failure", "success", "error",
+    "warning", "note", "information", "details", "continue", "cancel", "ok", "yes", "no", "s", "i",
+    "de", "la", "le", "el", "der", "die", "das", "und", "et", "di", "da", "do", "in", "on", "as",
+    "by", "from", "set", "create", "reset", "forgot", "verify", "check", "multi", "smart", "mot",
+    "unix", "ldap", "kerberos", "radius", "sms", "sent", "send", "received", "text", "mobile",
+    "hardware", "physical", "virtual", "local", "remote", "full", "last", "given", "family",
+    "temporary", "initial", "default", "master", "primary", "personal",
+];
+
+/// Compound parts that carry no class alone but let a fused
+/// compound segment (`codeword`, `keypair`, `surname`,
+/// `accesscode`); the classified part decides the compound.
+#[rustfmt::skip]
+const NEUTRAL_PARTS: &[&str] = &[
+    "word", "pair", "store", "base", "box", "sur", "nick", "smart", "finger", "print", "face",
+    "voice", "api", "access", "anvandar", "toegang", "zugang", "mot",
+];
+
+/// Multi-word names whose parts alone do not classify
+/// (`api key`, `log in`, `e-mail`, `one time`, and the
+/// Arabic/Indonesian/Vietnamese credential names).
+const SECRET_PHRASES: &[&[&str]] = &[
+    &["api", "key"],
+    &["access", "code"],
+    &["access", "key"],
+    &["one", "time"],
+    &["kata", "sandi"],
+    &["kata", "laluan"],
+    &["mat", "khau"],
+    &["كلمة", "المرور"],
+    &["كلمة", "السر"],
+    &["رمز", "عبور"],
+];
+const IDENTITY_PHRASES: &[&[&str]] = &[
+    &["log", "in"],
+    &["sign", "in"],
+    &["e", "mail"],
+    &["اسم", "المستخدم"],
+    &["שם", "משתמש"],
+];
+
+/// Latin compatibility decomposition, by block: the base
+/// letter each codepoint decomposes to (`.` = no Latin base;
+/// the word then stays unclassified and refuses, rather than
+/// guessing). Covers Latin-1 Supplement through Latin
+/// Extended-B and Latin Extended Additional, so accented
+/// kin (`pássword`, `passworḍ`, `paṣsword`, `ṗassword`)
+/// fold by category, not by an enumerated homoglyph list.
+const LATIN_BASE_C0: &str = concat!(
+    "aaaaaa.ceeeeiiii.nooooo..uuuuy..aaaaaa.ceeeeiiii.nooooo..uuuuy.y",
+    "aaaaaaccccccccdd..eeeeeeeeeegggggggghh..iiiiiiiii.iijjkk.llllll.",
+    "...nnnnnn...oooooo..rrrrrrsssssssstttt..uuuuuuuuuuuuwwyyyzzzzzzs",
+    "................................oo.............uu...............",
+    "....dddlllnnnaaiioouuuuuuuuuu.aaaa....ggkkoooo..jdddgg..nnaa....",
+    "aaaaeeeeiiiioooorrrruuuusstt..hh......aaeeooooooooyy............",
+    "................",
+);
+const LATIN_BASE_1E00: &str = concat!(
+    "aabbbbbbccddddddddddeeeeeeeeeeffgghhhhhhhhhhiiiikkkkkkllllllllmm",
+    "mmmmnnnnnnnnoooooooopppprrrrrrrrssssssssssttttttttuuuuuuuuuuvvvv",
+    "wwwwwwwwwwxxxxyyzzzzzzhtwy.s....aaaaaaaaaaaaaaaaaaaaaaaaeeeeeeee",
+    "eeeeeeeeiiiioooooooooooooooooooooooouuuuuuuuuuuuuuyyyyyyyy......",
+);
+
+/// Fold one lowercased char into its skeleton form.
+fn fold_skeleton_char(c: char, out: &mut String) {
+    let cp = c as u32;
+    let ascii_letter = |base: u32, idx: u32| char::from_u32(base + idx).unwrap_or(c);
+    match cp {
+        0x00..=0x7f => out.push(c),
+        // Compatibility folds by block arithmetic: fullwidth,
+        // mathematical alphanumeric (thirteen 52-letter
+        // blocks) and digits, circled, parenthesised,
+        // negative-circled, squared, negative-squared,
+        // regional indicators, circled/parenthesised digits.
+        0xff10..=0xff19 => out.push(ascii_letter('0' as u32, cp - 0xff10)),
+        0xff21..=0xff3a => out.push(ascii_letter('a' as u32, cp - 0xff21)),
+        0xff41..=0xff5a => out.push(ascii_letter('a' as u32, cp - 0xff41)),
+        0x1d400..=0x1d6a3 => {
+            let idx = (cp - 0x1d400) % 52;
+            out.push(ascii_letter('a' as u32, idx % 26));
         }
-        // Compatibility folds.
-        let c = match cp {
-            0xff01..=0xff5e => char::from_u32(cp - 0xfee0).unwrap_or(c),
-            // Mathematical alphanumeric styles: thirteen
-            // 52-letter blocks (capitals then smalls).
-            0x1d400..=0x1d6a3 => {
-                let idx = (cp - 0x1d400) % 52;
-                if idx < 26 {
-                    char::from_u32('a' as u32 + idx).unwrap_or(c)
-                } else {
-                    char::from_u32('a' as u32 + idx - 26).unwrap_or(c)
+        0x1d7ce..=0x1d7ff => out.push(ascii_letter('0' as u32, (cp - 0x1d7ce) % 10)),
+        0x24b6..=0x24cf => out.push(ascii_letter('a' as u32, cp - 0x24b6)),
+        0x24d0..=0x24e9 => out.push(ascii_letter('a' as u32, cp - 0x24d0)),
+        0x249c..=0x24b5 => out.push(ascii_letter('a' as u32, cp - 0x249c)),
+        0x1f150..=0x1f169 => out.push(ascii_letter('a' as u32, cp - 0x1f150)),
+        0x1f130..=0x1f149 => out.push(ascii_letter('a' as u32, cp - 0x1f130)),
+        0x1f170..=0x1f189 => out.push(ascii_letter('a' as u32, cp - 0x1f170)),
+        0x1f1e6..=0x1f1ff => out.push(ascii_letter('a' as u32, cp - 0x1f1e6)),
+        0x2460..=0x2468 => out.push(ascii_letter('1' as u32, cp - 0x2460)),
+        0x2474..=0x247c => out.push(ascii_letter('1' as u32, cp - 0x2474)),
+        0x2488..=0x2490 => out.push(ascii_letter('1' as u32, cp - 0x2488)),
+        0x24ea => out.push('0'),
+        // Ligatures and multi-letter decompositions.
+        0xfb00 => out.push_str("ff"),
+        0xfb01 => out.push_str("fi"),
+        0xfb02 => out.push_str("fl"),
+        0xfb03 => out.push_str("ffi"),
+        0xfb04 => out.push_str("ffl"),
+        0xfb05 | 0xfb06 => out.push_str("st"),
+        0x0132 | 0x0133 => out.push_str("ij"),
+        0x01c4..=0x01c6 | 0x01f1..=0x01f3 => out.push_str("dz"),
+        0x01c7..=0x01c9 => out.push_str("lj"),
+        0x01ca..=0x01cc => out.push_str("nj"),
+        0x00df => out.push_str("ss"),
+        0x00e6 => out.push_str("ae"),
+        0x0153 => out.push_str("oe"),
+        0x00fe => out.push_str("th"),
+        // Latin letters decomposition leaves alone.
+        0x0142 => out.push('l'),
+        0x0111 | 0x00f0 => out.push('d'),
+        0x00f8 => out.push('o'),
+        0x0131 => out.push('i'),
+        0x014b => out.push('n'),
+        0x0127 => out.push('h'),
+        0x0167 => out.push('t'),
+        0x0192 => out.push('f'),
+        0x0251 => out.push('a'),
+        0x0254 => out.push('o'),
+        0x0259 | 0x025b => out.push('e'),
+        0x026a => out.push('i'),
+        0x028a => out.push('u'),
+        0x028c => out.push('v'),
+        // Small capitals (phonetic extensions and kin).
+        0x1d00 => out.push('a'),
+        0x0299 => out.push('b'),
+        0x1d04 => out.push('c'),
+        0x1d05 => out.push('d'),
+        0x1d07 => out.push('e'),
+        0xa730 => out.push('f'),
+        0x0262 => out.push('g'),
+        0x029c => out.push('h'),
+        0x1d0a => out.push('j'),
+        0x1d0b => out.push('k'),
+        0x029f => out.push('l'),
+        0x1d0d => out.push('m'),
+        0x0274 => out.push('n'),
+        0x1d0f => out.push('o'),
+        0x1d18 => out.push('p'),
+        0xa7af => out.push('q'),
+        0x0280 => out.push('r'),
+        0xa731 => out.push('s'),
+        0x1d1b => out.push('t'),
+        0x1d1c => out.push('u'),
+        0x1d20 => out.push('v'),
+        0x1d21 => out.push('w'),
+        0x028f => out.push('y'),
+        0x1d22 => out.push('z'),
+        // Cyrillic/Greek/Armenian confusable skeleton: the
+        // Latin letter each imitates (incl. Komi de U+0501
+        // as d, Armenian օ as o). The original-script form
+        // is kept alongside, so native words still judge.
+        0x0430 | 0x03b1 => out.push('a'),
+        0x0432 | 0x03b2 => out.push('b'),
+        0x0441 | 0x03c2 => out.push('c'),
+        0x0434 | 0x03b4 => out.push('d'),
+        0x0435 | 0x03b5 | 0x0454 => out.push('e'),
+        0x0433 => out.push('r'),
+        0x043d | 0x04bb | 0x03b7 => out.push('h'),
+        0x0456 | 0x03b9 => out.push('i'),
+        0x043a | 0x03ba => out.push('k'),
+        0x043b | 0x03bb => out.push('n'),
+        0x043c | 0x03bc => out.push('m'),
+        0x043f | 0x03c0 | 0x0578 | 0x0576 => out.push('n'),
+        0x043e | 0x03bf | 0x0585 | 0x03cc => out.push('o'),
+        0x0440 | 0x03c1 => out.push('p'),
+        0x0455 | 0x03c3 => out.push('s'),
+        0x0442 | 0x03c4 | 0x057f => out.push('t'),
+        0x0443 | 0x03c5 | 0x057d => out.push('u'),
+        0x03bd | 0x057e => out.push('v'),
+        0x0448 | 0x03c9 => out.push('w'),
+        0x0445 | 0x03c7 => out.push('x'),
+        0x044f => out.push('r'),
+        0x0501 => out.push('d'),
+        0x0586 => out.push('f'),
+        0x0565 => out.push('e'),
+        0x0571 => out.push('j'),
+        0x0580 => out.push('r'),
+        0x0570 => out.push('h'),
+        // Latin decomposition by block table.
+        0x00c0..=0x024f => match LATIN_BASE_C0.as_bytes().get((cp - 0x00c0) as usize) {
+            Some(b) if *b != b'.' => out.push((*b as char).to_ascii_lowercase()),
+            _ => out.push(c),
+        },
+        0x1e00..=0x1eff => match LATIN_BASE_1E00.as_bytes().get((cp - 0x1e00) as usize) {
+            Some(b) if *b != b'.' => out.push(*b as char),
+            _ => out.push(c),
+        },
+        _ => out.push(c),
+    }
+}
+
+/// Original-script form of one char: Greek tonos/dialytika
+/// stripped to the base letter, everything else as written.
+fn fold_original_char(c: char) -> char {
+    match c {
+        'ά' => 'α',
+        'έ' => 'ε',
+        'ή' => 'η',
+        'ί' | 'ϊ' | 'ΐ' => 'ι',
+        'ό' => 'ο',
+        'ύ' | 'ϋ' | 'ΰ' => 'υ',
+        'ώ' => 'ω',
+        _ => c,
+    }
+}
+
+/// One prompt word in every form it may judge under:
+/// original script, confusable/decomposition skeleton, and
+/// digit-leet variants of the skeleton (`p4ssword`,
+/// `log-1n` -> `in`, `l0gin`).
+struct PromptWord {
+    forms: Vec<String>,
+}
+
+fn leet_variants(skeleton: &str) -> Vec<String> {
+    let alts = |c: char| -> Option<&'static [char]> {
+        Some(match c {
+            '0' => &['o'],
+            '1' => &['l', 'i'],
+            '2' => &['z'],
+            '3' => &['e'],
+            '4' => &['a'],
+            '5' => &['s'],
+            '6' => &['g', 'b'],
+            '7' => &['t'],
+            '8' => &['b'],
+            '9' => &['g', 'q'],
+            _ => return None,
+        })
+    };
+    let chars: Vec<char> = skeleton.chars().collect();
+    let positions: Vec<usize> = chars
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| alts(**c).is_some())
+        .map(|(i, _)| i)
+        .collect();
+    if positions.is_empty() {
+        return Vec::new();
+    }
+    // Canonical substitution plus single-position flips:
+    // bounded however many leet digits a hostile word packs.
+    let mut variants = Vec::new();
+    let canonical: Vec<char> = chars
+        .iter()
+        .map(|c| alts(*c).map(|a| a[0]).unwrap_or(*c))
+        .collect();
+    variants.push(canonical.iter().collect::<String>());
+    for &pos in &positions {
+        for &alt in alts(chars[pos]).unwrap_or(&[]) {
+            if alt == canonical[pos] {
+                continue;
+            }
+            let mut v = canonical.clone();
+            v[pos] = alt;
+            variants.push(v.iter().collect());
+            if variants.len() >= 16 {
+                return variants;
+            }
+        }
+    }
+    // Two-position flips for short words (`1n` -> `in` is a
+    // single flip; `l0g1n` needs both 0 and 1 resolved,
+    // which the canonical+flip set covers only if one of
+    // them is canonical — enumerate fully when small).
+    if positions.len() <= 4 {
+        let mut combos: Vec<Vec<char>> = vec![chars.clone()];
+        for &pos in &positions {
+            let mut next = Vec::new();
+            for combo in &combos {
+                for &alt in alts(chars[pos]).unwrap_or(&[]) {
+                    let mut v = combo.clone();
+                    v[pos] = alt;
+                    next.push(v);
                 }
             }
-            0x24b6..=0x24cf => char::from_u32('a' as u32 + cp - 0x24b6).unwrap_or(c),
-            0x24d0..=0x24e9 => char::from_u32('a' as u32 + cp - 0x24d0).unwrap_or(c),
-            _ => c,
+            combos = next;
+        }
+        for combo in combos {
+            let s: String = combo.iter().collect();
+            if !variants.contains(&s) {
+                variants.push(s);
+            }
+        }
+    }
+    variants
+}
+
+/// Split prompt text into words. Punctuation and whitespace
+/// separate; combining marks, format characters, symbols
+/// and emoji are dropped *without* splitting, so a spliced
+/// word (`pass<ZWSP>word`, `p\u{20d0}assword`) rejoins
+/// before judgement. Symbol leet (`p@ssword`, `$ecret`)
+/// folds to the letter it imitates when a letter/digit
+/// follows it; a trailing symbol is punctuation.
+fn prompt_words(lower: &str) -> Vec<PromptWord> {
+    let chars: Vec<char> = lower.to_lowercase().chars().collect();
+    let mut words = Vec::new();
+    let mut original = String::new();
+    let mut skeleton = String::new();
+    let flush = |original: &mut String, skeleton: &mut String, words: &mut Vec<PromptWord>| {
+        if original.is_empty() {
+            return;
+        }
+        let mut forms = vec![std::mem::take(original)];
+        let skel = std::mem::take(skeleton);
+        if !forms.contains(&skel) {
+            forms.push(skel.clone());
+        }
+        for variant in leet_variants(&skel) {
+            if !forms.contains(&variant) {
+                forms.push(variant);
+            }
+        }
+        words.push(PromptWord { forms });
+    };
+    for (i, &c) in chars.iter().enumerate() {
+        let cp = c as u32;
+        let next_alnum = chars.get(i + 1).is_some_and(|n| n.is_alphanumeric());
+        let symbol_leet = match c {
+            '@' => Some('a'),
+            '$' => Some('s'),
+            '€' => Some('e'),
+            '+' => Some('t'),
+            '!' | '|' => Some('i'),
+            '£' => Some('l'),
+            '¥' => Some('y'),
+            _ => None,
         };
-        match c {
-            // Accented Latin to base letter.
-            'à'..='å' | 'ā' | 'ă' | 'ą' | 'ǎ' | 'ȁ' | 'ȃ' | 'ạ' | 'ả' | 'ấ'..='ậ' | 'ắ'..='ặ' => {
-                out.push('a')
-            }
-            'è'..='ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' | 'ȅ' | 'ȇ' | 'ẹ' | 'ẻ' | 'ẽ' | 'ế'..='ệ' => {
-                out.push('e')
-            }
-            'ì'..='ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' | 'ị' | 'ỉ' => out.push('i'),
-            'ò'..='ö' | 'ø' | 'ō' | 'ŏ' | 'ő' | 'ǒ' | 'ȍ' | 'ȏ' | 'ọ' | 'ỏ' | 'ố'..='ợ' => {
-                out.push('o')
-            }
-            'ù'..='ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' | 'ụ' | 'ủ' | 'ứ'..='ự' => {
-                out.push('u')
-            }
-            'ý' | 'ÿ' | 'ỳ' | 'ỵ' | 'ỷ' | 'ỹ' => out.push('y'),
-            'ñ' | 'ń' | 'ņ' | 'ň' => out.push('n'),
-            'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => out.push('c'),
-            'ş' | 'ș' | 'ś' | 'ŝ' | 'š' | 'ſ' => out.push('s'),
-            'ğ' | 'ĝ' | 'ġ' | 'ģ' => out.push('g'),
-            'ł' | 'ĺ' | 'ļ' | 'ľ' => out.push('l'),
-            'đ' | 'ð' | 'ď' => out.push('d'),
-            'ŕ' | 'ŗ' | 'ř' => out.push('r'),
-            'ť' | 'ţ' | 'ț' => out.push('t'),
-            'ź' | 'ż' | 'ž' => out.push('z'),
-            'ĥ' | 'ħ' => out.push('h'),
-            'ĵ' => out.push('j'),
-            'ķ' => out.push('k'),
-            'ß' => out.push_str("ss"),
-            'æ' => out.push_str("ae"),
-            'œ' => out.push_str("oe"),
-            'þ' => out.push_str("th"),
-            // Cyrillic/Greek confusable skeleton (incl. Komi
-            // de U+0501, which imitates Latin d).
-            '\u{430}' | '\u{3b1}' => out.push('a'),
-            '\u{435}' | '\u{3b5}' => out.push('e'),
-            '\u{43e}' | '\u{3bf}' => out.push('o'),
-            '\u{440}' | '\u{3c1}' => out.push('p'),
-            '\u{441}' => out.push('c'),
-            '\u{445}' | '\u{3c7}' => out.push('x'),
-            '\u{443}' | '\u{3c5}' => out.push('y'),
-            '\u{456}' | '\u{3b9}' => out.push('i'),
-            '\u{455}' => out.push('s'),
-            '\u{4bb}' | '\u{43d}' => out.push('h'),
-            '\u{43a}' | '\u{3ba}' => out.push('k'),
-            '\u{43c}' => out.push('m'),
-            '\u{442}' | '\u{3c4}' => out.push('t'),
-            '\u{432}' => out.push('b'),
-            '\u{3bd}' => out.push('v'),
-            '\u{501}' => out.push('d'),
-            '\u{3c9}' => out.push('w'),
-            '\u{3b2}' => out.push('b'),
-            _ => out.push(c),
+        // Compatibility letters (circled, parenthesised,
+        // squared, regional-indicator, ...) are symbol
+        // category, not alphanumeric; they are word
+        // characters here or their fold never runs.
+        let foldable = matches!(
+            cp,
+            0xff10..=0xff19
+                | 0xff21..=0xff3a
+                | 0xff41..=0xff5a
+                | 0x1d400..=0x1d6a3
+                | 0x1d7ce..=0x1d7ff
+                | 0x2460..=0x24e9
+                | 0x1f130..=0x1f189
+                | 0x1f1e6..=0x1f1ff
+                | 0xfb00..=0xfb06
+                | 0x1d00..=0x1d2b
+                | 0x0299
+                | 0x0262
+                | 0x029c
+                | 0x029f
+                | 0x0274
+                | 0x0280
+                | 0x028f
+                | 0xa730
+                | 0xa731
+                | 0xa7af
+        );
+        if c.is_alphanumeric() || foldable {
+            original.push(fold_original_char(c));
+            fold_skeleton_char(c, &mut skeleton);
+        } else if let Some(letter) = symbol_leet.filter(|_| next_alnum) {
+            original.push(c);
+            skeleton.push(letter);
+        } else if c.is_whitespace()
+            || c.is_ascii_punctuation()
+            || (0x00a1..=0x00bf).contains(&cp)
+            || (0x2000..=0x206f).contains(&cp)
+            || (0x2e00..=0x2e7f).contains(&cp)
+            || (0x3000..=0x303f).contains(&cp)
+            || (0xfe50..=0xfe6f).contains(&cp)
+            || (0xff01..=0xff0f).contains(&cp)
+            || (0xff1a..=0xff20).contains(&cp)
+            || (0xff3b..=0xff40).contains(&cp)
+            || (0xff5b..=0xff65).contains(&cp)
+        {
+            flush(&mut original, &mut skeleton, &mut words);
+        }
+        // Else: combining/format/symbol/emoji — dropped,
+        // never a word boundary.
+    }
+    flush(&mut original, &mut skeleton, &mut words);
+    words
+}
+
+/// Stem candidates for one form: the form itself plus
+/// plural/derivational folds (`tokens` -> `token`,
+/// `authentication` -> `auth`, `coding` -> `code`).
+/// Candidates only ever *match* the classified vocabularies,
+/// so an over-generated stem is harmless unless the
+/// remainder itself is a classified word.
+fn stem_candidates(form: &str) -> Vec<String> {
+    let mut out = vec![form.to_string()];
+    let push = |s: &str, out: &mut Vec<String>| {
+        if s.chars().count() >= 2 && !out.iter().any(|o| o == s) {
+            out.push(s.to_string());
+        }
+    };
+    if let Some(stem) = form.strip_suffix("ies") {
+        push(&format!("{stem}y"), &mut out);
+    }
+    for suffix in [
+        "entication",
+        "enticator",
+        "orization",
+        "orisation",
+        "ization",
+        "isation",
+        "ication",
+        "ation",
+        "ition",
+        "izing",
+        "ising",
+        "ized",
+        "ised",
+        "izer",
+        "iser",
+        "ize",
+        "ise",
+        "ingly",
+        "ing",
+        "edly",
+        "ed",
+        "ers",
+        "er",
+        "est",
+        "ly",
+        "ness",
+        "ments",
+        "ment",
+        "ities",
+        "ity",
+        "ful",
+        "less",
+        "able",
+        "ible",
+        "ous",
+        "ive",
+        "ists",
+        "ist",
+        "ism",
+        "ship",
+        "hood",
+        "dom",
+        "es",
+        "en",
+        "s",
+        "e",
+        "n",
+    ] {
+        if let Some(stem) = form.strip_suffix(suffix) {
+            push(stem, &mut out);
+            // `coding`/`naming` drop a silent e.
+            push(&format!("{stem}e"), &mut out);
         }
     }
     out
 }
 
-/// Words of the normalised prompt, each with a leet-skeleton
-/// twin (p4ssword -> password) so digit-for-letter spellings
-/// judge like the word they imitate. Splitting keeps
-/// non-ASCII letters inside words: an unfolded kin must not
-/// shatter the word it hides in.
-fn prompt_words(lower: &str) -> Vec<String> {
-    let normalised = normalise_prompt(lower);
-    let mut words = Vec::new();
-    for word in normalised.split(|c: char| !c.is_alphanumeric()) {
-        if word.is_empty() {
+fn word_in(form: &str, vocab: &[&str]) -> bool {
+    stem_candidates(form)
+        .iter()
+        .any(|c| vocab.contains(&c.as_str()))
+}
+
+/// Class of one compound part, or `None` if the part is not
+/// a known stem. A one-letter linking `s`/`e` between parts
+/// (`gebruikersnaam`, `toegangscode`) is neutral.
+fn part_class(part: &str) -> Option<PromptClass> {
+    if part == "s" || part == "e" {
+        return Some(PromptClass::Neutral);
+    }
+    if word_in(part, SECRET_WORDS) {
+        Some(PromptClass::Secret)
+    } else if word_in(part, IDENTITY_WORDS) {
+        Some(PromptClass::Identity)
+    } else if word_in(part, BENIGN_WORDS) {
+        Some(PromptClass::Benign)
+    } else if word_in(part, FILLER_WORDS) || NEUTRAL_PARTS.contains(&part) {
+        Some(PromptClass::Neutral)
+    } else {
+        None
+    }
+}
+
+/// Compound segmentation: a fused word that splits wholly
+/// into known stems judges by its most restrictive part
+/// (`codeword`/`keyword`/`keyphrase`/`keypair` secret,
+/// `username`/`benutzername` identity, `enterpassword`
+/// secret). A word that does not segment (`monkey`,
+/// `barcode`, `keyboard`) stays unclassified and refuses
+/// both kinds, rather than guessing from a suffix.
+fn segment_class(form: &str) -> Option<PromptClass> {
+    let chars: Vec<char> = form.chars().collect();
+    let n = chars.len();
+    if !(4..=48).contains(&n) || !chars.iter().all(|c| c.is_alphanumeric()) {
+        return None;
+    }
+    // dp[pos] = bitmask of classes achievable segmenting
+    // form[pos..] into >=1 parts; bit k = PromptClass k.
+    let mut dp = vec![0u8; n + 1];
+    dp[n] = 1 << (PromptClass::Neutral as u8);
+    for pos in (0..n).rev() {
+        let mut mask = 0u8;
+        for end in (pos + 1)..=n {
+            if dp[end] == 0 || (end - pos < 2 && pos == 0) || (end - pos < 2 && end == n) {
+                continue;
+            }
+            let part: String = chars[pos..end].iter().collect();
+            let Some(class) = part_class(&part) else {
+                continue;
+            };
+            for suffix in 0..=3u8 {
+                if dp[end] & (1 << suffix) != 0 {
+                    mask |= 1 << (class as u8).max(suffix);
+                }
+            }
+        }
+        dp[pos] = mask;
+    }
+    // A single-part "segmentation" is the word itself,
+    // already judged by vocabulary; require a real split
+    // by checking some proper prefix part leads somewhere.
+    let segmented = (2..n).any(|end| {
+        dp[end] != 0 && {
+            let part: String = chars[..end].iter().collect();
+            part_class(&part).is_some()
+        }
+    });
+    if !segmented {
+        return None;
+    }
+    [
+        PromptClass::Secret,
+        PromptClass::Identity,
+        PromptClass::Benign,
+    ]
+    .into_iter()
+    .find(|class| dp[0] & (1 << (*class as u8)) != 0)
+}
+
+fn classify_word(word: &PromptWord) -> Option<PromptClass> {
+    // A bare number ("step 2") names nothing.
+    if word
+        .forms
+        .iter()
+        .any(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Some(PromptClass::Benign);
+    }
+    let mut best: Option<PromptClass> = None;
+    macro_rules! consider {
+        ($class:expr) => {
+            if best.is_none_or(|b| $class > b) {
+                best = Some($class);
+            }
+        };
+    }
+    for form in &word.forms {
+        if word_in(form, SECRET_WORDS) {
+            consider!(PromptClass::Secret);
+        } else if word_in(form, IDENTITY_WORDS) {
+            consider!(PromptClass::Identity);
+        } else if word_in(form, BENIGN_WORDS) {
+            consider!(PromptClass::Benign);
+        } else if word_in(form, FILLER_WORDS) {
+            consider!(PromptClass::Neutral);
+        }
+    }
+    if best.is_some() {
+        return best;
+    }
+    for form in &word.forms {
+        if let Some(class) = segment_class(form) {
+            consider!(class);
+        }
+    }
+    best
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PromptJudgement {
+    secret: bool,
+    identity: bool,
+    benign: bool,
+    unknown: bool,
+}
+
+fn classify_prompt(lower: &str) -> PromptJudgement {
+    let words = prompt_words(lower);
+    let mut judgement = PromptJudgement::default();
+    if words.is_empty() {
+        judgement.unknown = true;
+        return judgement;
+    }
+    let phrase_at = |i: usize, phrases: &[&[&str]]| -> Option<usize> {
+        phrases.iter().find_map(|phrase| {
+            (i + phrase.len() <= words.len()
+                && phrase
+                    .iter()
+                    .enumerate()
+                    .all(|(j, token)| words[i + j].forms.iter().any(|f| word_in(f, &[*token]))))
+            .then_some(phrase.len())
+        })
+    };
+    let mut i = 0;
+    while i < words.len() {
+        if let Some(len) = phrase_at(i, SECRET_PHRASES) {
+            judgement.secret = true;
+            i += len;
             continue;
         }
-        words.push(word.to_string());
-        let leet: String = word
-            .chars()
-            .map(|c| match c {
-                '0' => 'o',
-                '1' => 'l',
-                '3' => 'e',
-                '4' => 'a',
-                '5' => 's',
-                '7' => 't',
-                '8' => 'b',
-                _ => c,
-            })
-            .collect();
-        if leet != word {
-            words.push(leet);
+        if let Some(len) = phrase_at(i, IDENTITY_PHRASES) {
+            judgement.identity = true;
+            i += len;
+            continue;
+        }
+        match classify_word(&words[i]) {
+            Some(PromptClass::Secret) => judgement.secret = true,
+            Some(PromptClass::Identity) => judgement.identity = true,
+            Some(PromptClass::Benign) => judgement.benign = true,
+            Some(PromptClass::Neutral) => {}
+            None => judgement.unknown = true,
+        }
+        i += 1;
+    }
+    judgement
+}
+
+/// Prompt text naming a secret (see [`classify_prompt`]).
+#[cfg(test)]
+fn prompt_secret_terms(lower: &str) -> bool {
+    classify_prompt(lower).secret
+}
+
+/// Prompt text naming the account identity.
+fn prompt_username_terms(lower: &str) -> bool {
+    classify_prompt(lower).identity
+}
+
+/// Whether a prompt's kind matches its text, failing closed
+/// on unknown or mixed secret+identity text: a visible
+/// prompt must positively be identity/benign with no secret
+/// word; a secret prompt must positively name a secret with
+/// no identity word. Info/error collect no answer.
+fn prompt_kind_matches(kind: AuthMessageKind, lower: &str) -> bool {
+    match kind {
+        AuthMessageKind::Info | AuthMessageKind::Error => true,
+        AuthMessageKind::Visible => {
+            let j = classify_prompt(lower);
+            !j.secret && !j.unknown && (j.identity || j.benign)
+        }
+        AuthMessageKind::Secret => {
+            let j = classify_prompt(lower);
+            j.secret && !j.identity && !j.unknown
         }
     }
-    words
-}
-
-/// Prompt text naming a secret. A `visible` prompt carrying
-/// any of these would collect a credential echoed on screen;
-/// refuse the mismatch (fail closed) rather than trust the
-/// peer's kind byte over its own words. Judged generatively
-/// over normalised words — pass-compounds, code/key
-/// compounds, and credential synonyms — not by a finite
-/// phrase list a neighbour spelling walks around.
-fn prompt_secret_terms(lower: &str) -> bool {
-    let words = prompt_words(lower);
-    let secret_word = |w: &str| {
-        matches!(
-            w,
-            "password" | "passphrase" | "passcode" | "passkey" | "passwd" | "pin" | "otp"
-                | "totp" | "secret" | "token" | "2fa" | "mfa" | "credential" | "credentials"
-                | "phrase" | "code" | "key" | "verification" | "authenticator" | "recovery"
-                | "unlock" | "passwort" | "kennwort" | "contrasena" | "wachtwoord" | "senha"
-                | "passe" | "parola" | "sifre" | "haslo" | "passord" | "losenord" | "salasana"
-                | "heslo" | "jelszo" | "adgangskode" | "wachtwoordzin"
-        ) || w.contains("password")
-            || w.contains("passphrase")
-            || w.contains("passcode")
-            || w.contains("passkey")
-            || (w.starts_with("pass")
-                && matches!(&w[4..], "word" | "phrase" | "code" | "key" | "wort" | "ord"))
-            // Any code/key compound names a secret in an auth
-            // conversation: api/auth/recovery/backup/
-            // verification/security/unlock/access/private/
-            // secret + code/key, fused or spaced (pair below).
-            || (w.len() > 4 && (w.ends_with("code") || w.ends_with("key")))
-    };
-    if words.iter().any(|w| secret_word(w)) {
-        return true;
-    }
-    // Spaced compounds and multi-word names: "api key",
-    // "one time", "mot de passe" (passe alone above).
-    words.windows(2).any(|pair| {
-        matches!(pair[1].as_str(), "code" | "key" | "phrase" | "word")
-            && matches!(
-                pair[0].as_str(),
-                "api"
-                    | "auth"
-                    | "recovery"
-                    | "backup"
-                    | "verification"
-                    | "security"
-                    | "unlock"
-                    | "access"
-                    | "private"
-                    | "secret"
-                    | "pass"
-                    | "one"
-            )
-            || (pair[0] == "one" && pair[1] == "time")
-    })
-}
-
-/// Prompt text naming the account identity. A `secret`
-/// prompt carrying any of these would mask the username the
-/// user is trying to verify; a `visible` one must be answered
-/// with the username the session was created for (enforced
-/// by the conversation machine). Benign neighbours
-/// ("Welcome", "Session:") name no identity and stand.
-fn prompt_username_terms(lower: &str) -> bool {
-    let words = prompt_words(lower);
-    if words.iter().any(|w| {
-        matches!(
-            w.as_str(),
-            "username"
-                | "userid"
-                | "user"
-                | "account"
-                | "name"
-                | "email"
-                | "mail"
-                | "identity"
-                | "handle"
-                | "login"
-                | "logon"
-                | "signin"
-        ) || w.contains("username")
-            || w.contains("userid")
-    }) {
-        return true;
-    }
-    // Spaced/hyphenated compounds split into neighbours:
-    // "user name", "e-mail", "log-in", "sign in".
-    words.windows(2).any(|pair| {
-        matches!(
-            (pair[0].as_str(), pair[1].as_str()),
-            ("user", "name")
-                | ("user", "id")
-                | ("e", "mail")
-                | ("log", "in")
-                | ("sign", "in")
-                | ("account", "name")
-                | ("login", "name")
-                | ("login", "id")
-        )
-    })
 }
 
 /// Decode one response payload (JSON, without the length prefix).
@@ -1340,12 +1853,9 @@ pub fn decode_response(payload: &[u8]) -> Result<GreetdResponse> {
                 })?;
             let message = peer_text("auth_message")?;
             let mut lower = message.to_ascii_lowercase();
-            let secret_terms = prompt_secret_terms(&lower);
-            let user_terms = prompt_username_terms(&lower);
+            let kind_matches = prompt_kind_matches(kind, &lower);
             wipe_string(&mut lower);
-            if (kind == AuthMessageKind::Visible && secret_terms)
-                || (kind == AuthMessageKind::Secret && user_terms)
-            {
+            if !kind_matches {
                 return Err(GreetdError::Protocol(
                     "auth prompt kind does not match prompt text".into(),
                 ));
@@ -1675,6 +2185,20 @@ impl GreetdConversation {
                 ConversationState::Authenticating { pending: None },
                 GreetdResponse::AuthMessage { kind, message },
             ) => {
+                // Same kind/text judgement as decode, for
+                // responses constructed without the codec:
+                // a visible secret prompt or masked identity
+                // prompt never reaches the UI.
+                let mut lower = message.to_ascii_lowercase();
+                let kind_matches = prompt_kind_matches(kind, &lower);
+                wipe_string(&mut lower);
+                if !kind_matches {
+                    self.state = ConversationState::Failed;
+                    self.clear_username();
+                    return Err(GreetdError::Protocol(
+                        "auth prompt kind does not match prompt text".into(),
+                    ));
+                }
                 self.prompts += 1;
                 if kind == AuthMessageKind::Secret {
                     self.secret_prompts += 1;
@@ -2397,14 +2921,14 @@ mod tests {
     #[test]
     fn json_string_escapes_round_trip() {
         let resp = decode_response(
-            "{\"type\":\"auth_message\",\"auth_message_type\":\"visible\",\"auth_message\":\"caf\\u00e9 \\ud83e\\udd80 \\\"hi\\\"\"}"
+            "{\"type\":\"auth_message\",\"auth_message_type\":\"info\",\"auth_message\":\"caf\\u00e9 \\ud83e\\udd80 \\\"hi\\\"\"}"
                 .as_bytes(),
         )
         .unwrap();
         assert_eq!(
             resp,
             GreetdResponse::AuthMessage {
-                kind: AuthMessageKind::Visible,
+                kind: AuthMessageKind::Info,
                 message: "café 🦀 \"hi\"".into()
             }
         );
@@ -2789,6 +3313,234 @@ mod auth_depth_tests {
         // Matched kinds still pass.
         assert!(!prompt_username_terms("Password:"));
         assert!(prompt_secret_terms("Password:"));
+    }
+
+    #[test]
+    fn remy_2589_prompt_classification_fail_closed() {
+        // Both sinks for every residual class: a secret
+        // prompt refuses visible (echoed) and passes secret
+        // (masked); an identity prompt refuses secret
+        // (masked) and passes visible (bound, below).
+        let wire = |kind: &str, prompt: &str| {
+            // JSON-escape by hand: Debug escaping is not JSON
+            // for combining/format characters.
+            let mut escaped = String::new();
+            for c in prompt.chars() {
+                match c {
+                    '"' => escaped.push_str("\\\""),
+                    '\\' => escaped.push_str("\\\\"),
+                    c if (c as u32) < 0x20 => escaped.push_str(&format!("\\u{:04x}", c as u32)),
+                    c => escaped.push(c),
+                }
+            }
+            format!(
+                "{{\"type\":\"auth_message\",\"auth_message_type\":\"{kind}\",\"auth_message\":\"{escaped}\"}}"
+            )
+        };
+        for prompt in [
+            // Plurals and prefix compounds (stem/segment
+            // judgement, not list entries).
+            "Tokens:",
+            "Secrets:",
+            "Codes:",
+            "Keys:",
+            "PINs:",
+            "Codeword:",
+            "Keyword:",
+            "Keyphrase:",
+            "Keypair:",
+            "Pass:",
+            "pwd:",
+            "Mnemonic:",
+            "Authentication:",
+            "Two-factor:",
+            "Security answer:",
+            // Credential words outside the Latin vocabulary.
+            "Lozinka:",
+            "Пароль:",
+            "Парола:",
+            "Κωδικός:",
+            "密码:",
+            "パスワード:",
+            "비밀번호:",
+            "كلمة المرور:",
+            "סיסמה:",
+            // Fold-table kin: Latin Extended Additional,
+            // Armenian confusable, small caps, parenthesised,
+            // combining enclosing mark, symbol leet.
+            "passwor\u{1e0d}:",
+            "pa\u{1e63}sword:",
+            "\u{1e57}assword:",
+            "passw\u{585}rd:",
+            "\u{1d18}\u{1d00}ssword:",
+            "\u{24ab}\u{249c}\u{24ae}\u{24ae}\u{24b2}\u{24aa}\u{24ad}\u{249f}:",
+            "p\u{20d0}assword:",
+            "p@ssword:",
+            "$ecret:",
+            // Same-class neighbours beyond the listed set.
+            "Passphrases:",
+            "Credentials:",
+            "Passcodes:",
+            "Keystore:",
+            "Codebase:",
+            "Secretkey:",
+            "Accesscode:",
+            "Authorization:",
+            "Geslo:",
+            "Лозинка:",
+            "Kata sandi:",
+            "Mật khẩu:",
+            "Clave:",
+            "Schlüssel:",
+            "API keys:",
+            "Verification codes:",
+            "p@ssw0rd:",
+            "$3cret:",
+            "P455w0rd:",
+            // Squared / regional-indicator spellings.
+            "\u{1f17f}\u{1f170}\u{1f182}\u{1f182}\u{1f186}\u{1f17e}\u{1f181}\u{1f173}:",
+            "\u{1f1f5}\u{1f1e6}\u{1f1f8}\u{1f1f8}\u{1f1fc}\u{1f1f4}\u{1f1f7}\u{1f1e9}:",
+            // Grammar around a secret still judges secret.
+            "Enter your password:",
+            "Current password:",
+            "New password:",
+            "Retype new password:",
+            "Multi-factor authentication:",
+            "Set password:",
+        ] {
+            assert!(prompt_secret_terms(prompt), "secret: {prompt}");
+            assert!(
+                decode_response(wire("visible", prompt).as_bytes()).is_err(),
+                "visible secret must refuse: {prompt}"
+            );
+            assert!(
+                decode_response(wire("secret", prompt).as_bytes()).is_ok(),
+                "secret secret must pass: {prompt}"
+            );
+        }
+        for prompt in [
+            // Plurals and leet-spliced identity.
+            "Users:",
+            "Accounts:",
+            "Names:",
+            "Logins:",
+            "E-mails:",
+            "Log-1n:",
+            // Identity words outside the listed vocabulary.
+            "Benutzername:",
+            "Nombre de usuario:",
+            "Identifiant:",
+            "Gebruikersnaam:",
+            "Användarnamn:",
+            "Логин:",
+            "Surname:",
+            "Nickname:",
+            "Alias:",
+            "Customer ID:",
+            // Same-class neighbours.
+            "Usernames:",
+            "Handles:",
+            "Aliases:",
+            "L0g-1n:",
+            "Us3rname:",
+            "Пользователь:",
+            "Käyttäjätunnus:",
+            "Felhasználónév:",
+            "Użytkownik:",
+            "Kullanıcı adı:",
+            "Please enter your username:",
+            "Email address:",
+            "User ID:",
+            "Login as:",
+            "Guest:",
+            "Screen name:",
+        ] {
+            assert!(prompt_username_terms(prompt), "identity: {prompt}");
+            assert!(
+                decode_response(wire("secret", prompt).as_bytes()).is_err(),
+                "secret identity must refuse: {prompt}"
+            );
+            assert!(
+                decode_response(wire("visible", prompt).as_bytes()).is_ok(),
+                "visible identity must pass: {prompt}"
+            );
+        }
+        // Benign neighbours positively stand visible and
+        // refuse secret (no secret named).
+        for prompt in [
+            "Welcome",
+            "Session:",
+            "Domain:",
+            "Language:",
+            "Session type:",
+            "Desktop:",
+            "Keyboard layout:",
+        ] {
+            assert!(!prompt_secret_terms(prompt), "{prompt}");
+            assert!(!prompt_username_terms(prompt), "{prompt}");
+            assert!(
+                decode_response(wire("visible", prompt).as_bytes()).is_ok(),
+                "visible benign must pass: {prompt}"
+            );
+            assert!(
+                decode_response(wire("secret", prompt).as_bytes()).is_err(),
+                "secret benign must refuse: {prompt}"
+            );
+        }
+        // Unknown or mixed text fails closed on both answer
+        // kinds; info collects no answer and stays open.
+        for prompt in [
+            "Flibberty:",
+            // Suffix kin of code/key that do not segment
+            // into known stems stay unknown, not benign.
+            "Monkey:",
+            "Barcode:",
+            "Username password:",
+            "Enter:",
+            "Café:",
+        ] {
+            for kind in ["visible", "secret"] {
+                assert!(
+                    decode_response(wire(kind, prompt).as_bytes()).is_err(),
+                    "{kind} unknown/mixed must refuse: {prompt}"
+                );
+            }
+            assert!(
+                decode_response(wire("info", prompt).as_bytes()).is_ok(),
+                "info must pass: {prompt}"
+            );
+        }
+        // Visible identity binds to the session username,
+        // including a foreign identity prompt; mismatched
+        // kinds constructed without the codec refuse too.
+        let mut conv = GreetdConversation::new();
+        conv.begin("alice").unwrap();
+        conv.on_response(GreetdResponse::AuthMessage {
+            kind: AuthMessageKind::Visible,
+            message: "Benutzername:".into(),
+        })
+        .unwrap();
+        assert!(conv
+            .check_answer(&AuthAnswer::Visible("root".into()))
+            .is_err());
+        assert!(conv
+            .check_answer(&AuthAnswer::Visible("alice".into()))
+            .is_ok());
+        for (kind, message) in [
+            (AuthMessageKind::Visible, "Пароль:"),
+            (AuthMessageKind::Secret, "Benutzername:"),
+            (AuthMessageKind::Visible, "Flibberty:"),
+        ] {
+            let mut conv = GreetdConversation::new();
+            conv.begin("alice").unwrap();
+            assert!(conv
+                .on_response(GreetdResponse::AuthMessage {
+                    kind,
+                    message: message.into(),
+                })
+                .is_err());
+            assert_eq!(conv.state(), ConversationState::Failed);
+        }
     }
 
     #[test]
