@@ -18759,7 +18759,7 @@ impl<'d> Interp<'d> {
                         "keys".into(),
                         Value::native("keys", |_i, _t, args| {
                             Ok(Value::arr(
-                                object_keys(args.first())
+                                object_keys(args.first())?
                                     .into_iter()
                                     .map(Value::Str)
                                     .collect(),
@@ -18769,14 +18769,16 @@ impl<'d> Interp<'d> {
                     (
                         "values".into(),
                         Value::native("values", |_i, _t, args| {
-                            Ok(Value::arr(object_values(args.first())))
+                            Ok(Value::arr(object_values(args.first())?))
                         }),
                     ),
                     (
                         "entries".into(),
                         Value::native("entries", |_i, _t, args| {
-                            let keys = object_keys(args.first());
-                            let values = object_values(args.first());
+                            // Keys first: its cap refusal
+                            // fires before values materialize.
+                            let keys = object_keys(args.first())?;
+                            let values = object_values(args.first())?;
                             Ok(Value::arr(
                                 keys.into_iter()
                                     .zip(values)
@@ -20805,63 +20807,134 @@ fn make_session_storage(
         move || m5.borrow().map.keys().cloned().collect(),
     )
 }
-fn object_keys(value: Option<&Value>) -> Vec<String> {
+/// Own enumerable keys for `Object.keys`/`entries`, bounded
+/// by the array cap: a cap-sized typed view (or any other
+/// over-cap source) is refused from its length before a
+/// single key string is built, matching `[...big]` and
+/// `Array.from(big)` instead of materializing millions of
+/// keys for a scalar result like `Object.keys(big).length`.
+fn object_keys(value: Option<&Value>) -> JsResult<Vec<String>> {
     if let Some((_, _, _, length)) = value.and_then(typed_parts) {
-        let mut keys: Vec<String> = (0..length).map(|i| i.to_string()).collect();
-        if let Some(Value::Object(pairs)) = value {
-            keys.extend(
-                pairs
-                    .borrow()
-                    .iter()
-                    .map(|(k, _)| k.clone())
-                    .filter(|k| !k.starts_with("__crabby")),
-            );
+        let extra: Vec<String> = match value {
+            Some(Value::Object(pairs)) => pairs
+                .borrow()
+                .iter()
+                .map(|(k, _)| k.clone())
+                .filter(|k| !k.starts_with("__crabby"))
+                .collect(),
+            _ => Vec::new(),
+        };
+        if length.saturating_add(extra.len()) > MAX_ARRAY {
+            return Err(object_result_cap_error());
         }
-        return keys;
+        let mut keys: Vec<String> = (0..length).map(|i| i.to_string()).collect();
+        keys.extend(extra);
+        return Ok(keys);
     }
     match value {
-        Some(Value::Object(pairs)) => pairs
-            .borrow()
-            .iter()
-            .map(|(k, _)| k.clone())
-            .filter(|k| !k.starts_with("__crabby"))
-            .collect(),
-        Some(Value::Array(items)) => (0..items.borrow().len()).map(|i| i.to_string()).collect(),
-        Some(other) => collection_props(other)
-            .map(|props| {
-                props
+        Some(Value::Object(pairs)) => {
+            let pairs = pairs.borrow();
+            if pairs.iter().filter(|(k, _)| !k.starts_with("__crabby")).count() > MAX_ARRAY {
+                return Err(object_result_cap_error());
+            }
+            Ok(pairs
+                .iter()
+                .map(|(k, _)| k.clone())
+                .filter(|k| !k.starts_with("__crabby"))
+                .collect())
+        }
+        Some(Value::Array(items)) => {
+            let len = items.borrow().len();
+            if len > MAX_ARRAY {
+                return Err(object_result_cap_error());
+            }
+            Ok((0..len).map(|i| i.to_string()).collect())
+        }
+        Some(other) => match collection_props(other) {
+            Some(props) => {
+                if props.iter().filter(|(k, _)| !k.starts_with("__crabby")).count() > MAX_ARRAY {
+                    return Err(object_result_cap_error());
+                }
+                Ok(props
                     .into_iter()
                     .map(|(k, _)| k)
                     .filter(|k| !k.starts_with("__crabby"))
-                    .collect()
-            })
-            .unwrap_or_default(),
-        None => Vec::new(),
+                    .collect())
+            }
+            None => Ok(Vec::new()),
+        },
+        None => Ok(Vec::new()),
     }
 }
 
-fn object_values(value: Option<&Value>) -> Vec<Value> {
-    if let Some(values) = value.and_then(typed_values) {
-        return values.into_iter().map(Value::Num).collect();
+fn object_result_cap_error() -> Flow {
+    throw_error(
+        "RangeError",
+        "array exceeds the Crabby JS subset cap".into(),
+    )
+}
+
+/// Own enumerable values for `Object.values`/`entries`, under
+/// the same pre-materialization cap as `object_keys`: the
+/// typed length (plus ordinary props, which `object_keys`
+/// also reports) is checked before `typed_values` copies
+/// the view.
+fn object_values(value: Option<&Value>) -> JsResult<Vec<Value>> {
+    if let Some((_, _, _, length)) = value.and_then(typed_parts) {
+        let extra: Vec<Value> = match value {
+            Some(Value::Object(pairs)) => pairs
+                .borrow()
+                .iter()
+                .filter(|(k, _)| !k.starts_with("__crabby"))
+                .map(|(_, v)| v.clone())
+                .collect(),
+            _ => Vec::new(),
+        };
+        if length.saturating_add(extra.len()) > MAX_ARRAY {
+            return Err(object_result_cap_error());
+        }
+        let mut values: Vec<Value> = value
+            .and_then(typed_values)
+            .unwrap_or_default()
+            .into_iter()
+            .map(Value::Num)
+            .collect();
+        values.extend(extra);
+        return Ok(values);
     }
     match value {
-        Some(Value::Object(pairs)) => pairs
-            .borrow()
-            .iter()
-            .filter(|(k, _)| !k.starts_with("__crabby"))
-            .map(|(_, v)| v.clone())
-            .collect(),
-        Some(Value::Array(items)) => items.borrow().clone(),
-        Some(other) => collection_props(other)
-            .map(|props| {
-                props
+        Some(Value::Object(pairs)) => {
+            let pairs = pairs.borrow();
+            if pairs.iter().filter(|(k, _)| !k.starts_with("__crabby")).count() > MAX_ARRAY {
+                return Err(object_result_cap_error());
+            }
+            Ok(pairs
+                .iter()
+                .filter(|(k, _)| !k.starts_with("__crabby"))
+                .map(|(_, v)| v.clone())
+                .collect())
+        }
+        Some(Value::Array(items)) => {
+            let items = items.borrow();
+            if items.len() > MAX_ARRAY {
+                return Err(object_result_cap_error());
+            }
+            Ok(items.clone())
+        }
+        Some(other) => match collection_props(other) {
+            Some(props) => {
+                if props.iter().filter(|(k, _)| !k.starts_with("__crabby")).count() > MAX_ARRAY {
+                    return Err(object_result_cap_error());
+                }
+                Ok(props
                     .into_iter()
                     .filter(|(k, _)| !k.starts_with("__crabby"))
                     .map(|(_, v)| v)
-                    .collect()
-            })
-            .unwrap_or_default(),
-        None => Vec::new(),
+                    .collect())
+            }
+            None => Ok(Vec::new()),
+        },
+        None => Ok(Vec::new()),
     }
 }
 
@@ -28853,6 +28926,15 @@ mod tests {
             catch (e) { out.push("jsonbig=" + e.name); }
             try { Array.from(big); out.push("from=no-throw"); }
             catch (e) { out.push("from=" + e.name); }
+            for (const name of ["keys", "values", "entries"]) {
+              try { Object[name](big); out.push(name + "=no-throw"); }
+              catch (e) { out.push(name + "=" + e.name); }
+            }
+            const tagged = new Uint8Array([7, 8]);
+            tagged.note = "hi";
+            out.push("obj=" + Object.keys(tagged).join(",") + "/" +
+                     Object.values(tagged).join(",") + "/" +
+                     Object.entries(tagged).map(p => p.join(":")).join(","));
             const [first, ...rest] = new Uint8Array([5, 6, 7]);
             out.push("rest=" + first + "/" + rest.join(","));
             const live = new Uint8Array([1, 2, 3]);
@@ -28869,7 +28951,9 @@ mod tests {
             text.contains(
                 "sum=31000 cw0=7 cw=1,1,2,3 cw2=3,4,3,4 slice=0,9 \
                  entries=0:7 json={\"0\":7,\"1\":8} jsonbig=RangeError \
-                 from=RangeError rest=5/6,7 live=99"
+                 from=RangeError keys=RangeError values=RangeError \
+                 entries=RangeError obj=0,1,note/7,8,hi/0:7,1:8,note:hi \
+                 rest=5/6,7 live=99"
             ),
             "{text}"
         );
@@ -30223,7 +30307,7 @@ mod tests {
         let dup = json_parse("{\"a\":1,\"b\":2,\"a\":3}").unwrap();
         assert!(matches!(object_get_own(&dup, "a"), Some(Value::Num(n)) if n == 3.0));
         assert_eq!(
-            object_keys(Some(&dup)),
+            object_keys(Some(&dup)).ok().unwrap(),
             vec!["a".to_string(), "b".to_string()]
         );
         let ok_text = format!("[{}1]", "1,".repeat(400_000));
