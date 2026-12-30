@@ -1865,11 +1865,7 @@ impl SoundSettings {
 // ---------------------------------------------------------------------------
 
 fn bool_str(b: bool) -> &'static str {
-    if b {
-        "true"
-    } else {
-        "false"
-    }
+    foundation::text::bool_str(b)
 }
 
 fn parse_bool(text: &str) -> Option<bool> {
