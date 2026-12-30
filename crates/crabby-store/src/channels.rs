@@ -190,11 +190,7 @@ impl Default for UpdatePolicy {
 /// Deterministic rollout bucket 0..100 for (app, device).
 pub fn rollout_bucket(app_id: &str, device_id: &str) -> u8 {
     // FNV-1a 64: stable across runs/platforms, no dependency.
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in app_id.bytes().chain([0]).chain(device_id.bytes()) {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
+    let hash = foundation::checksum::fnv1a64_parts([app_id.as_bytes(), &[0], device_id.as_bytes()]);
     (hash % 100) as u8
 }
 
