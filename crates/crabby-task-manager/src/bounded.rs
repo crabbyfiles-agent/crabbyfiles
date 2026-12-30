@@ -186,6 +186,10 @@ const SECRET_KEY_MARKERS: &[&str] = &[
     "signature",
     "otp",
     "totp",
+    // Multi-factor names (`mfa`, `mfa2`, and the digit-led
+    // `2fa` judged in `key_is_secret`): the second factor
+    // is a credential whatever digit/letter order spells it.
+    "mfa",
     "pin",
     // Digest-auth `response=` hash in an Authorization header.
     "response",
@@ -302,6 +306,14 @@ fn fold_compat(c: char, out: &mut String) {
         0x24B6..=0x24CF => out.push((b'a' + (cp - 0x24B6) as u8) as char),
         0x24D0..=0x24E9 => out.push((b'a' + (cp - 0x24D0) as u8) as char),
         0x249C..=0x24B5 => out.push((b'a' + (cp - 0x249C) as u8) as char),
+        // Enclosed alphanumeric supplement, by block
+        // arithmetic like the circled forms above: squared
+        // capitals, negative circled/squared capitals
+        // (\u{1f17f} is `p`), and regional indicators.
+        0x1F130..=0x1F149 => out.push((b'a' + (cp - 0x1F130) as u8) as char),
+        0x1F150..=0x1F159 => out.push((b'a' + (cp - 0x1F150) as u8) as char),
+        0x1F170..=0x1F189 => out.push((b'a' + (cp - 0x1F170) as u8) as char),
+        0x1F1E6..=0x1F1FF => out.push((b'a' + (cp - 0x1F1E6) as u8) as char),
         // Mathematical alphanumeric alphabets: thirteen
         // 52-letter blocks (26 capitals, 26 smalls) from
         // U+1D400, then mathematical digits in 10-blocks.
@@ -418,6 +430,24 @@ fn fold_compat(c: char, out: &mut String) {
         0x03C7 | 0x03A7 => out.push('x'),
         0x0396 => out.push('z'),
         0x039D => out.push('n'),
+        // Coptic letters (capital/small pairs in alphabet
+        // order from U+2C80) fold to the Latin letter they
+        // render as, like their Greek kin above: alfa `a`,
+        // vida `b`, dalda `d`, zata `z`, hate `h`, iauda
+        // `i`, kapa `k`, laula `l`, mi `m`, ni `n`, o `o`,
+        // ro `p`, sima `c`, tau `t`, ua `u`, khi `x`, oou
+        // `w`. Letters with no Latin lookalike are left
+        // standing, where the one-unknown-letter judgement
+        // in `key_is_secret` still sees the name.
+        0x2C80..=0x2CB1 => {
+            const COPTIC: &[u8] = b"ab.d..zh.iklmn.o.pc.tu.x.w";
+            let letter = COPTIC[((cp - 0x2C80) / 2) as usize];
+            if letter == b'.' {
+                out.extend(c.to_lowercase());
+            } else {
+                out.push(letter as char);
+            }
+        }
         _ => out.extend(c.to_lowercase()),
     }
 }
@@ -493,8 +523,15 @@ fn normalize_once(key: &str) -> String {
                         .map(|d| (d, 4)),
                     'u' | 'U' => {
                         if i + 2 < chars.len() && chars[i + 2] == '{' {
+                            // Bounded search: a codepoint is
+                            // at most six hex digits (plus
+                            // leading zeros), so an unclosed
+                            // `\u{` cannot make each escape
+                            // rescan the rest of the token
+                            // (quadratic on `\u{\u{\u{…`).
                             let close = chars[i + 3..]
                                 .iter()
+                                .take(16)
                                 .position(|&ch| ch == '}')
                                 .map(|pos| i + 3 + pos);
                             close.and_then(|close| {
@@ -629,6 +666,17 @@ fn normalize_once(key: &str) -> String {
 /// still encoded. Callers cap the input first (a cmdline
 /// token, a bounded name candidate), which caps this work.
 pub(crate) fn normalize_key(key: &str) -> String {
+    // Already-stable spelling (plain ASCII, no uppercase
+    // to fold, no escape/entity/percent/plus syntax):
+    // one scan, no decoding passes. Most tokens and pair
+    // fragments take this path, which keeps the repeated
+    // judgements in the grammar linear with a small
+    // constant instead of rescanning per judgement.
+    if key.bytes().all(|b| {
+        b.is_ascii() && !b.is_ascii_uppercase() && !matches!(b, b'%' | b'\\' | b'&' | b'+')
+    }) {
+        return key.to_string();
+    }
     let mut current = key.to_string();
     for _ in 0..key.len().saturating_add(16) {
         let next = normalize_once(&current);
@@ -679,6 +727,15 @@ fn has_decode_residue(normalized: &str) -> bool {
 }
 
 fn key_is_secret(key: &str) -> bool {
+    // No letter and no encoding syntax that could decode
+    // to one: a numeric/punctuation fragment (`61`, `#61`
+    // from a split entity) is not a key name, judged
+    // without decoding work per fragment.
+    if key.bytes().all(|b| {
+        b.is_ascii() && !b.is_ascii_alphabetic() && !matches!(b, b'%' | b'\\' | b'&' | b'+')
+    }) {
+        return false;
+    }
     let key = normalize_key(key.trim_start_matches('-'));
     // A name whose decoding never converged is judged
     // fail-closed: the spelling a downstream decoder reads
@@ -713,8 +770,13 @@ fn key_is_secret(key: &str) -> bool {
     let segments: Vec<(String, String)> = key
         .split(['-', '_', '.', ';', '&', ':', '/', ' ', '\t', '\n'])
         .map(|segment| {
+            // Punctuation glued to the segment is trimmed,
+            // but an unknown-script letter is part of the
+            // name (`\u{2c88}assword`), not punctuation.
             segment
-                .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+                .trim_matches(|c: char| {
+                    !c.is_ascii_alphanumeric() && (c.is_ascii() || !c.is_alphabetic())
+                })
                 .to_string()
         })
         .filter(|segment| !segment.is_empty())
@@ -740,6 +802,68 @@ fn key_is_secret(key: &str) -> bool {
                         .chars()
                         .eq(marker.chars().filter(|c| *c != '-' && *c != '_'))
             })
+    }) {
+        return true;
+    }
+    // Digit+alpha tails, judged by splitting each segment
+    // on its digit runs rather than by listing the tails
+    // seen so far: a marker piece glued to digits and
+    // further letters (`otp2fa`, `auth2fa`, `pin2fa`) is
+    // the marker, and the factor names themselves
+    // (`2fa`, `mfa2`, `2fa2`) are credentials in either
+    // digit/letter order. The benign digit spellings keep
+    // standing on the same split (`author2`, `keyboard2`,
+    // `passenger2`: no piece is a marker), and `key` is
+    // not a marker piece, so `sort-key2` stands.
+    if segments.iter().any(|(raw, _core)| {
+        let factor = {
+            let trimmed = raw.trim_matches(|c: char| c.is_ascii_digit());
+            trimmed == "fa" && trimmed.len() != raw.len()
+        };
+        factor
+            || raw
+                .split(|c: char| c.is_ascii_digit())
+                .any(|piece| !piece.is_empty() && SECRET_KEY_MARKERS.contains(&piece))
+                && raw.chars().any(|c| c.is_ascii_digit())
+    }) {
+        return true;
+    }
+    // One unknown letter in a marker spelling: a segment
+    // that differs from a marker in exactly one
+    // non-ASCII letter (`\u{2c88}assword`, a Coptic letter
+    // in the `p` position), or carries exactly one extra
+    // non-ASCII letter inside it (`pass\u{1bca}word`), is
+    // that marker in a script the fold does not cover.
+    // Judged by edit shape against every marker, not by
+    // listing the scripts probed so far; a wholly ASCII
+    // lookalike (`author`, `tokenizer`) is untouched.
+    if cores.iter().any(|core| {
+        let core_chars: Vec<char> = core.chars().collect();
+        if !core_chars.iter().any(|c| !c.is_ascii()) {
+            return false;
+        }
+        SECRET_KEY_MARKERS.iter().any(|marker| {
+            let marker_chars: Vec<char> =
+                marker.chars().filter(|c| *c != '-' && *c != '_').collect();
+            if core_chars.len() == marker_chars.len() {
+                let diffs: Vec<usize> = (0..core_chars.len())
+                    .filter(|&i| core_chars[i] != marker_chars[i])
+                    .collect();
+                diffs.len() == 1 && !core_chars[diffs[0]].is_ascii()
+            } else if core_chars.len() == marker_chars.len() + 1 {
+                (0..core_chars.len()).any(|skip| {
+                    !core_chars[skip].is_ascii()
+                        && core_chars
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, _)| *i != skip)
+                            .map(|(_, c)| *c)
+                            .eq(marker_chars.iter().copied())
+                })
+            } else {
+                false
+            }
+        })
     }) {
         return true;
     }
@@ -785,12 +909,18 @@ fn key_is_secret(key: &str) -> bool {
     //   `authheader`, `secretanswer`): the tail names what
     //   form the credential takes, and enumerating tails is
     //   how the next compound leaks. Derivational lookalikes
-    //   that are different words stand only in the forms
-    //   that keep the other meaning (`author`/`authority`/
-    //   `authentic`, `tokenizer`, `secretary`): the
-    //   credential-process derivations of the same stems
-    //   (`authorisation`, `authenticator`, `tokenized`,
-    //   `secretaries`) mask;
+    //   that are different words stand only where the
+    //   derivation itself carries the other meaning: the
+    //   writer/quality stems (`author`/`authority`/
+    //   `authentic` and their inflections) and the
+    //   instrument noun (`tokenizer`, stem + agent `-er`).
+    //   Every other derivation of a credential stem masks,
+    //   in every form: the verb/state/process forms
+    //   (`tokenize`/`tokenise`/`tokenising`/`tokenized`,
+    //   `authorisation`, `authenticator`) and the office
+    //   derivations (`secretary`/`secretaries` alike) —
+    //   judged by derivational category, not by extending
+    //   a list of spellings that leak;
     // - a short ambiguous marker (`pass`, `pin`, `otp`,
     //   `pwd`) as a prefix only with a value-naming tail —
     //   including another credential word (`pinpass`,
@@ -827,6 +957,8 @@ fn key_is_secret(key: &str) -> bool {
         "credential",
         "session",
         "cookie",
+        "fa",
+        "mfa",
     ];
     cores.iter().any(|segment| {
         let segment = *segment;
@@ -870,36 +1002,36 @@ fn key_is_secret(key: &str) -> bool {
                         .unwrap_or(tail);
                     VALUE_TAILS.contains(&tail) || VALUE_TAILS.contains(&singular)
                 }
-                // The writer/quality derivations stand; the
-                // credential-process derivations mask.
-                "auth" => !matches!(
-                    segment,
-                    "author"
-                        | "authorship"
-                        | "authored"
-                        | "authoring"
-                        | "authorial"
-                        | "authority"
-                        | "authoritie"
-                        | "authentic"
-                        | "authentically"
-                        | "authenticitie"
-                ),
-                // The instrument stands; the credential
-                // state/process (`tokenized`,
-                // `tokenisation`) masks.
-                "token" => {
-                    let instrument = ["tokeniz", "tokenis"].iter().any(|stem| {
-                        segment
-                            .strip_prefix(stem)
-                            .is_some_and(|rest| matches!(rest, "e" | "er" | "ing"))
+                // The writer/quality derivations stand by
+                // stem + inflection category (`author` +
+                // ship/ed/ing/ial/ity, `authentic` +
+                // ally/ity); every other `auth` derivation
+                // (`authorisation`, `authenticator`,
+                // `authenticate`) is the credential process
+                // and masks.
+                "auth" => {
+                    let writer = segment.strip_prefix("author").is_some_and(|rest| {
+                        matches!(rest, "" | "ship" | "ed" | "ing" | "ial" | "ity" | "itie")
                     });
+                    let quality = segment
+                        .strip_prefix("authentic")
+                        .is_some_and(|rest| matches!(rest, "" | "ally" | "ity" | "itie"));
+                    !writer && !quality
+                }
+                // The instrument noun stands (stem + agent
+                // `-er`: `tokenizer`/`tokeniser`); the verb,
+                // state and process forms of the same stem
+                // (`tokenize`, `tokenise`, `tokenising`,
+                // `tokenized`, `tokenisation`) mask.
+                "token" => {
+                    let instrument = ["tokeniz", "tokenis"]
+                        .iter()
+                        .any(|stem| segment.strip_prefix(stem).is_some_and(|rest| rest == "er"));
                     !instrument
                 }
-                // The person stands in the singular only;
-                // `secretaries` and the office derivations
-                // fail closed.
-                "secret" => segment != "secretary",
+                // No `secret` derivation stands: `secretary`
+                // and `secretaries` mask like every other
+                // form of the stem.
                 _ => true,
             }
         })
@@ -1028,7 +1160,7 @@ fn strip_entity_syntax(token: &str) -> String {
 /// `:` starts a new field, which stands unless it is
 /// itself a secret-named assignment).
 fn redact_tail_field(tail: &str) -> (String, bool, bool) {
-    if let Some(masked) = encoded_separator_mask(tail) {
+    if let Some(masked) = separator_mask(tail) {
         return masked;
     }
     if tail.contains([';', '&']) {
@@ -1047,26 +1179,116 @@ fn redact_tail_field(tail: &str) -> (String, bool, bool) {
     (tail.to_string(), false, false)
 }
 
-/// An assignment whose separator itself is encoded inside
-/// one token (`password%3Dhunter`, `password%3Ahunter`,
-/// `password&#61;hunter`, `password%20hunter`, fullwidth
-/// `password\u{ff1d}hunter`, `password\\u003dhunter`):
-/// normalising the token reveals a separator the literal
-/// grammar cannot see, and the value glued after it in the
-/// same token must be masked in-token, not pushed whole as
-/// a bare key. Returns the masked token plus whether the
-/// value is actually the *next* token (empty value, or an
-/// auth scheme word whose credential follows) and whether
-/// a Cookie header's pair mode should start. Only fires
-/// when normalisation introduces a separator the literal
-/// token does not have, so ordinary literal assignments
-/// keep their original spelling through the main grammar.
-/// A literal field separator after the encoded value
-/// (`password%3Ahunter2:visible`, `?token%3Dhunter&page=2`)
-/// starts a new field: the encoded value is masked, the
-/// following field stands unless it is itself secret-named.
-fn encoded_separator_mask(token: &str) -> Option<(String, bool, bool)> {
+/// Is `c` a separator between a key name and its value,
+/// by category rather than by list: anything that is not
+/// alphanumeric and not a name joiner (`-`/`_` join name
+/// segments, so `key-board` and `sort-key` are names, not
+/// assignments). Assignment (`=`/`:`), field (`;`/`&`/
+/// space/tab), path/query punctuation (`/`/`\`/`|`/`#`/
+/// `?`/`@`), the remaining ASCII punctuation
+/// (`!~*+,()[].` …) and their Unicode kin (ideographic
+/// full stop, modifier-letter colons, any other
+/// non-alphanumeric mark) are all the same category: a
+/// secret-named key followed by one of them judges the
+/// value after it.
+fn is_separator_char(c: char) -> bool {
+    !c.is_ascii_alphanumeric() && c != '-' && c != '_'
+}
+
+/// A candidate key name extracted from before a separator,
+/// bounded and form-checked: flag/query/JSON punctuation
+/// around it is trimmed (`--password`, `?token`,
+/// `{"password"`), the name itself is alphanumeric
+/// segments joined by `-`/`_`/`.`/space/tab (an encoded
+/// space inside a key, `api key`, `pass\tword`) or one
+/// unknown-script letter, and only its last 128 bytes are
+/// ever judged — a secret name is short, a qualified
+/// `<word>-key` keeps its `-key` in the suffix, and
+/// judging a growing prefix at every separator of a
+/// hostile token (`&#61;` repeated) would be quadratic.
+/// A candidate carrying path/URL/assignment structure
+/// (`https://host/password`, `a=password`) is not a key
+/// name and is rejected here, so ordinary path/URL prose
+/// stands.
+fn candidate_key(raw: &str) -> Option<&str> {
+    let trimmed = raw
+        .trim_start_matches(|c: char| {
+            matches!(
+                c,
+                '-' | '"' | '\'' | '{' | '[' | '(' | '?' | '#' | ';' | '&' | ',' | '<' | '.'
+            )
+        })
+        .trim_end_matches(|c: char| matches!(c, '"' | '\'' | '}' | ']' | ')'));
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bounded = if trimmed.len() > 128 {
+        let mut start = trimmed.len() - 128;
+        while !trimmed.is_char_boundary(start) {
+            start += 1;
+        }
+        &trimmed[start..]
+    } else {
+        trimmed
+    };
+    let form_ok = bounded.chars().all(|c| {
+        c.is_ascii_alphanumeric()
+            || matches!(c, '-' | '_' | '.' | ' ' | '\t')
+            || (!c.is_ascii() && c.is_alphabetic())
+    }) && bounded
+        .chars()
+        .any(|c| c.is_ascii_alphanumeric() || (!c.is_ascii() && c.is_alphabetic()))
+        && !bounded.starts_with(['-', '_', '.', ' ', '\t'])
+        && !bounded.ends_with(['-', '_', '.', ' ', '\t']);
+    form_ok.then_some(bounded)
+}
+
+/// A secret-named key followed by a separator inside one
+/// token, with the value glued after it: an assignment
+/// whose separator or key spelling is encoded
+/// (`password%3Dhunter`, `pass&#119;ord=hunter`,
+/// `pass&Tab;word=hunter`, fullwidth
+/// `password\u{ff1d}hunter`), an encoded field separator
+/// (`password%20hunter`, `password+hunter`), or any
+/// separator category at all (`password/hunter`,
+/// `password|hunter`, `password#hunter`,
+/// `password\u{3002}hunter`, percent-encoded spellings
+/// of each). Normalising the token reveals the key and
+/// separator the literal grammar cannot see; the value
+/// must be masked in-token, not pushed whole. Returns
+/// the masked token plus whether the value is actually
+/// the *next* token (empty value, or an auth scheme word
+/// whose credential follows) and whether a Cookie
+/// header's pair mode should start.
+///
+/// Ordinary literal assignments (`password=hunter`,
+/// `Server=db;Password=hunter`, URL query parameters)
+/// keep their original spelling through the main
+/// grammar: assignment/field separators only fire here
+/// when normalisation introduced them or the key arrived
+/// encoded. Generic separators fire either way, but only
+/// for a candidate that is a key name in its own right
+/// (see [`candidate_key`]), so path/URL prose
+/// (`/usr/bin/password-tool`, `https://host/password/
+/// page`, `sort-key/name`, `author/ada`) stands. A
+/// following parameter list or literal field after an
+/// encoded value (`?token%3Dhunter&page=2`,
+/// `password%3Ahunter2:visible`) stands on its own
+/// merits, with its own secret-named parameters masked.
+///
+/// Work is linear in the token: one scan collects the
+/// separator positions with the last field/assignment
+/// introducer before each, and every candidate judged is
+/// bounded by [`candidate_key`], so a token of repeated
+/// entities (`&#61;` × 800) decodes and judges in one
+/// pass instead of rescanning a growing prefix at every
+/// separator.
+fn separator_mask(token: &str) -> Option<(String, bool, bool)> {
     let normalized = normalize_key(token);
+    separator_mask_normalized(token, &normalized)
+}
+
+fn separator_mask_normalized(token: &str, normalized: &str) -> Option<(String, bool, bool)> {
     // An introduced separator, by class: an entity spelling
     // (`password&#61;hunter`, `password&amp;hunter`) trades
     // its literal `&…;` syntax for the separator it encodes,
@@ -1074,96 +1296,238 @@ fn encoded_separator_mask(token: &str) -> Option<(String, bool, bool)> {
     // removed — a single total count would call that no
     // introduction at all and split the token on the
     // entity's own punctuation instead.
-    let literal = strip_entity_syntax(token);
+    let literal_owned;
+    let literal: &str = if token.contains('&') {
+        literal_owned = strip_entity_syntax(token);
+        &literal_owned
+    } else {
+        token
+    };
     let introduced_assignment =
         normalized.matches(['=', ':']).count() > literal.matches(['=', ':']).count();
     let introduced_field = normalized
         .matches([';', '&', ' ', '\t', '\n', '\r'])
         .count()
         > literal.matches([';', '&', ' ', '\t', '\n', '\r']).count();
-    if !introduced_assignment && !introduced_field {
-        return None;
+    // The key itself arrived encoded (entity, percent,
+    // escape, compatibility spelling): `pass&#119;ord=…`
+    // is judged on the decoded key even though the `=`
+    // is literal, instead of being split on the entity's
+    // own `&`/`;` and mangled.
+    let encoded_context = introduced_assignment
+        || introduced_field
+        || (normalized != token
+            && token
+                .chars()
+                .any(|c| !c.is_ascii() || matches!(c, '&' | '%' | '\\' | '+')));
+    // One linear scan: every separator position, with the
+    // last field introducer (`;`/`&`/`?`/`#`), `=` and
+    // `:` before it, so candidate extraction at each
+    // separator is O(1) slices plus a bounded judgement.
+    struct Sep {
+        at: usize,
+        sep: char,
+        last_field: Option<(usize, char)>,
+        last_equals: Option<usize>,
+        last_colon: Option<usize>,
     }
+    let mut seps: Vec<Sep> = Vec::new();
+    let mut last_field = None;
+    let mut last_equals = None;
+    let mut last_colon = None;
     for (at, sep) in normalized.char_indices() {
-        if !ENCODED_SEPARATORS.contains(&sep) {
+        if !is_separator_char(sep) {
             continue;
         }
-        let prefix = &normalized[..at];
-        let value = &normalized[at + sep.len_utf8()..];
-        // The key is the last path/query/header segment
-        // before the separator (`?token%3D`, `--header=
-        // Authorization%3A`, `/password%3D`, `api+key%3D`).
-        // Candidates: the whole segment (a space-joined
-        // qualified name), the part after a previous
-        // assignment separator, and the part before an auth
-        // scheme word (`Authorization:Bearer%20…`).
-        let segment = prefix
-            .rsplit(['?', '&', ';', '#', '/'])
-            .next()
-            .unwrap_or(prefix);
-        let mut candidates: Vec<&str> = vec![segment];
-        if let Some(after) = segment.rsplit(['=', ':']).next() {
-            candidates.push(after);
+        seps.push(Sep {
+            at,
+            sep,
+            last_field,
+            last_equals,
+            last_colon,
+        });
+        match sep {
+            ';' | '&' | '?' | '#' => last_field = Some((at, sep)),
+            '=' => last_equals = Some(at),
+            ':' => last_colon = Some(at),
+            _ => {}
         }
-        if let Some((before, scheme)) = segment.rsplit_once(':') {
-            if is_auth_scheme(scheme) {
-                candidates.push(before);
+    }
+    // Assignment separators first, so a key with an
+    // encoded field separator inside it
+    // (`pass&Tab;word=hunter`) is judged whole at its
+    // `=`, not split at the tab; then field and generic
+    // separators in order.
+    for pass in 0..2 {
+        for sep_info in &seps {
+            let sep = sep_info.sep;
+            let assignment = matches!(sep, '=' | ':');
+            if (pass == 0) != assignment {
+                continue;
             }
-        }
-        let Some(key) = candidates.into_iter().find(|key| key_is_secret(key)) else {
-            continue;
-        };
-        let is_cookie = key
-            .trim_matches(|c: char| !c.is_ascii_alphanumeric())
-            .eq_ignore_ascii_case("cookie");
-        if value.is_empty() {
-            return Some((format!("{prefix}{sep}"), !is_cookie, is_cookie));
-        }
-        if is_auth_scheme(value) {
-            return Some((format!("{prefix}{sep}{value}"), true, false));
-        }
-        // `Authorization%3ABearer%20hunter`: the scheme word
-        // and the credential are both inside this token.
-        if let Some((scheme, rest)) = value.split_once([' ', '\t']) {
-            if is_auth_scheme(scheme) && !rest.is_empty() {
-                return Some((
-                    format!("{prefix}{sep}{scheme} \u{2022}\u{2022}\u{2022}"),
-                    false,
-                    false,
+            let field = matches!(sep, ';' | '&' | ' ' | '\t' | '\n' | '\r');
+            if assignment && !encoded_context {
+                continue;
+            }
+            if field && !introduced_field && !(encoded_context && matches!(sep, ' ' | '\t')) {
+                continue;
+            }
+            let prefix = &normalized[..sep_info.at];
+            let value = &normalized[sep_info.at + sep.len_utf8()..];
+            if !assignment && !field && value.is_empty() {
+                // A generic separator with nothing after it
+                // in this token (`password.`, `[password]`)
+                // carries no value to judge.
+                continue;
+            }
+            if matches!(sep, '"' | '\'') && value.starts_with(['=', ':']) {
+                // A closing quote on the key name
+                // (`{"password":"hunter"}`) is not the
+                // separator; the assignment after it is,
+                // and the literal grammar judges it with
+                // the original spelling.
+                continue;
+            }
+            // Candidates: the whole prefix, the part after
+            // the last field introducer (`Server=db;
+            // Password…`, `?token…`), for a header grammar
+            // the part after a previous `=`
+            // (`--header=Authorization:…`), the part
+            // before an auth scheme word
+            // (`Authorization:Bearer …`), and a single
+            // leading path separator (`/password=…`).
+            let mut candidates: Vec<(&str, bool)> = vec![(prefix, false)];
+            if let Some((field_at, field_sep)) = sep_info.last_field {
+                candidates.push((
+                    &prefix[field_at + field_sep.len_utf8()..],
+                    matches!(field_sep, '?' | '#'),
                 ));
             }
-        }
-        // A following parameter list (`?token%3Dhunter&page=2`)
-        // is not part of this value: mask this value, keep
-        // the tail with its own secret-named parameters
-        // masked by the same query grammar.
-        if let Some(at) = value.find(['&', ';']) {
-            let tail = &value[at + 1..];
+            if matches!(sep, ':' | ' ' | '\t') {
+                if let Some(equals_at) = sep_info.last_equals {
+                    candidates.push((&prefix[equals_at + 1..], false));
+                }
+            }
+            if matches!(sep, ' ' | '\t') {
+                if let Some(colon_at) = sep_info.last_colon {
+                    if is_auth_scheme(&prefix[colon_at + 1..]) {
+                        candidates.push((&prefix[..colon_at], false));
+                    }
+                }
+            }
+            if assignment && (prefix.starts_with('/') || prefix.starts_with('\\')) {
+                candidates.push((&prefix[1..], false));
+            }
+            let Some((key, query_context)) = candidates.into_iter().find_map(|(raw, query)| {
+                candidate_key(raw)
+                    .filter(|key| key_is_secret(key))
+                    .map(|key| (key, query))
+            }) else {
+                continue;
+            };
+            let is_cookie = key
+                .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+                .eq_ignore_ascii_case("cookie");
+            // A field separator inside the key spelling
+            // itself (`pass&Tab;word hunter`): the value
+            // completes the exact marker (`pass` + `word`
+            // = `password`), so it is part of the key and
+            // the *next* token is the value. A value that
+            // merely extends a marker (`password%20hunter`)
+            // is the value and masks in-token below.
+            if field
+                && matches!(sep, ' ' | '\t')
+                && !value.is_empty()
+                && value
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            {
+                let joined = format!("{key}{value}");
+                let exact_marker = SECRET_KEY_MARKERS.iter().any(|marker| {
+                    joined
+                        .chars()
+                        .eq(marker.chars().filter(|c| *c != '-' && *c != '_'))
+                });
+                if exact_marker && joined != key {
+                    return Some((format!("{prefix}{sep}{value}"), true, false));
+                }
+            }
+            if value.is_empty() {
+                return Some((format!("{prefix}{sep}"), !is_cookie, is_cookie));
+            }
+            if is_auth_scheme(value) {
+                return Some((format!("{prefix}{sep}{value}"), true, false));
+            }
+            // `Authorization%3ABearer%20hunter`: the scheme
+            // word and the credential are both inside this
+            // token.
+            if let Some((scheme, rest)) = value.split_once([' ', '\t']) {
+                if is_auth_scheme(scheme) && !rest.is_empty() {
+                    return Some((
+                        format!("{prefix}{sep}{scheme} \u{2022}\u{2022}\u{2022}"),
+                        false,
+                        false,
+                    ));
+                }
+            }
+            // A Cookie header's glued pairs
+            // (`Cookie:session=abc;theme=dark`): every
+            // pair value masks, pair structure stands.
+            if is_cookie && sep == ':' && value.contains(['=', ';']) {
+                return Some((
+                    format!("{prefix}{sep}{}", redact_pairs(value, true)),
+                    false,
+                    value.ends_with(';'),
+                ));
+            }
+            // A following parameter list or literal field
+            // after an encoded/query value is not part of
+            // this value: mask this value, keep the tail
+            // judged on its own merits. A generic
+            // separator's value is masked whole.
+            let preserve_tail = encoded_context || query_context;
+            if preserve_tail && (assignment || field) {
+                if let Some(at) = value.find(['&', ';']) {
+                    let tail = &value[at + 1..];
+                    return Some((
+                        format!(
+                            "{prefix}{sep}\u{2022}\u{2022}\u{2022}&{}",
+                            mask_params(tail)
+                        ),
+                        false,
+                        false,
+                    ));
+                }
+                if let Some(at) = value.find([':', '=', ' ', '\t', '\n', '\r']) {
+                    let tail_sep = value[at..].chars().next().unwrap_or(':');
+                    let (tail, next, cookie) =
+                        redact_tail_field(&value[at + tail_sep.len_utf8()..]);
+                    return Some((
+                        format!("{prefix}{sep}\u{2022}\u{2022}\u{2022}{tail_sep}{tail}"),
+                        next,
+                        cookie,
+                    ));
+                }
+            }
+            if preserve_tail && query_context {
+                if let Some(at) = value.find(['&', ';']) {
+                    let tail = &value[at + 1..];
+                    return Some((
+                        format!(
+                            "{prefix}{sep}\u{2022}\u{2022}\u{2022}&{}",
+                            mask_params(tail)
+                        ),
+                        false,
+                        false,
+                    ));
+                }
+            }
             return Some((
-                format!(
-                    "{prefix}{sep}\u{2022}\u{2022}\u{2022}&{}",
-                    mask_params(tail)
-                ),
+                format!("{prefix}{sep}\u{2022}\u{2022}\u{2022}"),
                 false,
-                false,
+                is_cookie && sep == ':' && value.ends_with(';'),
             ));
         }
-        // A following literal field (`password%3Ahunter2:
-        // visible`) stands on its own merits.
-        if let Some(at) = value.find([':', '=', ' ', '\t', '\n', '\r']) {
-            let tail_sep = value[at..].chars().next().unwrap_or(':');
-            let (tail, next, cookie) = redact_tail_field(&value[at + tail_sep.len_utf8()..]);
-            return Some((
-                format!("{prefix}{sep}\u{2022}\u{2022}\u{2022}{tail_sep}{tail}"),
-                next,
-                cookie,
-            ));
-        }
-        return Some((
-            format!("{prefix}{sep}\u{2022}\u{2022}\u{2022}"),
-            false,
-            is_cookie && sep == ':' && value.ends_with(';'),
-        ));
     }
     None
 }
@@ -1190,7 +1554,19 @@ fn redact_pair(pair: &str, mask_all: bool, mask_next_pair: &mut bool) -> String 
         // An assignment pair after a bare key is its own
         // field; fall through and judge it by its name.
     }
-    if let Some((masked, next, _cookie)) = encoded_separator_mask(pair) {
+    // A fragment with no letter and no encoding syntax
+    // (`#61`, the pieces a split entity leaves) cannot
+    // name a credential; it stands without decoding work
+    // per fragment, keeping a repeated-entity token
+    // linear with a small constant.
+    if !mask_all
+        && pair.bytes().all(|b| {
+            b.is_ascii() && !b.is_ascii_alphabetic() && !matches!(b, b'%' | b'\\' | b'&' | b'+')
+        })
+    {
+        return pair.to_string();
+    }
+    if let Some((masked, next, _cookie)) = separator_mask(pair) {
         *mask_next_pair = next;
         return masked;
     }
@@ -1348,11 +1724,67 @@ fn pem_label_token(token: &str) -> Option<String> {
     }
 }
 
-/// One `-----BEGIN…` / `-----END…` segment inside a token,
+/// The dash run a PEM header is judged by, generatively:
+/// a run of at least three dashes before `BEGIN`/`END`
+/// and a run of at least three after the label, of
+/// whatever length the spelling carries (`-----BEGIN`,
+/// `----BEGIN`, `------BEGIN`, closing `----`/`-----`/
+/// `------` alike). The exact five-dash spelling is the
+/// standard, not the boundary of the category: a
+/// four-dash header is the same block with one dash
+/// dropped, and its body is the same secret. A single or
+/// double dash is a flag/name joiner, not a header.
+const PEM_MIN_DASHES: usize = 3;
+
+/// The first dash run of at least [`PEM_MIN_DASHES`] in
+/// `s`, as `(start, end)` byte offsets. Single label
+/// hyphens (`PRIVATE-KEY`) are not closing runs.
+fn find_closing_dash_run(s: &str) -> Option<(usize, usize)> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'-' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'-' {
+                i += 1;
+            }
+            if i - start >= PEM_MIN_DASHES {
+                return Some((start, i));
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Find a PEM marker in `lower` (an ASCII-lowercased
+/// token): a dash run of at least [`PEM_MIN_DASHES`]
+/// immediately before `word` (`begin`/`end`), wherever
+/// it stands in the token (glued prefix included).
+/// Returns the byte offset where the dash run starts.
+fn find_pem_marker(lower: &str, word: &str) -> Option<usize> {
+    let bytes = lower.as_bytes();
+    let mut from = 0;
+    while let Some(rel) = lower[from..].find(word) {
+        let word_at = from + rel;
+        let mut dash_start = word_at;
+        while dash_start > 0 && bytes[dash_start - 1] == b'-' {
+            dash_start -= 1;
+        }
+        if word_at - dash_start >= PEM_MIN_DASHES {
+            return Some(dash_start);
+        }
+        from = word_at + word.len();
+    }
+    None
+}
+
+/// One dash-run `BEGIN…` / `END…` segment inside a token,
 /// which may carry a glued prefix before it
 /// (`--key=-----BEGIN…`, `x-----BEGIN…`), a glued label
 /// and body inside it, and a glued tail after its closing
-/// dashes.
+/// dash run.
 struct PemSegment {
     /// The segment as it may be released: verbatim when it
     /// is label text (or a public body), with residue
@@ -1360,34 +1792,46 @@ struct PemSegment {
     /// an END segment, whenever residue sits in label
     /// position, whatever the label.
     rendered: String,
+    /// The marker as written (dash run + `BEGIN`/`END`),
+    /// for retraction rendering that preserves the
+    /// spelling's dash count.
+    marker: String,
     label: String,
     has_residue: bool,
     closed: bool,
-    /// Text glued after the closing dashes in this token.
+    /// Text glued after the closing dash run in this token.
     tail: String,
 }
 
 fn pem_segment(segment: &str, is_end: bool) -> PemSegment {
-    // `-----BEGIN` is ten bytes, `-----END` is eight.
-    let marker_len = if is_end { 8 } else { 10 };
-    let rest = &segment[marker_len.min(segment.len())..];
-    let (head, closed, tail) = match rest.find("-----") {
-        Some(close) => (&rest[..close], true, rest[close + 5..].to_string()),
-        None => (rest, false, String::new()),
+    // The marker is the dash run plus the word, however
+    // long the run is.
+    let dashes = segment.bytes().take_while(|b| *b == b'-').count();
+    let marker_len = (dashes + if is_end { 3 } else { 5 }).min(segment.len());
+    let rest = &segment[marker_len..];
+    let (head, closing, tail) = match find_closing_dash_run(rest) {
+        Some((close_start, close_end)) => (
+            &rest[..close_start],
+            &rest[close_start..close_end],
+            rest[close_end..].to_string(),
+        ),
+        None => (rest, "", String::new()),
     };
+    let closed = !closing.is_empty();
     let (label, residue_at, has_residue) = pem_label_parse(head);
     let mask_residue = has_residue && (is_end || pem_mask_body(&label));
     let rendered = if mask_residue {
         format!(
             "{}-\u{2022}\u{2022}\u{2022}{}",
             &segment[..marker_len + residue_at],
-            if closed { "-----" } else { "" }
+            closing
         )
     } else {
-        segment[..marker_len + head.len() + if closed { 5 } else { 0 }].to_string()
+        segment[..marker_len + head.len() + closing.len()].to_string()
     };
     PemSegment {
         rendered,
+        marker: segment[..marker_len].to_string(),
         label,
         has_residue,
         closed,
@@ -1395,19 +1839,23 @@ fn pem_segment(segment: &str, is_end: bool) -> PemSegment {
     }
 }
 
-/// Is this `-----begin…` segment a PEM header rather than
-/// a word that starts with the letters (`-----beginning`
-/// in prose)? A separator, a label word, the token end, or
-/// closing dashes later in the token make it a header;
-/// an unknown glued label with closing dashes fails
-/// closed as a header too.
-fn pem_begin_plausible(segment: &str) -> bool {
-    let rest = &segment[10.min(segment.len())..];
+/// Is this dash-run `begin…`/`end…` segment a PEM header
+/// rather than a word that starts with the letters
+/// (`-----beginning`, `-----endless` in prose)? A
+/// separator, a label word, the token end, or a closing
+/// dash run later in the token make it a header; an
+/// unknown glued label with closing dashes fails closed
+/// as a header too.
+fn pem_marker_plausible(segment: &str, is_end: bool) -> bool {
+    let dashes = segment.bytes().take_while(|b| *b == b'-').count();
+    let marker_len = (dashes + if is_end { 3 } else { 5 }).min(segment.len());
+    let rest = &segment[marker_len..];
     rest.is_empty()
         || rest.starts_with(['-', '_', ' '])
-        || rest.contains("-----")
-        || pem_label_parse(rest).0.len() > 0
+        || find_closing_dash_run(rest).is_some()
+        || !pem_label_parse(rest).0.is_empty()
 }
+
 /// Mask credential-shaped values in a space-joined command
 /// line. Handles `--key=value`, `--key value`, `KEY=value`,
 /// `Key: value` headers (`x-api-key: …`, `Cookie: …`),
@@ -1455,11 +1903,13 @@ pub fn redact_cmdline(cmdline: &str) -> String {
     let mut pem_header_tokens = 0usize;
     let mut pem_header_start = 0usize;
     let mut pem_header_prefix = String::new();
+    let mut pem_header_marker = String::new();
     let mut pem_body = false;
     let mut pem_end_header = false;
     let mut pem_end_tokens = 0usize;
     let mut pem_end_start = 0usize;
     let mut pem_end_prefix = String::new();
+    let mut pem_end_marker = String::new();
     let mut pem_end_masked = false;
     // Tokenise on any whitespace (tab/newline/CR in a
     // startup Exec or an injected cmdline, not just the
@@ -1503,6 +1953,15 @@ pub fn redact_cmdline(cmdline: &str) -> String {
             tokens.push(raw.to_string());
         }
     }
+    // Whether an END marker stands after each token,
+    // precomputed in one reverse pass: rescanning the
+    // remaining tokens at every BEGIN/header close would
+    // be quadratic on a token flood of headers.
+    let mut pem_end_ahead = vec![false; tokens.len() + 1];
+    for i in (0..tokens.len()).rev() {
+        let lower = tokens[i].to_ascii_lowercase();
+        pem_end_ahead[i] = pem_end_ahead[i + 1] || find_pem_marker(&lower, "end").is_some();
+    }
     for (token_index, token) in tokens.iter().enumerate() {
         let token = token.as_str();
         if token == "\u{1}format-masked-value" {
@@ -1521,11 +1980,14 @@ pub fn redact_cmdline(cmdline: &str) -> String {
             // tokens, is masked/retracted, never pushed as
             // label text), and anything glued after its
             // closing dashes is masked.
-            if let Some(at) = lower_bare.find("-----end") {
+            if let Some(at) = find_pem_marker(&lower_bare, "end")
+                .filter(|&at| pem_marker_plausible(&bare[at..], true))
+            {
                 pem_body = false;
                 let segment = pem_segment(&bare[at..], true);
                 pem_end_start = out.len();
                 pem_end_prefix = String::new();
+                pem_end_marker = segment.marker.clone();
                 pem_end_masked = segment.has_residue;
                 out.push(segment.rendered);
                 if segment.closed {
@@ -1551,24 +2013,24 @@ pub fn redact_cmdline(cmdline: &str) -> String {
                 // retracted and masked within the bound.
                 pem_end_header = false;
             } else {
-                if let Some(close) = bare.find("-----") {
+                if let Some((close, close_end)) = find_closing_dash_run(bare) {
                     let head = &bare[..close];
                     if !pem_end_masked && (head.is_empty() || pem_label_token(head).is_some()) {
-                        out.push(bare[..close + 5].to_string());
+                        out.push(bare[..close_end].to_string());
                     } else {
                         // Residue in END label position
-                        // (`KEY-hunter2-----`, `hunter2-----`):
-                        // retract the released END header,
-                        // mask, and release only the closing
-                        // dashes.
+                        // (`KEY-hunter2-----`, `hunter2-----`,
+                        // a bare `hunter2----` tail): retract
+                        // the released END header, mask, and
+                        // release only the closing dash run.
                         if !pem_end_masked {
                             out.truncate(pem_end_start);
-                            out.push(format!("{}-----END", pem_end_prefix));
+                            out.push(format!("{pem_end_prefix}{pem_end_marker}"));
                             out.push("\u{2022}\u{2022}\u{2022}".to_string());
                         }
-                        out.push("-----".to_string());
+                        out.push(bare[close..close_end].to_string());
                     }
-                    if close + 5 < bare.len() {
+                    if close_end < bare.len() {
                         out.push("\u{2022}\u{2022}\u{2022}".to_string());
                     }
                     pem_end_header = false;
@@ -1582,7 +2044,7 @@ pub fn redact_cmdline(cmdline: &str) -> String {
                     // tokens until the closing dashes.
                     if !pem_end_masked {
                         out.truncate(pem_end_start);
-                        out.push(format!("{}-----END", pem_end_prefix));
+                        out.push(format!("{pem_end_prefix}{pem_end_marker}"));
                         out.push("\u{2022}\u{2022}\u{2022}".to_string());
                         pem_end_masked = true;
                     }
@@ -1592,31 +2054,30 @@ pub fn redact_cmdline(cmdline: &str) -> String {
         }
         if pem_header {
             pem_header_tokens += 1;
-            if let Some(close) = bare.find("-----") {
-                // Closing dashes, possibly with label residue
-                // before them (`KEY-hunter2-----`) or the body
-                // glued after them (`KEY-----hunter`): label
-                // text stands, a private/unknown residue or
-                // glued tail is masked and body masking
-                // begins, a public residue/tail stands as
-                // body text.
+            if let Some((close, close_end)) = find_closing_dash_run(bare) {
+                // Closing dash run, possibly with label
+                // residue before it (`KEY-hunter2-----`) or
+                // the body glued after it (`KEY-----hunter`,
+                // `KEY----hunter`): label text stands, a
+                // private/unknown residue or glued tail is
+                // masked and body masking begins, a public
+                // residue/tail stands as body text.
                 let head = &bare[..close];
                 let (label, residue_at, has_residue) = pem_label_parse(head);
                 let label = format!("{pem_header_label} {label}");
                 let mask = pem_mask_body(&label);
                 if has_residue && mask {
                     out.push(format!(
-                        "{}-\u{2022}\u{2022}\u{2022}-----",
-                        &head[..residue_at]
+                        "{}-\u{2022}\u{2022}\u{2022}{}",
+                        &head[..residue_at],
+                        &bare[close..close_end]
                     ));
                 } else {
-                    out.push(bare[..close + 5].to_string());
+                    out.push(bare[..close_end].to_string());
                 }
                 pem_header = false;
-                let tail = &bare[close + 5..];
-                let end_ahead = tokens[token_index + 1..]
-                    .iter()
-                    .any(|later| later.to_ascii_lowercase().contains("-----end"));
+                let tail = &bare[close_end..];
+                let end_ahead = pem_end_ahead[token_index + 1];
                 if mask && (!has_residue || !tail.is_empty() || end_ahead) {
                     pem_body = true;
                     out.push("\u{2022}\u{2022}\u{2022}".to_string());
@@ -1650,25 +2111,26 @@ pub fn redact_cmdline(cmdline: &str) -> String {
             // retraction runs at end of input for a header
             // that simply never closes.
             out.truncate(pem_header_start);
-            out.push(format!("{pem_header_prefix}-----BEGIN"));
+            out.push(format!("{pem_header_prefix}{pem_header_marker}"));
             out.push("\u{2022}\u{2022}\u{2022}".to_string());
             pem_header = false;
             pem_body = true;
             continue;
         }
-        if let Some(at) = lower_bare
-            .find("-----begin")
-            .filter(|&at| pem_begin_plausible(&bare[at..]))
+        if let Some(at) = find_pem_marker(&lower_bare, "begin")
+            .filter(|&at| pem_marker_plausible(&bare[at..], false))
         {
             // A PEM block is a credential value wherever it
             // stands, including as the value of a masked flag
             // (`--key -----BEGIN ...`), glued to a prefix
             // (`--key=-----BEGIN...`, `x-----BEGIN...`), or
             // with label and body glued into one token
-            // (`-----BEGIN-PRIVATE-KEY-hunter2-----`): it
-            // supersedes the pending mask, which would
-            // otherwise consume only the header and leak the
-            // body. Header recognition is case-insensitive
+            // (`-----BEGIN-PRIVATE-KEY-hunter2-----`), and
+            // whatever dash-run length spells it
+            // (`----BEGIN PRIVATE KEY----`): it supersedes
+            // the pending mask, which would otherwise
+            // consume only the header and leak the body.
+            // Header recognition is case-insensitive
             // (`-----begin private key-----` is the same
             // block). A certificate/public body stands.
             mask_next = false;
@@ -1679,14 +2141,13 @@ pub fn redact_cmdline(cmdline: &str) -> String {
             let segment = pem_segment(&bare[at..], false);
             pem_header_start = out.len();
             pem_header_prefix = prefix.to_string();
+            pem_header_marker = segment.marker.clone();
             pem_header_label = segment.label.clone();
             pem_header_tokens = 0;
             let mask = pem_mask_body(&segment.label);
             out.push(format!("{prefix}{}", segment.rendered));
             if segment.closed {
-                let end_ahead = tokens[token_index + 1..]
-                    .iter()
-                    .any(|later| later.to_ascii_lowercase().contains("-----end"));
+                let end_ahead = pem_end_ahead[token_index + 1];
                 if mask && (!segment.has_residue || !segment.tail.is_empty() || end_ahead) {
                     // Header complete, body follows (or is
                     // glued after the closing dashes). A
@@ -1710,37 +2171,37 @@ pub fn redact_cmdline(cmdline: &str) -> String {
             continue;
         }
         if !mask_next {
-            if let Some(at) = lower_bare.find("-----end") {
+            if let Some(at) = find_pem_marker(&lower_bare, "end")
+                .filter(|&at| pem_marker_plausible(&bare[at..], true))
+            {
                 // A standalone END header (after a public
                 // body, whose tokens stood, or on its own)
-                // goes through the same label gate, but only
-                // when it carries label context: a banner
-                // (`-----END OF TRANSMISSION-----`) is prose.
+                // goes through the same label gate as BEGIN,
+                // bare tail included: `-----END hunter2
+                // run`, `-----END hunter2 -----` and
+                // `-----END hunter2-----` mask the unknown
+                // label-position word exactly as a BEGIN
+                // header does, instead of pushing it
+                // visibly for want of a recognised label.
+                // A recognised public label
+                // (`-----END CERTIFICATE-----`,
+                // `----END CERTIFICATE----`) stands.
                 let segment = pem_segment(&bare[at..], true);
-                let next_is_label = tokens.get(token_index + 1).is_some_and(|next| {
-                    let next = next.trim_matches(|c: char| c == '"' || c == '\'');
-                    let head = next.split("-----").next().unwrap_or(next);
-                    pem_label_token(head).is_some()
-                });
-                let label_context = !segment.label.is_empty()
-                    || next_is_label
-                    || (segment.closed && segment.has_residue && at == 0);
-                if label_context {
-                    let prefix = &bare[..at];
-                    pem_end_start = out.len();
-                    pem_end_prefix = prefix.to_string();
-                    pem_end_masked = segment.has_residue;
-                    out.push(format!("{prefix}{}", segment.rendered));
-                    if segment.closed {
-                        if !segment.tail.is_empty() {
-                            out.push("\u{2022}\u{2022}\u{2022}".to_string());
-                        }
-                    } else {
-                        pem_end_header = true;
-                        pem_end_tokens = 0;
+                let prefix = &bare[..at];
+                pem_end_start = out.len();
+                pem_end_prefix = prefix.to_string();
+                pem_end_marker = segment.marker.clone();
+                pem_end_masked = segment.has_residue;
+                out.push(format!("{prefix}{}", segment.rendered));
+                if segment.closed {
+                    if !segment.tail.is_empty() {
+                        out.push("\u{2022}\u{2022}\u{2022}".to_string());
                     }
-                    continue;
+                } else {
+                    pem_end_header = true;
+                    pem_end_tokens = 0;
                 }
+                continue;
             }
         }
         match token.rsplit('/').next().unwrap_or(token) {
@@ -1878,22 +2339,54 @@ pub fn redact_cmdline(cmdline: &str) -> String {
                 continue;
             }
         }
-        // An assignment with an encoded separator glued in
-        // one token (`password%3Dhunter`, `password&#61;
-        // hunter`, `password%20hunter`,
-        // `password%3Ahunter2:visible`): mask the value
-        // in-token (or the next token, for an empty value /
-        // auth scheme) instead of letting a literal grammar
+        // A secret-named key followed by a separator glued
+        // in one token, encoded or generic
+        // (`password%3Dhunter`, `pass&#119;ord=hunter`,
+        // `password%20hunter`, `password/hunter`,
+        // `password|hunter`): mask the value in-token (or
+        // the next token, for an empty value / auth
+        // scheme) instead of letting a literal grammar
         // judge only part of the token and push the rest
         // whole. This runs before the literal `=`/`:` rules
         // and the pair-list rule, both of which would
         // otherwise split on a separator that is not the
-        // assignment's own.
-        if let Some((masked, next, cookie)) = encoded_separator_mask(token) {
+        // assignment's own (an entity's `&`/`;` above all).
+        // One normalisation of the token, shared by the
+        // separator judgement and the encoded-bare-key
+        // judgement below instead of decoding per check.
+        let normalized_token = normalize_key(token);
+        if let Some((masked, next, cookie)) = separator_mask_normalized(token, &normalized_token) {
             out.push(masked);
             mask_next = next;
             cookie_mode = cookie;
             continue;
+        }
+        // A bare secret-named key whose spelling arrived
+        // encoded (`--pass&#119;ord hunter`,
+        // `pass&Tab;word hunter`, `pass%77ord hunter`):
+        // the encoding is the obfuscation signal, so the
+        // following token is its value and masks, where a
+        // plain bare key word (`token list`) keeps its
+        // argument. Judged on the decoded name, before the
+        // pair-list rule can split the entity syntax.
+        {
+            let decoded_name = normalized_token.trim_start_matches('-');
+            if normalized_token != token
+                && token
+                    .chars()
+                    .any(|c| !c.is_ascii() || matches!(c, '&' | '%' | '\\' | '+'))
+                && !decoded_name.is_empty()
+                && decoded_name.chars().all(|c| {
+                    c.is_ascii_alphanumeric()
+                        || matches!(c, '-' | '_' | '.' | ' ' | '\t')
+                        || (!c.is_ascii() && c.is_alphabetic())
+                })
+                && key_is_secret(decoded_name)
+            {
+                out.push(token.to_string());
+                mask_next = true;
+                continue;
+            }
         }
         if let Some((key, value)) = token.split_once('=') {
             // A `/` in the key means this is a URL or path
@@ -2012,7 +2505,7 @@ pub fn redact_cmdline(cmdline: &str) -> String {
         // (`-----BEGIN PRIVATE KEY hunter run`), so retract
         // to the BEGIN token and mask the tail.
         out.truncate(pem_header_start);
-        out.push(format!("{pem_header_prefix}-----BEGIN"));
+        out.push(format!("{pem_header_prefix}{pem_header_marker}"));
         out.push("\u{2022}\u{2022}\u{2022}".to_string());
     }
     out.join(" ")
@@ -2655,6 +3148,111 @@ mod tests {
         ] {
             assert_eq!(redact_cmdline(cmd), cmd, "{cmd}");
         }
+        // Third-round must-fixes. (1) Derivational and
+        // digit+alpha morphology judged by category: every
+        // `secret`/`token` derivation masks except the
+        // instrument noun, and factor names mask in either
+        // digit/letter order, with the benign neighbours
+        // standing.
+        for cmd in [
+            "app secretary=hunter2 --secretary hunter2 run",
+            "app tokenize=hunter2 tokenise=hunter2 tokenising=hunter2 run",
+            "app --tokenize hunter2 --tokenising hunter2 run",
+            "app otp2fa=hunter2 2fa=hunter2 mfa2=hunter2 run",
+            "app --otp2fa hunter2 --2fa hunter2 --mfa2 hunter2 run",
+            "app auth2fa=hunter2 pin2fa=hunter2 mfa=hunter2 run",
+        ] {
+            let out = redact_cmdline(cmd);
+            assert!(!out.contains("hunter2"), "{cmd} -> {out}");
+            assert!(out.contains("run"), "{cmd} -> {out}");
+        }
+        for cmd in [
+            "app author=ada authority=ada authentic=ada tokenizer=bert run",
+            "app --author ada --tokenizer bert --compass north run",
+            "app author2=ada keyboard2=us monkey2=banana passenger2=ada run",
+            "app sort-key2=name key-board1=us token list run",
+        ] {
+            assert_eq!(redact_cmdline(cmd), cmd, "{cmd}");
+        }
+        // (2) An entity inside the key is judged on the
+        // decoded key (equals and spaced forms, no
+        // mangling), the fold covers the enclosed/Coptic/
+        // unknown-letter blocks, and a secret-named key
+        // followed by any non-alphanumeric separator
+        // category judges the following value, literal and
+        // percent-encoded, with path/URL prose standing.
+        for cmd in [
+            "app pass&#119;ord=hunter2 run",
+            "app pass&#x77;ord=hunter2 run",
+            "app pass&Tab;word=hunter2 run",
+            "app --pass&#119;ord hunter2 run",
+            "app pass&#119;ord hunter2 run",
+            "app --pass&Tab;word hunter2 run",
+            "app pass&Tab;word hunter2 run",
+            "app \u{1f17f}assword=hunter2 run",
+            "app \u{2c88}assword=hunter2 run",
+            "app pass\u{1bca}word=hunter2 run",
+            "app --\u{1f17f}assword hunter2 run",
+            "app password/hunter2 password\\hunter2 password|hunter2 run",
+            "app password#hunter2 password?hunter2 password@hunter2 run",
+            "app password%2fhunter2 password%5chunter2 password%7chunter2 run",
+            "app password%23hunter2 password%3fhunter2 password%40hunter2 run",
+            "app password!hunter2 password~hunter2 password*hunter2 run",
+            "app password,hunter2 password.hunter2 password(hunter2 run",
+            "app password[hunter2 password)hunter2 password]hunter2 run",
+            "app password\u{3002}hunter2 password\u{2f8}hunter2 run",
+            "app password\u{2d0}hunter2 run",
+        ] {
+            let out = redact_cmdline(cmd);
+            assert!(!out.contains("hunter2"), "{cmd:?} -> {out}");
+            assert!(out.contains("run"), "{cmd:?} -> {out}");
+        }
+        for cmd in [
+            "app /usr/bin/password-tool run",
+            "app https://host/password/page run",
+            "app author/ada tokenizer/bert sort-key/name run",
+            "app key-board/us keyboard/us monkey/banana run",
+            "app a%3Db time%3A1230 --sort%2Dkey=name run",
+        ] {
+            assert_eq!(redact_cmdline(cmd), cmd, "{cmd}");
+        }
+        // (3) A bare END tail gates like BEGIN, and the
+        // dash run is judged generatively (four-dash and
+        // mixed spellings), certificate/public standing
+        // preserved in every dash spelling.
+        for cmd in [
+            "app -----END hunter2 ----- run",
+            "app -----END hunter2----- run",
+            "app ----BEGIN PRIVATE KEY---- hunter2 ----END PRIVATE KEY---- run",
+            "app ----BEGIN PRIVATE KEY----- hunter2 -----END PRIVATE KEY----- run",
+            "app -----BEGIN PRIVATE KEY---- hunter2 ----END PRIVATE KEY---- run",
+        ] {
+            let out = redact_cmdline(cmd);
+            assert!(!out.contains("hunter2"), "{cmd} -> {out}");
+            assert!(out.contains("run"), "{cmd} -> {out}");
+        }
+        let bare_end = redact_cmdline("app -----END hunter2 run");
+        assert!(!bare_end.contains("hunter2"), "{bare_end}");
+        for cmd in [
+            "app ----BEGIN CERTIFICATE---- publicbody ----END CERTIFICATE---- run",
+            "app -----BEGIN CERTIFICATE---- publicbody run",
+            "app -----BEGIN PUBLIC KEY---- publicbody ----END PUBLIC KEY----- run",
+        ] {
+            assert_eq!(redact_cmdline(cmd), cmd, "{cmd}");
+        }
+        // (4a) Entity/percent decoding is linear within
+        // the cmdline cap: a repeated-entity token at the
+        // cap decodes and judges in one pass (bounded
+        // candidates, no per-separator prefix rescan) and
+        // stands as the punctuation it spells, while a
+        // secret after the flood still masks.
+        let flood = format!("app {} run", "&#61;".repeat(800));
+        let out = redact_cmdline(&flood);
+        assert!(out.contains("run"), "entity flood -> {out:.80}");
+        let flood = format!("app {} password=hunter2 run", "%3D".repeat(400));
+        let out = redact_cmdline(&flood);
+        assert!(!out.contains("hunter2"), "percent flood -> {out:.80}");
+        assert!(out.contains("run"), "percent flood -> {out:.80}");
     }
 
     #[cfg(unix)]
