@@ -77,8 +77,12 @@ pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
 }
 
 pub fn weekday_from_days(days: i64) -> u32 {
+    // Clamp to the same civil range as `civil_from_days`:
+    // beyond it the date clamps, so the weekday must name
+    // the clamped date, not keep counting from the
+    // unclamped day.
     // 1970-01-01 was a Thursday (4).
-    days.saturating_add(4).rem_euclid(7) as u32
+    clamp_days(days).saturating_add(4).rem_euclid(7) as u32
 }
 
 /// Civil time at a fixed offset (minutes east of UTC).
@@ -581,5 +585,47 @@ mod hostile_time_tests {
                 "{c:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod remy_2610_tests {
+    use super::*;
+
+    #[test]
+    fn remy_2610_weekday_from_days_clamps_with_civil_from_days() {
+        // Clamp bounds: lo = -365,962,028 (-1000000-01-01,
+        // weekday 6), hi = 364,523,337 (1000000-12-31,
+        // weekday 0). Beyond either bound the weekday must
+        // name the clamped civil date.
+        assert_eq!(civil_from_days(365_000_001), (1_000_000, 12, 31));
+        assert_eq!(weekday_from_days(365_000_001), 0);
+        assert_eq!(weekday_from_days(364_523_338), 0);
+        assert_eq!(weekday_from_days(i64::MAX), 0);
+        assert_eq!(civil_from_days(i64::MIN), (-1_000_000, 1, 1));
+        assert_eq!(weekday_from_days(i64::MIN), 6);
+        assert_eq!(weekday_from_days(-365_962_029), 6);
+        // Generative agreement: for every extreme input the
+        // weekday matches the civil date actually returned.
+        for days in [
+            i64::MIN,
+            -365_962_029,
+            -365_962_028,
+            364_523_337,
+            364_523_338,
+            365_000_001,
+            i64::MAX,
+        ] {
+            let (y, m, d) = civil_from_days(days);
+            assert_eq!(
+                weekday_from_days(days),
+                weekday_from_days(days_from_civil(y, m, d)),
+                "days={days} civil={y}-{m}-{d}"
+            );
+        }
+        // Ordinary dates stand.
+        assert_eq!(weekday_from_days(0), 4);
+        assert_eq!(weekday_from_days(days_from_civil(2026, 12, 15)), 2);
+        assert_eq!(first_weekday_of_month(2026, 12), 2);
     }
 }
