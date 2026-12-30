@@ -6698,9 +6698,7 @@ fn audit_cpio_odc(data: &[u8]) -> CpioAudit {
             }
             group.3 = nlink;
             if filesize > 0 {
-                let hash = body.iter().fold(0xcbf29ce484222325u64, |acc, &b| {
-                    (acc ^ b as u64).wrapping_mul(0x100000001b3)
-                });
+                let hash = foundation::checksum::fnv1a64(body);
                 match group.4 {
                     Some(first) if first != hash => group.5 = true,
                     None => group.4 = Some(hash),
@@ -7285,9 +7283,7 @@ pub fn audit_cpio(data: &[u8]) -> CpioAudit {
                 // in one set must carry the same bytes, or
                 // members resolve to different contents by
                 // reader.
-                let hash = body.iter().fold(0xcbf2_9ce4_8422_2325u64, |acc, &b| {
-                    (acc ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3)
-                });
+                let hash = foundation::checksum::fnv1a64(body);
                 match group.4 {
                     Some(first) if first != hash => group.5 = true,
                     None => group.4 = Some(hash),
