@@ -46,7 +46,7 @@ impl std::fmt::Debug for Node {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Node")
             .field("role", &self.role)
-            .field("label_chars", &self.label.chars().count())
+            .field("label_chars", &self.label.chars().take(4097).count())
             .field("selected", &self.selected)
             .field("checked", &self.checked)
             .finish()
