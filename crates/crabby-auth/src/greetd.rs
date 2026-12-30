@@ -996,10 +996,15 @@ fn utf8_len(lead: u8) -> usize {
 /// word they splice, Cyrillic/Greek/Armenian confusable
 /// skeleton, symbol/digit leet variants, and the original
 /// script form (so a credential word in its own script
-/// still judges). Benign neighbours ("Welcome", "Session:")
-/// positively classify and stand; an obfuscated benign word
-/// that no longer classifies refuses, which is the
-/// fail-closed direction.
+/// still judges). Every character is accounted for: a word
+/// character, structural punctuation, a combining/format
+/// mark splicing a word (dropped, rejoining it), or unknown
+/// content — symbol/emoji/mask glyphs judge unknown, never
+/// dropped invisibly behind a benign word. A bare number is
+/// neutral like filler, never benign by itself. Benign
+/// neighbours ("Welcome", "Session:") positively classify
+/// and stand; an obfuscated benign word that no longer
+/// classifies refuses, which is the fail-closed direction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum PromptClass {
     Neutral = 0,
@@ -1014,7 +1019,7 @@ const SECRET_WORDS: &[&str] = &[
     "2fa", "mfa", "secret", "token", "credential", "authenticator", "verification", "auth",
     "authentication", "authorization", "authorisation", "factor", "answer", "question", "mnemonic",
     "seed", "code", "key", "phrase", "unlock", "recovery", "backup", "security", "private",
-    "response", "challenge", "fingerprint", "biometric", "smartcard",
+    "response", "challenge", "fingerprint", "biometric", "smartcard", "card", "phone",
     // Credential words in other languages (Latin script,
     // skeleton-folded spellings).
     "passwort", "kennwort", "contrasena", "clave", "wachtwoord", "senha", "chave", "passe",
@@ -1030,6 +1035,7 @@ const SECRET_WORDS: &[&str] = &[
 const IDENTITY_WORDS: &[&str] = &[
     "username", "userid", "user", "account", "name", "email", "mail", "identity", "identifier",
     "handle", "login", "logon", "signin", "surname", "nickname", "alias", "customer", "member",
+    "address",
     "guest", "root", "client", "employee", "operator", "admin", "administrator", "id",
     // Identity words in other languages (Latin script,
     // skeleton-folded spellings).
@@ -1043,11 +1049,15 @@ const IDENTITY_WORDS: &[&str] = &[
 
 #[rustfmt::skip]
 const BENIGN_WORDS: &[&str] = &[
-    // Benign prompt nouns: these positively stand as visible
-    // prompts and never collect a secret.
+    // Benign prompt nouns: session/context/choice words that
+    // cannot solicit a credential or sensitive answer, so
+    // they positively stand as visible prompts. Nouns naming
+    // a credential-bearing or personal answer never belong
+    // here: `card`/`phone` judge secret and `address` judges
+    // identity (visible only bound to the session username).
     "welcome", "session", "domain", "realm", "host", "server", "language", "keyboard", "layout",
-    "desktop", "display", "address", "card", "device", "computer", "system", "network", "location",
-    "region", "screen", "phone", "type", "method", "mode", "option", "attempt",
+    "desktop", "display", "device", "computer", "system", "network", "location", "region",
+    "screen", "type", "method", "mode", "option", "attempt",
 ];
 
 /// Grammar/filler around a classified word ("enter your
@@ -1351,16 +1361,25 @@ fn leet_variants(skeleton: &str) -> Vec<String> {
     variants
 }
 
-/// Split prompt text into words. Punctuation and whitespace
-/// separate; combining marks, format characters, symbols
-/// and emoji are dropped *without* splitting, so a spliced
-/// word (`pass<ZWSP>word`, `p\u{20d0}assword`) rejoins
-/// before judgement. Symbol leet (`p@ssword`, `$ecret`)
-/// folds to the letter it imitates when a letter/digit
-/// follows it; a trailing symbol is punctuation.
-fn prompt_words(lower: &str) -> Vec<PromptWord> {
+/// Split prompt text into words, accounting for every
+/// character. Whitespace and structural punctuation
+/// (sentence marks, quotes, brackets, dashes, slashes)
+/// separate. Combining marks and format characters are
+/// dropped *without* splitting, so a spliced word
+/// (`pass<ZWSP>word`, `p\u{20d0}assword`) rejoins before
+/// judgement. Symbol leet (`p@ssword`, `$ecret`) folds to
+/// the letter it imitates when a letter/digit follows it.
+/// Anything else — emoji, dingbats, mask/bullet glyphs,
+/// currency/math/technical symbols, private-use or
+/// unassigned codepoints — is semantic content this
+/// classifier cannot read, so it marks the prompt unknown
+/// (refusing both answer kinds) instead of vanishing
+/// behind a benign word (`Welcome <key emoji>:`). The
+/// second return value is that unknown-content flag.
+fn prompt_words(lower: &str) -> (Vec<PromptWord>, bool) {
     let chars: Vec<char> = lower.to_lowercase().chars().collect();
     let mut words = Vec::new();
+    let mut unknown_content = false;
     let mut original = String::new();
     let mut skeleton = String::new();
     let flush = |original: &mut String, skeleton: &mut String, words: &mut Vec<PromptWord>| {
@@ -1419,31 +1438,118 @@ fn prompt_words(lower: &str) -> Vec<PromptWord> {
                 | 0xa731
                 | 0xa7af
         );
+        // Structural punctuation only: sentence marks,
+        // quotes, brackets, dashes, slashes, underscore.
+        // Mask glyphs (`*`, bullets), `#`/`%`/`&`, and
+        // operator/currency symbols are not separators.
+        let separator = c.is_whitespace()
+            || matches!(
+                c,
+                '.' | ',' | ':' | ';' | '?' | '!' | '\'' | '"' | '(' | ')' | '[' | ']' | '{'
+                    | '}' | '-' | '/' | '\\' | '_' | '\u{00a1}' | '\u{00ab}' | '\u{00bb}'
+                    | '\u{00bf}' | '\u{055a}'..='\u{055f}' | '\u{060c}' | '\u{061b}'
+                    | '\u{061f}' | '\u{0964}' | '\u{0965}' | '\u{2010}'..='\u{2015}'
+                    | '\u{2018}'..='\u{201f}' | '\u{2024}'..='\u{2027}' | '\u{2039}'
+                    | '\u{203a}' | '\u{2044}'..='\u{2046}' | '\u{3001}'..='\u{3003}'
+                    | '\u{3008}'..='\u{3011}' | '\u{3014}'..='\u{301f}' | '\u{3030}'
+                    | '\u{fe50}'..='\u{fe52}' | '\u{fe54}'..='\u{fe57}' | '\u{fe59}'
+                    | '\u{fe5a}' | '\u{fe5b}' | '\u{fe5c}' | '\u{fe63}' | '\u{fe68}'
+                    | '\u{ff01}' | '\u{ff02}' | '\u{ff07}'..='\u{ff09}' | '\u{ff0c}'..='\u{ff0f}'
+                    | '\u{ff1a}' | '\u{ff1b}' | '\u{ff1f}' | '\u{ff3b}'..='\u{ff3d}'
+                    | '\u{ff3f}' | '\u{ff5b}' | '\u{ff5d}' | '\u{ff5f}' | '\u{ff60}'
+                    | '\u{ff61}' | '\u{ff64}'
+            );
+        // Combining marks and format characters splice a
+        // word; they carry no content of their own here
+        // (peer text refusing format spoofing is separate).
+        // A mark range not listed falls to unknown below —
+        // the fail-closed direction, never a silent drop.
+        let splice_mark = matches!(
+            cp,
+            0x00ad
+                | 0x0300..=0x036f
+                | 0x0483..=0x0489
+                | 0x0591..=0x05c7
+                | 0x0610..=0x061a
+                | 0x064b..=0x065f
+                | 0x0670
+                | 0x06d6..=0x06ed
+                | 0x0711
+                | 0x0730..=0x074a
+                | 0x07a6..=0x07b0
+                | 0x07eb..=0x07f3
+                | 0x0816..=0x082d
+                | 0x0859..=0x085b
+                | 0x08d3..=0x08ff
+                | 0x17b4..=0x17b5
+                | 0x180b..=0x180f
+                | 0x1ab0..=0x1aff
+                | 0x1dc0..=0x1dff
+                | 0x200b..=0x200f
+                | 0x202a..=0x202e
+                | 0x2060..=0x2064
+                | 0x2066..=0x206f
+                | 0x20d0..=0x20f0
+                | 0x302a..=0x302f
+                | 0x3099..=0x309a
+                | 0xfe00..=0xfe0f
+                | 0xfe20..=0xfe2f
+                | 0xfeff
+                | 0xfff9..=0xfffb
+                | 0x1bca0..=0x1bca3
+                | 0x1d165..=0x1d169
+                | 0x1d16d..=0x1d172
+                | 0x1d173..=0x1d17a
+                | 0x1d17b..=0x1d182
+                | 0x1d185..=0x1d18b
+                | 0x1d1aa..=0x1d1ad
+                | 0x1d242..=0x1d244
+                | 0xe0001
+                | 0xe0020..=0xe007f
+                | 0xe0100..=0xe01ef
+        );
+        // A run of dots/underscores/dashes, spaced or not, is
+        // a blank or mask glyph (`Welcome ____:`), not
+        // structural punctuation. Bounded lookahead: stop at
+        // the third glyph or the first mismatch.
+        let mask_run = matches!(c, '.' | '_' | '-') && {
+            let mut count = 0;
+            let mut j = i;
+            while j < chars.len() && count < 3 {
+                if chars[j] == c {
+                    count += 1;
+                    j += 1;
+                } else if chars[j].is_whitespace() && chars.get(j + 1) == Some(&c) {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            count == 3
+        };
         if c.is_alphanumeric() || foldable {
             original.push(fold_original_char(c));
             fold_skeleton_char(c, &mut skeleton);
+        } else if mask_run {
+            unknown_content = true;
+            flush(&mut original, &mut skeleton, &mut words);
         } else if let Some(letter) = symbol_leet.filter(|_| next_alnum) {
             original.push(c);
             skeleton.push(letter);
-        } else if c.is_whitespace()
-            || c.is_ascii_punctuation()
-            || (0x00a1..=0x00bf).contains(&cp)
-            || (0x2000..=0x206f).contains(&cp)
-            || (0x2e00..=0x2e7f).contains(&cp)
-            || (0x3000..=0x303f).contains(&cp)
-            || (0xfe50..=0xfe6f).contains(&cp)
-            || (0xff01..=0xff0f).contains(&cp)
-            || (0xff1a..=0xff20).contains(&cp)
-            || (0xff3b..=0xff40).contains(&cp)
-            || (0xff5b..=0xff65).contains(&cp)
-        {
+        } else if separator {
+            flush(&mut original, &mut skeleton, &mut words);
+        } else if splice_mark {
+            // Dropped without splitting: the spliced word
+            // rejoins and judges as written.
+        } else {
+            // Symbol/emoji/mask/private-use content: a word
+            // boundary the classifier cannot read.
+            unknown_content = true;
             flush(&mut original, &mut skeleton, &mut words);
         }
-        // Else: combining/format/symbol/emoji — dropped,
-        // never a word boundary.
     }
     flush(&mut original, &mut skeleton, &mut words);
-    words
+    (words, unknown_content)
 }
 
 /// Stem candidates for one form: the form itself plus
@@ -1526,6 +1632,24 @@ fn word_in(form: &str, vocab: &[&str]) -> bool {
         .any(|c| vocab.contains(&c.as_str()))
 }
 
+/// Benign matching is exact-or-plural only. Stemming the
+/// restrictive vocabularies fails closed (more words judge
+/// secret/identity), but stemming benign would fail open:
+/// derivational kin (`typing`, `hosting`, `welcoming`)
+/// must not stand visible on a benign root's authority.
+/// Plurals (`sessions`, `attempts`) still stand.
+fn benign_word_in(form: &str) -> bool {
+    if BENIGN_WORDS.contains(&form) {
+        return true;
+    }
+    let plural = form
+        .strip_suffix("ies")
+        .map(|stem| format!("{stem}y"))
+        .or_else(|| form.strip_suffix("es").map(str::to_string))
+        .or_else(|| form.strip_suffix('s').map(str::to_string));
+    plural.is_some_and(|stem| BENIGN_WORDS.contains(&stem.as_str()))
+}
+
 /// Class of one compound part, or `None` if the part is not
 /// a known stem. A one-letter linking `s`/`e` between parts
 /// (`gebruikersnaam`, `toegangscode`) is neutral.
@@ -1537,7 +1661,7 @@ fn part_class(part: &str) -> Option<PromptClass> {
         Some(PromptClass::Secret)
     } else if word_in(part, IDENTITY_WORDS) {
         Some(PromptClass::Identity)
-    } else if word_in(part, BENIGN_WORDS) {
+    } else if benign_word_in(part) {
         Some(PromptClass::Benign)
     } else if word_in(part, FILLER_WORDS) || NEUTRAL_PARTS.contains(&part) {
         Some(PromptClass::Neutral)
@@ -1603,13 +1727,16 @@ fn segment_class(form: &str) -> Option<PromptClass> {
 }
 
 fn classify_word(word: &PromptWord) -> Option<PromptClass> {
-    // A bare number ("step 2") names nothing.
+    // A bare number names nothing: neutral like filler, so
+    // "step 2 password:" still judges secret but "1234:",
+    // "enter 1:" and "step 2:" refuse both kinds instead of
+    // collecting echoed with nothing naming the answer.
     if word
         .forms
         .iter()
         .any(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()))
     {
-        return Some(PromptClass::Benign);
+        return Some(PromptClass::Neutral);
     }
     let mut best: Option<PromptClass> = None;
     macro_rules! consider {
@@ -1624,7 +1751,7 @@ fn classify_word(word: &PromptWord) -> Option<PromptClass> {
             consider!(PromptClass::Secret);
         } else if word_in(form, IDENTITY_WORDS) {
             consider!(PromptClass::Identity);
-        } else if word_in(form, BENIGN_WORDS) {
+        } else if benign_word_in(form) {
             consider!(PromptClass::Benign);
         } else if word_in(form, FILLER_WORDS) {
             consider!(PromptClass::Neutral);
@@ -1650,8 +1777,11 @@ struct PromptJudgement {
 }
 
 fn classify_prompt(lower: &str) -> PromptJudgement {
-    let words = prompt_words(lower);
-    let mut judgement = PromptJudgement::default();
+    let (words, unknown_content) = prompt_words(lower);
+    let mut judgement = PromptJudgement {
+        unknown: unknown_content,
+        ..PromptJudgement::default()
+    };
     if words.is_empty() {
         judgement.unknown = true;
         return judgement;
@@ -3540,6 +3670,202 @@ mod auth_depth_tests {
                 })
                 .is_err());
             assert_eq!(conv.state(), ConversationState::Failed);
+        }
+    }
+
+    #[test]
+    fn remy_2589_prompt_classification_symbol_number_sensitive() {
+        let wire = |kind: &str, prompt: &str| {
+            let mut escaped = String::new();
+            for c in prompt.chars() {
+                match c {
+                    '"' => escaped.push_str("\\\""),
+                    '\\' => escaped.push_str("\\\\"),
+                    c if (c as u32) < 0x20 => escaped.push_str(&format!("\\u{:04x}", c as u32)),
+                    c => escaped.push(c),
+                }
+            }
+            format!(
+                "{{\"type\":\"auth_message\",\"auth_message_type\":\"{kind}\",\"auth_message\":\"{escaped}\"}}"
+            )
+        };
+        // Symbol/emoji/mask content is unknown, never dropped
+        // behind a benign word: both answer kinds refuse,
+        // info (collecting no answer) stays open.
+        for prompt in [
+            "Welcome \u{1f511}:",
+            "Session \u{1f510}:",
+            "Welcome \u{1f5dd}:",
+            "Domain \u{26bf}:",
+            "Session \u{2022}\u{2022}\u{2022}\u{2022}:",
+            "\u{1f511}:",
+            "Enter \u{1f511}:",
+            // Same-class neighbours: mask/star/hash/currency/
+            // braille/suit glyphs and a symbol splicing a word.
+            "Welcome *:",
+            "Welcome #:",
+            "Welcome \u{25cf}:",
+            "Welcome \u{2122}:",
+            "Welcome \u{280f}:",
+            "Welcome \u{2660}:",
+            "Welcome $:",
+            "Welcome \u{20ac}:",
+            "pass\u{1f511}word:",
+            "Welcome ...:",
+            "Welcome ____:",
+            "Welcome ---:",
+            "Session . . .:",
+        ] {
+            for kind in ["visible", "secret"] {
+                assert!(
+                    decode_response(wire(kind, prompt).as_bytes()).is_err(),
+                    "{kind} symbol content must refuse: {prompt}"
+                );
+            }
+            assert!(
+                decode_response(wire("info", prompt).as_bytes()).is_ok(),
+                "info must pass: {prompt}"
+            );
+        }
+        // Combining marks still splice/rejoin, and structural
+        // punctuation still separates benign neighbours.
+        for prompt in [
+            "welco\u{301}me:",
+            "(Welcome):",
+            "Welcome!",
+            "Welcome. Session:",
+            "Sessions:",
+            "Attempts:",
+        ] {
+            assert!(
+                decode_response(wire("visible", prompt).as_bytes()).is_ok(),
+                "visible benign must pass: {prompt}"
+            );
+            assert!(
+                decode_response(wire("secret", prompt).as_bytes()).is_err(),
+                "secret benign must refuse: {prompt}"
+            );
+        }
+        assert!(
+            decode_response(wire("secret", "pass\u{301}word:").as_bytes()).is_ok(),
+            "combining-spliced secret must pass masked"
+        );
+        // A bare number is neutral, not benign: alone or with
+        // filler it refuses both kinds; beside a named secret
+        // or benign noun the named word decides.
+        for prompt in [
+            "1234:",
+            "\u{ff11}\u{ff12}\u{ff13}\u{ff14}:",
+            "\u{2460}\u{2461}\u{2462}\u{2463}:",
+            "Enter 1:",
+            "Step 2:",
+        ] {
+            for kind in ["visible", "secret"] {
+                assert!(
+                    decode_response(wire(kind, prompt).as_bytes()).is_err(),
+                    "{kind} bare number must refuse: {prompt}"
+                );
+            }
+            assert!(
+                decode_response(wire("info", prompt).as_bytes()).is_ok(),
+                "info must pass: {prompt}"
+            );
+        }
+        for prompt in ["Step 2 password:", "2FA:"] {
+            assert!(prompt_secret_terms(prompt), "secret: {prompt}");
+            assert!(
+                decode_response(wire("visible", prompt).as_bytes()).is_err(),
+                "visible secret must refuse: {prompt}"
+            );
+            assert!(
+                decode_response(wire("secret", prompt).as_bytes()).is_ok(),
+                "secret secret must pass: {prompt}"
+            );
+        }
+        assert!(
+            decode_response(wire("visible", "Attempt 2:").as_bytes()).is_ok(),
+            "number beside a benign noun stands visible"
+        );
+        // Card/phone name credential-bearing answers: secret,
+        // including fused compounds, plurals, derivational and
+        // leet kin. Spaced access/store forms carry an unknown
+        // word and refuse both kinds (stricter, not a channel).
+        for prompt in [
+            "Card:",
+            "Smart card:",
+            "Master card:",
+            "Mastercard:",
+            "Accesscard:",
+            "Storecard:",
+            "Insert card:",
+            "Phone:",
+            "Mobile phone:",
+            "Smartphone:",
+            "Verify phone:",
+            "Cards:",
+            "Phones:",
+            "Carding:",
+            "Phoning:",
+            "c4rd:",
+            "ph0ne:",
+            "m@stercard:",
+        ] {
+            assert!(prompt_secret_terms(prompt), "secret: {prompt}");
+            assert!(
+                decode_response(wire("visible", prompt).as_bytes()).is_err(),
+                "visible secret must refuse: {prompt}"
+            );
+            assert!(
+                decode_response(wire("secret", prompt).as_bytes()).is_ok(),
+                "secret secret must pass: {prompt}"
+            );
+        }
+        for prompt in ["Access card:", "Store card:"] {
+            for kind in ["visible", "secret"] {
+                assert!(
+                    decode_response(wire(kind, prompt).as_bytes()).is_err(),
+                    "{kind} unknown+secret must refuse: {prompt}"
+                );
+            }
+        }
+        // Address is an identity noun: masked collection
+        // refuses, visible collection binds to the session
+        // username (so an address answer cannot be collected
+        // unless it is the username itself).
+        for prompt in ["Address:", "Addresses:", "Addressing:", "Email address:"] {
+            assert!(prompt_username_terms(prompt), "identity: {prompt}");
+            assert!(!prompt_secret_terms(prompt), "not secret: {prompt}");
+            assert!(
+                decode_response(wire("secret", prompt).as_bytes()).is_err(),
+                "secret identity must refuse: {prompt}"
+            );
+            assert!(
+                decode_response(wire("visible", prompt).as_bytes()).is_ok(),
+                "visible identity must pass bound: {prompt}"
+            );
+        }
+        let mut conv = GreetdConversation::new();
+        conv.begin("alice").unwrap();
+        conv.on_response(GreetdResponse::AuthMessage {
+            kind: AuthMessageKind::Visible,
+            message: "Address:".into(),
+        })
+        .unwrap();
+        assert!(conv
+            .check_answer(&AuthAnswer::Visible("alice@example.com".into()))
+            .is_err());
+        assert!(conv
+            .check_answer(&AuthAnswer::Visible("alice".into()))
+            .is_ok());
+        // Benign derivational kin no longer stand on a benign
+        // root: unknown, refusing both kinds.
+        for prompt in ["Typing:", "Hosting:", "Welcoming:"] {
+            for kind in ["visible", "secret"] {
+                assert!(
+                    decode_response(wire(kind, prompt).as_bytes()).is_err(),
+                    "{kind} benign kin must refuse: {prompt}"
+                );
+            }
         }
     }
 
