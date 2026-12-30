@@ -27,15 +27,10 @@ pub const GRID_COLUMNS: usize = 6;
 pub const RECENT_HALF_LIFE_SECS: f64 = 7.0 * 24.0 * 3600.0;
 
 fn clean_id(id: &str) -> Option<String> {
-    let id = id.trim();
-    let ok = (1..=128).contains(&id.len()) && !id.chars().any(|c| c.is_control());
-    ok.then(|| id.to_string())
+    foundation::text::clean_id(id)
 }
 fn clean_label(label: &str, max: usize) -> Option<String> {
-    let label = label.trim();
-    let ok =
-        !label.is_empty() && label.chars().count() <= max && !label.chars().any(|c| c.is_control());
-    ok.then(|| label.to_string())
+    foundation::text::clean_label(label, max)
 }
 fn esc(s: &str) -> String {
     s.replace('%', "%25")
