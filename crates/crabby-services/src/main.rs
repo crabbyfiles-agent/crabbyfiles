@@ -956,7 +956,17 @@ fn contains_secret(text: &str) -> bool {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '\\'))
     {
-        let authority = text.split(['/', '\\', ':']).next().unwrap_or(text);
+        // Strip a URL scheme first: splitting on the
+        // scheme colon made the authority `https`
+        // itself, so a benign host URL
+        // (`https://api.example.com/v1`) never
+        // reached the host guard its bare-host twin
+        // (`api.example.com/v1`) stands by.
+        let after_scheme = text.split_once("://").map_or(text, |(_, rest)| rest);
+        let authority = after_scheme
+            .split(['/', '\\', ':', '?', '#'])
+            .next()
+            .unwrap_or(after_scheme);
         let final_label = authority
             .rsplit('.')
             .next()

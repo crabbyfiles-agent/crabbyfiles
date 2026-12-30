@@ -775,6 +775,16 @@ impl PreparedPrefix {
             return self.root != RootKind::Relative;
         }
         let path_parts = normalize_parts(path, self.root);
+        self.contains_parts(self.root, &path_parts)
+    }
+
+    fn contains_parts(&self, root: RootKind, path_parts: &[String]) -> bool {
+        if root != self.root {
+            return false;
+        }
+        if self.parts.is_empty() {
+            return self.root != RootKind::Relative;
+        }
         path_parts.len() >= self.parts.len() && path_parts[..self.parts.len()] == self.parts[..]
     }
 }
@@ -862,6 +872,7 @@ struct FoldedEntry<'a> {
     content: Option<Option<String>>,
     extension: Option<String>,
     sensitive: Option<bool>,
+    path_parts: Option<(RootKind, Vec<String>)>,
 }
 
 impl<'a> FoldedEntry<'a> {
@@ -873,6 +884,7 @@ impl<'a> FoldedEntry<'a> {
             content: None,
             extension: None,
             sensitive: None,
+            path_parts: None,
         }
     }
     fn name(&mut self) -> &str {
@@ -895,6 +907,13 @@ impl<'a> FoldedEntry<'a> {
     }
     fn extension(&mut self) -> &str {
         self.extension.get_or_insert_with(|| self.entry.extension())
+    }
+    fn path_parts(&mut self) -> (RootKind, &[String]) {
+        let (root, parts) = self.path_parts.get_or_insert_with(|| {
+            let root = classify_root(&self.entry.path);
+            (root, normalize_parts(&self.entry.path, root))
+        });
+        (*root, parts)
     }
     fn sensitive(&mut self) -> bool {
         *self
@@ -919,7 +938,13 @@ fn prepared_matches(c: &Prepared, folded: &mut FoldedEntry<'_>, now: i64) -> boo
         Prepared::ModifiedBefore(t) => e.modified_unix < *t,
         Prepared::CreatedWithinDays(d) => e.created_unix.is_some_and(|ts| within_days(ts, *d, now)),
         Prepared::PathContains(v) => folded.path().contains(v.as_str()),
-        Prepared::PathUnder(prefix) => prefix.contains(&e.path),
+        Prepared::PathUnder(prefix) => {
+            // Normalized parts cached per entry: several
+            // PathUnder criteria used to renormalize (and
+            // reallocate) the same path per criterion.
+            let (root, parts) = folded.path_parts();
+            prefix.contains_parts(root, parts)
+        }
         Prepared::Tag(v) => e.tags.iter().any(|t| t.trim().eq_ignore_ascii_case(v)),
         Prepared::Hidden(want) => e.hidden == *want,
         // Content matching is a snippet oracle: a match
@@ -956,6 +981,20 @@ pub fn evaluate_smart_folder(
         return result;
     }
     let prepared: Vec<Prepared> = folder.criteria.iter().map(prepare).collect();
+    let mut eval_order: Vec<usize> = (0..prepared.len()).collect();
+    eval_order.sort_by_key(|&i| match &prepared[i] {
+        Prepared::KindIn(_)
+        | Prepared::SizeAtLeast(_)
+        | Prepared::SizeAtMost(_)
+        | Prepared::ModifiedWithinDays(_)
+        | Prepared::ModifiedBefore(_)
+        | Prepared::CreatedWithinDays(_)
+        | Prepared::Hidden(_) => 0,
+        Prepared::ExtensionIn(_) | Prepared::NameStartsWith(_) => 1,
+        Prepared::NameContains(_) | Prepared::Tag(_) => 2,
+        Prepared::PathUnder(_) | Prepared::PathContains(_) => 3,
+        Prepared::ContentContains(_) => 4,
+    });
     // Record which criteria matched as a bitmask, not
     // cloned label strings: cloning every label for every
     // match before the limit retained hundreds of MiB on a
@@ -969,9 +1008,18 @@ pub fn evaluate_smart_folder(
         }
         let mut mask: u64 = 0;
         let mut folded = FoldedEntry::new(e);
-        for (i, c) in prepared.iter().enumerate() {
-            if prepared_matches(c, &mut folded, now) {
+        // Cheap criteria first, and `All` stops at the
+        // first failure: evaluating every criterion for
+        // every entry multiplied the entry and criterion
+        // caps (content rescans especially) even when an
+        // early cheap criterion already decided. Mask
+        // bits keep original criterion indices; a match
+        // in `All` mode has every bit set either way.
+        for &i in &eval_order {
+            if prepared_matches(&prepared[i], &mut folded, now) {
                 mask |= 1u64 << i;
+            } else if folder.match_mode == MatchMode::All {
+                break;
             }
         }
         let ok = match folder.match_mode {

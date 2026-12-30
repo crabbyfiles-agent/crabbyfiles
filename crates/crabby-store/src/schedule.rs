@@ -294,11 +294,7 @@ pub fn backoff_secs(app_id: &str, attempts: u32) -> i64 {
         .saturating_mul(1i64 << shift)
         .min(MAX_BACKOFF_SECS);
     // FNV-1a over the app id, same family as rollout bucketing.
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in app_id.bytes() {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
+    let hash = foundation::checksum::fnv1a64(app_id.as_bytes());
     base + (hash % 60) as i64
 }
 

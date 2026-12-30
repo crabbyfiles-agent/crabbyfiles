@@ -286,7 +286,7 @@ fn yearfrac(start: i64, end: i64, basis: i64) -> Result<f64, String> {
                 let (y, _, _) = ymd(cursor);
                 let next_year = ymd_to_serial(y + 1, 1, 1).unwrap_or(end);
                 let segment_end = next_year.min(end);
-                let year_len = if days_in_month(y, 2) == 29 {
+                let year_len = if foundation::time::is_leap_year(y) {
                     366.0
                 } else {
                     365.0

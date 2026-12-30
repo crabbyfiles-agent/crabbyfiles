@@ -1234,9 +1234,12 @@ impl App {
             self.controller.announcement = self.status.clone();
             return;
         }
-        if body.chars().count() > 256
+        // Bounded scan: counting/scanning a hostile multi-MB
+        // paste whole froze the greeter before refusal.
+        if body.chars().take(257).count() > 256
             || body
                 .chars()
+                .take(257)
                 .any(|c| c.is_control() || crabby_auth::is_format_spoof(c))
         {
             self.status =

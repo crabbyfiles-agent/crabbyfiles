@@ -123,7 +123,7 @@ pub(crate) fn parse_csi_params(
 /// Fetch parameter `index`, substituting `default` for a
 /// missing or empty slot.
 pub(crate) fn param_or(params: &[Option<u32>], index: usize, default: u32) -> u32 {
-    params.get(index).copied().flatten().unwrap_or(default)
+    foundation::text::param_or(params, index, default)
 }
 
 pub mod win32_input {
@@ -1616,11 +1616,7 @@ pub mod query_caps {
     }
 
     fn hex_encode(bytes: &[u8]) -> String {
-        let mut out = String::with_capacity(bytes.len() * 2);
-        for byte in bytes {
-            out.push_str(&format!("{byte:02x}"));
-        }
-        out
+        foundation::text::hex_encode(bytes)
     }
 
     /// Strip the DCS framing (`ESC P … ESC \`, also accepting

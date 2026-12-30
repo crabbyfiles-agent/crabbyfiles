@@ -1870,7 +1870,7 @@ pub mod bplist {
         be_uint(bytes)
     }
     fn be_uint(bytes: &[u8]) -> u64 {
-        bytes.iter().fold(0u64, |acc, b| (acc << 8) | u64::from(*b))
+        foundation::checksum::be_uint(bytes)
     }
 
     /// Serialize. Objects are emitted depth-first with the root at

@@ -248,7 +248,7 @@ pub(crate) fn check_helper_trusted(program: &str) -> Result<(), String> {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let flags = 0o4000 | 0o400000;
         #[cfg(target_os = "netbsd")]
-        let flags = 0x0004 | 0x0200;
+        let flags = 0x0004 | 0x0100;
         #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "netbsd")))]
         let flags = 0x0004 | 0x0100;
         std::fs::OpenOptions::new()
@@ -1212,7 +1212,7 @@ fn is_executable_file(path: &Path, auth_uid: Option<u32>) -> bool {
             #[cfg(any(target_os = "linux", target_os = "android"))]
             let flags = 0o4000 | 0o400000;
             #[cfg(target_os = "netbsd")]
-            let flags = 0x0004 | 0x0200;
+            let flags = 0x0004 | 0x0100;
             #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "netbsd")))]
             let flags = 0x0004 | 0x0100;
             match std::fs::OpenOptions::new()

@@ -1558,11 +1558,7 @@ fn close_token_value(counter: u64, window_id: u64, now: i64) -> String {
         ^ (now as u64).rotate_left(41);
     let mut out = String::with_capacity(32);
     for _ in 0..2 {
-        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^= z >> 31;
+        let z = foundation::checksum::splitmix64_next(&mut state);
         out.push_str(&format!("{z:016x}"));
     }
     out

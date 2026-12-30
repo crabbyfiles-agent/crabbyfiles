@@ -463,12 +463,13 @@ impl TimeZone {
         if end <= start || end.saturating_sub(start) > 400 * 86_400 {
             return Vec::new();
         }
-        let mut out: Vec<i64> = self
-            .transitions
-            .iter()
-            .map(|(t, _)| *t)
-            .filter(|t| *t > start && *t <= end)
-            .collect();
+        // Transitions are validated strictly
+        // increasing: binary-search the range instead
+        // of scanning (and sorting) up to 100k entries
+        // for a days-wide horizon.
+        let lo = self.transitions.partition_point(|(t, _)| *t <= start);
+        let hi = self.transitions.partition_point(|(t, _)| *t <= end);
+        let mut out: Vec<i64> = self.transitions[lo..hi].iter().map(|(t, _)| *t).collect();
         if let Some(footer) = &self.footer {
             if footer.dst.is_some() {
                 let first_year = civil_from_days(start.div_euclid(86_400)).0;
@@ -1078,10 +1079,16 @@ pub fn zone_from_tz_value(value: &str, roots: &[PathBuf]) -> Option<TimeZone> {
 /// fixed offset, honestly).
 pub fn discover_local_zone() -> Option<TimeZone> {
     let roots = zoneinfo_roots();
-    if let Ok(tz) = std::env::var("TZ") {
-        if let Some(zone) = zone_from_tz_value(&tz, &roots) {
-            return Some(zone);
+    match std::env::var("TZ") {
+        Ok(tz) => {
+            // Present-but-invalid TZ refuses to guess,
+            // like discover_local_clock: silently using
+            // /etc/localtime would schedule against a
+            // zone the operator did not choose.
+            return zone_from_tz_value(&tz, &roots);
         }
+        Err(std::env::VarError::NotUnicode(_)) => return None,
+        Err(std::env::VarError::NotPresent) => {}
     }
     read_tzif_file(Path::new("/etc/localtime")).map(|zone| zone.with_name("localtime".into()))
 }

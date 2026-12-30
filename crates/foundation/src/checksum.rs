@@ -247,6 +247,14 @@ pub fn be_u16(data: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_be_bytes(data.get(at..at + 2)?.try_into().ok()?))
 }
 
+/// Little-endian `u16` at byte offset `at`, or `None` when
+/// fewer than two bytes remain, matching the core preview
+/// `le_u16` copy this replaces verbatim and the
+/// output-identical image-viewer hostile copy.
+pub fn le_u16(data: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(data.get(at..at + 2)?.try_into().ok()?))
+}
+
 /// Big-endian `u32` at byte offset `at`, or `None` when
 /// fewer than four bytes remain, matching the identical
 /// core preview, image-viewer hostile, and media
@@ -286,20 +294,156 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// Append `v` little-endian, matching the identical shell
+/// host_deep/host_next/host_next2/host_next3 `put_u32`
+/// copies this replaces.
+pub fn put_u32(buf: &mut Vec<u8>, v: u32) {
+    buf.extend_from_slice(&v.to_le_bytes());
+}
+
+/// Append `s` as a little-endian length, its bytes, and a
+/// NUL terminator, matching the identical shell
+/// host_next4/host_next5/host_next6 `put_string` copies
+/// this replaces. No alignment padding is added; callers
+/// that pad first keep doing so.
+pub fn put_string(buf: &mut Vec<u8>, s: &str) {
+    buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+    buf.extend_from_slice(s.as_bytes());
+    buf.push(0);
+}
+
+/// Read one unsigned LEB128 `u32` at `*at`, advancing `at`
+/// past it, matching the identical shell
+/// host_next/host_next2/host_next3 copies this replaces.
+/// `None` on truncation, an overlong encoding, or a value
+/// past `u32::MAX`.
+pub fn leb_u32(buf: &[u8], at: &mut usize) -> Option<u32> {
+    let mut result: u64 = 0;
+    let mut shift = 0;
+    loop {
+        let byte = *buf.get(*at)?;
+        *at += 1;
+        result |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            break;
+        }
+        shift += 7;
+        if shift > 28 {
+            return None;
+        }
+    }
+    u32::try_from(result).ok()
+}
+
+/// FNV-1a 64-bit, matching the identical image-viewer tools
+/// and paint project copies this replaces. Integrity and
+/// grouping aid only, not cryptographic.
+pub fn fnv1a64(data: &[u8]) -> u64 {
+    fnv1a64_parts([data])
+}
+
+/// FNV-1a 64-bit over consecutive parts, exactly as if the
+/// parts were concatenated, matching the chained mail cache
+/// and search federation copies this replaces. No separator
+/// is inserted between parts and nothing is allocated, so
+/// callers hashing several fields keep the old cache keys.
+/// Integrity and grouping aid only, not cryptographic.
+pub fn fnv1a64_parts<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for part in parts {
+        hash = fnv1a64_seeded(hash, part);
+    }
+    hash
+}
+
+/// Continue an FNV-1a 64-bit hash from a caller-held state,
+/// matching the chained mail PGP fingerprint copy this
+/// replaces: seeding with the offset basis and feeding
+/// fields in order equals hashing their concatenation, so
+/// existing fingerprints are unchanged. Integrity and
+/// grouping aid only, not cryptographic.
+pub fn fnv1a64_seeded(mut hash: u64, data: &[u8]) -> u64 {
+    for &b in data {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// FNV-1a 64-bit as 16 lowercase hex digits, matching the
+/// identical mail/calendar `fnv1a_hex`/`fnv_hash` copies
+/// this replaces, so queue ids, handoff file names, sync
+/// hashes and manifest checksums are unchanged. Integrity
+/// and grouping aid only, not cryptographic.
+pub fn fnv1a64_hex(data: &[u8]) -> String {
+    format!("{:016x}", fnv1a64(data))
+}
+
+/// Advance a splitmix64 state in place and return the next
+/// value, matching the identical paint leap16/leap17/quantize
+/// `next_u64` copies this replaces. Deterministic seeding
+/// aid only, not cryptographic.
+pub fn splitmix64_next(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// Big-endian unsigned integer from `bytes`, matching the
+/// identical core xattr and task-manager startup_binary
+/// `be_uint` copies this replaces. Empty input is zero;
+/// bytes past the eighth shift out of the u64.
+pub fn be_uint(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0u64, |acc, b| (acc << 8) | u64::from(*b))
+}
+
+/// Greatest common divisor of `a` and `b`, matching the
+/// identical calculator applied/engine/leap14 `gcd_u64`
+/// copies this replaces. `gcd_u64(0, 0)` is zero, as the
+/// copies had it; mixed-type gcd variants stay held.
+pub fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+/// Greatest common divisor of `a` and `b`, matching the
+/// identical calculator leap21/leap7 `gcd_u128` copies
+/// this replaces. `gcd_u128(0, 0)` is zero, as the
+/// copies had it; mixed-type gcd variants stay held.
+pub fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        adler32, adler32_chunked, be_u16, be_u32, below_max1, below_with, compensated_add,
+        adler32, adler32_chunked, be_u16, be_u32, be_uint, below_max1, below_with, compensated_add,
         compensated_add_finite, constant_time_eq, crc32, decompose_f64, der_len, der_wrap,
-        exp_neg_parts, le_u32, le_u64, lit_code, norm360, png_chunk, union_find, unit_f64,
-        xorshift64_below, xorshift64_next, xorshift64star_next,
+        exp_neg_parts, fnv1a64, fnv1a64_hex, fnv1a64_parts, fnv1a64_seeded, gcd_u128, gcd_u64,
+        le_u16, le_u32, le_u64, leb_u32, lit_code, norm360, png_chunk, put_string, put_u32,
+        splitmix64_next, union_find, unit_f64, xorshift64_below, xorshift64_next,
+        xorshift64star_next,
     };
 
     #[test]
     fn known_vectors() {
         assert_eq!(crc32(b""), 0);
         assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
-        assert_eq!(crc32(b"The quick brown fox jumps over the lazy dog"), 0x414f_a339);
+        assert_eq!(
+            crc32(b"The quick brown fox jumps over the lazy dog"),
+            0x414f_a339
+        );
         assert_eq!(adler32(b""), 1);
         assert_eq!(adler32(b"Wikipedia"), 0x11e6_0398);
     }
@@ -560,6 +704,18 @@ mod tests {
     }
 
     #[test]
+    fn le_u16_pins_option_copies() {
+        let data = [0x01, 0x02, 0xff, 0x00];
+        assert_eq!(le_u16(&data, 0), Some(0x0201));
+        assert_eq!(le_u16(&data, 2), Some(0x00ff));
+        assert_eq!(le_u16(&data[..2], 0), Some(0x0201));
+        assert_eq!(le_u16(&data, 3), None);
+        assert_eq!(le_u16(&data, 4), None);
+        assert_eq!(le_u16(&[], 0), None);
+        assert_eq!(le_u16(&[0x01], 0), None);
+    }
+
+    #[test]
     fn le_u64_pins_option_copies() {
         let data = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0xff];
         assert_eq!(le_u64(&data, 0), Some(0x0807_0605_0403_0201));
@@ -588,5 +744,157 @@ mod tests {
         assert!(!constant_time_eq(b"diges", b"digest"));
         assert!(!constant_time_eq(b"", b"x"));
         assert!(!constant_time_eq(b"x", b""));
+    }
+
+    #[test]
+    fn put_u32_pins_shell_le_copies() {
+        let mut buf = vec![0xaa];
+        put_u32(&mut buf, 0);
+        put_u32(&mut buf, 0x0102_0304);
+        put_u32(&mut buf, u32::MAX);
+        assert_eq!(
+            buf,
+            vec![0xaa, 0, 0, 0, 0, 0x04, 0x03, 0x02, 0x01, 0xff, 0xff, 0xff, 0xff]
+        );
+    }
+
+    #[test]
+    fn put_string_pins_shell_copies() {
+        // Append after a prefix: LE byte length, bytes, NUL.
+        let mut buf = vec![0xaa];
+        put_string(&mut buf, "hi");
+        assert_eq!(buf, vec![0xaa, 2, 0, 0, 0, b'h', b'i', 0]);
+        // Empty string is a zero length plus the terminator.
+        let mut buf = Vec::new();
+        put_string(&mut buf, "");
+        assert_eq!(buf, vec![0, 0, 0, 0, 0]);
+        // Length counts bytes, not chars; no padding added.
+        let mut buf = Vec::new();
+        put_string(&mut buf, "é");
+        assert_eq!(buf, vec![2, 0, 0, 0, 0xc3, 0xa9, 0]);
+    }
+
+    #[test]
+    fn leb_u32_pins_shell_copies() {
+        let mut at = 0;
+        assert_eq!(leb_u32(&[0x00], &mut at), Some(0));
+        assert_eq!(at, 1);
+        // Multi-byte value advances past exactly its encoding.
+        let mut at = 1;
+        assert_eq!(leb_u32(&[0xaa, 0xac, 0x02, 0xbb], &mut at), Some(300));
+        assert_eq!(at, 3);
+        // Widest in-range encoding is u32::MAX.
+        let mut at = 0;
+        assert_eq!(
+            leb_u32(&[0xff, 0xff, 0xff, 0xff, 0x0f], &mut at),
+            Some(u32::MAX)
+        );
+        assert_eq!(at, 5);
+        // Past u32::MAX, truncated, overlong, and empty are None.
+        assert_eq!(leb_u32(&[0xff, 0xff, 0xff, 0xff, 0x1f], &mut 0), None);
+        assert_eq!(leb_u32(&[0x80], &mut 0), None);
+        assert_eq!(leb_u32(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x00], &mut 0), None);
+        let mut at = 0;
+        assert_eq!(leb_u32(&[], &mut at), None);
+        assert_eq!(at, 0);
+    }
+
+    #[test]
+    fn fnv1a64_pins_image_and_paint_copies() {
+        // Empty input is the offset basis.
+        assert_eq!(fnv1a64(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a64(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(fnv1a64(b"foobar"), 0x8594_4171_f739_67e8);
+        assert_eq!(fnv1a64(&[0]), 0xaf63_bd4c_8601_b7df);
+    }
+
+    #[test]
+    fn fnv1a64_seeded_and_hex_pin_mail_calendar_copies() {
+        // Seeding with the offset basis equals fnv1a64, and
+        // chaining fields equals hashing the concatenation.
+        let basis = 0xcbf2_9ce4_8422_2325u64;
+        assert_eq!(fnv1a64_seeded(basis, b""), basis);
+        assert_eq!(fnv1a64_seeded(basis, b"foobar"), fnv1a64(b"foobar"));
+        let chained = fnv1a64_seeded(fnv1a64_seeded(basis, b"from"), &7i64.to_le_bytes());
+        assert_eq!(
+            chained,
+            fnv1a64(&[b"from".as_slice(), &7i64.to_le_bytes()].concat())
+        );
+        // 16 lowercase hex digits, zero-padded.
+        assert_eq!(fnv1a64_hex(b""), "cbf29ce484222325");
+        assert_eq!(fnv1a64_hex(b"foobar"), "85944171f73967e8");
+    }
+
+    #[test]
+    fn fnv1a64_parts_matches_concatenation() {
+        // No parts and only-empty parts are the offset basis.
+        assert_eq!(fnv1a64_parts([] as [&[u8]; 0]), fnv1a64(b""));
+        assert_eq!(fnv1a64_parts([b"".as_slice(), b""]), fnv1a64(b""));
+        // Splitting at any boundary keeps the single-slice hash,
+        // including the mail body+subject and search
+        // head+tail+length shapes.
+        assert_eq!(
+            fnv1a64_parts([b"foo".as_slice(), b"bar"]),
+            fnv1a64(b"foobar")
+        );
+        assert_eq!(
+            fnv1a64_parts([b"body".as_slice(), b"subject", b"from"]),
+            fnv1a64(b"bodysubjectfrom")
+        );
+        let len = 42usize.to_le_bytes();
+        assert_eq!(
+            fnv1a64_parts([b"head".as_slice(), b"tail", &len]),
+            fnv1a64(&[b"headtail".as_slice(), &len].concat())
+        );
+        // Part order matters, as it did in the chained copies.
+        assert_ne!(
+            fnv1a64_parts([b"ab".as_slice(), b"c"]),
+            fnv1a64_parts([b"c".as_slice(), b"ab"])
+        );
+    }
+
+    #[test]
+    fn splitmix64_next_pins_paint_copies() {
+        // Zero state advances by the golden gamma each draw.
+        let mut state = 0;
+        assert_eq!(splitmix64_next(&mut state), 0xe220_a839_7b1d_cdaf);
+        assert_eq!(state, 0x9e37_79b9_7f4a_7c15);
+        assert_eq!(splitmix64_next(&mut state), 0x6e78_9e6a_a1b9_65f4);
+        assert_eq!(state, 0x3c6e_f372_fe94_f82a);
+        // A seeded state (paint `new` xors the gamma in) pins
+        // the same stream offset by one draw.
+        let mut seeded = 0x9e37_79b9_7f4a_7c15;
+        assert_eq!(splitmix64_next(&mut seeded), 0x6e78_9e6a_a1b9_65f4);
+        assert_eq!(splitmix64_next(&mut seeded), 0x06c4_5d18_8009_454f);
+    }
+
+    #[test]
+    fn be_uint_pins_xattr_and_startup_binary_copies() {
+        assert_eq!(be_uint(&[]), 0);
+        assert_eq!(be_uint(&[0x2a]), 0x2a);
+        assert_eq!(be_uint(&[0x01, 0x02, 0x03]), 0x01_0203);
+        assert_eq!(be_uint(&[0xff; 8]), u64::MAX);
+        // A ninth byte shifts the first out, as the copies did.
+        assert_eq!(be_uint(&[0x01, 0, 0, 0, 0, 0, 0, 0, 0]), 0);
+    }
+
+    #[test]
+    fn gcd_u64_pins_calculator_copies() {
+        assert_eq!(gcd_u64(0, 0), 0);
+        assert_eq!(gcd_u64(0, 5), 5);
+        assert_eq!(gcd_u64(5, 0), 5);
+        assert_eq!(gcd_u64(48, 36), 12);
+        assert_eq!(gcd_u64(17, 13), 1);
+        assert_eq!(gcd_u64(u64::MAX, u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn gcd_u128_pins_calculator_copies() {
+        assert_eq!(gcd_u128(0, 0), 0);
+        assert_eq!(gcd_u128(0, 5), 5);
+        assert_eq!(gcd_u128(5, 0), 5);
+        assert_eq!(gcd_u128(48, 36), 12);
+        assert_eq!(gcd_u128(17, 13), 1);
+        assert_eq!(gcd_u128(u128::MAX, u128::MAX), u128::MAX);
     }
 }

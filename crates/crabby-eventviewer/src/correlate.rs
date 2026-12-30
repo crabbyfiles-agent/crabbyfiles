@@ -144,11 +144,7 @@ pub(crate) fn disambiguate_display(key: &str, display: &str, colliding: bool) ->
     if !colliding {
         return display.to_string();
     }
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in key.bytes() {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
+    let hash = foundation::checksum::fnv1a64(key.as_bytes());
     format!("{display}#{hash:016x}")
 }
 

@@ -82,12 +82,12 @@ pub fn parse_locale(s: &str) -> Option<Locale> {
 
 impl Locale {
     pub fn code(self) -> &'static str {
-        match self {
-            Locale::En => "en",
-            Locale::Fr => "fr",
-            Locale::De => "de",
-            Locale::Es => "es",
-        }
+        foundation::i18n::locale_code(match self {
+            Locale::En => 0,
+            Locale::Fr => 1,
+            Locale::De => 2,
+            Locale::Es => 3,
+        })
     }
 }
 
@@ -616,58 +616,323 @@ pub(crate) fn redact_auth_supplement(text: &str) -> String {
 /// (`token=[redacted],nonce=[redacted]`), or punctuation
 /// closing around it (`([redacted])`). Anything alphanumeric
 /// glued to the marker outside those shapes is residue.
+///
+/// Following material in the same token is judged by
+/// delimiter category, not delimiter spelling: every
+/// segment behind the marker must be a benign assignment
+/// item, a marker item, or empty/punctuation, whatever
+/// character joins it — ASCII or Unicode punctuation or
+/// symbol, fullwidth twin, or percent-encoded delimiter.
+/// A benign assignment filler (`&y=2`) therefore does not
+/// launder a bare segment behind it
+/// (`token=[redacted]&y=2|hunter`,
+/// `token=[redacted]&y=2%26hunter`). Assignment values are
+/// a single material segment (identifier joiners `-_.`
+/// included), a marker, or a closed quoted string; a
+/// delimiter inside an unquoted value starts a new segment
+/// that must judge on its own, so ordinary path, pipe,
+/// fragment, and similar values behind a marker collapse
+/// fail-closed as a flagged benign conflict rather than
+/// standing by a finite value-shape exception.
+///
+/// Each token is judged once: the first marker's suffix
+/// scan covers every following item in the token, and
+/// later markers in an already-judged suffix only need
+/// their glued-prefix check, so a benign multi-marker
+/// token stays linear instead of rescanning per marker.
 fn marker_residue(text: &str) -> bool {
-    for (idx, _) in text.match_indices(REDACTED_MARKER) {
-        let token_start = text[..idx]
-            .rfind(char::is_whitespace)
-            .map(|p| p + text[p..].chars().next().map_or(1, |c| c.len_utf8()))
-            .unwrap_or(0);
-        let token_end = text[idx..]
-            .find(char::is_whitespace)
-            .map(|p| idx + p)
-            .unwrap_or(text.len());
-        let prefix = &text[token_start..idx];
-        let suffix = &text[idx + REDACTED_MARKER.len()..token_end];
-        // Alphanumeric glued before the marker is residue,
-        // except the `-p[redacted]` attached-password form
-        // the shared redactor itself emits.
-        let attached_p = prefix.len() >= 2
-            && prefix.len() <= 4
-            && prefix.starts_with('-')
-            && prefix[1..].chars().all(|c| c.is_ascii_alphabetic())
-            && prefix.ends_with('p');
-        if prefix.chars().last().is_some_and(|c| c.is_alphanumeric()) && !attached_p {
-            return true;
-        }
-        if suffix.is_empty() || suffix.starts_with('@') {
+    for token in text.split_whitespace() {
+        if !token.contains(REDACTED_MARKER) {
             continue;
         }
-        if let Some(rest) = suffix.strip_prefix([',', ';']) {
-            if rest.is_empty() || rest.starts_with(REDACTED_MARKER) {
+        // Byte offset up to which this token's following
+        // items have already been judged clean by an
+        // earlier marker's suffix scan.
+        let mut judged_until = 0usize;
+        for (idx, _) in token.match_indices(REDACTED_MARKER) {
+            let prefix = &token[..idx];
+            // Alphanumeric glued before the marker is
+            // residue, except the `-p[redacted]`
+            // attached-password form the shared redactor
+            // itself emits.
+            let attached_p = prefix.len() >= 2
+                && prefix.len() <= 4
+                && prefix.starts_with('-')
+                && prefix[1..].chars().all(|c| c.is_ascii_alphabetic())
+                && prefix.ends_with('p');
+            if prefix
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric())
+                && !attached_p
+            {
+                return true;
+            }
+            if idx < judged_until {
                 continue;
             }
-            // A following list assignment (`…,nonce=…`,
-            // `;theme=dark`) is a separate item, judged on
-            // its own; a bare word after the delimiter is
-            // glued residue (`token=[redacted],hunter`).
-            let key_len = rest
-                .find(['=', ':'])
-                .filter(|&p| {
-                    p > 0
-                        && rest[..p]
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-                })
-                .unwrap_or(0);
-            if key_len > 0 {
-                continue;
+            let suffix = &token[idx + REDACTED_MARKER.len()..];
+            if suffix_residue(suffix) {
+                return true;
             }
-            return true;
+            // A userinfo suffix (`[redacted]@host…`) stands
+            // as a documented class without judging the
+            // host tail, so it does not mark the token
+            // judged: a later marker still judges its own
+            // suffix. Every other clean suffix was judged
+            // to the token end.
+            if first_judged_char(suffix) != Some('@') {
+                judged_until = token.len();
+            }
         }
-        // Closing punctuation only (`)`, `",`, `].`) is fine;
-        // anything alphanumeric in the suffix is residue.
-        if suffix.chars().any(|c| c.is_alphanumeric()) {
-            return true;
+    }
+    false
+}
+
+/// One judged atom of a marker suffix. Material segments
+/// aggregate alphanumeric characters and the identifier
+/// joiners `-_.`; every other character is a delimiter,
+/// an assignment separator, a quote, or a bracket by
+/// category, after percent-decoding and fullwidth folding.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SuffixAtom {
+    Segment { has_alnum: bool },
+    Marker,
+    Separator,
+    Quote(char),
+    Open,
+    Close,
+    Delimiter,
+}
+
+/// The judged form of the first character of `suffix`:
+/// percent triplets decode, fullwidth ASCII folds.
+fn first_judged_char(suffix: &str) -> Option<char> {
+    let mut chars = suffix.chars();
+    let c = chars.next()?;
+    if c == '%' {
+        let hex: String = chars.by_ref().take(2).collect();
+        if hex.len() == 2 {
+            if let Ok(byte) = u8::from_str_radix(&hex, 16) {
+                return Some(if byte.is_ascii() { byte as char } else { 'x' });
+            }
+        }
+        return Some('%');
+    }
+    Some(fold_fullwidth(c))
+}
+
+fn fold_fullwidth(c: char) -> char {
+    // Fullwidth ASCII variants U+FF01..=U+FF5E fold to
+    // their ASCII twins by range, like the shared
+    // redactor's compatibility fold.
+    if ('\u{ff01}'..='\u{ff5e}').contains(&c) {
+        char::from_u32(c as u32 - 0xff01 + 0x21).unwrap_or(c)
+    } else {
+        c
+    }
+}
+
+fn suffix_atoms(suffix: &str) -> Vec<SuffixAtom> {
+    let mut atoms: Vec<SuffixAtom> = Vec::new();
+    let bytes = suffix.as_bytes();
+    let mut i = 0usize;
+    while i < suffix.len() {
+        if suffix[i..].starts_with(REDACTED_MARKER) {
+            atoms.push(SuffixAtom::Marker);
+            i += REDACTED_MARKER.len();
+            continue;
+        }
+        let c = suffix[i..].chars().next().unwrap_or('\0');
+        // Percent triplets judge by their decoded
+        // category: `%26` is a delimiter, `%3D` an
+        // assignment separator, `%68` material. A
+        // double-encoded delimiter (`%2526`) decodes
+        // once to a `%` delimiter and leaves the rest
+        // as a bare segment, so it fails closed too.
+        let (judged, width) = if c == '%'
+            && i + 2 < suffix.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            let byte = u8::from_str_radix(&suffix[i + 1..i + 3], 16).unwrap_or(b'%');
+            (if byte.is_ascii() { byte as char } else { 'x' }, 3)
+        } else {
+            (fold_fullwidth(c), c.len_utf8())
+        };
+        i += width;
+        let atom = if judged.is_alphanumeric() || matches!(judged, '-' | '_' | '.') {
+            SuffixAtom::Segment {
+                has_alnum: judged.is_alphanumeric(),
+            }
+        } else if matches!(judged, '=' | ':') {
+            SuffixAtom::Separator
+        } else if matches!(judged, '"' | '\'') {
+            SuffixAtom::Quote(judged)
+        } else if matches!(judged, '[' | '{' | '(' | '<') {
+            SuffixAtom::Open
+        } else if matches!(judged, ']' | '}' | ')' | '>') {
+            SuffixAtom::Close
+        } else {
+            SuffixAtom::Delimiter
+        };
+        // Aggregate material runs and delimiter runs so
+        // the atom count stays proportional to segments.
+        match (atoms.last_mut(), atom) {
+            (
+                Some(SuffixAtom::Segment { has_alnum }),
+                SuffixAtom::Segment {
+                    has_alnum: next_alnum,
+                },
+            ) => {
+                *has_alnum |= next_alnum;
+            }
+            (Some(SuffixAtom::Delimiter), SuffixAtom::Delimiter) => {}
+            _ => atoms.push(atom),
+        }
+    }
+    atoms
+}
+
+fn suffix_residue(suffix: &str) -> bool {
+    if suffix.is_empty() || first_judged_char(suffix) == Some('@') {
+        return false;
+    }
+    atoms_residue(&suffix_atoms(suffix), false, 0)
+}
+
+/// Judge a sequence of suffix atoms: every item must be a
+/// benign assignment, a marker, a quoted assignment, or
+/// empty/punctuation, separated from the previous item by
+/// some delimiter category. A bare material segment
+/// anywhere is residue. `separated` is whether a
+/// delimiter precedes the first item (false directly
+/// behind the marker, where a glued item is residue;
+/// true inside quotes, where the quote separates).
+fn atoms_residue(atoms: &[SuffixAtom], mut separated: bool, depth: usize) -> bool {
+    let mut item_seen = false;
+    let mut i = 0usize;
+    while i < atoms.len() {
+        match atoms[i] {
+            SuffixAtom::Delimiter
+            | SuffixAtom::Close
+            | SuffixAtom::Separator
+            | SuffixAtom::Open => {
+                separated = true;
+                i += 1;
+            }
+            SuffixAtom::Marker => {
+                if !separated {
+                    return true;
+                }
+                item_seen = true;
+                separated = false;
+                i += 1;
+            }
+            SuffixAtom::Quote(quote) => {
+                // A quoted item judges by its content: a
+                // quoted assignment stands, a quoted bare
+                // segment is residue. Glued to the
+                // previous item without a separator, any
+                // alphanumeric content is residue. Quote
+                // nesting is depth-bounded fail-closed.
+                let closing = atoms[i + 1..]
+                    .iter()
+                    .position(|a| *a == SuffixAtom::Quote(quote))
+                    .map(|p| i + 1 + p);
+                let (content, next) = match closing {
+                    Some(j) => (&atoms[i + 1..j], j + 1),
+                    None => (&atoms[i + 1..], atoms.len()),
+                };
+                let has_alnum = content.iter().any(|a| {
+                    matches!(
+                        a,
+                        SuffixAtom::Segment { has_alnum: true } | SuffixAtom::Marker
+                    )
+                });
+                if depth >= 8 {
+                    if has_alnum {
+                        return true;
+                    }
+                } else if atoms_residue(content, true, depth + 1) {
+                    return true;
+                }
+                if has_alnum && item_seen && !separated {
+                    return true;
+                }
+                if has_alnum {
+                    item_seen = true;
+                    separated = false;
+                } else {
+                    separated = true;
+                }
+                i = next;
+            }
+            SuffixAtom::Segment { has_alnum } => {
+                if !has_alnum {
+                    // Joiner-only material is punctuation.
+                    separated = true;
+                    i += 1;
+                    continue;
+                }
+                if atoms.get(i + 1) != Some(&SuffixAtom::Separator) {
+                    // Bare segment item, whatever delimiter
+                    // spelling joined it.
+                    return true;
+                }
+                if !separated {
+                    // Assignment glued to the marker or to
+                    // the previous item.
+                    return true;
+                }
+                // Assignment item: key segment, separator,
+                // then a single-segment, marker, or closed
+                // quoted value. An empty value leaves the
+                // next atom to judge as a separator or
+                // item of its own.
+                i += 2;
+                match atoms.get(i) {
+                    Some(SuffixAtom::Segment { .. }) | Some(SuffixAtom::Marker) => {
+                        i += 1;
+                    }
+                    Some(SuffixAtom::Quote(quote)) => {
+                        let quote = *quote;
+                        match atoms[i + 1..]
+                            .iter()
+                            .position(|a| *a == SuffixAtom::Quote(quote))
+                        {
+                            // Closed quoted value stands
+                            // whole, delimiters inside it
+                            // included.
+                            Some(p) => i += p + 2,
+                            None => {
+                                // Unclosed quoted value: a
+                                // single segment stands, a
+                                // delimiter with material
+                                // behind it is a bare tail.
+                                let content = &atoms[i + 1..];
+                                let mut seen_separator = false;
+                                for atom in content {
+                                    match atom {
+                                        SuffixAtom::Segment { has_alnum: true }
+                                        | SuffixAtom::Marker => {
+                                            if seen_separator {
+                                                return true;
+                                            }
+                                        }
+                                        SuffixAtom::Segment { .. } => {}
+                                        _ => seen_separator = true,
+                                    }
+                                }
+                                i = atoms.len();
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                item_seen = true;
+                separated = false;
+            }
         }
     }
     false
@@ -797,7 +1062,8 @@ fn scan_consumed_secret(scrubbed: &str, probed: &str, placeholder: &str) -> bool
 /// uncapped, and report whether live material was consumed.
 fn fragment_consumes_secret(scrubbed: &str, placeholder: &str) -> bool {
     let supplemented = redact_auth_supplement(scrubbed);
-    let probed = crate::unitfiles::redact_exec_capped(&supplemented, scan_cap_for(&supplemented));
+    let probed =
+        crate::unitfiles::redact_exec_capped_guarded(&supplemented, scan_cap_for(&supplemented));
     // The supplement stage can itself consume the secret
     // (nonce=…, userinfo, JWT) before the shared redactor
     // runs; judge the combined output against the input.
@@ -1027,7 +1293,8 @@ fn context_hits_for(text: &str) -> Vec<(usize, usize, bool)> {
     let placeholder = placeholder_for(text);
     let scrubbed = text.replace(REDACTED_MARKER, &placeholder);
     let supplemented = redact_auth_supplement(&scrubbed);
-    let probed = crate::unitfiles::redact_exec_capped(&supplemented, scan_cap_for(&supplemented));
+    let probed =
+        crate::unitfiles::redact_exec_capped_guarded(&supplemented, scan_cap_for(&supplemented));
     marker_context_hits(text, &scrubbed, &probed, &placeholder)
 }
 
@@ -1082,7 +1349,8 @@ fn probe_reasons(text: &str) -> ProbeReasons {
     let placeholder = placeholder_for(&cleaned);
     let scrubbed = cleaned.replace(REDACTED_MARKER, &placeholder);
     let supplemented = redact_auth_supplement(&scrubbed);
-    let probed = crate::unitfiles::redact_exec_capped(&supplemented, scan_cap_for(&supplemented));
+    let probed =
+        crate::unitfiles::redact_exec_capped_guarded(&supplemented, scan_cap_for(&supplemented));
     reasons.consumed = scan_consumed_secret(&scrubbed, &probed, &placeholder);
     let hits = marker_context_hits(&cleaned, &scrubbed, &probed, &placeholder);
     reasons.context = !hits.is_empty();
@@ -1199,6 +1467,33 @@ fn credential_probe(text: &str) -> bool {
     probe_reasons(text).any()
 }
 
+/// Whether a sentinel-view candidate actually caught a
+/// format-separated key + value: the marker is attached
+/// inside the token that carried the format separator
+/// (`password<ZWSP>[redacted]`), or the whole field is
+/// one token collapsing to the marker. A sentinel
+/// candidate whose markers only replace whole following
+/// tokens is the spaced-value judgement firing on a
+/// token the format char made look like a key
+/// (`boom<ZWSP>[31m red<ZWSP>text second line`, where
+/// the strip-joined view is benign prose): choosing it
+/// over the benign cleaned view eats ordinary words
+/// and then collapses the field in verify, so the
+/// cleaned view stands there. A format-separated spaced
+/// key (`magic<ZWSP>data hunter2`) strip-joins to the
+/// same compound key and redacts in the cleaned view
+/// already, so no live shape depends on the
+/// whole-token sentinel form.
+fn sentinel_candidate_catches(candidate: &str) -> bool {
+    candidate.split_whitespace().any(|tok| {
+        tok.contains(REDACTED_MARKER)
+            && tok
+                .replace(REDACTED_MARKER, "")
+                .chars()
+                .any(|c| c.is_alphanumeric())
+    }) || candidate.trim() == REDACTED_MARKER
+}
+
 /// Supplement + shared-redactor candidate for `text`, from
 /// whichever view (strip-joined or sentinel) actually
 /// redacts: the cleaned view catches a key split by format
@@ -1208,16 +1503,18 @@ fn redaction_candidate(text: &str) -> String {
     let cleaned = sanitize_wide(text, usize::MAX);
     let supplemented = redact_auth_supplement(&cleaned);
     let candidate_clean =
-        crate::unitfiles::redact_exec_capped(&supplemented, scan_cap_for(&supplemented));
+        crate::unitfiles::redact_exec_capped_guarded(&supplemented, scan_cap_for(&supplemented));
     if candidate_clean.contains(REDACTED_MARKER) {
         return candidate_clean;
     }
     let sentinel = sanitize_wide_sentinel(text, usize::MAX);
     if sentinel != cleaned {
         let supplemented = redact_auth_supplement(&sentinel);
-        let candidate_raw =
-            crate::unitfiles::redact_exec_capped(&supplemented, scan_cap_for(&supplemented));
-        if candidate_raw.contains(REDACTED_MARKER) {
+        let candidate_raw = crate::unitfiles::redact_exec_capped_guarded(
+            &supplemented,
+            scan_cap_for(&supplemented),
+        );
+        if sentinel_candidate_catches(&candidate_raw) {
             return candidate_raw;
         }
     }
@@ -1441,7 +1738,26 @@ fn verify_candidate_planted(
                         .iter()
                         .any(|sep| prefix_lower.contains(sep)))
                     && crate::unitfiles::slash_secret_key(prefix);
-                trigger = if prev_cred || tok.contains(['=', ':']) || slash_cred {
+                // A marker in URL userinfo position
+                // (`https://[redacted]@example.com/x
+                // banana`, `https://user:[redacted]@host
+                // retry`) is terminated by the `@host`
+                // inside its own token: the scheme colon
+                // is not an assignment colon shielding
+                // the following word, which is benign
+                // tail exactly as after a real userinfo
+                // redaction. A marker in a query
+                // assignment (`https://host/x?token=
+                // [redacted] hunter2`) has no `@`
+                // terminating it and still triggers.
+                let userinfo_marker = prefix.contains("://")
+                    && tok
+                        .split(REDACTED_MARKER)
+                        .nth(1)
+                        .is_some_and(|after| after.starts_with('@'));
+                trigger = if prev_cred
+                    || (!userinfo_marker && (tok.contains(['=', ':']) || slash_cred))
+                {
                     Some(prev_cred)
                 } else if first_marker && original_planted_cred {
                     // Candidate collapsed to a bare marker
@@ -1617,7 +1933,7 @@ pub(crate) fn redact_display_capped(text: &str, cap: usize, exec: bool) -> Strin
     let scan_cap = cap.saturating_add(REDACT_SCAN_EXTRA);
     let window = sanitize_wide(text, scan_cap);
     let supplemented = redact_auth_supplement(&window);
-    let redacted = crate::unitfiles::redact_exec_capped(&supplemented, scan_cap);
+    let redacted = crate::unitfiles::redact_exec_capped_guarded(&supplemented, scan_cap);
     let chosen = if redacted.contains(REDACTED_MARKER) {
         redacted
     } else {
@@ -1627,11 +1943,11 @@ pub(crate) fn redact_display_capped(text: &str, cap: usize, exec: bool) -> Strin
         let sentinel = sanitize_wide_sentinel(text, scan_cap);
         let raw_redacted = if sentinel != window {
             let supplemented = redact_auth_supplement(&sentinel);
-            crate::unitfiles::redact_exec_capped(&supplemented, scan_cap)
+            crate::unitfiles::redact_exec_capped_guarded(&supplemented, scan_cap)
         } else {
             String::new()
         };
-        if raw_redacted.contains(REDACTED_MARKER) {
+        if sentinel_candidate_catches(&raw_redacted) {
             raw_redacted
         } else if exec {
             redacted
@@ -2258,6 +2574,261 @@ pub fn health(services: &[Service]) -> Health {
 mod tests {
     use super::*;
     use crate::demo_services;
+
+    #[test]
+    fn consumer_alignment_named_shapes_bundle_pipeline() {
+        // Consumer alignment against the merged
+        // foundation: the two named services failure
+        // shapes redact through this bundle pipeline
+        // (auth supplement, then the shared redactor,
+        // redact-before-cap) in both exec and text
+        // modes, and through the direct unitfiles
+        // sink, which now routes through this same
+        // pipeline instead of bypassing the
+        // supplement and verify repair.
+        for exec in [
+            "/bin/app --api_key=sekrit --private-key sekrit2 Authorization: Bearer sekrit3 https://user:sekrit4@example.test/x",
+            "/bin/x Authorization: Digest username=\"u\", response=\"hunter2\", nonce=\"abc\"",
+            "/bin/x --header=Authorization:Digest response=hunter2",
+        ] {
+            for capped_exec in [true, false] {
+                let out = redact_display_capped(exec, 512, capped_exec);
+                assert!(!out.contains("sekrit"), "{exec:?} -> {out:?}");
+                assert!(!out.contains("hunter2"), "{exec:?} -> {out:?}");
+                assert!(out.contains(REDACTED_MARKER), "{exec:?} -> {out:?}");
+            }
+        }
+        // Query neighbours survive the verify repair:
+        // only the credential value goes, in both
+        // modes, while a planted marker glued to a
+        // bare tail behind `&` still repairs whole.
+        for capped_exec in [true, false] {
+            let out = redact_display_capped(
+                "/bin/x https://host/x?a=1&token=hunter2&y=2",
+                512,
+                capped_exec,
+            );
+            assert!(out.contains("a=1") && out.contains("y=2"), "{out:?}");
+            assert!(!out.contains("hunter2"), "{out:?}");
+            let planted = redact_display_capped(
+                "/bin/x https://host/x?a=1&token=[redacted]&hunter2",
+                512,
+                capped_exec,
+            );
+            assert!(!planted.contains("hunter2"), "{planted:?}");
+        }
+        // A benign assignment filler behind a planted
+        // marker does not launder a bare item behind
+        // it: every following list/query item is
+        // judged, whatever delimiter spelling joins
+        // them, in both modes. Benign assignments
+        // alone behind the marker stand, with the
+        // query neighbours surviving.
+        for capped_exec in [true, false] {
+            for tail in [
+                "&y=2&hunter2",
+                ",y=2&hunter2",
+                ";y=2&hunter2",
+                "&y=2,hunter2",
+                "&y=2;hunter2",
+                "&y=2&z=3&hunter2",
+                "&y:2&hunter2",
+                "&y=2&&hunter2",
+                ",theme=dark,hunter2",
+                "&hunter2&y=2",
+                "&y=2&%68unter2",
+                "&y=[redacted]&hunter2",
+            ] {
+                let planted = redact_display_capped(
+                    &format!("/bin/x https://host/x?a=1&token=[redacted]{tail}"),
+                    512,
+                    capped_exec,
+                );
+                assert!(
+                    !planted.contains("hunter2"),
+                    "filler twin {tail:?} mode {capped_exec} -> {planted:?}"
+                );
+            }
+            for tail in ["&y=2", "&y=2&z=3", "&theme=dark&y=2"] {
+                let out = redact_display_capped(
+                    &format!("/bin/x https://host/x?a=1&token=[redacted]{tail}"),
+                    512,
+                    capped_exec,
+                );
+                assert!(
+                    out.contains("a=1") && out.contains("y=2"),
+                    "benign filler {tail:?} mode {capped_exec} -> {out:?}"
+                );
+            }
+        }
+        // Delimiter category, not spelling: a benign
+        // assignment filler joined to a bare tail by any
+        // other delimiter — ASCII, fullwidth, Arabic,
+        // ideographic, or percent-encoded — repairs
+        // exactly like the `&` twin, in both modes.
+        for capped_exec in [true, false] {
+            for tail in [
+                "&y=2|hunter2",
+                "&y=2/hunter2",
+                "&y=2#hunter2",
+                "&y=2+hunter2",
+                "&y=2?hunter2",
+                "&y=2:hunter2",
+                "&y=2\\hunter2",
+                "&y=2~hunter2",
+                "&y=2=hunter2",
+                "&y=2@hunter2",
+                "&y=2(hunter2",
+                "&y=2[hunter2",
+                "&y=2{hunter2",
+                "&y=2<hunter2",
+                "&y=2\"hunter2",
+                "&y=2'hunter2",
+                "&y=2\u{ff0c}hunter2",
+                "&y=2\u{ff1b}hunter2",
+                "&y=2\u{ff06}hunter2",
+                "&y=2\u{60c}hunter2",
+                "&y=2\u{61b}hunter2",
+                "&y=2\u{3001}hunter2",
+                "&y=2%26hunter2",
+                "&y=2%2chunter2",
+                "&y=2%3bhunter2",
+                "&y=2%7chunter2",
+                "&y=2%2Fhunter2",
+                "&y=2%2526hunter2",
+                "|y=2|hunter2",
+                "%26y=2%26hunter2",
+                "\u{ff06}y=2\u{ff06}hunter2",
+                "&y=2&z=3|hunter2",
+                "&y=\"a\"|hunter2",
+            ] {
+                let planted = redact_display_capped(
+                    &format!("/bin/x https://host/x?a=1&token=[redacted]{tail}"),
+                    512,
+                    capped_exec,
+                );
+                assert!(
+                    !planted.contains("hunter2"),
+                    "delimiter twin {tail:?} mode {capped_exec} -> {planted:?}"
+                );
+            }
+            // Benign assignment neighbours stand, with
+            // the query neighbours surviving:
+            // identifier-joiner values, a closed quoted
+            // value, and an encoded assignment
+            // separator. Assignment items behind pipe,
+            // encoded, and fullwidth delimiters collapse
+            // fail-closed with the conflicts below.
+            for tail in [
+                "&y=dark-blue",
+                "&y=a.b_c",
+                "&y=\"a|b\"",
+                "&y%3D2",
+                "&y\u{ff1d}2",
+            ] {
+                let out = redact_display_capped(
+                    &format!("/bin/x https://host/x?a=1&token=[redacted]{tail}"),
+                    512,
+                    capped_exec,
+                );
+                assert!(
+                    out.contains("a=1") && out.contains(tail),
+                    "benign delimiter neighbour {tail:?} mode {capped_exec} -> {out:?}"
+                );
+            }
+        }
+        // Benign conflicts, flagged not excepted:
+        // ordinary unquoted values containing a
+        // delimiter behind the marker collapse
+        // fail-closed, because a bare segment behind a
+        // delimiter inside a value is indistinguishable
+        // from a laundered tail, and assignment items
+        // behind non-query delimiters collapse with
+        // them.
+        for capped_exec in [true, false] {
+            for tail in [
+                "&next=/home/user",
+                "&q=a|b",
+                "&y=2#section",
+                "|y=2",
+                "%26y=2",
+                "\u{ff06}y=2",
+                "&y=[abc]",
+                "&y=\u{201c}a|b\u{201d}",
+            ] {
+                let out = redact_display_capped(
+                    &format!("/bin/x https://host/x?a=1&token=[redacted]{tail}"),
+                    512,
+                    capped_exec,
+                );
+                assert!(
+                    !out.contains("/home/user")
+                        && !out.contains("q=a")
+                        && !out.contains("section")
+                        && !out.contains(tail),
+                    "benign conflict {tail:?} mode {capped_exec} -> {out:?}"
+                );
+            }
+        }
+        // Filler floods stay bounded and judged to
+        // the last item.
+        let flood = format!(
+            "/bin/x https://host/x?a=1&token=[redacted]{}&hunter2",
+            "&y=2".repeat(2_000)
+        );
+        let out = redact_display_capped(&flood, 100_000, true);
+        assert!(!out.contains("hunter2"), "flood -> {out:?}");
+        // A large benign multi-marker token is judged
+        // once per token, not rescanned per marker:
+        // linear, with a time bound, and a bare tail
+        // behind the last marker still repairs.
+        let benign_markers = format!("token=[redacted]{}", "&y=[redacted]".repeat(20_000));
+        let started = std::time::Instant::now();
+        assert!(
+            !marker_residue(&benign_markers),
+            "benign markers judged residue"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "multi-marker judgement rescanned: {:?}",
+            started.elapsed()
+        );
+        let planted_markers = format!("{benign_markers}&hunter2");
+        let started = std::time::Instant::now();
+        assert!(marker_residue(&planted_markers), "planted tail missed");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "multi-marker judgement rescanned: {:?}",
+            started.elapsed()
+        );
+        // Benign conflict, flagged not excepted:
+        // comma/semicolon assignment fillers behind
+        // the marker collapse fail-closed as list
+        // continuation of the credential value,
+        // unlike query `&` assignments above.
+        for capped_exec in [true, false] {
+            let out = redact_display_capped(
+                "/bin/x https://host/x?a=1&token=[redacted],y=2;z=3",
+                512,
+                capped_exec,
+            );
+            assert!(!out.contains("y=2"), "mode {capped_exec} -> {out:?}");
+        }
+        // Benign neighbours stand exact through the
+        // same pipeline.
+        for innocent in [
+            "/bin/x --verbose",
+            "/bin/x --mode=akia",
+            "/bin/x https://host/a%253Ab",
+            "/bin/x monkey=banana",
+        ] {
+            assert_eq!(
+                redact_display_capped(innocent, 512, true),
+                innocent,
+                "innocent changed"
+            );
+        }
+    }
 
     #[test]
     fn prefs_roundtrip_and_garbage() {

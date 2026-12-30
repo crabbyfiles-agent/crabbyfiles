@@ -809,19 +809,12 @@ pub fn plan_federation(
                         // head+tail sample plus total length
                         // (hashing the whole hostile key was
                         // an unbounded scan).
-                        let mut hash = 0xcbf29ce484222325u64;
                         let bytes = k.as_bytes();
                         let head = &bytes[..bytes.len().min(4096)];
                         let tail = &bytes[bytes.len().saturating_sub(4096)..];
-                        for b in head
-                            .iter()
-                            .chain(tail.iter())
-                            .copied()
-                            .chain(k.len().to_le_bytes())
-                        {
-                            hash ^= b as u64;
-                            hash = hash.wrapping_mul(0x100000001b3);
-                        }
+                        let len_bytes = k.len().to_le_bytes();
+                        let hash =
+                            foundation::checksum::fnv1a64_parts([head, tail, len_bytes.as_slice()]);
                         format!("{folded}#{hash:016x}")
                     } else {
                         folded
@@ -1269,22 +1262,37 @@ pub fn candidates_from_search_items(
                 Category::Calculator | Category::Clipboard | Category::SavedSearch => return None,
             };
             let entry = history.get(&item.id);
+            let title = bounded_clone(&item.title, MAX_FED_LABEL_CHARS * 4);
+            let subtitle = bounded_clone(&item.subtitle, MAX_FED_LABEL_CHARS * 4);
+            let keywords: Vec<String> = item
+                .keywords
+                .iter()
+                .take(MAX_KEYWORDS)
+                .map(|k| bounded_clone(k, MAX_FED_LABEL_CHARS * 4))
+                .collect();
+            // Re-judge credential shape on the fields that
+            // would actually be federated: trusting the
+            // host-set flag alone let an unflagged
+            // credential-shaped title through, unlike
+            // every other surface in the crate.
+            let private = item.sensitive
+                || crate::providers::looks_sensitive(&title)
+                || crate::providers::looks_sensitive(&subtitle)
+                || crate::providers::looks_sensitive(&item.id)
+                || keywords
+                    .iter()
+                    .any(|k| crate::providers::looks_sensitive(k));
             Some(Candidate {
                 source,
                 id: item.id.clone(),
                 // Bounded clones: planner caps apply after
                 // this adapter, so allocation must be capped
                 // here (labels sanitise to 160 chars later).
-                title: bounded_clone(&item.title, MAX_FED_LABEL_CHARS * 4),
-                subtitle: bounded_clone(&item.subtitle, MAX_FED_LABEL_CHARS * 4),
-                keywords: item
-                    .keywords
-                    .iter()
-                    .take(MAX_KEYWORDS)
-                    .map(|k| bounded_clone(k, MAX_FED_LABEL_CHARS * 4))
-                    .collect(),
+                title,
+                subtitle,
+                keywords,
                 pinned: pinned.contains(item.id.as_str()),
-                private: item.sensitive,
+                private,
                 uses: entry.map_or(0, |e| e.uses),
                 last_used_unix: entry.map_or(0, |e| e.last_used_unix),
                 dedup_key: None,

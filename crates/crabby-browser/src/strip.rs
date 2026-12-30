@@ -1507,10 +1507,7 @@ pub fn plan_tear_off(
 }
 
 fn esc_field(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('\t', "\\t")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
+    foundation::text::escape_field_replace_chain(s)
 }
 
 fn unesc_field(s: &str) -> String {

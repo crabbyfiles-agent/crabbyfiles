@@ -281,7 +281,7 @@ pub trait Provider: Send {
 /// Unicode normalisation: `cafe` finds `café` (composed or
 /// decomposed) and `strasse` finds `Straße`, while scripts
 /// without case/diacritics pass through lowercased only.
-fn fold_char(c: char, out: &mut impl FnMut(char)) {
+pub(crate) fn fold_char(c: char, out: &mut impl FnMut(char)) {
     match c {
         // Combining diacritical marks: dropped, so decomposed
         // and composed spellings fold identically.

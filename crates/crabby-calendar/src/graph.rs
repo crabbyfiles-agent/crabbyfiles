@@ -283,19 +283,7 @@ fn parse_string(b: &[u8], pos: &mut usize) -> Result<String, String> {
 }
 
 pub fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out
+    foundation::text::json_escape(s)
 }
 
 fn url_encode(s: &str) -> String {
@@ -2306,13 +2294,14 @@ pub fn merge_graph_fetch(store: &mut CalendarStore, fetch: GraphFetch) -> GraphM
                 }
             }
             None => {
-                let id = event.id.clone();
-                let before = store.events.len();
-                store.add_event(event);
-                // add_event refuses empty ids without storing;
-                // only index when a row actually landed.
-                if store.events.len() > before {
-                    position_by_id.insert(id, before);
+                // The index already proved this id absent, so
+                // push directly: `add_event` would rescan the
+                // whole store per new event (quadratic on a
+                // large calendar). Its only other effect was
+                // refusing empty ids, preserved here.
+                if !event.id.trim().is_empty() {
+                    position_by_id.insert(event.id.clone(), store.events.len());
+                    store.events.push(event);
                 }
                 report.added += 1;
             }
@@ -3400,5 +3389,30 @@ mod tests {
             "{:?}",
             fetch.warnings
         );
+    }
+
+    #[test]
+    fn merge_new_events_index_duplicates_and_refuse_empty_ids() {
+        let start = DateTime::at(Date::new(2026, 12, 18).unwrap(), 0, 0);
+        let end = DateTime::at(Date::new(2027, 3, 18).unwrap(), 0, 0);
+        let mut store = CalendarStore::default();
+        // Same new id twice in one fetch: first lands, the
+        // second updates it through the index (no duplicate
+        // rows); an empty id is refused without storing.
+        let fetch = GraphFetch {
+            events: vec![
+                Event::new("graph:a", "personal", "First", start, end),
+                Event::new("graph:a", "personal", "Second", start, end),
+                Event::new("", "personal", "No id", start, end),
+                Event::new("graph:b", "personal", "Other", start, end),
+            ],
+            ..Default::default()
+        };
+        let report = merge_graph_fetch(&mut store, fetch);
+        assert_eq!(store.events.len(), 2);
+        assert_eq!(store.event("graph:a").unwrap().title, "Second");
+        assert!(store.event("graph:b").is_some());
+        assert_eq!(report.added, 3);
+        assert_eq!(report.updated, 1);
     }
 }

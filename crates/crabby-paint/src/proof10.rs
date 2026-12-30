@@ -45,12 +45,7 @@ mod tests {
     use crate::text_tool::TextEntry;
 
     fn fnv1a(data: &[u8]) -> u64 {
-        let mut hash = 0xcbf2_9ce4_8422_2325u64;
-        for &b in data {
-            hash ^= b as u64;
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        hash
+        foundation::checksum::fnv1a64(data)
     }
 
     fn reseal(mut bytes: Vec<u8>) -> Vec<u8> {

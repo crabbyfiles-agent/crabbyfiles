@@ -2622,11 +2622,7 @@ impl PrivacySecuritySettings {
 // ---------- config text (key=value, like ShellConfig) ----------
 
 fn parse_bool(v: &str) -> Option<bool> {
-    match v.trim().to_ascii_lowercase().as_str() {
-        "true" | "yes" | "on" | "1" => Some(true),
-        "false" | "no" | "off" | "0" => Some(false),
-        _ => None,
-    }
+    foundation::text::parse_bool_loose(v)
 }
 
 impl PrivacySecuritySettings {

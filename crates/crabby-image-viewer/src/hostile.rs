@@ -296,7 +296,7 @@ fn be_u32(data: &[u8], at: usize) -> Option<u32> {
 }
 
 fn le_u16(data: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_le_bytes([*data.get(at)?, *data.get(at + 1)?]))
+    foundation::checksum::le_u16(data, at)
 }
 
 fn le_u32(data: &[u8], at: usize) -> Option<u32> {

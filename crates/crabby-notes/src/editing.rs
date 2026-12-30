@@ -313,11 +313,7 @@ fn trim_history(history: &mut Vec<(String, usize)>) {
 /// Byte index clamped into `text` on a char boundary
 /// (the same walk `set_cursor` always did).
 fn clamp_boundary(text: &str, byte: usize) -> usize {
-    let mut at = byte.min(text.len());
-    while at > 0 && !text.is_char_boundary(at) {
-        at -= 1;
-    }
-    at
+    foundation::text::clamp_boundary(text, byte)
 }
 
 fn prev_boundary(text: &str, at: usize) -> usize {

@@ -129,11 +129,7 @@ fn counts_by<'a>(
         }
         let cleaned = crate::sanitize_log_text(&cleaned, 256);
         let identity = if raw_chars > 256 {
-            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-            for b in raw.bytes() {
-                hash ^= b as u64;
-                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-            }
+            let hash = foundation::checksum::fnv1a64(raw.as_bytes());
             format!("{cleaned}#{hash:016x}")
         } else {
             // Quote literal names that could render as the

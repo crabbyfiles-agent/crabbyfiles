@@ -86,7 +86,7 @@ fn valid_offset(offset_min: i32) -> bool {
 }
 
 fn finite(v: f64) -> bool {
-    v.is_finite()
+    foundation::text::finite(v)
 }
 
 /// One Neumaier (improved Kahan) compensated-addition

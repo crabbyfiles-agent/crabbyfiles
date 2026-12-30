@@ -161,9 +161,19 @@ pub fn post_coalescing(
         // onto a stored one would coalesce distinct
         // notifications. Non-canonical group = no fold.
         if let Some(group) = canonical_opt_text(new.group_key.as_deref()) {
-            let app_id = sanitize_text(&new.app_id, 128, false);
-            let app_name = sanitize_text(&new.app_name, 60, false);
-            let title = sanitize_text(&new.title, MAX_TITLE_CHARS, false);
+            // Identity fields must be exact, never
+            // truncated onto another notification: two
+            // titles (or app names/ids) differing only
+            // past the cap shared a truncated prefix and
+            // folded into one item, losing the first
+            // body. Over-cap identity = no fold (the
+            // post itself still stacks honestly).
+            let app_id = sanitize_text(&new.app_id, 129, false);
+            let app_name = sanitize_text(&new.app_name, 61, false);
+            let title = sanitize_text(&new.title, MAX_TITLE_CHARS + 1, false);
+            let identity_exact = app_id.chars().count() <= 128
+                && app_name.chars().count() <= 60
+                && title.chars().count() <= MAX_TITLE_CHARS;
             let category = canonical_opt_text(new.category.as_deref());
             // `sanitize_actions` only ever scans the first 64
             // candidates, so clone no more than that.
@@ -184,7 +194,8 @@ pub fn post_coalescing(
             // names nothing: never fold into a hand-grown row
             // carrying empty fields (center.post will refuse
             // the post itself with an honest error).
-            let hit = (!app_id.is_empty()
+            let hit = (identity_exact
+                && !app_id.is_empty()
                 && !app_name.is_empty()
                 && !group.is_empty()
                 && !title.is_empty())

@@ -176,12 +176,7 @@ impl Rng {
         })
     }
     fn next_u64(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.0 = x;
-        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        foundation::checksum::xorshift64star_next(&mut self.0)
     }
     fn below(&mut self, n: usize) -> usize {
         foundation::checksum::below_with(n, || self.next_u64())

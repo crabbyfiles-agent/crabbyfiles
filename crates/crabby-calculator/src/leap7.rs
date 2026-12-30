@@ -871,13 +871,8 @@ pub fn mod_pow(base: u64, mut exp: u64, m: u64) -> Option<u64> {
     Some(result as u64)
 }
 
-fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
-    while b != 0 {
-        let r = a % b;
-        a = b;
-        b = r;
-    }
-    a
+fn gcd_u128(a: u128, b: u128) -> u128 {
+    foundation::checksum::gcd_u128(a, b)
 }
 
 fn gcd_i128(a: i128, b: i128) -> i128 {

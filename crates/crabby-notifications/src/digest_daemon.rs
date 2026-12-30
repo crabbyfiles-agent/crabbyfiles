@@ -264,7 +264,7 @@ pub fn acquire_digest_daemon_lock(store: &Path) -> Result<DigestDaemonLock, Stri
         // and create the lock in the target tree.
         persist::check_parent_components(parent)?;
         std::fs::create_dir_all(parent)
-            .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+            .map_err(|e| format!("could not create {}: {e}", persist::path_label(parent)))?;
         persist::check_parent_components(parent)?;
     }
     let lock_path = digest_daemon_lock_path(store);
@@ -272,13 +272,13 @@ pub fn acquire_digest_daemon_lock(store: &Path) -> Result<DigestDaemonLock, Stri
         Ok(meta) if meta.file_type().is_symlink() => {
             return Err(format!(
                 "digest daemon lock {} is a symlink; refusing to follow it",
-                lock_path.display()
+                persist::path_label(&lock_path)
             ));
         }
         Ok(meta) if !meta.is_file() => {
             return Err(format!(
                 "digest daemon lock {} is not a regular file; refusing",
-                lock_path.display()
+                persist::path_label(&lock_path)
             ));
         }
         _ => {}
@@ -298,17 +298,25 @@ pub fn acquire_digest_daemon_lock(store: &Path) -> Result<DigestDaemonLock, Stri
         let flags = 0x0100 | 0x0004;
         opts.custom_flags(flags);
     }
-    let file = opts
-        .open(&lock_path)
-        .map_err(|e| format!("open digest daemon lock {}: {e}", lock_path.display()))?;
+    let file = opts.open(&lock_path).map_err(|e| {
+        format!(
+            "open digest daemon lock {}: {e}",
+            persist::path_label(&lock_path)
+        )
+    })?;
     if !file
         .metadata()
-        .map_err(|e| format!("stat digest daemon lock {}: {e}", lock_path.display()))?
+        .map_err(|e| {
+            format!(
+                "stat digest daemon lock {}: {e}",
+                persist::path_label(&lock_path)
+            )
+        })?
         .is_file()
     {
         return Err(format!(
             "digest daemon lock {} is not a regular file; refusing",
-            lock_path.display()
+            persist::path_label(&lock_path)
         ));
     }
     match file.try_lock() {
@@ -319,9 +327,12 @@ pub fn acquire_digest_daemon_lock(store: &Path) -> Result<DigestDaemonLock, Stri
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
-                let meta = file
-                    .metadata()
-                    .map_err(|e| format!("stat digest daemon lock {}: {e}", lock_path.display()))?;
+                let meta = file.metadata().map_err(|e| {
+                    format!(
+                        "stat digest daemon lock {}: {e}",
+                        persist::path_label(&lock_path)
+                    )
+                })?;
                 let still_ours = std::fs::symlink_metadata(&lock_path)
                     .map(|m| {
                         !m.file_type().is_symlink()
@@ -332,7 +343,7 @@ pub fn acquire_digest_daemon_lock(store: &Path) -> Result<DigestDaemonLock, Stri
                 if !still_ours {
                     return Err(format!(
                         "digest daemon lock {} was replaced; retry",
-                        lock_path.display()
+                        persist::path_label(&lock_path)
                     ));
                 }
             }
@@ -340,9 +351,11 @@ pub fn acquire_digest_daemon_lock(store: &Path) -> Result<DigestDaemonLock, Stri
         }
         Err(std::fs::TryLockError::WouldBlock) => Err(format!(
             "another digest daemon already holds {}; not starting a second one",
-            lock_path.display()
+            persist::path_label(&lock_path)
         )),
-        Err(std::fs::TryLockError::Error(e)) => Err(format!("lock {}: {e}", lock_path.display())),
+        Err(std::fs::TryLockError::Error(e)) => {
+            Err(format!("lock {}: {e}", persist::path_label(&lock_path)))
+        }
     }
 }
 
@@ -480,7 +493,7 @@ pub fn run_digest_daemon(
     let poll = poll_secs.clamp(MIN_DIGEST_POLL_SECS, MAX_DIGEST_POLL_SECS);
     log(&format!(
         "digest daemon started store={} poll_secs={poll} (Ctrl-C stops)",
-        bounded_log_text(&store.display().to_string())
+        bounded_log_text(&persist::path_label(store))
     ));
     let mut state = DigestDaemonState::default();
     loop {

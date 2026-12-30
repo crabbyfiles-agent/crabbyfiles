@@ -723,12 +723,7 @@ impl CacheStorage {
 /// (Not a security hash; byte equality is what matters and a
 /// collision only skips an update, never grants access.)
 pub fn hash_script(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
+    foundation::checksum::fnv1a64(bytes)
 }
 
 /// Script responses must carry a JavaScript content type
@@ -850,10 +845,7 @@ fn lock_sw() -> std::sync::MutexGuard<'static, SwStore> {
 }
 
 fn escape_field(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('\t', "\\t")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
+    foundation::text::escape_field_replace_chain(s)
 }
 
 fn unescape_field(s: &str) -> String {
@@ -876,7 +868,7 @@ fn unescape_field(s: &str) -> String {
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    foundation::text::hex_encode(bytes)
 }
 
 fn hex_decode(text: &str) -> Option<Vec<u8>> {

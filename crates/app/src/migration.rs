@@ -91,24 +91,7 @@ fn sanitize_import_text(s: &str) -> String {
 /// Percent-decode a URI path component (`%20` → space). Invalid
 /// sequences are left literal; result is lossy UTF-8.
 pub(crate) fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && (bytes[i + 1] as char).is_ascii_hexdigit()
-            && (bytes[i + 2] as char).is_ascii_hexdigit()
-        {
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("0");
-            out.push(u8::from_str_radix(hex, 16).unwrap_or(b'%'));
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    foundation::text::percent_decode_lossy(s)
 }
 
 /// `file:///home/x/My%20Docs` → `/home/x/My Docs`. Accepts an empty or

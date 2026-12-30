@@ -280,11 +280,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
 }
 
 fn utf8_args<I: Iterator<Item = std::ffi::OsString>>(args: I) -> Result<Vec<String>, String> {
-    args.map(|a| {
-        a.into_string()
-            .map_err(|_| "argument is not valid UTF-8".to_string())
-    })
-    .collect()
+    foundation::text::utf8_args(args)
 }
 
 /// `--request <file>`: the named file itself, never a

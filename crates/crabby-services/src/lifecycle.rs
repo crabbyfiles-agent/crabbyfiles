@@ -900,14 +900,7 @@ pub fn parse_restart_policy_checked(show_text: &str) -> (RestartPolicy, bool) {
 /// Canonical unsigned spelling: digits only, no sign, no leading
 /// zeros (`+5`/`05` are not spellings systemd prints).
 fn parse_canonical_u64(s: &str) -> Option<u64> {
-    if s.is_empty()
-        || s.len() > 20
-        || !s.bytes().all(|b| b.is_ascii_digit())
-        || (s.len() > 1 && s.starts_with('0'))
-    {
-        return None;
-    }
-    s.parse().ok()
+    foundation::text::canonical_u64_len20_option(s)
 }
 
 #[cfg(test)]

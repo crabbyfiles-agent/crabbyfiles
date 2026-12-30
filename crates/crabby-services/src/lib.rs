@@ -616,14 +616,7 @@ fn parse_startup(word: &str) -> Startup {
 /// zeros (`+5`/`05` are not spellings systemctl/sc.exe/launchctl
 /// print, and accepting them lets garbled evidence read as real).
 pub(crate) fn parse_canonical_u64(s: &str) -> Option<u64> {
-    if s.is_empty()
-        || s.len() > 20
-        || !s.bytes().all(|b| b.is_ascii_digit())
-        || (s.len() > 1 && s.starts_with('0'))
-    {
-        return None;
-    }
-    s.parse().ok()
+    foundation::text::canonical_u64_len20_option(s)
 }
 
 /// Parse `systemctl list-unit-files --type=service --no-legend` output.
@@ -6389,6 +6382,30 @@ mod services4_guard_tests {
         let mut gate = ConfirmationGate::new();
         gate.record_refusal(Action::Stop, "cron.service", "failed password=hunter2");
         assert!(!gate.audit[0].outcome.contains("hunter2"));
+    }
+
+    #[test]
+    fn consumer_alignment_lib_sinks_route_through_pipeline() {
+        // Argv/stderr helper and audit-field cap judge
+        // the named shapes through the same supplement
+        // + shared pipeline as the bundle sink.
+        for text in [
+            "/bin/app --api_key=sekrit --private-key sekrit2 Authorization: Bearer sekrit3 https://user:sekrit4@example.test/x",
+            "failed Authorization: Digest username=\"u\", response=\"hunter2\", nonce=\"abc\"",
+            "failed --header=Authorization:Digest response=hunter2",
+        ] {
+            for out in [
+                redact_exec_capped(text, 512),
+                cap_audit_field(text),
+                describe_action_error(Action::Stop, "cron.service", text),
+            ] {
+                assert!(!out.contains("sekrit"), "{text:?} -> {out:?}");
+                assert!(!out.contains("hunter2"), "{text:?} -> {out:?}");
+            }
+        }
+        // Benign neighbour stands through the lib sinks.
+        assert!(redact_exec_capped("/bin/x monkey=banana", 512).contains("banana"));
+        assert!(cap_audit_field("monkey=banana").contains("banana"));
     }
 
     #[cfg(unix)]

@@ -179,24 +179,33 @@ fn clean_error(e: &dyn std::fmt::Display) -> String {
     // stay useful.
     let raw = e.to_string();
     let mut redacted = String::with_capacity(raw.len().min(4096));
+    // Count digit runs without storing them whole: a
+    // multi-MB digit run in peer/error text must not be
+    // accumulated before redaction (only <4 runs survive,
+    // so keeping the first three digits is enough).
     let mut digits = String::new();
+    let mut digit_run = 0usize;
     for c in raw.chars() {
         if c.is_ascii_digit() {
-            digits.push(c);
+            digit_run += 1;
+            if digits.len() < 3 {
+                digits.push(c);
+            }
             continue;
         }
-        if digits.len() >= 4 {
+        if digit_run >= 4 {
             redacted.push_str("<redacted>");
         } else {
             redacted.push_str(&digits);
         }
         digits.clear();
+        digit_run = 0;
         redacted.push(c);
         if redacted.len() > 8192 {
             break;
         }
     }
-    if digits.len() >= 4 {
+    if digit_run >= 4 {
         redacted.push_str("<redacted>");
     } else {
         redacted.push_str(&digits);
@@ -1622,7 +1631,7 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
     let all_lines: Vec<&str> = lines.collect();
     let mut read_ids: HashSet<u64> = HashSet::new();
     for line in &all_lines {
-        let f: Vec<&str> = line.split('\t').collect();
+        let f: Vec<&str> = line.split('\t').take(12).collect();
         if f.len() == 11 && f[3] == "1" {
             // Leading zeros alias the same id for a read
             // claim ("007" read suppresses unread 7): the
@@ -1650,7 +1659,7 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
         // malformed twin still marks it sensitive. (The
         // whole content is byte-bounded above, and the
         // pre-scan already split every line.)
-        let f: Vec<&str> = line.split('\t').collect();
+        let f: Vec<&str> = line.split('\t').take(12).collect();
         // A read row claims its id before any other
         // validation (length, urgency, timestamp): a
         // malformed read twin must not resurrect the unread
@@ -5379,6 +5388,9 @@ mod lock_depth2_tests {
         assert!(!cleaned.contains("12345"), "partial code leaked: {cleaned}");
         // Short digit runs (os error numbers) stay readable.
         assert!(clean_error(&"failed (os error 13)").contains("13"));
+        // Huge digit run is counted, not stored whole.
+        let huge = clean_error(&"9".repeat(1_000_000));
+        assert!(!huge.contains("9999"), "{huge}");
     }
 
     #[cfg(unix)]

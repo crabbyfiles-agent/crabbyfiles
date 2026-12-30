@@ -165,11 +165,7 @@ fn sanitize_key(key: &str) -> String {
     // collided distinct profiles (`a/b` vs `a-b`, and anything
     // sharing a 64-char prefix), coalescing separate installs
     // into one instance and forwarding launches to the wrong one.
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in key.bytes() {
-        hash ^= byte as u64;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
+    let hash = foundation::checksum::fnv1a64(key.as_bytes());
     let mut out: String = key
         .chars()
         .map(|c| {

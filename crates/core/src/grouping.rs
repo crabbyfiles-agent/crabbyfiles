@@ -38,23 +38,8 @@ pub fn weekday_mon0(day: i64) -> i64 {
     (day + 3).rem_euclid(7)
 }
 
-fn is_leap(y: i64) -> bool {
-    foundation::time::is_leap_year(y)
-}
-
 fn days_in_month(y: i64, m: u32) -> u32 {
-    match m {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if is_leap(y) {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 0,
-    }
+    foundation::time::days_in_month(y, m)
 }
 
 /// Parse a strict `YYYY-MM-DD` date to a day number, rejecting
