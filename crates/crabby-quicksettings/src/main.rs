@@ -2741,11 +2741,7 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
 /// Collect argv as UTF-8 strings; non-UTF8 is a usage error,
 /// never the `std::env::args()` panic.
 fn utf8_args<I: Iterator<Item = std::ffi::OsString>>(args: I) -> Result<Vec<String>, String> {
-    args.map(|a| {
-        a.into_string()
-            .map_err(|_| "argument is not valid UTF-8".to_string())
-    })
-    .collect()
+    foundation::text::utf8_args(args)
 }
 
 const HELP: &str = "\
