@@ -34,6 +34,15 @@ pub fn escape_field_replace_chain(s: &str) -> String {
         .replace('\r', "\\r")
 }
 
+/// Length of `s` after [`escape_field`]: every backslash, tab,
+/// newline, and carriage return byte grows by one.
+pub fn escaped_field_len(s: &str) -> usize {
+    s.len()
+        + s.bytes()
+            .filter(|b| matches!(b, b'\\' | b'\t' | b'\n' | b'\r'))
+            .count()
+}
+
 /// Inverse of [`escape_field`]. Unknown escapes are refused
 /// with a `bad escape` error rather than silently kept, so a
 /// corrupted or hand-edited store fails closed.
@@ -1202,18 +1211,19 @@ mod tests {
         canonical_u64_len20_option, canonical_u64_option, canonical_usize_option, clamp_boundary,
         clean_id, clean_label, clean_line, escape_colon_equals_field, escape_field,
         escape_field_replace_chain, escape_percent_field, escape_pipe_comma_field,
-        escape_pipe_field, find_bytes, finite, finite_clamp, finite_in, finite_or_none, fold_line,
-        hex_encode, hex_val, html_escape, html_escape_into, is_format_char, is_sha256_hex,
-        is_word_char, json_escape, json_number, json_quote, json_string, last_line_or_no_output,
-        money, nonnegative, on_off, one_of_field, pad_align, param_or, parse_bool,
-        parse_bool_loose, parse_canonical_u64_field, parse_trimmed_canonical_i64_field,
-        parse_trimmed_canonical_u64_field, parse_u64_field, percent_decode_lossy,
-        percent_decode_plus_lossy, percent_decode_plus_signed_lossy, percent_decode_signed_lossy,
-        percent_encode_attr, plain_uint, positive, reject_duplicate, skip_ws, truncate_bytes,
-        truncate_bytes_string, unescape_field, unhex, url_encode, utf8_args, utf8_len,
-        valid_object_path, valid_record_text, valid_record_text_short, valid_store_text,
-        valid_store_text_short, wide, write_json_string, write_json_string_with_bf,
-        write_offset_error, xml_escape, xml_escape_with_apos, yes_no_field,
+        escape_pipe_field, escaped_field_len, find_bytes, finite, finite_clamp, finite_in,
+        finite_or_none, fold_line, hex_encode, hex_val, html_escape, html_escape_into,
+        is_format_char, is_sha256_hex, is_word_char, json_escape, json_number, json_quote,
+        json_string, last_line_or_no_output, money, nonnegative, on_off, one_of_field, pad_align,
+        param_or, parse_bool, parse_bool_loose, parse_canonical_u64_field,
+        parse_trimmed_canonical_i64_field, parse_trimmed_canonical_u64_field, parse_u64_field,
+        percent_decode_lossy, percent_decode_plus_lossy, percent_decode_plus_signed_lossy,
+        percent_decode_signed_lossy, percent_encode_attr, plain_uint, positive, reject_duplicate,
+        skip_ws, truncate_bytes, truncate_bytes_string, unescape_field, unhex, url_encode,
+        utf8_args, utf8_len, valid_object_path, valid_record_text, valid_record_text_short,
+        valid_store_text, valid_store_text_short, wide, write_json_string,
+        write_json_string_with_bf, write_offset_error, xml_escape, xml_escape_with_apos,
+        yes_no_field,
     };
 
     #[test]
@@ -1234,6 +1244,9 @@ mod tests {
             );
         }
         assert_eq!(escape_field_replace_chain("a\tb\nc"), "a\\tb\\nc");
+        for raw in ["plain", "a\tb", "a\nb", "a\rb", "a\\b", "\\t\\n", ""] {
+            assert_eq!(escaped_field_len(raw), escape_field(raw).len());
+        }
     }
 
     #[test]
