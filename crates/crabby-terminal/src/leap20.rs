@@ -178,18 +178,7 @@ pub(crate) fn crc16_ccitt(data: &[u8], mut crc: u16) -> u16 {
 
 /// CRC-32 (IEEE 802.3, reflected poly 0xEDB88320, init/xorout
 pub(crate) fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc: u32 = 0xffff_ffff;
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xedb8_8320
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    crc ^ 0xffff_ffff
+    foundation::checksum::crc32(data)
 }
 
 /// Validate a peer-supplied file name for *display/offer*
