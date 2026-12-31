@@ -283,6 +283,16 @@ fn erf(x: f64) -> f64 {
 }
 
 fn erfc(x: f64) -> f64 {
+    // Saturation: beyond |x| = 40 the true value is 0 or 2
+    // to f64 precision, and x*x would overflow to inf for
+    // huge |x|, sending gamma_q into a NaN-producing
+    // iteration cap instead of the exact limit.
+    if x >= 40.0 {
+        return 0.0;
+    }
+    if x <= -40.0 {
+        return 2.0;
+    }
     if x < 0.0 {
         2.0 - gamma_q(0.5, x * x)
     } else {
@@ -295,6 +305,15 @@ fn norm_pdf(z: f64) -> f64 {
 }
 
 fn norm_cdf(z: f64) -> f64 {
+    // Beyond |z| = 40 the CDF is exactly 0/1 in f64;
+    // guarding here also keeps huge |z| (GAUSS(1e308))
+    // out of the erfc/gamma_q overflow path.
+    if z >= 40.0 {
+        return 1.0;
+    }
+    if z <= -40.0 {
+        return 0.0;
+    }
     0.5 * erfc(-z / std::f64::consts::SQRT_2)
 }
 

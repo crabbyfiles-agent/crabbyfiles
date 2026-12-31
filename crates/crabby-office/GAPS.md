@@ -1430,7 +1430,8 @@ function-picker entry; no real Windows/macOS proof.
   rank (INC over n-1, EXC over n+1), truncates to the
   significance digits (default 3), x outside the data is
   `#N/A`, significance < 1 is `#NUM!`; `FREQUENCY` spills
-  bins+1 count rows, non-numeric data/bin entries ignored,
+  bins+1 count rows, non-numeric data/bin entries ignored
+  but error cells propagate (first error, data first),
   bins in given order (out-of-order bin counts zero, never
   double-counts), no numeric bins `#VALUE!`. GAMMA/GAUSS/
   PHI/SKEW.P/PERCENTRANK.INC/.EXC are 2013 names carrying

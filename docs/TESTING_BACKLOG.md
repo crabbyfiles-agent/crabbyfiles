@@ -4,6 +4,32 @@ Testing is deferred behind implementation, so it must be recorded
 or it will be forgotten. This file is that record: per app, the
 testing still owed before the app can be called done.
 
+## Office GAMMA/GAUSS/PHI/SKEW.P/PERCENTRANK/FREQUENCY/LOGINV proof owed (2026-12-31, owner: chief, #3066)
+
+Offline unit tests pin the evaluated semantics (including
+the review fix-forward: xlsx `_xlfn.` import stripping for
+GAMMA/GAUSS/PHI/SKEW.P/PERCENTRANK.INC/PERCENTRANK.EXC,
+elementwise broadcast of GAMMA/GAUSS/PHI/LOGINV, FREQUENCY
+given-order counts with error-cell propagation,
+PERCENTRANK truncation/interpolation at extremes, SKEW.P
+scale invariance, GAUSS saturation at huge |z|). Still
+owed, owner chief:
+
+- [ ] Excel and LibreOffice recalculation of edge
+      semantics: PERCENTRANK duplicate-rank and
+      single-element INC/EXC results, significance
+      capping, FREQUENCY with empty/text bins and error
+      cells in data/bins, SKEW.P/GAMMA/GAUSS/PHI/LOGINV
+      boundary refusals.
+- [ ] ODS `COM.MICROSOFT.*` import stripping for these
+      names (GAMMA/GAUSS/PHI/SKEW.P/PERCENTRANK.INC/
+      PERCENTRANK.EXC), which LibreOffice may write;
+      currently only the xlsx `_xlfn.` spelling strips
+      back to a live formula.
+- [ ] GUI function-picker entries for the seven names.
+- [ ] Real Windows and macOS proof of the functions in
+      the shipped Office app.
+
 ## Proof owed for work merged 2026-12-27 to 2026-12-29
 
 Audit on 2026-12-29 against `main` through PR #2601: hundreds of
