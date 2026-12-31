@@ -110,7 +110,13 @@ and does not imply that every planned asset shipped.
       diff reviewed; widgets diagnostics 21 -> 9
       unique, quicksettings 22 -> 16 unique,
       remaining manual/API lints counted. Other
-      crates still owed.)
+      crates still owed.
+      2026-12-31 crabby-auth + crabby-notes crates
+      (audit-order next, main `25aa1d845`):
+      machine-applicable fixes only, diff reviewed;
+      auth diagnostics 24 -> 13 unique, notes
+      26 -> 11 unique, remaining manual/API lints
+      counted. Other crates still owed.)
 - [x] Parser fuzz suite passes (`crates/core/tests/fuzz_parsers.rs`).
       (2026-12-31, main `ac99c19f1`: 9/9 passed offline —
       archive/preview/config/sidecar parsers plus WAV and

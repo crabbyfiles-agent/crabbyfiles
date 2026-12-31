@@ -1035,7 +1035,7 @@ impl AgentApi {
                 before.display_title(),
                 before.word_count(),
                 title.unwrap_or_else(|| before.display_title()),
-                body.map(|b| crate::markdown::word_count(b))
+                body.map(crate::markdown::word_count)
                     .unwrap_or_else(|| before.word_count())
             ),
             true,
