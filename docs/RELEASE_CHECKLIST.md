@@ -587,6 +587,20 @@ and does not imply that every planned asset shipped.
       restart persistence check on Linux and on Windows is
       still owed (macOS not tested on a real Mac), so this
       box stays unchecked.)
+      (2026-12-31 Linux real-process partial, main
+      `33fb542a2`, offline release binary under Xvfb
+      1280x800, fresh HOME, index/nearby disabled, ffmpeg
+      x11grab screenshot mean luminance: default-theme run
+      alive at 4s, RSS 28,568 kB, luminance 166.82, and no
+      settings.toml is written on a default first run;
+      after setting `[appearance] theme = "dark"` in
+      `~/.config/crabbyfiles/settings.toml`, relaunch
+      luminance 17.59 (RSS 28,684 kB) and a second restart
+      again 17.59 (RSS 29,048 kB), with the dark value
+      preserved unoverwritten in settings.toml after both
+      restarts. Linux restart persistence is now measured
+      on the real binary; Windows restart and a real Mac
+      are still owed, so this box stays unchecked.)
 - [x] License: MIT, `LICENSE` at repo root; include it in installers/zips.
 
 ## Updates & signing
