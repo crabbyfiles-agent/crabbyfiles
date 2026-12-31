@@ -378,6 +378,15 @@ and does not imply that every planned asset shipped.
       startup activity over the 300 ms budget, named.
       Real-display settle/scroll fps still owed, so this
       box stays unchecked.)
+      (2026-12-31 cold-settle fix, Xvfb, same method:
+      overage root-caused to index-root watching forcing
+      a redraw for index-only plans from the app's own
+      HOME writes; index-only plans no longer redraw,
+      index work unchanged. Default fresh HOME settle
+      x10 median 151 ms (8/10 at 151 ms, 303/506 ms load
+      outliers) — pass ≤300 ms headless, details in
+      `docs/PERFORMANCE.md`. Real-display settle/scroll
+      fps still owed, so this box stays unchecked.)
 
 ## Linux
 - [x] `cargo build --release` on a clean checkout.
