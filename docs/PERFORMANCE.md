@@ -11,6 +11,29 @@ well inside the audit's +0.5–1.5 MiB estimate for the TLS+crypto
 batch, before TLS itself migrates. Idle RAM not re-measured for
 this slice.
 
+## Idle RSS 2026-12-31: font mmap (52.5 -> 34.7 MiB)
+
+Re-measured small-folder idle RSS was 53,768 kB, over the
+≤30 MiB budget. Allocation attribution (malloc interposer +
+symbol build): heap 37.2 MB of the total, and the single
+largest retained allocation was 19,484,784 B — exactly
+`/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc`,
+read whole by fallback font loading on first UI text and
+retained in `Font.data`. Next: three 1180x760x4 framebuffers
+(app, previous-frame damage diff, X11 present buffer,
+3.42 MiB each), ~1.7 MiB parsed CFF + ~1.2 MiB coverage
+ranges for script faces, ~8 MiB touched binary text/rodata.
+Allocator trim/arena caps recovered only ~4.5 MiB: retained,
+not fragmentation.
+
+Fix: font files are memory-mapped read-only on Unix
+(`FontData` in `crates/text`, same size caps; heap-read
+fallback on Windows/non-Unix and on any mapping failure).
+After: 35,420/35,616/35,676 kB over three runs (~34.7 MiB),
+heap 11.0 MB, CJK collection resident 1,228 kB file-backed.
+Still over target; the next levers are the triple
+framebuffer and binary size, not fonts.
+
 ## How to measure
 
 `CRABBY_PERF_LOG=1` prints one line on exit:

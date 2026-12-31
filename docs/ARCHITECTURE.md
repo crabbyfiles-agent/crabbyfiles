@@ -142,7 +142,7 @@ acceleration, never a requirement.
 
 | Budget | Target | Measured (Linux VM/Xvfb, 2026-12-31) |
 |---|---|---|
-| Idle memory | ≤ 30 MiB | 53.5 MiB RSS small folder (over target); 79.6 MiB with 100k folder open, stable by 2 s |
+| Idle memory | ≤ 30 MiB | ~34.7 MiB RSS small folder after font mmap (was ~52.5 MiB; still over target); 79.6 MiB with 100k folder open pre-mmap, stable by 2 s |
 | Cold start | ≤ 300 ms | `--version` process proxy 7-9 ms; window settle not re-measured headless (2026-12-13: window ~6 ms, settle ~27 ms) |
 | Binary size | single file, small | 11.8 MiB release explorer binary (12,342,232 B); Linux zip 5.3 MiB |
 | 100k-file folder | no freeze, 60 fps scroll target | virtualized lists; RSS stable by 2 s under Xvfb CPU presentation; scroll fps not re-measured headless (owed) |
@@ -155,6 +155,15 @@ CPU presentation after Vulkan unavailable) supersedes the
 suite/shell crates landed; each suite app is its own binary on
 the shared engine): idle RSS and binary size are now over the
 stated targets and recorded as measured, not rounded down.
+Idle-RSS follow-up (2026-12-31, main `db56e7f94` base): the
+largest retained block was the whole 19,484,784 B
+NotoSansCJK-Regular.ttc heap copy loaded for fallback text;
+font files are now memory-mapped read-only on Unix (heap-read
+fallback elsewhere), cutting small-folder idle RSS from
+53,768 kB to ~35,600 kB (heap 37.2 MB -> 11.0 MB, CJK
+resident ~1.2 MB file-backed). Still over the ≤30 MiB target;
+remaining mass is three 1180x760 framebuffers (app + damage
+previous + X11 present, ~10.3 MiB) and touched binary pages.
 Details: `docs/PERFORMANCE.md`.
 
 ## Current status (honest)
