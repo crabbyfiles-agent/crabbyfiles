@@ -4191,7 +4191,8 @@ mod sidebar_token_tests {
             }
             .metrics()
         };
-        for nominal in [264.0] {
+        {
+            let nominal = 264.0;
             assert_eq!(
                 crabby_suite_ui::sidebar_token_with(at(100), nominal),
                 nominal
