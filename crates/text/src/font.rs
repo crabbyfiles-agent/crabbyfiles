@@ -359,7 +359,7 @@ fn collection_offsets(bytes: &[u8]) -> Result<Option<Vec<usize>>> {
     for i in 0..num_fonts {
         let offset = r.u32(12 + i * 4)? as usize;
         // Each offset must leave room for an sfnt offset table.
-        if offset.checked_add(12).map_or(true, |end| end > bytes.len()) {
+        if offset.checked_add(12).is_none_or(|end| end > bytes.len()) {
             return Err(FontError::Malformed("ttcf face offset past end of file"));
         }
         offsets.push(offset);
@@ -475,7 +475,7 @@ impl Font {
             let length = r.u32(rec + 12)? as usize;
             if offset
                 .checked_add(length)
-                .map_or(true, |end| end > data.len())
+                .is_none_or(|end| end > data.len())
             {
                 return Err(FontError::Malformed("table extends past end of file"));
             }
@@ -726,7 +726,9 @@ impl Font {
                         continue;
                     }
                     let units: Vec<u16> = bytes
-                        .chunks_exact(2)
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
                         .map(|c| u16::from_be_bytes([c[0], c[1]]))
                         .collect();
                     let Ok(text) = String::from_utf16(&units) else {
@@ -754,7 +756,7 @@ impl Font {
             {
                 continue;
             }
-            if best.as_ref().map_or(true, |(s, _)| score > *s) {
+            if best.as_ref().is_none_or(|(s, _)| score > *s) {
                 best = Some((score, text));
             }
         }
@@ -795,10 +797,10 @@ impl Font {
         let sel_bold = self
             .table_data(b"OS/2")
             .and_then(|os2| Reader::new(os2).u16(62).ok())
-            .map_or(false, |sel| sel & 0x20 != 0);
+            .is_some_and(|sel| sel & 0x20 != 0);
         sel_bold
-            || self.weight_class().map_or(false, |w| w >= 700)
-            || self.subfamily_name().map_or(false, |n| {
+            || self.weight_class().is_some_and(|w| w >= 700)
+            || self.subfamily_name().is_some_and(|n| {
                 n.to_lowercase()
                     .split(|c: char| !c.is_alphanumeric())
                     .any(|t| t == "bold")
@@ -808,9 +810,9 @@ impl Font {
         let sel_italic = self
             .table_data(b"OS/2")
             .and_then(|os2| Reader::new(os2).u16(62).ok())
-            .map_or(false, |sel| sel & 0x01 != 0);
+            .is_some_and(|sel| sel & 0x01 != 0);
         sel_italic
-            || self.subfamily_name().map_or(false, |n| {
+            || self.subfamily_name().is_some_and(|n| {
                 let n = n.to_lowercase();
                 n.contains("italic") || n.contains("oblique")
             })
@@ -819,7 +821,7 @@ impl Font {
     pub fn is_monospace(&self) -> bool {
         self.table_data(b"post")
             .and_then(|post| Reader::new(post).u32(12).ok())
-            .map_or(false, |v| v != 0)
+            .is_some_and(|v| v != 0)
     }
     /// Line height (ascender - descender + line gap), font units.
     pub fn line_height(&self) -> i32 {
@@ -1192,7 +1194,7 @@ fn choose_cmap(r: &Reader, cmap: usize, cmap_len: usize) -> Result<(usize, u16)>
         if format == 12 {
             score += 10;
         }
-        if best.map_or(true, |(s, _, _)| score > s) {
+        if best.is_none_or(|(s, _, _)| score > s) {
             best = Some((score, offset, format));
         }
     }
@@ -1570,9 +1572,7 @@ pub(crate) mod ttc_tests {
         let bytes = include_bytes!("../assets/crabby-fallback-sans.ttf").to_vec();
         let base = Font::load(bytes.clone()).unwrap();
         assert!(base.family_name().is_some());
-        assert!(base
-            .weight_class()
-            .map_or(true, |w| (1..=1000).contains(&w)));
+        assert!(base.weight_class().is_none_or(|w| (1..=1000).contains(&w)));
         let _ = (
             base.is_bold(),
             base.is_italic(),

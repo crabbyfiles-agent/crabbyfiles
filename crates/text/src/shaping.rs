@@ -162,7 +162,7 @@ fn parse_gsub_ligatures(font: &Font) -> HashMap<Vec<GlyphId>, GlyphId> {
                     else {
                         continue;
                     };
-                    if comp_count < 2 || comp_count > 32 || map.len() >= MAX_LIGATURES {
+                    if !(2..=32).contains(&comp_count) || map.len() >= MAX_LIGATURES {
                         continue;
                     }
                     let mut seq = vec![first];
@@ -335,7 +335,7 @@ fn parse_gpos_kerning(font: &Font, map: &mut HashMap<(GlyphId, GlyphId), i16>) {
                     };
                     if (c1_count as usize)
                         .checked_mul(c2_count as usize)
-                        .map_or(true, |n| n > 4_194_304)
+                        .is_none_or(|n| n > 4_194_304)
                     {
                         continue;
                     }

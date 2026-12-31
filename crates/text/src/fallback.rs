@@ -258,15 +258,11 @@ impl FontDatabase {
                 let path = entry.path();
                 if path.is_dir() {
                     stack.push((path, depth + 1));
-                } else if path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map_or(false, |e| {
-                        ["ttf", "otf", "ttc", "otc"]
-                            .iter()
-                            .any(|ext| e.eq_ignore_ascii_case(ext))
-                    })
-                {
+                } else if path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                    ["ttf", "otf", "ttc", "otc"]
+                        .iter()
+                        .any(|ext| e.eq_ignore_ascii_case(ext))
+                }) {
                     seen_files += 1;
                     added += self.add_file(&path);
                 }
@@ -316,7 +312,7 @@ impl FontDatabase {
                 .faces
                 .get_mut(idx)
                 .and_then(|f| f.load())
-                .map_or(false, |(font, _)| font.has_glyph(ch));
+                .is_some_and(|(font, _)| font.has_glyph(ch));
             if has {
                 result = Some(idx);
                 break;
@@ -410,7 +406,7 @@ impl FontDatabase {
                     self.faces
                         .get_mut(idx)
                         .and_then(|f| f.load())
-                        .map_or(false, |(font, _)| {
+                        .is_some_and(|(font, _)| {
                             chars
                                 .iter()
                                 .all(|&c| matches!(c, '\u{200D}' | '\u{FE0F}') || font.has_glyph(c))
@@ -629,7 +625,7 @@ pub fn fontconfig_dirs_from_conf(
                 break;
             };
             let after_name = &search[close + 5..];
-            let after_ws = after_name.trim_start_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
+            let after_ws = after_name.trim_start_matches([' ', '\t', '\r', '\n']);
             if after_ws.starts_with('>') {
                 content = Some(&rest[..rest.len() - search.len() + close]);
                 rest = &after_ws[1..];
@@ -1211,14 +1207,11 @@ impl FontDatabase {
                 } else if file_type.is_file() {
                     seen += 1;
                     let name = normalized_stem(&path);
-                    let ext_ok = path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .map_or(false, |e| {
-                            ["ttf", "otf", "ttc", "otc"]
-                                .iter()
-                                .any(|x| e.eq_ignore_ascii_case(x))
-                        });
+                    let ext_ok = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                        ["ttf", "otf", "ttc", "otc"]
+                            .iter()
+                            .any(|x| e.eq_ignore_ascii_case(x))
+                    });
                     // Regular faces only: weights/italics add
                     // nothing for coverage.
                     let style_ok = !["italic", "oblique", "bold", "thin", "light", "condensed"]
@@ -1402,7 +1395,7 @@ mod tests {
         let Some((root, _)) = arch_fixture() else {
             return;
         };
-        let font = discover_font_in_dirs(&[root.clone()], FontKind::Ui)
+        let font = discover_font_in_dirs(std::slice::from_ref(&root), FontKind::Ui)
             .expect("Arch-layout font discovered");
         assert!(font_covers_ascii(&font));
         // Only an .otf family present (typical minimal Arch GNOME).
