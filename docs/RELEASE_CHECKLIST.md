@@ -638,6 +638,23 @@ and does not imply that every planned asset shipped.
       so a different user/machine would differ until path
       remapping is configured. This box stays unchecked until
       sums are generated from actual published assets.)
+      (2026-12-31 follow-up, main `3649c1153`: `trim-paths` is
+      still unstable on cargo 1.100.1, so `Cargo.toml` is
+      untouched; measured `RUSTFLAGS` remap instead — offline
+      release build of `crabbyfiles` twice from clean target
+      dirs, once from the worktree with the real `CARGO_HOME`
+      and once from a `git archive` copy with a copied
+      `CARGO_HOME` at a different path, both remapping builder
+      home/source prefixes to canonical `/build-home` and
+      `/build-src`. Byte-identical (`cmp` clean, 12,343,584
+      bytes, SHA-256
+      `a7d688ecf0d1166285f043a6f7c1f7d79c67a285de4bc809eb02a3b414add7c4`);
+      embedded builder-home paths 14 before, 0 after (14
+      canonical `/build-home` panic locations). Cross-user
+      reproducibility therefore holds when release builds set
+      the remap flags; wiring them into every release build
+      entry point and sums from published assets remain owed,
+      box stays unchecked.)
 - [ ] Signing status stated: unsigned until Authenticode/Developer ID
       certs exist; never imply signed when not.
 - [ ] winget (first submission still pending): only after the
