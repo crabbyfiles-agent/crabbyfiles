@@ -4688,7 +4688,7 @@ pub fn validate_power_argv(argv: &[String]) -> Result<(), String> {
     } else {
         Err(format!(
             "argv {:?} is not an allowlisted power command",
-            crate::core::bounded_echo(argv.join(" "))
+            crate::core::bounded_echo_join(argv, " ")
         ))
     }
 }

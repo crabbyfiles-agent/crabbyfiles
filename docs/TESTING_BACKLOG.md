@@ -581,9 +581,11 @@ is not lost while they wait.
   across 15 test binaries (2026-12-17 chief recount).
 - [ ] Viewer Leap-2 review fixes (Tejaswi lane, per Remy
   review on PR #281): XMP panic, ICO, and CRLF handling.
-- [ ] crabby-shell: full `cargo test -p crabby-shell` suite
-  at end gate (settings_registry/settings subsets only so
-  far).
+- [x] crabby-shell: full `cargo test -p crabby-shell` suite
+  at end gate. Evidence: full offline run on the
+  shell hostile-echo branch (2026-12-31): lib 2183 passed /
+  0 failed / 2 ignored, bins 55 passed / 0 failed, doc-tests
+  0. Owner: chief lane (shell).
 - [x] crabby-shell: `settings_registry::core_value` overlay
   for conditionally-writable ext rows (2026-12-18, glint):
   GUI, agent facade (`ext_descriptor`/`ext_row` via

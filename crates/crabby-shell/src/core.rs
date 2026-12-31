@@ -48,6 +48,43 @@ pub fn bounded_echo(s: impl AsRef<str>) -> String {
     out
 }
 
+/// Bounded join for refusal rows: exactly
+/// `bounded_echo(items.join(separator))`, but the joined string
+/// is never materialised. Iteration stops as soon as a 129th
+/// char proves truncation, so a hostile member list (20,000 ids,
+/// a 100k-char argv element) costs constant work and memory
+/// instead of building megabytes only to cap them at 128 chars.
+/// Callers keep `{:?}` formatting on the result so control
+/// characters stay escaped.
+pub fn bounded_echo_join<'a>(
+    items: impl IntoIterator<Item = &'a String>,
+    separator: &str,
+) -> String {
+    const MAX_ECHO_CHARS: usize = 128;
+    let mut out = String::new();
+    let mut chars = 0usize;
+    let mut first = true;
+    for item in items {
+        let pieces: [&str; 2] = if first {
+            first = false;
+            ["", item.as_str()]
+        } else {
+            [separator, item.as_str()]
+        };
+        for piece in pieces {
+            for c in piece.chars() {
+                if chars == MAX_ECHO_CHARS {
+                    out.push('…');
+                    return out;
+                }
+                out.push(c);
+                chars += 1;
+            }
+        }
+    }
+    out
+}
+
 // ---------- panels / flyouts ----------
 
 /// A shell surface that can be open over the desktop.
@@ -4749,5 +4786,38 @@ mod lane3_1511_tests {
         // Debug formatting at call sites still escapes controls.
         let ctrl = format!("{:?}", bounded_echo("a\nb\u{1b}[31m"));
         assert!(!ctrl.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn bounded_echo_join_matches_bounded_join_without_materialising() {
+        let v = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Benign inputs stand exactly as the plain join did.
+        assert_eq!(bounded_echo_join(&v(&[]), ", "), "");
+        assert_eq!(bounded_echo_join(&v(&["a"]), ", "), "a");
+        assert_eq!(bounded_echo_join(&v(&["a", "b", "c"]), ", "), "a, b, c");
+        assert_eq!(bounded_echo_join(&v(&["", ""]), " "), " ");
+        // Equivalence with bounded_echo(join) across the cap,
+        // including separators and empty members straddling it.
+        for items in [
+            v(&["x".repeat(200).as_str()]),
+            v(&["a".repeat(127).as_str(), "b"]),
+            v(&["a".repeat(126).as_str(), "b"]),
+            v(&["a".repeat(128).as_str(), ""]),
+            v(&["a".repeat(128).as_str()]),
+            v(&["é".repeat(100).as_str(), "é".repeat(100).as_str()]),
+        ] {
+            assert_eq!(
+                bounded_echo_join(&items, ", "),
+                bounded_echo(items.join(", ")),
+                "{items:?}"
+            );
+        }
+        // Hostile member count: output stays capped with marker.
+        let many = v(&vec!["member"; 20_000]);
+        let out = bounded_echo_join(&many, ", ");
+        assert_eq!(out.chars().count(), 129);
+        assert!(out.ends_with('…'));
+        let huge = vec!["x".repeat(100_000)];
+        assert_eq!(bounded_echo_join(&huge, " ").chars().count(), 129);
     }
 }

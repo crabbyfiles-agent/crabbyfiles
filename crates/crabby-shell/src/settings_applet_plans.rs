@@ -228,7 +228,7 @@ impl std::fmt::Display for PoolWarning {
                 write!(
                     f,
                     "media kind unknown for: {:?}",
-                    crate::core::bounded_echo(member_ids.join(", "))
+                    crate::core::bounded_echo_join(member_ids, ", ")
                 )
             }
             PoolWarning::UnevenMemberSizes {
@@ -246,7 +246,7 @@ impl std::fmt::Display for PoolWarning {
             PoolWarning::DataErasureAcknowledged { member_ids } => write!(
                 f,
                 "existing data will be erased on: {:?}",
-                crate::core::bounded_echo(member_ids.join(", "))
+                crate::core::bounded_echo_join(member_ids, ", ")
             ),
         }
     }
@@ -341,7 +341,7 @@ impl std::fmt::Display for PoolRefusal {
                 f,
                 "members hold data that pooling would erase ({:?}); \
                  explicit acknowledgement required",
-                crate::core::bounded_echo(member_ids.join(", "))
+                crate::core::bounded_echo_join(member_ids, ", ")
             ),
             PoolRefusal::CapacityOverflow => {
                 write!(f, "member sizes overflow capacity arithmetic")

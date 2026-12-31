@@ -5581,7 +5581,7 @@ impl AgentApi {
         self.gate("hostexec_assess", confirmed, now)?;
         let rows = crate::host_exec::agent_assess(op)?;
         self.log(now, "hostexec_assess", format!(
-                "assessed {op} plan only",
+                "assessed {op:?} plan only",
                 op = crate::core::bounded_echo(&op)
             ), true, "execution is host-confirmed CLI/panel only; no probe, repair, reset, apply, wipe or grant ran");
         Ok(rows)
@@ -5623,7 +5623,7 @@ impl AgentApi {
                 "hostlegs2 assess refused: {op:?} is not an assess op (session-plan|cups-plan|indexer-plan|ime-plan|compositor-plan|kiosk-plan|sandbox-plan); execution verbs do not exist for agents", op = crate::core::bounded_echo(op))
         })??;
         self.log(now, "hostlegs2_assess", format!(
-                "assessed {op} plan only",
+                "assessed {op:?} plan only",
                 op = crate::core::bounded_echo(&op)
             ), true, "execution is host-confirmed CLI/panel only; no probe, power action, print, index build, composition, compositor control, kiosk lockdown or third-party code ran");
         Ok(rows)
@@ -5665,7 +5665,7 @@ impl AgentApi {
                 "hostlegs3 assess refused: {op:?} is not an assess op (indexer-deep-plan|dbus-plan|ipp-plan|ext-runtime-plan|compositor-deep-plan|session-deep-plan|a11y-deep-plan); execution verbs do not exist for agents", op = crate::core::bounded_echo(op))
         })??;
         self.log(now, "hostlegs3_assess", format!(
-                "assessed {op} plan only",
+                "assessed {op:?} plan only",
                 op = crate::core::bounded_echo(&op)
             ), true, "execution is host-confirmed CLI/panel only; no index build/query, bus call, print, extension run, compositor control, session lock or input injection ran");
         Ok(rows)
@@ -5707,7 +5707,7 @@ impl AgentApi {
                 "hostlegs4 assess refused: {op:?} is not an assess op (indexer-watch-plan|dbus-props-plan|wayland-proto-plan|wasm-deep-plan|ipp-hardened-plan|session-inhibit-plan|a11y-tree-plan); execution verbs do not exist for agents", op = crate::core::bounded_echo(op))
         })??;
         self.log(now, "hostlegs4_assess", format!(
-                "assessed {op} plan only",
+                "assessed {op:?} plan only",
                 op = crate::core::bounded_echo(&op)
             ), true, "execution is host-confirmed CLI/panel only; no index watch/query, bus call, compositor bind, extension run, print, inhibitor lock, session switch or input injection ran");
         Ok(rows)
@@ -5750,7 +5750,7 @@ impl AgentApi {
                 "hostlegs5 assess refused: {op:?} is not an assess op (indexer-inotify-plan|dbus-signals-plan|wayland-xdg-plan|wasm-interp-plan|ipp-localhost-plan|session-lockseat-plan|a11y-events-plan|kiosk-gate-plan); execution verbs do not exist for agents", op = crate::core::bounded_echo(op))
         })??;
         self.log(now, "hostlegs5_assess", format!(
-                "assessed {op} plan only",
+                "assessed {op:?} plan only",
                 op = crate::core::bounded_echo(&op)
             ), true, "execution is host-confirmed CLI/panel only; no index watch/query, signal subscription, compositor ack, clipboard read, extension execution, print, inhibitor lock, session lock/unlock, accessibility action, kiosk launch or input injection ran");
         Ok(rows)
@@ -5793,7 +5793,7 @@ impl AgentApi {
                 "hostlegs6 assess refused: {op:?} is not an assess op (indexer-recursive-plan|dbus-live-plan|wayland-live-plan|wasm-control-plan|ipp-attrs-plan|session-logind-plan|a11y-registry-plan|kiosk-ime-plan); execution verbs do not exist for agents", op = crate::core::bounded_echo(op))
         })??;
         self.log(now, "hostlegs6_assess", format!(
-                "assessed {op} plan only",
+                "assessed {op:?} plan only",
                 op = crate::core::bounded_echo(&op)
             ), true, "execution is host-confirmed CLI/panel only; no index watch/query, bus connection, compositor binding, extension execution, print/hold/release, inhibitor lock, user switch, session lock/unlock, accessibility action, kiosk launch or input injection ran");
         Ok(rows)
@@ -5836,7 +5836,7 @@ impl AgentApi {
                 "hostlegs7 assess refused: {op:?} is not an assess op (indexer-persist-plan|dbus-introspect-plan|wayland-surface-plan|wasm-bulk-plan|ipp-jobs-plan|logind-inhibit-plan|a11y-component-plan|kiosk-policy-plan); execution verbs do not exist for agents", op = crate::core::bounded_echo(op))
         })??;
         self.log(now, "hostlegs7_assess", format!(
-                "assessed {op} plan only",
+                "assessed {op:?} plan only",
                 op = crate::core::bounded_echo(&op)
             ), true, "execution is host-confirmed CLI/panel only; no index build/query/delete, bus connection, compositor binding, extension execution, print/job creation, inhibitor lock, session lock/unlock, accessibility action, kiosk launch or input injection ran");
         Ok(rows)
@@ -5879,7 +5879,7 @@ impl AgentApi {
                 "hostlegs8 assess refused: {op:?} is not an assess op (indexer-query-plan|dbus-signal-plan|wayland-dnd-plan|wasm-simd-plan|ipp-template-plan|logind-session-plan|a11y-hyperlink-plan|kiosk-multi-plan); execution verbs do not exist for agents", op = crate::core::bounded_echo(op))
         })??;
         self.log(now, "hostlegs8_assess", format!(
-                "assessed {op} plan only",
+                "assessed {op:?} plan only",
                 op = crate::core::bounded_echo(&op)
             ), true, "execution is host-confirmed CLI/panel only; no index query/build/delete, bus connection or signal emission, compositor binding or drag, extension execution, print/job/subscription creation, session creation or power change, link following or accessibility action, kiosk launch or input injection ran");
         Ok(rows)
@@ -5922,7 +5922,7 @@ impl AgentApi {
                 "hostlegs9 assess refused: {op:?} is not an assess op (indexer-scale-plan|dbus-fd-plan|wayland-output-plan|wasm-vector-plan|ipp-progress-plan|logind-users-plan|a11y-action-plan|kiosk-watchdog-plan); execution verbs do not exist for agents", op = crate::core::bounded_echo(op))
         })??;
         self.log(now, "hostlegs9_assess", format!(
-                "assessed {op} plan only",
+                "assessed {op:?} plan only",
                 op = crate::core::bounded_echo(&op)
             ), true, "execution is host-confirmed CLI/panel only; no index query/build/delete, bus connection or fd passing, compositor binding or mode change, extension execution, print/job cancel, session switch or power change, accessibility action, kiosk launch or input injection ran");
         Ok(rows)
@@ -5965,7 +5965,7 @@ impl AgentApi {
                 "hostlegs10 assess refused: {op:?} is not an assess op (indexer-rank-plan|dbus-variant-plan|wayland-input-plan|wasm-global-plan|ipp-finish-plan|logind-schedule-plan|a11y-collection-plan|kiosk-allowlist-plan); execution verbs do not exist for agents", op = crate::core::bounded_echo(op))
         })??;
         self.log(now, "hostlegs10_assess", format!(
-                "assessed {op} plan only",
+                "assessed {op:?} plan only",
                 op = crate::core::bounded_echo(&op)
             ), true, "execution is host-confirmed CLI/panel only; no index query/build/delete, bus connection or subscription, compositor binding or input injection, extension execution, print/job cancel, inhibitor take/schedule or power change, accessibility action, kiosk launch or URL fetch ran");
         Ok(rows)

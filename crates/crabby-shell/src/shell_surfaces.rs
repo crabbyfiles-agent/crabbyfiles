@@ -18272,6 +18272,9 @@ fn group_state_rows21(
             ));
             out.push(format!("casting_require_pin:{}", x("casting_require_pin")));
             out.push(format!("phone_link:{}", x("phone_link_enabled")));
+            // Display/state row rendering the stored location
+            // value, not a refusal/error echo: plain by
+            // design, still length-bounded.
             out.push(format!(
                 "current_dialing_location:{}",
                 crate::core::bounded_echo(&v("phone_modem", "phone.current_location"))

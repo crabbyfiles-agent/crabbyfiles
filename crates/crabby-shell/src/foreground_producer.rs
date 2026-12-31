@@ -146,13 +146,13 @@ pub fn producer_plan(
         .any(|comp| comp == Component::ParentDir)
     {
         return Err(format!(
-            "{} contains a parent-directory component; refusing",
+            "{:?} contains a parent-directory component; refusing",
             crate::core::bounded_echo(seam_path.to_string_lossy())
         ));
     }
     if seam_path.file_name().is_none() {
         return Err(format!(
-            "{} has no file name; refusing",
+            "{:?} has no file name; refusing",
             crate::core::bounded_echo(seam_path.to_string_lossy())
         ));
     }
@@ -227,8 +227,8 @@ pub fn seam_state(seam_path: &Path) -> SeamState {
                         parent: "blocked",
                         seam: "blocked",
                         blocked_reason: Some(format!(
-                            "{} is a symlink; the producer refuses to publish through it",
-                            cur.display()
+                            "{:?} is a symlink; the producer refuses to publish through it",
+                            crate::core::bounded_echo(cur.to_string_lossy())
                         )),
                     };
                 }
@@ -237,8 +237,8 @@ pub fn seam_state(seam_path: &Path) -> SeamState {
                         parent: "blocked",
                         seam: "blocked",
                         blocked_reason: Some(format!(
-                            "{} is not a directory; the producer cannot publish under it",
-                            cur.display()
+                            "{:?} is not a directory; the producer cannot publish under it",
+                            crate::core::bounded_echo(cur.to_string_lossy())
                         )),
                     };
                 }
@@ -253,7 +253,10 @@ pub fn seam_state(seam_path: &Path) -> SeamState {
                 return SeamState {
                     parent: "blocked",
                     seam: "blocked",
-                    blocked_reason: Some(format!("could not stat {}: {e}", cur.display())),
+                    blocked_reason: Some(format!(
+                        "could not stat {:?}: {e}",
+                        crate::core::bounded_echo(cur.to_string_lossy())
+                    )),
                 };
             }
         }
@@ -272,7 +275,7 @@ pub fn seam_state(seam_path: &Path) -> SeamState {
                     parent: "present",
                     seam: "blocked",
                     blocked_reason: Some(format!(
-                        "{} is a symlink; the producer refuses to write through it",
+                        "{:?} is a symlink; the producer refuses to write through it",
                         crate::core::bounded_echo(seam_path.to_string_lossy())
                     )),
                 }
@@ -281,7 +284,7 @@ pub fn seam_state(seam_path: &Path) -> SeamState {
                     parent: "present",
                     seam: "blocked",
                     blocked_reason: Some(format!(
-                        "{} is not a regular file; the producer refuses it",
+                        "{:?} is not a regular file; the producer refuses it",
                         crate::core::bounded_echo(seam_path.to_string_lossy())
                     )),
                 }
@@ -302,7 +305,7 @@ pub fn seam_state(seam_path: &Path) -> SeamState {
             parent: "present",
             seam: "blocked",
             blocked_reason: Some(format!(
-                "could not stat {}: {e}",
+                "could not stat {:?}: {e}",
                 crate::core::bounded_echo(seam_path.to_string_lossy())
             )),
         },
@@ -409,7 +412,7 @@ pub fn check_unit_text(text: &str, plan: &ProducerPlan, home: &Path) -> UnitChec
     };
     if Path::new(program).file_name().and_then(|n| n.to_str()) != Some("crabby-wm") {
         return UnitCheck::Mismatch(format!(
-            "ExecStart runs {program}, not crabby-wm",
+            "ExecStart runs {program:?}, not crabby-wm",
             program = crate::core::bounded_echo(&program)
         ));
     }
@@ -434,7 +437,7 @@ pub fn check_unit_text(text: &str, plan: &ProducerPlan, home: &Path) -> UnitChec
         }
         Some(seam) if expand(seam) != plan.seam_path.to_string_lossy() => {
             return UnitCheck::Mismatch(format!(
-                "ExecStart publishes to {seam}, not the planned seam {}",
+                "ExecStart publishes to {seam:?}, not the planned seam {:?}",
                 crate::core::bounded_echo(plan.seam_path.to_string_lossy()),
                 seam = crate::core::bounded_echo(seam)
             ))
@@ -449,7 +452,7 @@ pub fn check_unit_text(text: &str, plan: &ProducerPlan, home: &Path) -> UnitChec
         }
         Some(watch) if watch != plan.watch_secs.to_string() => {
             return UnitCheck::Mismatch(format!(
-                "ExecStart --watch-secs {watch} does not match the planned {}",
+                "ExecStart --watch-secs {watch:?} does not match the planned {}",
                 plan.watch_secs,
                 watch = crate::core::bounded_echo(watch)
             ))
@@ -604,7 +607,7 @@ pub fn producer_status(
     if text.len() > MAX_SEAM_BYTES {
         let mut status = ProducerStatus::bare(ProducerFreshness::Unusable);
         status.error = Some(format!(
-            "{} exceeds {MAX_SEAM_BYTES} bytes; refusing whole",
+            "{:?} exceeds {MAX_SEAM_BYTES} bytes; refusing whole",
             crate::core::bounded_echo(seam_path.to_string_lossy())
         ));
         return status;
@@ -614,7 +617,7 @@ pub fn producer_status(
         Err(error) => {
             let mut status = ProducerStatus::bare(ProducerFreshness::Unusable);
             status.error = Some(format!(
-                "{}: {error}",
+                "{:?}: {error}",
                 crate::core::bounded_echo(seam_path.to_string_lossy())
             ));
             return status;
@@ -902,6 +905,9 @@ pub fn foreground_producer_cli(args: &[String]) -> i32 {
             if let Some(check) = &unit_check {
                 println!("unit-file={}", check.as_str());
             }
+            // Display row (the plan's own seam path, rendered
+            // for the operator), not a refusal/error echo:
+            // plain by design, still length-bounded.
             println!(
                 "seam-path={}",
                 crate::core::bounded_echo(plan.seam_path.to_string_lossy())

@@ -2410,7 +2410,7 @@ impl PrivacySecuritySettings {
                 issues.push(Issue::warn(
                     "duplicate-app-grant",
                     format!(
-                        "Duplicate {} grant for {}; the last one wins",
+                        "Duplicate {} grant for {:?}; the last one wins",
                         g.kind.label(),
                         crate::core::bounded_echo(&g.app_id)
                     ),
@@ -2422,7 +2422,7 @@ impl PrivacySecuritySettings {
                 issues.push(Issue::error(
                     "scope-not-applicable",
                     format!(
-                        "{} grant for {} carries a file scope",
+                        "{} grant for {:?} carries a file scope",
                         g.kind.label(),
                         crate::core::bounded_echo(&g.app_id)
                     ),
@@ -2433,14 +2433,14 @@ impl PrivacySecuritySettings {
                     None => issues.push(Issue::error(
                         "files-scope-required",
                         format!(
-                            "{} may read files with no folder scope; downgraded to ask",
+                            "{:?} may read files with no folder scope; downgraded to ask",
                             crate::core::bounded_echo(&g.app_id)
                         ),
                     )),
                     Some(FileScope::FullDisk) => issues.push(Issue::warn(
                         "files-full-disk",
                         format!(
-                            "{} can read the full disk",
+                            "{:?} can read the full disk",
                             crate::core::bounded_echo(&g.app_id)
                         ),
                     )),
@@ -2452,7 +2452,7 @@ impl PrivacySecuritySettings {
                     Severity::Info,
                     "grant-inert-global-off",
                     format!(
-                        "{} is allowed {} but the global switch is off, so it has no effect",
+                        "{:?} is allowed {} but the global switch is off, so it has no effect",
                         crate::core::bounded_echo(&g.app_id),
                         g.kind.label()
                     ),
@@ -2500,7 +2500,7 @@ impl PrivacySecuritySettings {
                 issues.push(Issue::error(
                     "temp-grant-unbounded",
                     format!(
-                        "Temporary {} grant for {} has no expiry and no use limit; dropped",
+                        "Temporary {} grant for {:?} has no expiry and no use limit; dropped",
                         g.kind.label(),
                         crate::core::bounded_echo(&g.app_id)
                     ),
@@ -2510,7 +2510,7 @@ impl PrivacySecuritySettings {
                 issues.push(Issue::error(
                     "files-scope-required",
                     format!(
-                        "Temporary file grant for {} has no folder scope; dropped",
+                        "Temporary file grant for {:?} has no folder scope; dropped",
                         crate::core::bounded_echo(&g.app_id)
                     ),
                 ));
@@ -2520,7 +2520,7 @@ impl PrivacySecuritySettings {
                     Severity::Info,
                     "temp-grant-expired",
                     format!(
-                        "Temporary {} grant for {} has expired",
+                        "Temporary {} grant for {:?} has expired",
                         g.kind.label(),
                         crate::core::bounded_echo(&g.app_id)
                     ),

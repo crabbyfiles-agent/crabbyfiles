@@ -254,7 +254,21 @@ pub const RESERVED_HOTKEYS: [&str; 6] = [
 
 impl Hotkey {
     pub fn parse(s: &str) -> Result<Self, String> {
-        let parts: Vec<&str> = s.split('+').map(str::trim).collect();
+        // Bound the scan before splitting: a valid hotkey is
+        // at most four modifiers plus a key (well under 128
+        // bytes even padded), so anything longer is refused
+        // from its length alone instead of collecting a
+        // million split parts (or lower-casing a huge modifier)
+        // only to refuse it. `take(6)` likewise caps the part
+        // count the collect can materialise; six parts already
+        // prove the over-five refusal below.
+        if s.len() > 128 {
+            return Err(format!(
+                "hotkey {s:?} must look like Ctrl+Alt+1",
+                s = crate::core::bounded_echo(&s)
+            ));
+        }
+        let parts: Vec<&str> = s.split('+').take(6).map(str::trim).collect();
         if parts.len() < 2 || parts.len() > 5 {
             return Err(format!(
                 "hotkey {s:?} must look like Ctrl+Alt+1",
@@ -3052,5 +3066,17 @@ mod hostile_echo_pin_tests {
         assert!(err.contains('…'));
         let benign = super::Hotkey::parse("bogus").unwrap_err();
         assert!(benign.contains("\"bogus\""), "{benign}");
+        // A million separators refuse from length alone, with
+        // the same bounded row, instead of collecting a
+        // million parts first.
+        let many = "+".repeat(1_000_000);
+        let err = super::Hotkey::parse(&many).unwrap_err();
+        assert!(err.len() < 600, "row grew to {}", err.len());
+        assert!(err.contains('…'));
+        // Benign hotkeys, including padded spellings inside
+        // the length bound, still parse.
+        assert!(super::Hotkey::parse("Ctrl+Alt+1").is_ok());
+        assert!(super::Hotkey::parse("  Control + Shift + F5  ").is_ok());
+        assert!(super::Hotkey::parse("Super+Shift+Escape").is_ok());
     }
 }

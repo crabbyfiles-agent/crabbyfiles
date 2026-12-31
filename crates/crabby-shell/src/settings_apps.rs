@@ -143,7 +143,7 @@ impl fmt::Display for AppsError {
             } => write!(
                 f,
                 "feature {feature:?} is required by installed: {:?}",
-                crate::core::bounded_echo(dependents.join(", ")),
+                crate::core::bounded_echo_join(dependents, ", "),
                 feature = crate::core::bounded_echo(&feature)
             ),
             AppsError::SystemAppProtected(id) => {

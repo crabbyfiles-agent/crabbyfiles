@@ -2044,8 +2044,8 @@ impl HostApply {
     ) -> Result<CommandOutput, String> {
         if argv.is_empty() || !HOST_BACKEND_PROGRAMS.contains(&argv[0]) {
             return Err(format!(
-                "{} is not an allowlisted host backend program",
-                argv.first().copied().unwrap_or("<empty>")
+                "{:?} is not an allowlisted host backend program",
+                crate::core::bounded_echo(argv.first().copied().unwrap_or("<empty>"))
             ));
         }
         // Privilege guard: systemctl is only ever for the user
@@ -2098,9 +2098,9 @@ impl HostApply {
         };
         if !verb_ok {
             return Err(format!(
-                "{} {:?} is not an allowed unprivileged settings verb",
-                argv[0],
-                argv.get(1).copied().unwrap_or("")
+                "{:?} {:?} is not an allowed unprivileged settings verb",
+                crate::core::bounded_echo(argv[0]),
+                crate::core::bounded_echo(argv.get(1).copied().unwrap_or(""))
             ));
         }
         let owned: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
@@ -2348,6 +2348,35 @@ mod host_core_tests {
         let mut a = HostApply::new();
         assert!(a.run(&mock, &["sudo", "true"]).is_err());
         assert!(a.run(&mock, &["systemctl", "enable", "x"]).is_err());
+        assert!(a.attempted().is_empty());
+        assert!(mock.calls().is_empty());
+    }
+
+    #[test]
+    fn host_apply_refusal_rows_bound_hostile_argv() {
+        let mock = MockRunner::new();
+        let mut a = HostApply::new();
+        // Non-allowlisted program: 100k chars with controls must
+        // not reach the row raw or unbounded.
+        let hostile_program = format!("{}\n\u{1b}[31mFAKE-ROW", "p".repeat(100_000));
+        let err = a.run(&mock, &[&hostile_program]).unwrap_err();
+        assert!(err.len() < 600, "row grew to {}", err.len());
+        assert!(err.contains('…'), "{err}");
+        assert!(!err.contains('\u{1b}'), "{err}");
+        assert!(!err.contains("FAKE-ROW"), "{err}");
+        // Allowlisted program, hostile verb.
+        let hostile_verb = "x".repeat(100_000);
+        let err = a.run(&mock, &["pactl", &hostile_verb]).unwrap_err();
+        assert!(err.len() < 600, "row grew to {}", err.len());
+        assert!(err.contains('…'), "{err}");
+        // Benign short inputs stand verbatim (Debug-quoted).
+        let err = a.run(&mock, &["sudo", "true"]).unwrap_err();
+        assert_eq!(err, "\"sudo\" is not an allowlisted host backend program");
+        let err = a.run(&mock, &["pactl", "kill"]).unwrap_err();
+        assert_eq!(
+            err,
+            "\"pactl\" \"kill\" is not an allowed unprivileged settings verb"
+        );
         assert!(a.attempted().is_empty());
         assert!(mock.calls().is_empty());
     }

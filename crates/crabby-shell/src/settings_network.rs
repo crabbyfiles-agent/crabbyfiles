@@ -4605,7 +4605,7 @@ fn dns_apply(
                 out.status = BackendStatus::Failed;
                 out.message = format!(
                     "DNS apply ran but resolvectl read-back does not list {:?}; not claiming success",
-                    crate::core::bounded_echo(d.servers.join(", ")));
+                    crate::core::bounded_echo_join(&d.servers, ", "));
             }
         }
         out.attempted = attempted.clone();
