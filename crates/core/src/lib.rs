@@ -95,7 +95,8 @@
 //!   metadata, text + hex preview
 //! - [`properties`]: Explorer Properties service (general-tab
 //!   snapshots + selection aggregates, attributes editor with undo,
-//!   embedded-metadata editors ID3v2/FLAC/PNG/JPEG + privacy strip)
+//!   embedded-metadata editors ID3v2/FLAC/Ogg/PNG/JPEG/PDF/WAV
+//!   + privacy strip)
 //! - [`watch`]: native filesystem watcher per platform (inotify
 //!   on Linux, ReadDirectoryChangesW on Windows, FSEvents on
 //!   macOS; direct OS FFI, recursive index-root watching), with

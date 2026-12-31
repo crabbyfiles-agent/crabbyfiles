@@ -6,6 +6,21 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Explorer: WAV RIFF INFO tag editing
+
+AI-assisted. No new dependencies.
+
+- WAV files gain editable Details-tab metadata through the
+  existing core properties dispatch: `LIST INFO` tags
+  (INAM/IART/IPRD/ICRD/ITRK/IGNR/IMUS/ICMT, IPRT and
+  ICMP/ICOM read as Track/Composer aliases) read, edited,
+  batch-edited and stripped, with preview surfacing the same
+  fields. Unknown INFO entries, all other chunks and trailing
+  bytes are preserved byte-exact; INFO is created before the
+  audio data when absent; an embedded `id3 ` chunk is read as
+  fallback and kept in sync on edit; RIFX round-trips; RF64/
+  BW64 and truncated/streaming chunks refuse rewrites by name.
+
 ### Browser: modern-site matrix + subresource time budget
 
 AI-assisted. No new dependencies.

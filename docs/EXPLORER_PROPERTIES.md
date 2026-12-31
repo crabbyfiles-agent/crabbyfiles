@@ -43,6 +43,7 @@ dispatched by magic bytes:
 | ID3v2.2 / v2.3 / v2.4 (+ bare MP3) | TIT2/TPE1/TALB/TYER+TDRC/TRCK/TCON/TCOM/COMM (v2.2 TT2/TP1/TAL/TYE/TRK/TCO/TCM/COM) | Unknown frames byte-exact with frame flags preserved; v2.2 upgrades to v2.3 on write (three-char ids mapped, PIC->APIC MIME conversion, LNK->LINK), v2.3 stays v2.3 (UTF-16 text), v2.4 UTF-8; unsynchronisation decoded (whole-tag v2.2/v2.3, per-frame v2.4), extended headers skipped, v2.4 footer accounted so audio is preserved exactly; tag created for bare frame streams |
 | FLAC | Vorbis TITLE/ARTIST/ALBUM/DATE/TRACKNUMBER/GENRE/COMPOSER/COMMENT | Unknown keys, vendor, all other blocks and audio frames preserved; padding rebuilt to keep file size stable when it fits |
 | Ogg Vorbis / Opus | Vorbis-comment TITLE/ARTIST/ALBUM/DATE/TRACKNUMBER/GENRE/COMPOSER/COMMENT (DESCRIPTION read as Comment) in the comment header packet (`\x03vorbis` / `OpusTags`) | Packet-preserving repagination: packet bytes/order, serial, BOS/EOS and observable granule positions kept; unknown entries (incl. Opus `METADATA_BLOCK_PICTURE`), vendor and OpusTags trailing padding byte-exact; multiplexed/chained/sequence-gap/bad-CRC streams refuse rewrites |
+| WAV (RIFF/RIFX) | RIFF INFO INAM/IART/IPRD/ICRD/ITRK/IGNR/IMUS/ICMT (IPRT and ICMP/ICOM read as Track/Composer aliases, removed on edit) | Unknown INFO entries and every other chunk (`fmt `/`data`/`fact`/`cue `/`LIST adtl`) plus trailing bytes preserved byte-exact, RIFF size recomputed; INFO created before `data` when absent, multiple INFO lists consolidated; an embedded `id3 ` chunk is read as fallback for fields INFO lacks and kept in sync on edit (never created); INFO text is NUL-terminated, written UTF-8, read as UTF-8 with Windows-1252 fallback; RF64/BW64 and truncated/streaming chunks refuse rewrites |
 | PNG | iTXt Title/Author/Album/Creation Time/Track/Genre/Composer/Comment (reads tEXt/zTXt too) | CRC-validated chunk walk; IDAT untouched; bad CRC refuses the rewrite |
 | JPEG | COM comment only | Scan data verbatim; other fields refused honestly |
 | PDF | Info-dict Title/Author/Subject/Keywords/CreationDate (Title/Artist/Comment/Genre/Year) + XMP `xmpDM:album`/`trackNumber`/`composer` (Album/Track/Composer) | Incremental update appended — original bytes untouched, unknown info keys and unknown RDF preserved, `/ID` carried, `/ModDate` stamped; info object and XMP packet created when absent; classic-xref and xref-stream trailers; PDFDocEncoding + UTF-16BE strings |
@@ -61,7 +62,9 @@ information" action: EXIF/XMP (`APP1`, PNG `eXIf`, PDF catalog
 all embedded tags (whole ID3 tag, whole Vorbis comment block
 including unknown keys, Ogg comment entries cleared (the header
 packet itself must remain, vendor kept), PNG text chunks, JPEG APP1/APP2/APP13/COM,
-PDF info dictionary emptied + XMP reference removed),
+PDF info dictionary emptied + XMP reference removed, WAV INFO
+list + embedded ID3 chunk + `bext` broadcast chunk; WAV
+comments-only strip removes ICMT and the ID3 comment),
 reporting exactly what was removed. PDF strip is also an appended
 incremental update, so earlier revisions still contain the old
 values until the file is rewritten/linearized by another tool —
@@ -155,6 +158,16 @@ for operations, sort, search, and rename.
   pagination did not expose keep riding with their page. No
   real-world encoder corpus (libvorbis/opusenc/ffmpeg) or
   Windows Explorer / Finder proof yet.
+- WAV: RIFF/RIFX `LIST INFO` is writable (above) and preview
+  surfaces the same fields beside channels/rate/duration.
+  Composer has no canonical INFO code, so IMUS is written and
+  ICMP/ICOM are read aliases; Track likewise ITRK over IPRT.
+  A `CSET` codepage chunk is preserved but not honoured (text
+  is UTF-8 with a Windows-1252 read fallback), RF64/BW64
+  rewrites refuse, and a streaming WAV whose `data` chunk
+  declares bytes past the file refuses rewrites (reads stay
+  lenient). No real recorder/DAW corpus or Windows Explorer /
+  Finder proof yet (TESTING_BACKLOG).
 - Properties dialog and agent `files.properties` call these APIs;
   real-Windows/Mac proof is still owed (VM tests only).
 - Folder customization: resource strings unresolved; custom

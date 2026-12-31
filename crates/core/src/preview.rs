@@ -1911,6 +1911,22 @@ pub fn wav_metadata(data: &[u8]) -> Option<Metadata> {
         }
         pos += 8 + len + (len % 2);
     }
+    // RIFF INFO / embedded ID3 tag fields, in field order.
+    let tag_fields = crate::properties::wav_info_fields(data);
+    for field in [
+        crate::properties::TagField::Title,
+        crate::properties::TagField::Artist,
+        crate::properties::TagField::Album,
+        crate::properties::TagField::Year,
+        crate::properties::TagField::Track,
+        crate::properties::TagField::Genre,
+        crate::properties::TagField::Composer,
+        crate::properties::TagField::Comment,
+    ] {
+        if let Some((_, value)) = tag_fields.iter().find(|(f, _)| *f == field) {
+            meta.push(field.label(), value.clone());
+        }
+    }
     Some(meta)
 }
 
