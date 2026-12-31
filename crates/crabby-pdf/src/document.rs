@@ -617,7 +617,7 @@ impl Document {
             };
         let mut out = String::new();
         out.push_str(&self.title);
-        out.push_str("\n");
+        out.push('\n');
         if let Some(author) = &self.author {
             out.push_str(&format!("by {author}\n"));
         }

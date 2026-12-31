@@ -867,10 +867,14 @@ fn read_xref_section(
                     .map(|v| v.as_int().and_then(|n| usize::try_from(n).ok()))
                     .collect::<Option<Vec<_>>>()
                     .ok_or_else(|| corrupt("xref stream has invalid /Index"))?;
-                if nums.is_empty() || nums.len() % 2 != 0 {
+                if nums.is_empty() || !nums.len().is_multiple_of(2) {
                     return Err(corrupt("xref stream has invalid /Index"));
                 }
-                nums.chunks_exact(2).map(|p| (p[0], p[1])).collect()
+                nums.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|p| (p[0], p[1]))
+                    .collect()
             }
             Some(_) => return Err(corrupt("xref stream has invalid /Index")),
             None => vec![(0, size)],
@@ -1138,9 +1142,11 @@ pub(crate) fn md5(data: &[u8]) -> [u8; 16] {
     }
     msg.extend_from_slice(&bit_len.to_le_bytes());
     let (mut a0, mut b0, mut c0, mut d0) = (0x67452301u32, 0xefcdab89, 0x98badcfe, 0x10325476);
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let m: Vec<u32> = chunk
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
         let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
@@ -1198,8 +1204,8 @@ fn aes_cbc_decrypt(key: &[u8], iv: &[u8; 16], data: &[u8]) -> Result<Vec<u8>> {
     }
     let mut out = Vec::with_capacity(data.len());
     let mut prev = *iv;
-    for chunk in data.chunks_exact(16) {
-        let block: [u8; 16] = chunk.try_into().unwrap();
+    for chunk in data.as_chunks::<16>().0 {
+        let block: [u8; 16] = *chunk;
         let plain = aes.decrypt_block(&block);
         out.extend(plain.iter().zip(prev.iter()).map(|(p, q)| p ^ q));
         prev = block;
@@ -1225,8 +1231,8 @@ fn aes_cbc_decrypt_raw(key: &[u8], iv: &[u8; 16], data: &[u8]) -> Result<Vec<u8>
     }
     let mut out = Vec::with_capacity(data.len());
     let mut prev = *iv;
-    for chunk in data.chunks_exact(16) {
-        let block: [u8; 16] = chunk.try_into().unwrap();
+    for chunk in data.as_chunks::<16>().0 {
+        let block: [u8; 16] = *chunk;
         let plain = aes.decrypt_block(&block);
         out.extend(plain.iter().zip(prev.iter()).map(|(p, q)| p ^ q));
         prev = block;
@@ -1243,7 +1249,7 @@ pub(crate) fn aes_cbc_encrypt(key: &[u8], iv: &[u8; 16], data: &[u8]) -> Vec<u8>
     padded.extend(std::iter::repeat_n(pad as u8, pad));
     let mut out = Vec::with_capacity(padded.len());
     let mut prev = *iv;
-    for chunk in padded.chunks_exact(16) {
+    for chunk in padded.as_chunks::<16>().0 {
         let block: [u8; 16] = std::array::from_fn(|i| chunk[i] ^ prev[i]);
         prev = aes.encrypt_block(&block);
         out.extend_from_slice(&prev);
@@ -1658,7 +1664,7 @@ fn hash_r6(password: &[u8], salt: &[u8], user_key: &[u8], variant: u32) -> [u8; 
         let aes = foundation::aes::Aes::new(&k[..16]).expect("16-byte key");
         let mut e = Vec::with_capacity(k1.len());
         let mut prev: [u8; 16] = k[16..32].try_into().unwrap();
-        for chunk in k1.chunks_exact(16) {
+        for chunk in k1.as_chunks::<16>().0 {
             let block: [u8; 16] = std::array::from_fn(|i| chunk[i] ^ prev[i]);
             prev = aes.encrypt_block(&block);
             e.extend_from_slice(&prev);
@@ -1934,7 +1940,7 @@ fn authenticate(dict: &[(Vec<u8>, Value)], id0: &[u8], password: &[u8]) -> Resul
         crypt_filters,
         authenticated_as,
     ) = match revision {
-        2 | 3 | 4 => {
+        2..=4 => {
             if revision == 2 {
                 if let Some(bits) = dict_get(dict, b"Length") {
                     if bits.as_int() != Some(40) {
@@ -2106,7 +2112,7 @@ pub(crate) fn aes_cbc_encrypt_raw(key: &[u8], iv: &[u8; 16], data: &[u8]) -> Vec
     assert!(data.len().is_multiple_of(16));
     let mut out = Vec::with_capacity(data.len());
     let mut prev = *iv;
-    for chunk in data.chunks_exact(16) {
+    for chunk in data.as_chunks::<16>().0 {
         let block: [u8; 16] = std::array::from_fn(|i| chunk[i] ^ prev[i]);
         prev = aes.encrypt_block(&block);
         out.extend_from_slice(&prev);

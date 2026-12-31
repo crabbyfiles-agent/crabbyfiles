@@ -218,6 +218,20 @@ and does not imply that every planned asset shipped.
       `derivable_impls`, `explicit_counter_loop`,
       `type_complexity`, `too_many_arguments`,
       `large_enum_variant`). Other crates still
+      owed.
+      2026-12-31 crabby-pdf crate (audit-order
+      next, main `72a90c545`, workspace 6,256
+      unique; suite-ui visual-held, launcher held
+      lane, devmgr/services held until #2549, done
+      residuals, search/firewall/backup held
+      skipped): machine-applicable fixes only, diff
+      reviewed (decrypt `as_chunks` machine hunks
+      needed `*chunk` deref in 2 spots — the raw
+      `try_into` did not compile); pdf diagnostics
+      96 -> 30 unique, remaining manual/API lints
+      counted (`field_reassign_with_default` x9,
+      `type_complexity` x8, `too_many_arguments`
+      x5, plus 8 singletons). Other crates still
       owed.)
 - [x] Parser fuzz suite passes (`crates/core/tests/fuzz_parsers.rs`).
       (2026-12-31, main `ac99c19f1`: 9/9 passed offline —

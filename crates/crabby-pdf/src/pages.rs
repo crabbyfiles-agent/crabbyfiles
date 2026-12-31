@@ -108,7 +108,7 @@ impl PageEntry {
 }
 
 pub fn normalize_rotation(degrees: i32) -> i32 {
-    ((degrees % 360) + 360) % 360
+    degrees.rem_euclid(360)
 }
 
 /// An ordered page plan: the whole output document.

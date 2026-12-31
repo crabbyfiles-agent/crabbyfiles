@@ -1375,20 +1375,6 @@ fn encode_sample_hints(
     (bits.bytes, shared_at)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sample_is_a_pdf_with_xref() {
-        let bytes = sample_pdf();
-        assert!(bytes.starts_with(b"%PDF-1.4"));
-        let text = String::from_utf8_lossy(&bytes);
-        assert!(text.contains("%%EOF"));
-        assert!(text.contains("/Outlines 11 0 R"));
-    }
-}
-
 /// Navigation sample (Leap-2): page labels (roman front
 /// matter, then decimal), named destinations (name tree +
 /// legacy `/Dests`), link annotations of every target kind
@@ -1621,4 +1607,18 @@ pub fn attachments_sample_pdf() -> Vec<u8> {
         .as_bytes(),
     );
     pdf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_is_a_pdf_with_xref() {
+        let bytes = sample_pdf();
+        assert!(bytes.starts_with(b"%PDF-1.4"));
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("%%EOF"));
+        assert!(text.contains("/Outlines 11 0 R"));
+    }
 }
