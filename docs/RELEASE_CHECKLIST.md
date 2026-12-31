@@ -444,6 +444,17 @@ and does not imply that every planned asset shipped.
 - [ ] Nearby sharing between a real Windows and Linux machine (PIN match,
       file + folder transfer, wrong-PIN rejection).
 - [ ] Settings persist across restarts on both OSes.
+      (2026-12-31 partial, main `13f9620ed`, workflows
+      disabled, offline: settings-filtered crabbyfiles bin
+      tests 31 passed, 0 failed — incl.
+      `settings_round_trip_through_config`,
+      `keyboard_aids_settings_roundtrip_and_reach_input_path`,
+      legacy v0 alias migration, oversized-settings
+      blocked-and-preserved, portable detection and legacy
+      dir migration. Fixture/offline evidence only; a real
+      restart persistence check on Linux and on Windows is
+      still owed (macOS not tested on a real Mac), so this
+      box stays unchecked.)
 - [x] License: MIT, `LICENSE` at repo root; include it in installers/zips.
 
 ## Updates & signing
