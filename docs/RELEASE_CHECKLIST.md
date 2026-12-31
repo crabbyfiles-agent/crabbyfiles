@@ -98,9 +98,12 @@ and does not imply that every planned asset shipped.
       idle RSS 53.5 MiB small folder / 79.6 MiB at 100k — over the
       ≤30 MiB target, see `docs/ARCHITECTURE.md`; font-mmap
       follow-up same day: idle RSS 53,768 kB -> ~35,600 kB
-      (~34.7 MiB, still over target); `--version` cold
-      proxy 7-9 ms. Window settle + 100k scroll fps still owed on a
-      real display, so this box stays unchecked.)
+      (~34.7 MiB, still over target); framebuffer lever same
+      day (tile-hash damage prev + X11 direct present):
+      28,816/28,716/28,900 kB (~28.1 MiB, under the ≤30 MiB
+      idle target); `--version` cold proxy 7-9 ms. Window
+      settle + 100k scroll fps still owed on a real display,
+      so this box stays unchecked.)
 
 ## Linux
 - [x] `cargo build --release` on a clean checkout.
