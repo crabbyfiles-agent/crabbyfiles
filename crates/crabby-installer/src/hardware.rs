@@ -162,7 +162,7 @@ pub fn parse_modalias(text: &str) -> Option<Modalias> {
         return None;
     }
     let rest = t.strip_prefix("pci:v")?;
-    fn field<'a>(s: &'a str, width: usize) -> Option<(u32, &'a str)> {
+    fn field(s: &str, width: usize) -> Option<(u32, &str)> {
         let (head, tail) = s.split_at_checked(width)?;
         // Lowercase hex only, as the kernel prints it:
         // from_str_radix also accepts uppercase and a leading
@@ -178,7 +178,7 @@ pub fn parse_modalias(text: &str) -> Option<Modalias> {
     // Vendor/device are u16 in 8-hex-digit fields: a value
     // above 0xFFFF (e.g. v00018086) is malformed, never
     // truncated into a guessed 0x8086.
-    fn id_field<'a>(s: &'a str) -> Option<(u16, &'a str)> {
+    fn id_field(s: &str) -> Option<(u16, &str)> {
         let (v, tail) = field(s, 8)?;
         u16::try_from(v).ok().map(|v| (v, tail))
     }

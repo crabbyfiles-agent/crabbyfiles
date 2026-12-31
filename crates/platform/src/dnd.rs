@@ -393,7 +393,7 @@ pub fn encode_uri_list(paths: &[PathBuf]) -> String {
         {
             format!("/{}", percent_encode_path(&text.replace('\\', "/")))
         } else {
-            percent_encode_path(&text)
+            percent_encode_path(text)
         };
         if out.len() + uri_path.len() + 9 > MAX_URI_LIST_BYTES {
             break;

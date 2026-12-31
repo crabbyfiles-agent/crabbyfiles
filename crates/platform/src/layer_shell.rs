@@ -710,8 +710,8 @@ pub fn plan_presentation(
         }
     };
     let expected = (
-        logical.0.checked_mul(factor as u32).unwrap_or(u32::MAX),
-        logical.1.checked_mul(factor as u32).unwrap_or(u32::MAX),
+        logical.0.saturating_mul(factor as u32),
+        logical.1.saturating_mul(factor as u32),
     );
     if device != expected {
         return Err(format!(
@@ -799,8 +799,10 @@ mod tests {
 
     fn words(msg: &Message) -> Vec<u32> {
         msg.payload
-            .chunks_exact(4)
-            .map(|c| u32::from_ne_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_ne_bytes(*c))
             .collect()
     }
 
