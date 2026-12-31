@@ -457,6 +457,17 @@ and does not imply that every planned asset shipped.
       left 0 files and reinstall + uninstall repeated clean.
       Real `~/.local` install and desktop-environment launch/icon
       rendering still owed, so this box stays unchecked.)
+      (2026-12-31 suite launch sweep, main `76c435df3`: offline
+      release build (`-j1`; `-j2` OOM-killed at crabby-agent-host
+      LTO) of all 40 catalog binaries, each launched under Xvfb
+      1280x800 with a fresh HOME, alive/RSS sampled at 4s —
+      37/37 GUI apps alive, RSS 5,348 kB (crabby-wm) to
+      36,544 kB (crabby-agent-host), median 13,692 kB;
+      crabbyfiles 29,148 kB on CPU presentation (no Vulkan ICD);
+      the 3 CLI entries probed with `--help` (crabby-agent-mcp
+      rc=0, crabby-agent/crabby-compat rc=2 usage). No launch
+      failures. Headless Xvfb only: real desktop-entry launch
+      and icon rendering still owed, box stays unchecked.)
 - [ ] Smoke test: navigate, search, copy/paste, trash, rename, tabs, dual
       pane, dark mode, nearby-share dialog.
       (2026-12-31 partial, main `bb79ee5f8`: crabbyfiles bin tests
