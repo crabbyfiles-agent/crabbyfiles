@@ -1828,6 +1828,9 @@ fn match_secret(text: &str, norm: &[Norm], i: usize, ctx: &Ctx) -> Option<(usize
     if let Some(m) = match_key_value(norm, i, ctx) {
         return Some(m);
     }
+    if let Some(m) = match_plus_joined(norm, i) {
+        return Some(m);
+    }
     match_token_shape(text, norm, i)
 }
 
@@ -2575,6 +2578,7 @@ fn classify_key(
                         "pwd",
                         "pw",
                         "passcode",
+                        "bindpw",
                         "psk",
                         "securityanswer",
                         "secretanswer",
@@ -2646,6 +2650,8 @@ fn classify_key(
                         "totp",
                         "jsessionid",
                         "user",
+                        "login",
+                        "username",
                         "clientid",
                         "privatekeyid",
                         "accesskeyid",
@@ -2709,6 +2715,8 @@ fn classify_key(
                 | "sid"
                 | "authentication"
                 | "user"
+                | "login"
+                | "username"
                 | "clientid"
                 | "privatekeyid"
                 | "accesskeyid"
@@ -2723,7 +2731,7 @@ fn classify_key(
             plain_desktop: normalized == "session",
             identity: matches!(
                 normalized,
-                "user" | "clientid" | "privatekeyid" | "accesskeyid"
+                "user" | "login" | "username" | "clientid" | "privatekeyid" | "accesskeyid"
             ),
             path_weak: matches!(
                 normalized,
@@ -2731,6 +2739,52 @@ fn classify_key(
             ),
             qualifier_only: matches!(normalized, "api" | "refresh" | "private"),
         });
+    }
+    // Prefix-glued credential keys (`secretbanana=…`,
+    // `tokenbanana=…`, `passwordfoo=…`): a credential word
+    // fused to an arbitrary qualifier is still the key,
+    // judged by the folded prefix category, not by listing
+    // fused spellings. Ordinary English derivations of the
+    // same stems (`secretary`, `tokenizer`, `tokenize`) are
+    // prose words, not keys: the remainder must not be a
+    // derivational suffix. Compound with qualifier not ok,
+    // so only explicit/joined separators arm; a spaced
+    // follower (`secretbanana plans`) stays prose.
+    // Single-word keys only: a multi-word phrase prefix
+    // (`password hunterletters`) is the exact key plus
+    // its value, never a fused key.
+    for (prefix, kind) in [
+        ("passphrase", KeyKind::Password),
+        ("password", KeyKind::Password),
+        ("credential", KeyKind::Single),
+        ("bindpw", KeyKind::Password),
+        ("secret", KeyKind::Single),
+        ("token", KeyKind::Single),
+        ("login", KeyKind::Single),
+        ("username", KeyKind::Single),
+    ] {
+        if let Some(rest) = normalized.strip_prefix(prefix) {
+            const DERIVATIONAL: &[&str] = &[
+                "ary", "er", "or", "ize", "ise", "izer", "iser", "ization", "isation", "ism",
+                "ist", "ity", "ness", "ly", "ing", "ed", "es", "ful", "less", "able", "ible", "al",
+                "ic", "ous", "ive", "ment", "tion", "sion", "ture", "dom", "ship", "hood",
+            ];
+            if words.len() == 1
+                && rest.len() >= 3
+                && rest.bytes().all(|b| b.is_ascii_alphabetic())
+                && !DERIVATIONAL.contains(&rest)
+            {
+                return Some(KeyClass {
+                    kind,
+                    compound: true,
+                    qualifier_ok: false,
+                    plain_desktop: false,
+                    identity: matches!(prefix, "login" | "username"),
+                    path_weak: false,
+                    qualifier_only: false,
+                });
+            }
+        }
     }
     if normalized.ends_with("key")
         && normalized.len() > 3
@@ -2783,6 +2837,9 @@ fn classify_key(
         ("otp", KeyKind::Code),
         ("pin", KeyKind::Code),
         ("sid", KeyKind::Single),
+        ("bindpw", KeyKind::Password),
+        ("username", KeyKind::Single),
+        ("login", KeyKind::Single),
     ];
     // Suffix compounds cap at suffix + 16 qualifier bytes
     // (longest suffix 13), and every suffix ends in one of
@@ -2814,6 +2871,9 @@ fn classify_key(
                     | b"pwd"
                     | b"pin"
                     | b"sid"
+                    | b"dpw"
+                    | b"ame"
+                    | b"gin"
             )
         )
     {
@@ -5809,6 +5869,48 @@ fn parse_key_value(
 /// `&#58;`, literal `\u003a`) terminators decode to
 /// the same characters in `norm_stream`, so they take
 /// the same path.
+/// Generic label joined by `+` to a credential-shaped
+/// tail (`colleague+abc123`): the ordinary-separator
+/// join class the key arms cover for named keys
+/// (`password|…`, `password/…`) also arms for an
+/// unnamed label when the tail itself is credential
+/// material (letters and digits fused, at least six
+/// chars). Prose joins stand exact (`fish+chips`,
+/// `google+plus`, `c++17`: no fused alpha+digit tail),
+/// and a spaced plus is arithmetic/prose, not a join.
+fn match_plus_joined(norm: &[Norm], i: usize) -> Option<(usize, usize, usize)> {
+    // Allocation-free scan: this runs at every word
+    // boundary the key arms did not claim, so the common
+    // case (no glued `+`) must cost one short alpha scan.
+    let mut label_end = i;
+    while label_end < norm.len() && label_end - i < 64 && norm[label_end].ch.is_ascii_alphabetic() {
+        label_end += 1;
+    }
+    if label_end - i < 3 || norm.get(label_end).map(|n| n.ch) != Some('+') {
+        return None;
+    }
+    let value_start = label_end + 1;
+    let mut value_end = value_start;
+    let mut has_alpha = false;
+    let mut has_digit = false;
+    while value_end < norm.len()
+        && value_end - value_start < 128
+        && norm[value_end].ch.is_ascii_alphanumeric()
+    {
+        has_alpha |= norm[value_end].ch.is_ascii_alphabetic();
+        has_digit |= norm[value_end].ch.is_ascii_digit();
+        value_end += 1;
+    }
+    if value_end - value_start < 6 || !has_alpha || !has_digit {
+        return None;
+    }
+    let value: String = norm[value_start..value_end].iter().map(|n| n.ch).collect();
+    if is_stopword_digit_word(&value) {
+        return None;
+    }
+    Some((value_start, value_end, value_end))
+}
+
 fn is_key_separator(ch: char) -> bool {
     !ch.is_alphanumeric()
 }
@@ -7044,6 +7146,79 @@ mod tests {
     use super::*;
 
     const SECRET: &str = "hunter2secret";
+
+    /// Identity/bind keys, prefix-glued keys, encoded and
+    /// ordinary-separator joins, scheme/PEM boundaries and
+    /// the generic `label+credential` join: judged here in
+    /// the shared home so every sink (search, notifications,
+    /// recovery, diskmgr) inherits one judgement. Benign
+    /// twins stand exact.
+    #[test]
+    fn identity_prefix_glued_and_plus_joined_shapes() {
+        for shape in [
+            "bindpw=abc123",
+            "--bindpw abc123",
+            "bindpw-abc123",
+            "ldapbindpw=abc123",
+            "login=abc123",
+            "username=abc123",
+            "dbusername=abc123",
+            "mylogin=abc123",
+            "secretbanana=abc123",
+            "tokenbanana=abc123",
+            "passwordfoo=abc123",
+            "passwordabc123",
+            "token%3dabc123",
+            "token%253dabc123",
+            "token&equals;abc123",
+            "\u{ff54}\u{ff4f}\u{ff4b}\u{ff45}\u{ff4e}=abc123",
+            "token\u{ff1d}abc123",
+            "password->abc123",
+            "password|abc123",
+            "password/abc123",
+            "password#abc123",
+            "password~abc123",
+            "colleague+abc123",
+            "Authorization: Custom123 hunter2",
+            "basic dXNlcjpwYXNz",
+            "-----BEGIN PRIVATE KEY----- abc123",
+            "https://menu-abc123@host/",
+            "https://host/x?bindpw=abc123&page=2",
+        ] {
+            let out = redact(shape);
+            assert!(
+                !out.contains("abc123")
+                    && !out.contains("hunter2")
+                    && !out.contains("dXNlcjpwYXNz"),
+                "{shape} -> {out}"
+            );
+            // Supplement engine (recovery/diskmgr sinks)
+            // inherits the same judgement.
+            let out = supplement::redact_engine(&[], shape);
+            assert!(!out.contains("abc123"), "engine {shape} -> {out}");
+        }
+        for benign in [
+            "monkey=banana",
+            "author=ada",
+            "tokenizer=fast",
+            "tokenize=fast",
+            "secretary=ada",
+            "password rotation",
+            "report2024",
+            "fish & chips",
+            "fish+chips",
+            "google+plus",
+            "c++17",
+            "login page",
+            "username field",
+            "colleague meeting",
+            "colleague+banana",
+            "private key rotation",
+            "secret plans for the weekend",
+        ] {
+            assert_eq!(redact(benign), benign, "{benign}");
+        }
+    }
 
     /// Conformance corpus: every shape here leaked through
     /// at least one per-crate copy during the Remy rounds.

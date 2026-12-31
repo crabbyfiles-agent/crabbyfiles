@@ -1313,8 +1313,14 @@ impl NotificationServer {
                     }
                     // Redacted log: id + app slug + delivery,
                     // never the summary (message content).
+                    // Identity before delivery, and the
+                    // delivery kind as a bare token: the
+                    // parenthetical why in the delivery
+                    // label is wrapper-shaped to the shared
+                    // redactor and would mask the identity
+                    // verdict logged after it.
                     self.push_log(format!(
-                        "notify id={id} app={} delivery={} identity={}{}",
+                        "notify id={id} app={} identity={} delivery={}{}",
                         sanitize_text(
                             &self
                                 .center
@@ -1324,8 +1330,12 @@ impl NotificationServer {
                             128,
                             false
                         ),
-                        outcome.delivery.label(),
                         identity.label(),
+                        match outcome.delivery {
+                            crate::model::Delivery::Banner => "banner",
+                            crate::model::Delivery::Silent(_) => "silent",
+                            crate::model::Delivery::Suppressed(_) => "suppressed",
+                        },
                         if transient { " transient" } else { "" }
                     ));
                     if let Some(sound_outcome) = &sound_outcome {
