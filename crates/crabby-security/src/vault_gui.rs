@@ -972,9 +972,7 @@ impl VaultForm {
     /// timed operation before it records activity.
     pub fn auto_lock_remaining(&self, now_unix: u64) -> Option<u64> {
         let last = self.last_activity_unix?;
-        if self.unlocked.is_none() {
-            return None;
-        }
+        self.unlocked.as_ref()?;
         // Future-dated activity (clock jumped, then corrected)
         // fails closed instead of extending the deadline.
         if last > now_unix {

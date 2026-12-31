@@ -49,7 +49,7 @@ pub struct RecentFiles {
 /// 450 means 90, but 45 is not a view rotation.
 fn normalize_rotation(rotation: u64) -> u16 {
     let r = (rotation % 360) as u16;
-    if r % 90 == 0 {
+    if r.is_multiple_of(90) {
         r
     } else {
         0

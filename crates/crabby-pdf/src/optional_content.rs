@@ -2112,8 +2112,8 @@ impl OptionalContent {
             },
         };
         let mut names: Vec<String> = Vec::new();
-        match dict_get(usage, "Name") {
-            Some(value) => match self.resolve_value(value, resolve) {
+        if let Some(value) = dict_get(usage, "Name") {
+            match self.resolve_value(value, resolve) {
                 Value::Str(bytes) => names.push(decode_pdf_string(&bytes)),
                 Value::Array(items) => {
                     for item in &items {
@@ -2123,8 +2123,7 @@ impl OptionalContent {
                     }
                 }
                 _ => {}
-            },
-            None => {}
+            }
         }
         names.retain(|name| !name.trim().is_empty());
         if names.is_empty() {
