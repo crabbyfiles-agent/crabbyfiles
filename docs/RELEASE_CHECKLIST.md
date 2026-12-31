@@ -78,7 +78,14 @@ and does not imply that every planned asset shipped.
       `caldav_sync.rs:909` remains) and 6,861 warning
       diagnostics on a `--cap-lints warn` full run including
       cross-target duplicates — per-crate clippy cleanup
-      still owed, so this box stays unchecked.)
+      still owed, so this box stays unchecked.
+      2026-12-31 calendar crate: machine-applicable fixes
+      applied in 20 files incl the `caldav_sync.rs`
+      `never_loop` (single-probe block, semantics
+      preserved); calendar diagnostics 148 -> 61 incl
+      duplicates (88 -> 34 unique), remaining mostly
+      `too_many_arguments`/`type_complexity` needing API
+      decisions. Other crates still owed.)
 - [x] Parser fuzz suite passes (`crates/core/tests/fuzz_parsers.rs`).
       (2026-12-31, main `ac99c19f1`: 9/9 passed offline —
       archive/preview/config/sidecar parsers plus WAV and

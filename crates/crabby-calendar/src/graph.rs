@@ -1169,9 +1169,7 @@ fn graph_recurrence_json(event: &Event) -> Option<String> {
             }
         }
         Frequency::Yearly => {
-            if month.is_none() {
-                return None;
-            }
+            month?;
             match relative {
                 Some(_) => {
                     if weekdays.is_empty() || day_of_month.is_some() {

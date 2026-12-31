@@ -712,10 +712,7 @@ impl CalendarOAuthVault {
         now_unix: i64,
     ) -> Result<(String, Option<String>), String> {
         let token = self.mint(endpoint, now_unix)?;
-        let warning = match self.persist_rotation(store) {
-            Ok(_) => None,
-            Err(e) => Some(e),
-        };
+        let warning = self.persist_rotation(store).err();
         Ok((token, warning))
     }
 
