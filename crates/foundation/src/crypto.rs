@@ -494,7 +494,7 @@ impl Blake2sTree {
         block[..self.buffer_len].copy_from_slice(&self.buffer[..self.buffer_len]);
         self.compress(&block, total, true);
         let mut out = [0u8; 32];
-        for (chunk, word) in out.chunks_exact_mut(4).zip(self.h) {
+        for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(self.h) {
             chunk.copy_from_slice(&word.to_le_bytes());
         }
         out
@@ -700,7 +700,7 @@ impl RistrettoPoint {
     /// (the PAKE aborts on an identity shared element).
     pub fn mul_scalar_wide(&self, wide: &[u8; 64]) -> Self {
         let mut scalar = curve25519_dalek::scalar::Scalar::from_bytes_mod_order_wide(wide);
-        let out = Self(&self.0 * &scalar);
+        let out = Self(self.0 * scalar);
         // Best-effort wipe of our scalar copy (dalek's own scratch
         // handling is internal); black_box keeps the store live.
         scalar = curve25519_dalek::scalar::Scalar::ZERO;
@@ -709,11 +709,11 @@ impl RistrettoPoint {
     }
 
     pub fn add(&self, other: &Self) -> Self {
-        Self(&self.0 + &other.0)
+        Self(self.0 + other.0)
     }
 
     pub fn sub(&self, other: &Self) -> Self {
-        Self(&self.0 - &other.0)
+        Self(self.0 - other.0)
     }
 }
 

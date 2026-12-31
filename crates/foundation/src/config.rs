@@ -655,10 +655,10 @@ impl Config {
                 Some(Value::Table(inner)) => remove_from(inner, &parts[1..]),
                 _ => false,
             };
-            if removed {
-                if matches!(table.get(parts[0]), Some(Value::Table(inner)) if inner.is_empty()) {
-                    table.remove(parts[0]);
-                }
+            if removed
+                && matches!(table.get(parts[0]), Some(Value::Table(inner)) if inner.is_empty())
+            {
+                table.remove(parts[0]);
             }
             removed
         }
@@ -1348,7 +1348,7 @@ impl ValueParser {
                 // Between digits only: 0x_FF (prev is 'x') and
                 // 1_e3 (next is 'e', not a decimal digit) refuse.
                 let prev_ok = i > 0 && digit_ok(bytes[i - 1]);
-                let next_ok = bytes.get(i + 1).map_or(false, |n| digit_ok(*n));
+                let next_ok = bytes.get(i + 1).is_some_and(|n| digit_ok(*n));
                 if !prev_ok || !next_ok {
                     return Err(err(
                         self.line,
@@ -1400,7 +1400,7 @@ impl ValueParser {
                     };
                     if mag <= limit {
                         let value = if sign < 0 {
-                            (mag as i128 * -1) as i64
+                            -(mag as i128) as i64
                         } else {
                             mag as i64
                         };
@@ -1620,7 +1620,7 @@ mod tests {
 
     #[test]
     fn float_and_quoted_key_round_trips() {
-        for f in [0.0, -0.0, 1.0, 1e300, 1e-300, 123456789.123456789] {
+        for f in [0.0, -0.0, 1.0, 1e300, 1e-300, 123_456_789.123_456_79] {
             let mut c = Config::new();
             c.set("v", Value::Float(f));
             let back = Config::parse(&c.serialize()).unwrap();
