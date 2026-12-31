@@ -58,6 +58,15 @@ where:
   packaging/guest-agent/test-guest-agent-proof46.py passes
   29/29 hostile/false-ready guest-agent checks (fixture
   evidence only -- live guest/VM proof still owed);
+- packaging/distro/check-persistence.py passes both shipped
+  templates (home-only union and explicit full union), and
+  fails on a fixture conf with a path outside the live
+  user's home (read-only design check -- green ISO/QEMU/
+  LUKS/USB runs still owed);
+- tools/signing/test_release_dry_run.py regressions pass
+  (6 offline unittest cases for release-dry-run failure
+  handling and zip checks -- live update smoke still owed,
+  nothing signed/submitted);
 - android/check-android.py passes, and fails on a fixture whose
   Protocol.kt frame kind drifts from crates/core/src/nearby.rs
   (static lockstep only -- Gradle/device build still owed);
@@ -287,6 +296,30 @@ def test_checker(rows, tmp):
           and "29/29 checks passed" in proc.stdout,
           "guest-agent proof46 hostile suite passes (29/29, "
           "fixture evidence only)")
+    proc = run([sys.executable,
+                "packaging/distro/check-persistence.py"])
+    check(proc.returncode == 0
+          and "home-only union" in proc.stdout,
+          "persistence check passes home-only template")
+    proc = run([sys.executable,
+                "packaging/distro/check-persistence.py",
+                "--full-union"])
+    check(proc.returncode == 0
+          and "full union (explicit)" in proc.stdout,
+          "persistence check passes full-union template")
+    bad_conf = tmp / "bad-persistence.conf"
+    bad_conf.write_text("/etc union\n")
+    proc = run([sys.executable,
+                "packaging/distro/check-persistence.py",
+                str(bad_conf)])
+    check(proc.returncode == 1
+          and "outside the live user's home" in proc.stdout,
+          "persistence check fails on outside-home path")
+    proc = run([sys.executable,
+                "tools/signing/test_release_dry_run.py"])
+    check(proc.returncode == 0 and "Ran 6 tests" in proc.stderr
+          and proc.stderr.rstrip().endswith("OK"),
+          "release-dry-run regression suite passes (6 tests)")
     for script in ("packaging/aur/check-aur.py",
                    "packaging/check-suite-catalog.py"):
         for bad in (["--root", ".", "--root", "."],
