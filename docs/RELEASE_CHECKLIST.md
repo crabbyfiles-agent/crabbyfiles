@@ -107,6 +107,15 @@ and does not imply that every planned asset shipped.
       signed/spent; live site deploy and outreach stay
       chief/Roshan, screenshots/README accuracy still owed,
       so this box stays unchecked.)
+      (2026-12-31 partial, main `708140015`: two standalone
+      suites that nothing ran are now gate-guarded —
+      `tools/test_check_doc_links.py` 15/15 regressions and
+      `packaging/guest-agent/test-guest-agent-proof46.py`
+      29/29 hostile/false-ready checks, both wired into
+      `packaging/test-packaging.py` with pass-marker checks;
+      full test-packaging run green. Fixture/offline evidence
+      only; live guest/VM proof, screenshots/README accuracy
+      and live site deploy stay owed, box stays unchecked.)
 
 ## Quality gates
 - [ ] `cargo test --workspace` green (record the count).
