@@ -813,7 +813,12 @@ pub struct ImportPreview {
 /// accept without clamping or falling back.
 fn validate_known_core_key(key: &str, value: &ConfigValue) -> Result<(), String> {
     use settings as s;
-    let bad = |want: &str| Err(format!("invalid value for {key}: expected {want}"));
+    let bad = |want: &str| {
+        Err(format!(
+            "invalid value for {key:?}: expected {want}",
+            key = crate::core::bounded_echo(&key)
+        ))
+    };
     let as_bool = matches!(value, ConfigValue::Bool(_));
     let int_in = |allowed: &[u16]| match value {
         ConfigValue::Integer(v) => {
@@ -983,7 +988,10 @@ fn validate_import(text: &str) -> Result<Config, String> {
         match value {
             ConfigValue::String(s) => {
                 if s.chars().count() > MAX_VALUE_CHARS {
-                    return Err(format!("value for {key} exceeds {MAX_VALUE_CHARS} chars"));
+                    return Err(format!(
+                        "value for {key:?} exceeds {MAX_VALUE_CHARS} chars",
+                        key = crate::core::bounded_echo(&key)
+                    ));
                 }
                 // Bidi/zero-width format characters are refused
                 // in every value: they make a stored label or
@@ -991,7 +999,8 @@ fn validate_import(text: &str) -> Result<Config, String> {
                 // is (Trojan-Source style spoofing in the panel).
                 if s.chars().any(is_bidi_or_zero_width) {
                     return Err(format!(
-                        "value for {key} contains bidi or zero-width characters"
+                        "value for {key:?} contains bidi or zero-width characters",
+                        key = crate::core::bounded_echo(&key)
                     ));
                 }
                 // Extension overrides are single-line scalars
@@ -1002,16 +1011,23 @@ fn validate_import(text: &str) -> Result<Config, String> {
                 // allowance their owners already rely on).
                 let ext = key.starts_with("ext.");
                 if s.chars().any(|c| c.is_control() && (ext || c != '\t')) {
-                    return Err(format!("value for {key} contains control characters"));
+                    return Err(format!(
+                        "value for {key:?} contains control characters",
+                        key = crate::core::bounded_echo(&key)
+                    ));
                 }
                 Ok(())
             }
-            ConfigValue::Float(f) if !f.is_finite() => {
-                Err(format!("value for {key} is not finite"))
-            }
+            ConfigValue::Float(f) if !f.is_finite() => Err(format!(
+                "value for {key:?} is not finite",
+                key = crate::core::bounded_echo(&key)
+            )),
             ConfigValue::Array(items) => {
                 if depth > 4 || items.len() > 1024 {
-                    return Err(format!("value for {key} is nested or long beyond limits"));
+                    return Err(format!(
+                        "value for {key:?} is nested or long beyond limits",
+                        key = crate::core::bounded_echo(&key)
+                    ));
                 }
                 items
                     .iter()
@@ -1022,7 +1038,10 @@ fn validate_import(text: &str) -> Result<Config, String> {
             // non-finite / overlong leaf rides in unvalidated.
             ConfigValue::Table(map) => {
                 if depth > 4 || map.len() > 1024 {
-                    return Err(format!("value for {key} is nested or long beyond limits"));
+                    return Err(format!(
+                        "value for {key:?} is nested or long beyond limits",
+                        key = crate::core::bounded_echo(&key)
+                    ));
                 }
                 map.values()
                     .try_for_each(|v| validate_value(key, v, depth + 1))
@@ -1252,9 +1271,9 @@ pub fn resync_imported_applets_with(
                     module: plan.module.clone(),
                     ok: false,
                     note: format!(
-                        "{}: backend resync failed: {e}; imported values are stored \
+                        "{:?}: backend resync failed: {e}; imported values are stored \
                          in settings but not applied to the applet backend{stored_only}",
-                        plan.module
+                        crate::core::bounded_echo(&plan.module)
                     ),
                 },
             }
@@ -1802,7 +1821,8 @@ pub fn activate_applet(applet_id: &str) -> AppletActivation {
                             requires_confirmation,
                         },
                         None => AppletActivation::Unavailable(format!(
-                            "Settings page '{page}' is not in this panel yet"
+                            "Settings page '{page:?}' is not in this panel yet",
+                            page = crate::core::bounded_echo(&page)
                         )),
                     }
                 }

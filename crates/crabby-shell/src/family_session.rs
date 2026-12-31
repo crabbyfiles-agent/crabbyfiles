@@ -112,7 +112,10 @@ fn validate_identity(child: &str, category: Option<&str>, app: Option<&str>) -> 
     if child.contains(['=', ':']) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("invalid child identity: {child:?}"),
+            format!(
+                "invalid child identity: {child:?}",
+                child = crate::core::bounded_echo(&child)
+            ),
         ));
     }
     if let Some(category) = category {

@@ -3086,7 +3086,7 @@ pub fn apply_game_mode_with(cfg: &GameModeSettings, runner: Runner<'_>) -> ExecO
                         ExecStatus::Failed,
                         format!(
                             "game mode profile set to {profile} but read back {:?}; not claiming success",
-                            rb.stdout.trim()
+                            crate::core::bounded_echo(rb.stdout.trim())
                         ),
                         attempted,
                     );
@@ -3288,7 +3288,10 @@ pub fn start_capture_with(
     let Some(folder) = expand_home(&cfg.folder, home) else {
         return ExecOutcome::new(
             ExecStatus::Refused,
-            format!("capture folder {:?} failed validation", cfg.folder),
+            format!(
+                "capture folder {:?} failed validation",
+                crate::core::bounded_echo(&cfg.folder)
+            ),
             Vec::new(),
         );
     };
@@ -3392,7 +3395,7 @@ pub fn launch_argv(
     if !is_basename(&plan.executable) || plan.executable.starts_with('-') {
         return Err(format!(
             "executable {:?} is not a plain basename; refusing to launch",
-            plan.executable
+            crate::core::bounded_echo(&plan.executable)
         ));
     }
     let exe_path = if tool_exists(dirs, &plan.executable) {
@@ -3409,8 +3412,8 @@ pub fn launch_argv(
         }
         found.ok_or_else(|| {
             format!(
-                "{} not found on PATH or in ~/Games; nothing launched",
-                plan.executable
+                "{:?} not found on PATH or in ~/Games; nothing launched",
+                crate::core::bounded_echo(&plan.executable)
             )
         })?
     };

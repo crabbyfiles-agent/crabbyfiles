@@ -1424,11 +1424,27 @@ impl fmt::Display for SoundError {
             InvalidLowBatteryThreshold(p) => {
                 write!(f, "low-battery threshold {p}% is outside 0..=100")
             }
-            DuplicateApp(id) => write!(f, "duplicate per-app entry for {id}"),
-            UnknownApp(id) => write!(f, "no per-app sound settings for {id}"),
-            UnknownDevice(id) => write!(f, "unknown audio device {id}"),
+            DuplicateApp(id) => write!(
+                f,
+                "duplicate per-app entry for {id:?}",
+                id = crate::core::bounded_echo(&id)
+            ),
+            UnknownApp(id) => write!(
+                f,
+                "no per-app sound settings for {id:?}",
+                id = crate::core::bounded_echo(&id)
+            ),
+            UnknownDevice(id) => write!(
+                f,
+                "unknown audio device {id:?}",
+                id = crate::core::bounded_echo(&id)
+            ),
             WrongDirection { device } => {
-                write!(f, "device {device} is not usable in that direction")
+                write!(
+                    f,
+                    "device {device:?} is not usable in that direction",
+                    device = crate::core::bounded_echo(&device)
+                )
             }
             EmptyName(field) => write!(f, "{field} must not be empty"),
             TestSoundNeedsExplicitUserAction => {
@@ -1788,8 +1804,7 @@ impl SoundSettings {
                         out.push(format!(
                             "Selected {} device {:?} is currently unavailable; the backend default will be used.",
                             dir.name(),
-                            d.name
-                        ));
+                            crate::core::bounded_echo(&d.name)));
                     }
                     let rate = match dir {
                         Direction::Output => self.output_format.sample_rate.hz,
@@ -2125,7 +2140,10 @@ impl SoundSettings {
             if !seen.insert(seen_key) {
                 errors.push(SoundError::ParseError {
                     line,
-                    message: format!("duplicate key {key}"),
+                    message: format!(
+                        "duplicate key {key:?}",
+                        key = crate::core::bounded_echo(&key)
+                    ),
                 });
                 continue;
             }
@@ -2354,7 +2372,10 @@ impl SoundSettings {
                     if let Some(existing) = s.mic_privacy.per_app_allowed.get(&id).copied() {
                         errors.push(SoundError::ParseError {
                             line: 0,
-                            message: format!("duplicate micapp entry for {id}"),
+                            message: format!(
+                                "duplicate micapp entry for {id:?}",
+                                id = crate::core::bounded_echo(&id)
+                            ),
                         });
                         s.mic_privacy
                             .per_app_allowed
@@ -4206,7 +4227,11 @@ impl fmt::Display for ActionError {
             ),
             ActionError::NotPermitted(m) => write!(f, "not permitted: {m}"),
             ActionError::ConfirmationRequired(label) => {
-                write!(f, "{label} requires explicit confirmation")
+                write!(
+                    f,
+                    "{label:?} requires explicit confirmation",
+                    label = crate::core::bounded_echo(&label)
+                )
             }
             ActionError::NotFound(m) => write!(f, "{m}"),
             ActionError::Invalid(m) => write!(f, "invalid: {m}"),
@@ -5198,7 +5223,10 @@ pub fn set_default_device_with(runner: Runner<'_>, input: bool, name: &str) -> E
     if !valid_device_name(name) {
         return ExecOutcome::new(
             ExecStatus::Refused,
-            format!("device name {name:?} failed validation; nothing changed"),
+            format!(
+                "device name {name:?} failed validation; nothing changed",
+                name = crate::core::bounded_echo(&name)
+            ),
             attempted,
         );
     }
@@ -5221,7 +5249,7 @@ pub fn set_default_device_with(runner: Runner<'_>, input: bool, name: &str) -> E
                         format!(
                             "default {} set to {name} but read back {:?}; not claiming success",
                             if input { "input" } else { "output" },
-                            rb.stdout.trim()
+                            crate::core::bounded_echo(rb.stdout.trim())
                         ),
                         attempted,
                     );
@@ -7499,7 +7527,7 @@ mod chief0741_tests {
         assert!(matches!(
             &errors[0],
             SoundError::ParseError { line, message }
-                if *line == 40_001 && message == "duplicate key app.01.app_id"
+                if *line == 40_001 && message == "duplicate key \"app.01.app_id\""
         ));
         // Validate: duplicate app errors per repeat, in order.
         let mut s = SoundSettings::default();

@@ -177,13 +177,30 @@ pub enum PolicyError {
 impl std::fmt::Display for PolicyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            PolicyError::UnknownPolicy(id) => write!(f, "unknown policy: {id}"),
-            PolicyError::ValueRequired(id) => write!(f, "policy {id} needs a value when enabled"),
+            PolicyError::UnknownPolicy(id) => write!(
+                f,
+                "unknown policy: {id:?}",
+                id = crate::core::bounded_echo(&id)
+            ),
+            PolicyError::ValueRequired(id) => write!(
+                f,
+                "policy {id:?} needs a value when enabled",
+                id = crate::core::bounded_echo(&id)
+            ),
             PolicyError::ValueNotAllowed { id, value } => {
-                write!(f, "value {value:?} is not allowed for policy {id}")
+                write!(
+                    f,
+                    "value {value:?} is not allowed for policy {id:?}",
+                    value = crate::core::bounded_echo(&value),
+                    id = crate::core::bounded_echo(&id)
+                )
             }
             PolicyError::ValueOutOfRange { id, value } => {
-                write!(f, "value {value} is out of range for policy {id}")
+                write!(
+                    f,
+                    "value {value} is out of range for policy {id:?}",
+                    id = crate::core::bounded_echo(&id)
+                )
             }
             PolicyError::TextTooLong(n) => write!(f, "text is {n} bytes (max {MAX_TEXT_BYTES})"),
         }

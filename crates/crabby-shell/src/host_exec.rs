@@ -556,8 +556,12 @@ pub fn execute_repair(dir: &Path, token: &str, now: i64) -> Result<Vec<String>, 
                         aside.display()
                     ));
                 }
-                std::fs::rename(&path, &aside)
-                    .map_err(|e| format!("quarantine rename failed for {module}: {e}"))?;
+                std::fs::rename(&path, &aside).map_err(|e| {
+                    format!(
+                        "quarantine rename failed for {module:?}: {e}",
+                        module = crate::core::bounded_echo(&module)
+                    )
+                })?;
                 quarantined += 1;
                 rows.push(format!(
                     "quarantined:{module}:renamed aside to {module}.txt.quarantine-{now} (never deleted, backup copy kept)"
@@ -573,8 +577,12 @@ pub fn execute_repair(dir: &Path, token: &str, now: i64) -> Result<Vec<String>, 
                         .unwrap_or_default(),
                     None => text.clone(),
                 };
-                let parsed = PanelState::parse_checked(kind, &body)
-                    .map_err(|e| format!("migration refused for {module}: {e}"))?;
+                let parsed = PanelState::parse_checked(kind, &body).map_err(|e| {
+                    format!(
+                        "migration refused for {module:?}: {e}",
+                        module = crate::core::bounded_echo(&module)
+                    )
+                })?;
                 write_atomic_0600(&path, &format!("{}\n", parsed.to_text_for(kind)))?;
                 migrated += 1;
                 rows.push(format!(

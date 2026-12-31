@@ -922,8 +922,9 @@ pub fn audit_catalog() -> Vec<String> {
                     || crate::settings_applet_backends::has_backend(module) =>
             {
                 problems.push(format!(
-                    "stored page {} module {module} has a host/applet backend; reclassify",
-                    p.id
+                    "stored page {} module {module:?} has a host/applet backend; reclassify",
+                    p.id,
+                    module = crate::core::bounded_echo(&module)
                 ))
             }
             _ => {}
@@ -931,8 +932,9 @@ pub fn audit_catalog() -> Vec<String> {
         if let Some(module) = p.ext_module {
             match settings_registry::page_for_module(module) {
                 None => problems.push(format!(
-                    "page {} references unregistered module {module}",
-                    p.id
+                    "page {} references unregistered module {module:?}",
+                    p.id,
+                    module = crate::core::bounded_echo(&module)
                 )),
                 // A module may be shared by pages in several
                 // categories (apps -> DefaultApps + Startup);
@@ -943,8 +945,9 @@ pub fn audit_catalog() -> Vec<String> {
                         .any(|q| q.ext_module == Some(module) && q.category == ext.category) =>
                 {
                     problems.push(format!(
-                        "module {module} has no host page in its category {:?}",
-                        ext.category
+                        "module {module:?} has no host page in its category {:?}",
+                        ext.category,
+                        module = crate::core::bounded_echo(&module)
                     ))
                 }
                 _ => {}
@@ -958,7 +961,10 @@ pub fn audit_catalog() -> Vec<String> {
     }
     for ext in settings_registry::PAGES {
         if !CORE_PAGES.iter().any(|p| p.ext_module == Some(ext.module)) {
-            problems.push(format!("extension module {} has no core page", ext.module));
+            problems.push(format!(
+                "extension module {:?} has no core page",
+                crate::core::bounded_echo(&ext.module)
+            ));
         }
     }
     for bundle in Bundle::ALL {

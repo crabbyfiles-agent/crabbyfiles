@@ -2351,12 +2351,14 @@ fn validate_pref(kind: PanelKind, key: &str, value: &str) -> Result<String, Stri
     }
     if (key == "desktop_folder" || key == "save_folder") && value.split('/').any(|p| p == "..") {
         return Err(format!(
-            "{name} {key} refused: parent-directory components are not stored"
+            "{name} {key:?} refused: parent-directory components are not stored",
+            key = crate::core::bounded_echo(&key)
         ));
     }
     if matches!(key, "typed_content_logging" | "keylogging") && value == "true" {
         return Err(format!(
-            "{name} {key} refused: typed content is never logged and no keylogging exists"
+            "{name} {key:?} refused: typed content is never logged and no keylogging exists",
+            key = crate::core::bounded_echo(&key)
         ));
     }
     if matches!(
@@ -2365,7 +2367,8 @@ fn validate_pref(kind: PanelKind, key: &str, value: &str) -> Result<String, Stri
     ) && value == "true"
     {
         return Err(format!(
-            "{name} {key} refused: secrets, contents and paths are always excluded"
+            "{name} {key:?} refused: secrets, contents and paths are always excluded",
+            key = crate::core::bounded_echo(&key)
         ));
     }
     if key == "query_logging" && value == "true" {
@@ -2384,8 +2387,7 @@ fn validate_pref(kind: PanelKind, key: &str, value: &str) -> Result<String, Stri
     ) && value != "deny"
     {
         return Err(format!(
-            "{name} {key} refused: extension sandbox defaults are deny-by-default; network, filesystem and credential access are never granted by default"
-        ));
+            "{name} {key:?} refused: extension sandbox defaults are deny-by-default; network, filesystem and credential access are never granted by default", key = crate::core::bounded_echo(&key)));
     }
     if key == "auto_fix" && value == "true" {
         return Err(format!(
@@ -2402,8 +2404,9 @@ fn validate_pref(kind: PanelKind, key: &str, value: &str) -> Result<String, Stri
         PrefKind::Bool => match value {
             "true" | "false" => Ok(value.to_string()),
             _ => Err(format!(
-                "{name} {key} refused: expected true or false, got {value:?}",
-                value = crate::core::bounded_echo(value)
+                "{name} {key:?} refused: expected true or false, got {value:?}",
+                value = crate::core::bounded_echo(value),
+                key = crate::core::bounded_echo(&key)
             )),
         },
         PrefKind::Num(lo, hi) => {
@@ -2415,7 +2418,8 @@ fn validate_pref(kind: PanelKind, key: &str, value: &str) -> Result<String, Stri
             })?;
             if n < lo || n > hi {
                 return Err(format!(
-                    "{name} {key}={n} is out of bounds ({lo}..={hi}); refusing, not clamping"
+                    "{name} {key:?}={n} is out of bounds ({lo}..={hi}); refusing, not clamping",
+                    key = crate::core::bounded_echo(&key)
                 ));
             }
             Ok(n.to_string())
@@ -2425,17 +2429,17 @@ fn validate_pref(kind: PanelKind, key: &str, value: &str) -> Result<String, Stri
                 Ok(value.to_string())
             } else {
                 Err(format!(
-                    "{name} {key} refused: {value:?} is not one of {}",
+                    "{name} {key:?} refused: {value:?} is not one of {}",
                     choices.join("|"),
-                    value = crate::core::bounded_echo(value)
+                    value = crate::core::bounded_echo(value),
+                    key = crate::core::bounded_echo(&key)
                 ))
             }
         }
         PrefKind::Text(max) => {
             if value.chars().count() > max || value.chars().any(|c| c.is_control()) {
                 return Err(format!(
-                    "{name} {key} refused: text must be at most {max} characters with no control characters"
-                ));
+                    "{name} {key:?} refused: text must be at most {max} characters with no control characters", key = crate::core::bounded_echo(&key)));
             }
             if key == "save_folder" && value.split('/').any(|p| p == "..") {
                 return Err(format!(
@@ -3089,7 +3093,10 @@ fn parse_state(kind: PanelKind, text: &str) -> Result<PanelState, String> {
             continue;
         }
         let Some((key, value)) = line.split_once('=') else {
-            return Err(format!("{name} state refused: malformed line {line:?}"));
+            return Err(format!(
+                "{name} state refused: malformed line {line:?}",
+                line = crate::core::bounded_echo(&line)
+            ));
         };
         let (key, value) = (key.trim(), value.trim());
         if key == "panel" {
@@ -3113,7 +3120,10 @@ fn parse_state(kind: PanelKind, text: &str) -> Result<PanelState, String> {
             }
         } else {
             if seen_prefs.contains(&key) {
-                return Err(format!("{name} state refused: duplicate key {key}"));
+                return Err(format!(
+                    "{name} state refused: duplicate key {key:?}",
+                    key = crate::core::bounded_echo(&key)
+                ));
             }
             seen_prefs.push(key);
             let canonical = validate_pref(kind, key, value)?;
@@ -3172,7 +3182,10 @@ fn parse_state(kind: PanelKind, text: &str) -> Result<PanelState, String> {
             id
         };
         if ids.contains(&scoped) {
-            return Err(format!("{name} state refused: duplicate item {scoped}"));
+            return Err(format!(
+                "{name} state refused: duplicate item {scoped:?}",
+                scoped = crate::core::bounded_echo(&scoped)
+            ));
         }
         ids.push(scoped);
     }
@@ -4382,7 +4395,10 @@ impl PanelSurface {
                             p[0], p[1], p[2], p[4]
                         ));
                     }
-                    None => out.push(format!("plan_paste:no entry {arg:?} in the panel")),
+                    None => out.push(format!(
+                        "plan_paste:no entry {arg:?} in the panel",
+                        arg = crate::core::bounded_echo(&arg)
+                    )),
                 }
                 preview(&mut out, "nothing was pasted; the portal leg is owed");
             }
@@ -4404,7 +4420,10 @@ impl PanelSurface {
                         out.push(format!("hit:{glyph}:{name}:symbols"));
                     }
                 }
-                out.push(format!("plan_search:{hits} hit(s) for {arg:?}"));
+                out.push(format!(
+                    "plan_search:{hits} hit(s) for {arg:?}",
+                    arg = crate::core::bounded_echo(&arg)
+                ));
                 preview(&mut out, "search is local catalogue only");
             }
             (PanelKind::Emoji, "insert-plan") => {
@@ -4497,7 +4516,7 @@ impl PanelSurface {
                             p[0], p[1], p[2], s.pref("close_migrates_to")
                         ));
                     }
-                    None => out.push(format!("plan_desktop:no desktop {arg:?}; creating one adds an empty desktop to the strip")),
+                    None => out.push(format!("plan_desktop:no desktop {arg:?}; creating one adds an empty desktop to the strip", arg = crate::core::bounded_echo(&arg))),
                 }
                 preview(
                     &mut out,
@@ -4553,7 +4572,10 @@ impl PanelSurface {
                             .unwrap_or("not on grid");
                         out.push(format!("plan_tile:{id} ({label}) is {state}; its live state is sourced from the {source}"));
                     }
-                    None => out.push(format!("plan_tile:no catalogue tile {arg:?}")),
+                    None => out.push(format!(
+                        "plan_tile:no catalogue tile {arg:?}",
+                        arg = crate::core::bounded_echo(&arg)
+                    )),
                 }
                 preview(&mut out, "no tile was toggled live");
             }
@@ -4669,7 +4691,10 @@ impl PanelSurface {
                         let p: Vec<&str> = item.split(':').collect();
                         out.push(format!("plan_job:{} is {}; {} page(s) x{} copies, duplex {}, {}; pause, resume, cancel and reorder are plans until the CUPS leg confirms", p[0], p[2], p[3], p[4], p[5], p[6]));
                     }
-                    None => out.push(format!("plan_job:no job {arg:?} in the modelled queue")),
+                    None => out.push(format!(
+                        "plan_job:no job {arg:?} in the modelled queue",
+                        arg = crate::core::bounded_echo(&arg)
+                    )),
                 }
                 preview(&mut out, "no job state changed on a real printer");
             }
@@ -5618,7 +5643,8 @@ fn apply_set(
                     && state.items.iter().any(|i| i == "airplane:on")
                 {
                     return Err(format!(
-                        "{name} state refused: {target} cannot turn on under airplane mode"
+                        "{name} state refused: {target:?} cannot turn on under airplane mode",
+                        target = crate::core::bounded_echo(&target)
                     ));
                 }
                 let item = state
@@ -6015,7 +6041,7 @@ fn apply_set(
                 if scope == "opacity" {
                     let new: i64 = value.parse().unwrap_or(-1);
                     if new < floor {
-                        return Err(format!("{name} opacity={value} is out of bounds (floor {floor}..=100); refusing, not clamping"));
+                        return Err(format!("{name} opacity={value:?} is out of bounds (floor {floor}..=100); refusing, not clamping", value = crate::core::bounded_echo(&value)));
                     }
                 }
                 let mut p: Vec<String> = item.split(':').map(str::to_string).collect();
@@ -6196,9 +6222,8 @@ fn apply_set(
                             }
                             if signature_required && p[4] != "signed" {
                                 return Err(format!(
-                                    "{name} enabled refused: signature required and this extension is {}",
-                                    p[4]
-                                ));
+                                    "{name} enabled refused: signature required and this extension is {:?}",
+                                    crate::core::bounded_echo(&p[4])));
                             }
                         }
                         p[3] = if value == "true" {
@@ -6405,7 +6430,8 @@ fn apply_set(
                 let p: Vec<&str> = item.split(':').collect();
                 if value == "skipped" && p[3] != "yes" {
                     return Err(format!(
-                        "{name} state refused: step {target} is not skippable"
+                        "{name} state refused: step {target:?} is not skippable",
+                        target = crate::core::bounded_echo(&target)
                     ));
                 }
                 if target == "finish" && value == "done" && !privacy_done {
@@ -6735,7 +6761,7 @@ fn apply_set(
             state.pref("volume_cap_pct").parse().unwrap_or(100)
         };
         if vol > cap {
-            return Err(format!("{name} {key}={} is out of bounds (volume {vol}% over cap {cap}%); refusing, not clamping", canonical));
+            return Err(format!("{name} {key:?}={} is out of bounds (volume {vol}% over cap {cap}%); refusing, not clamping", canonical, key = crate::core::bounded_echo(&key)));
         }
     }
     if kind == PanelKind::SearchProviders && (key == "web_enabled" || key == "web_provider") {
@@ -6751,7 +6777,8 @@ fn apply_set(
         };
         if web == "true" && provider == "none" {
             return Err(format!(
-                "{name} {key} refused: choose a web provider before enabling web search"
+                "{name} {key:?} refused: choose a web provider before enabling web search",
+                key = crate::core::bounded_echo(&key)
             ));
         }
     }
@@ -6767,7 +6794,7 @@ fn apply_set(
             state.pref("quiet_end_hour").parse().unwrap_or(0)
         };
         if start == end {
-            return Err(format!("{name} {key}={canonical} is out of bounds (quiet hours need distinct start and end); refusing, not clamping"));
+            return Err(format!("{name} {key:?}={canonical} is out of bounds (quiet hours need distinct start and end); refusing, not clamping", key = crate::core::bounded_echo(&key)));
         }
     }
     if kind == PanelKind::Oobe && key == "completed" && canonical == "true" {
@@ -6837,7 +6864,8 @@ fn apply_set(
         };
         if state.pref(other) != "true" {
             return Err(format!(
-                "{name} {key} refused: a password or PIN sign-in option must remain"
+                "{name} {key:?} refused: a password or PIN sign-in option must remain",
+                key = crate::core::bounded_echo(&key)
             ));
         }
     }
@@ -6936,7 +6964,10 @@ fn apply_set(
         && canonical == "true"
         && state.pref("airplane_mode") == "true"
     {
-        return Err(format!("{name} {key} refused: airplane mode is on"));
+        return Err(format!(
+            "{name} {key:?} refused: airplane mode is on",
+            key = crate::core::bounded_echo(&key)
+        ));
     }
     state.set_pref(key, canonical.clone());
     // Cascades keep stored state coherent/loadable (proof33).
@@ -7247,7 +7278,10 @@ fn apply_add(kind: PanelKind, state: &mut PanelState, value: &str) -> Result<Str
             validate_item(kind, value)?;
             let id = value.split(':').next().unwrap_or("");
             if state.items.iter().any(|i| i.split(':').next() == Some(id)) {
-                return Err(format!("{name} add refused: target {id} already exists"));
+                return Err(format!(
+                    "{name} add refused: target {id:?} already exists",
+                    id = crate::core::bounded_echo(&id)
+                ));
             }
             if state.items.len() >= 32 {
                 return Err(format!(
@@ -7355,7 +7389,10 @@ fn apply_add(kind: PanelKind, state: &mut PanelState, value: &str) -> Result<Str
                 DESKTOP_MENU_CATALOGUE.iter().find(|(id, ..)| *id == value)
             {
                 if state.items.iter().any(|i| i.split(':').next() == Some(id)) {
-                    return Err(format!("{name} add refused: entry {id} already exists"));
+                    return Err(format!(
+                        "{name} add refused: entry {id:?} already exists",
+                        id = crate::core::bounded_echo(&id)
+                    ));
                 }
                 state.items.push(format!("{id}:{label}:{mkind}:shown"));
                 return Ok(format!("{name} entry {id} added stored"));
@@ -7490,7 +7527,10 @@ fn apply_add(kind: PanelKind, state: &mut PanelState, value: &str) -> Result<Str
                 .find(|(id, ..)| *id == value)
             {
                 if state.items.iter().any(|i| i.split(':').next() == Some(id)) {
-                    return Err(format!("{name} add refused: provider {id} already exists"));
+                    return Err(format!(
+                        "{name} add refused: provider {id:?} already exists",
+                        id = crate::core::bounded_echo(&id)
+                    ));
                 }
                 let enabled = if *pkind == "web" { "false" } else { "true" };
                 state

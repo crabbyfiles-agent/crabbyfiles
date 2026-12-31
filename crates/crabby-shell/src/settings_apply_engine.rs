@@ -1568,7 +1568,11 @@ pub fn verify_plan(runner: &dyn CommandRunner, plan: &BackendPlan, via: &str) ->
             let got = collapse_ws(&out.stdout);
             let got: String = got.chars().take(80).collect();
             return VerifyOutcome::Mismatch {
-                detail: format!("read back {} = {got:?}", check.label),
+                detail: format!(
+                    "read back {} = {got:?}",
+                    check.label,
+                    got = crate::core::bounded_echo(&got)
+                ),
             };
         }
     }
@@ -1978,7 +1982,10 @@ pub fn run_config_change_batch_with_cfg(
                     }
                 },
                 None => StepOutcome::StoredOnly {
-                    reason: format!("no host executor for {module}"),
+                    reason: format!(
+                        "no host executor for {module:?}",
+                        module = crate::core::bounded_echo(&module)
+                    ),
                 },
             }
         };

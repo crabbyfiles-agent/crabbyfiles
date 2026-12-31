@@ -129,11 +129,16 @@ impl std::fmt::Display for ExplorerError {
             ExplorerError::InvalidPath(p) => {
                 write!(
                     f,
-                    "invalid folder path: {p:?} (1..={MAX_PATH_LEN} bytes, no control characters)"
+                    "invalid folder path: {p:?} (1..={MAX_PATH_LEN} bytes, no control characters)",
+                    p = crate::core::bounded_echo(&p)
                 )
             }
             ExplorerError::DuplicatePath(p) => {
-                write!(f, "duplicate folder-view path: {p:?}")
+                write!(
+                    f,
+                    "duplicate folder-view path: {p:?}",
+                    p = crate::core::bounded_echo(&p)
+                )
             }
             ExplorerError::TextTooLong(n) => {
                 write!(f, "text is {n} bytes (max {MAX_TEXT_BYTES})")

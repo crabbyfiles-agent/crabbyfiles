@@ -240,7 +240,10 @@ fn check_language(errors: &mut Vec<ValidationError>, field: &'static str, tag: &
             errors,
             field,
             "invalid_language",
-            format!("{tag:?} is not a language tag like \"en\" or \"en-US\""),
+            format!(
+                "{tag:?} is not a language tag like \"en\" or \"en-US\"",
+                tag = crate::core::bounded_echo(&tag)
+            ),
         );
     }
 }

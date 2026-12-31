@@ -1988,7 +1988,10 @@ impl TimeLanguageSettings {
         if !valid_timezone(&self.time.timezone) {
             err(
                 "time.timezone",
-                format!("unknown time zone {:?}", self.time.timezone),
+                format!(
+                    "unknown time zone {:?}",
+                    crate::core::bounded_echo(&self.time.timezone)
+                ),
             );
         }
         if self.time.sync == ClockSync::Automatic {
@@ -2005,7 +2008,10 @@ impl TimeLanguageSettings {
                 if !valid_hostname(server) {
                     err(
                         "time.ntp_servers",
-                        format!("invalid NTP server hostname {server:?}"),
+                        format!(
+                            "invalid NTP server hostname {server:?}",
+                            server = crate::core::bounded_echo(&server)
+                        ),
                     );
                 }
             }
@@ -2038,13 +2044,19 @@ impl TimeLanguageSettings {
         if region_info(&self.region.country).is_none() {
             err(
                 "region.country",
-                format!("unknown region {:?}", self.region.country),
+                format!(
+                    "unknown region {:?}",
+                    crate::core::bounded_echo(&self.region.country)
+                ),
             );
         }
         if !valid_currency(&self.region.currency) {
             err(
                 "region.currency",
-                format!("unknown currency {:?}", self.region.currency),
+                format!(
+                    "unknown currency {:?}",
+                    crate::core::bounded_echo(&self.region.currency)
+                ),
             );
         }
 
@@ -2133,7 +2145,7 @@ impl TimeLanguageSettings {
                 "speech.tts_voice",
                 format!(
                     "voice {:?} does not match locale {}",
-                    self.speech.tts_voice,
+                    crate::core::bounded_echo(&self.speech.tts_voice),
                     self.speech.tts_locale.code()
                 ),
             );
@@ -2153,7 +2165,10 @@ impl TimeLanguageSettings {
         if self.speech.dictation_enabled && !valid_shortcut(&self.speech.dictation_shortcut) {
             err(
                 "speech.dictation_shortcut",
-                format!("invalid shortcut {:?}", self.speech.dictation_shortcut),
+                format!(
+                    "invalid shortcut {:?}",
+                    crate::core::bounded_echo(&self.speech.dictation_shortcut)
+                ),
             );
         }
         if self.speech.retain_recordings {
@@ -2409,7 +2424,10 @@ impl TimeLanguageSettings {
             if seen_keys.contains(canon.as_str()) {
                 dup_errs.push(ValidationError::new(
                     "config.duplicate",
-                    format!("duplicate key {k:?} ignored; first value wins"),
+                    format!(
+                        "duplicate key {k:?} ignored; first value wins",
+                        k = crate::core::bounded_echo(&k)
+                    ),
                 ));
                 continue;
             }

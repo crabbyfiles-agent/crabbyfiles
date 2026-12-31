@@ -130,14 +130,30 @@ pub enum SpacesError {
 impl std::fmt::Display for SpacesError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            SpacesError::InvalidName(n) => write!(f, "invalid name: {n:?}"),
-            SpacesError::DiskTooSmall { id, bytes } => {
-                write!(f, "disk {id} is {bytes} bytes (min {MIN_DISK_BYTES})")
+            SpacesError::InvalidName(n) => {
+                write!(f, "invalid name: {n:?}", n = crate::core::bounded_echo(&n))
             }
-            SpacesError::DuplicateDisk(id) => write!(f, "disk {id} is already in the pool"),
-            SpacesError::DuplicateSpace(n) => write!(f, "space {n:?} already exists"),
+            SpacesError::DiskTooSmall { id, bytes } => {
+                write!(
+                    f,
+                    "disk {id:?} is {bytes} bytes (min {MIN_DISK_BYTES})",
+                    id = crate::core::bounded_echo(&id)
+                )
+            }
+            SpacesError::DuplicateDisk(id) => write!(
+                f,
+                "disk {id:?} is already in the pool",
+                id = crate::core::bounded_echo(&id)
+            ),
+            SpacesError::DuplicateSpace(n) => write!(
+                f,
+                "space {n:?} already exists",
+                n = crate::core::bounded_echo(&n)
+            ),
             SpacesError::PoolFull => write!(f, "pool holds the maximum entries"),
-            SpacesError::NotFound(n) => write!(f, "not found: {n}"),
+            SpacesError::NotFound(n) => {
+                write!(f, "not found: {n:?}", n = crate::core::bounded_echo(&n))
+            }
             SpacesError::NotEnoughDisks { resiliency, have } => write!(
                 f,
                 "{} needs at least {} disks, pool has {have}",
@@ -145,7 +161,11 @@ impl std::fmt::Display for SpacesError {
                 resiliency.min_disks()
             ),
             SpacesError::ZeroByteSpace(n) => {
-                write!(f, "space {n:?} has zero provisioned bytes")
+                write!(
+                    f,
+                    "space {n:?} has zero provisioned bytes",
+                    n = crate::core::bounded_echo(&n)
+                )
             }
             SpacesError::ExceedsUsable { want, usable } => {
                 write!(f, "space of {want} bytes exceeds usable {usable} bytes")

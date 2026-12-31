@@ -209,7 +209,8 @@ fn validate_session_id(session_id: &str) -> Result<(), String> {
     }
     if session_id.starts_with('-') {
         return Err(format!(
-            "session id {session_id:?} starts with '-', refusing to pass it as an argument"
+            "session id {session_id:?} starts with '-', refusing to pass it as an argument",
+            session_id = crate::core::bounded_echo(&session_id)
         ));
     }
     if !session_id
@@ -217,7 +218,8 @@ fn validate_session_id(session_id: &str) -> Result<(), String> {
         .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     {
         return Err(format!(
-            "session id {session_id:?} contains characters outside [A-Za-z0-9_-]"
+            "session id {session_id:?} contains characters outside [A-Za-z0-9_-]",
+            session_id = crate::core::bounded_echo(&session_id)
         ));
     }
     Ok(())
@@ -239,7 +241,8 @@ fn validate_display(display: &str) -> Result<(), String> {
     }
     if display.starts_with('-') {
         return Err(format!(
-            "display name {display:?} starts with '-', refusing to pass it as an argument"
+            "display name {display:?} starts with '-', refusing to pass it as an argument",
+            display = crate::core::bounded_echo(&display)
         ));
     }
     if !display
@@ -247,12 +250,14 @@ fn validate_display(display: &str) -> Result<(), String> {
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '/' | ':'))
     {
         return Err(format!(
-            "display name {display:?} contains characters outside [A-Za-z0-9._/:-]"
+            "display name {display:?} contains characters outside [A-Za-z0-9._/:-]",
+            display = crate::core::bounded_echo(&display)
         ));
     }
     let Some((_, number)) = display.rsplit_once(':') else {
         return Err(format!(
-            "display name {display:?} has no ':' display number"
+            "display name {display:?} has no ':' display number",
+            display = crate::core::bounded_echo(&display)
         ));
     };
     let (display_number, screen_number) = match number.split_once('.') {
@@ -262,7 +267,8 @@ fn validate_display(display: &str) -> Result<(), String> {
     let digits = |value: &str| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
     if !digits(display_number) || screen_number.is_some_and(|screen| !digits(screen)) {
         return Err(format!(
-            "display name {display:?} does not end in a numeric display[.screen] number"
+            "display name {display:?} does not end in a numeric display[.screen] number",
+            display = crate::core::bounded_echo(&display)
         ));
     }
     Ok(())
@@ -617,7 +623,8 @@ impl CommandExecutor {
         }
         if args.iter().any(|arg| arg.contains('\0')) {
             return Err(format!(
-                "plan for {program:?} contains a NUL byte in argv; refusing to run"
+                "plan for {program:?} contains a NUL byte in argv; refusing to run",
+                program = crate::core::bounded_echo(&program)
             ));
         }
 
@@ -627,7 +634,12 @@ impl CommandExecutor {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|error| format!("failed to spawn {program:?}: {error}"))?;
+            .map_err(|error| {
+                format!(
+                    "failed to spawn {program:?}: {error}",
+                    program = crate::core::bounded_echo(&program)
+                )
+            })?;
 
         let stderr_handle = match child.stderr.take() {
             Some(stderr) => match drain_stderr(stderr) {
@@ -639,7 +651,8 @@ impl CommandExecutor {
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(format!(
-                        "failed to start stderr drainer for {program:?}: {error}"
+                        "failed to start stderr drainer for {program:?}: {error}",
+                        program = crate::core::bounded_echo(&program)
                     ));
                 }
             },
@@ -654,7 +667,10 @@ impl CommandExecutor {
                     if status.success() {
                         return Ok(());
                     }
-                    let mut message = format!("{program:?} exited with {status}");
+                    let mut message = format!(
+                        "{program:?} exited with {status}",
+                        program = crate::core::bounded_echo(&program)
+                    );
                     if !stderr.is_empty() {
                         message.push_str(": ");
                         message.push_str(&stderr);
@@ -673,7 +689,8 @@ impl CommandExecutor {
                         return Err(format!(
                             "{program:?} timed out after {}s and was killed \
                              (the request may still have reached logind)",
-                            self.timeout_secs
+                            self.timeout_secs,
+                            program = crate::core::bounded_echo(&program)
                         ));
                     }
                     std::thread::sleep(
@@ -686,7 +703,10 @@ impl CommandExecutor {
                     let _ = child.kill();
                     let _ = child.wait();
                     let _ = collect_stderr(stderr_handle);
-                    return Err(format!("failed to wait on {program:?}: {error}"));
+                    return Err(format!(
+                        "failed to wait on {program:?}: {error}",
+                        program = crate::core::bounded_echo(&program)
+                    ));
                 }
             }
         }
@@ -700,8 +720,14 @@ impl ActuatorExecutor for CommandExecutor {
         // labelled `/bin/true` exits 0 without locking).
         if !argv_matches_action(plan) {
             return Err(format!(
-                "argv {:?} is not the planned command for {:?}; refusing a forged plan",
-                plan.argv, plan.action
+                "argv {argv:?} is not the planned command for {:?}; refusing a forged plan",
+                plan.action,
+                argv = plan
+                    .argv
+                    .iter()
+                    .take(8)
+                    .map(|a| crate::core::bounded_echo(a))
+                    .collect::<Vec<_>>()
             ));
         }
         let Some((program, args)) = plan.argv.split_first() else {
@@ -712,7 +738,8 @@ impl ActuatorExecutor for CommandExecutor {
         };
         let Some(path) = resolve_trusted_program(program) else {
             return Err(format!(
-                "failed to spawn {program:?}: not found in trusted system directories"
+                "failed to spawn {program:?}: not found in trusted system directories",
+                program = crate::core::bounded_echo(&program)
             ));
         };
         self.run_resolved(&path, args)
@@ -869,9 +896,15 @@ pub fn execute_batch<E: ActuatorExecutor + ?Sized>(
             results.push((
                 plan.action,
                 Err(format!(
-                    "not attempted: argv {:?} is not the planned command for {:?}; \
+                    "not attempted: argv {argv:?} is not the planned command for {:?}; \
                      refusing a forged plan",
-                    plan.argv, plan.action
+                    plan.action,
+                    argv = plan
+                        .argv
+                        .iter()
+                        .take(8)
+                        .map(|a| crate::core::bounded_echo(a))
+                        .collect::<Vec<_>>()
                 )),
             ));
             continue;

@@ -61,19 +61,35 @@ pub enum AppletsError {
 impl fmt::Display for AppletsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            AppletsError::UnknownApplet(id) => write!(f, "unknown applet: {id}"),
+            AppletsError::UnknownApplet(id) => write!(
+                f,
+                "unknown applet: {id:?}",
+                id = crate::core::bounded_echo(&id)
+            ),
             AppletsError::UnsafeLaunch(why) => write!(f, "refused launch plan: {why}"),
             AppletsError::NotImplemented { applet, reason } => {
-                write!(f, "{applet} has no Crabby equivalent yet: {reason}")
+                write!(
+                    f,
+                    "{applet:?} has no Crabby equivalent yet: {reason}",
+                    applet = crate::core::bounded_echo(&applet)
+                )
             }
             AppletsError::InvalidCredentialMeta(why) => {
                 write!(f, "invalid credential metadata: {why}")
             }
             AppletsError::DuplicateCredential(id) => {
-                write!(f, "credential entry already exists: {id}")
+                write!(
+                    f,
+                    "credential entry already exists: {id:?}",
+                    id = crate::core::bounded_echo(&id)
+                )
             }
             AppletsError::CredentialNotFound(id) => {
-                write!(f, "credential entry not found: {id}")
+                write!(
+                    f,
+                    "credential entry not found: {id:?}",
+                    id = crate::core::bounded_echo(&id)
+                )
             }
             AppletsError::InvalidState(why) => write!(f, "invalid saved state: {why}"),
             AppletsError::AgentDenied { action, decision } => {
@@ -1615,11 +1631,15 @@ pub fn validate_argv(program: &str, args: &[&str]) -> AppletsResult<()> {
     let base = program.rsplit('/').next().unwrap_or(program);
     if program.contains('/') || program.contains('\\') {
         return refuse(format!(
-            "program must be a bare sibling name, not a path: {program:?}"
+            "program must be a bare sibling name, not a path: {program:?}",
+            program = crate::core::bounded_echo(&program)
         ));
     }
     if SHELL_PROGRAMS.contains(&base.to_ascii_lowercase().as_str()) {
-        return refuse(format!("shell/launcher program refused: {program}"));
+        return refuse(format!(
+            "shell/launcher program refused: {program:?}",
+            program = crate::core::bounded_echo(&program)
+        ));
     }
     if !ALLOWED_PROGRAMS.contains(&program) {
         return refuse(format!("program not in sibling allowlist: {program}"));
@@ -1629,7 +1649,10 @@ pub fn validate_argv(program: &str, args: &[&str]) -> AppletsResult<()> {
     }
     for arg in args {
         if arg.is_empty() || arg.len() > 64 {
-            return refuse(format!("argument empty or too long: {arg:?}"));
+            return refuse(format!(
+                "argument empty or too long: {arg:?}",
+                arg = crate::core::bounded_echo(&arg)
+            ));
         }
         // Shell metacharacters, quoting, expansion, redirection,
         // chaining, newlines, URLs, and path traversal: all refused.
@@ -1660,17 +1683,26 @@ pub fn validate_argv(program: &str, args: &[&str]) -> AppletsResult<()> {
                     | '\t'
             )
         }) {
-            return refuse(format!("shell metacharacter in argument: {arg:?}"));
+            return refuse(format!(
+                "shell metacharacter in argument: {arg:?}",
+                arg = crate::core::bounded_echo(&arg)
+            ));
         }
         if arg.contains("..") || arg.contains("://") || arg.starts_with('/') {
-            return refuse(format!("path/URL argument refused: {arg:?}"));
+            return refuse(format!(
+                "path/URL argument refused: {arg:?}",
+                arg = crate::core::bounded_echo(&arg)
+            ));
         }
         // Flags only from a tiny registry vocabulary.
         if arg.starts_with('-') && !matches!(*arg, "--settings" | "--about") {
             return refuse(format!("flag not in registry vocabulary: {arg}"));
         }
         if !arg.starts_with('-') && !is_slug(arg) {
-            return refuse(format!("argument is not a plain slug: {arg:?}"));
+            return refuse(format!(
+                "argument is not a plain slug: {arg:?}",
+                arg = crate::core::bounded_echo(&arg)
+            ));
         }
     }
     Ok(())
@@ -1684,7 +1716,12 @@ pub fn plan_launch(applet_id: &str, extra: &[&str]) -> AppletsResult<LaunchPlan>
     let a = applet(applet_id).ok_or_else(|| AppletsError::UnknownApplet(applet_id.to_string()))?;
     if !extra.is_empty() {
         return Err(AppletsError::UnsafeLaunch(format!(
-            "caller-supplied arguments refused: {extra:?}"
+            "caller-supplied arguments refused: {extra:?}",
+            extra = extra
+                .iter()
+                .take(8)
+                .map(|a| crate::core::bounded_echo(a))
+                .collect::<Vec<_>>()
         )));
     }
     let kind = match a.mapping {
@@ -1993,7 +2030,7 @@ impl CredentialVaultMeta {
         if !is_slug(&meta.id) {
             return Err(AppletsError::InvalidCredentialMeta(format!(
                 "id must be a slug: {:?}",
-                meta.id
+                crate::core::bounded_echo(&meta.id)
             )));
         }
         let target = meta.target.trim();
@@ -2009,7 +2046,8 @@ impl CredentialVaultMeta {
             || target.chars().any(|c| c.is_control() || c.is_whitespace())
         {
             return Err(AppletsError::InvalidCredentialMeta(format!(
-                "target looks like it embeds credentials or a query: {target:?}"
+                "target looks like it embeds credentials or a query: {target:?}",
+                target = crate::core::bounded_echo(&target)
             )));
         }
         if meta.modified_unix < meta.created_unix {
@@ -2341,7 +2379,7 @@ impl AgentGate {
         unix_time: u64,
     ) -> AppletsResult<Vec<SearchHit>> {
         let detail = if self.policy.audit.include_queries {
-            format!("query={query:?}")
+            format!("query={query:?}", query = crate::core::bounded_echo(&query))
         } else {
             format!("query_len={}", query.chars().count())
         };

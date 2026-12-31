@@ -418,8 +418,9 @@ pub fn dbus_validate_match_rule(rule: &str) -> Result<MatchRule, String> {
         .any(|(i, m)| *i == parsed.interface && *m == parsed.member)
     {
         return Err(format!(
-            "match rule refused: {}.{} is not allowlisted",
-            parsed.interface, parsed.member
+            "match rule refused: {:?}.{:?} is not allowlisted",
+            crate::core::bounded_echo(&parsed.interface),
+            crate::core::bounded_echo(&parsed.member)
         ));
     }
     Ok(parsed)
@@ -1054,7 +1055,11 @@ impl std::fmt::Display for WasmTrap {
             WasmTrap::OutOfFuel => write!(f, "out-of-fuel"),
             WasmTrap::Unreachable => write!(f, "unreachable"),
             WasmTrap::DivideByZero => write!(f, "divide-by-zero"),
-            WasmTrap::CapabilityDenied(cap) => write!(f, "capability-denied:{cap}"),
+            WasmTrap::CapabilityDenied(cap) => write!(
+                f,
+                "capability-denied:{cap:?}",
+                cap = crate::core::bounded_echo(&cap)
+            ),
             WasmTrap::MemoryCap => write!(f, "memory-cap"),
             WasmTrap::UnsupportedOpcode(op) => write!(f, "unsupported-opcode:{op:#04x}"),
             WasmTrap::StackUnderflow => write!(f, "stack-underflow"),
@@ -2758,7 +2763,7 @@ mod tests {
         let dir = temp_dir("wasm-interp");
         let rows = wasm_interp_proof(&dir, 3300).unwrap();
         assert!(rows[0].contains("result=42"), "{rows:?}");
-        assert!(rows[1].contains("capability-denied:announce"), "{rows:?}");
+        assert!(rows[1].contains("capability-denied:\"announce\""), "{rows:?}");
         assert!(rows[2].contains("out-of-fuel"), "{rows:?}");
         #[cfg(unix)]
         {

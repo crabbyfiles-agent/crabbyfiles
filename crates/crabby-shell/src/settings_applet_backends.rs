@@ -684,7 +684,10 @@ fn canonical_text(module: &str, text: &str) -> Result<(String, usize), String> {
                     continue;
                 }
                 let Some((key, value)) = line.split_once('=') else {
-                    return Err(format!("power state refused: malformed line {line:?}"));
+                    return Err(format!(
+                        "power state refused: malformed line {line:?}",
+                        line = crate::core::bounded_echo(&line)
+                    ));
                 };
                 // Repeated wake_timer / app_policy rows are in
                 // the canonical key set whenever they parse.
@@ -703,8 +706,9 @@ fn canonical_text(module: &str, text: &str) -> Result<(String, usize), String> {
                         }
                         None => {
                             return Err(format!(
-                                "power state refused: unrecognised {key} row {value:?}",
-                                value = crate::core::bounded_echo(value)
+                                "power state refused: unrecognised {key:?} row {value:?}",
+                                value = crate::core::bounded_echo(value),
+                                key = crate::core::bounded_echo(&key)
                             ));
                         }
                     }
@@ -718,8 +722,9 @@ fn canonical_text(module: &str, text: &str) -> Result<(String, usize), String> {
                 }
                 if bool_keys.contains(key) && !matches!(value, "true" | "false") {
                     return Err(format!(
-                        "power state refused: {key} is not a boolean: {value:?}",
-                        value = crate::core::bounded_echo(value)
+                        "power state refused: {key:?} is not a boolean: {value:?}",
+                        value = crate::core::bounded_echo(value),
+                        key = crate::core::bounded_echo(&key)
                     ));
                 }
                 // Every scalar must survive verbatim (proof28):
@@ -731,8 +736,9 @@ fn canonical_text(module: &str, text: &str) -> Result<(String, usize), String> {
                 // backend refuses instead of laundering it.
                 if canonical_scalars.get(key) != Some(&value) {
                     return Err(format!(
-                        "power state refused: {key}={value:?} does not survive canonicalisation",
-                        value = crate::core::bounded_echo(value)
+                        "power state refused: {key:?}={value:?} does not survive canonicalisation",
+                        value = crate::core::bounded_echo(value),
+                        key = crate::core::bounded_echo(&key)
                     ));
                 }
             }
@@ -1080,7 +1086,12 @@ fn canonical_text(module: &str, text: &str) -> Result<(String, usize), String> {
             .to_text_for(crate::shell_panels::PanelKind::GuestSession),
             0,
         ),
-        _ => return Err(format!("{module} has no applet backend")),
+        _ => {
+            return Err(format!(
+                "{module:?} has no applet backend",
+                module = crate::core::bounded_echo(&module)
+            ))
+        }
     })
 }
 
@@ -1151,7 +1162,10 @@ pub fn write_state_text(
     text: &str,
 ) -> Result<SyncReport, String> {
     if !has_state_backend(module) {
-        return Err(format!("{module} has no applet backend"));
+        return Err(format!(
+            "{module:?} has no applet backend",
+            module = crate::core::bounded_echo(&module)
+        ));
     }
     let (canonical, skipped) = canonical_text(module, text)?;
     // Partially-dropped input refuses before writing
@@ -1160,7 +1174,8 @@ pub fn write_state_text(
     // overwrite good state under a clean success report.
     if skipped > 0 {
         return Err(format!(
-            "{module} state text has {skipped} dropped line(s); refusing to overwrite"
+            "{module:?} state text has {skipped} dropped line(s); refusing to overwrite",
+            module = crate::core::bounded_echo(&module)
         ));
     }
     let mut report = SyncReport {
@@ -1207,7 +1222,10 @@ pub fn state_scalars(roots: &BackendRoots, module: &str) -> Vec<(String, String)
 /// refuses to overwrite one.
 pub fn reset_module_state(roots: &BackendRoots, module: &str) -> Result<bool, String> {
     if !has_backend(module) {
-        return Err(format!("{module} has no applet backend"));
+        return Err(format!(
+            "{module:?} has no applet backend",
+            module = crate::core::bounded_echo(&module)
+        ));
     }
     remove_regular(&state_file(roots, module))
 }
@@ -1274,25 +1292,29 @@ pub fn sync_module(
     overrides: &[(String, String)],
 ) -> Result<SyncReport, String> {
     if !has_backend(module) {
-        return Err(format!("{module} has no applet backend"));
+        return Err(format!(
+            "{module:?} has no applet backend",
+            module = crate::core::bounded_echo(&module)
+        ));
     }
     let base = match load_state(roots, module) {
-        StateLoad::Missing => {
-            default_text(module).ok_or_else(|| format!("{module} has no applet backend"))?
-        }
+        StateLoad::Missing => default_text(module).ok_or_else(|| {
+            format!(
+                "{module:?} has no applet backend",
+                module = crate::core::bounded_echo(&module)
+            )
+        })?,
         StateLoad::Present {
             canonical,
             skipped: 0,
         } => canonical,
         StateLoad::Present { skipped, .. } => {
             return Err(format!(
-                "{module} backend state is partially corrupt ({skipped} line(s) the parser                  drops); refusing to overwrite it — reset the module state explicitly to recover"
-            ));
+                "{module:?} backend state is partially corrupt ({skipped} line(s) the parser                  drops); refusing to overwrite it — reset the module state explicitly to recover", module = crate::core::bounded_echo(&module)));
         }
         StateLoad::Corrupt(reason) => {
             return Err(format!(
-                "{module} backend state is corrupt ({reason}); refusing to overwrite it —                  reset the module state explicitly to recover"
-            ));
+                "{module:?} backend state is corrupt ({reason}); refusing to overwrite it —                  reset the module state explicitly to recover", module = crate::core::bounded_echo(&module)));
         }
     };
     // Dedupe override keys, last occurrence wins.
@@ -1434,9 +1456,17 @@ pub fn clear_module_keys(
     keys: &[String],
 ) -> Result<SyncReport, String> {
     if !has_backend(module) {
-        return Err(format!("{module} has no applet backend"));
+        return Err(format!(
+            "{module:?} has no applet backend",
+            module = crate::core::bounded_echo(&module)
+        ));
     }
-    let default = default_text(module).ok_or_else(|| format!("{module} has no applet backend"))?;
+    let default = default_text(module).ok_or_else(|| {
+        format!(
+            "{module:?} has no applet backend",
+            module = crate::core::bounded_echo(&module)
+        )
+    })?;
     let base = match load_state(roots, module) {
         StateLoad::Missing => default.clone(),
         StateLoad::Present {
@@ -1445,14 +1475,16 @@ pub fn clear_module_keys(
         } => canonical,
         StateLoad::Present { skipped, .. } => {
             return Err(format!(
-                "{module} backend state is partially corrupt ({skipped} line(s) the parser \
-                 drops); refusing to overwrite it — reset the module state explicitly to recover"
+                "{module:?} backend state is partially corrupt ({skipped} line(s) the parser \
+                 drops); refusing to overwrite it — reset the module state explicitly to recover",
+                module = crate::core::bounded_echo(&module)
             ));
         }
         StateLoad::Corrupt(reason) => {
             return Err(format!(
-                "{module} backend state is corrupt ({reason}); refusing to overwrite it — \
-                 reset the module state explicitly to recover"
+                "{module:?} backend state is corrupt ({reason}); refusing to overwrite it — \
+                 reset the module state explicitly to recover",
+                module = crate::core::bounded_echo(&module)
             ));
         }
     };
@@ -1477,7 +1509,8 @@ pub fn clear_module_keys(
     let (canonical, skipped) = canonical_text(module, &lines.join("\n"))?;
     if skipped > 0 {
         return Err(format!(
-            "{module} resync after clear dropped {skipped} line(s); state left unchanged"
+            "{module:?} resync after clear dropped {skipped} line(s); state left unchanged",
+            module = crate::core::bounded_echo(&module)
         ));
     }
     let mut report = SyncReport {
@@ -1711,7 +1744,8 @@ fn refused_outcome(module: &str, reason: &str) -> crate::settings_backends::Host
 fn corrupt(module: &str, key: &str, value: &str, what: &str) -> String {
     format!(
         "{module} override {key}={value:?} is not {what}; \
-         refusing to apply the page to the host"
+         refusing to apply the page to the host",
+        value = crate::core::bounded_echo(&value)
     )
 }
 
@@ -1734,13 +1768,18 @@ impl StoredOverrides {
         ) -> Result<(), String> {
             if depth > 8 {
                 return Err(format!(
-                    "{module} overrides nest too deeply at {prefix}; refusing"
+                    "{module:?} overrides nest too deeply at {prefix:?}; refusing",
+                    module = crate::core::bounded_echo(&module),
+                    prefix = crate::core::bounded_echo(&prefix)
                 ));
             }
             for (k, v) in table {
                 if k.is_empty() || k.len() > 128 || k.chars().any(|c| c.is_control()) {
                     return Err(format!(
-                        "{module} override key {prefix}{k:?} is malformed; refusing"
+                        "{module:?} override key {prefix:?}{k:?} is malformed; refusing",
+                        module = crate::core::bounded_echo(&module),
+                        prefix = crate::core::bounded_echo(&prefix),
+                        k = crate::core::bounded_echo(&k)
                     ));
                 }
                 let native = if prefix.is_empty() {
@@ -1752,7 +1791,8 @@ impl StoredOverrides {
                     foundation::ConfigValue::String(s) => {
                         if out.len() >= MAX_OVERRIDES {
                             return Err(format!(
-                                "{module} has over {MAX_OVERRIDES} overrides; refusing"
+                                "{module:?} has over {MAX_OVERRIDES} overrides; refusing",
+                                module = crate::core::bounded_echo(&module)
                             ));
                         }
                         if s.len() > MAX_VALUE_BYTES || s.chars().any(|c| c.is_control()) {
@@ -1770,8 +1810,10 @@ impl StoredOverrides {
                     }
                     _ => {
                         return Err(format!(
-                            "{module} override {native} is not a stored string; \
-                             refusing to apply the page to the host"
+                            "{module:?} override {native:?} is not a stored string; \
+                             refusing to apply the page to the host",
+                            module = crate::core::bounded_echo(&module),
+                            native = crate::core::bounded_echo(&native)
                         ));
                     }
                 }
@@ -1786,7 +1828,8 @@ impl StoredOverrides {
             walk(module, table, "", 0, &mut out)?;
         } else if cfg.get(&format!("ext.{module}")).is_some() {
             return Err(format!(
-                "{module} overrides are not a table; refusing to apply the page to the host"
+                "{module:?} overrides are not a table; refusing to apply the page to the host",
+                module = crate::core::bounded_echo(&module)
             ));
         }
         Ok(Self(out))
@@ -2812,9 +2855,10 @@ fn sync_scheduler(
                 || task.name.chars().any(|c| c.is_control())
                 || task.args.iter().any(|a| a.chars().any(|c| c.is_control()))
             {
-                report
-                    .notes
-                    .push(format!("task {} refused (invalid id/program)", task.id));
+                report.notes.push(format!(
+                    "task {:?} refused (invalid id/program)",
+                    crate::core::bounded_echo(&task.id)
+                ));
                 continue;
             }
             let base = format!("crabby-task-{}", task.id);

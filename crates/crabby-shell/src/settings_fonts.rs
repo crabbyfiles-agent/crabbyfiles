@@ -103,19 +103,39 @@ pub enum FontsError {
 impl std::fmt::Display for FontsError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            FontsError::InvalidFamily(n) => write!(f, "invalid font family: {n:?}"),
+            FontsError::InvalidFamily(n) => write!(
+                f,
+                "invalid font family: {n:?}",
+                n = crate::core::bounded_echo(&n)
+            ),
             FontsError::InvalidWeight(w) => write!(f, "invalid font weight: {w} (100..=900)"),
-            FontsError::NotAFontFile(n) => write!(f, "not a font file: {n}"),
+            FontsError::NotAFontFile(n) => write!(
+                f,
+                "not a font file: {n:?}",
+                n = crate::core::bounded_echo(&n)
+            ),
             FontsError::DuplicateFace { family, style } => {
-                write!(f, "{family} {style} is already installed")
+                write!(
+                    f,
+                    "{family:?} {style:?} is already installed",
+                    family = crate::core::bounded_echo(&family),
+                    style = crate::core::bounded_echo(&style)
+                )
             }
             FontsError::UnknownFace { family, style } => {
-                write!(f, "no such font face: {family} {style}")
+                write!(
+                    f,
+                    "no such font face: {family:?} {style:?}",
+                    family = crate::core::bounded_echo(&family),
+                    style = crate::core::bounded_echo(&style)
+                )
             }
             FontsError::SystemFaceProtected { family, style } => {
                 write!(
                     f,
-                    "{family} {style} is a system font; hide it instead of removing"
+                    "{family:?} {style:?} is a system font; hide it instead of removing",
+                    family = crate::core::bounded_echo(&family),
+                    style = crate::core::bounded_echo(&style)
                 )
             }
             FontsError::InventoryFull => write!(f, "font inventory is full"),

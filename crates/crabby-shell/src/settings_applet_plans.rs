@@ -225,7 +225,11 @@ impl std::fmt::Display for PoolWarning {
                 write!(f, "pool mixes media kinds; expect slowest-member behaviour")
             }
             PoolWarning::UnknownMedia { member_ids } => {
-                write!(f, "media kind unknown for: {}", member_ids.join(", "))
+                write!(
+                    f,
+                    "media kind unknown for: {:?}",
+                    crate::core::bounded_echo(member_ids.join(", "))
+                )
             }
             PoolWarning::UnevenMemberSizes {
                 smallest_bytes,
@@ -241,8 +245,8 @@ impl std::fmt::Display for PoolWarning {
             ),
             PoolWarning::DataErasureAcknowledged { member_ids } => write!(
                 f,
-                "existing data will be erased on: {}",
-                member_ids.join(", ")
+                "existing data will be erased on: {:?}",
+                crate::core::bounded_echo(member_ids.join(", "))
             ),
         }
     }
@@ -302,25 +306,42 @@ impl std::fmt::Display for PoolRefusal {
             PoolRefusal::TooManyMembers { have, max } => {
                 write!(f, "request has {have} members (max {max})")
             }
-            PoolRefusal::InvalidMemberId { id } => write!(f, "invalid member id: {id:?}"),
+            PoolRefusal::InvalidMemberId { id } => write!(
+                f,
+                "invalid member id: {id:?}",
+                id = crate::core::bounded_echo(&id)
+            ),
             PoolRefusal::DuplicateMemberId { id } => {
-                write!(f, "member {id} appears more than once")
+                write!(
+                    f,
+                    "member {id:?} appears more than once",
+                    id = crate::core::bounded_echo(&id)
+                )
             }
-            PoolRefusal::ZeroSizeMember { id } => write!(f, "member {id} reports zero size"),
+            PoolRefusal::ZeroSizeMember { id } => write!(
+                f,
+                "member {id:?} reports zero size",
+                id = crate::core::bounded_echo(&id)
+            ),
             PoolRefusal::SystemMember { id } => {
                 write!(
                     f,
-                    "member {id} holds the running system and cannot be pooled"
+                    "member {id:?} holds the running system and cannot be pooled",
+                    id = crate::core::bounded_echo(&id)
                 )
             }
             PoolRefusal::BootMember { id } => {
-                write!(f, "member {id} holds boot files and cannot be pooled")
+                write!(
+                    f,
+                    "member {id:?} holds boot files and cannot be pooled",
+                    id = crate::core::bounded_echo(&id)
+                )
             }
             PoolRefusal::DataErasureNotAcknowledged { member_ids } => write!(
                 f,
-                "members hold data that pooling would erase ({}); \
+                "members hold data that pooling would erase ({:?}); \
                  explicit acknowledgement required",
-                member_ids.join(", ")
+                crate::core::bounded_echo(member_ids.join(", "))
             ),
             PoolRefusal::CapacityOverflow => {
                 write!(f, "member sizes overflow capacity arithmetic")
@@ -652,16 +673,33 @@ impl std::fmt::Display for OptimizeRefusal {
                 write!(f, "request has {have} drives (max {max})")
             }
             OptimizeRefusal::InvalidMount { mount } => {
-                write!(f, "invalid mount point: {mount:?}")
+                write!(
+                    f,
+                    "invalid mount point: {mount:?}",
+                    mount = crate::core::bounded_echo(&mount)
+                )
             }
             OptimizeRefusal::DuplicateMount { mount } => {
-                write!(f, "mount {mount} appears more than once")
+                write!(
+                    f,
+                    "mount {mount:?} appears more than once",
+                    mount = crate::core::bounded_echo(&mount)
+                )
             }
             OptimizeRefusal::InvalidFilesystem { mount, filesystem } => {
-                write!(f, "drive {mount} reports invalid filesystem {filesystem:?}")
+                write!(
+                    f,
+                    "drive {mount:?} reports invalid filesystem {filesystem:?}",
+                    mount = crate::core::bounded_echo(&mount),
+                    filesystem = crate::core::bounded_echo(&filesystem)
+                )
             }
             OptimizeRefusal::ZeroSizeDrive { mount } => {
-                write!(f, "drive {mount} reports zero size")
+                write!(
+                    f,
+                    "drive {mount:?} reports zero size",
+                    mount = crate::core::bounded_echo(&mount)
+                )
             }
             OptimizeRefusal::FreeExceedsSize {
                 mount,
@@ -669,7 +707,8 @@ impl std::fmt::Display for OptimizeRefusal {
                 size_bytes,
             } => write!(
                 f,
-                "drive {mount} reports {free_bytes} free of {size_bytes} bytes"
+                "drive {mount:?} reports {free_bytes} free of {size_bytes} bytes",
+                mount = crate::core::bounded_echo(&mount)
             ),
         }
     }
@@ -959,48 +998,100 @@ impl std::fmt::Display for ColorRefusal {
                 write!(f, "request has {have} assignments (max {max})")
             }
             ColorRefusal::InvalidDisplayId { id } => {
-                write!(f, "invalid display id: {id:?}")
+                write!(
+                    f,
+                    "invalid display id: {id:?}",
+                    id = crate::core::bounded_echo(&id)
+                )
             }
             ColorRefusal::DuplicateDisplayId { id } => {
-                write!(f, "display {id} appears more than once")
+                write!(
+                    f,
+                    "display {id:?} appears more than once",
+                    id = crate::core::bounded_echo(&id)
+                )
             }
             ColorRefusal::InvalidDisplayName { id } => {
-                write!(f, "display {id} has an empty or invalid name")
+                write!(
+                    f,
+                    "display {id:?} has an empty or invalid name",
+                    id = crate::core::bounded_echo(&id)
+                )
             }
             ColorRefusal::InvalidProfileId { id } => {
-                write!(f, "invalid profile id: {id:?}")
+                write!(
+                    f,
+                    "invalid profile id: {id:?}",
+                    id = crate::core::bounded_echo(&id)
+                )
             }
             ColorRefusal::DuplicateProfileId { id } => {
-                write!(f, "profile {id} appears more than once")
+                write!(
+                    f,
+                    "profile {id:?} appears more than once",
+                    id = crate::core::bounded_echo(&id)
+                )
             }
             ColorRefusal::UnknownDisplayId { id } => {
-                write!(f, "assignment names unknown display {id}")
+                write!(
+                    f,
+                    "assignment names unknown display {id:?}",
+                    id = crate::core::bounded_echo(&id)
+                )
             }
             ColorRefusal::UnknownProfileId { id } => {
-                write!(f, "assignment names unknown profile {id}")
+                write!(
+                    f,
+                    "assignment names unknown profile {id:?}",
+                    id = crate::core::bounded_echo(&id)
+                )
             }
             ColorRefusal::DuplicateDisplayAssignment { display_id } => {
-                write!(f, "display {display_id} is assigned more than one profile")
+                write!(
+                    f,
+                    "display {display_id:?} is assigned more than one profile",
+                    display_id = crate::core::bounded_echo(&display_id)
+                )
             }
             ColorRefusal::ProfilePathNotAbsolute { profile_id, path } => {
-                write!(f, "profile {profile_id} path is not absolute: {path:?}")
+                write!(
+                    f,
+                    "profile {profile_id:?} path is not absolute: {path:?}",
+                    profile_id = crate::core::bounded_echo(&profile_id),
+                    path = crate::core::bounded_echo(&path)
+                )
             }
             ColorRefusal::ProfilePathHasParentComponent { profile_id, path } => {
-                write!(f, "profile {profile_id} path contains '..': {path:?}")
+                write!(
+                    f,
+                    "profile {profile_id:?} path contains '..': {path:?}",
+                    profile_id = crate::core::bounded_echo(&profile_id),
+                    path = crate::core::bounded_echo(&path)
+                )
             }
             ColorRefusal::ProfilePathInvalid { profile_id, path } => {
-                write!(f, "profile {profile_id} path is invalid: {path:?}")
+                write!(
+                    f,
+                    "profile {profile_id:?} path is invalid: {path:?}",
+                    profile_id = crate::core::bounded_echo(&profile_id),
+                    path = crate::core::bounded_echo(&path)
+                )
             }
             ColorRefusal::ProfileSizeOutOfRange {
                 profile_id,
                 size_bytes,
             } => write!(
                 f,
-                "profile {profile_id} is {size_bytes} bytes \
-                 (accepted 1..={MAX_ICC_PROFILE_BYTES})"
+                "profile {profile_id:?} is {size_bytes} bytes \
+                 (accepted 1..={MAX_ICC_PROFILE_BYTES})",
+                profile_id = crate::core::bounded_echo(&profile_id)
             ),
             ColorRefusal::InvalidProfileHeader { profile_id } => {
-                write!(f, "profile {profile_id} header did not validate as ICC")
+                write!(
+                    f,
+                    "profile {profile_id:?} header did not validate as ICC",
+                    profile_id = crate::core::bounded_echo(&profile_id)
+                )
             }
         }
     }

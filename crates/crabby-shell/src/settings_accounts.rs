@@ -849,7 +849,10 @@ pub fn validate_username(name: &str) -> Result<(), String> {
         return Err("Username must be 1-32 characters".into());
     }
     if RESERVED_USERNAMES.contains(&name) {
-        return Err(format!("'{name}' is reserved"));
+        return Err(format!(
+            "'{name:?}' is reserved",
+            name = crate::core::bounded_echo(&name)
+        ));
     }
     let mut chars = name.chars();
     let first = chars.next().unwrap_or(' ');
@@ -1618,7 +1621,10 @@ impl AccountsSettings {
             .iter()
             .any(|a| a.address.eq_ignore_ascii_case(&account.address))
         {
-            return Err(format!("'{}' is already listed", account.address));
+            return Err(format!(
+                "'{:?}' is already listed",
+                crate::core::bounded_echo(&account.address)
+            ));
         }
         self.email_accounts.push(account);
         Ok(())

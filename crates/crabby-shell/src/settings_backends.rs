@@ -85,7 +85,12 @@ impl CommandRunner for SystemRunner {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
-            .map_err(|e| format!("{program}: {e}"))?;
+            .map_err(|e| {
+                format!(
+                    "{program:?}: {e}",
+                    program = crate::core::bounded_echo(&program)
+                )
+            })?;
         let deadline = std::time::Instant::now() + self.timeout;
         loop {
             match child.try_wait() {
@@ -94,16 +99,27 @@ impl CommandRunner for SystemRunner {
                     if std::time::Instant::now() >= deadline {
                         let _ = child.kill();
                         let _ = child.wait();
-                        return Err(format!("{program}: timed out"));
+                        return Err(format!(
+                            "{program:?}: timed out",
+                            program = crate::core::bounded_echo(&program)
+                        ));
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }
-                Err(e) => return Err(format!("{program}: {e}")),
+                Err(e) => {
+                    return Err(format!(
+                        "{program:?}: {e}",
+                        program = crate::core::bounded_echo(&program)
+                    ))
+                }
             }
         }
-        let out = child
-            .wait_with_output()
-            .map_err(|e| format!("{program}: {e}"))?;
+        let out = child.wait_with_output().map_err(|e| {
+            format!(
+                "{program:?}: {e}",
+                program = crate::core::bounded_echo(&program)
+            )
+        })?;
         let cap = |b: &[u8]| String::from_utf8_lossy(&b[..b.len().min(64 * 1024)]).into_owned();
         Ok(CommandOutput {
             success: out.status.success(),
@@ -141,7 +157,12 @@ impl CommandRunner for MockRunner {
         self.responses
             .get(&argv.join(" "))
             .cloned()
-            .unwrap_or_else(|| Err(format!("{}: not found (mock)", argv[0])))
+            .unwrap_or_else(|| {
+                Err(format!(
+                    "{:?}: not found (mock)",
+                    crate::core::bounded_echo(&argv[0])
+                ))
+            })
     }
 }
 
@@ -324,7 +345,10 @@ pub fn execute_plan(
                     break;
                 }
                 Err(e) => {
-                    last_reason = format!("{via} unavailable ({e})");
+                    last_reason = format!(
+                        "{via:?} unavailable ({e})",
+                        via = crate::core::bounded_echo(&via)
+                    );
                     ok = false;
                     break;
                 }
@@ -1240,11 +1264,17 @@ pub fn plan_display_mode(
     known: Option<&DisplayOutput>,
 ) -> Result<BackendPlan, String> {
     if !valid_token(output, "-_") {
-        return Err(format!("invalid output name: {output}"));
+        return Err(format!(
+            "invalid output name: {output:?}",
+            output = crate::core::bounded_echo(&output)
+        ));
     }
-    let (w, h) = mode
-        .split_once('x')
-        .ok_or_else(|| format!("invalid mode: {mode}"))?;
+    let (w, h) = mode.split_once('x').ok_or_else(|| {
+        format!(
+            "invalid mode: {mode:?}",
+            mode = crate::core::bounded_echo(&mode)
+        )
+    })?;
     // Canonical dimensions only (proof19): signed or
     // leading-zero spellings are not a mode.
     let dim = |v: &str| -> Option<u32> {
@@ -1257,11 +1287,18 @@ pub fn plan_display_mode(
         v.parse::<u32>().ok().filter(|n| (1..=16384).contains(n))
     };
     if dim(w).is_none() || dim(h).is_none() {
-        return Err(format!("invalid mode: {mode}"));
+        return Err(format!(
+            "invalid mode: {mode:?}",
+            mode = crate::core::bounded_echo(&mode)
+        ));
     }
     if let Some(k) = known {
         if k.name != output || !k.modes.iter().any(|m| m == mode) {
-            return Err(format!("{mode} is not an advertised mode of {output}"));
+            return Err(format!(
+                "{mode:?} is not an advertised mode of {output:?}",
+                mode = crate::core::bounded_echo(&mode),
+                output = crate::core::bounded_echo(&output)
+            ));
         }
     }
     let mut steps = vec!["xrandr", "--output", output, "--mode", mode];
@@ -1346,10 +1383,16 @@ pub fn plan_default_app(
     desktop_id: &str,
 ) -> Result<BackendPlan, String> {
     if !SETTABLE_MIMES.contains(&mime) {
-        return Err(format!("refusing to set default for {mime}"));
+        return Err(format!(
+            "refusing to set default for {mime:?}",
+            mime = crate::core::bounded_echo(&mime)
+        ));
     }
     if !valid_desktop_id(desktop_id) {
-        return Err(format!("invalid desktop id: {desktop_id}"));
+        return Err(format!(
+            "invalid desktop id: {desktop_id:?}",
+            desktop_id = crate::core::bounded_echo(&desktop_id)
+        ));
     }
     let desktop = if desktop_id.ends_with(".desktop") {
         desktop_id.to_string()
@@ -1491,7 +1534,10 @@ pub fn valid_timezone(zone: &str) -> bool {
 /// honestly instead of Crabby escalating on its own.
 pub fn plan_set_timezone(caps: &Capabilities, zone: &str) -> Result<BackendPlan, String> {
     if !valid_timezone(zone) {
-        return Err(format!("invalid time zone: {zone}"));
+        return Err(format!(
+            "invalid time zone: {zone:?}",
+            zone = crate::core::bounded_echo(&zone)
+        ));
     }
     Ok(BackendPlan {
         id: "time.timezone",

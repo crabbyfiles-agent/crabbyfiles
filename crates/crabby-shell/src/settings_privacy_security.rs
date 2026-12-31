@@ -2402,7 +2402,7 @@ impl PrivacySecuritySettings {
                     "invalid-app-id",
                     format!(
                         "{:?} is not a valid app id; grant will be dropped",
-                        g.app_id
+                        crate::core::bounded_echo(&g.app_id)
                     ),
                 ));
             }
@@ -2412,7 +2412,7 @@ impl PrivacySecuritySettings {
                     format!(
                         "Duplicate {} grant for {}; the last one wins",
                         g.kind.label(),
-                        g.app_id
+                        crate::core::bounded_echo(&g.app_id)
                     ),
                 ));
             } else {
@@ -2424,7 +2424,7 @@ impl PrivacySecuritySettings {
                     format!(
                         "{} grant for {} carries a file scope",
                         g.kind.label(),
-                        g.app_id
+                        crate::core::bounded_echo(&g.app_id)
                     ),
                 ));
             }
@@ -2434,12 +2434,15 @@ impl PrivacySecuritySettings {
                         "files-scope-required",
                         format!(
                             "{} may read files with no folder scope; downgraded to ask",
-                            g.app_id
+                            crate::core::bounded_echo(&g.app_id)
                         ),
                     )),
                     Some(FileScope::FullDisk) => issues.push(Issue::warn(
                         "files-full-disk",
-                        format!("{} can read the full disk", g.app_id),
+                        format!(
+                            "{} can read the full disk",
+                            crate::core::bounded_echo(&g.app_id)
+                        ),
                     )),
                     _ => {}
                 }
@@ -2450,7 +2453,7 @@ impl PrivacySecuritySettings {
                     "grant-inert-global-off",
                     format!(
                         "{} is allowed {} but the global switch is off, so it has no effect",
-                        g.app_id,
+                        crate::core::bounded_echo(&g.app_id),
                         g.kind.label()
                     ),
                 ));
@@ -2489,7 +2492,7 @@ impl PrivacySecuritySettings {
                     "invalid-app-id",
                     format!(
                         "{:?} is not a valid app id; temporary grant will be dropped",
-                        g.app_id
+                        crate::core::bounded_echo(&g.app_id)
                     ),
                 ));
             }
@@ -2499,7 +2502,7 @@ impl PrivacySecuritySettings {
                     format!(
                         "Temporary {} grant for {} has no expiry and no use limit; dropped",
                         g.kind.label(),
-                        g.app_id
+                        crate::core::bounded_echo(&g.app_id)
                     ),
                 ));
             }
@@ -2508,7 +2511,7 @@ impl PrivacySecuritySettings {
                     "files-scope-required",
                     format!(
                         "Temporary file grant for {} has no folder scope; dropped",
-                        g.app_id
+                        crate::core::bounded_echo(&g.app_id)
                     ),
                 ));
             }
@@ -2519,7 +2522,7 @@ impl PrivacySecuritySettings {
                     format!(
                         "Temporary {} grant for {} has expired",
                         g.kind.label(),
-                        g.app_id
+                        crate::core::bounded_echo(&g.app_id)
                     ),
                 ));
             }
@@ -2749,7 +2752,11 @@ impl PrivacySecuritySettings {
                     if let Err(issue) = s.set_default_policy_key(kind, value) {
                         issues.push(Issue::warn(
                             "config-invalid-default-policy",
-                            format!("{key}={value:?} ignored: {}", issue.message),
+                            format!(
+                                "{key}={value:?} ignored: {}",
+                                issue.message,
+                                value = crate::core::bounded_echo(&value)
+                            ),
                         ));
                     }
                 }
@@ -2787,7 +2794,10 @@ impl PrivacySecuritySettings {
                         }),
                         None => issues.push(Issue::warn(
                             "config-invalid-app-permission",
-                            format!("app_permission={value:?} was ignored"),
+                            format!(
+                                "app_permission={value:?} was ignored",
+                                value = crate::core::bounded_echo(&value)
+                            ),
                         )),
                     }
                 }
@@ -2815,13 +2825,16 @@ impl PrivacySecuritySettings {
                         Some(g) if g.decision == AgentDecision::AllowOnce => {
                             issues.push(Issue::warn(
                                 "config-allow-once-not-persisted",
-                                format!("agent_permission={value:?} ignored: allow_once is never persisted"),
+                                format!("agent_permission={value:?} ignored: allow_once is never persisted", value = crate::core::bounded_echo(&value)),
                             ));
                         }
                         Some(g) => s.agent_grants.push(g),
                         None => issues.push(Issue::warn(
                             "config-invalid-agent-permission",
-                            format!("agent_permission={value:?} was ignored"),
+                            format!(
+                                "agent_permission={value:?} was ignored",
+                                value = crate::core::bounded_echo(&value)
+                            ),
                         )),
                     }
                 }

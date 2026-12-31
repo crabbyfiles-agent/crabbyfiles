@@ -57,7 +57,8 @@ pub fn select_backend(
             }
         }
         Some(other) => Err(format!(
-            "unknown CRABBY_SCREENSHOT_BACKEND={other} (portal|x11|auto)"
+            "unknown CRABBY_SCREENSHOT_BACKEND={other:?} (portal|x11|auto)",
+            other = crate::core::bounded_echo(&other)
         )),
     }
 }
@@ -370,7 +371,8 @@ pub fn validate_portal_image(src: &Path) -> Result<String, String> {
     if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
         return Err(format!(
             "portal returned a non-image file (.{ext}); refusing to copy {}",
-            src.display()
+            crate::core::bounded_echo(src.to_string_lossy()),
+            ext = crate::core::bounded_echo(&ext)
         ));
     }
     // symlink_metadata, not metadata: a portal-returned
@@ -427,7 +429,8 @@ pub fn validate_portal_image(src: &Path) -> Result<String, String> {
     if !magic_ok {
         return Err(format!(
             "portal file {} content does not match .{ext}; refusing to copy",
-            src.display()
+            crate::core::bounded_echo(src.to_string_lossy()),
+            ext = crate::core::bounded_echo(&ext)
         ));
     }
     Ok(ext)
@@ -512,8 +515,12 @@ fn portal_capture(
         }
         let values = msg.body_values().map_err(|e| e.to_string())?;
         let uri = parse_portal_response(&values)?;
-        let src =
-            file_uri_to_path(&uri).ok_or_else(|| format!("portal returned non-file uri {uri}"))?;
+        let src = file_uri_to_path(&uri).ok_or_else(|| {
+            format!(
+                "portal returned non-file uri {uri:?}",
+                uri = crate::core::bounded_echo(&uri)
+            )
+        })?;
         let ext = validate_portal_image(&src)?;
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let dest = unique_dest(dir, unix_secs, offset_secs, &ext);

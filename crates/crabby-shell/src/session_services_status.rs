@@ -308,7 +308,7 @@ impl SessionServicesStatus {
             _ => {
                 return Err(format!(
                     "invalid session-services status header: {:?}",
-                    lines[0]
+                    crate::core::bounded_echo(&lines[0])
                 ));
             }
         };
@@ -331,7 +331,7 @@ impl SessionServicesStatus {
             if found_key != key {
                 return Err(format!(
                     "session-services status line {} key is {found_key:?}, expected {key:?}; refusing",
-                    index + 1, key = crate::core::bounded_echo(key)));
+                    index + 1, key = crate::core::bounded_echo(key), found_key = crate::core::bounded_echo(&found_key)));
             }
             if found_value.contains('\t') {
                 return Err(format!(
@@ -341,8 +341,12 @@ impl SessionServicesStatus {
             Ok(found_value)
         };
         let state_token = value(1, "state")?;
-        let state = SessionServicesState::from_token(state_token)
-            .ok_or_else(|| format!("invalid session-services state: {state_token:?}"))?;
+        let state = SessionServicesState::from_token(state_token).ok_or_else(|| {
+            format!(
+                "invalid session-services state: {state_token:?}",
+                state_token = crate::core::bounded_echo(&state_token)
+            )
+        })?;
         let started_epoch_secs = parse_canonical_i64(value(2, "started_epoch_secs")?)
             .map_err(|e| format!("started_epoch_secs: {e}"))?;
         let updated_epoch_secs = parse_canonical_i64(value(3, "updated_epoch_secs")?)
@@ -537,10 +541,17 @@ fn parse_canonical_u64(raw: &str) -> Result<u64, String> {
         || !raw.bytes().all(|b| b.is_ascii_digit())
         || (raw.len() > 1 && raw.starts_with('0'))
     {
-        return Err(format!("invalid canonical decimal {raw:?}"));
+        return Err(format!(
+            "invalid canonical decimal {raw:?}",
+            raw = crate::core::bounded_echo(&raw)
+        ));
     }
-    raw.parse::<u64>()
-        .map_err(|_| format!("decimal {raw:?} overflows u64"))
+    raw.parse::<u64>().map_err(|_| {
+        format!(
+            "decimal {raw:?} overflows u64",
+            raw = crate::core::bounded_echo(&raw)
+        )
+    })
 }
 
 /// Canonical signed decimal: an optional `-` (never `+`),
@@ -552,10 +563,17 @@ fn parse_canonical_i64(raw: &str) -> Result<i64, String> {
         || (magnitude.len() > 1 && magnitude.starts_with('0'))
         || raw == "-0"
     {
-        return Err(format!("invalid canonical decimal {raw:?}"));
+        return Err(format!(
+            "invalid canonical decimal {raw:?}",
+            raw = crate::core::bounded_echo(&raw)
+        ));
     }
-    raw.parse::<i64>()
-        .map_err(|_| format!("decimal {raw:?} overflows i64"))
+    raw.parse::<i64>().map_err(|_| {
+        format!(
+            "decimal {raw:?} overflows i64",
+            raw = crate::core::bounded_echo(&raw)
+        )
+    })
 }
 
 /// Refuse when any component of `dir` is a `..`, a symlink,

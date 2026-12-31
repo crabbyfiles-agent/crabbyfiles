@@ -622,7 +622,8 @@ pub fn parse_foreground_app_aliases(text: &str) -> Result<ForegroundAppAliases, 
         validate_app(allowed).map_err(|error| format!("line {line_no}: allowed-apps {error}"))?;
         if seen_producers.contains(producer) {
             return Err(format!(
-                "line {line_no}: duplicate producer identity {producer:?}"
+                "line {line_no}: duplicate producer identity {producer:?}",
+                producer = crate::core::bounded_echo(&producer)
             ));
         }
         if entries.len() >= MAX_FOREGROUND_APP_ALIASES {
@@ -673,7 +674,8 @@ pub fn validate_foreground_app_alias_producer(producer: &str) -> Result<(), Stri
     if producer.starts_with('#') {
         return Err(format!(
             "invalid producer identity {producer:?}: a leading '#' would read as a comment \
-             line, so it cannot be an alias key"
+             line, so it cannot be an alias key",
+            producer = crate::core::bounded_echo(&producer)
         ));
     }
     Ok(())
@@ -713,7 +715,10 @@ pub fn render_foreground_app_aliases(entries: &[(String, String)]) -> Result<Str
         validate_foreground_app_alias(producer, allowed)
             .map_err(|error| format!("entry {}: {error}", index + 1))?;
         if !seen_producers.insert(producer.as_str()) {
-            return Err(format!("duplicate producer identity {producer:?}"));
+            return Err(format!(
+                "duplicate producer identity {producer:?}",
+                producer = crate::core::bounded_echo(&producer)
+            ));
         }
         text.push_str(producer);
         text.push('\t');
@@ -1011,11 +1016,12 @@ fn acquire_foreground_app_alias_lock(
                             .to_string()
                     });
                     return Err(format!(
-                        "alias {operation} refused: {} is held ({owner}); another writer \
+                        "alias {operation} refused: {} is held ({owner:?}); another writer \
                          may be running — wait and re-run, or if that process is dead, \
                          remove the lock file by hand and re-run; locks are never stolen \
                          automatically; nothing written",
-                        lock_path.display()
+                        lock_path.display(),
+                        owner = crate::core::bounded_echo(&owner)
                     ));
                 }
                 std::thread::sleep(FOREGROUND_APP_ALIAS_LOCK_POLL.min(deadline - now));
@@ -1146,7 +1152,9 @@ fn add_foreground_app_alias_with_lock_wait(
         return Err(format!(
             "{}: producer {producer:?} already maps to {current:?}; \
              remove that alias first to change it; nothing written",
-            path.display()
+            path.display(),
+            producer = crate::core::bounded_echo(&producer),
+            current = crate::core::bounded_echo(&current)
         ));
     }
     if expected.len() >= MAX_FOREGROUND_APP_ALIASES {
@@ -1227,7 +1235,8 @@ fn remove_foreground_app_alias_with_lock_wait(
                 return Err(format!(
                     "{}: no alias file exists, so producer {producer:?} has no alias to \
                      remove; nothing written",
-                    path.display()
+                    path.display(),
+                    producer = crate::core::bounded_echo(&producer)
                 ));
             }
         }
@@ -1240,14 +1249,16 @@ fn remove_foreground_app_alias_with_lock_wait(
         return Err(format!(
             "{}: no alias file exists, so producer {producer:?} has no alias to remove; \
              nothing written",
-            path.display()
+            path.display(),
+            producer = crate::core::bounded_echo(&producer)
         ));
     };
     let Some(allowed) = aliases.get(producer).map(str::to_string) else {
         return Err(format!(
             "{}: producer {producer:?} has no alias ({} present); nothing written",
             path.display(),
-            aliases.len()
+            aliases.len(),
+            producer = crate::core::bounded_echo(&producer)
         ));
     };
     let expected: Vec<(String, String)> = aliases
@@ -1278,7 +1289,8 @@ fn remove_foreground_app_alias_with_lock_wait(
         return Err(format!(
             "{}: planned removal matched {dropped} mapping lines for {producer:?}; \
              nothing written",
-            path.display()
+            path.display(),
+            producer = crate::core::bounded_echo(&producer)
         ));
     }
     finish_foreground_app_alias_change(path, &candidate, expected, allowed, true, execute)
@@ -1319,13 +1331,21 @@ pub fn parse_foreground_app(text: &str) -> Result<ParsedForegroundApp, String> {
     let mut lines = text.split('\n');
     let header = lines.next().unwrap_or("");
     if header != "crabby-foreground-app 1" {
-        return Err(format!("invalid header: {header:?}"));
+        return Err(format!(
+            "invalid header: {header:?}",
+            header = crate::core::bounded_echo(&header)
+        ));
     }
     let mut field = |key: &str| -> Result<&str, String> {
         let line = lines.next().ok_or_else(|| format!("missing {key} line"))?;
         line.strip_prefix(key)
             .and_then(|rest| rest.strip_prefix('\t'))
-            .ok_or_else(|| format!("invalid {key} line: {line:?}"))
+            .ok_or_else(|| {
+                format!(
+                    "invalid {key} line: {line:?}",
+                    line = crate::core::bounded_echo(&line)
+                )
+            })
     };
     let app_raw = field("app")?;
     let app = if app_raw == "none" {
@@ -1335,8 +1355,13 @@ pub fn parse_foreground_app(text: &str) -> Result<ParsedForegroundApp, String> {
         Some(app_raw.to_string())
     };
     let writer_pid_raw = field("writer-pid")?;
-    let writer_pid = u32::try_from(parse_canonical_u64("writer-pid", writer_pid_raw)?)
-        .map_err(|_| format!("invalid writer-pid: {writer_pid_raw:?}"))?;
+    let writer_pid =
+        u32::try_from(parse_canonical_u64("writer-pid", writer_pid_raw)?).map_err(|_| {
+            format!(
+                "invalid writer-pid: {writer_pid_raw:?}",
+                writer_pid_raw = crate::core::bounded_echo(&writer_pid_raw)
+            )
+        })?;
     if writer_pid == 0 {
         return Err("invalid writer-pid: 0".into());
     }

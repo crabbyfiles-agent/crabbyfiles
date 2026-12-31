@@ -73,15 +73,31 @@ pub enum SpeechError {
 impl std::fmt::Display for SpeechError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            SpeechError::InvalidName(n) => write!(f, "invalid speech profile name: {n:?}"),
+            SpeechError::InvalidName(n) => write!(
+                f,
+                "invalid speech profile name: {n:?}",
+                n = crate::core::bounded_echo(&n)
+            ),
             SpeechError::InvalidLanguageTag(t) => {
-                write!(f, "invalid language tag: {t:?} (expected xx or xx-XX)")
+                write!(
+                    f,
+                    "invalid language tag: {t:?} (expected xx or xx-XX)",
+                    t = crate::core::bounded_echo(&t)
+                )
             }
             SpeechError::InvalidMicrophoneName(n) => {
-                write!(f, "invalid microphone name: {n:?}")
+                write!(
+                    f,
+                    "invalid microphone name: {n:?}",
+                    n = crate::core::bounded_echo(&n)
+                )
             }
             SpeechError::CalibrationWithoutMicrophone(n) => {
-                write!(f, "profile {n} claims calibration without a microphone")
+                write!(
+                    f,
+                    "profile {n:?} claims calibration without a microphone",
+                    n = crate::core::bounded_echo(&n)
+                )
             }
             SpeechError::InvalidTrainingProgress(p) => {
                 write!(f, "invalid training progress: {p}% (0..=100)")
@@ -89,8 +105,16 @@ impl std::fmt::Display for SpeechError {
             SpeechError::TooManyTrainingSessions(n) => {
                 write!(f, "training sessions {n} exceed the model cap")
             }
-            SpeechError::DuplicateProfile(n) => write!(f, "speech profile already exists: {n}"),
-            SpeechError::UnknownProfile(n) => write!(f, "no such speech profile: {n}"),
+            SpeechError::DuplicateProfile(n) => write!(
+                f,
+                "speech profile already exists: {n:?}",
+                n = crate::core::bounded_echo(&n)
+            ),
+            SpeechError::UnknownProfile(n) => write!(
+                f,
+                "no such speech profile: {n:?}",
+                n = crate::core::bounded_echo(&n)
+            ),
             SpeechError::ProfilesFull => {
                 write!(f, "speech settings hold at most {MAX_PROFILES} profiles")
             }
@@ -101,7 +125,11 @@ impl std::fmt::Display for SpeechError {
                 )
             }
             SpeechError::ActiveProfileNotCalibrated(n) => {
-                write!(f, "active profile {n} has no calibrated microphone")
+                write!(
+                    f,
+                    "active profile {n:?} has no calibrated microphone",
+                    n = crate::core::bounded_echo(&n)
+                )
             }
             SpeechError::TextTooLong(n) => write!(f, "text is {n} bytes (max {MAX_TEXT_BYTES})"),
         }

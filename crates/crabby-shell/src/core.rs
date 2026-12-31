@@ -1314,13 +1314,19 @@ impl ApprovalInbox {
             .pending
             .iter()
             .position(|p| p.id == id)
-            .ok_or_else(|| format!("no pending approval request {id}"))?;
+            .ok_or_else(|| {
+                format!(
+                    "no pending approval request {id:?}",
+                    id = crate::core::bounded_echo(&id)
+                )
+            })?;
         // A planted future-dated request cannot be decided
         // before it was supposedly requested (proof26): refuse
         // and leave it pending, with no audit entry.
         if now < self.pending[pos].requested_at {
             return Err(format!(
-                "approval request {id} is dated in the future; not decidable yet"
+                "approval request {id:?} is dated in the future; not decidable yet",
+                id = crate::core::bounded_echo(&id)
             ));
         }
         let req = self.pending.remove(pos);

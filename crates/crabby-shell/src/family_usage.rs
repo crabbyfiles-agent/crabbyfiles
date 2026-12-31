@@ -110,7 +110,10 @@ fn validate_child(child: &str) -> io::Result<()> {
     if ok {
         Ok(())
     } else {
-        Err(invalid_input(format!("invalid child name: {child:?}")))
+        Err(invalid_input(format!(
+            "invalid child name: {child:?}",
+            child = crate::core::bounded_echo(&child)
+        )))
     }
 }
 
@@ -162,7 +165,12 @@ fn parse_date(date: &str) -> Option<i64> {
 }
 
 fn validate_date(date: &str) -> io::Result<i64> {
-    parse_date(date).ok_or_else(|| invalid_input(format!("invalid date: {date:?} (YYYY-MM-DD)")))
+    parse_date(date).ok_or_else(|| {
+        invalid_input(format!(
+            "invalid date: {date:?} (YYYY-MM-DD)",
+            date = crate::core::bounded_echo(&date)
+        ))
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

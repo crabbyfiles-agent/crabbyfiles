@@ -270,9 +270,8 @@ pub fn read_device_specs() -> DeviceSpecs {
     let os = crate::read_text_capped(std::path::Path::new("/etc/os-release"), 64 * 1024)
         .map(|t| parse_os_release(&t))
         .unwrap_or_default();
-    let cpuinfo =
-        crate::read_text_capped(std::path::Path::new("/proc/cpuinfo"), 16 * 1024 * 1024)
-            .unwrap_or_default();
+    let cpuinfo = crate::read_text_capped(std::path::Path::new("/proc/cpuinfo"), 16 * 1024 * 1024)
+        .unwrap_or_default();
     let (mem_total_kb, mem_avail_kb) =
         crate::read_text_capped(std::path::Path::new("/proc/meminfo"), 256 * 1024)
             .map(|t| parse_meminfo(&t))
@@ -303,10 +302,9 @@ pub fn read_device_specs() -> DeviceSpecs {
         vendor: read_trimmed("/sys/devices/virtual/dmi/id/sys_vendor"),
         product: read_trimmed("/sys/devices/virtual/dmi/id/product_name"),
         bios_version: read_trimmed("/sys/devices/virtual/dmi/id/bios_version"),
-        uptime_secs:
-            crate::read_text_capped(std::path::Path::new("/proc/uptime"), 64 * 1024)
-                .map(|t| parse_uptime_secs(&t))
-                .unwrap_or(0),
+        uptime_secs: crate::read_text_capped(std::path::Path::new("/proc/uptime"), 64 * 1024)
+            .map(|t| parse_uptime_secs(&t))
+            .unwrap_or(0),
     }
 }
 
@@ -990,12 +988,10 @@ pub fn parse_tcp_listening(text: &str, port: u16) -> bool {
 }
 
 pub fn port_listening(port: u16) -> bool {
-    ["/proc/net/tcp", "/proc/net/tcp6"]
-        .iter()
-        .any(|p| {
-            crate::read_text_capped(std::path::Path::new(*p), 16 * 1024 * 1024)
-                .is_some_and(|t| parse_tcp_listening(&t, port))
-        })
+    ["/proc/net/tcp", "/proc/net/tcp6"].iter().any(|p| {
+        crate::read_text_capped(std::path::Path::new(*p), 16 * 1024 * 1024)
+            .is_some_and(|t| parse_tcp_listening(&t, port))
+    })
 }
 
 // ---------- Clipboard ----------
@@ -1856,13 +1852,19 @@ impl SystemUpdateSettings {
             let (k, v) = (k.trim(), v.trim());
             if !seen_keys.insert(k.to_string()) {
                 warnings.push(format!(
-                    "line {}: duplicate key {k}; first value kept",
-                    lineno + 1
+                    "line {}: duplicate key {k:?}; first value kept",
+                    lineno + 1,
+                    k = crate::core::bounded_echo(&k)
                 ));
                 continue;
             }
             let bad = |warnings: &mut Vec<String>| {
-                warnings.push(format!("line {}: bad value for {k}: {v}", lineno + 1));
+                warnings.push(format!(
+                    "line {}: bad value for {k:?}: {v:?}",
+                    lineno + 1,
+                    k = crate::core::bounded_echo(&k),
+                    v = crate::core::bounded_echo(&v)
+                ));
             };
             macro_rules! set_bool {
                 ($field:expr) => {
@@ -1952,7 +1954,11 @@ impl SystemUpdateSettings {
                             _ => bad(&mut warnings),
                         }
                     } else {
-                        warnings.push(format!("line {}: unknown key {k}", lineno + 1));
+                        warnings.push(format!(
+                            "line {}: unknown key {k:?}",
+                            lineno + 1,
+                            k = crate::core::bounded_echo(&k)
+                        ));
                     }
                 }
             }
@@ -3143,7 +3149,8 @@ pub fn create_restore_point_with(name: &str, runner: Runner<'_>) -> Result<Strin
                     .to_string();
                 return Ok(format!(
                     "Restore point {name:?} created via {} ({detail})",
-                    argv[0]
+                    argv[0],
+                    name = crate::core::bounded_echo(&name)
                 ));
             }
             Ok(out) => failures.push(format!(

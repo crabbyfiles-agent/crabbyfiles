@@ -4554,7 +4554,10 @@ pub fn apply_choice_value(s: &mut Settings, id: &str, value: &str) -> String {
                 s.display_resolution = r.to_string();
                 format!("Resolution: {r}")
             }
-            None => format!("Unknown resolution: {value}"),
+            None => format!(
+                "Unknown resolution: {value:?}",
+                value = crate::core::bounded_echo(&value)
+            ),
         },
         "time.timezone" => {
             if settings_time_language::valid_timezone(&value) {
@@ -6097,7 +6100,12 @@ impl AgentApi {
         }
         let cats: Vec<Category> = match category {
             Some(name) => {
-                vec![Category::from_name(name).ok_or_else(|| format!("no such category: {name}"))?]
+                vec![Category::from_name(name).ok_or_else(|| {
+                    format!(
+                        "no such category: {name:?}",
+                        name = crate::core::bounded_echo(&name)
+                    )
+                })?]
             }
             None => Category::ALL.to_vec(),
         };
@@ -6117,8 +6125,12 @@ impl AgentApi {
         // Extension rows are reachable by id (search returns
         // them); list() stays core-only so its size/shape is
         // stable for existing consumers.
-        self.ext_descriptor(id)
-            .ok_or_else(|| format!("no such setting: {id}"))
+        self.ext_descriptor(id).ok_or_else(|| {
+            format!(
+                "no such setting: {id:?}",
+                id = crate::core::bounded_echo(&id)
+            )
+        })
     }
 
     fn record(&mut self, action: &str, id: &str, detail: String, ok: bool) {
@@ -6183,15 +6195,24 @@ impl AgentApi {
     pub fn plan_set(&self, id: &str, value: &str) -> Result<String, String> {
         let desc = self.get(id)?;
         if !desc.writable {
-            return Err(format!("{id} is not writable ({})", desc.kind));
+            return Err(format!(
+                "{id:?} is not writable ({})",
+                desc.kind,
+                id = crate::core::bounded_echo(&id)
+            ));
         }
         // The plan is the confirmation surface (proof28): it
         // must not bless a value set() would refuse. Mirror
         // set_inner's value validation per kind.
         match desc.kind {
             "toggle" => {
-                let want = parse_bool(value)
-                    .ok_or_else(|| format!("expected on/off for {id}, got {value}"))?;
+                let want = parse_bool(value).ok_or_else(|| {
+                    format!(
+                        "expected on/off for {id:?}, got {value:?}",
+                        id = crate::core::bounded_echo(&id),
+                        value = crate::core::bounded_echo(&value)
+                    )
+                })?;
                 // Dispatched extension rows share the core
                 // radio rules, so judge by the core target.
                 let core = crate::settings_registry::core_dispatch_target(id).unwrap_or(id);
@@ -6229,19 +6250,27 @@ impl AgentApi {
                 };
                 if !ok {
                     return Err(format!(
-                        "{value} is not an option for {id}: {}",
-                        desc.options.join(", ")
+                        "{value:?} is not an option for {id:?}: {}",
+                        desc.options.join(", "),
+                        value = crate::core::bounded_echo(&value),
+                        id = crate::core::bounded_echo(&id)
                     ));
                 }
             }
             "stepper" => {
-                let pct: i64 = value
-                    .trim()
-                    .trim_end_matches('%')
-                    .parse()
-                    .map_err(|_| format!("expected a percent for {id}, got {value}"))?;
+                let pct: i64 = value.trim().trim_end_matches('%').parse().map_err(|_| {
+                    format!(
+                        "expected a percent for {id:?}, got {value:?}",
+                        id = crate::core::bounded_echo(&id),
+                        value = crate::core::bounded_echo(&value)
+                    )
+                })?;
                 if !(0..=100).contains(&pct) {
-                    return Err(format!("percent for {id} out of range: {value}"));
+                    return Err(format!(
+                        "percent for {id:?} out of range: {value:?}",
+                        id = crate::core::bounded_echo(&id),
+                        value = crate::core::bounded_echo(&value)
+                    ));
                 }
             }
             _ => {}
@@ -6259,8 +6288,8 @@ impl AgentApi {
             "set {} ({}) from {:?} to {:?}{}{}",
             desc.id,
             desc.label,
-            desc.value,
-            value,
+            crate::core::bounded_echo(&desc.value),
+            crate::core::bounded_echo(&value),
             if clears_suppressed {
                 " (clears the stored preference suppressed by airplane mode)"
             } else {
@@ -6286,8 +6315,12 @@ impl AgentApi {
             ),
             Some(t) if t.starts_with("category:") => {
                 let name = t.trim_start_matches("category:");
-                let cat =
-                    Category::from_name(name).ok_or_else(|| format!("no such category: {name}"))?;
+                let cat = Category::from_name(name).ok_or_else(|| {
+                    format!(
+                        "no such category: {name:?}",
+                        name = crate::core::bounded_echo(&name)
+                    )
+                })?;
                 Ok(format!(
                     "reset {} {} setting(s) to defaults [confirmation required]",
                     category_setting_ids(cat).len(),
@@ -6302,13 +6335,16 @@ impl AgentApi {
                         .iter()
                         .any(|c| category_setting_ids(*c).contains(&id))
                 {
-                    return Err(format!("{id} is not a resettable preference"));
+                    return Err(format!(
+                        "{id:?} is not a resettable preference",
+                        id = crate::core::bounded_echo(&id)
+                    ));
                 }
                 Ok(format!(
                     "reset {} ({}) from {:?} to its default{}",
                     desc.id,
                     desc.label,
-                    desc.value,
+                    crate::core::bounded_echo(&desc.value),
                     if desc.sensitive {
                         " [sensitive: host confirmation required]"
                     } else {
@@ -6367,12 +6403,13 @@ impl AgentApi {
         let desc = self.get(id)?;
         if !desc.writable {
             return Err(format!(
-                "{id} is not writable ({})",
+                "{id:?} is not writable ({})",
                 if id == "privacy.telemetry" {
                     "telemetry is always off in Crabby"
                 } else {
                     desc.kind
-                }
+                },
+                id = crate::core::bounded_echo(&id)
             ));
         }
         // Sensitive keys need host confirmation unconditionally:
@@ -6391,8 +6428,13 @@ impl AgentApi {
         }
         match desc.kind {
             "toggle" => {
-                let want = parse_bool(value)
-                    .ok_or_else(|| format!("expected on/off for {id}, got {value}"))?;
+                let want = parse_bool(value).ok_or_else(|| {
+                    format!(
+                        "expected on/off for {id:?}, got {value:?}",
+                        id = crate::core::bounded_echo(&id),
+                        value = crate::core::bounded_echo(&value)
+                    )
+                })?;
                 if id == "bluetooth.discoverable" && want && !bluetooth_effective(&self.settings) {
                     return Err("Bluetooth is off; turn Bluetooth on first".into());
                 }
@@ -6443,8 +6485,12 @@ impl AgentApi {
                 }
                 if let Some(file) = id.strip_prefix("startup.entry:") {
                     if self.apply_system_writes {
-                        set_startup_enabled(file, want)
-                            .map_err(|e| format!("could not update {file}: {e}"))?;
+                        set_startup_enabled(file, want).map_err(|e| {
+                            format!(
+                                "could not update {file:?}: {e}",
+                                file = crate::core::bounded_echo(&file)
+                            )
+                        })?;
                     }
                     if let Some(entry) = self.snapshot.autostart.iter_mut().find(|e| e.file == file)
                     {
@@ -6536,8 +6582,10 @@ impl AgentApi {
                         })
                         .ok_or_else(|| {
                             format!(
-                                "{value} is not an option for {id}: {}",
-                                desc.options.join(", ")
+                                "{value:?} is not an option for {id:?}: {}",
+                                desc.options.join(", "),
+                                value = crate::core::bounded_echo(&value),
+                                id = crate::core::bounded_echo(&id)
                             )
                         })?;
                     let mut status = apply_choice_value(&mut self.settings, id, &matched);
@@ -6557,8 +6605,10 @@ impl AgentApi {
                         })
                         .ok_or_else(|| {
                             format!(
-                                "{value} is not an option for {id}: {}",
-                                desc.options.join(", ")
+                                "{value:?} is not an option for {id:?}: {}",
+                                desc.options.join(", "),
+                                value = crate::core::bounded_echo(&value),
+                                id = crate::core::bounded_echo(&id)
                             )
                         })?,
                 };
@@ -6591,9 +6641,20 @@ impl AgentApi {
                     .trim_end_matches('%')
                     .parse::<i64>()
                     .map(|v| v.clamp(0, 100) as u8)
-                    .map_err(|_| format!("expected a percent for {id}, got {value}"))?;
-                let effect = set_stepper_value(&mut self.settings, id, pct_value)
-                    .ok_or_else(|| format!("{id} is not a stepper"))?;
+                    .map_err(|_| {
+                        format!(
+                            "expected a percent for {id:?}, got {value:?}",
+                            id = crate::core::bounded_echo(&id),
+                            value = crate::core::bounded_echo(&value)
+                        )
+                    })?;
+                let effect =
+                    set_stepper_value(&mut self.settings, id, pct_value).ok_or_else(|| {
+                        format!(
+                            "{id:?} is not a stepper",
+                            id = crate::core::bounded_echo(&id)
+                        )
+                    })?;
                 // Report the landed (clamped/quantized) value,
                 // never the requested percent: a 77% display
                 // scale request lands on the 75% grid point and
@@ -6642,7 +6703,10 @@ impl AgentApi {
                 }
                 Ok((effect, status))
             }
-            _ => Err(format!("{id} is not writable")),
+            _ => Err(format!(
+                "{id:?} is not writable",
+                id = crate::core::bounded_echo(&id)
+            )),
         }
     }
 
@@ -6660,13 +6724,21 @@ impl AgentApi {
         value: &str,
         _confirmed: bool,
     ) -> Result<(Effect, String), String> {
-        let row = self
-            .ext_row(id)
-            .ok_or_else(|| format!("no such setting: {id}"))?;
+        let row = self.ext_row(id).ok_or_else(|| {
+            format!(
+                "no such setting: {id:?}",
+                id = crate::core::bounded_echo(&id)
+            )
+        })?;
         let (action, choice_value) = match desc.kind {
             "toggle" => {
-                let want = parse_bool(value)
-                    .ok_or_else(|| format!("expected on/off for {id}, got {value}"))?;
+                let want = parse_bool(value).ok_or_else(|| {
+                    format!(
+                        "expected on/off for {id:?}, got {value:?}",
+                        id = crate::core::bounded_echo(&id),
+                        value = crate::core::bounded_echo(&value)
+                    )
+                })?;
                 // Dispatched radio rows share the core rules:
                 // a refused core toggle must surface as an
                 // error here too, not as an Ok refusal status
@@ -6701,8 +6773,10 @@ impl AgentApi {
                     .cloned()
                     .ok_or_else(|| {
                         format!(
-                            "{value} is not an option for {id}: {}",
-                            desc.options.join(", ")
+                            "{value:?} is not an option for {id:?}: {}",
+                            desc.options.join(", "),
+                            value = crate::core::bounded_echo(&value),
+                            id = crate::core::bounded_echo(&id)
                         )
                     })?;
                 if matched == desc.value {
@@ -6715,17 +6789,24 @@ impl AgentApi {
                 (Action::Choice(index), Some(matched))
             }
             "stepper" => {
-                let pct: i64 = value
-                    .trim()
-                    .trim_end_matches('%')
-                    .parse()
-                    .map_err(|_| format!("expected a percent for {id}, got {value}"))?;
-                let current: i64 = desc
-                    .value
-                    .trim()
-                    .trim_end_matches('%')
-                    .parse()
-                    .map_err(|_| format!("{id} is not a percent stepper"))?;
+                let pct: i64 = value.trim().trim_end_matches('%').parse().map_err(|_| {
+                    format!(
+                        "expected a percent for {id:?}, got {value:?}",
+                        id = crate::core::bounded_echo(&id),
+                        value = crate::core::bounded_echo(&value)
+                    )
+                })?;
+                let current: i64 =
+                    desc.value
+                        .trim()
+                        .trim_end_matches('%')
+                        .parse()
+                        .map_err(|_| {
+                            format!(
+                                "{id:?} is not a percent stepper",
+                                id = crate::core::bounded_echo(&id)
+                            )
+                        })?;
                 // Registry steppers move in 5% steps; translate
                 // the absolute target into steps (rounded).
                 let steps = ((pct.clamp(0, 100) - current) as f64 / 5.0).round() as i32;
@@ -6737,7 +6818,13 @@ impl AgentApi {
                 }
                 (Action::Step(steps), None)
             }
-            _ => return Err(format!("{id} is not writable ({})", desc.kind)),
+            _ => {
+                return Err(format!(
+                    "{id:?} is not writable ({})",
+                    desc.kind,
+                    id = crate::core::bounded_echo(&id)
+                ))
+            }
         };
         // Ext honesty gates, before any file write:
         // a non-persisting facade must not write the settings
@@ -6805,8 +6892,12 @@ impl AgentApi {
             }
             Some(t) if t.starts_with("category:") => {
                 let name = t.trim_start_matches("category:");
-                let cat =
-                    Category::from_name(name).ok_or_else(|| format!("no such category: {name}"))?;
+                let cat = Category::from_name(name).ok_or_else(|| {
+                    format!(
+                        "no such category: {name:?}",
+                        name = crate::core::bounded_echo(&name)
+                    )
+                })?;
                 // A category containing sensitive rows needs
                 // unconditional host confirmation (proof28);
                 // other categories follow the host setting.
@@ -6840,7 +6931,10 @@ impl AgentApi {
                         if reset_setting(&mut self.settings, core_id) {
                             return Ok(format!("Reset {id} (shared {core_id}) to its default"));
                         }
-                        return Err(format!("{id} is not a resettable preference"));
+                        return Err(format!(
+                            "{id:?} is not a resettable preference",
+                            id = crate::core::bounded_echo(&id)
+                        ));
                     }
                     // Clearing an override writes the settings
                     // file: a non-persisting facade must not, and
@@ -6868,7 +6962,10 @@ impl AgentApi {
                 if reset_setting(&mut self.settings, id) {
                     Ok(format!("Reset {id} to its default"))
                 } else {
-                    Err(format!("{id} is not a resettable preference"))
+                    Err(format!(
+                        "{id:?} is not a resettable preference",
+                        id = crate::core::bounded_echo(&id)
+                    ))
                 }
             }
         }

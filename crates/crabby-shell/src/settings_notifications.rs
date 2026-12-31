@@ -428,7 +428,10 @@ fn check_unique_ids<'a>(
         if !seen.insert(key) {
             errors.push(ConfigError::new(
                 field,
-                format!("duplicate {what} id {id:?} (ids are case-insensitive)"),
+                format!(
+                    "duplicate {what} id {id:?} (ids are case-insensitive)",
+                    id = crate::core::bounded_echo(&id)
+                ),
             ));
         }
     }
@@ -490,7 +493,10 @@ impl AppNotificationSettings {
         if !is_valid_id(&self.app_id) {
             errors.push(ConfigError::new(
                 format!("{base}.id"),
-                format!("invalid app id {:?}", self.app_id),
+                format!(
+                    "invalid app id {:?}",
+                    crate::core::bounded_echo(&self.app_id)
+                ),
             ));
         }
         check_name(
@@ -1169,7 +1175,10 @@ impl NotificationsSettings {
             if !is_valid_id(&profile.id) {
                 errors.push(ConfigError::new(
                     format!("{base}.id"),
-                    format!("invalid focus profile id {:?}", profile.id),
+                    format!(
+                        "invalid focus profile id {:?}",
+                        crate::core::bounded_echo(&profile.id)
+                    ),
                 ));
             }
             check_name(&mut errors, &format!("{base}.name"), &profile.name, "focus");
@@ -1177,7 +1186,10 @@ impl NotificationsSettings {
             if !profile_names.insert(name_key) {
                 errors.push(ConfigError::new(
                     format!("{base}.name"),
-                    format!("duplicate focus profile name {:?}", profile.name),
+                    format!(
+                        "duplicate focus profile name {:?}",
+                        crate::core::bounded_echo(&profile.name)
+                    ),
                 ));
             }
             check_unique_ids(
@@ -1238,7 +1250,10 @@ impl NotificationsSettings {
             if !is_valid_id(&schedule.id) {
                 errors.push(ConfigError::new(
                     format!("{base}.id"),
-                    format!("invalid schedule id {:?}", schedule.id),
+                    format!(
+                        "invalid schedule id {:?}",
+                        crate::core::bounded_echo(&schedule.id)
+                    ),
                 ));
             }
             if !known_profile(&schedule.profile_id) {
@@ -1246,7 +1261,7 @@ impl NotificationsSettings {
                     format!("{base}.profile"),
                     format!(
                         "schedule references unknown focus profile {:?}",
-                        schedule.profile_id
+                        crate::core::bounded_echo(&schedule.profile_id)
                     ),
                 ));
             }
@@ -1303,7 +1318,7 @@ impl NotificationsSettings {
                         format!("schedule.{}", b.id.trim().to_ascii_lowercase()),
                         format!(
                             "overlaps schedule {:?} but activates a different focus profile ({:?} vs {:?})",
-                            a.id, b.profile_id, a.profile_id
+                            crate::core::bounded_echo(&a.id), crate::core::bounded_echo(&b.profile_id), crate::core::bounded_echo(&a.profile_id)
                         ),
                     ));
                 }
@@ -1343,7 +1358,7 @@ impl NotificationsSettings {
                     "focus.session.profile",
                     format!(
                         "active session references unknown profile {:?}",
-                        session.profile_id
+                        crate::core::bounded_echo(&session.profile_id)
                     ),
                 ));
             }
@@ -2043,7 +2058,10 @@ impl NotificationsSettings {
                     _ => {
                         errors.push(ConfigError::new(
                             $key,
-                            format!("expected true or false, got {v:?}"),
+                            format!(
+                                "expected true or false, got {v:?}",
+                                v = crate::core::bounded_echo(&v)
+                            ),
                         ));
                         None
                     }
@@ -2056,7 +2074,10 @@ impl NotificationsSettings {
                     v.parse::<i64>().ok().or_else(|| {
                         errors.push(ConfigError::new(
                             $key,
-                            format!("expected an integer, got {v:?}"),
+                            format!(
+                                "expected an integer, got {v:?}",
+                                v = crate::core::bounded_echo(&v)
+                            ),
                         ));
                         None
                     })
@@ -2090,7 +2111,10 @@ impl NotificationsSettings {
                 Some(p) => g.new_app_policy = p,
                 None => errors.push(ConfigError::new(
                     "global.new_app_policy",
-                    format!("expected allow or deny, got {v:?}"),
+                    format!(
+                        "expected allow or deny, got {v:?}",
+                        v = crate::core::bounded_echo(&v)
+                    ),
                 )),
             }
         }
@@ -2102,7 +2126,10 @@ impl NotificationsSettings {
                 Some(p) => g.banner_position = p,
                 None => errors.push(ConfigError::new(
                     "global.banner_position",
-                    format!("unknown banner position {v:?}"),
+                    format!(
+                        "unknown banner position {v:?}",
+                        v = crate::core::bounded_echo(&v)
+                    ),
                 )),
             }
         }
@@ -2143,7 +2170,10 @@ impl NotificationsSettings {
                 Some(p) => lock.preview = p,
                 None => errors.push(ConfigError::new(
                     "lock.preview",
-                    format!("unknown preview visibility {v:?}"),
+                    format!(
+                        "unknown preview visibility {v:?}",
+                        v = crate::core::bounded_echo(&v)
+                    ),
                 )),
             }
         }
@@ -2220,7 +2250,10 @@ impl NotificationsSettings {
                     Some(s) => app.banner_style = s,
                     None => errors.push(ConfigError::new(
                         format!("{base}.banner_style"),
-                        format!("unknown banner style {v:?}"),
+                        format!(
+                            "unknown banner style {v:?}",
+                            v = crate::core::bounded_echo(&v)
+                        ),
                     )),
                 }
             }
@@ -2235,7 +2268,7 @@ impl NotificationsSettings {
                     Some(s) => app.sound = s,
                     None => errors.push(ConfigError::new(
                         format!("{base}.sound"),
-                        format!("unknown sound {v:?}"),
+                        format!("unknown sound {v:?}", v = crate::core::bounded_echo(&v)),
                     )),
                 }
             }
@@ -2250,7 +2283,10 @@ impl NotificationsSettings {
                     Some(s) => app.badge_style = s,
                     None => errors.push(ConfigError::new(
                         format!("{base}.badge_style"),
-                        format!("unknown badge style {v:?}"),
+                        format!(
+                            "unknown badge style {v:?}",
+                            v = crate::core::bounded_echo(&v)
+                        ),
                     )),
                 }
             }
@@ -2268,7 +2304,10 @@ impl NotificationsSettings {
                     Some(p) => app.lock_preview = p,
                     None => errors.push(ConfigError::new(
                         format!("{base}.lock_preview"),
-                        format!("unknown preview visibility {v:?}"),
+                        format!(
+                            "unknown preview visibility {v:?}",
+                            v = crate::core::bounded_echo(&v)
+                        ),
                     )),
                 }
             }
@@ -2280,7 +2319,7 @@ impl NotificationsSettings {
                     Some(p) => app.min_priority = p,
                     None => errors.push(ConfigError::new(
                         format!("{base}.min_priority"),
-                        format!("unknown priority {v:?}"),
+                        format!("unknown priority {v:?}", v = crate::core::bounded_echo(&v)),
                     )),
                 }
             }
@@ -2293,7 +2332,10 @@ impl NotificationsSettings {
                 Ok(until) => settings.focus.manual_dnd_until_unix = Some(until),
                 Err(_) => errors.push(ConfigError::new(
                     "focus.manual_dnd_until",
-                    format!("expected a Unix time or none, got {v:?}"),
+                    format!(
+                        "expected a Unix time or none, got {v:?}",
+                        v = crate::core::bounded_echo(&v)
+                    ),
                 )),
             },
         }
@@ -2313,7 +2355,10 @@ impl NotificationsSettings {
                     Some(k) => profile.kind = k,
                     None => errors.push(ConfigError::new(
                         format!("{base}.kind"),
-                        format!("unknown focus kind {v:?}"),
+                        format!(
+                            "unknown focus kind {v:?}",
+                            v = crate::core::bounded_echo(&v)
+                        ),
                     )),
                 }
             }
@@ -2347,7 +2392,10 @@ impl NotificationsSettings {
                         Some(p) => profile.lock_preview = Some(p),
                         None => errors.push(ConfigError::new(
                             format!("{base}.lock_preview"),
-                            format!("unknown preview visibility {v:?}"),
+                            format!(
+                                "unknown preview visibility {v:?}",
+                                v = crate::core::bounded_echo(&v)
+                            ),
                         )),
                     }
                 }
@@ -2377,7 +2425,10 @@ impl NotificationsSettings {
                         Some(d) => schedule.weekdays_mask |= d.bit(),
                         None => errors.push(ConfigError::new(
                             format!("{base}.weekdays"),
-                            format!("unknown weekday {day:?} (use mon,tue,wed,thu,fri,sat,sun)"),
+                            format!(
+                                "unknown weekday {day:?} (use mon,tue,wed,thu,fri,sat,sun)",
+                                day = crate::core::bounded_echo(&day)
+                            ),
                         )),
                     }
                 }
@@ -2388,7 +2439,10 @@ impl NotificationsSettings {
                         Some(t) => *slot = t,
                         None => errors.push(ConfigError::new(
                             format!("{base}.{suffix}"),
-                            format!("expected HH:MM, got {v:?}"),
+                            format!(
+                                "expected HH:MM, got {v:?}",
+                                v = crate::core::bounded_echo(&v)
+                            ),
                         )),
                     }
                 }
@@ -2405,7 +2459,10 @@ impl NotificationsSettings {
                     Err(_) => {
                         errors.push(ConfigError::new(
                             "session.ends_unix",
-                            format!("expected a Unix time or none, got {v:?}"),
+                            format!(
+                                "expected a Unix time or none, got {v:?}",
+                                v = crate::core::bounded_echo(&v)
+                            ),
                         ));
                         None
                     }
@@ -2426,7 +2483,10 @@ impl NotificationsSettings {
                 Some(p) => settings.agent.max_permission = p,
                 None => errors.push(ConfigError::new(
                     "agent.max_permission",
-                    format!("unknown permission {v:?}"),
+                    format!(
+                        "unknown permission {v:?}",
+                        v = crate::core::bounded_echo(&v)
+                    ),
                 )),
             }
         }
@@ -2698,7 +2758,11 @@ impl fmt::Display for ActionError {
             ),
             ActionError::NotPermitted(m) => write!(f, "not permitted: {m}"),
             ActionError::ConfirmationRequired(label) => {
-                write!(f, "{label} requires explicit confirmation")
+                write!(
+                    f,
+                    "{label:?} requires explicit confirmation",
+                    label = crate::core::bounded_echo(&label)
+                )
             }
             ActionError::NotFound(m) => write!(f, "{m}"),
             ActionError::Invalid(m) => write!(f, "invalid: {m}"),
@@ -3001,7 +3065,7 @@ fn apply(
             match settings.active_focus(now_unix, weekday, time) {
                 Some(active) => format!(
                     "focus {:?} active via {}",
-                    active.profile.name,
+                    crate::core::bounded_echo(&active.profile.name),
                     active.source.label()
                 ),
                 None => "no focus mode active".into(),
@@ -3024,9 +3088,12 @@ fn apply(
             ))
         }
         AgentAction::SetAppEnabled { app_id, enabled } => {
-            let app = settings
-                .app_mut(app_id)
-                .ok_or_else(|| ActionError::NotFound(format!("no settings for app {app_id:?}")))?;
+            let app = settings.app_mut(app_id).ok_or_else(|| {
+                ActionError::NotFound(format!(
+                    "no settings for app {app_id:?}",
+                    app_id = crate::core::bounded_echo(&app_id)
+                ))
+            })?;
             app.enabled = *enabled;
             Ok(outcome(
                 format!(
@@ -3037,9 +3104,12 @@ fn apply(
             ))
         }
         AgentAction::SetAppBannerStyle { app_id, style } => {
-            let app = settings
-                .app_mut(app_id)
-                .ok_or_else(|| ActionError::NotFound(format!("no settings for app {app_id:?}")))?;
+            let app = settings.app_mut(app_id).ok_or_else(|| {
+                ActionError::NotFound(format!(
+                    "no settings for app {app_id:?}",
+                    app_id = crate::core::bounded_echo(&app_id)
+                ))
+            })?;
             app.banner_style = *style;
             Ok(outcome(
                 format!("{app_id} banner style set to {}", style.label()),
@@ -3047,9 +3117,12 @@ fn apply(
             ))
         }
         AgentAction::SetAppSoundEnabled { app_id, enabled } => {
-            let app = settings
-                .app_mut(app_id)
-                .ok_or_else(|| ActionError::NotFound(format!("no settings for app {app_id:?}")))?;
+            let app = settings.app_mut(app_id).ok_or_else(|| {
+                ActionError::NotFound(format!(
+                    "no settings for app {app_id:?}",
+                    app_id = crate::core::bounded_echo(&app_id)
+                ))
+            })?;
             app.sound_enabled = *enabled;
             if *enabled && app.sound == SoundChoice::Silent {
                 app.sound = SoundChoice::Default;
@@ -3063,9 +3136,12 @@ fn apply(
             ))
         }
         AgentAction::SetAppBadgesEnabled { app_id, enabled } => {
-            let app = settings
-                .app_mut(app_id)
-                .ok_or_else(|| ActionError::NotFound(format!("no settings for app {app_id:?}")))?;
+            let app = settings.app_mut(app_id).ok_or_else(|| {
+                ActionError::NotFound(format!(
+                    "no settings for app {app_id:?}",
+                    app_id = crate::core::bounded_echo(&app_id)
+                ))
+            })?;
             app.badges_enabled = *enabled;
             if *enabled && app.badge_style == BadgeStyle::None {
                 app.badge_style = BadgeStyle::Count;
@@ -3094,13 +3170,16 @@ fn apply(
                     "focus duration must be 1 minute to 7 days".into(),
                 ));
             }
-            let profile = settings
-                .focus
-                .profile(profile_id)
-                .ok_or_else(|| ActionError::NotFound(format!("no focus profile {profile_id:?}")))?;
+            let profile = settings.focus.profile(profile_id).ok_or_else(|| {
+                ActionError::NotFound(format!(
+                    "no focus profile {profile_id:?}",
+                    profile_id = crate::core::bounded_echo(&profile_id)
+                ))
+            })?;
             if !profile.enabled {
                 return Err(ActionError::Invalid(format!(
-                    "focus profile {profile_id:?} is disabled"
+                    "focus profile {profile_id:?} is disabled",
+                    profile_id = crate::core::bounded_echo(&profile_id)
                 )));
             }
             let name = profile.name.clone();
@@ -3110,7 +3189,10 @@ fn apply(
                 ends_unix: Some(now_unix + *duration_mins as i64 * 60),
             });
             Ok(outcome(
-                format!("focus {name:?} started for {duration_mins} minute(s)"),
+                format!(
+                    "focus {name:?} started for {duration_mins} minute(s)",
+                    name = crate::core::bounded_echo(&name)
+                ),
                 settings,
             ))
         }
@@ -3151,7 +3233,12 @@ fn apply(
         AgentAction::ResetApp { app_id } => {
             let existing = settings
                 .app(app_id)
-                .ok_or_else(|| ActionError::NotFound(format!("no settings for app {app_id:?}")))?
+                .ok_or_else(|| {
+                    ActionError::NotFound(format!(
+                        "no settings for app {app_id:?}",
+                        app_id = crate::core::bounded_echo(&app_id)
+                    ))
+                })?
                 .clone();
             settings.upsert_app(AppNotificationSettings::new(
                 &existing.app_id,

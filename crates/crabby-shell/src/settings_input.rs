@@ -1239,13 +1239,19 @@ impl InputSettings {
         if !valid_id(&self.keyboard.layout) {
             err(
                 "keyboard.layout",
-                format!("{:?} is not a valid layout name", self.keyboard.layout),
+                format!(
+                    "{:?} is not a valid layout name",
+                    crate::core::bounded_echo(&self.keyboard.layout)
+                ),
             );
         }
         if !self.keyboard.variant.is_empty() && !valid_id(&self.keyboard.variant) {
             err(
                 "keyboard.variant",
-                format!("{:?} is not a valid variant name", self.keyboard.variant),
+                format!(
+                    "{:?} is not a valid variant name",
+                    crate::core::bounded_echo(&self.keyboard.variant)
+                ),
             );
         }
         range(
@@ -1266,19 +1272,29 @@ impl InputSettings {
             if !valid_id(&s.id) {
                 err(
                     "keyboard.shortcuts",
-                    format!("shortcut id {:?} is invalid", s.id),
+                    format!(
+                        "shortcut id {:?} is invalid",
+                        crate::core::bounded_echo(&s.id)
+                    ),
                 );
             }
             if s.action.trim().is_empty() || s.action.contains(['|', ';', '\n', '\r']) {
                 err(
                     "keyboard.shortcuts",
-                    format!("shortcut {:?} has an invalid action", s.id),
+                    format!(
+                        "shortcut {:?} has an invalid action",
+                        crate::core::bounded_echo(&s.id)
+                    ),
                 );
             }
             if s.enabled && s.chord.is_reserved() {
                 err(
                     "keyboard.shortcuts",
-                    format!("shortcut {:?} claims reserved chord {}", s.id, s.chord),
+                    format!(
+                        "shortcut {:?} claims reserved chord {}",
+                        crate::core::bounded_echo(&s.id),
+                        s.chord
+                    ),
                 );
             }
             if s.enabled && !s.chord.modifiers.any() && s.chord.key.chars().count() == 1 {
@@ -1286,7 +1302,8 @@ impl InputSettings {
                     "keyboard.shortcuts",
                     format!(
                         "shortcut {:?} binds plain key {} with no modifier",
-                        s.id, s.chord
+                        crate::core::bounded_echo(&s.id),
+                        s.chord
                     ),
                 );
             }
@@ -1294,7 +1311,12 @@ impl InputSettings {
         for (a, b) in self.keyboard.conflicts() {
             err(
                 "keyboard.shortcuts",
-                format!("shortcuts {:?} and {:?} both claim {}", a.id, b.id, a.chord),
+                format!(
+                    "shortcuts {:?} and {:?} both claim {}",
+                    crate::core::bounded_echo(&a.id),
+                    crate::core::bounded_echo(&b.id),
+                    a.chord
+                ),
             );
         }
         let mut ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
@@ -1302,7 +1324,10 @@ impl InputSettings {
             if !ids.insert(s.id.as_str()) {
                 err(
                     "keyboard.shortcuts",
-                    format!("duplicate shortcut id {:?}", s.id),
+                    format!(
+                        "duplicate shortcut id {:?}",
+                        crate::core::bounded_echo(&s.id)
+                    ),
                 );
             }
         }
@@ -1424,7 +1449,10 @@ impl InputSettings {
             if self.agent.blocked_apps.contains(app) {
                 err(
                     "agent.apps",
-                    format!("app {app:?} is both allowed and blocked"),
+                    format!(
+                        "app {app:?} is both allowed and blocked",
+                        app = crate::core::bounded_echo(&app)
+                    ),
                 );
             }
         }
@@ -1743,14 +1771,20 @@ impl InputSettings {
             let (key, value) = (key.trim(), value.trim());
             if seen_keys.contains(&key) {
                 warnings.push(format!(
-                    "line {}: duplicate key {key}; first value kept",
-                    idx + 1
+                    "line {}: duplicate key {key:?}; first value kept",
+                    idx + 1,
+                    key = crate::core::bounded_echo(&key)
                 ));
                 continue;
             }
             seen_keys.insert(key);
             if !s.apply_config_value(key, value) {
-                warnings.push(format!("line {}: ignored {key}={value}", idx + 1));
+                warnings.push(format!(
+                    "line {}: ignored {key:?}={value:?}",
+                    idx + 1,
+                    key = crate::core::bounded_echo(&key),
+                    value = crate::core::bounded_echo(&value)
+                ));
             }
         }
         (s.sanitized(), warnings)

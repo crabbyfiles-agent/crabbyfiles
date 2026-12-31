@@ -56,39 +56,102 @@ pub enum AppsError {
 impl fmt::Display for AppsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            AppsError::InvalidAppId(id) => write!(f, "invalid app id: {id:?}"),
+            AppsError::InvalidAppId(id) => write!(
+                f,
+                "invalid app id: {id:?}",
+                id = crate::core::bounded_echo(&id)
+            ),
             AppsError::EmptyName => write!(f, "app name must not be empty"),
-            AppsError::EmptyExec(id) => write!(f, "app {id} has no exec command"),
-            AppsError::DuplicateApp(id) => write!(f, "app already installed: {id}"),
-            AppsError::AppNotFound(id) => write!(f, "app not found: {id}"),
-            AppsError::InvalidExtension(e) => write!(f, "invalid file extension: {e:?}"),
-            AppsError::InvalidProtocol(p) => write!(f, "invalid protocol scheme: {p:?}"),
-            AppsError::InvalidMimeType(m) => write!(f, "invalid MIME type: {m:?}"),
+            AppsError::EmptyExec(id) => write!(
+                f,
+                "app {id:?} has no exec command",
+                id = crate::core::bounded_echo(&id)
+            ),
+            AppsError::DuplicateApp(id) => write!(
+                f,
+                "app already installed: {id:?}",
+                id = crate::core::bounded_echo(&id)
+            ),
+            AppsError::AppNotFound(id) => write!(
+                f,
+                "app not found: {id:?}",
+                id = crate::core::bounded_echo(&id)
+            ),
+            AppsError::InvalidExtension(e) => write!(
+                f,
+                "invalid file extension: {e:?}",
+                e = crate::core::bounded_echo(&e)
+            ),
+            AppsError::InvalidProtocol(p) => write!(
+                f,
+                "invalid protocol scheme: {p:?}",
+                p = crate::core::bounded_echo(&p)
+            ),
+            AppsError::InvalidMimeType(m) => write!(
+                f,
+                "invalid MIME type: {m:?}",
+                m = crate::core::bounded_echo(&m)
+            ),
             AppsError::NotCapable { app, capability } => {
-                write!(f, "{app} does not declare handling {capability}")
+                write!(
+                    f,
+                    "{app:?} does not declare handling {capability:?}",
+                    app = crate::core::bounded_echo(&app),
+                    capability = crate::core::bounded_echo(&capability)
+                )
             }
             AppsError::DuplicateStartupEntry(id) => {
-                write!(f, "startup entry already exists: {id}")
+                write!(
+                    f,
+                    "startup entry already exists: {id:?}",
+                    id = crate::core::bounded_echo(&id)
+                )
             }
-            AppsError::StartupNotFound(id) => write!(f, "startup entry not found: {id}"),
+            AppsError::StartupNotFound(id) => write!(
+                f,
+                "startup entry not found: {id:?}",
+                id = crate::core::bounded_echo(&id)
+            ),
             AppsError::InvalidDelay(d) => write!(f, "startup delay too large: {d}s"),
-            AppsError::DuplicateFeature(id) => write!(f, "feature already known: {id}"),
-            AppsError::FeatureNotFound(id) => write!(f, "feature not found: {id}"),
+            AppsError::DuplicateFeature(id) => write!(
+                f,
+                "feature already known: {id:?}",
+                id = crate::core::bounded_echo(&id)
+            ),
+            AppsError::FeatureNotFound(id) => write!(
+                f,
+                "feature not found: {id:?}",
+                id = crate::core::bounded_echo(&id)
+            ),
             AppsError::MissingDependency {
                 feature,
                 dependency,
-            } => write!(f, "feature {feature} depends on unknown {dependency}"),
-            AppsError::DependencyCycle(id) => write!(f, "dependency cycle involving {id}"),
+            } => write!(
+                f,
+                "feature {feature:?} depends on unknown {dependency:?}",
+                feature = crate::core::bounded_echo(&feature),
+                dependency = crate::core::bounded_echo(&dependency)
+            ),
+            AppsError::DependencyCycle(id) => write!(
+                f,
+                "dependency cycle involving {id:?}",
+                id = crate::core::bounded_echo(&id)
+            ),
             AppsError::FeatureInUse {
                 feature,
                 dependents,
             } => write!(
                 f,
-                "feature {feature} is required by installed: {}",
-                dependents.join(", ")
+                "feature {feature:?} is required by installed: {:?}",
+                crate::core::bounded_echo(dependents.join(", ")),
+                feature = crate::core::bounded_echo(&feature)
             ),
             AppsError::SystemAppProtected(id) => {
-                write!(f, "system app cannot be uninstalled: {id}")
+                write!(
+                    f,
+                    "system app cannot be uninstalled: {id:?}",
+                    id = crate::core::bounded_echo(&id)
+                )
             }
             AppsError::ConfirmationMismatch => {
                 write!(f, "typed confirmation does not match the app name")
@@ -1799,13 +1862,26 @@ impl fmt::Display for DesktopError {
             DesktopError::MissingGroup => write!(f, "no [Desktop Entry] group"),
             DesktopError::MissingName => write!(f, "desktop entry has no Name"),
             DesktopError::MissingExec => write!(f, "desktop entry has no Exec"),
-            DesktopError::WrongType(t) => write!(f, "not an application entry: Type={t}"),
+            DesktopError::WrongType(t) => write!(
+                f,
+                "not an application entry: Type={t:?}",
+                t = crate::core::bounded_echo(&t)
+            ),
             DesktopError::MalformedLine(n) => write!(f, "malformed line {n}"),
             DesktopError::InvalidBool { key, value } => {
-                write!(f, "invalid boolean for {key}: {value:?}")
+                write!(
+                    f,
+                    "invalid boolean for {key:?}: {value:?}",
+                    key = crate::core::bounded_echo(&key),
+                    value = crate::core::bounded_echo(&value)
+                )
             }
             DesktopError::DuplicateKey(key) => {
-                write!(f, "duplicate desktop entry key: {key}")
+                write!(
+                    f,
+                    "duplicate desktop entry key: {key:?}",
+                    key = crate::core::bounded_echo(&key)
+                )
             }
         }
     }
@@ -1935,9 +2011,10 @@ pub fn parse_desktop_entry(text: &str) -> Result<DesktopEntry, DesktopError> {
                     .filter_map(|m| match normalize_mime(m) {
                         Ok(m) => Some(m),
                         Err(_) => {
-                            entry
-                                .warnings
-                                .push(format!("ignored invalid MIME type {m:?}"));
+                            entry.warnings.push(format!(
+                                "ignored invalid MIME type {m:?}",
+                                m = crate::core::bounded_echo(&m)
+                            ));
                             None
                         }
                     })
@@ -2151,8 +2228,9 @@ impl AppsSettings {
             for dep in &feature.dependencies {
                 if self.features.get(dep).is_none() {
                     report.error(format!(
-                        "feature {} depends on unknown feature {}",
-                        feature.id, dep
+                        "feature {:?} depends on unknown feature {:?}",
+                        crate::core::bounded_echo(&feature.id),
+                        crate::core::bounded_echo(dep)
                     ));
                 }
             }

@@ -2538,7 +2538,10 @@ impl AgentError {
                 format!("type {phrase} exactly to confirm")
             }
             Self::InvalidValue(why) => why.clone(),
-            Self::UnknownKey(key) => format!("unknown power key: {key}"),
+            Self::UnknownKey(key) => format!(
+                "unknown power key: {key:?}",
+                key = crate::core::bounded_echo(&key)
+            ),
         }
     }
 }
@@ -2952,7 +2955,10 @@ impl PowerSettings {
             return Err(format!("at most {MAX_WAKE_TIMERS} wake timers"));
         }
         if self.wake_timers.iter().any(|t| t.id == timer.id) {
-            return Err(format!("duplicate wake timer id: {}", timer.id));
+            return Err(format!(
+                "duplicate wake timer id: {:?}",
+                crate::core::bounded_echo(&timer.id)
+            ));
         }
         let issues = validate_wake_timer(&timer);
         if let Some(first) = issues.first() {
@@ -4646,8 +4652,7 @@ pub fn validate_power_argv(argv: &[String]) -> Result<(), String> {
     };
     if !POWER_BACKEND_PROGRAMS.contains(&program.as_str()) {
         return Err(format!(
-            "{program} is not an allowlisted power backend (no shell, no sudo, no direct sysfs/governor writes)"
-        ));
+            "{program:?} is not an allowlisted power backend (no shell, no sudo, no direct sysfs/governor writes)", program = crate::core::bounded_echo(&program)));
     }
     let args: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let ok = match (program.as_str(), args.as_slice()) {
@@ -4683,7 +4688,7 @@ pub fn validate_power_argv(argv: &[String]) -> Result<(), String> {
     } else {
         Err(format!(
             "argv {:?} is not an allowlisted power command",
-            argv.join(" ")
+            crate::core::bounded_echo(argv.join(" "))
         ))
     }
 }
@@ -4759,7 +4764,7 @@ pub fn execute_plan_with(
                                 ExecStatus::Failed,
                                 format!(
                                     "power profile set to {want} but read back as {:?}; not claiming success",
-                                    rb.stdout.trim()
+                                    crate::core::bounded_echo(rb.stdout.trim())
                                 ),
                                 attempted,
                             );

@@ -117,7 +117,11 @@ pub enum FamilyError {
 impl std::fmt::Display for FamilyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            FamilyError::InvalidName(n) => write!(f, "invalid child name: {n:?}"),
+            FamilyError::InvalidName(n) => write!(
+                f,
+                "invalid child name: {n:?}",
+                n = crate::core::bounded_echo(&n)
+            ),
             FamilyError::InvalidHour(h) => write!(f, "invalid hour: {h} (0..=23)"),
             FamilyError::InvalidScreenTime(m) => {
                 write!(
@@ -125,10 +129,24 @@ impl std::fmt::Display for FamilyError {
                     "invalid screen-time limit: {m} minutes (0..={MAX_SCREEN_TIME_MINS})"
                 )
             }
-            FamilyError::InvalidEntry(e) => write!(f, "invalid list entry: {e:?}"),
-            FamilyError::DuplicateEntry(e) => write!(f, "duplicate list entry: {e}"),
-            FamilyError::DuplicateChild(n) => write!(f, "child already exists: {n}"),
-            FamilyError::UnknownChild(n) => write!(f, "no such child: {n}"),
+            FamilyError::InvalidEntry(e) => write!(
+                f,
+                "invalid list entry: {e:?}",
+                e = crate::core::bounded_echo(&e)
+            ),
+            FamilyError::DuplicateEntry(e) => write!(
+                f,
+                "duplicate list entry: {e:?}",
+                e = crate::core::bounded_echo(&e)
+            ),
+            FamilyError::DuplicateChild(n) => write!(
+                f,
+                "child already exists: {n:?}",
+                n = crate::core::bounded_echo(&n)
+            ),
+            FamilyError::UnknownChild(n) => {
+                write!(f, "no such child: {n:?}", n = crate::core::bounded_echo(&n))
+            }
             FamilyError::TooManyChildren => {
                 write!(f, "family settings hold at most {MAX_CHILDREN} children")
             }

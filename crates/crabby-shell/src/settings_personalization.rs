@@ -4113,7 +4113,7 @@ impl AuditEntry {
             self.outcome,
             self.action,
             match &self.detail {
-                Some(d) => format!(" detail={d:?}"),
+                Some(d) => format!(" detail={d:?}", d = crate::core::bounded_echo(&d)),
                 None => String::new(),
             }
         )
@@ -4144,7 +4144,11 @@ impl fmt::Display for AgentError {
                 }
                 Ok(())
             }
-            AgentError::UnknownKey(k) => write!(f, "unknown personalization key: {k}"),
+            AgentError::UnknownKey(k) => write!(
+                f,
+                "unknown personalization key: {k:?}",
+                k = crate::core::bounded_echo(&k)
+            ),
             AgentError::NothingToUndo => write!(f, "nothing to undo"),
             AgentError::NotApplied(why) => write!(f, "not applied: {why}"),
         }
@@ -4456,7 +4460,10 @@ fn mutate(
         AgentError::Validation(vec![ValidationError {
             field,
             code: "invalid_hex_color",
-            message: format!("{hex:?} is not a #rgb or #rrggbb colour"),
+            message: format!(
+                "{hex:?} is not a #rgb or #rrggbb colour",
+                hex = crate::core::bounded_echo(&hex)
+            ),
         }])
     };
     match action {
@@ -4505,12 +4512,18 @@ fn mutate(
         }
         UnpinApp { app_id } => {
             if !s.taskbar.unpin(app_id) {
-                return Err(AgentError::NotApplied(format!("{app_id} is not pinned")));
+                return Err(AgentError::NotApplied(format!(
+                    "{app_id:?} is not pinned",
+                    app_id = crate::core::bounded_echo(&app_id)
+                )));
             }
         }
         MovePin { app_id, new_index } => {
             if !s.taskbar.move_pin(app_id, *new_index) {
-                return Err(AgentError::NotApplied(format!("{app_id} is not pinned")));
+                return Err(AgentError::NotApplied(format!(
+                    "{app_id:?} is not pinned",
+                    app_id = crate::core::bounded_echo(&app_id)
+                )));
             }
         }
         SetFont {

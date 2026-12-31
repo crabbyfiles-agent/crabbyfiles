@@ -118,18 +118,31 @@ pub enum ColorError {
 impl std::fmt::Display for ColorError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ColorError::InvalidName(n) => write!(f, "invalid profile name: {n:?}"),
-            ColorError::DuplicateProfile(n) => write!(f, "profile {n} is already installed"),
-            ColorError::UnknownProfile(n) => write!(f, "unknown profile: {n}"),
+            ColorError::InvalidName(n) => write!(
+                f,
+                "invalid profile name: {n:?}",
+                n = crate::core::bounded_echo(&n)
+            ),
+            ColorError::DuplicateProfile(n) => write!(
+                f,
+                "profile {n:?} is already installed",
+                n = crate::core::bounded_echo(&n)
+            ),
+            ColorError::UnknownProfile(n) => write!(
+                f,
+                "unknown profile: {n:?}",
+                n = crate::core::bounded_echo(&n)
+            ),
             ColorError::ClassMismatch {
                 profile,
                 profile_class,
                 device_class,
             } => write!(
                 f,
-                "profile {profile} is a {} profile and cannot be assigned to a {}",
+                "profile {profile:?} is a {} profile and cannot be assigned to a {}",
                 profile_class.label(),
-                device_class.label()
+                device_class.label(),
+                profile = crate::core::bounded_echo(&profile)
             ),
             ColorError::InventoryFull => write!(f, "profile inventory is full"),
             ColorError::TextTooLong(n) => write!(f, "text is {n} bytes (max {MAX_TEXT_BYTES})"),

@@ -405,8 +405,12 @@ impl PairingList {
         rssi_dbm: Option<i16>,
         now_unix: i64,
     ) -> Result<(), String> {
-        let addr = normalize_mac_address(address)
-            .ok_or_else(|| format!("bad Bluetooth address: {address}"))?;
+        let addr = normalize_mac_address(address).ok_or_else(|| {
+            format!(
+                "bad Bluetooth address: {address:?}",
+                address = crate::core::bounded_echo(&address)
+            )
+        })?;
         let rssi = rssi_dbm.map(|r| r.clamp(-127, 0));
         let name = {
             let n = name.trim();
@@ -451,13 +455,22 @@ impl PairingList {
         address: &str,
         event: BackendEvent,
     ) -> Result<(), String> {
-        let addr = normalize_mac_address(address)
-            .ok_or_else(|| format!("bad Bluetooth address: {address}"))?;
+        let addr = normalize_mac_address(address).ok_or_else(|| {
+            format!(
+                "bad Bluetooth address: {address:?}",
+                address = crate::core::bounded_echo(&address)
+            )
+        })?;
         let idx = self
             .devices
             .iter()
             .position(|d| d.address == addr)
-            .ok_or_else(|| format!("unknown Bluetooth device {addr}"))?;
+            .ok_or_else(|| {
+                format!(
+                    "unknown Bluetooth device {addr:?}",
+                    addr = crate::core::bounded_echo(&addr)
+                )
+            })?;
         match event {
             BackendEvent::Forgotten => {
                 self.devices.remove(idx);
@@ -897,7 +910,10 @@ impl DevicesConfig {
                 if snap.find(kind, id).is_none() {
                     r.warnings.push(ConfigIssue {
                         key: format!("devices.default_{}_id", kind.id()),
-                        message: format!("pinned default {id} is not currently present"),
+                        message: format!(
+                            "pinned default {id:?} is not currently present",
+                            id = crate::core::bounded_echo(&id)
+                        ),
                     });
                 }
             }
@@ -962,7 +978,10 @@ impl DevicesConfig {
                 "false" => *slot = false,
                 _ => issues.push(ConfigIssue {
                     key: format!("devices.{key}"),
-                    message: format!("expected true/false, got {v:?}"),
+                    message: format!(
+                        "expected true/false, got {v:?}",
+                        v = crate::core::bounded_echo(&v)
+                    ),
                 }),
             };
             match key {
@@ -978,7 +997,10 @@ impl DevicesConfig {
                     Ok(n) => c.bluetooth_scan_timeout_secs = n,
                     Err(_) => issues.push(ConfigIssue {
                         key: format!("devices.{key}"),
-                        message: format!("expected a number, got {v:?}"),
+                        message: format!(
+                            "expected a number, got {v:?}",
+                            v = crate::core::bounded_echo(&v)
+                        ),
                     }),
                 },
                 "default_printer_id" => c.default_printer_id = opt_id(v),
@@ -995,7 +1017,10 @@ impl DevicesConfig {
                             Some(a) => c.set_autoplay(media, a),
                             None => issues.push(ConfigIssue {
                                 key: format!("devices.{key}"),
-                                message: format!("unknown AutoPlay action {v:?}"),
+                                message: format!(
+                                    "unknown AutoPlay action {v:?}",
+                                    v = crate::core::bounded_echo(&v)
+                                ),
                             }),
                         }
                     } else {
@@ -2296,23 +2321,39 @@ pub fn effect_argv(
             "on".into(),
         ]),
         Effect::BluezPair { address } => {
-            let mac = normalize_mac_address(address)
-                .ok_or_else(|| format!("bad Bluetooth address: {address}"))?;
+            let mac = normalize_mac_address(address).ok_or_else(|| {
+                format!(
+                    "bad Bluetooth address: {address:?}",
+                    address = crate::core::bounded_echo(&address)
+                )
+            })?;
             Ok(argv(&["bluetoothctl", "pair", &mac]))
         }
         Effect::BluezConnect { address } => {
-            let mac = normalize_mac_address(address)
-                .ok_or_else(|| format!("bad Bluetooth address: {address}"))?;
+            let mac = normalize_mac_address(address).ok_or_else(|| {
+                format!(
+                    "bad Bluetooth address: {address:?}",
+                    address = crate::core::bounded_echo(&address)
+                )
+            })?;
             Ok(argv(&["bluetoothctl", "connect", &mac]))
         }
         Effect::BluezDisconnect { address } => {
-            let mac = normalize_mac_address(address)
-                .ok_or_else(|| format!("bad Bluetooth address: {address}"))?;
+            let mac = normalize_mac_address(address).ok_or_else(|| {
+                format!(
+                    "bad Bluetooth address: {address:?}",
+                    address = crate::core::bounded_echo(&address)
+                )
+            })?;
             Ok(argv(&["bluetoothctl", "disconnect", &mac]))
         }
         Effect::BluezForget { address } => {
-            let mac = normalize_mac_address(address)
-                .ok_or_else(|| format!("bad Bluetooth address: {address}"))?;
+            let mac = normalize_mac_address(address).ok_or_else(|| {
+                format!(
+                    "bad Bluetooth address: {address:?}",
+                    address = crate::core::bounded_echo(&address)
+                )
+            })?;
             Ok(argv(&["bluetoothctl", "remove", &mac]))
         }
         // Discovery only: creating a queue needs a device URI
@@ -2322,7 +2363,8 @@ pub fn effect_argv(
         Effect::CupsRemovePrinter { id } => {
             if !valid_queue_name(id) {
                 return Err(format!(
-                    "{id} is a hardware id, not a CUPS queue name; refusing lpadmin"
+                    "{id:?} is a hardware id, not a CUPS queue name; refusing lpadmin",
+                    id = crate::core::bounded_echo(&id)
                 ));
             }
             Ok(argv(&["lpadmin", "-x", id]))
@@ -2330,7 +2372,8 @@ pub fn effect_argv(
         Effect::CupsTestPage { id } => {
             if !valid_queue_name(id) {
                 return Err(format!(
-                    "{id} is a hardware id, not a CUPS queue name; refusing lp"
+                    "{id:?} is a hardware id, not a CUPS queue name; refusing lp",
+                    id = crate::core::bounded_echo(&id)
                 ));
             }
             let testprint = "/usr/share/cups/data/testprint";
@@ -2357,7 +2400,8 @@ pub fn effect_argv(
                 && id.len() > 5)
             {
                 return Err(format!(
-                    "{id} is not a V4L2 node (videoN); camera not probed"
+                    "{id:?} is not a V4L2 node (videoN); camera not probed",
+                    id = crate::core::bounded_echo(&id)
                 ));
             }
             Ok(vec![
@@ -2384,8 +2428,7 @@ pub fn effect_argv(
                     format!("/dev/{name}"),
                 ]),
                 None => Err(format!(
-                    "no block device under USB {id}; nothing ejected (unmount it from Storage first if it is mounted)"
-                )),
+                    "no block device under USB {id:?}; nothing ejected (unmount it from Storage first if it is mounted)", id = crate::core::bounded_echo(&id))),
             }
         }
     }

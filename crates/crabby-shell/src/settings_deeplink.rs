@@ -256,8 +256,12 @@ pub fn parse_settings_deeplink(raw: &str) -> Result<SettingsDeepLink, String> {
             };
             (category, default_row)
         }
-        None => resolve_module_or_core_page(page)
-            .ok_or_else(|| format!("unknown settings page '{page}'"))?,
+        None => resolve_module_or_core_page(page).ok_or_else(|| {
+            format!(
+                "unknown settings page '{page:?}'",
+                page = crate::core::bounded_echo(&page)
+            )
+        })?,
     };
     let row = match row {
         None => default_row,

@@ -584,8 +584,10 @@ pub fn plan_session_restore(
                     (Some(a), Some(b)) => Some(a.max(b)),
                     (a, b) => a.or(b),
                 };
-                plan.warnings
-                    .push(format!("duplicate saved window for {:?} ignored", w.app_id));
+                plan.warnings.push(format!(
+                    "duplicate saved window for {:?} ignored",
+                    crate::core::bounded_echo(&w.app_id)
+                ));
             }
             _ => {
                 if let Some(old) = by_key.get(&key) {
@@ -659,7 +661,8 @@ pub fn plan_session_restore(
         if monitor_fallback {
             plan.warnings.push(format!(
                 "{:?} was on monitor {:?}, which is not connected; using the primary monitor",
-                w.app_id, w.monitor_name
+                crate::core::bounded_echo(&w.app_id),
+                crate::core::bounded_echo(&w.monitor_name)
             ));
         }
         let monitor = monitors[monitor_index];
@@ -667,7 +670,7 @@ pub fn plan_session_restore(
         if scale_changed {
             plan.warnings.push(format!(
                 "{:?} was saved at {}% scale, monitor is now {}%; geometry rescaled",
-                w.app_id,
+                crate::core::bounded_echo(&w.app_id),
                 w.scale_milli / 10,
                 monitor.scale_milli / 10
             ));
@@ -677,7 +680,7 @@ pub fn plan_session_restore(
         } else if w.workspace >= workspace_count {
             plan.warnings.push(format!(
                 "{:?} targets workspace {} but only {workspace_count} exist; using workspace {}",
-                w.app_id,
+                crate::core::bounded_echo(&w.app_id),
                 w.workspace,
                 workspace_count - 1
             ));
@@ -740,7 +743,8 @@ pub fn plan_session_restore(
             let Some(matches) = by_app.get(&dep_l) else {
                 plan.warnings.push(format!(
                     "{:?} depends on {:?}, which is not restoring; launching without it",
-                    c.window.app_id, dep
+                    crate::core::bounded_echo(&c.window.app_id),
+                    crate::core::bounded_echo(dep)
                 ));
                 continue;
             };
@@ -777,7 +781,7 @@ pub fn plan_session_restore(
             if level[i] >= n && warned.insert(c.window.app_id.clone()) {
                 plan.warnings.push(format!(
                     "dependency cycle involving {:?}; order broken deterministically",
-                    c.window.app_id
+                    crate::core::bounded_echo(&c.window.app_id)
                 ));
             }
             level[i] = level[i].min(n - 1);
@@ -1003,7 +1007,10 @@ impl SavedSession {
             let n = idx + 1;
             if idx == 0 {
                 if line != SESSION_HEADER {
-                    errors.push(format!("line {n}: bad header {line:?}"));
+                    errors.push(format!(
+                        "line {n}: bad header {line:?}",
+                        line = crate::core::bounded_echo(&line)
+                    ));
                 }
                 continue;
             }
@@ -1337,14 +1344,20 @@ impl SessionRestorePolicy {
             // Duplicate keys are ambiguous: an appended row
             // must not last-win over a safety cap.
             if !seen.insert(key) {
-                errors.push(format!("line {n}: duplicate key {key}"));
+                errors.push(format!(
+                    "line {n}: duplicate key {key:?}",
+                    key = crate::core::bounded_echo(&key)
+                ));
                 continue;
             }
             let canonical = !value.is_empty()
                 && value.bytes().all(|b| b.is_ascii_digit())
                 && !(value.len() > 1 && value.starts_with('0'));
             let bad = |errors: &mut Vec<String>| {
-                errors.push(format!("line {n}: bad value for {key}"));
+                errors.push(format!(
+                    "line {n}: bad value for {key:?}",
+                    key = crate::core::bounded_echo(&key)
+                ));
             };
             match key {
                 "max_age_secs" => match value.parse::<i64>() {
@@ -2038,7 +2051,7 @@ mod chief0311_tests {
         let errs = SessionRestorePolicy::from_text(&text).unwrap_err();
         assert!(
             errs.iter()
-                .any(|e| e.contains("duplicate key max_age_secs")),
+                .any(|e| e.contains("duplicate key \"max_age_secs\"")),
             "{errs:?}"
         );
     }

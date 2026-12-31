@@ -146,14 +146,21 @@ pub fn validate_entry(key: &str, value: &str) -> Result<(), String> {
             .chars()
             .any(|c| (c.is_control() && c != '\t') || settings_bundle::is_bidi_or_zero_width(c))
     {
-        return Err(format!("invalid value for {key}"));
+        return Err(format!(
+            "invalid value for {key:?}",
+            key = crate::core::bounded_echo(&key)
+        ));
     }
     if is_sensitive_key(key) {
-        return Err(format!("{key} is sensitive and cannot live in a profile"));
+        return Err(format!(
+            "{key:?} is sensitive and cannot live in a profile",
+            key = crate::core::bounded_echo(&key)
+        ));
     }
     if settings_bundle::value_has_url_credentials(value) {
         return Err(format!(
-            "{key} carries URL credentials and cannot live in a profile"
+            "{key:?} carries URL credentials and cannot live in a profile",
+            key = crate::core::bounded_echo(&key)
         ));
     }
     Ok(())
@@ -250,7 +257,10 @@ impl ProfileStore {
                     // whitespace-aliased duplicate must not
                     // overwrite the value already captured.
                     if values.contains_key(key.trim()) {
-                        refused.push(format!("duplicate profile key {} ignored", key.trim()));
+                        refused.push(format!(
+                            "duplicate profile key {:?} ignored",
+                            crate::core::bounded_echo(key.trim())
+                        ));
                     } else if values.len() < MAX_KEYS_PER_PROFILE {
                         values.insert(key.trim().to_string(), value.clone());
                     } else {
@@ -286,7 +296,10 @@ impl ProfileStore {
         }
         let old_id = slug(name_or_id);
         if new_id != old_id && self.get(&new_id).is_some() {
-            return Err(format!("a profile named {new_name:?} already exists"));
+            return Err(format!(
+                "a profile named {new_name:?} already exists",
+                new_name = crate::core::bounded_echo(&new_name)
+            ));
         }
         let profile = self
             .profiles
@@ -422,7 +435,10 @@ impl ProfileStore {
             // trims keys, so a padded spelling is the same key.
             let (key, value) = (unesc(k).trim().to_string(), unesc(v));
             if values.contains_key(&key) {
-                duplicate_refusals.push(format!("duplicate profile key {key} ignored"));
+                duplicate_refusals.push(format!(
+                    "duplicate profile key {key:?} ignored",
+                    key = crate::core::bounded_echo(&key)
+                ));
             } else {
                 values.insert(key, value);
             }
@@ -553,7 +569,10 @@ pub fn merged_config_for_plan(
     let mut seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     for (key, value) in plan {
         if !seen.insert(key.as_str()) {
-            return Err(format!("plan repeats key {key}"));
+            return Err(format!(
+                "plan repeats key {key:?}",
+                key = crate::core::bounded_echo(&key)
+            ));
         }
         validate_entry(key, value)?;
         let typed = match current.get(key) {
@@ -562,8 +581,9 @@ pub fn merged_config_for_plan(
                 "false" => ConfigValue::Bool(false),
                 _ => {
                     return Err(format!(
-                        "invalid boolean for {key}: {value:?}",
-                        value = crate::core::bounded_echo(value)
+                        "invalid boolean for {key:?}: {value:?}",
+                        value = crate::core::bounded_echo(value),
+                        key = crate::core::bounded_echo(&key)
                     ))
                 }
             },
@@ -583,13 +603,17 @@ pub fn merged_config_for_plan(
                 .map(ConfigValue::Float)
                 .ok_or_else(|| {
                     format!(
-                        "invalid number for {key}: {value:?}",
-                        value = crate::core::bounded_echo(value)
+                        "invalid number for {key:?}: {value:?}",
+                        value = crate::core::bounded_echo(value),
+                        key = crate::core::bounded_echo(&key)
                     )
                 })?,
             Some(ConfigValue::String(_)) => ConfigValue::String(value.clone()),
             Some(ConfigValue::Array(_)) | Some(ConfigValue::Table(_)) => {
-                return Err(format!("{key} is not a scalar setting"));
+                return Err(format!(
+                    "{key:?} is not a scalar setting",
+                    key = crate::core::bounded_echo(&key)
+                ));
             }
             None => match value.as_str() {
                 "true" => ConfigValue::Bool(true),

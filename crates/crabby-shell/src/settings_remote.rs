@@ -78,8 +78,8 @@ impl std::fmt::Display for RemoteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             RemoteError::InvalidPort(p) => write!(f, "invalid remote desktop port: {p}"),
-            RemoteError::InvalidUser(u) => write!(f, "invalid allowed user: {u:?}"),
-            RemoteError::DuplicateUser(u) => write!(f, "user {u} is already allowed"),
+            RemoteError::InvalidUser(u) => write!(f, "invalid allowed user: {u:?}", u = crate::core::bounded_echo(&u)),
+            RemoteError::DuplicateUser(u) => write!(f, "user {u:?} is already allowed", u = crate::core::bounded_echo(&u)),
             RemoteError::TooManyUsers => {
                 write!(f, "at most {MAX_ALLOWED_USERS} users may be allowed")
             }
@@ -104,7 +104,7 @@ impl std::fmt::Display for RemoteError {
                 write!(f, "text is {n} bytes (max {MAX_TEXT_BYTES})")
             }
             RemoteError::DuplicateKey(k) => {
-                write!(f, "duplicate remote settings key: {k}")
+                write!(f, "duplicate remote settings key: {k:?}", k = crate::core::bounded_echo(&k))
             }
         }
     }

@@ -762,7 +762,13 @@ impl NetworkSettings {
         }
         for b in &self.proxy.bypass {
             if !valid_bypass_entry(b) {
-                err("proxy.bypass", &format!("invalid bypass entry {b:?}"));
+                err(
+                    "proxy.bypass",
+                    &format!(
+                        "invalid bypass entry {b:?}",
+                        b = crate::core::bounded_echo(&b)
+                    ),
+                );
             }
         }
         // DNS
@@ -771,7 +777,13 @@ impl NetworkSettings {
         }
         for s in &self.dns.servers {
             if s.parse::<IpAddr>().is_err() {
-                err("dns.servers", &format!("{s:?} is not an IP address"));
+                err(
+                    "dns.servers",
+                    &format!(
+                        "{s:?} is not an IP address",
+                        s = crate::core::bounded_echo(&s)
+                    ),
+                );
             }
         }
         if matches!(self.dns.mode, DnsMode::Manual | DnsMode::EncryptedTls)
@@ -792,7 +804,10 @@ impl NetworkSettings {
             if !valid_hostname(d) {
                 err(
                     "dns.search_domains",
-                    &format!("invalid search domain {d:?}"),
+                    &format!(
+                        "invalid search domain {d:?}",
+                        d = crate::core::bounded_echo(&d)
+                    ),
                 );
             }
         }
@@ -1484,7 +1499,10 @@ impl NetworkSettings {
                 if ssids.contains(&w.ssid.as_str()) {
                     issues.push(ValidationError::new(
                         "wifi.saved",
-                        &format!("duplicate saved network {:?}", w.ssid),
+                        &format!(
+                            "duplicate saved network {:?}",
+                            crate::core::bounded_echo(&w.ssid)
+                        ),
                     ));
                 } else {
                     ssids.push(w.ssid.as_str());
@@ -1495,7 +1513,10 @@ impl NetworkSettings {
                 if ids.contains(&v.id.as_str()) {
                     issues.push(ValidationError::new(
                         "vpn.profile",
-                        &format!("duplicate VPN profile {:?}", v.id),
+                        &format!(
+                            "duplicate VPN profile {:?}",
+                            crate::core::bounded_echo(&v.id)
+                        ),
                     ));
                 } else {
                     ids.push(v.id.as_str());
@@ -3318,11 +3339,21 @@ impl AgentAction {
             AgentAction::SetAirplaneMode(on) => format!("airplane_mode={on}"),
             AgentAction::SetWifiAutoConnect(on) => format!("wifi_auto_connect={on}"),
             AgentAction::SetMacRandomization(m) => format!("mac_randomization={}", m.as_str()),
-            AgentAction::ConnectWifi { ssid } => format!("connect ssid={ssid:?}"),
+            AgentAction::ConnectWifi { ssid } => format!(
+                "connect ssid={ssid:?}",
+                ssid = crate::core::bounded_echo(&ssid)
+            ),
             AgentAction::SaveWifi(w) => {
-                format!("save ssid={:?} security={}", w.ssid, w.security.as_str())
+                format!(
+                    "save ssid={:?} security={}",
+                    crate::core::bounded_echo(&w.ssid),
+                    w.security.as_str()
+                )
             }
-            AgentAction::ForgetWifi { ssid } => format!("forget ssid={ssid:?}"),
+            AgentAction::ForgetWifi { ssid } => format!(
+                "forget ssid={ssid:?}",
+                ssid = crate::core::bounded_echo(&ssid)
+            ),
             AgentAction::UpsertVpnProfile(p) => {
                 format!(
                     "vpn profile id={} kind={} endpoint={}",
@@ -3375,7 +3406,7 @@ impl AgentAction {
             AgentAction::SetHotspot(h) => format!(
                 "hotspot enabled={} ssid={:?} band={} security={}",
                 h.enabled,
-                h.ssid,
+                crate::core::bounded_echo(&h.ssid),
                 h.band.as_str(),
                 h.security.as_str()
             ),
@@ -4198,7 +4229,7 @@ fn radio_apply(
                 BackendStatus::Failed,
                 format!(
                     "radio {what} {state} ran but read-back was unrecognised ({reported:?}); not claiming success"
-                ),
+                , reported = crate::core::bounded_echo(&reported)),
                 attempted.clone(),
             );
         }
@@ -4284,7 +4315,10 @@ fn proxy_apply(
                 let Some((host, port)) = split_host_port(v) else {
                     return BackendOutcome::new(
                         BackendStatus::Refused,
-                        format!("proxy value {v:?} is not host:port; nothing applied"),
+                        format!(
+                            "proxy value {v:?} is not host:port; nothing applied",
+                            v = crate::core::bounded_echo(&v)
+                        ),
                         attempted.clone(),
                     );
                 };
@@ -4422,7 +4456,8 @@ fn proxy_apply(
                     BackendStatus::Failed,
                     format!(
                         "proxy mode read back as {got:?}, expected {mode:?}; not claiming success",
-                        mode = crate::core::bounded_echo(mode)
+                        mode = crate::core::bounded_echo(mode),
+                        got = crate::core::bounded_echo(&got)
                     ),
                     attempted.clone(),
                 );
@@ -4513,7 +4548,10 @@ fn dns_apply(
         if server.parse::<IpAddr>().is_err() {
             return BackendOutcome::new(
                 BackendStatus::Refused,
-                format!("DNS server {server:?} is not an IP address; nothing applied"),
+                format!(
+                    "DNS server {server:?} is not an IP address; nothing applied",
+                    server = crate::core::bounded_echo(&server)
+                ),
                 attempted.clone(),
             );
         }
@@ -4566,9 +4604,8 @@ fn dns_apply(
             if rb.success && !d.servers.iter().any(|s| rb.stdout.contains(s.as_str())) {
                 out.status = BackendStatus::Failed;
                 out.message = format!(
-                    "DNS apply ran but resolvectl read-back does not list {}; not claiming success",
-                    d.servers.join(", ")
-                );
+                    "DNS apply ran but resolvectl read-back does not list {:?}; not claiming success",
+                    crate::core::bounded_echo(d.servers.join(", ")));
             }
         }
         out.attempted = attempted.clone();
@@ -4661,20 +4698,34 @@ fn ip_apply(
             let addr = addr
                 .as_deref()
                 .ok_or_else(|| format!("{family} static mode needs an address"))?;
-            let (host, prefix) = addr
-                .split_once('/')
-                .ok_or_else(|| format!("{family} address {addr:?} is not CIDR"))?;
-            host.parse::<IpAddr>()
-                .map_err(|_| format!("{family} address {addr:?} is invalid"))?;
+            let (host, prefix) = addr.split_once('/').ok_or_else(|| {
+                format!(
+                    "{family} address {addr:?} is not CIDR",
+                    addr = crate::core::bounded_echo(&addr)
+                )
+            })?;
+            host.parse::<IpAddr>().map_err(|_| {
+                format!(
+                    "{family} address {addr:?} is invalid",
+                    addr = crate::core::bounded_echo(&addr)
+                )
+            })?;
             let max = if family == "ipv4" { 32 } else { 128 };
             if prefix.parse::<u32>().map(|p| p > max).unwrap_or(true) {
-                return Err(format!("{family} prefix in {addr:?} is out of range"));
+                return Err(format!(
+                    "{family} prefix in {addr:?} is out of range",
+                    addr = crate::core::bounded_echo(&addr)
+                ));
             }
             args.push(format!("{family}.addresses"));
             args.push(addr.into());
             if let Some(gw) = gw {
-                gw.parse::<IpAddr>()
-                    .map_err(|_| format!("{family} gateway {gw:?} is invalid"))?;
+                gw.parse::<IpAddr>().map_err(|_| {
+                    format!(
+                        "{family} gateway {gw:?} is invalid",
+                        gw = crate::core::bounded_echo(&gw)
+                    )
+                })?;
                 args.push(format!("{family}.gateway"));
                 args.push(gw.into());
             }
@@ -4756,8 +4807,7 @@ pub fn apply_agent_action_with(action: &AgentAction, runner: Runner<'_>) -> Back
                         if connected != *on && !state.is_empty() {
                             out.status = BackendStatus::Failed;
                             out.message = format!(
-                                "Ethernet {verb} ran but {dev} read back as {state:?}; not claiming success"
-                            );
+                                "Ethernet {verb} ran but {dev:?} read back as {state:?}; not claiming success", dev = crate::core::bounded_echo(&dev), state = crate::core::bounded_echo(&state));
                         }
                         out.attempted = attempted;
                     }
@@ -4774,7 +4824,7 @@ pub fn apply_agent_action_with(action: &AgentAction, runner: Runner<'_>) -> Back
             if !valid_ssid_arg(ssid) {
                 return BackendOutcome::new(
                     BackendStatus::Refused,
-                    format!("SSID {ssid:?} failed validation; nothing attempted"),
+                    format!("SSID {ssid:?} failed validation; nothing attempted", ssid = crate::core::bounded_echo(&ssid)),
                     attempted,
                 );
             }
@@ -4789,8 +4839,7 @@ pub fn apply_agent_action_with(action: &AgentAction, runner: Runner<'_>) -> Back
                 if !active.iter().any(|(name, _, _)| name == ssid) {
                     out.status = BackendStatus::Failed;
                     out.message = format!(
-                        "connect to {ssid} ran but it is not the active connection on read-back; not claiming success"
-                    );
+                        "connect to {ssid:?} ran but it is not the active connection on read-back; not claiming success", ssid = crate::core::bounded_echo(&ssid));
                 }
                 out.attempted = attempted;
             } else if out.status == BackendStatus::Failed {
@@ -4935,8 +4984,7 @@ pub fn apply_agent_action_with(action: &AgentAction, runner: Runner<'_>) -> Back
                 if !active.iter().any(|(name, _, _)| name == id) {
                     out.status = BackendStatus::Failed;
                     out.message = format!(
-                        "VPN {id} up ran but is not active on read-back; not claiming success"
-                    );
+                        "VPN {id:?} up ran but is not active on read-back; not claiming success", id = crate::core::bounded_echo(&id));
                 }
                 out.attempted = attempted;
             }
