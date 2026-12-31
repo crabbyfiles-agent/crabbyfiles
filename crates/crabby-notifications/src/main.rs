@@ -362,6 +362,10 @@ struct App {
     schedule_draft: Option<crabby_notifications::ScheduleDraft>,
     schedule_delete_armed: Option<String>,
     schedule_page: usize,
+    /// Rows per page at the last drawn window size (the
+    /// dialog adapts at compact heights), so paging clamps
+    /// match what is actually shown.
+    schedule_per_page: usize,
     schedule_error: Option<String>,
     toast: Option<u64>,
     scroll: f32,
@@ -492,6 +496,7 @@ impl App {
             schedule_draft: None,
             schedule_delete_armed: None,
             schedule_page: 0,
+            schedule_per_page: SCHEDULES_PER_PAGE,
             schedule_error: None,
             toast,
             scroll: 0.0,
@@ -955,11 +960,12 @@ impl App {
         let arg = parts.next().unwrap_or("");
         match verb {
             "page" => {
+                self.schedule_delete_armed = None;
                 let pages = self
                     .center
                     .schedules
                     .len()
-                    .div_ceil(SCHEDULES_PER_PAGE)
+                    .div_ceil(self.schedule_per_page.max(1))
                     .max(1);
                 self.schedule_page = match arg {
                     "next" => (self.schedule_page + 1).min(pages - 1),
@@ -967,6 +973,7 @@ impl App {
                 };
             }
             "toggle" => {
+                self.schedule_delete_armed = None;
                 let name = hit_dec(arg);
                 let enabled = self
                     .center
@@ -1019,15 +1026,15 @@ impl App {
                 if let Ok(i) = arg.parse::<usize>() {
                     if let Some(preset) = crabby_notifications::schedule_presets().get(i) {
                         // Existing preset edits in place instead
-                        // of duplicating under a look-alike name.
+                        // of duplicating under a look-alike name;
+                        // lookup is by schedule name key, so a
+                        // case-variant existing schedule is the
+                        // one edited, not a save-time clash.
                         self.schedule_draft = Some(
-                            match self
-                                .center
-                                .schedules
-                                .schedules()
-                                .iter()
-                                .find(|s| s.name == preset.name)
-                            {
+                            match self.center.schedules.schedules().iter().find(|s| {
+                                crabby_notifications::schedule_name_key(&s.name)
+                                    == crabby_notifications::schedule_name_key(&preset.name)
+                            }) {
                                 Some(existing) => ScheduleDraft::from_schedule(existing),
                                 None => {
                                     let mut draft = ScheduleDraft::from_schedule(preset);
@@ -3560,16 +3567,146 @@ fn sched_btn(
     app.hits.push(rect, id);
 }
 
+/// Geometry for the schedules dialog at a given window
+/// size. Derived from the dialog height so the supported
+/// minimum window (720x520, dialog 672x472) fits every
+/// control inside the dialog with no overlapping hit rects:
+/// rows per page and row/editor spacing shrink at compact
+/// heights instead of running under the footer or past the
+/// dialog bottom. At default heights the original spacing
+/// and six rows per page stand.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SchedulesLayout {
+    x: f32,
+    y: f32,
+    dw: f32,
+    dh: f32,
+    compact: bool,
+    per_page: usize,
+    row_h: f32,
+    row_step: f32,
+    list_top: f32,
+    paging_y: f32,
+    add_y: f32,
+    footer_y: f32,
+    editor_name_label_y: f32,
+    editor_name_rect_y: f32,
+    editor_name_h: f32,
+    editor_mode_y: f32,
+    editor_days_y: f32,
+    editor_start_y: f32,
+    editor_end_y: f32,
+    editor_toggle_y: f32,
+    editor_preview_y: f32,
+    editor_error_y: f32,
+    editor_control_h: f32,
+}
+
+fn schedules_layout(w: f32, h: f32, total_rows: usize) -> SchedulesLayout {
+    let dw = 680.0f32.min(w - space_token(dialog::EDGE_MARGIN));
+    let dh = 640.0f32.min(h - space_token(dialog::EDGE_MARGIN));
+    let x = (w - dw) / 2.0;
+    let y = (h - dh) / 2.0;
+    let compact = dh < 600.0;
+    let footer_y = y + dh - 54.0;
+    // Add-schedule label baseline; its buttons sit 12px
+    // below it and end 10px above the footer.
+    let add_y = footer_y - 56.0;
+    let list_top = y + 88.0;
+    let row_h = if compact { 44.0 } else { 52.0 };
+    let row_gap = if compact { 6.0 } else { 8.0 };
+    let row_step = row_h + row_gap;
+    let available = add_y - 12.0 - list_top;
+    let fit = |avail: f32| -> usize {
+        (((avail + row_gap) / row_step).floor() as i32).clamp(1, SCHEDULES_PER_PAGE as i32) as usize
+    };
+    let mut per_page = fit(available);
+    if total_rows > per_page {
+        // Reserve the paging controls between rows and the
+        // add doors, then refit.
+        per_page = fit(available - 44.0);
+    }
+    let paging_y = list_top + per_page as f32 * row_step + 4.0;
+    // Editor offsets: original spacing at default height,
+    // tightened at compact height so preview and the named
+    // refusal stay above the footer.
+    let (
+        editor_name_label_y,
+        editor_name_rect_y,
+        editor_name_h,
+        editor_mode_y,
+        editor_days_y,
+        editor_start_y,
+        editor_end_y,
+        editor_toggle_y,
+        editor_preview_y,
+        editor_error_y,
+        editor_control_h,
+    ) = if compact {
+        (
+            y + 80.0,
+            y + 88.0,
+            34.0,
+            y + 142.0,
+            y + 186.0,
+            y + 232.0,
+            y + 272.0,
+            y + 312.0,
+            y + 352.0,
+            y + 376.0,
+            32.0,
+        )
+    } else {
+        (
+            y + 92.0,
+            y + 102.0,
+            38.0,
+            y + 160.0,
+            y + 212.0,
+            y + 268.0,
+            y + 316.0,
+            y + 364.0,
+            y + 432.0,
+            y + 456.0,
+            34.0,
+        )
+    };
+    SchedulesLayout {
+        x,
+        y,
+        dw,
+        dh,
+        compact,
+        per_page,
+        row_h,
+        row_step,
+        list_top,
+        paging_y,
+        add_y,
+        footer_y,
+        editor_name_label_y,
+        editor_name_rect_y,
+        editor_name_h,
+        editor_mode_y,
+        editor_days_y,
+        editor_start_y,
+        editor_end_y,
+        editor_toggle_y,
+        editor_preview_y,
+        editor_error_y,
+        editor_control_h,
+    }
+}
+
 /// Focus-schedules manager dialog: list (toggle/edit/
 /// two-step delete, preset + custom doors, paging) and
 /// editor (name text field, mode, weekday chips, start/end
 /// steppers, enabled toggle, live preview, named refusals).
 /// Opaque in every theme including Glass, like Details.
 fn draw_schedules_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pal) {
-    let dw = 680.0f32.min(w - space_token(dialog::EDGE_MARGIN));
-    let dh = 640.0f32.min(h - space_token(dialog::EDGE_MARGIN));
-    let x = (w - dw) / 2.0;
-    let y = (h - dh) / 2.0;
+    let layout = schedules_layout(w, h, app.center.schedules.len());
+    app.schedule_per_page = layout.per_page;
+    let (x, y, dw, dh) = (layout.x, layout.y, layout.dw, layout.dh);
     let r = Rect::new(x, y, dw, dh);
     p.shadow(
         r,
@@ -3611,16 +3748,20 @@ fn draw_schedules_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h:
     let inner_w = dw - space_token(56.0);
     if let Some(draft) = app.schedule_draft.clone() {
         // ---- editor ----
-        let mut cy = y + 92.0;
         text.draw(
             p,
             &app.locale.t("schedule_name"),
             inner_x,
-            cy,
+            layout.editor_name_label_y,
             type_token(12.5),
             pal.faint,
         );
-        let name_rect = Rect::new(inner_x, cy + 10.0, inner_w, control_token(38.0));
+        let name_rect = Rect::new(
+            inner_x,
+            layout.editor_name_rect_y,
+            inner_w,
+            control_token(layout.editor_name_h),
+        );
         p.rounded_rect(name_rect, radius_token(10.0), pal.chip);
         p.border(name_rect, radius_token(10.0), stroke::HAIRLINE, pal.border);
         text.draw(
@@ -3631,11 +3772,10 @@ fn draw_schedules_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h:
                 inner_w - space_token(24.0),
             ),
             inner_x + space_token(12.0),
-            cy + 35.0,
+            layout.editor_name_rect_y + if layout.compact { 23.0 } else { 25.0 },
             type_token(14.0),
             pal.ink,
         );
-        cy += 68.0;
         // Mode segmented control.
         let mut mx = inner_x;
         for (label, id, mode) in [
@@ -3651,7 +3791,12 @@ fn draw_schedules_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h:
             ),
         ] {
             let bw = btn_w(text, &label, type_token(12.5));
-            let rect = Rect::new(mx, cy, bw, control_token(34.0));
+            let rect = Rect::new(
+                mx,
+                layout.editor_mode_y,
+                bw,
+                control_token(layout.editor_control_h),
+            );
             sched_btn(
                 app,
                 text,
@@ -3668,16 +3813,15 @@ fn draw_schedules_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h:
             );
             mx += bw + space_token(8.0);
         }
-        cy += 52.0;
         // Weekday chips.
         let day_names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
         let chip_w = (inner_w - space_token(48.0)) / 7.0;
         for (day, name) in day_names.iter().enumerate() {
             let rect = Rect::new(
                 inner_x + day as f32 * (chip_w + space_token(8.0)),
-                cy,
+                layout.editor_days_y,
                 chip_w,
-                control_token(34.0),
+                control_token(layout.editor_control_h),
             );
             let on = draft.days & (1 << day) != 0;
             sched_btn(
@@ -3691,11 +3835,10 @@ fn draw_schedules_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h:
                 format!("dialog-sched-day:{day}"),
             );
         }
-        cy += 56.0;
         // Start/end steppers.
-        for (label_key, minute, verb) in [
-            ("starts", draft.start_min, "start"),
-            ("ends", draft.end_min, "end"),
+        for (label_key, minute, verb, cy) in [
+            ("starts", draft.start_min, "start", layout.editor_start_y),
+            ("ends", draft.end_min, "end", layout.editor_end_y),
         ] {
             text.draw(
                 p,
@@ -3716,7 +3859,7 @@ fn draw_schedules_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h:
             let mut bx = inner_x + space_token(140.0);
             for (label, delta) in [("-1h", -60), ("-15m", -15), ("+15m", 15), ("+1h", 60)] {
                 let bw = btn_w(text, label, type_token(12.5));
-                let rect = Rect::new(bx, cy, bw, control_token(34.0));
+                let rect = Rect::new(bx, cy, bw, control_token(layout.editor_control_h));
                 sched_btn(
                     app,
                     text,
@@ -3729,26 +3872,24 @@ fn draw_schedules_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h:
                 );
                 bx += bw + space_token(8.0);
             }
-            cy += 48.0;
         }
         let toggle_rect = toggle(
             text,
             p,
             inner_x,
-            cy + 4.0,
+            layout.editor_toggle_y + 4.0,
             draft.enabled,
             pal,
             &app.locale.t("enabled"),
             space_token(220.0),
         );
         app.hits.push(toggle_rect, "dialog-sched-enabled");
-        cy += 52.0;
         let preview = draft.preview_line(&app.center);
         text.draw(
             p,
             &text.fit(&preview, type_token(12.5), inner_w),
             inner_x,
-            cy + 16.0,
+            layout.editor_preview_y,
             type_token(12.5),
             pal.muted,
         );
@@ -3757,13 +3898,13 @@ fn draw_schedules_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h:
                 p,
                 &text.fit(error, type_token(12.5), inner_w),
                 inner_x,
-                cy + 40.0,
+                layout.editor_error_y,
                 type_token(12.5),
                 pal.warn,
             );
         }
         // Footer: back + save.
-        let by = y + dh - 54.0;
+        let by = layout.footer_y;
         let back_w = btn_w(text, &app.locale.t("cancel"), type_token(12.5)).max(92.0);
         let save_w = btn_w(text, &app.locale.t("save"), type_token(12.5)).max(92.0);
         let back = Rect::new(
@@ -3802,9 +3943,9 @@ fn draw_schedules_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h:
     }
     // ---- list ----
     let rows = crabby_notifications::schedule_rows(&app.center);
-    let pages = rows.len().div_ceil(SCHEDULES_PER_PAGE).max(1);
+    let pages = rows.len().div_ceil(layout.per_page).max(1);
     let page = app.schedule_page.min(pages - 1);
-    let mut cy = y + 88.0;
+    let mut cy = layout.list_top;
     if rows.is_empty() {
         text.draw(
             p,
@@ -3818,10 +3959,10 @@ fn draw_schedules_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h:
     }
     for row in rows
         .iter()
-        .skip(page * SCHEDULES_PER_PAGE)
-        .take(SCHEDULES_PER_PAGE)
+        .skip(page * layout.per_page)
+        .take(layout.per_page)
     {
-        let row_rect = Rect::new(inner_x, cy, inner_w, 52.0);
+        let row_rect = Rect::new(inner_x, cy, inner_w, layout.row_h);
         p.rounded_rect(row_rect, radius_token(12.0), pal.chip);
         p.border(row_rect, radius_token(12.0), stroke::HAIRLINE, pal.border);
         let name_line = if row.active_now {
@@ -3833,7 +3974,7 @@ fn draw_schedules_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h:
             p,
             &text.fit(&name_line, type_token(13.5), inner_w - space_token(320.0)),
             inner_x + space_token(14.0),
-            cy + 22.0,
+            cy + if layout.compact { 18.0 } else { 22.0 },
             type_token(13.5),
             pal.ink,
         );
@@ -3841,7 +3982,7 @@ fn draw_schedules_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h:
             p,
             &text.fit(&row.label, type_token(12.0), inner_w - space_token(320.0)),
             inner_x + space_token(14.0),
-            cy + 42.0,
+            cy + if layout.compact { 34.0 } else { 42.0 },
             type_token(12.0),
             pal.muted,
         );
@@ -3877,16 +4018,21 @@ fn draw_schedules_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h:
         ] {
             let bw = btn_w(text, label, type_token(12.0));
             bx -= bw;
-            let rect = Rect::new(bx, cy + 9.0, bw, control_token(34.0));
+            let rect = Rect::new(
+                bx,
+                cy + (layout.row_h - 34.0) / 2.0,
+                bw,
+                control_token(34.0),
+            );
             sched_btn(app, text, p, pal, rect, label, style, id);
             bx -= space_token(8.0);
         }
-        cy += 60.0;
+        cy += layout.row_step;
     }
     if pages > 1 {
         let prev = Rect::new(
             inner_x,
-            cy + 4.0,
+            layout.paging_y,
             btn_w(text, "<", type_token(12.5)),
             control_token(32.0),
         );
@@ -3904,13 +4050,13 @@ fn draw_schedules_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h:
             p,
             &format!("{} / {}", page + 1, pages),
             inner_x + space_token(64.0),
-            cy + 26.0,
+            layout.paging_y + 22.0,
             type_token(12.5),
             pal.muted,
         );
         let next = Rect::new(
             inner_x + space_token(120.0),
-            cy + 4.0,
+            layout.paging_y,
             btn_w(text, ">", type_token(12.5)),
             control_token(32.0),
         );
@@ -3924,10 +4070,10 @@ fn draw_schedules_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h:
             Btn::Normal,
             "dialog-sched-page:next".into(),
         );
-        cy += 44.0;
     }
-    // Add doors: presets + custom.
-    let add_y = (y + dh - 110.0).max(cy + 12.0);
+    // Add doors: presets + custom, always inside the dialog
+    // above the footer (layout reserves the space).
+    let add_y = layout.add_y;
     text.draw(
         p,
         &app.locale.t("add_schedule"),
@@ -3967,7 +4113,7 @@ fn draw_schedules_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h:
         "dialog-sched-custom".into(),
     );
     // Footer close.
-    let by = y + dh - 54.0;
+    let by = layout.footer_y;
     let close_w = btn_w(text, &app.locale.t("close"), type_token(12.5)).max(92.0);
     let close = Rect::new(
         x + dw - space_token(28.0) - close_w,
@@ -6141,6 +6287,61 @@ mod tests {
         app.dialog = Dialog::None;
         app.activate("dialog-sched-custom");
         assert!(app.schedule_draft.is_none());
+    }
+
+    #[test]
+    fn schedules_layout_fits_minimum_window() {
+        // 720x520 is the supported minimum (draw_clipped
+        // refuses below it): list with a full page, paging,
+        // add doors, footer, and the editor preview/refusal
+        // must all fit inside the dialog with no overlap.
+        for total in [0usize, 1, 6, 16] {
+            let l = schedules_layout(720.0, 520.0, total);
+            assert!(l.compact, "total {total}");
+            assert!(l.x >= 0.0 && l.y >= 0.0);
+            assert!(l.x + l.dw <= 720.0 && l.y + l.dh <= 520.0);
+            let dialog_bottom = l.y + l.dh;
+            // Rows end above paging (when shown) and add doors.
+            let rows_bottom = l.list_top + l.per_page as f32 * l.row_step;
+            if total > l.per_page {
+                assert!(
+                    rows_bottom <= l.paging_y,
+                    "total {total}: rows {rows_bottom} paging {}",
+                    l.paging_y
+                );
+                assert!(l.paging_y + 32.0 <= l.add_y, "total {total} paging/add");
+            }
+            assert!(rows_bottom <= l.add_y, "total {total} rows/add");
+            // Add buttons end above the footer; footer inside.
+            assert!(
+                l.add_y + 12.0 + 34.0 <= l.footer_y,
+                "total {total} add/footer"
+            );
+            assert!(l.footer_y + 36.0 <= dialog_bottom, "total {total} footer");
+            // Editor: every control and both text lines above
+            // the footer, in order, no overlap.
+            assert!(l.editor_name_rect_y + l.editor_name_h <= l.editor_mode_y);
+            assert!(l.editor_mode_y + l.editor_control_h <= l.editor_days_y);
+            assert!(l.editor_days_y + l.editor_control_h <= l.editor_start_y);
+            assert!(l.editor_start_y + l.editor_control_h <= l.editor_end_y);
+            assert!(l.editor_end_y + l.editor_control_h <= l.editor_toggle_y + 4.0);
+            assert!(l.editor_preview_y < l.editor_error_y);
+            assert!(
+                l.editor_error_y < l.footer_y,
+                "total {total}: refusal {} footer {}",
+                l.editor_error_y,
+                l.footer_y
+            );
+        }
+        // Compact page size shrinks; default size keeps six.
+        assert!(schedules_layout(720.0, 520.0, 16).per_page < SCHEDULES_PER_PAGE);
+        let l = schedules_layout(1280.0, 820.0, 16);
+        assert!(!l.compact);
+        assert_eq!(l.per_page, SCHEDULES_PER_PAGE);
+        assert!(l.list_top + l.per_page as f32 * l.row_step <= l.paging_y);
+        assert!(l.paging_y + 32.0 <= l.add_y);
+        assert!(l.editor_error_y < l.footer_y);
+        assert!(l.footer_y + 36.0 <= l.y + l.dh);
     }
 
     #[test]

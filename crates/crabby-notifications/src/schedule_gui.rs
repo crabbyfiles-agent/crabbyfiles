@@ -21,7 +21,7 @@
 
 use crate::model::{sanitize_text, Center, FocusMode};
 use crate::schedule::{
-    days_label, schedule_name_key, FocusSchedule, DAYS_EVERY_DAY, DAYS_WEEKDAYS, MAX_SCHEDULES,
+    days_label, schedule_name_key, FocusSchedule, DAYS_EVERY_DAY, DAYS_WEEKDAYS,
     MAX_SCHEDULE_NAME_CHARS, MINUTES_PER_DAY,
 };
 
@@ -248,16 +248,22 @@ impl ScheduleDraft {
         self.end_min = wrap_minute(self.end_min, delta);
     }
 
-    /// Append committed text input to the name, bounded so a
-    /// hostile paste cannot grow it without limit; validity
+    /// Append committed text input to the name, bounded in
+    /// both growth and scan work so a hostile paste cannot
+    /// grow it or keep the editor busy without limit: at most
+    /// a small multiple of the name cap is examined per call,
+    /// so an all-control paste (which never pushes, and so
+    /// never trips the length cap) still stops. Validity
     /// (controls, padding, length) is judged at save.
     pub fn push_name_text(&mut self, text: &str) {
-        for c in text.chars() {
-            if self.name.chars().count() >= MAX_SCHEDULE_NAME_CHARS {
+        let mut count = self.name.chars().count();
+        for c in text.chars().take(MAX_SCHEDULE_NAME_CHARS * 4) {
+            if count >= MAX_SCHEDULE_NAME_CHARS {
                 break;
             }
             if !c.is_control() {
                 self.name.push(c);
+                count += 1;
             }
         }
     }
@@ -321,23 +327,20 @@ impl ScheduleDraft {
         }
         match &self.original_name {
             Some(original) => {
-                // Remove-then-add would move it to the end;
-                // upsert by the new name after removing the
-                // old keeps one row either way. Position is
-                // preserved for the common no-rename edit by
-                // upserting in place.
-                if schedule_name_key(original) == new_key {
-                    center.schedules.upsert(schedule.clone())?;
+                // Replace in place so editing keeps the
+                // schedule's list position, rename included,
+                // and the cap is never double-counted. If the
+                // original vanished (external edit), fall back
+                // to adding the edited schedule.
+                if center
+                    .schedules
+                    .schedules()
+                    .iter()
+                    .any(|s| schedule_name_key(&s.name) == schedule_name_key(original))
+                {
+                    center.schedules.replace(original, schedule.clone())?;
                 } else {
-                    if center.schedules.len() >= MAX_SCHEDULES {
-                        // Rename at the cap: free the old row
-                        // first so the cap is not double-counted.
-                        center.schedules.remove(original);
-                        center.schedules.add(schedule.clone())?;
-                    } else {
-                        center.schedules.add(schedule.clone())?;
-                        center.schedules.remove(original);
-                    }
+                    center.schedules.add(schedule.clone())?;
                 }
             }
             None => center.schedules.add(schedule.clone())?,
@@ -347,8 +350,12 @@ impl ScheduleDraft {
 }
 
 fn wrap_minute(minute: u16, delta: i32) -> u16 {
-    let m = i32::from(minute % MINUTES_PER_DAY) + delta;
-    m.rem_euclid(i32::from(MINUTES_PER_DAY)) as u16
+    // Reduce the delta first: adding an extreme delta to the
+    // minute overflowed i32 in debug builds (the GUI only
+    // sends -60..=+60, but this is pub model API).
+    let day = i32::from(MINUTES_PER_DAY);
+    let m = i32::from(minute % MINUTES_PER_DAY) + delta.rem_euclid(day);
+    m.rem_euclid(day) as u16
 }
 
 /// Enable/disable by name through the engine's own
@@ -441,11 +448,13 @@ mod tests {
         clash.name = "night".into();
         assert!(clash.save(&mut c).is_err());
         assert_eq!(c.schedules.schedules()[0].name, "Work");
-        // Rename to a free name works, one row total per name.
+        // Rename to a free name works, one row total per name,
+        // and keeps the schedule's list position.
         clash.name = "Office".into();
         clash.save(&mut c).unwrap();
         assert_eq!(c.schedules.len(), 2);
-        assert!(c.schedules.schedules().iter().any(|s| s.name == "Office"));
+        assert_eq!(c.schedules.schedules()[0].name, "Office");
+        assert_eq!(c.schedules.schedules()[1].name, "Night");
         // Invalid windows refuse by name, state unchanged.
         let mut bad = ScheduleDraft::new_custom(&c);
         bad.days = 0;
@@ -485,6 +494,26 @@ mod tests {
         assert_eq!(draft.start_min, 15);
         draft.step_end(-60 * 18);
         assert_eq!(draft.end_min, 23 * 60);
+        // Extreme deltas wrap instead of overflowing.
+        draft.start_min = 9 * 60;
+        draft.step_start(i32::MAX);
+        assert_eq!(draft.start_min, 667);
+        draft.start_min = 9 * 60;
+        draft.step_start(i32::MIN);
+        assert_eq!(draft.start_min, 412);
+        draft.end_min = 17 * 60;
+        draft.step_end(i32::MAX);
+        assert_eq!(draft.end_min, 1147);
+        // Scan work is bounded too: a huge all-control paste
+        // examines only a small multiple of the name cap, so
+        // text after it is not reached in the same call, while
+        // a benign paste within the budget lands exact.
+        let mut draft = ScheduleDraft::new_custom(&c);
+        draft.name.clear();
+        draft.push_name_text(&format!("{}Work", "\u{0001}".repeat(1_000_000)));
+        assert!(draft.name.is_empty(), "{:?}", draft.name);
+        draft.push_name_text("\u{0001}\u{0002}Work");
+        assert_eq!(draft.name, "Work");
     }
 
     #[test]
