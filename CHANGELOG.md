@@ -15,15 +15,23 @@ AI-assisted. No new dependencies.
   in the backup/office/store record models, including the
   catalog-search, gift-redeem, ratings-histogram, and
   download-queue sinks that previously judged by finite
-  lists alone. Stem tails (plural, digit, compound),
-  encoded assignments (percent, double-percent, HTML
-  entity, percent-encoded control separators), confusable
-  and leet stems, scheme values at any length, PEM header
-  shapes, and URL userinfo (including backslash-authority
-  and bare `user:pass@host`) judge by category; benign
-  neighbours (`basic training123456`, `bearer <redacted>`,
-  `begin private key management`, `notes // see @home`)
-  stand.
+  lists alone. Judgement is by category, not spelling
+  list: credential and identity/session stems with any
+  glued compound tail (plural/digit/suffix material in
+  any combination) except ordinary derived words
+  (`secretary:`, `author:`), any punctuation assignment
+  separator, encoded assignments in ASCII or fullwidth
+  alphabets (percent, double-percent, HTML entity
+  terminated or not, percent-encoded control separators),
+  confusable and leet stems, scheme values by word shape
+  at any length, PEM header shapes in any
+  segment/terminator spelling, and URL userinfo
+  (including backslash-authority and bare
+  `user:pass@host` with any host). Benign neighbours
+  (`basic training123456`, `bearer bonds`,
+  `bearer tokenization`, `begin private key management`,
+  `notes // see @home`, `/home/user/Documents`) stand;
+  fail-closed conflicts are pinned in tests.
 - Office import errors bound attacker-controlled text at
   construction (`BoundedText`), so stored fields, Debug,
   and Clone never carry a whole hostile part/sheet name;

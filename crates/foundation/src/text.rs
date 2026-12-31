@@ -419,38 +419,57 @@ pub fn is_format_char(c: char) -> bool {
 /// cannot drift apart by keeping private copies.
 ///
 /// Decoding is bounded: at most three percent/entity decode
-/// passes, each linear and never expanding, so encoded and
-/// double-encoded assignments (`token%3Dx`, `password%253d`,
-/// `password&#61;`, `password&equals;`, percent-encoded
-/// control separators like `token%09=`) land in the same
-/// shape as plain ones and hostile floods stay linear. The
-/// folded view drops invisible format characters (including
-/// U+2060 and variation selectors) and combining marks,
-/// folds fullwidth/math/circled letters and Cyrillic/Greek
-/// confusables to ASCII, and turns control/whitespace into
-/// word boundaries, so scheme/PEM/URL judgement sees real
-/// words while stem judgement can join key segments
-/// (`api-key`, `api_key`, `api key`, `apikey` are one key).
+/// passes, each linear and never expanding, folding before
+/// every pass so fullwidth encoding alphabets
+/// (`token\u{ff05}3d`, `password\u{ff06}equals;`) decode like
+/// their ASCII twins. Encoded, double-encoded, and
+/// unterminated-entity assignments (`token%3Dx`,
+/// `password%253d`, `password&#61;`, `password&equals`,
+/// percent-encoded control separators like `token%09=`)
+/// land in the same shape as plain ones and hostile floods
+/// stay linear. The folded view drops invisible format
+/// characters (including U+2060 and variation selectors)
+/// and combining marks, folds fullwidth/math/circled
+/// letters and Cyrillic/Greek confusables to ASCII, and
+/// turns control/whitespace into word boundaries, so
+/// scheme/PEM/URL judgement sees real words while stem
+/// judgement can join key segments (`api-key`, `api_key`,
+/// `api key`, `apikey` are one key).
 ///
-/// Refuses: a credential key stem carrying an assignment,
-/// with generative tails (plural, digit tail, compound
-/// suffix: `credentials=`, `password123=`, `secretkey=`,
-/// `token-value=`), leet/confusable-spelled stems, a
-/// `--stem value` flag form, an auth scheme carrying a
-/// non-word-shaped value at any length, a PEM private-key
-/// header shape, and URL userinfo (scheme,
+/// Refuses, by category rather than spelling list: a
+/// credential or identity/session key stem (`password`,
+/// `secret`, `token`, `auth`, `session`, `login`,
+/// `username`, `pass`, ...) carrying an assignment in any
+/// punctuation separator spelling, with any glued compound
+/// tail (`secretbanana=`, `cookies2=`, `password123s=`)
+/// except an ordinary derived word, or a space-separated
+/// phrase tail segmenting into compound
+/// suffix/plural/digit material in any combination;
+/// leet/confusable-spelled stems; a `--stem value` flag
+/// form; an auth scheme carrying a non-word-shaped value
+/// at any length; a PEM private-key header shape in any
+/// segment/terminator spelling; and URL userinfo (scheme,
 /// protocol-relative, backslash-authority, or bare
-/// `user:pass@host`).
+/// `user:pass@host` with any host).
 ///
-/// Benign neighbours stand: a stem that is only a prefix of
-/// a longer word (`secretary:`, `tokenizer:`) or carries no
-/// assignment (`password policy`, `token count`), scheme
-/// words followed by ordinary words (`basic training`,
-/// `basic training123456`, `bearer bonds`) or a redaction
-/// placeholder (`bearer <redacted>`), PEM words in prose
-/// (`begin private key management`, `beginner private key
-/// notes`), and '@' outside a credential authority
-/// (`notes // see @home`, `a//b@c`, a plain mailto).
+/// Benign neighbours stand: an ordinary derived word
+/// (`secretary:`, `tokenizer:`, `passwordless:`,
+/// `author:`, `authentication:`), a stem phrase with an
+/// ordinary noun (`password policy:`, `token count:`,
+/// `cookie recipe:`), scheme words followed or glued to
+/// ordinary words (`basic training123456`, `bearer bonds`,
+/// `bearer tokenization`, `bearerbonds`) or a redaction
+/// placeholder, PEM words in prose (`begin private key
+/// management`, `beginner private key notes`), '@' outside
+/// a credential authority (`notes // see @home`, `a//b@c`,
+/// a plain mailto or email), a path segment
+/// (`/home/user/Documents`), and sentence punctuation
+/// (`password. Policy`). Fail-closed conflicts are pinned
+/// in tests rather than silent: a glued slug phrase
+/// (`token_count:`), prose punctuation carrying a word
+/// (`password; policy`), an unterminated-entity lookalike
+/// (`token&colonial`), and a word-shaped scheme value with
+/// a digit tail (`bearer token123456` stands as a word).
 /// Callers keep their finite lists, so nothing previously
 /// refused is loosened; a site whose list is stricter (a
 /// bare `bearer` marker, say) stays stricter.
@@ -478,10 +497,18 @@ pub fn credential_shaped(text: &str) -> bool {
 /// and double-encoded spellings; a fourth layer is a
 /// deliberate boundary, pinned in tests.
 fn credential_decode_layers(text: &str) -> String {
+    // Fold before every decode pass, not only after the
+    // last one: a fullwidth percent or ampersand
+    // (`token\u{ff05}3d`, `password\u{ff06}equals;`) is the
+    // same encoding alphabet as its ASCII twin once folded,
+    // so the category the fold creates must be re-decoded
+    // in the same bounded layer count.
     let mut cur = text.to_string();
     for _ in 0..3 {
-        let next = credential_decode_once(&cur);
-        if next == cur {
+        let folded = credential_fold(&cur);
+        let next = credential_decode_once(&folded);
+        if next == folded {
+            cur = folded;
             break;
         }
         cur = next;
@@ -529,13 +556,70 @@ fn credential_decode_once(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Named entities in the separator/punct vocabulary a
+/// credential spelling can hide behind.
+const CREDENTIAL_ENTITIES: &[(&str, char)] = &[
+    ("equals", '='),
+    ("colon", ':'),
+    ("sol", '/'),
+    ("bsol", '\\'),
+    ("tab", '\t'),
+    ("newline", '\n'),
+    ("nbsp", ' '),
+    ("semi", ';'),
+    ("quest", '?'),
+    ("commat", '@'),
+    ("num", '#'),
+    ("percnt", '%'),
+    ("amp", '&'),
+    ("lt", '<'),
+    ("gt", '>'),
+    ("quot", '"'),
+    ("apos", '\''),
+    ("plus", '+'),
+    ("hyphen", '-'),
+    ("dash", '-'),
+    ("period", '.'),
+    ("lowbar", '_'),
+    ("underscore", '_'),
+    ("verbar", '|'),
+    ("vert", '|'),
+    ("lpar", '('),
+    ("rpar", ')'),
+    ("lsqb", '['),
+    ("lbrack", '['),
+    ("rsqb", ']'),
+    ("rbrack", ']'),
+    ("lcub", '{'),
+    ("lbrace", '{'),
+    ("rcub", '}'),
+    ("rbrace", '}'),
+    ("ast", '*'),
+    ("dollar", '$'),
+    ("excl", '!'),
+    ("grave", '`'),
+    ("tilde", '~'),
+    ("hat", '^'),
+];
+
 /// One HTML entity at the start of `s` (which starts with
 /// '&'): numeric decimal/hex, with or without the trailing
-/// semicolon, or a named entity from the separator/punct
-/// vocabulary a credential spelling can hide behind. Names
-/// match case-insensitively, fail-closed.
+/// semicolon, or a named entity from the vocabulary above.
+/// Names match case-insensitively, fail-closed, and the
+/// semicolon is optional for named entities too: an
+/// unterminated `&equals` or `&colon` directly carrying a
+/// value is the same assignment spelling as the terminated
+/// twin, so the longest known name that prefixes what
+/// follows the '&' decodes whether or not a ';' closes it.
+/// (Fail-closed conflict, pinned in tests: a word that
+/// merely starts with a known name, `&colonial`, decodes
+/// the same way.)
 fn credential_entity(s: &str) -> Option<(char, usize)> {
-    let window = &s[..s.len().min(16)];
+    let mut window_end = s.len().min(16);
+    while !s.is_char_boundary(window_end) {
+        window_end -= 1;
+    }
+    let window = &s[..window_end];
     if let Some(semi) = window.find(';') {
         if semi >= 2 {
             let body = &s[1..semi];
@@ -545,46 +629,29 @@ fn credential_entity(s: &str) -> Option<(char, usize)> {
             } else if let Some(dec) = body.strip_prefix('#') {
                 char::from_u32(dec.parse().ok()?)?
             } else {
-                match body.to_ascii_lowercase().as_str() {
-                    "equals" => '=',
-                    "colon" => ':',
-                    "sol" => '/',
-                    "bsol" => '\\',
-                    "tab" => '\t',
-                    "newline" => '\n',
-                    "nbsp" => ' ',
-                    "semi" => ';',
-                    "quest" => '?',
-                    "commat" => '@',
-                    "num" => '#',
-                    "percnt" => '%',
-                    "amp" => '&',
-                    "lt" => '<',
-                    "gt" => '>',
-                    "quot" => '"',
-                    "apos" => '\'',
-                    "plus" => '+',
-                    "hyphen" | "dash" => '-',
-                    "period" => '.',
-                    "lowbar" | "underscore" => '_',
-                    "verbar" | "vert" => '|',
-                    "lpar" => '(',
-                    "rpar" => ')',
-                    "lsqb" | "lbrack" => '[',
-                    "rsqb" | "rbrack" => ']',
-                    "lcub" | "lbrace" => '{',
-                    "rcub" | "rbrace" => '}',
-                    "ast" => '*',
-                    "dollar" => '$',
-                    "excl" => '!',
-                    "grave" => '`',
-                    "tilde" => '~',
-                    "hat" => '^',
-                    _ => return None,
-                }
+                CREDENTIAL_ENTITIES
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(body))
+                    .map(|(_, ch)| *ch)?
             };
             return Some((ch, semi + 1));
         }
+    }
+    // Unterminated named entity: longest known name that
+    // prefixes the text after '&', case-insensitively.
+    let rest = &s[1..];
+    let mut best: Option<(char, usize)> = None;
+    for (name, ch) in CREDENTIAL_ENTITIES {
+        if rest.len() >= name.len()
+            && rest.is_char_boundary(name.len())
+            && rest[..name.len()].eq_ignore_ascii_case(name)
+            && best.is_none_or(|(_, len)| name.len() > len)
+        {
+            best = Some((*ch, name.len()));
+        }
+    }
+    if let Some((ch, len)) = best {
+        return Some((ch, 1 + len));
     }
     // Numeric entity without the semicolon: digits are
     // consumed greedily, as HTML parsers do.
@@ -801,7 +868,11 @@ fn credential_word_ranges(spaced: &str) -> Vec<(usize, usize)> {
 /// Credential key stems, folded form. The vocabulary is the
 /// category; spelling variation is judged generatively by
 /// the segment joining, tail rules, and leet matching below,
-/// not by enumerating spellings.
+/// not by enumerating spellings. Identity/session stems
+/// (`auth`, `session`, `login`, `username`, `user`, `pass`)
+/// are credential-pair halves and judge the same way; their
+/// ordinary derived words (`author`, `passage`, `useful`)
+/// stand by the derivational-tail rule below.
 const CREDENTIAL_STEMS: &[&str] = &[
     "password",
     "passwd",
@@ -829,27 +900,30 @@ const CREDENTIAL_STEMS: &[&str] = &[
     "verificationcode",
     "otp",
     "cvv",
+    "auth",
+    "session",
+    "login",
+    "username",
+    "user",
+    "pass",
 ];
 
-/// Compound suffixes that keep a stem credential-shaped
-/// when glued after it (`secretkey`, `token-value`): the
-/// suffix must end the key (modulo plural/digit tail), so
-/// `secretkeyboard` and `tokenizer` stand.
+/// Compound suffix vocabulary for a space-separated phrase
+/// key (`token value:`, `secret keys:`): the phrase tail
+/// must segment entirely into these suffixes, plurals, and
+/// digit runs in any combination or order, so `cookies2`,
+/// `credentials123`, and `password123s` judge like their
+/// plural-only and digit-only twins, while an ordinary
+/// phrase noun (`token count:`, `cookie recipe:`,
+/// `password policy:`) stands.
 const CREDENTIAL_SUFFIXES: &[&str] = &[
     "key",
-    "keys",
     "value",
-    "values",
     "code",
-    "codes",
     "secret",
-    "secrets",
     "token",
-    "tokens",
     "password",
-    "passwords",
     "credential",
-    "credentials",
     "auth",
     "hash",
     "salt",
@@ -861,7 +935,6 @@ const CREDENTIAL_SUFFIXES: &[&str] = &[
     "otp",
     "session",
     "cookie",
-    "cookies",
     "signature",
     "private",
     "access",
@@ -887,7 +960,6 @@ const CREDENTIAL_SUFFIXES: &[&str] = &[
     "info",
     "details",
     "setting",
-    "settings",
     "config",
     "env",
     "var",
@@ -906,30 +978,114 @@ const CREDENTIAL_SUFFIXES: &[&str] = &[
     "encryption",
 ];
 
-/// Whether what follows a stem inside one key candidate
-/// keeps it credential-shaped: nothing, a plural, a digit
-/// tail, or a compound suffix (optionally after digits)
-/// ending the key modulo plural/digits.
-fn credential_tail(tail: &str) -> bool {
-    if tail.is_empty() || tail == "s" || tail == "es" {
-        return true;
+/// Derivational suffixes that turn a stem into an ordinary
+/// different word (`secretary`, `tokenizer`, `passwordless`,
+/// `credentialed`, `author`, `authority`, `authentication`,
+/// `passage`, `passenger`, `useful`, `user-friendly`): a
+/// glued tail that segments entirely into a chain of these
+/// (optionally followed by plural/digit material) is that
+/// ordinary word and stands. Any other glued tail, however
+/// spelled (`secretbanana`, `tokenbanana`,
+/// `passwordbanana`, `cookies2`, `password123s`), is a
+/// compound key tail and refuses: the judgement is by
+/// morphological category, not by enumerating compound
+/// spellings, and the fail-closed default covers tails
+/// nobody listed.
+const CREDENTIAL_DERIVATIONS: &[&str] = &[
+    "arial", "ariat", "ary", "ization", "isation", "izer", "iser", "ized", "ised", "izing",
+    "ising", "ize", "ise", "ism", "istic", "ist", "less", "ness", "fully", "ful", "ively", "ive",
+    "ities", "ity", "or", "er", "est", "ed", "ing", "ally", "al", "ically", "ical", "ic", "age",
+    "ence", "ency", "ent", "ance", "ancy", "ant", "ably", "able", "ibly", "ible", "ously", "ous",
+    "eous", "ious", "ation", "tion", "sion", "ment", "enger", "friendly", "proof", "way", "ly",
+    "y",
+];
+
+/// Whether `tail` is only plural/digit material in any
+/// combination or order (`s`, `123`, `s123`, `123s`,
+/// `es2`, `2es`): the generative tail shape, judged as a
+/// category rather than enumerated spellings.
+fn credential_plural_digit_tail(tail: &str) -> bool {
+    let bytes = tail.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'0'..=b'9' => i += 1,
+            b's' => i += 1,
+            b'e' if bytes.get(i + 1) == Some(&b's') => i += 2,
+            _ => return false,
+        }
     }
-    if tail.bytes().all(|b| b.is_ascii_digit()) {
-        return true;
-    }
-    let rest = tail.trim_start_matches(|c: char| c.is_ascii_digit());
-    for suffix in CREDENTIAL_SUFFIXES {
-        if let Some(after) = rest.strip_prefix(suffix) {
-            if after.is_empty()
-                || after == "s"
-                || after == "es"
-                || after.bytes().all(|b| b.is_ascii_digit())
-            {
-                return true;
+    true
+}
+
+/// Whether a glued tail is an ordinary derived word: a
+/// chain of derivational suffixes, optionally followed by
+/// plural/digit material (`secretarys`, `tokenizers123`
+/// stand as the derived word with a tail; `passwords123`
+/// has no derivation and refuses).
+fn credential_derived_tail(tail: &str) -> bool {
+    // Reachable split points after one or more derivations.
+    let mut reachable = vec![false; tail.len() + 1];
+    reachable[0] = true;
+    for i in 0..tail.len() {
+        if !reachable[i] || !tail.is_char_boundary(i) {
+            continue;
+        }
+        for suffix in CREDENTIAL_DERIVATIONS {
+            if tail[i..].starts_with(suffix) {
+                reachable[i + suffix.len()] = true;
             }
         }
     }
-    false
+    (1..=tail.len()).any(|i| reachable[i] && credential_plural_digit_tail(&tail[i..]))
+}
+
+/// Whether a space-separated phrase tail segments entirely
+/// into compound suffixes, plurals, and digit runs in any
+/// combination or order. Dynamic programming over split
+/// points; tails are field-capped by every caller.
+fn credential_phrase_tail(tail: &str) -> bool {
+    if tail.is_empty() {
+        return true;
+    }
+    let mut reachable = vec![false; tail.len() + 1];
+    reachable[0] = true;
+    for i in 0..tail.len() {
+        if !reachable[i] || !tail.is_char_boundary(i) {
+            continue;
+        }
+        let rest = &tail[i..];
+        if rest.starts_with(|c: char| c.is_ascii_digit()) {
+            let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+            reachable[i + digits] = true;
+        }
+        if rest.starts_with('s') {
+            reachable[i + 1] = true;
+        }
+        if rest.starts_with("es") {
+            reachable[i + 2] = true;
+        }
+        for suffix in CREDENTIAL_SUFFIXES {
+            if rest.starts_with(suffix) {
+                reachable[i + suffix.len()] = true;
+            }
+        }
+    }
+    reachable[tail.len()]
+}
+
+/// Whether what follows a stem inside one key candidate
+/// keeps it credential-shaped. Glued (one orthographic
+/// word, or segments joined without spaces): every tail
+/// except an ordinary derived word. Phrase (space-joined
+/// segments): only a tail segmenting into the compound
+/// suffix/plural/digit category, so ordinary phrases stand.
+fn credential_tail(tail: &str, glued: bool) -> bool {
+    if glued {
+        !credential_derived_tail(tail)
+    } else {
+        credential_phrase_tail(tail)
+    }
 }
 
 /// Leet equivalence for one stem letter against a candidate
@@ -952,12 +1108,16 @@ fn credential_leet_eq(stem: char, cand: char) -> bool {
 }
 
 /// Whether one folded key candidate (segments joined,
-/// lowercased) is a credential key: a stem occurring with
-/// any prefix (`mypassword`, `dbpassword`) and a
-/// credential tail, exact or leet-spelled. Candidates past
-/// 2048 chars (no caller field is anywhere near) are
-/// checked at their ends only, keeping the scan linear.
-fn credential_key_candidate(cand: &str) -> bool {
+/// lowercased) is a credential key. The earliest stem
+/// occurrence governs, longest stem first at that position
+/// (so `passwordless` judges by `password` + derivation,
+/// not by the shorter `pass` inside it, and
+/// `secretpasswordless` judges by `secret`), exact or
+/// leet-spelled, with any prefix (`mypassword`,
+/// `dbpassword`). Candidates past 2048 chars (no caller
+/// field is anywhere near) are checked at their ends only,
+/// keeping the scan linear.
+fn credential_key_candidate(cand: &str, glued: bool) -> bool {
     if cand.len() > 2048 {
         let mut head_end = 128;
         while !cand.is_char_boundary(head_end) {
@@ -970,18 +1130,29 @@ fn credential_key_candidate(cand: &str) -> bool {
         let head = &cand[..head_end];
         let tail = &cand[tail_start..];
         return CREDENTIAL_STEMS.iter().any(|stem| {
-            head.starts_with(stem) && credential_tail(&head[stem.len()..]) || tail.ends_with(stem)
+            head.starts_with(stem) && credential_tail(&head[stem.len()..], glued)
+                || tail.ends_with(stem)
         });
     }
     let chars: Vec<char> = cand.chars().collect();
+    // (start, stem length, tail) of the governing occurrence.
+    let mut governing: Option<(usize, usize, String)> = None;
+    let mut consider = |start: usize, stem_len: usize, tail: String| {
+        let better = match &governing {
+            None => true,
+            Some((s, l, _)) => start < *s || (start == *s && stem_len > *l),
+        };
+        if better {
+            governing = Some((start, stem_len, tail));
+        }
+    };
     for stem in CREDENTIAL_STEMS {
-        let mut start = 0;
-        while let Some(pos) = cand[start..].find(stem) {
-            let end = start + pos + stem.len();
-            if credential_tail(&cand[end..]) {
-                return true;
-            }
-            start += pos + 1;
+        if let Some(pos) = cand.find(stem) {
+            consider(
+                cand[..pos].chars().count(),
+                stem.len(),
+                cand[pos + stem.len()..].to_string(),
+            );
         }
         if chars.len() >= stem.len() && cand.bytes().any(|b| b.is_ascii_digit()) {
             for i in 0..=chars.len() - stem.len() {
@@ -991,39 +1162,50 @@ fn credential_key_candidate(cand: &str) -> bool {
                     .all(|(k, sc)| credential_leet_eq(sc, chars[i + k]))
                 {
                     let tail: String = chars[i + stem.len()..].iter().collect();
-                    if credential_tail(&tail) {
-                        return true;
-                    }
+                    consider(i, stem.len(), tail);
                 }
             }
         }
     }
-    false
+    match governing {
+        Some((_, _, tail)) => credential_tail(&tail, glued),
+        None => false,
+    }
 }
 
 /// Join the last `count` words ending at `last` into one
 /// key candidate, if every separator between them is
 /// key-internal (space, dash, underscore, dot, plus, comma,
-/// or the leet symbols @/$/! which fold to a/s/i). Returns
+/// slash, or the leet symbols @/$/! which fold to a/s/i).
+/// Also reports whether the join is glued (no space in any
+/// separator): a glued join judges by the compound-tail
+/// category, a space join by the phrase category. Returns
 /// None when a separator breaks the key.
 fn credential_join_key(
     spaced: &str,
     words: &[(usize, usize)],
     last: usize,
     count: usize,
-) -> Option<String> {
+) -> Option<(String, bool)> {
     if count == 0 || last + 1 < count {
         return None;
     }
     let first = last + 1 - count;
+    let mut glued = true;
     for k in first..last {
         let sep = &spaced[words[k].1..words[k + 1].0];
         if sep.len() > 4
-            || !sep
-                .chars()
-                .all(|c| matches!(c, ' ' | '-' | '_' | '.' | '+' | ',' | '@' | '$' | '!'))
+            || !sep.chars().all(|c| {
+                matches!(
+                    c,
+                    ' ' | '-' | '_' | '.' | '+' | ',' | '/' | '\\' | '@' | '$' | '!'
+                )
+            })
         {
             return None;
+        }
+        if sep.contains(' ') {
+            glued = false;
         }
     }
     let raw = &spaced[words[first].0..words[last].1];
@@ -1037,34 +1219,132 @@ fn credential_join_key(
             _ => {}
         }
     }
-    Some(cand)
+    Some((cand, glued))
 }
 
-/// Stem carrying an assignment (`=`, `:`, `=>`, quoted/JSON
-/// forms), or a `--stem value` flag form. The key is the
-/// word before the assignment joined with up to two
-/// key-internal segments before it, so `api key = x`,
-/// `x-api-key: x`, and `client secret: x` judge by the same
-/// candidate as `apikey=x`.
+/// Whether what follows a key word is an assignment shape:
+/// any punctuation separator carrying a value, judged by
+/// category rather than by enumerating separator spellings
+/// (`=`, `:`, `=>`, `->`, `|`, `;`, `/`, `\`, `#`, `?`,
+/// `&`, `+`, `~`, and the rest of the punctuation class all
+/// introduce a value the same way). Sentence punctuation
+/// with no glued value (`password. Policy`, `password,
+/// policy`, a trailing `password?`), a possessive
+/// (`password's policy`), a quoted or parenthesised word
+/// with no assignment after it (`"password"`,
+/// `password (policy)`), a placeholder (`<password>`), and
+/// a path segment (`/home/user/Documents`, where the slash
+/// after the stem is a path separator, not an assignment)
+/// stand. An email-shaped value after `@`
+/// (`user@example.com`) stands; `password@abc` refuses.
+fn credential_assignment_after(spaced: &str, word_start: usize, word_end: usize) -> bool {
+    let rest = &spaced[word_end..];
+    let after_spaces = rest.trim_start_matches(' ');
+    let had_space = after_spaces.len() != rest.len();
+    // Punctuation run directly after the word (allowing
+    // leading spaces): maximal run of ASCII punctuation.
+    let run_len = after_spaces
+        .bytes()
+        .take_while(|b| b.is_ascii_punctuation())
+        .count();
+    if run_len == 0 {
+        return false;
+    }
+    let run = &after_spaces[..run_len];
+    let value = after_spaces[run_len..].trim_start_matches(' ');
+    // `=`/`:` anywhere in the run is an assignment even
+    // with no value yet (`password=`, `"password":`,
+    // `password+=`, `password=>`).
+    if run.contains(['=', ':']) {
+        return true;
+    }
+    // No value material after the punctuation: sentence
+    // punctuation, a closing quote/bracket, a placeholder.
+    let Some(first) = value.chars().next() else {
+        return false;
+    };
+    if matches!(first, ')' | ']' | '}' | '>' | '.' | ',' | ';' | '!' | '?') {
+        return false;
+    }
+    // A closing delimiter after the word is punctuation
+    // around it, not an assignment (`(password) policy`,
+    // `[password] notes`); `>` closes only a placeholder
+    // (`<password> policy`), elsewhere it is an operator
+    // (`password>abc`).
+    if run.chars().all(|c| matches!(c, ')' | ']' | '}'))
+        || (run == ">" && spaced[..word_start].ends_with('<'))
+    {
+        return false;
+    }
+    // A closing quote followed by a space is a quoted word
+    // in prose (`"password" policy`); a quote glued to a
+    // value refuses (`password"abc"`).
+    if run.chars().all(|c| matches!(c, '"' | '\'' | '`'))
+        && after_spaces[run_len..].starts_with(' ')
+    {
+        return false;
+    }
+    // Weak joiners alone are key-internal spelling, not an
+    // assignment (`token-count`, `token_count`,
+    // `password.txt`, a list `password,token`); they judge
+    // when an assignment follows the joined key. A spaced
+    // weak joiner is prose (`password - policy`).
+    if run.chars().all(|c| matches!(c, '-' | '_' | '.' | ',')) {
+        return false;
+    }
+    // Possessive/contraction: `password's policy` stands;
+    // `password's: abc` is an assignment and refuses.
+    if run == "'" && (value.starts_with('s') || value.starts_with('S')) {
+        let after_s = &value[1..];
+        return after_s.starts_with(['=', ':']);
+    }
+    // Quoted word or parenthetical after a space stands
+    // (`password "policy"`, `password (policy)`); glued
+    // quote/bracket carrying a value refuses
+    // (`password"abc"`, `password(abc)`).
+    if had_space
+        && run
+            .chars()
+            .all(|c| matches!(c, '"' | '\'' | '`' | '(' | '[' | '{'))
+    {
+        return false;
+    }
+    // Path segment: a slash/backslash separator after a
+    // word that is itself a path segment is a path, not an
+    // assignment (`/home/user/Documents`,
+    // `https://example.com/token/abc`).
+    if run.chars().all(|c| matches!(c, '/' | '\\')) && spaced[..word_start].ends_with(['/', '\\']) {
+        return false;
+    }
+    // Email-shaped `@` value stands (`user@example.com`);
+    // a bare host after `@` refuses (`password@abc`).
+    if run == "@" {
+        let host: &str = value
+            .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '.')))
+            .next()
+            .unwrap_or("");
+        if let Some((_, tld)) = host.rsplit_once('.') {
+            if tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic()) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Stem carrying an assignment (any punctuation separator
+/// carrying a value, quoted/JSON forms), or a `--stem
+/// value` flag form. The key is the word before the
+/// assignment joined with up to two key-internal segments
+/// before it, so `api key = x`, `x-api-key: x`, and
+/// `client secret: x` judge by the same candidate as
+/// `apikey=x`.
 fn credential_stem_assignment(spaced: &str, words: &[(usize, usize)]) -> bool {
-    for (i, &(_, end)) in words.iter().enumerate() {
-        // Assignment directly after the key word, allowing
-        // closing quotes/brackets and spaces between
-        // (`"password":`, `password =`, `password+=`).
-        let rest = &spaced[end..];
-        let skipped = rest
-            .bytes()
-            .take_while(|b| {
-                matches!(
-                    b,
-                    b' ' | b'"' | b'\'' | b'`' | b')' | b']' | b'}' | b'>' | b'+'
-                )
-            })
-            .count();
-        if matches!(rest.as_bytes().get(skipped), Some(b'=') | Some(b':')) {
+    for (i, &(start, end)) in words.iter().enumerate() {
+        if credential_assignment_after(spaced, start, end) {
             for count in 1..=3 {
-                if let Some(cand) = credential_join_key(spaced, words, i, count) {
-                    if credential_key_candidate(&cand) {
+                if let Some((cand, glued)) = credential_join_key(spaced, words, i, count) {
+                    if credential_key_candidate(&cand, glued) {
                         return true;
                     }
                 }
@@ -1073,7 +1353,6 @@ fn credential_stem_assignment(spaced: &str, words: &[(usize, usize)]) -> bool {
         // Flag form: `--token value`, `--api-key value`. A
         // bare flag with no value, or followed by another
         // flag, stands (documentation of the flag name).
-        let (start, _) = words[i];
         if spaced[..start].ends_with("--") {
             let mut last = i;
             while last + 1 < words.len() && last + 1 - i < 3 {
@@ -1092,14 +1371,15 @@ fn credential_stem_assignment(spaced: &str, words: &[(usize, usize)]) -> bool {
                 && !after.starts_with([',', ';', ')', ']', '}']);
             if has_value {
                 for count in 1..=(last + 1 - i) {
-                    // Join forwards from the flag word.
+                    // Join forwards from the flag word; flag
+                    // segments are glued key spelling.
                     let raw = &spaced[words[i].0..words[i + count - 1].1];
                     let cand: String = raw
                         .chars()
                         .filter(|c| c.is_alphanumeric())
                         .map(|c| c.to_ascii_lowercase())
                         .collect();
-                    if credential_key_candidate(&cand) {
+                    if credential_key_candidate(&cand, true) {
                         return true;
                     }
                 }
@@ -1109,15 +1389,59 @@ fn credential_stem_assignment(spaced: &str, words: &[(usize, usize)]) -> bool {
     false
 }
 
+/// Whether a word is ordinary-word-shaped: at least four
+/// letters, all lowercase or capitalised, carrying a vowel.
+/// Long words must also be pronounceable-shaped (vowel
+/// density and consonant runs in the ordinary range), so
+/// `tokenization` and `authentication` stand as the words
+/// they are while a long letter run with no word shape
+/// (`abcdefghijkl`) refuses: the judgement is word shape,
+/// not a finite length window. Short values, mixed case,
+/// and symbol-bearing values are not ordinary words.
+fn credential_ordinary_word(word: &str) -> bool {
+    if word.len() < 4 || !word.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    let lower = word.to_ascii_lowercase();
+    if word != lower
+        && !(word.as_bytes()[0].is_ascii_uppercase()
+            && word[1..].bytes().all(|b| b.is_ascii_lowercase()))
+    {
+        return false;
+    }
+    let vowels = lower
+        .bytes()
+        .filter(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u'))
+        .count();
+    if vowels == 0 {
+        return false;
+    }
+    if word.len() > 10 {
+        if vowels * 3 < word.len() {
+            return false;
+        }
+        let mut run = 0;
+        for b in lower.bytes() {
+            if matches!(b, b'a' | b'e' | b'i' | b'o' | b'u') {
+                run = 0;
+            } else {
+                run += 1;
+                if run > 3 {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Whether a scheme value is ordinary-word-shaped rather
-/// than credential-shaped: a lowercase word of ordinary
-/// length carrying a vowel (`bonds`, `training`,
-/// `redacted`), a masked placeholder, and for `basic` only
-/// (the adjective phrase) such a word with a digit tail
-/// (`training123456`). Short values, long letter runs,
-/// mixed case, and symbol-bearing values are credential
-/// values at any length; there is no token-length bar.
-fn credential_scheme_value_benign(scheme: &str, value: &str) -> bool {
+/// than credential-shaped: an ordinary word (`bonds`,
+/// `training`, `tokenization`), a masked placeholder, or
+/// such a word with a digit tail (`training123456`,
+/// `bonds123456`) for either scheme. There is no
+/// token-length bar in either direction.
+fn credential_scheme_value_benign(value: &str) -> bool {
     if value.is_empty() {
         return true;
     }
@@ -1128,22 +1452,21 @@ fn credential_scheme_value_benign(scheme: &str, value: &str) -> bool {
     {
         return true;
     }
-    let letters = value.bytes().take_while(|b| b.is_ascii_lowercase()).count();
+    let letters = value
+        .bytes()
+        .take_while(|b| b.is_ascii_alphabetic())
+        .count();
     let (word, tail) = value.split_at(letters);
-    let word_shape = (4..=10).contains(&word.len())
-        && word
-            .bytes()
-            .any(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u'));
-    if tail.is_empty() {
-        return word_shape;
-    }
-    scheme == "basic" && word_shape && tail.bytes().all(|b| b.is_ascii_digit())
+    credential_ordinary_word(word) && (tail.is_empty() || tail.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Auth scheme carrying a value, judged by word boundaries:
-/// `bearer`/`basic` as a whole word (or glued to its value,
-/// as a dropped format character would leave it) followed
-/// by a value that is not ordinary-word-shaped. The scheme
+/// `bearer`/`basic` as a whole word followed by a value
+/// that is not ordinary-word-shaped, or glued to a tail
+/// that is not an ordinary word (`bearerbonds` and
+/// `bearertokenization` are the scheme word glued to an
+/// ordinary word and stand, as `basically` does;
+/// `bearerabc123` is a glued value and refuses). The scheme
 /// word alone, or followed by an ordinary word or a
 /// redaction placeholder, stands.
 fn credential_scheme(spaced: &str, words: &[(usize, usize)]) -> bool {
@@ -1168,18 +1491,11 @@ fn credential_scheme(spaced: &str, words: &[(usize, usize)]) -> bool {
                     .next()
                     .unwrap_or("");
                 let value = value.trim_end_matches(['.', '!', '?']);
-                if !credential_scheme_value_benign(scheme, value) {
+                if !credential_scheme_value_benign(value) {
                     return true;
                 }
             } else if let Some(tail) = lower.strip_prefix(scheme) {
-                // Glued scheme+value. `bearers` and ordinary
-                // `basic...` words (`basically`) stand; a
-                // digit-bearing tail is a glued value.
-                if scheme == "bearer" {
-                    if tail != "s" {
-                        return true;
-                    }
-                } else if tail.bytes().any(|b| b.is_ascii_digit()) {
+                if tail != "s" && !credential_ordinary_word(tail) {
                     return true;
                 }
             }
@@ -1190,37 +1506,87 @@ fn credential_scheme(spaced: &str, words: &[(usize, usize)]) -> bool {
 
 /// PEM private-key header shape, judged by word boundaries:
 /// `begin` as a whole word, up to three key-type words,
-/// then `private key` (optional `block`), closing with a
-/// dash run, end of text, or a quote/bracket — or dash runs
-/// around the header. Prose (`begin private key
-/// management`, `beginner private key notes`) stands.
+/// then `private key` (glued `privatekey`, plural, optional
+/// `block`), closing with any terminator punctuation, end
+/// of text, or key material that is not an ordinary word —
+/// or dash runs around the header. The header words may
+/// also be glued into one word (`beginprivatekey`,
+/// `beginrsaprivatekey`). Prose (`begin private key
+/// management`, `beginner private key notes`) stands: a
+/// following ordinary word is prose, not key material.
 fn credential_pem(spaced: &str, words: &[(usize, usize)]) -> bool {
     let lowers: Vec<String> = words
         .iter()
         .map(|&(s, e)| spaced[s..e].to_ascii_lowercase())
         .collect();
     let dash_before = |pos: usize| spaced[..pos].trim_end_matches(' ').ends_with("---");
+    // Whether what follows the header word at `after_word`
+    // closes a header rather than continuing prose.
+    let header_closes = |after_word: usize, begin_pos: usize| -> bool {
+        if dash_before(begin_pos) {
+            return true;
+        }
+        let after = spaced[words[after_word].1..].trim_start_matches(' ');
+        if after.is_empty() {
+            return true;
+        }
+        // Any terminator punctuation closes the header
+        // (`begin private key.`, `...key,`, `...key;`,
+        // `...key:`, `...key-----`).
+        if after.starts_with(|c: char| c.is_ascii_punctuation()) {
+            return true;
+        }
+        // A following token that is not an ordinary word is
+        // key material, not prose (`begin private key
+        // MIIEvQIBADANBg`); an ordinary word is prose
+        // (`begin private key management`).
+        let token: &str = after
+            .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=')))
+            .next()
+            .unwrap_or("");
+        !credential_ordinary_word(token)
+    };
     for i in 0..words.len() {
+        // Glued header in one word: `beginprivatekey`,
+        // `beginrsaprivatekeys`, `beginprivatekeyblock`.
+        if let Some(rest) = lowers[i].strip_prefix("begin") {
+            if (rest.ends_with("privatekey")
+                || rest.ends_with("privatekeys")
+                || rest.ends_with("privatekeyblock"))
+                && header_closes(i, words[i].0)
+            {
+                return true;
+            }
+        }
         if lowers[i] == "begin" {
+            // Scan key-type words for `private key` in any
+            // segment spelling: two words, glued, plural.
             let mut j = i + 1;
-            while j + 1 < words.len() && j <= i + 4 {
-                if lowers[j] == "private" && lowers[j + 1] == "key" {
-                    let gaps_ok = (i..=j).all(|k| {
+            while j < words.len() && j <= i + 4 {
+                let key_end = if lowers[j] == "private"
+                    && j + 1 < words.len()
+                    && matches!(lowers[j + 1].as_str(), "key" | "keys" | "keyblock")
+                {
+                    Some(j + 1)
+                } else if matches!(
+                    lowers[j].as_str(),
+                    "privatekey" | "privatekeys" | "privatekeyblock"
+                ) {
+                    Some(j)
+                } else {
+                    None
+                };
+                if let Some(mut after_word) = key_end {
+                    let gaps_ok = (i..after_word).all(|k| {
                         spaced[words[k].1..words[k + 1].0]
                             .chars()
-                            .all(|c| c == ' ' || c == '-')
+                            .all(|c| c == ' ' || c.is_ascii_punctuation())
                     });
                     if gaps_ok {
-                        let mut after_word = j + 1;
                         if after_word + 1 < words.len() && lowers[after_word + 1] == "block" {
                             after_word += 1;
                         }
-                        let after = spaced[words[after_word].1..].trim_start_matches(' ');
-                        if dash_before(words[i].0)
-                            || after.is_empty()
-                            || after.starts_with('-')
-                            || after.starts_with(['"', '\'', ')', ']', '}'])
-                        {
+                        if header_closes(after_word, words[i].0) {
                             return true;
                         }
                     }
@@ -1228,15 +1594,26 @@ fn credential_pem(spaced: &str, words: &[(usize, usize)]) -> bool {
                 j += 1;
             }
         }
-        if lowers[i] == "private"
+        // Dash-framed `private key`/`privatekey` with no
+        // `begin` word.
+        let key_end = if lowers[i] == "private"
             && i + 1 < words.len()
-            && lowers[i + 1] == "key"
-            && dash_before(words[i].0)
-            && spaced[words[i + 1].1..]
-                .trim_start_matches(' ')
-                .starts_with('-')
+            && matches!(lowers[i + 1].as_str(), "key" | "keys")
         {
-            return true;
+            Some(i + 1)
+        } else if matches!(lowers[i].as_str(), "privatekey" | "privatekeys") {
+            Some(i)
+        } else {
+            None
+        };
+        if let Some(after_word) = key_end {
+            if dash_before(words[i].0)
+                && spaced[words[after_word].1..]
+                    .trim_start_matches(' ')
+                    .starts_with('-')
+            {
+                return true;
+            }
         }
     }
     false
@@ -1277,13 +1654,13 @@ fn credential_url(spaced: &str) -> bool {
         e
     };
     let authority_shaped = |authority: &str, scheme: bool, boundary: bool| -> bool {
-        let Some((userinfo, host)) = authority.rsplit_once('@') else {
+        let Some((userinfo, _host)) = authority.rsplit_once('@') else {
             return false;
         };
         if userinfo.is_empty() {
             return false;
         }
-        scheme || userinfo.contains(':') || (boundary && host.contains('.'))
+        scheme || userinfo.contains(':') || boundary
     };
     let mut i = 0;
     while i + 1 < bytes.len() {
@@ -1338,10 +1715,19 @@ fn credential_url(spaced: &str) -> bool {
         }
         i += 1;
     }
-    // Bare `user:pass@host` with no slashes at all. A known
-    // non-credential URI scheme (`mailto:team@host`) is the
-    // same shape with a benign reading and stands; any
-    // other word before the colon is judged as the user.
+    // Bare `user:pass@host` with no slashes at all, judged
+    // by shape: a user word, a colon, a password segment,
+    // '@', and any host at all — a single label
+    // (`user:pass@host`, `user:pass@localhost`), an IP
+    // literal (`user:pass@127.0.0.1`, `user:pass@[::1]`), or
+    // a dotted name; there is no dotted-host bar. Whatever
+    // precedes the user (a scheme colon in
+    // `https:user:pass@host`, a path slash) does not change
+    // the shape. A known non-credential URI scheme
+    // (`mailto:team@host`) is the same shape with a benign
+    // reading and stands; any other word before the colon
+    // is judged as the user, fail-closed (`note:bob@host`
+    // reads as credentials, pinned in tests).
     for (at, _) in lower.match_indices('@') {
         let mut p = at;
         while p > 0
@@ -1363,16 +1749,15 @@ fn credential_url(spaced: &str) -> bool {
         if u == colon || !bytes[u].is_ascii_alphabetic() {
             continue;
         }
-        if u > 0
-            && !matches!(
-                bytes[u - 1],
-                b' ' | b'"' | b'\'' | b'(' | b'[' | b'{' | b'<' | b'=' | b',' | b';' | b'|'
-            )
-        {
-            continue;
-        }
         let user = &lower[u..colon];
         if matches!(user, "mailto" | "tel" | "sms" | "geo" | "urn" | "doi") {
+            continue;
+        }
+        // Bracketed IP-literal host.
+        if bytes.get(at + 1) == Some(&b'[') {
+            if lower[at + 1..].contains(']') {
+                return true;
+            }
             continue;
         }
         let mut h = at + 1;
@@ -1381,14 +1766,9 @@ fn credential_url(spaced: &str) -> bool {
         {
             h += 1;
         }
-        let host = &lower[at + 1..h];
-        if let Some((_, tld)) = host.rsplit_once('.') {
-            if !host.starts_with('.')
-                && tld.len() >= 2
-                && tld.bytes().all(|b| b.is_ascii_alphabetic())
-            {
-                return true;
-            }
+        let host = lower[at + 1..h].trim_end_matches('.');
+        if !host.is_empty() && !host.starts_with(['.', '-']) {
+            return true;
         }
     }
     false
@@ -2737,6 +3117,85 @@ mod tests {
             "\\\\user:pass@example.com",
             "user:pass@example.com",
             "see user:pass@example.com here",
+            // Identity/session stems are credential-pair
+            // halves and judge like the secret stems.
+            "auth=abc",
+            "session=abc",
+            "login=abc",
+            "username=abc",
+            "user=abc",
+            "pass=abc",
+            "--auth abc",
+            "--session abc",
+            // Arbitrary glued compound tails refuse by
+            // category; plural/digit/suffix material in any
+            // combination or order judges the same.
+            "secretbanana=abc",
+            "tokenbanana=abc",
+            "passwordbanana=abc",
+            "secret-banana=abc",
+            "secret_banana=abc",
+            "cookies2=abc",
+            "credentials123=abc",
+            "passwords123=abc",
+            "tokens123=abc",
+            "apikeys123=abc",
+            "password123s=abc",
+            "secret keys123: abc",
+            "cookies 2 = abc",
+            // Every punctuation separator carrying a value
+            // is an assignment spelling.
+            "password->abc",
+            "password|abc",
+            "password;abc",
+            "password/abc",
+            "password\\abc",
+            "password#abc",
+            "password?abc",
+            "password&abc",
+            "password+abc",
+            "password~abc",
+            "password*abc",
+            "password@abc",
+            "password^abc",
+            "password!abc",
+            "password$abc",
+            "password(abc)",
+            "password[abc]",
+            "password<abc>",
+            "password | abc",
+            "password -> abc",
+            // Fullwidth encoding alphabets and unterminated
+            // named entities decode like their ASCII twins.
+            "token\u{ff05}3dabc",
+            "token\u{ff05}\u{ff13}\u{ff44}abc",
+            "password\u{ff06}equals;abc",
+            "password\u{ff06}\u{ff45}\u{ff51}\u{ff55}\u{ff41}\u{ff4c}\u{ff53}\u{ff1b}abc",
+            "password&equalsabc",
+            "password&colonabc",
+            // Scheme glued to a non-word tail refuses.
+            "bearerabc123",
+            "bearer123",
+            "basic123",
+            // PEM headers with ordinary terminators, glued
+            // segments, and key material after the header.
+            "begin private key.",
+            "begin private key,",
+            "begin private key;",
+            "begin privatekey",
+            "begin privatekey.",
+            "beginprivatekey",
+            "begin rsa privatekey-----",
+            "begin private keys.",
+            "begin private key MIIEvQIBADANBg",
+            // Bare userinfo with any host: single label,
+            // localhost, IP literal, scheme-prefixed.
+            "user:pass@host",
+            "user:pass@localhost",
+            "user:pass@127.0.0.1",
+            "user:pass@[::1]",
+            "https:user:pass@host",
+            "//user@host",
         ] {
             assert!(credential_shaped(bad), "{bad:?} must refuse");
         }
@@ -2773,6 +3232,39 @@ mod tests {
             "--token",
             "passwordless: enabled",
             "credentialed: yes",
+            // Ordinary derived words stand by morphology.
+            "author: Jane",
+            "authority: local",
+            "authentication: enabled",
+            "passage: north",
+            "passenger: list",
+            "useful: yes",
+            "user-friendly: yes",
+            "tokenizers: fast",
+            // Scheme words with ordinary words: long
+            // pronounceable words, digit tails for either
+            // scheme, glued ordinary tails, capitalised.
+            "bearer tokenization",
+            "bearer bonds123456",
+            "bearerbonds",
+            "bearertokenization",
+            "Basic Training",
+            "bearer Bonds",
+            // Sentence punctuation, possessives, quoted and
+            // parenthesised words, placeholders, paths, and
+            // email addresses stand.
+            "password. Policy follows",
+            "password, policy",
+            "password?",
+            "password's policy",
+            "\"password\" policy",
+            "password (policy)",
+            "<password> placeholder",
+            "/home/user/Documents",
+            "https://example.com/token/abc",
+            "user@example.com",
+            "token-count",
+            "token_count",
         ] {
             assert!(!credential_shaped(ok), "{ok:?} must stand");
         }
@@ -2781,17 +3273,45 @@ mod tests {
     #[test]
     fn credential_shaped_boundaries_are_explicit() {
         // Deliberate boundaries, pinned rather than silent:
-        // decoding stops at three layers, so a quadruple
-        // percent-encoded assignment stands; a natural
+        // decoding stops at three layers, but a deeper
+        // percent-encoded assignment still refuses because
+        // the percent itself is an assignment separator
+        // carrying a value; a natural
         // language disclosure with no assignment punctuation
         // stands (shape judgement, not content judgement);
         // and a scheme-like word before a colon is judged
         // as user:pass@host unless it is a known
         // non-credential URI scheme (fail-closed conflict:
         // `note:bob@host` reads as credentials).
-        assert!(!credential_shaped("password%2525253dabc"));
+        assert!(credential_shaped("password%2525253dabc"));
+        assert!(!credential_shaped("password%20policy"));
         assert!(!credential_shaped("the password is hunter2"));
         assert!(credential_shaped("note:bob@example.com"));
+        // Fail-closed conflicts, pinned rather than silent:
+        // a glued slug phrase judges as a compound key
+        // (the space-separated phrase stands above), prose
+        // punctuation carrying a word judges as an
+        // assignment, an unterminated-entity lookalike
+        // decodes, and a plural of the short stem `pass`
+        // judges as a credential tail.
+        assert!(credential_shaped("token_count: 5"));
+        assert!(credential_shaped("token-count: 5"));
+        assert!(credential_shaped("cookie-recipe: chips"));
+        assert!(credential_shaped("password; policy follows"));
+        assert!(credential_shaped("token + count"));
+        assert!(credential_shaped("token&colonial history"));
+        assert!(credential_shaped("passes: 2"));
+        // Word-shape boundary in the other direction: a
+        // scheme value that is an ordinary word with a
+        // digit tail stands as a word for either scheme.
+        assert!(!credential_shaped("bearer token123456"));
+        // A scheme value shorter than an ordinary word
+        // refuses even when it is a short English word.
+        assert!(credential_shaped("bearer of news"));
+        // A space-separated phrase tail that is not
+        // compound-suffix material stands as a phrase,
+        // however odd the noun; the glued twin refuses.
+        assert!(!credential_shaped("secret banana = abc"));
         // Hostile floods stay bounded and linear: decoding
         // never expands, and a giant repeated stem is
         // checked at its ends only.
@@ -2807,7 +3327,17 @@ mod tests {
     fn credential_guards_share_one_judgement() {
         // Every foundation guard refuses the same generative
         // spellings, so record-model sinks cannot diverge.
-        for bad in ["api key = x", "cookie: x", "token%3Dx", "secretkey=x"] {
+        for bad in [
+            "api key = x",
+            "cookie: x",
+            "token%3Dx",
+            "secretkey=x",
+            "secretbanana=x",
+            "cookies2=x",
+            "auth=x",
+            "password|x",
+            "user:pass@host",
+        ] {
             assert!(valid_record_text(bad, "label", 64).is_err(), "{bad}");
             assert!(valid_record_text_short(bad, "label", 64).is_err(), "{bad}");
             assert!(valid_store_text(bad, "label", 64).is_err(), "{bad}");
