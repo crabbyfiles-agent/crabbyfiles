@@ -173,7 +173,18 @@ and does not imply that every planned asset shipped.
       skipped): machine-applicable fixes only, diff
       reviewed; store diagnostics 62 -> 39 unique,
       remaining manual/API lints counted. Other
-      crates still owed.)
+      crates still owed.
+      2026-12-31 crabby-notifications crate
+      (audit-order next, main `fc8cb2f8d`,
+      workspace 6,417 unique; suite-ui
+      visual-held, launcher held lane,
+      devmgr/services held until #2549,
+      calendar/store done residuals and search
+      held skipped): machine-applicable fixes
+      only, diff reviewed; notifications
+      diagnostics 64 -> 27 unique, remaining
+      manual/API lints counted. Other crates
+      still owed.)
 - [x] Parser fuzz suite passes (`crates/core/tests/fuzz_parsers.rs`).
       (2026-12-31, main `ac99c19f1`: 9/9 passed offline —
       archive/preview/config/sidecar parsers plus WAV and
