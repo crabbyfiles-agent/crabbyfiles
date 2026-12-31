@@ -18,10 +18,7 @@
 use crate::graph::{arc_length, average_value, find_inflections, integrate};
 
 fn rel_close(got: f64, want: f64, rel: f64, what: &str) {
-    assert!(
-        (got - want).abs() <= rel * want.abs().max(1e-300),
-        "{what}: got {got:e}, want {want:e} (rel tol {rel:e})"
-    );
+    foundation::geometry::assert_rel_close_e(got, want, rel, what);
 }
 
 fn abs_close(got: f64, want: f64, tol: f64, what: &str) {

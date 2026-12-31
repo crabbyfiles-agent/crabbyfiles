@@ -7,11 +7,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     fn assert_fast(t: Instant, what: &str) {
-        assert!(
-            t.elapsed() < Duration::from_secs(2),
-            "{what} too slow: {:?}",
-            t.elapsed()
-        );
+        foundation::geometry::assert_fast(t, what)
     }
 
     #[test]

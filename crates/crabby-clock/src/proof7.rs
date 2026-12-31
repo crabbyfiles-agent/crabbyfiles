@@ -7,10 +7,7 @@
 #[cfg(test)]
 mod tests {
     fn close(actual: f64, expected: f64, tol: f64, what: &str) {
-        assert!(
-            (actual - expected).abs() <= tol,
-            "{what}: {actual} vs {expected}"
-        );
+        foundation::geometry::assert_close_what(actual, expected, tol, what);
     }
 
     // ---- calendar / scheduling logic ----
