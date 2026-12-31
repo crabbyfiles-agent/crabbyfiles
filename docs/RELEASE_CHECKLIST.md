@@ -36,6 +36,21 @@ and does not imply that every planned asset shipped.
       publish; 2,878 was a historical count from an earlier prep
       snapshot, not an expected gate value; workspace rerun on
       the release commit still owed).
+      (2026-12-31 partial, main `b5d1872e3`, workflows
+      disabled: release/distro proof refresh offline —
+      crabby-installer 353 lib + 33 GUI bin + 2 helper bin +
+      17 integration passed; `packaging/test-packaging.py`
+      all checks passed (release gate 1 passed, 4 manual);
+      `packaging/distro/validate-distro.sh` OK;
+      check-release-facts / check-suite-catalog (40 rows) /
+      check-dependencies (197 shipped external) /
+      check-workspace (51 members) OK; release dry-run green
+      both modes (3 assets, `--with-setup` 4 assets, stub
+      binaries, tamper refused). Full workspace test,
+      QEMU ISO/LUKS green run, ISCC/MSIX/signing (Roshan),
+      real `~/.local` + desktop-environment launch/icon and
+      `cargo audit` still owed, so this box stays
+      unchecked.)
 - [ ] ISCC compile + silent-install smoke, clean Windows 10/11
       install/upgrade/uninstall, real-Mac smoke (see sections
       below; none claimed from headless/CI evidence).
