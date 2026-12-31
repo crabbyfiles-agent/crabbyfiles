@@ -491,3 +491,16 @@ and does not imply that every planned asset shipped.
       test-packaging run green. Nothing submitted/signed/
       spent; store accounts, submission and real channel
       review stay owed, so this box stays unchecked.)
+      (2026-12-31 partial, main `6496d8c38`: winget
+      manifest generator regressions re-proven and now
+      gate-guarded — `tools/signing/test_generate_winget.py`
+      19/19 offline cases pass (pinned as a packaging.yml
+      step but executed by nothing locally while workflows
+      are disabled) and wired into
+      `packaging/test-packaging.py`, together with the four
+      distro harness dry-runs (persistence, LUKS, install,
+      power-loss; plan/fixture plumbing only, no ISO boot);
+      full test-packaging run green. Nothing submitted/
+      signed/spent; winget validate/test-install/submission,
+      green ISO/QEMU/LUKS/USB runs, `execute_real` and guest
+      journal stay owed, so this box stays unchecked.)
