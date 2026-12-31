@@ -3532,7 +3532,7 @@ mod tests {
         let text = format!(
             "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\nMETHOD:REQUEST\r\n{}",
             override_component(1, "20261220T120000Z")
-        ) + &series_doc("REQUEST", 1, "20261220T120000Z", "")
+        ) + series_doc("REQUEST", 1, "20261220T120000Z", "")
             .split("METHOD:REQUEST\r\n")
             .nth(1)
             .unwrap();

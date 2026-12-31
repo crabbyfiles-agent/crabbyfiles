@@ -740,16 +740,14 @@ pub fn parse_document_meta(input: &str) -> MetaResult<DocumentMeta> {
                 match name.as_str() {
                     "UID" => event.uid = clamp_text(&value),
                     "SUMMARY" => event.summary = clamp_text(&unescape_text(&value)),
-                    "CONFERENCE" => {
-                        if event.conferences.len() < MAX_CONFERENCES_PER_EVENT {
-                            event.conferences.push(Conference {
-                                uri: clamp_text(&value),
-                                feature: param(&params, "FEATURE")
-                                    .map(ConferenceFeature::from_ics)
-                                    .unwrap_or_default(),
-                                label: param(&params, "LABEL").map(clamp_text).unwrap_or_default(),
-                            });
-                        }
+                    "CONFERENCE" if event.conferences.len() < MAX_CONFERENCES_PER_EVENT => {
+                        event.conferences.push(Conference {
+                            uri: clamp_text(&value),
+                            feature: param(&params, "FEATURE")
+                                .map(ConferenceFeature::from_ics)
+                                .unwrap_or_default(),
+                            label: param(&params, "LABEL").map(clamp_text).unwrap_or_default(),
+                        });
                     }
                     _ => {}
                 }
