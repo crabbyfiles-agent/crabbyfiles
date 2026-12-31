@@ -25,6 +25,9 @@ primitives (SHA-2/HMAC/HKDF, AES-GCM, ChaCha20-Poly1305, X25519, Ed25519)
 are the audited RustCrypto/dalek crates, exact-pinned and allowlisted
 ([ADR 0002](docs/adr/0002-pure-rust-dependencies.md),
 [dependency audit](docs/DEPENDENCY_AUDIT.md)). No telemetry, no ads, no account.
+The apps send nothing home; links from this README to crabbyfiles.com carry
+campaign tags (`utm_*`) naming the placement only, with no user identifier, so
+website visits can be attributed to where the link was clicked.
 
 ## Status — read this before downloading
 
@@ -65,7 +68,7 @@ Crabby is built by AI agents under human direction — see the disclosure below.
 To check the app table against the manifests in `apps/` offline, run
 `python3 tools/app-manifest/test_app_manifest.py` from the repository root.
 
-<!-- generated: do not edit — apps table from apps/<slug>/app.toml + site content -->
+<!-- generated: do not edit — apps table from apps/<slug>/app.toml + site content; row form (incl. campaign-tagged app links) generated and pinned by tools/app-manifest/app_manifest.py check -->
 | | App | What it does | Tier | Status | Page |
 |---|---|---|---|---|---|
 | <img src="assets/icons/suite/crabby-files.svg" width="28" alt=""> | **Crabby Files** | A fast, familiar file manager in pure Rust — tabs, previews and nearby sharing, no frameworks, no telemetry. | Flagship | Released pre-release (unsigned) | [crabbyfiles.com/apps/files](https://crabbyfiles.com/apps/files?utm_source=github&utm_medium=readme&utm_campaign=app-spotlight&utm_content=files) |
@@ -98,7 +101,7 @@ and undo. See [Crabby OS](https://crabbyfiles.com/os?utm_source=github&utm_mediu
 
 ## Every tool, granular
 
-<!-- generated: do not edit — per-tool sections -->
+<!-- generated: do not edit — per-tool sections; Full page links are the campaign-tagged form pinned by tools/app-manifest/app_manifest.py check -->
 ### <img src="assets/icons/suite/crabby-files.svg" width="24" alt=""> Crabby Files
 
 A fast, familiar file manager in pure Rust — tabs, previews and nearby sharing, no frameworks, no telemetry.

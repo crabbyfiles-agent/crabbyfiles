@@ -6,6 +6,23 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Docs: campaign-tagged README app links, pinned by the manifest checker
+
+AI-assisted. No new dependencies.
+
+- README/CONTRIBUTING links to crabbyfiles.com carry `utm_*` campaign
+  tags naming the placement only (no user identifier); the apps
+  themselves still send no telemetry, and the README now says so
+  explicitly next to the no-telemetry claim.
+- `tools/app-manifest/app_manifest.py` is the generator/auditor of
+  record for the README's generated sections: `readme_table_row()`
+  emits the canonical apps-table row with the tagged app link, and
+  `check` byte-compares the table against it and pins every per-tool
+  "Full page" link to the same tagged form, so regeneration cannot
+  silently drop the tags. Seeded tests cover untagged/mistagged rows
+  and per-tool links; the seeded-suite floor rises 53 to 55 in the
+  checker, `packaging/test-packaging.py`, and `docs/APP_MANIFEST.md`.
+
 ### Browser: modern-site matrix + subresource time budget
 
 AI-assisted. No new dependencies.
