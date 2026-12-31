@@ -1358,12 +1358,12 @@ mod wm3_tests {
         };
         let (w, h) = c.apply(i32::MAX, i32::MAX);
         assert!(
-            w >= 1 && w <= MAX_SIZE_PX && h >= 1 && h <= MAX_SIZE_PX,
+            (1..=MAX_SIZE_PX).contains(&w) && (1..=MAX_SIZE_PX).contains(&h),
             "{w}x{h}"
         );
         let (w, h) = c.apply(1, 1);
         assert!(
-            w >= 1 && w <= MAX_SIZE_PX && h >= 1 && h <= MAX_SIZE_PX,
+            (1..=MAX_SIZE_PX).contains(&w) && (1..=MAX_SIZE_PX).contains(&h),
             "{w}x{h}"
         );
     }
