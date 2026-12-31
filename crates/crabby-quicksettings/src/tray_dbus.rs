@@ -1412,14 +1412,13 @@ impl SniTransport {
             MessageType::MethodCall => {
                 if self.role == TrayRole::Watcher
                     && msg.fields.path.as_deref() == Some(WATCHER_PATH)
+                    && !self.serve_watcher(&msg)
                 {
-                    if !self.serve_watcher(&msg) {
-                        self.reply_error(
-                            &msg,
-                            "org.freedesktop.DBus.Error.UnknownMethod",
-                            "unknown watcher method",
-                        );
-                    }
+                    self.reply_error(
+                        &msg,
+                        "org.freedesktop.DBus.Error.UnknownMethod",
+                        "unknown watcher method",
+                    );
                 }
             }
             MessageType::Signal => {
@@ -2806,7 +2805,7 @@ mod proof15_tests {
         let entry = |k: &str, v: &str| (Value::String(k.into()), variant(Value::String(v.into())));
         let valid = Value::dict("s", "v", vec![entry("Id", "mail")]);
         // Sanity: a well-formed reply parses.
-        let props = parse_getall_reply(&[valid.clone()]).expect("valid GetAll reply");
+        let props = parse_getall_reply(std::slice::from_ref(&valid)).expect("valid GetAll reply");
         assert_eq!(props.len(), 1);
         assert_eq!(props[0].0, "Id");
         // Trailing junk after a valid dict is refused.

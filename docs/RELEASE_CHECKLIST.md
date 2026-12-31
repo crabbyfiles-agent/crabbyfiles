@@ -102,7 +102,15 @@ and does not imply that every planned asset shipped.
       hunk reverted — it corrupted doc text);
       ui diagnostics 22 -> 9 unique, task-manager
       22 -> 8 unique, remaining manual/API lints
-      counted. Other crates still owed.)
+      counted. Other crates still owed.
+      2026-12-31 crabby-widgets + crabby-quicksettings
+      crates (audit-order next, main `62a8988ee`,
+      workspace 6,525 unique; crabby-launcher 20 held
+      lane skipped): machine-applicable fixes only,
+      diff reviewed; widgets diagnostics 21 -> 9
+      unique, quicksettings 22 -> 16 unique,
+      remaining manual/API lints counted. Other
+      crates still owed.)
 - [x] Parser fuzz suite passes (`crates/core/tests/fuzz_parsers.rs`).
       (2026-12-31, main `ac99c19f1`: 9/9 passed offline —
       archive/preview/config/sidecar parsers plus WAV and
