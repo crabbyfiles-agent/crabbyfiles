@@ -64,6 +64,14 @@ fn valid_text(t: &str, w: &str, m: usize) -> Result<(), String> {
             return Err(format!("{w} carries URL credentials; refusing"));
         }
     }
+    // Shared generative judgement layered over the finite
+    // list above, so this sink judges the same spellings
+    // as every other recorded-text guard.
+    if crate::credential_shaped(t) {
+        return Err(format!(
+            "{w} carries credential-shaped material; refusing to store secrets"
+        ));
+    }
     Ok(())
 }
 fn num(t: &str, w: &str) -> Result<u64, String> {
@@ -1230,6 +1238,19 @@ pub fn save(dir: &Path, book: &CatalogSearchBook) -> Result<PathBuf, String> {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn valid_text_shares_the_credential_judgement() {
+        // Spellings the finite list alone passed now refuse
+        // here as at every wired sink; benign neighbours
+        // stand.
+        for bad in ["api key = x", "cookie: x", "token%3Dx", "secretkey=x"] {
+            assert!(super::valid_text(bad, "label", 64).is_err(), "{bad}");
+        }
+        for ok in ["plain label", "token count", "basic training"] {
+            assert!(super::valid_text(ok, "label", 64).is_ok(), "{ok}");
+        }
+    }
+
     #[test]
     fn decode_refuses_oversized_input_before_scanning() {
         let err = CatalogSearchBook::decode(&"x".repeat(MAX_BYTES + 1)).unwrap_err();

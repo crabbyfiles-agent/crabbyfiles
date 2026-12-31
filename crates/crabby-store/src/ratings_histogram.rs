@@ -42,6 +42,14 @@ fn valid_text(t: &str, w: &str, m: usize) -> Result<(), String> {
             return Err(format!("{w} carries URL credentials; refusing"));
         }
     }
+    // Shared generative judgement layered over the finite
+    // list above, so this sink judges the same spellings
+    // as every other recorded-text guard.
+    if crate::credential_shaped(t) {
+        return Err(format!(
+            "{w} carries credential-shaped material; refusing to store secrets"
+        ));
+    }
     Ok(())
 }
 fn num(t: &str, w: &str) -> Result<u64, String> {
@@ -480,6 +488,16 @@ pub fn save(dir: &Path, book: &RatingsHistogramBook) -> Result<PathBuf, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn valid_text_shares_the_credential_judgement() {
+        for bad in ["api key = x", "cookie: x", "token%3Dx", "secretkey=x"] {
+            assert!(valid_text(bad, "label", 64).is_err(), "{bad}");
+        }
+        for ok in ["plain label", "token count", "basic training"] {
+            assert!(valid_text(ok, "label", 64).is_ok(), "{ok}");
+        }
+    }
     #[test]
     fn demo_audit_plan_steps() {
         let mut b = RatingsHistogramBook::demo();

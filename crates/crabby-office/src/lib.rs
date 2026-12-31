@@ -168,146 +168,13 @@ pub(crate) use foundation::fs::open_regular_nofollow as open_regular_no_follow;
 /// own larger text cap and is not gated by this.
 pub(crate) const MAX_SPEC_BYTES: usize = 64 * 1024;
 
-/// Generative credential-shape scan, layered over the finite
-/// marker lists in the sidecar modules: a marker list only
-/// catches the spellings someone remembered, so this folds
-/// the whole category instead -- case, fullwidth forms,
-/// percent-encoded separators, invisible format characters,
-/// and separator variation inside a credential key
-/// (`api-key`, `api_key`, `api key`, `apikey` are one key) --
-/// then looks for a credential key stem carrying an
-/// assignment (`=`, `:`, `=>`, quoted/JSON forms included),
-/// an auth scheme carrying a token, a PEM private-key block,
-/// or URL userinfo. Benign neighbours stand: a stem that is
-/// only a prefix of a longer word (`secretary:`, `tokenizer:`)
-/// or carries no assignment (`password policy`, `token
-/// count`) is not credential-shaped. Callers keep their
-/// finite lists, so nothing previously refused is loosened.
-pub(crate) fn credential_shaped(text: &str) -> bool {
-    // Every caller caps its field well below this; past it,
-    // refuse rather than allocate an unbounded folded copy.
-    if text.len() > 4 * 1024 * 1024 {
-        return true;
-    }
-    // Fold: fullwidth to ASCII, drop invisible format chars,
-    // percent-decode ASCII, lowercase. Separators inside a
-    // key (`-`, `_`, `.`, space, tab) are removed so every
-    // spelling of one key folds to the same stem; assignment
-    // punctuation and quotes survive for the shape checks.
-    let mut folded = String::with_capacity(text.len());
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && bytes[i + 1].is_ascii_hexdigit()
-            && bytes[i + 2].is_ascii_hexdigit()
-        {
-            let hex = |b: u8| -> u8 {
-                match b {
-                    b'0'..=b'9' => b - b'0',
-                    b'a'..=b'f' => b - b'a' + 10,
-                    _ => b - b'A' + 10,
-                }
-            };
-            let decoded = hex(bytes[i + 1]) * 16 + hex(bytes[i + 2]);
-            if decoded.is_ascii() && !decoded.is_ascii_control() {
-                i += 3;
-                push_folded(&mut folded, decoded as char);
-                continue;
-            }
-        }
-        let ch = text[i..].chars().next().unwrap_or('\0');
-        i += ch.len_utf8();
-        let ch = match ch {
-            '\u{ff01}'..='\u{ff5e}' => char::from_u32(ch as u32 - 0xff01 + 0x21).unwrap_or(ch),
-            '\u{3000}' => ' ',
-            _ => ch,
-        };
-        if foundation::text::is_format_char(ch) {
-            continue;
-        }
-        push_folded(&mut folded, ch);
-    }
-    fn push_folded(out: &mut String, ch: char) {
-        match ch {
-            '-' | '_' | '.' | ' ' | '\t' => {}
-            _ => out.push(ch.to_ascii_lowercase()),
-        }
-    }
-    // Credential key stems (folded form) carrying an
-    // assignment, optionally quoted/bracketed (JSON, INI,
-    // shell, header and query spellings all land here).
-    const STEMS: &[&str] = &[
-        "password",
-        "passwd",
-        "passphrase",
-        "pwd",
-        "secret",
-        "token",
-        "apikey",
-        "privatekey",
-        "recoverykey",
-        "seedphrase",
-        "mnemonic",
-        "authorization",
-        "cookie",
-        "credential",
-        "sessionkey",
-        "authkey",
-        "accesskey",
-        "signingkey",
-        "encryptionkey",
-        "masterkey",
-    ];
-    for stem in STEMS {
-        let mut rest = folded.as_str();
-        while let Some(pos) = rest.find(stem) {
-            let after = &rest[pos + stem.len()..];
-            let after = after.trim_start_matches(['"', '\'', ']', ')', '}']);
-            if after.starts_with('=') || after.starts_with(':') {
-                return true;
-            }
-            rest = &rest[pos + stem.len()..];
-        }
-    }
-    // Auth scheme carrying a token-shaped value (`bearer
-    // <token>`, `basic <base64>`); the scheme word alone, or
-    // followed by an ordinary short word, stands.
-    for scheme in ["bearer", "basic"] {
-        let mut rest = folded.as_str();
-        while let Some(pos) = rest.find(scheme) {
-            let after = &rest[pos + scheme.len()..];
-            let token_len = after
-                .bytes()
-                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
-                .count();
-            if token_len >= 12
-                && after.as_bytes()[..token_len]
-                    .iter()
-                    .any(|b| b.is_ascii_digit())
-            {
-                return true;
-            }
-            rest = &rest[pos + scheme.len()..];
-        }
-    }
-    // PEM private-key block in any separator spelling.
-    if folded.contains("begin") && folded.contains("privatekey") {
-        return true;
-    }
-    // URL userinfo, scheme or protocol-relative: an authority
-    // carrying '@' before the path/query/fragment.
-    let mut rest = folded.as_str();
-    while let Some(pos) = rest.find("//") {
-        let authority = rest[pos + 2..].split(['/', '?', '#']).next().unwrap_or("");
-        if authority.contains('@') {
-            return true;
-        }
-        rest = &rest[pos + 2..];
-    }
-    false
-}
+/// The shared generative credential-shape judgement, layered
+/// over the finite marker lists in the sidecar modules. One
+/// home in foundation so backup/office/store cannot drift
+/// apart by keeping private copies; see
+/// `foundation::text::credential_shaped` for the categories
+/// judged and the benign neighbours that stand.
+pub(crate) use foundation::text::credential_shaped;
 
 #[cfg(test)]
 mod credential_shaped_tests {
@@ -352,6 +219,29 @@ mod credential_shaped_tests {
             "session_key: abc",
             "seed phrase: word word word",
             "cookie: session=abc",
+            // Generative tails, encoded assignments, scheme
+            // values, confusables, bare userinfo: the shared
+            // foundation judgement, pinned at this sink too.
+            "secretkey=abc",
+            "secret-key=abc",
+            "token-value=abc",
+            "credentials=abc",
+            "cookies=abc",
+            "password123=abc",
+            "passwd123=abc",
+            "password&#61;abc",
+            "password&equals;abc",
+            "password%253dabc",
+            "token%09=abc",
+            "token%0a=abc",
+            "bearer abc",
+            "bearer abcdefghijkl",
+            "basic dXNlcg==",
+            "p\u{0430}ssword=hunter2",
+            "pass\u{2060}word=hunter2",
+            "pass\u{fe0f}word=hunter2",
+            "user:pass@example.com",
+            "https:\\\\user:pass@example.com/x",
         ] {
             assert!(credential_shaped(bad), "{bad}");
         }
@@ -368,6 +258,12 @@ mod credential_shaped_tests {
             "private key management policy",
             "recovery key ceremony notes",
             "Quarterly report",
+            "basic training123456",
+            "begin private key management",
+            "beginner private key notes",
+            "notes // see @home",
+            "a//b@c",
+            "mailto:team@example.invalid",
         ] {
             assert!(!credential_shaped(ok), "{ok}");
         }

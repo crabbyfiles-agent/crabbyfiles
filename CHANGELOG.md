@@ -6,6 +6,30 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Backup/Office/Store: one shared credential judgement, bounded import echoes
+
+AI-assisted. No new dependencies.
+
+- The generative credential-shape scan now lives once in
+  foundation and is layered over every finite marker list
+  in the backup/office/store record models, including the
+  catalog-search, gift-redeem, ratings-histogram, and
+  download-queue sinks that previously judged by finite
+  lists alone. Stem tails (plural, digit, compound),
+  encoded assignments (percent, double-percent, HTML
+  entity, percent-encoded control separators), confusable
+  and leet stems, scheme values at any length, PEM header
+  shapes, and URL userinfo (including backslash-authority
+  and bare `user:pass@host`) judge by category; benign
+  neighbours (`basic training123456`, `bearer <redacted>`,
+  `begin private key management`, `notes // see @home`)
+  stand.
+- Office import errors bound attacker-controlled text at
+  construction (`BoundedText`), so stored fields, Debug,
+  and Clone never carry a whole hostile part/sheet name;
+  warning de-duplication distinguishes distinct warnings
+  that share the bounded prefix and total length.
+
 ### Browser: modern-site matrix + subresource time budget
 
 AI-assisted. No new dependencies.
