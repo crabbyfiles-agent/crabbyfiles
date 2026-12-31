@@ -20,10 +20,7 @@ use crate::agent::{AgentApi, AgentPermissions};
 use crate::calc::Calculator;
 
 fn close(got: f64, want: f64, tol: f64, what: &str) {
-    assert!(
-        (got - want).abs() <= tol,
-        "{what}: got {got}, want {want} (tol {tol})"
-    );
+    foundation::geometry::assert_close(got, want, tol, what);
 }
 
 fn api() -> AgentApi {

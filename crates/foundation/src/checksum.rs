@@ -312,6 +312,23 @@ pub fn put_string(buf: &mut Vec<u8>, s: &str) {
     buf.push(0);
 }
 
+/// Append `value` as unsigned LEB128, matching the identical
+/// test-local `vint` writer copies in core rar/fuzz_parsers
+/// and archive lib/proof20 this replaces.
+pub fn put_vint_u64(out: &mut Vec<u8>, mut value: u64) {
+    loop {
+        let mut byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+}
+
 /// Read one unsigned LEB128 `u32` at `*at`, advancing `at`
 /// past it, matching the identical shell
 /// host_next/host_next2/host_next3 copies this replaces.
@@ -432,7 +449,7 @@ mod tests {
         compensated_add_finite, constant_time_eq, crc32, decompose_f64, der_len, der_wrap,
         exp_neg_parts, fnv1a64, fnv1a64_hex, fnv1a64_parts, fnv1a64_seeded, gcd_u128, gcd_u64,
         le_u16, le_u32, le_u64, leb_u32, lit_code, norm360, png_chunk, put_string, put_u32,
-        splitmix64_next, union_find, unit_f64, xorshift64_below, xorshift64_next,
+        put_vint_u64, splitmix64_next, union_find, unit_f64, xorshift64_below, xorshift64_next,
         xorshift64star_next,
     };
 
@@ -772,6 +789,26 @@ mod tests {
         let mut buf = Vec::new();
         put_string(&mut buf, "é");
         assert_eq!(buf, vec![2, 0, 0, 0, 0xc3, 0xa9, 0]);
+    }
+
+    #[test]
+    fn put_vint_u64_pins_core_archive_copies() {
+        // Append after a prefix; zero and small values are one byte.
+        let mut buf = vec![0xaa];
+        put_vint_u64(&mut buf, 0);
+        put_vint_u64(&mut buf, 0x7f);
+        assert_eq!(buf, vec![0xaa, 0x00, 0x7f]);
+        // Multi-byte values continue little-endian 7 bits at a time.
+        let mut buf = Vec::new();
+        put_vint_u64(&mut buf, 300);
+        assert_eq!(buf, vec![0xac, 0x02]);
+        // Widest encoding is u64::MAX: nine 0xff then 0x01.
+        let mut buf = Vec::new();
+        put_vint_u64(&mut buf, u64::MAX);
+        assert_eq!(
+            buf,
+            vec![0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]
+        );
     }
 
     #[test]

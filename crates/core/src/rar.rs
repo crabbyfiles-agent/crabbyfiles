@@ -7732,18 +7732,8 @@ mod tests {
     // VM): assembles headers exactly per the published layout, with
     // real header CRCs, so the parser is tested against the spec
     // rather than against itself.
-    fn vint(out: &mut Vec<u8>, mut value: u64) {
-        loop {
-            let mut byte = (value & 0x7f) as u8;
-            value >>= 7;
-            if value != 0 {
-                byte |= 0x80;
-            }
-            out.push(byte);
-            if value == 0 {
-                break;
-            }
-        }
+    fn vint(out: &mut Vec<u8>, value: u64) {
+        foundation::checksum::put_vint_u64(out, value);
     }
 
     fn block(header_type: u64, flags: u64, fields: &[u8], extra: &[u8], data: &[u8]) -> Vec<u8> {

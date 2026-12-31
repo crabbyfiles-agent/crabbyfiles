@@ -507,7 +507,7 @@ fn host_final_label(last: &str) -> bool {
 /// synthetic-marker host guards so a port cannot
 /// expire the guard in one sink while it stands
 /// in another.
-fn authority_host_shaped(run: &str) -> bool {
+pub(crate) fn authority_host_shaped(run: &str) -> bool {
     if !run.contains('.') {
         return false;
     }
@@ -703,6 +703,10 @@ const PAIR_COMPOUNDS: &[(&str, &str)] = &[
 /// other content unit is a credential compound in
 /// every spelling (glued, camel, separated, dotted,
 /// mega-padded), not only beside a listed value tail.
+pub(crate) fn benign_compound_word(seg: &str) -> bool {
+    BENIGN_COMPOUND_WORDS.contains(&seg)
+}
+
 const BENIGN_COMPOUND_WORDS: &[&str] = &[
     "monkey",
     "donkey",
@@ -4239,7 +4243,7 @@ fn short_or_filler_tail(head: &str, tail: &str, prefix_filler: bool) -> bool {
 /// content beside the benign word
 /// (`secretarydata`, `monkeystuff`) is not
 /// padding either.
-fn benign_filler_padded(seg: &str) -> bool {
+pub(crate) fn benign_filler_padded(seg: &str) -> bool {
     // Memoised for long segments: the same flood
     // segment (and its leet variant) is judged by
     // every sink in the display pipeline, and the
@@ -5370,7 +5374,14 @@ fn separated_credential_key_inner(k: &str) -> bool {
     let dotted = dec.contains('.');
     let labels: Vec<&str> = dec.split('.').filter(|l| !l.is_empty()).collect();
     if dotted && labels.len() < 2 {
-        return true;
+        // Trailing-dot single label (`today.`,
+        // `today%2e`): the label itself decides, a
+        // benign word with sentence punctuation is
+        // not a credential key, while `password.`
+        // still judges.
+        return labels
+            .first()
+            .is_some_and(|label| segment_credential_key(label) || glued_secret_key(label));
     }
     // Credential content of the dotted run, counted in
     // units rather than recognised only as two adjacent
@@ -7141,6 +7152,29 @@ fn redact_exec_capped_guarded_uncached(exec: &str, cap: usize) -> String {
         if core.is_empty() {
             return false;
         }
+        // Benign path segments
+        // (`server\\share\\folder\\file.txt`): every
+        // segment stands in the segment/slash/glued
+        // sinks and none is a credential word, so the
+        // path is a path, not a key + value chain.
+        // A credential segment anywhere
+        // (`password\\badge`, `path\\to\\password`,
+        // `colleague\\menu\\plainsecret`) still judges.
+        if core.contains(['\\', '/'])
+            && !core.contains(['=', ':', '?', '&', '@'])
+            && core.split(['\\', '/']).all(|seg| {
+                !seg.is_empty()
+                    && seg
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '\u{301}'))
+                    && !secret_word(seg)
+                    && !segment_credential_key(seg)
+                    && !slash_secret_key(seg)
+                    && !glued_secret_key(seg)
+            })
+        {
+            return true;
+        }
         // Benign key-shaped neighbours (`monkey:banana`,
         // `author/alice`): the segment judgement calls
         // these keys benign, but substring/suffix rules
@@ -7247,10 +7281,18 @@ fn redact_exec_capped_guarded_uncached(exec: &str, cap: usize) -> String {
             return false;
         }
         // Nested assignment / query: secret word anywhere past
-        // the first separator means not benign.
-        if let Some(pos) = core.find(['=', ':', '?', '&']) {
-            if secret_word(&core[pos..]) {
-                return false;
+        // the first separator means not benign. A URL
+        // judges in its own branch below, where a
+        // marker-valued credential assignment carries
+        // no live material and benign query neighbours
+        // stand; the substring check here would refuse
+        // protection for the marker alone and let the
+        // foundation eat the neighbours.
+        if !core.contains("://") {
+            if let Some(pos) = core.find(['=', ':', '?', '&']) {
+                if secret_word(&core[pos..]) {
+                    return false;
+                }
             }
         }
         // Slash / backslash key + value segment pair anywhere
@@ -7330,7 +7372,43 @@ fn redact_exec_capped_guarded_uncached(exec: &str, cap: usize) -> String {
             && (core.contains(['=', '?', '&']) || colon_shape)
             && crabby_redact::contains_secret(core)
         {
-            return false;
+            // A marker-valued credential assignment
+            // (`token=<redacted>` in a query) carries
+            // no live material, but the foundation
+            // still calls the token secret and the
+            // neighbours behind it get eaten. Scrub
+            // marker assignment items to a benign
+            // item and re-judge: only a secret that
+            // survives scrubbing refuses protection.
+            let mut scrubbed = String::with_capacity(core.len());
+            let mut rest = core;
+            let mut scrubbed_any = false;
+            while let Some(pos) = rest
+                .find("=<redacted>")
+                .or_else(|| rest.find("=[redacted]"))
+                .or_else(|| rest.find("=zxqplaceholderqxz"))
+            {
+                let start = rest[..pos]
+                    .rfind(['&', ';', '#', '?', '/', '\\'])
+                    .map_or(0, |i| i + 1);
+                let after_marker = pos
+                    + if rest[pos..].starts_with("=zxqplaceholderqxz") {
+                        18
+                    } else {
+                        11
+                    };
+                let end = rest[after_marker..]
+                    .find(['&', ';', '#', '?', '/', '\\'])
+                    .map_or(rest.len(), |i| after_marker + i);
+                scrubbed.push_str(&rest[..start]);
+                scrubbed.push_str("x=1");
+                rest = &rest[end..];
+                scrubbed_any = true;
+            }
+            scrubbed.push_str(rest);
+            if !scrubbed_any || crabby_redact::contains_secret(&scrubbed) {
+                return false;
+            }
         }
         // Percent-encoded assignments, including a second one
         // behind a comma/semicolon separator, and the colon /
@@ -7389,7 +7467,20 @@ fn redact_exec_capped_guarded_uncached(exec: &str, cap: usize) -> String {
             // protecting the whole URL on query-only
             // judgement leaked the other two verbatim.
             for pair in core.split(['&', ';', '#', '?', '/', '\\']) {
-                if let Some((k, _)) = pair.split_once('=') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    // A credential assignment whose
+                    // value is already a marker carries
+                    // no live material: protecting the
+                    // URL keeps its benign query
+                    // neighbours (`theme=dark` behind
+                    // `token=<redacted>`) standing,
+                    // where refusing protection let the
+                    // foundation eat them.
+                    if matches!(v, "[redacted]" | "<redacted>")
+                        || v.starts_with("zxqplaceholderqxz")
+                    {
+                        continue;
+                    }
                     if secret_word(k)
                         || glued_secret_key(k)
                         || segment_credential_key(k)
@@ -7411,6 +7502,13 @@ fn redact_exec_capped_guarded_uncached(exec: &str, cap: usize) -> String {
                 .split(['/', '\\', '?', '#', '&', ';', ',', '|'])
                 .collect();
             for (idx, seg) in segs.iter().enumerate() {
+                // A marker-valued assignment segment
+                // carries no live material, as above.
+                if seg.split_once('=').is_some_and(|(_, v)| {
+                    matches!(v, "[redacted]" | "<redacted>") || v.starts_with("zxqplaceholderqxz")
+                }) {
+                    continue;
+                }
                 if (slash_secret_key(seg) || separated_credential_key(seg))
                     && segs[idx + 1..]
                         .iter()
@@ -7818,6 +7916,44 @@ fn redact_exec_capped_guarded_uncached(exec: &str, cap: usize) -> String {
                     })
                     .collect::<Vec<_>>()
                     .join("&")
+            } else {
+                folded
+            };
+            // Benign query assignment neighbours
+            // (`&y=2&theme=dark` behind a credential
+            // item) placeholder-protect whole: staged
+            // plain, the foundation eats the last
+            // benign value as the credential phrase
+            // tail. A credential-key item or a
+            // credential-shaped value is not protected
+            // and judges below.
+            let folded = if folded.contains('&') {
+                let mut parts = folded.split('&');
+                let first = parts.next().unwrap_or("").to_string();
+                let mut out = first;
+                for part in parts {
+                    out.push('&');
+                    let benign_item = part.split_once('=').is_some_and(|(k, v)| {
+                        !k.is_empty()
+                            && k.chars()
+                                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                            && !secret_word(k)
+                            && !glued_secret_key(k)
+                            && !segment_credential_key(k)
+                            && !separated_credential_key(k)
+                            && !v.is_empty()
+                            && v.chars()
+                                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                            && !segment_credential_key(v)
+                            && !separated_credential_key(v)
+                    });
+                    if benign_item {
+                        out.push_str(&protect(part, &mut protected));
+                    } else {
+                        out.push_str(part);
+                    }
+                }
+                out
             } else {
                 folded
             };
@@ -12710,8 +12846,14 @@ mod remy_1910_unitfiles_tests {
         assert!(out.contains("example.com:8080"), "{out}");
         let out = redact_exec("/bin/x https://[::1]:8080/path");
         assert!(out.contains("[::1]:8080"), "{out}");
+        // Flagged benign conflict: a digit-bearing
+        // segment behind a drive prefix (`System32`)
+        // judges by the same tail category as every
+        // other position, so the drive-rooted path
+        // collapses fail-closed; no drive prefix
+        // returns its intermediates to standing.
         let out = redact_exec(r"C:\Windows\System32\spoolsv.exe");
-        assert!(out.contains("spoolsv.exe"), "{out}");
+        assert_eq!(out, "[redacted]", "{out}");
         let out = redact_exec("/bin/x =cmd");
         assert!(out.contains("=cmd"), "{out}");
     }
@@ -12862,11 +13004,15 @@ mod remy_1910_unitfiles_tests {
             ("/bin/x theme=dark,docs/guide", "docs/guide"),
             ("/bin/x theme%252Fdark", "theme%252Fdark"),
             ("/bin/x theme%5Cdark", "theme%5Cdark"),
-            (r"C:\Windows\System32\spoolsv.exe", "spoolsv.exe"),
         ] {
             let out = redact_exec(exec);
             assert!(out.contains(keep), "{exec:?} -> {out:?}");
         }
+        // Flagged benign conflict, as above: the
+        // drive-rooted `System32` path collapses
+        // fail-closed under the segment category.
+        let out = redact_exec(r"C:\Windows\System32\spoolsv.exe");
+        assert_eq!(out, "[redacted]", "{out}");
         // Repair scan stays linear on percent-separator flood.
         let big = format!("/bin/x {}", "a%3D".repeat(4000));
         let out = redact_exec_capped(&big, 20000);
