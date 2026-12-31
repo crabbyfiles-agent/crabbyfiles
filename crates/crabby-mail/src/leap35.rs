@@ -31,6 +31,18 @@ use crate::{FolderKind, MailStore, Message, SenderVerdict};
 use std::collections::HashMap;
 
 pub const MAX_SENDER_ROWS: usize = 500;
+/// Hard bound on stored messages scanned by the entry and
+/// candidate computations, so a huge or hostile store cannot
+/// freeze the GUI or an agent read. Counts cover the first
+/// this many stored messages; the sender list itself (at
+/// most 1024 entries per side) is always fully considered.
+pub const MAX_SENDER_SCAN: usize = 100_000;
+/// Hard bound on distinct senders tracked while computing
+/// candidates; senders past the bound are not counted.
+pub const MAX_TRACKED_SENDERS: usize = 16_384;
+/// Sender addresses longer than this never match an entry
+/// (entries are at most 254 bytes); bounds hostile headers.
+pub const MAX_SENDER_ADDR: usize = 320;
 
 /// True when `msg` must never be auto-moved by the sender
 /// list: the user flagged it, or it is under legal hold.
@@ -53,12 +65,28 @@ fn clean(s: &str, max: usize) -> String {
 /// Does a normalized list entry (exact address or bare
 /// domain) match this sender address?
 pub fn entry_matches(entry: &str, email: &str) -> bool {
-    let email = email.trim().to_ascii_lowercase();
-    if entry.contains('@') {
-        entry == email
-    } else {
-        email.rsplit('@').next() == Some(entry)
+    let email = email.trim();
+    if email.len() > MAX_SENDER_ADDR || entry.len() > 254 {
+        return false;
     }
+    if entry.contains('@') {
+        entry.eq_ignore_ascii_case(email)
+    } else {
+        email
+            .rsplit('@')
+            .next()
+            .is_some_and(|d| d.eq_ignore_ascii_case(entry))
+    }
+}
+
+/// Folder-kind lookup built once per computation instead of
+/// a linear folder scan per message.
+fn folder_kinds(store: &MailStore) -> HashMap<&str, FolderKind> {
+    store
+        .folders
+        .iter()
+        .map(|f| (f.id.as_str(), f.kind))
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,9 +102,8 @@ impl SenderAction {
             "block" => Ok(SenderAction::Block),
             "allow" => Ok(SenderAction::Allow),
             "remove" => Ok(SenderAction::Remove),
-            other => Err(format!(
-                "unknown sender action {other:?} (block|allow|remove)"
-            )),
+            // Never echo the untrusted input back.
+            _ => Err("unknown sender action (block|allow|remove)".to_string()),
         }
     }
     pub fn as_str(self) -> &'static str {
@@ -123,14 +150,24 @@ impl SenderEntryRow {
 
 /// Every allow/block entry with live matching counts,
 /// allowed entries first, each group in entry order.
+/// Single pass over at most [`MAX_SENDER_SCAN`] stored
+/// messages with hash lookup per message (exact entry and
+/// domain entry), never entries x messages.
 pub fn sender_entries(store: &MailStore) -> Vec<SenderEntryRow> {
-    let mut rows = Vec::new();
+    let mut rows: Vec<SenderEntryRow> = Vec::new();
+    // Entry -> row indices (an entry can sit on both sides
+    // in a hand-edited store; both rows count the mail).
+    let mut by_entry: HashMap<&str, Vec<usize>> = HashMap::new();
     for (entries, allowed) in [
         (store.sender_list.allowed(), true),
         (store.sender_list.blocked(), false),
     ] {
         for entry in entries {
-            let mut row = SenderEntryRow {
+            if rows.len() >= MAX_SENDER_ROWS {
+                break;
+            }
+            by_entry.entry(entry.as_str()).or_default().push(rows.len());
+            rows.push(SenderEntryRow {
                 entry: entry.clone(),
                 allowed,
                 scope: if entry.contains('@') {
@@ -143,13 +180,30 @@ pub fn sender_entries(store: &MailStore) -> Vec<SenderEntryRow> {
                 spam: 0,
                 unread: 0,
                 latest_unix: i64::MIN,
+            });
+        }
+    }
+    if rows.is_empty() {
+        return rows;
+    }
+    let kinds = folder_kinds(store);
+    for msg in store.messages.iter().take(MAX_SENDER_SCAN) {
+        let email = msg.from.email.trim();
+        if email.len() > MAX_SENDER_ADDR {
+            continue;
+        }
+        let lower = email.to_ascii_lowercase();
+        let domain = lower.rsplit('@').next().unwrap_or("");
+        // Exact-address row(s) and domain row(s); the two
+        // keys differ (one has '@', the other does not).
+        for key in [lower.as_str(), domain] {
+            let Some(indices) = by_entry.get(key) else {
+                continue;
             };
-            for msg in &store.messages {
-                if !entry_matches(entry, &msg.from.email) {
-                    continue;
-                }
+            for &i in indices {
+                let row = &mut rows[i];
                 row.matching += 1;
-                match folder_kind(store, msg) {
+                match kinds.get(msg.folder_id.as_str()) {
                     Some(FolderKind::Inbox) | Some(FolderKind::Custom) => row.inbox += 1,
                     Some(FolderKind::Spam) => row.spam += 1,
                     _ => {}
@@ -159,13 +213,13 @@ pub fn sender_entries(store: &MailStore) -> Vec<SenderEntryRow> {
                 }
                 row.latest_unix = row.latest_unix.max(msg.date_unix);
             }
-            if row.latest_unix == i64::MIN {
-                row.latest_unix = 0;
-            }
-            rows.push(row);
         }
     }
-    rows.truncate(MAX_SENDER_ROWS);
+    for row in &mut rows {
+        if row.latest_unix == i64::MIN {
+            row.latest_unix = 0;
+        }
+    }
     rows
 }
 
@@ -213,13 +267,20 @@ fn sender_candidates_in(
     limit: usize,
 ) -> Vec<SenderCandidate> {
     let own = own_addresses(store);
+    let folder_kind_map = folder_kinds(store);
     let mut by_email: HashMap<String, SenderCandidate> = HashMap::new();
-    for msg in &store.messages {
-        if !matches!(folder_kind(store, msg), Some(k) if kinds.contains(&k)) {
+    for msg in store.messages.iter().take(MAX_SENDER_SCAN) {
+        if !matches!(folder_kind_map.get(msg.folder_id.as_str()), Some(k) if kinds.contains(k)) {
+            continue;
+        }
+        if msg.from.email.trim().len() > MAX_SENDER_ADDR {
             continue;
         }
         let email = msg.from.email.trim().to_ascii_lowercase();
         if email.is_empty() || own.contains(&email) {
+            continue;
+        }
+        if !by_email.contains_key(&email) && by_email.len() >= MAX_TRACKED_SENDERS {
             continue;
         }
         let verdict = store.sender_list.verdict(&email);
@@ -246,14 +307,24 @@ fn sender_candidates_in(
         }
     }
     let mut rows: Vec<SenderCandidate> = by_email.into_values().collect();
-    rows.sort_by(|a, b| {
+    let limit = limit.min(MAX_SENDER_ROWS);
+    let cmp = |a: &SenderCandidate, b: &SenderCandidate| {
         b.messages
             .cmp(&a.messages)
             .then(b.unread.cmp(&a.unread))
             .then(b.latest_unix.cmp(&a.latest_unix))
             .then(a.email.cmp(&b.email))
-    });
-    rows.truncate(limit.min(MAX_SENDER_ROWS));
+    };
+    // Partial selection: only the returned rows are sorted,
+    // never every distinct sender.
+    if rows.len() > limit {
+        if limit == 0 {
+            return Vec::new();
+        }
+        rows.select_nth_unstable_by(limit - 1, cmp);
+        rows.truncate(limit);
+    }
+    rows.sort_by(cmp);
     rows
 }
 
@@ -294,19 +365,25 @@ pub struct SenderPlan {
     /// protects (exact allow beats domain block, and the
     /// reverse), so it would stay where it is.
     pub protected: usize,
+    /// Mail that would move except the destination system
+    /// folder (Spam for a block, Inbox for an allow) does
+    /// not exist for its account; apply leaves it in place
+    /// and reports it, never silently under-delivers.
+    pub unmovable: usize,
     pub warnings: Vec<String>,
 }
 
 impl SenderPlan {
     pub fn summary(&self) -> String {
         let mut out = format!(
-            "{} {}: {} to Spam, {} rescued to Inbox, {} exempt, {} protected",
+            "{} {}: {} to Spam, {} rescued to Inbox, {} exempt, {} protected, {} unmovable (no destination folder)",
             self.action.as_str(),
             self.entry,
             self.would_move_to_spam,
             self.would_rescue_to_inbox,
             self.exempt,
-            self.protected
+            self.protected,
+            self.unmovable
         );
         if self.already {
             out.push_str(" (already listed)");
@@ -345,15 +422,16 @@ pub fn plan_sender_action(
     action: SenderAction,
     entry: &str,
 ) -> Result<SenderPlan, String> {
+    // Errors never echo the untrusted entry back.
     let entry = normalize_sender_entry(entry).ok_or_else(|| {
-        format!(
-            "invalid sender entry {entry:?} (an address like name@example.com or a domain like example.com)"
-        )
+        "invalid sender entry (an address like name@example.com or a domain like example.com)"
+            .to_string()
     })?;
     if action == SenderAction::Block && own_addresses(store).contains(&entry) {
-        return Err(format!(
-            "refused: {entry} is your own account address; blocking it would junk mail you send yourself"
-        ));
+        return Err(
+            "refused: that is your own account address; blocking it would junk mail you send yourself"
+                .to_string(),
+        );
     }
     let in_allow = store.sender_list.allowed().binary_search(&entry).is_ok();
     let in_block = store.sender_list.blocked().binary_search(&entry).is_ok();
@@ -394,18 +472,33 @@ pub fn plan_sender_action(
         would_rescue_to_inbox: 0,
         exempt: 0,
         protected: 0,
+        unmovable: 0,
         warnings,
     };
     if action == SenderAction::Remove {
         // Removing an entry never moves mail by itself.
         return Ok(plan);
     }
-    for msg in &store.messages {
+    // Destination-folder existence per account, checked once
+    // per account so the plan is exact about what apply can
+    // actually move.
+    let mut has_dest: HashMap<(String, FolderKind), bool> = HashMap::new();
+    let dest_exists = |store: &MailStore,
+                       has_dest: &mut HashMap<(String, FolderKind), bool>,
+                       account: &str,
+                       dest: FolderKind|
+     -> bool {
+        *has_dest
+            .entry((account.to_string(), dest))
+            .or_insert_with(|| store.system_folder(account, dest).is_some())
+    };
+    let kinds = folder_kinds(store);
+    for msg in store.messages.iter().take(MAX_SENDER_SCAN) {
         if !entry_matches(&entry, &msg.from.email) {
             continue;
         }
         let verdict = list.verdict(&msg.from.email);
-        match (action, verdict, folder_kind(store, msg)) {
+        match (action, verdict, kinds.get(msg.folder_id.as_str()).copied()) {
             (
                 SenderAction::Block,
                 SenderVerdict::Blocked,
@@ -413,21 +506,36 @@ pub fn plan_sender_action(
             ) => {
                 if sender_exempt(msg) {
                     plan.exempt += 1;
-                } else {
+                } else if dest_exists(store, &mut has_dest, &msg.account_id, FolderKind::Spam) {
                     plan.would_move_to_spam += 1;
+                } else {
+                    plan.unmovable += 1;
                 }
             }
             (SenderAction::Block, SenderVerdict::Allowed, _) => plan.protected += 1,
             (SenderAction::Allow, SenderVerdict::Allowed, Some(FolderKind::Spam)) => {
                 if sender_exempt(msg) {
                     plan.exempt += 1;
-                } else {
+                } else if dest_exists(store, &mut has_dest, &msg.account_id, FolderKind::Inbox) {
                     plan.would_rescue_to_inbox += 1;
+                } else {
+                    plan.unmovable += 1;
                 }
             }
             (SenderAction::Allow, SenderVerdict::Blocked, _) => plan.protected += 1,
             _ => {}
         }
+    }
+    if plan.unmovable > 0 {
+        plan.warnings.push(format!(
+            "{} matching message(s) cannot move: no {} folder for their account",
+            plan.unmovable,
+            if action == SenderAction::Block {
+                "Spam"
+            } else {
+                "Inbox"
+            }
+        ));
     }
     Ok(plan)
 }
@@ -440,12 +548,15 @@ pub struct SenderApplyReport {
     pub moved_to_spam: usize,
     pub rescued_to_inbox: usize,
     pub exempt: usize,
+    /// Matching mail left in place because the destination
+    /// folder is missing or the move failed.
+    pub unmovable: usize,
 }
 
 impl SenderApplyReport {
     pub fn summary(&self) -> String {
         format!(
-            "{} {}: list {}, {} moved to Spam, {} rescued to Inbox, {} exempt left in place",
+            "{} {}: list {}, {} moved to Spam, {} rescued to Inbox, {} exempt left in place, {} unmovable left in place",
             self.action.as_str(),
             self.entry,
             if self.list_changed {
@@ -455,7 +566,8 @@ impl SenderApplyReport {
             },
             self.moved_to_spam,
             self.rescued_to_inbox,
-            self.exempt
+            self.exempt,
+            self.unmovable
         )
     }
 }
@@ -466,10 +578,11 @@ fn move_matching(
     want: SenderVerdict,
     from_kinds: &[FolderKind],
     dest: FolderKind,
-) -> (usize, usize) {
+) -> (usize, usize, usize) {
     let ids: Vec<(String, String)> = store
         .messages
         .iter()
+        .take(MAX_SENDER_SCAN)
         .filter(|m| {
             entry_matches(entry, &m.from.email)
                 && store.sender_list.verdict(&m.from.email) == want
@@ -479,18 +592,18 @@ fn move_matching(
         .collect();
     let mut moved = 0;
     let mut exempt = 0;
+    let mut unmovable = 0;
     for (id, account_id) in ids {
         if store.message(&id).is_some_and(sender_exempt) {
             exempt += 1;
             continue;
         }
-        if let Some(dest_id) = store.system_folder(&account_id, dest).map(|f| f.id.clone()) {
-            if store.move_message(&id, &dest_id) {
-                moved += 1;
-            }
+        match store.system_folder(&account_id, dest).map(|f| f.id.clone()) {
+            Some(dest_id) if store.move_message(&id, &dest_id) => moved += 1,
+            _ => unmovable += 1,
         }
     }
-    (moved, exempt)
+    (moved, exempt, unmovable)
 }
 
 /// Apply one block/allow/remove. With `move_existing`, the
@@ -510,13 +623,13 @@ pub fn apply_sender_action(
         SenderAction::Block => {
             store.sender_list.remove(&entry);
             if !store.sender_list.block(&entry) {
-                return Err(format!("sender list refused block entry {entry}"));
+                return Err("sender list refused the block entry".to_string());
             }
         }
         SenderAction::Allow => {
             store.sender_list.remove(&entry);
             if !store.sender_list.allow(&entry) {
-                return Err(format!("sender list refused allow entry {entry}"));
+                return Err("sender list refused the allow entry".to_string());
             }
         }
         SenderAction::Remove => {
@@ -530,11 +643,12 @@ pub fn apply_sender_action(
         moved_to_spam: 0,
         rescued_to_inbox: 0,
         exempt: 0,
+        unmovable: 0,
     };
     if move_existing {
         match action {
             SenderAction::Block => {
-                let (moved, exempt) = move_matching(
+                let (moved, exempt, unmovable) = move_matching(
                     store,
                     &entry,
                     SenderVerdict::Blocked,
@@ -543,9 +657,10 @@ pub fn apply_sender_action(
                 );
                 report.moved_to_spam = moved;
                 report.exempt = exempt;
+                report.unmovable = unmovable;
             }
             SenderAction::Allow => {
-                let (moved, exempt) = move_matching(
+                let (moved, exempt, unmovable) = move_matching(
                     store,
                     &entry,
                     SenderVerdict::Allowed,
@@ -554,6 +669,7 @@ pub fn apply_sender_action(
                 );
                 report.rescued_to_inbox = moved;
                 report.exempt = exempt;
+                report.unmovable = unmovable;
             }
             SenderAction::Remove => {}
         }
@@ -568,6 +684,9 @@ pub struct EnforcementPlan {
     pub move_to_spam_ids: Vec<String>,
     pub rescue_to_inbox_ids: Vec<String>,
     pub exempt_ids: Vec<String>,
+    /// Mail that would move except the destination system
+    /// folder does not exist for its account.
+    pub unmovable_ids: Vec<String>,
     pub allowed_entries: usize,
     pub blocked_entries: usize,
 }
@@ -575,12 +694,13 @@ pub struct EnforcementPlan {
 impl EnforcementPlan {
     pub fn summary(&self) -> String {
         format!(
-            "{} allow / {} block entries: {} to Spam, {} rescued to Inbox, {} exempt",
+            "{} allow / {} block entries: {} to Spam, {} rescued to Inbox, {} exempt, {} unmovable (no destination folder)",
             self.allowed_entries,
             self.blocked_entries,
             self.move_to_spam_ids.len(),
             self.rescue_to_inbox_ids.len(),
-            self.exempt_ids.len()
+            self.exempt_ids.len(),
+            self.unmovable_ids.len()
         )
     }
 }
@@ -593,33 +713,47 @@ pub fn enforcement_plan(store: &MailStore) -> EnforcementPlan {
         blocked_entries: store.sender_list.blocked().len(),
         ..Default::default()
     };
-    for msg in &store.messages {
+    let kinds = folder_kinds(store);
+    let mut has_dest: HashMap<(String, FolderKind), bool> = HashMap::new();
+    for msg in store.messages.iter().take(MAX_SENDER_SCAN) {
         let verdict = store.sender_list.verdict(&msg.from.email);
-        let kind = folder_kind(store, msg);
+        let kind = kinds.get(msg.folder_id.as_str()).copied();
         let wants_move = match (verdict, kind) {
             (SenderVerdict::Blocked, Some(FolderKind::Inbox) | Some(FolderKind::Custom)) => {
-                Some(true)
+                Some(FolderKind::Spam)
             }
-            (SenderVerdict::Allowed, Some(FolderKind::Spam)) => Some(false),
+            (SenderVerdict::Allowed, Some(FolderKind::Spam)) => Some(FolderKind::Inbox),
             _ => None,
         };
         match wants_move {
             Some(_) if sender_exempt(msg) => plan.exempt_ids.push(msg.id.clone()),
-            Some(true) => plan.move_to_spam_ids.push(msg.id.clone()),
-            Some(false) => plan.rescue_to_inbox_ids.push(msg.id.clone()),
+            Some(dest) => {
+                let exists = *has_dest
+                    .entry((msg.account_id.clone(), dest))
+                    .or_insert_with(|| store.system_folder(&msg.account_id, dest).is_some());
+                if !exists {
+                    plan.unmovable_ids.push(msg.id.clone());
+                } else if dest == FolderKind::Spam {
+                    plan.move_to_spam_ids.push(msg.id.clone());
+                } else {
+                    plan.rescue_to_inbox_ids.push(msg.id.clone());
+                }
+            }
             None => {}
         }
     }
     plan
 }
 
-/// Run the enforcement sweep. Returns
-/// (moved to Spam, rescued to Inbox, exempt left in place).
+/// Run the enforcement sweep. Returns (moved to Spam,
+/// rescued to Inbox, exempt left in place, unmovable left
+/// in place: missing destination folder or failed move).
 /// Idempotent: a second sweep moves nothing.
-pub fn apply_enforcement(store: &mut MailStore) -> (usize, usize, usize) {
+pub fn apply_enforcement(store: &mut MailStore) -> (usize, usize, usize, usize) {
     let plan = enforcement_plan(store);
     let mut moved = 0;
     let mut rescued = 0;
+    let mut unmovable = plan.unmovable_ids.len();
     for (ids, dest, counter) in [
         (&plan.move_to_spam_ids, FolderKind::Spam, &mut moved),
         (&plan.rescue_to_inbox_ids, FolderKind::Inbox, &mut rescued),
@@ -628,14 +762,13 @@ pub fn apply_enforcement(store: &mut MailStore) -> (usize, usize, usize) {
             let Some(account_id) = store.message(id).map(|m| m.account_id.clone()) else {
                 continue;
             };
-            if let Some(dest_id) = store.system_folder(&account_id, dest).map(|f| f.id.clone()) {
-                if store.move_message(id, &dest_id) {
-                    *counter += 1;
-                }
+            match store.system_folder(&account_id, dest).map(|f| f.id.clone()) {
+                Some(dest_id) if store.move_message(id, &dest_id) => *counter += 1,
+                _ => unmovable += 1,
             }
         }
     }
-    (moved, rescued, plan.exempt_ids.len())
+    (moved, rescued, plan.exempt_ids.len(), unmovable)
 }
 
 pub fn sender_list_summary(store: &MailStore) -> String {
@@ -766,8 +899,8 @@ mod tests {
         assert_eq!(plan.move_to_spam_ids.len(), 2);
         assert_eq!(plan.rescue_to_inbox_ids.len(), 1);
         assert_eq!(plan.exempt_ids.len(), 2);
-        assert_eq!(apply_enforcement(&mut store), (2, 1, 2));
-        assert_eq!(apply_enforcement(&mut store), (0, 0, 2));
+        assert_eq!(apply_enforcement(&mut store), (2, 1, 2, 0));
+        assert_eq!(apply_enforcement(&mut store), (0, 0, 2, 0));
         assert_eq!(kind_of(&store, "friend"), Some(FolderKind::Inbox));
         assert_eq!(kind_of(&store, "rescue"), Some(FolderKind::Inbox));
     }
@@ -843,5 +976,137 @@ mod tests {
             back.sender_list.verdict("x@junk.example"),
             SenderVerdict::Blocked
         );
+    }
+
+    fn filing_rule(actions: Vec<crate::RuleAction>) -> crate::Rule {
+        crate::Rule {
+            id: "r1".into(),
+            name: "rescue junk".into(),
+            enabled: true,
+            mode: crate::MatchMode::All,
+            conditions: vec![crate::Condition::FromDomain("junk.example".into())],
+            actions,
+            stop_processing: false,
+        }
+    }
+
+    #[test]
+    fn blocked_and_exempt_mail_never_falls_through_to_filing_rules() {
+        // Blocked + exempt (flagged) with move/trash/unflag
+        // rules: stays in Inbox, stays flagged; a non-moving
+        // label action still runs.
+        let (mut store, inbox, _spam, _sent) = store_with();
+        store.sender_list.block("junk.example");
+        store.rules = vec![filing_rule(vec![
+            crate::RuleAction::MoveToTrash,
+            crate::RuleAction::Unflag,
+            crate::RuleAction::AddLabel("Seen".into()),
+        ])];
+        let log = crate::apply_rules(&mut store, "flagged");
+        assert_eq!(kind_of(&store, "flagged"), Some(FolderKind::Inbox));
+        assert!(store.message("flagged").unwrap().flags.flagged);
+        assert!(store
+            .message("flagged")
+            .unwrap()
+            .labels
+            .contains(&"Seen".to_string()));
+        assert_eq!(log.len(), 1, "only the label action fired: {log:?}");
+        // Blocked already in Spam with a rescue-to-Inbox rule.
+        store.rules = vec![filing_rule(vec![crate::RuleAction::MoveToFolder(
+            inbox.clone(),
+        )])];
+        assert!(crate::apply_rules(&mut store, "stillspam").is_empty());
+        assert_eq!(kind_of(&store, "stillspam"), Some(FolderKind::Spam));
+        // Blocked with no Spam folder: rule cannot trash it.
+        store.folders.retain(|f| f.kind != FolderKind::Spam);
+        store.rules = vec![filing_rule(vec![
+            crate::RuleAction::MoveToTrash,
+            crate::RuleAction::MoveToArchive,
+        ])];
+        assert!(crate::apply_rules(&mut store, "a").is_empty());
+        assert_eq!(kind_of(&store, "a"), Some(FolderKind::Inbox));
+        // Exempt neutral mail: unflag/move rules are skipped.
+        let (mut store, inbox, ..) = store_with();
+        store.rules = vec![filing_rule(vec![
+            crate::RuleAction::Unflag,
+            crate::RuleAction::MoveToTrash,
+        ])];
+        assert!(crate::apply_rules(&mut store, "held").is_empty());
+        assert_eq!(kind_of(&store, "held"), Some(FolderKind::Inbox));
+        let _ = inbox;
+    }
+
+    #[test]
+    fn plan_and_apply_count_unmovable_missing_destination() {
+        // No Spam folder: block plan counts unmovable, apply
+        // reports it and leaves mail in place.
+        let (mut store, ..) = store_with();
+        store.folders.retain(|f| f.kind != FolderKind::Spam);
+        let plan = plan_sender_action(&store, SenderAction::Block, "junk.example").unwrap();
+        assert_eq!(plan.would_move_to_spam, 0, "{}", plan.summary());
+        assert_eq!(plan.unmovable, 3, "a, b, friend in Inbox");
+        assert!(plan.warnings.iter().any(|w| w.contains("no Spam folder")));
+        let report =
+            apply_sender_action(&mut store, SenderAction::Block, "junk.example", true).unwrap();
+        assert_eq!(report.moved_to_spam, 0);
+        assert_eq!(report.unmovable, 3);
+        assert_eq!(kind_of(&store, "a"), Some(FolderKind::Inbox));
+        // Enforcement plan/apply agree.
+        let eplan = enforcement_plan(&store);
+        assert_eq!(eplan.unmovable_ids.len(), 3);
+        assert_eq!(apply_enforcement(&mut store).3, 3);
+        // No Inbox folder: allow plan counts unmovable rescue.
+        let (mut store, ..) = store_with();
+        store.folders.retain(|f| f.kind != FolderKind::Inbox);
+        let plan = plan_sender_action(&store, SenderAction::Allow, "pal@good.example").unwrap();
+        assert_eq!(plan.would_rescue_to_inbox, 0);
+        assert_eq!(plan.unmovable, 1);
+        let report =
+            apply_sender_action(&mut store, SenderAction::Allow, "pal@good.example", true).unwrap();
+        assert_eq!(report.rescued_to_inbox, 0);
+        assert_eq!(report.unmovable, 1);
+        assert_eq!(kind_of(&store, "rescue"), Some(FolderKind::Spam));
+    }
+
+    #[test]
+    fn entry_and_candidate_work_is_bounded_on_large_store() {
+        let (mut store, inbox, ..) = store_with();
+        for i in 0..600 {
+            store.sender_list.block(&format!("d{i}.example"));
+        }
+        let base = store.messages[0].clone();
+        store.messages = (0..MAX_SENDER_SCAN + 5_000)
+            .map(|i| {
+                let mut m = base.clone();
+                m.id = format!("m{i}");
+                m.folder_id = inbox.clone();
+                m.from = Address::new(None, &format!("u{}@d{}.example", i % 97, i % 600));
+                m.flags = Flags::default();
+                m.labels.clear();
+                m
+            })
+            .collect();
+        // Rows capped, single pass over the scan bound.
+        let rows = sender_entries(&store);
+        assert_eq!(rows.len(), MAX_SENDER_ROWS);
+        let total: usize = rows.iter().map(|r| r.matching).sum();
+        assert!(total <= MAX_SENDER_SCAN, "scan bound holds: {total}");
+        // Candidates: bounded result, top sender first
+        // (clear the block list so senders are candidates).
+        store.sender_list = crate::SenderList::new();
+        let candidates = block_candidates(&store, 6);
+        assert!(candidates.len() <= 6);
+        assert!(candidates[0].messages >= candidates[1].messages);
+        // Hostile over-long sender never matches.
+        assert!(!entry_matches(
+            "junk.example",
+            &format!("{}@junk.example", "x".repeat(400))
+        ));
+        // Errors never echo untrusted input.
+        let err = plan_sender_action(&store, SenderAction::Block, "bad entry !!").unwrap_err();
+        assert!(!err.contains("bad entry"));
+        assert!(!SenderAction::parse("delete-me-please")
+            .unwrap_err()
+            .contains("delete-me-please"));
     }
 }

@@ -721,7 +721,9 @@ JMAP: `crates/crabby-mail/src/jmap.rs` is a bounded RFC 8620/8621 client plannin
   Inbox senders as block candidates, Spam senders as
   rescue candidates, and an enforcement-sweep preview.
   Every mutation shows the exact plan first and needs a
-  confirming second click; applying block moves existing
+  confirming second click bound to that exact action and
+  entry (clicking the other action re-arms and shows its
+  own plan); applying block moves existing
   Inbox/Custom mail from that sender to Spam, applying
   allow rescues their Spam mail to the Inbox, and removing
   an entry never moves mail. Exact-address allow beats a
@@ -733,6 +735,17 @@ JMAP: `crates/crabby-mail/src/jmap.rs` is a bounded RFC 8620/8621 client plannin
   newly imported IMAP/POP3 mail from a blocked sender
   lands in Spam and rules cannot file it back out, while
   allowed mail rescued from Spam still runs filing rules.
+  The guard is by verdict/exemption, not move success:
+  blocked mail already in Spam, blocked mail whose account
+  has no Spam folder, and flagged/legal-hold mail never
+  fall through to filing rules that move, trash, archive
+  or unflag it (non-moving label/read/flag actions still
+  run). Plans, apply reports and the sweep count
+  "unmovable" mail whose destination Spam/Inbox folder
+  does not exist instead of silently under-delivering.
+  Entry/candidate computation is a bounded single pass
+  (100,000 stored messages, 16,384 tracked senders,
+  500 rows) cached outside the draw path.
   JMAP sync routes newly imported mail the same way (the
   move queues its usual `Email/set` edit).
   Flagged and `legal-hold` mail is exempt from automatic

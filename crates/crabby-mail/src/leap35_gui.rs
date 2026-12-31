@@ -9,10 +9,31 @@
 
 use super::*;
 
+type Row35 = (String, String, String, bool);
+
+/// The exact mutation a confirming second click would
+/// apply. Arming is bound to (action, entry): clicking a
+/// different footer button or selecting a different row
+/// re-arms and shows that action's plan instead of
+/// applying it unseen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Armed35 {
+    Sender(SenderAction, String),
+    Enforce,
+}
+
 pub(crate) struct Leap35State {
     pub(crate) selected: usize,
     pub(crate) notice: String,
-    pub(crate) confirm: bool,
+    pub(crate) armed: Option<Armed35>,
+    /// Rows/badge/targets computed when the dialog opens or
+    /// after a mutation, never on the draw path: drawing a
+    /// frame must not rescan the store.
+    pub(crate) rows: Vec<Row35>,
+    pub(crate) badge: String,
+    /// Entry each row acts on (sender entry or candidate
+    /// address); empty for the enforcement dialog.
+    pub(crate) targets: Vec<String>,
 }
 
 impl Leap35State {
@@ -20,7 +41,23 @@ impl Leap35State {
         Leap35State {
             selected: 0,
             notice,
-            confirm: false,
+            armed: None,
+            rows: Vec::new(),
+            badge: String::new(),
+            targets: Vec::new(),
+        }
+    }
+
+    /// True only when this exact (action, entry) was armed
+    /// by the previous click; otherwise arms it and returns
+    /// false so the caller shows its plan.
+    fn arm_or_confirmed(&mut self, action: SenderAction, entry: &str) -> bool {
+        let want = Armed35::Sender(action, entry.to_string());
+        if self.armed.as_ref() == Some(&want) {
+            true
+        } else {
+            self.armed = Some(want);
+            false
         }
     }
 }
@@ -93,6 +130,7 @@ pub(crate) fn draw_leap35_doors(app: &App, text: &Text, p: &mut Painter, l: &Lay
 impl App {
     fn leap35_open(&mut self, dialog: Leap35Dialog) {
         self.leap35 = Some(dialog);
+        self.leap35_refresh();
         self.leap34 = None;
         self.leap33 = None;
         self.leap32 = None;
@@ -170,6 +208,22 @@ impl App {
             dialog.state_mut().notice =
                 "Screenshot demo: enforcement sweep preview; flagged/legal-hold mail exempt."
                     .into();
+        }
+    }
+
+    /// Recompute cached rows outside the draw path (dialog
+    /// open and after each mutation).
+    fn leap35_refresh(&mut self) {
+        let Some(dialog) = &self.leap35 else { return };
+        let (rows, badge, targets) = compute_rows35(&self.store, dialog);
+        if let Some(dialog) = &mut self.leap35 {
+            let state = dialog.state_mut();
+            state.rows = rows;
+            state.badge = badge;
+            state.targets = targets;
+            if state.selected >= state.rows.len() {
+                state.selected = 0;
+            }
         }
     }
 
@@ -345,12 +399,10 @@ fn draw_footer35(app: &App, text: &Text, p: &mut Painter, card: Rect, labels: &[
     }
 }
 
-type Row35 = (String, String, String, bool);
-
-fn rows35(app: &App, dialog: &Leap35Dialog) -> (Vec<Row35>, String) {
+fn compute_rows35(store: &MailStore, dialog: &Leap35Dialog) -> (Vec<Row35>, String, Vec<String>) {
     match dialog {
         Leap35Dialog::Senders(_) => {
-            let entries = sender_entries(&app.store);
+            let entries = sender_entries(store);
             let badge = format!("{} entr(ies)", entries.len());
             let mut rows: Vec<Row35> = entries
                 .iter()
@@ -376,6 +428,7 @@ fn rows35(app: &App, dialog: &Leap35Dialog) -> (Vec<Row35>, String) {
                     )
                 })
                 .collect();
+            let targets: Vec<String> = entries.iter().take(6).map(|e| e.entry.clone()).collect();
             if rows.is_empty() {
                 rows.push((
                     "No allowed or blocked senders yet".into(),
@@ -385,10 +438,10 @@ fn rows35(app: &App, dialog: &Leap35Dialog) -> (Vec<Row35>, String) {
                     false,
                 ));
             }
-            (rows, badge)
+            (rows, badge, targets)
         }
         Leap35Dialog::Block(_) => {
-            let candidates = block_candidates(&app.store, 6);
+            let candidates = block_candidates(store, 6);
             let badge = format!("{} candidate(s)", candidates.len());
             let mut rows: Vec<Row35> = candidates
                 .iter()
@@ -408,6 +461,7 @@ fn rows35(app: &App, dialog: &Leap35Dialog) -> (Vec<Row35>, String) {
                     )
                 })
                 .collect();
+            let targets: Vec<String> = candidates.iter().map(|c| c.email.clone()).collect();
             if rows.is_empty() {
                 rows.push((
                     "No block candidates".into(),
@@ -416,10 +470,10 @@ fn rows35(app: &App, dialog: &Leap35Dialog) -> (Vec<Row35>, String) {
                     false,
                 ));
             }
-            (rows, badge)
+            (rows, badge, targets)
         }
         Leap35Dialog::Rescue(_) => {
-            let candidates = rescue_candidates(&app.store, 6);
+            let candidates = rescue_candidates(store, 6);
             let badge = format!("{} in Spam", candidates.len());
             let mut rows: Vec<Row35> = candidates
                 .iter()
@@ -439,6 +493,7 @@ fn rows35(app: &App, dialog: &Leap35Dialog) -> (Vec<Row35>, String) {
                     )
                 })
                 .collect();
+            let targets: Vec<String> = candidates.iter().map(|c| c.email.clone()).collect();
             if rows.is_empty() {
                 rows.push((
                     "Nothing to rescue".into(),
@@ -447,10 +502,10 @@ fn rows35(app: &App, dialog: &Leap35Dialog) -> (Vec<Row35>, String) {
                     false,
                 ));
             }
-            (rows, badge)
+            (rows, badge, targets)
         }
         Leap35Dialog::Enforce(_) => {
-            let plan = enforcement_plan(&app.store);
+            let plan = enforcement_plan(store);
             let badge = plan.summary();
             let rows = vec![
                 (
@@ -478,6 +533,12 @@ fn rows35(app: &App, dialog: &Leap35Dialog) -> (Vec<Row35>, String) {
                     false,
                 ),
                 (
+                    format!("{} unmovable message(s) stay put", plan.unmovable_ids.len()),
+                    "Their account has no Spam/Inbox destination folder.".into(),
+                    "unmovable".into(),
+                    !plan.unmovable_ids.is_empty(),
+                ),
+                (
                     format!(
                         "{} allow / {} block entries",
                         plan.allowed_entries, plan.blocked_entries
@@ -488,7 +549,7 @@ fn rows35(app: &App, dialog: &Leap35Dialog) -> (Vec<Row35>, String) {
                     false,
                 ),
             ];
-            (rows, badge)
+            (rows, badge, Vec::new())
         }
     }
 }
@@ -501,9 +562,8 @@ pub(crate) fn draw_leap35_dialog(app: &App, text: &Text, p: &mut Painter, w: f32
         Leap35Dialog::Rescue(s) => ("senderrescue_title", "senderrescue_hint", s),
         Leap35Dialog::Enforce(s) => ("senderenforce_title", "senderenforce_hint", s),
     };
-    let (rows, badge) = rows35(app, dialog);
-    let card = shell35(app, text, p, w, h, title_key, hint_key, &badge);
-    for (i, (title, detail, row_badge, warn)) in rows.iter().take(6).enumerate() {
+    let card = shell35(app, text, p, w, h, title_key, hint_key, &state.badge);
+    for (i, (title, detail, row_badge, warn)) in state.rows.iter().take(6).enumerate() {
         draw_row35(
             app,
             text,
@@ -517,25 +577,45 @@ pub(crate) fn draw_leap35_dialog(app: &App, text: &Text, p: &mut Painter, w: f32
         );
     }
     draw_notice35(app, text, p, card, &state.notice);
-    let confirm_prefix = if state.confirm { "Confirm: " } else { "" };
+    // Only the armed button is labelled Confirm; the other
+    // action button would arm and show its own plan.
+    let armed_action = match &state.armed {
+        Some(Armed35::Sender(action, _)) => Some(*action),
+        _ => None,
+    };
+    let prefix = |action: SenderAction| {
+        if armed_action == Some(action) {
+            "Confirm: "
+        } else {
+            ""
+        }
+    };
     let labels: Vec<String> = match dialog {
         Leap35Dialog::Senders(_) => vec![
-            format!("{confirm_prefix}{}", app.t("sender_remove")),
+            format!("{}{}", prefix(SenderAction::Remove), app.t("sender_remove")),
             app.t("copy_summary").into(),
             app.t("close").into(),
         ],
         Leap35Dialog::Block(_) => vec![
-            format!("{confirm_prefix}{}", app.t("block_sender")),
-            format!("{confirm_prefix}{}", app.t("allow_sender")),
+            format!("{}{}", prefix(SenderAction::Block), app.t("block_sender")),
+            format!("{}{}", prefix(SenderAction::Allow), app.t("allow_sender")),
             app.t("close").into(),
         ],
         Leap35Dialog::Rescue(_) => vec![
-            format!("{confirm_prefix}{}", app.t("allow_sender")),
-            format!("{confirm_prefix}{}", app.t("block_sender")),
+            format!("{}{}", prefix(SenderAction::Allow), app.t("allow_sender")),
+            format!("{}{}", prefix(SenderAction::Block), app.t("block_sender")),
             app.t("close").into(),
         ],
         Leap35Dialog::Enforce(_) => vec![
-            format!("{confirm_prefix}{}", app.t("sender_enforce_apply")),
+            format!(
+                "{}{}",
+                if state.armed == Some(Armed35::Enforce) {
+                    "Confirm: "
+                } else {
+                    ""
+                },
+                app.t("sender_enforce_apply")
+            ),
             app.t("copy_summary").into(),
             app.t("close").into(),
         ],
@@ -553,7 +633,7 @@ pub(crate) fn click_leap35(app: &mut App, pt: Point, w: f32, h: f32) -> bool {
             if let Some(dialog) = &mut app.leap35 {
                 let state = dialog.state_mut();
                 state.selected = i;
-                state.confirm = false;
+                state.armed = None;
             }
             return true;
         }
@@ -568,37 +648,55 @@ pub(crate) fn click_leap35(app: &mut App, pt: Point, w: f32, h: f32) -> bool {
     true
 }
 
-/// Arm-then-apply: first click shows the plan, second
-/// click on the same footer button applies it.
-fn leap35_confirm_or_apply(app: &mut App, action: SenderAction, entry: &str, confirm: bool) {
-    match plan_sender_action(&app.store, action, entry) {
-        Ok(plan) if !confirm => {
+/// Arm-then-apply bound to (action, entry): the first
+/// click on a button shows that action's exact plan and
+/// arms only it; a second click applies only when the
+/// armed action and entry match exactly. Clicking the
+/// other action button re-arms and shows its plan.
+fn leap35_confirm_or_apply(app: &mut App, action: SenderAction, entry: &str) {
+    let plan = match plan_sender_action(&app.store, action, entry) {
+        Ok(plan) => plan,
+        Err(e) => {
             if let Some(dialog) = &mut app.leap35 {
-                dialog.state_mut().confirm = true;
+                dialog.state_mut().armed = None;
             }
-            app.leap35_notice(format!(
-                "{} Click the same button again to apply. Nothing is deleted or reported.",
-                plan.summary()
-            ));
+            app.leap35_notice(e);
+            return;
         }
-        Ok(_) => match apply_sender_action(&mut app.store, action, entry, true) {
-            Ok(report) => {
-                if let Some(dialog) = &mut app.leap35 {
-                    let state = dialog.state_mut();
-                    state.confirm = false;
-                    state.selected = 0;
-                }
-                app.save();
-                app.leap35_notice(report.summary());
+    };
+    let confirmed = match &mut app.leap35 {
+        Some(dialog) => dialog.state_mut().arm_or_confirmed(action, &plan.entry),
+        None => return,
+    };
+    if !confirmed {
+        app.leap35_notice(format!(
+            "{} Click the same button again to apply. Nothing is deleted or reported.",
+            plan.summary()
+        ));
+        return;
+    }
+    match apply_sender_action(&mut app.store, action, &plan.entry, true) {
+        Ok(report) => {
+            if let Some(dialog) = &mut app.leap35 {
+                let state = dialog.state_mut();
+                state.armed = None;
+                state.selected = 0;
             }
-            Err(e) => app.leap35_notice(e),
-        },
-        Err(e) => app.leap35_notice(e),
+            app.save();
+            app.leap35_refresh();
+            app.leap35_notice(report.summary());
+        }
+        Err(e) => {
+            if let Some(dialog) = &mut app.leap35 {
+                dialog.state_mut().armed = None;
+            }
+            app.leap35_notice(e);
+        }
     }
 }
 
 fn leap35_action(app: &mut App, i: usize) {
-    let (selected, confirm) = match &app.leap35 {
+    let (selected, target) = match &app.leap35 {
         Some(d) => {
             let s = match d {
                 Leap35Dialog::Senders(s)
@@ -606,10 +704,11 @@ fn leap35_action(app: &mut App, i: usize) {
                 | Leap35Dialog::Rescue(s)
                 | Leap35Dialog::Enforce(s) => s,
             };
-            (s.selected, s.confirm)
+            (s.selected, s.targets.get(s.selected).cloned())
         }
         None => return,
     };
+    let _ = selected;
     if i == 2 {
         app.leap35 = None;
         return;
@@ -625,41 +724,35 @@ fn leap35_action(app: &mut App, i: usize) {
                 app.leap35_notice("Sender list summary copied.".into());
                 return;
             }
-            let entries = sender_entries(&app.store);
-            let Some(row) = entries.get(selected) else {
+            let Some(entry) = target else {
                 app.leap35_notice("No sender entry selected.".into());
                 return;
             };
-            let entry = row.entry.clone();
-            leap35_confirm_or_apply(app, SenderAction::Remove, &entry, confirm);
+            leap35_confirm_or_apply(app, SenderAction::Remove, &entry);
         }
         Some(Leap35Dialog::Block(_)) => {
-            let candidates = block_candidates(&app.store, 6);
-            let Some(candidate) = candidates.get(selected) else {
+            let Some(entry) = target else {
                 app.leap35_notice("No block candidate selected.".into());
                 return;
             };
-            let entry = candidate.email.clone();
             let action = if i == 0 {
                 SenderAction::Block
             } else {
                 SenderAction::Allow
             };
-            leap35_confirm_or_apply(app, action, &entry, confirm);
+            leap35_confirm_or_apply(app, action, &entry);
         }
         Some(Leap35Dialog::Rescue(_)) => {
-            let candidates = rescue_candidates(&app.store, 6);
-            let Some(candidate) = candidates.get(selected) else {
+            let Some(entry) = target else {
                 app.leap35_notice("No rescue candidate selected.".into());
                 return;
             };
-            let entry = candidate.email.clone();
             let action = if i == 0 {
                 SenderAction::Allow
             } else {
                 SenderAction::Block
             };
-            leap35_confirm_or_apply(app, action, &entry, confirm);
+            leap35_confirm_or_apply(app, action, &entry);
         }
         Some(Leap35Dialog::Enforce(_)) => {
             if i == 1 {
@@ -667,9 +760,18 @@ fn leap35_action(app: &mut App, i: usize) {
                 app.leap35_notice("Enforcement summary copied.".into());
                 return;
             }
-            if !confirm {
+            let armed = matches!(
+                app.leap35.as_ref().map(|d| match d {
+                    Leap35Dialog::Senders(s)
+                    | Leap35Dialog::Block(s)
+                    | Leap35Dialog::Rescue(s)
+                    | Leap35Dialog::Enforce(s) => &s.armed,
+                }),
+                Some(Some(Armed35::Enforce))
+            );
+            if !armed {
                 if let Some(dialog) = &mut app.leap35 {
-                    dialog.state_mut().confirm = true;
+                    dialog.state_mut().armed = Some(Armed35::Enforce);
                 }
                 app.leap35_notice(format!(
                     "{} Click Apply sweep again to move that mail. Nothing is deleted.",
@@ -677,15 +779,38 @@ fn leap35_action(app: &mut App, i: usize) {
                 ));
                 return;
             }
-            let (moved, rescued, exempt) = apply_enforcement(&mut app.store);
+            let (moved, rescued, exempt, unmovable) = apply_enforcement(&mut app.store);
             if let Some(dialog) = &mut app.leap35 {
-                dialog.state_mut().confirm = false;
+                dialog.state_mut().armed = None;
             }
             app.save();
+            app.leap35_refresh();
             app.leap35_notice(format!(
-                "Sweep applied: {moved} to Spam, {rescued} rescued to Inbox, {exempt} exempt left in place."
+                "Sweep applied: {moved} to Spam, {rescued} rescued to Inbox, {exempt} exempt and {unmovable} unmovable left in place."
             ));
         }
         None => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn confirm_is_bound_to_action_and_entry() {
+        let mut state = Leap35State::new(String::new());
+        // Arm Block, then click Allow: not confirmed, Allow
+        // re-arms and its plan must be shown first.
+        assert!(!state.arm_or_confirmed(SenderAction::Block, "a@example.com"));
+        assert!(!state.arm_or_confirmed(SenderAction::Allow, "a@example.com"));
+        // Second Allow click confirms exactly that.
+        assert!(state.arm_or_confirmed(SenderAction::Allow, "a@example.com"));
+        // Reverse: arm Allow, click Block re-arms.
+        assert!(!state.arm_or_confirmed(SenderAction::Block, "a@example.com"));
+        assert!(state.arm_or_confirmed(SenderAction::Block, "a@example.com"));
+        // Same action, different entry re-arms.
+        assert!(!state.arm_or_confirmed(SenderAction::Block, "b@example.com"));
+        assert!(state.arm_or_confirmed(SenderAction::Block, "b@example.com"));
     }
 }

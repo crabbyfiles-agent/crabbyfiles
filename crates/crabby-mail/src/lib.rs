@@ -8257,27 +8257,44 @@ impl Rule {
 /// Run the store's rules over one message, in order. Returns a
 /// human-readable log of what fired (empty = no rule matched).
 pub fn apply_rules(store: &mut MailStore, message_id: &str) -> Vec<String> {
-    // Leap-35: the sender allow/block list routes first. A
-    // blocked sender goes to Spam and no rule can file the
-    // message back out; an allowed sender rescued from Spam
-    // still runs the rules below, so a filing rule can move
-    // it on from the Inbox.
+    // Leap-35: the sender allow/block list decides first, by
+    // verdict and exemption, not by whether a move happened.
+    // Blocked mail in Inbox/Custom/Spam and exempt
+    // (flagged/legal-hold) mail never fall through to filing
+    // rules that move, trash, archive or unflag it -- even
+    // when it is already in Spam, the account has no Spam
+    // folder, or the move fails. Non-moving rule actions
+    // (mark read/unread, flag, label) still run. An allowed
+    // sender rescued from Spam still runs the full rules, so
+    // a filing rule can move it on from the Inbox.
+    let guarded = store.message(message_id).is_some_and(|msg| {
+        let incoming = matches!(
+            store.folder(&msg.folder_id).map(|f| f.kind),
+            Some(FolderKind::Inbox) | Some(FolderKind::Custom) | Some(FolderKind::Spam)
+        );
+        incoming
+            && (crate::leap35::sender_exempt(msg)
+                || store.sender_list.verdict(&msg.from.email) == SenderVerdict::Blocked)
+    });
     match route_by_sender_list(store, message_id) {
         Some(SenderRoute::BlockedToSpam) => {
             return vec![SenderRoute::BlockedToSpam.log_line().to_string()];
         }
         Some(SenderRoute::AllowedToInbox) => {
             let mut log = vec![SenderRoute::AllowedToInbox.log_line().to_string()];
-            log.extend(apply_rules_inner(store, message_id));
+            log.extend(apply_rules_inner(store, message_id, false));
             log.truncate(MAX_RULES_PER_MESSAGE_LOG);
             return log;
         }
         None => {}
     }
-    apply_rules_inner(store, message_id)
+    apply_rules_inner(store, message_id, guarded)
 }
 
-fn apply_rules_inner(store: &mut MailStore, message_id: &str) -> Vec<String> {
+/// `guarded`: skip move/trash/archive/unflag actions (see
+/// `apply_rules`); the sender-list verdict/exemption wins
+/// over filing rules for those actions.
+fn apply_rules_inner(store: &mut MailStore, message_id: &str, guarded: bool) -> Vec<String> {
     let mut log = Vec::new();
     let rules = store.rules.clone();
     for rule in &rules {
@@ -8288,6 +8305,17 @@ fn apply_rules_inner(store: &mut MailStore, message_id: &str) -> Vec<String> {
             continue;
         }
         for action in &rule.actions {
+            if guarded
+                && matches!(
+                    action,
+                    RuleAction::MoveToFolder(_)
+                        | RuleAction::MoveToTrash
+                        | RuleAction::MoveToArchive
+                        | RuleAction::Unflag
+                )
+            {
+                continue;
+            }
             match action {
                 RuleAction::MoveToFolder(fid) => {
                     if store.move_message(message_id, fid) {

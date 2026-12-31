@@ -3818,11 +3818,8 @@ impl AgentApi {
         let out = match kind.trim().to_ascii_lowercase().as_str() {
             "block" => crate::leap35::block_candidates(&self.store, limit),
             "rescue" => crate::leap35::rescue_candidates(&self.store, limit),
-            other => {
-                return Err(format!(
-                    "unknown sender candidate kind {other:?} (block|rescue)"
-                ))
-            }
+            // Never echo the untrusted input back.
+            _ => return Err("unknown sender candidate kind (block|rescue)".to_string()),
         };
         self.log(
             now,
@@ -3858,11 +3855,12 @@ impl AgentApi {
             now,
             "sender_plan",
             format!(
-                "{} plan: {} to Spam, {} rescued, {} exempt",
+                "{} plan: {} to Spam, {} rescued, {} exempt, {} unmovable",
                 action.as_str(),
                 out.would_move_to_spam,
                 out.would_rescue_to_inbox,
-                out.exempt
+                out.exempt,
+                out.unmovable
             ),
             true,
             "assess only; nothing moved",
@@ -3889,11 +3887,12 @@ impl AgentApi {
             now,
             "sender_apply",
             format!(
-                "{} applied: {} to Spam, {} rescued, {} exempt",
+                "{} applied: {} to Spam, {} rescued, {} exempt, {} unmovable",
                 action.as_str(),
                 out.moved_to_spam,
                 out.rescued_to_inbox,
-                out.exempt
+                out.exempt,
+                out.unmovable
             ),
             true,
             "remove the entry to undo the list change; moved mail stays filed",
@@ -3908,13 +3907,16 @@ impl AgentApi {
         &mut self,
         confirmed: bool,
         now: i64,
-    ) -> Result<(usize, usize, usize), String> {
+    ) -> Result<(usize, usize, usize, usize), String> {
         self.gate("sender_enforce_apply", confirmed, now)?;
         let out = crate::leap35::apply_enforcement(&mut self.store);
         self.log(
             now,
             "sender_enforce_apply",
-            format!("{} to Spam, {} rescued, {} exempt", out.0, out.1, out.2),
+            format!(
+                "{} to Spam, {} rescued, {} exempt, {} unmovable",
+                out.0, out.1, out.2, out.3
+            ),
             true,
             "local moves only; nothing deleted or reported",
         );
