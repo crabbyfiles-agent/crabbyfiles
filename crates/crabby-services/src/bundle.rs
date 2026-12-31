@@ -2930,10 +2930,7 @@ fn shared_stage_stands_uncached(token: &str) -> bool {
             );
         if structural_pair {
             let rest = &pair_token[first.len_utf8() + second.len_utf8()..];
-            let key = rest
-                .split(['/', '=', ':'])
-                .next()
-                .unwrap_or(rest);
+            let key = rest.split(['/', '=', ':']).next().unwrap_or(rest);
             if key.len() <= 512
                 && !key.is_empty()
                 && !crate::unitfiles::segment_credential_key(key)

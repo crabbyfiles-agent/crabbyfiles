@@ -3968,9 +3968,7 @@ fn synthetic_marker_key_uncached(seg: &str) -> bool {
 pub(crate) fn decode_symbol_spelling(k: &str) -> std::borrow::Cow<'_, str> {
     fn fold_fullwidth(c: char) -> char {
         match c {
-            '\u{ff01}'..='\u{ff5e}' => {
-                char::from_u32(c as u32 - 0xfee0).unwrap_or(c)
-            }
+            '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
             '\u{3001}' => ',',
             '\u{3002}' => '.',
             _ => c,
@@ -3991,9 +3989,7 @@ pub(crate) fn decode_symbol_spelling(k: &str) -> std::borrow::Cow<'_, str> {
         let mut pos = 0usize;
         while pos < cur.len() {
             let rest = &cur[pos..];
-            if let Some((c, used)) =
-                crabby_redact::supplement::encoded_char_at(rest)
-            {
+            if let Some((c, used)) = crabby_redact::supplement::encoded_char_at(rest) {
                 out.push(fold_fullwidth(c));
                 pos += used;
                 continue;
@@ -4056,8 +4052,7 @@ fn structural_pair_at_boundary(decoded: &str) -> bool {
     let mut prev: Option<char> = None;
     let mut chars = decoded.chars().peekable();
     while let Some(c) = chars.next() {
-        let boundary =
-            prev.map_or(true, |p| p.is_whitespace() || structural_separator_char(p));
+        let boundary = prev.map_or(true, |p| p.is_whitespace() || structural_separator_char(p));
         if boundary
             && structural_separator_char(c)
             && chars.peek() == Some(&c)
@@ -7332,10 +7327,7 @@ fn redact_exec_capped_guarded_uncached(exec: &str, cap: usize) -> String {
             if decoded.as_ref() != core {
                 let mut chars = decoded.chars();
                 if let (Some(first), Some(second)) = (chars.next(), chars.next()) {
-                    let key = decoded
-                        .split(['=', ':', '/'])
-                        .next()
-                        .unwrap_or(&decoded);
+                    let key = decoded.split(['=', ':', '/']).next().unwrap_or(&decoded);
                     if first == second
                         && first != '\\'
                         && structural_separator_char(first)
@@ -7347,8 +7339,7 @@ fn redact_exec_capped_guarded_uncached(exec: &str, cap: usize) -> String {
                         && !glued_secret_key(key)
                         && !slash_secret_key(key)
                         && !crabby_redact::contains_secret(&decoded)
-                        && crate::bundle::shared_supplement_token(&decoded)
-                            == decoded.as_ref()
+                        && crate::bundle::shared_supplement_token(&decoded) == decoded.as_ref()
                     {
                         return true;
                     }
@@ -15657,14 +15648,8 @@ mod remy_1910_unitfiles_tests {
                 !separated_credential_key(key),
                 "separated structural spelling {key:?}"
             );
-            assert!(
-                !glued_secret_key(key),
-                "glued structural spelling {key:?}"
-            );
-            assert!(
-                !slash_secret_key(key),
-                "slash structural spelling {key:?}"
-            );
+            assert!(!glued_secret_key(key), "glued structural spelling {key:?}");
+            assert!(!slash_secret_key(key), "slash structural spelling {key:?}");
             for exec in [
                 format!("/bin/app {key}/hunter2secret"),
                 format!("/bin/app {key} hunter2secret"),
@@ -15678,9 +15663,7 @@ mod remy_1910_unitfiles_tests {
                 let ascii_key: String = key
                     .chars()
                     .map(|c| match c {
-                        '\u{ff01}'..='\u{ff5e}' => {
-                            char::from_u32(c as u32 - 0xfee0).unwrap_or(c)
-                        }
+                        '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
                         _ => c,
                     })
                     .collect();
