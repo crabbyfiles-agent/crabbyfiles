@@ -9,10 +9,7 @@ use crate::engine::{evaluate, AngleMode};
 use crate::leap19::*;
 
 fn rel_close(got: f64, want: f64, rel: f64, what: &str) {
-    assert!(
-        (got - want).abs() <= rel * want.abs().max(1e-300),
-        "{what}: got {got:e}, want {want:e} (rel tol {rel:e})"
-    );
+    foundation::geometry::assert_rel_close_e(got, want, rel, what)
 }
 fn eval(s: &str) -> f64 {
     evaluate(s, AngleMode::Rad).unwrap()
