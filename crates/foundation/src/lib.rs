@@ -14,6 +14,7 @@ pub mod color;
 pub mod config;
 pub mod crypto;
 pub mod display;
+pub mod field;
 pub mod fs;
 pub mod geometry;
 pub mod i18n;
