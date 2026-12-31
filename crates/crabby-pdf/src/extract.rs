@@ -1351,7 +1351,7 @@ mod proof3_tests {
             ToUnicode::from_single_byte(&[(65, "x".repeat(32))]),
         );
         let mut content = b"BT /F1 12 Tf (".to_vec();
-        content.extend(std::iter::repeat(b'A').take(600_000));
+        content.extend(std::iter::repeat_n(b'A', 600_000));
         content.extend_from_slice(b") Tj ET");
         let (runs, truncated) = extract_runs_capped(&content, &fonts);
         assert!(truncated, "capped run decode must be signalled");
@@ -1560,7 +1560,7 @@ mod proof34_tests {
     #[test]
     fn proof34_non_cmap_text_capped_and_signalled() {
         let mut content = b"BT (".to_vec();
-        content.extend(std::iter::repeat(b'A').take(20 * 1024 * 1024));
+        content.extend(std::iter::repeat_n(b'A', 20 * 1024 * 1024));
         content.extend_from_slice(b") Tj ET");
         let (runs, truncated) = extract_runs_capped(&content, &HashMap::new());
         assert!(truncated, "20MiB run reported complete");
