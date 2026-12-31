@@ -625,6 +625,19 @@ and does not imply that every planned asset shipped.
       `tools/signing/verify-release.sh dist`, and verification
       commands for each OS are in the release notes. See
       `docs/INSTALLER_VERIFICATION.md`.
+      (2026-12-31 partial, main `46f278994`: reproducible-build
+      check — offline release build of the `crabbyfiles` binary
+      twice from clean target dirs, once from the worktree and
+      once from a `git archive` copy at a different source path,
+      produced byte-identical output (`cmp` clean, 12,343,584
+      bytes, SHA-256
+      `802fcb3b46b1551f0479e8a282965741227c9b0ce4aa660f0199fd927a4ee6e6`,
+      also matching the earlier suite-sweep build). Same
+      machine/toolchain only: 14 cargo-registry source paths
+      under the builder's home are embedded as panic locations,
+      so a different user/machine would differ until path
+      remapping is configured. This box stays unchecked until
+      sums are generated from actual published assets.)
 - [ ] Signing status stated: unsigned until Authenticode/Developer ID
       certs exist; never imply signed when not.
 - [ ] winget (first submission still pending): only after the
