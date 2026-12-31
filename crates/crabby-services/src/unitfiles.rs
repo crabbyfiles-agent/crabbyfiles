@@ -541,6 +541,42 @@ pub fn glued_secret_key(k: &str) -> bool {
     if filler_only(k) {
         return false;
     }
+    // Memoised like the segment judgement: the
+    // display pipeline judges the same flood token
+    // in every stage, and the table scans per
+    // stage were the flood timing trap. Long keys
+    // clear at 512 entries so the cache cannot
+    // hold 4096 flood keys.
+    if k.len() > 8192 {
+        return glued_secret_key_uncached(k);
+    }
+    thread_local! {
+        static CACHE: std::cell::RefCell<std::collections::HashMap<String, bool>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    if let Some(verdict) = CACHE.with(|cache| cache.borrow().get(k).copied()) {
+        return verdict;
+    }
+    let verdict = glued_secret_key_uncached(k);
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= if k.len() > 512 { 512 } else { 4096 } {
+            cache.clear();
+        }
+        cache.insert(k.to_string(), verdict);
+    });
+    verdict
+}
+
+fn glued_secret_key_uncached(k: &str) -> bool {
+    // Symbol repeat-pair marker (`!!flurpx`,
+    // `%%flurpx`): the same weak synthetic marker
+    // segment/separated judge, so glued/slash and
+    // the spaced display form cannot wave through
+    // what assignment/colon display redacts.
+    if symbol_repeat_pair_marker(k) {
+        return true;
+    }
     if pattern_credential_key(k, true) {
         return true;
     }
@@ -563,10 +599,42 @@ pub fn glued_secret_key(k: &str) -> bool {
     if !host_shaped && synthetic_marker_key(&joined) {
         return true;
     }
-    lower
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|seg| {
-            ["sid", "pass", "code", "pw", "jwt", "sig", "mfa", "cert"]
+    // Dotted host labels keep their guard under a
+    // long ordinary tail (`passwordExample.com`
+    // stands glued/slash/display, as the flagged
+    // segment/separated over-redaction stands):
+    // only the authority labels are guarded, a
+    // path segment behind the host judges on its
+    // own spelling (`example.com/passwordabc`).
+    let authority_end = if host_shaped {
+        let after_scheme = lower
+            .split_once("://")
+            .map_or(lower.as_str(), |(_, rest)| rest);
+        let scheme_len = lower.len() - after_scheme.len();
+        scheme_len
+            + after_scheme
+                .find(['/', '?', '#'])
+                .unwrap_or(after_scheme.len())
+    } else {
+        0
+    };
+    let bytes = lower.as_bytes();
+    let mut segments: Vec<(usize, &str)> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_alphanumeric() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+            i += 1;
+        }
+        segments.push((start, &lower[start..i]));
+    }
+    segments.iter().any(|&(start, seg)| {
+        let host_label = host_shaped && start < authority_end;
+        ["sid", "pass", "code", "pw", "jwt", "sig", "mfa", "cert"]
                 .iter()
                 .any(|w| seg.len() > w.len() && seg.ends_with(w))
                 // A head carrying a generative tail, a
@@ -581,10 +649,10 @@ pub fn glued_secret_key(k: &str) -> bool {
                 // `firefox`, `secretary`, `author`,
                 // `theme`/`dark`) carry no such tail
                 // and stand.
-                || synthetic_marker_key(seg)
-                || prefixed_credential_head(seg)
-                || head_tailed_key(seg)
-        })
+            || synthetic_marker_key(seg)
+            || prefixed_credential_head_inner(seg, !host_label)
+            || head_tailed_key_inner(seg, !host_label)
+    })
 }
 
 /// Pair compounds whose halves are benign alone
@@ -1054,6 +1122,14 @@ const SEGMENT_CREDENTIAL_WORDS: &[&str] = &[
 /// word (`LOGINÉ`) it folds uppercase, or the
 /// acronym split would cut it to `LOGI`/`Ne`.
 pub fn fold_key_accents(s: &str) -> String {
+    // ASCII fast path: splice characters and fold
+    // bases are all non-ASCII, so plain ASCII is
+    // its own folded form. The neighbour arrays
+    // below made every ASCII flood judgement
+    // allocate three vectors over the whole key.
+    if s.is_ascii() {
+        return s.to_string();
+    }
     let chars: Vec<char> = s.chars().collect();
     // Neighbour facts precomputed in two linear passes:
     // rescanning the remaining splice run for every
@@ -1196,8 +1272,18 @@ pub fn splice_flood_credential_key(k: &str) -> bool {
     if !flood {
         return false;
     }
-    let folded = fold_key_accents(k).to_ascii_lowercase();
-    let alpha: String = folded.chars().filter(|c| c.is_ascii_alphabetic()).collect();
+    // ASCII keys fold to themselves, so their
+    // letter stream is read directly; only a
+    // non-ASCII spelling needs the fold.
+    let alpha: String = if k.is_ascii() {
+        k.bytes()
+            .filter(|b| b.is_ascii_alphabetic())
+            .map(|b| b.to_ascii_lowercase() as char)
+            .collect()
+    } else {
+        let folded = fold_key_accents(k).to_ascii_lowercase();
+        folded.chars().filter(|c| c.is_ascii_alphabetic()).collect()
+    };
     let mut covered = vec![false; alpha.len()];
     for word in BENIGN_COMPOUND_WORDS {
         for (start, _) in alpha.match_indices(word) {
@@ -2029,7 +2115,13 @@ fn pattern_credential_key(k: &str, host_guard: bool) -> bool {
     // expensive judgement: memoise short keys per
     // thread, bounded, so a hostile stream of
     // distinct keys cannot grow it without limit.
-    if k.len() > 256 {
+    // Long keys memoise too, bounded by the entry
+    // cap below: the display pipeline judges the
+    // same flood key in every sink, and re-running
+    // the positional match per sink was the flood
+    // timing trap. 512 entries of at most 8 KiB
+    // bound the cache near 4 MiB per thread.
+    if k.len() > 8192 {
         return pattern_credential_key_uncached(k, host_guard);
     }
     thread_local! {
@@ -3643,6 +3735,35 @@ const SYNTHETIC_BENIGN_COVER: &[&str] = &[
 /// synthetic marker and a four-letter rest judge
 /// too.
 fn synthetic_marker_key(seg: &str) -> bool {
+    // Memoised for long segments: the same flood
+    // segment (and its leet variant) is judged by
+    // every sink in the display pipeline, and the
+    // per-offset scans per sink were the flood
+    // timing trap. Pure function, bounded
+    // entries, a long segment clears at 512.
+    if seg.len() <= 128 || seg.len() > 8192 {
+        return synthetic_marker_key_uncached(seg);
+    }
+    thread_local! {
+        static CACHE: std::cell::RefCell<
+            std::collections::HashMap<String, bool>,
+        > = std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    if let Some(verdict) = CACHE.with(|cache| cache.borrow().get(&seg.to_string()).copied()) {
+        return verdict;
+    }
+    let verdict = synthetic_marker_key_uncached(seg);
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 512 {
+            cache.clear();
+        }
+        cache.insert(seg.to_string(), verdict);
+    });
+    verdict
+}
+
+fn synthetic_marker_key_uncached(seg: &str) -> bool {
     if seg.len() < 6
         || !seg
             .bytes()
@@ -3655,21 +3776,37 @@ fn synthetic_marker_key(seg: &str) -> bool {
     // padded benign neighbour, not an unknown
     // head: the padding is synthetic, the word it
     // pads is exact benign cover.
-    if BENIGN_COMPOUND_WORDS.iter().any(|word| {
-        seg.match_indices(word).any(|(start, _)| {
-            let before = &seg[..start];
-            let after = &seg[start + word.len()..];
-            (before.is_empty()
-                || before.chars().all(|c| c == 'x')
-                || before == "xyz"
-                || before
-                    .as_bytes()
-                    .windows(2)
-                    .all(|pair| pair[1] == pair[0] + 1))
-                && after.chars().all(|c| c == 'x')
-        })
-    }) {
-        return false;
+    // Structural form: the padding behind the
+    // word is all `x`, so the word ends inside
+    // the trailing `x` run; checking only those
+    // ends keeps a flood segment from being
+    // rescanned once per benign word.
+    {
+        let trailing_x = seg.bytes().rev().take_while(|&b| b == b'x').count();
+        let benign_padded = BENIGN_COMPOUND_WORDS.iter().any(|word| {
+            if word.len() > seg.len() {
+                return false;
+            }
+            // Word end positions whose suffix is
+            // all `x`: from the first trailing `x`
+            // to the segment end.
+            let first_end = seg.len() - trailing_x;
+            (first_end..=seg.len()).any(|end| {
+                end >= word.len() && &seg[end - word.len()..end] == *word && {
+                    let before = &seg[..end - word.len()];
+                    before.is_empty()
+                        || before.bytes().all(|b| b == b'x')
+                        || before == "xyz"
+                        || before
+                            .as_bytes()
+                            .windows(2)
+                            .all(|pair| pair[1] == pair[0] + 1)
+                }
+            })
+        });
+        if benign_padded {
+            return false;
+        }
     }
     // Exact ordinary cover stands before the
     // shape rules (`temporary`, `abandon`).
@@ -3759,6 +3896,137 @@ fn synthetic_marker_key(seg: &str) -> bool {
         {
             return true;
         }
+    }
+    false
+}
+
+/// Repeat-pair marker spelled with symbol glyphs,
+/// one judgement across glyph categories and
+/// sinks: a pair of the same non-structural
+/// symbol (`!!flurpx`, `@@flurpx`, `$$flurpx`,
+/// `++flurpx`, `%%flurpx`, `**flurpx`,
+/// `~~flurpx`), or two symbols sharing a leet
+/// reading (`||flurpx`, `!|flurpx` as `ii`), at a
+/// key boundary (start, whitespace, or a
+/// structural separator, `app.!!flurpx`) with a
+/// head-and-tail rest of at least five
+/// alphanumeric characters behind it, is the
+/// same weak synthetic marker as the letter and
+/// digit pairs (`bbflurpx`, `11flurpx`). The
+/// leet-spelled pairs previously judged only
+/// where a leet variant was materialised
+/// (segment/separated/display assignment) and
+/// stood in glued/slash/spaced, while the
+/// non-leet pairs (`%%`, `**`, `~~`) stood
+/// everywhere: the verdict expired on the glyph.
+/// Chief call on the boundary, recorded here and
+/// in the PR: a repeat pair of structural
+/// separator glyphs with no leet reading
+/// (`##flurpx`, `--flurpx`, `__flurpx`,
+/// `//flurpx`, `::flurpx`, `==flurpx`,
+/// `&&flurpx`, `??flurpx`) is syntax (comment,
+/// flag, dunder, path, scope, comparison), not a
+/// synthetic marker, and stands in the key sinks
+/// exactly as a single structural separator
+/// does; the pair must also sit at a boundary,
+/// so a pair buried behind letters
+/// (`app!!flurpx`, `c++compiler` shape) and a
+/// short rest (`!!demo`, `!!abx`) stand.
+/// Fail-closed cost, flagged: a non-structural
+/// pair before an ordinary long word
+/// (`!!verbose`, `%%format`) judges like
+/// `bbverbose` already did.
+fn symbol_repeat_pair_marker(k: &str) -> bool {
+    // Byte prefilter: a symbol pair is two
+    // adjacent symbol characters, whose boundary
+    // bytes are both non-alphanumeric and
+    // non-whitespace. A letter/digit flood has
+    // no such byte pair and stands without the
+    // per-character judgement.
+    if !k.as_bytes().windows(2).any(|pair| {
+        pair.iter()
+            .all(|b| !b.is_ascii_alphanumeric() && !b.is_ascii_whitespace())
+    }) {
+        return false;
+    }
+    fn structural(c: char) -> bool {
+        matches!(
+            c,
+            '.' | '_'
+                | '-'
+                | '/'
+                | ':'
+                | '='
+                | ';'
+                | ','
+                | '&'
+                | '?'
+                | '#'
+                | '|'
+                | '\\'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '<'
+                | '>'
+                | '"'
+                | '\''
+                | '`'
+        )
+    }
+    fn symbol(c: char) -> bool {
+        !c.is_alphanumeric() && !c.is_whitespace() && !c.is_control() && !is_splice_char(c)
+    }
+    fn pair(first: char, second: char) -> bool {
+        (first == second && (!structural(first) || leet_readings(first).is_some()))
+            || match (leet_readings(first), leet_readings(second)) {
+                (Some(a), Some(b)) => a.iter().any(|r| b.contains(r)),
+                _ => false,
+            }
+    }
+    let mut chars = k.chars().peekable();
+    let mut prev: Option<char> = None;
+    while let Some(c) = chars.next() {
+        let boundary = prev.map_or(true, |p| p.is_whitespace() || structural(p));
+        if symbol(c)
+            && boundary
+            && chars
+                .peek()
+                .is_some_and(|&second| symbol(second) && pair(c, second))
+        {
+            // Consume the whole symbol run behind
+            // the pair (`!!@@flurpx`, `!!!flurpx`):
+            // the run is the marker, the rest
+            // behind it is the head and tail. A
+            // structural separator ends the run, so
+            // `!!/flurpx` keeps its boundary.
+            while chars.peek().is_some_and(|&next| {
+                symbol(next) && (!structural(next) || leet_readings(next).is_some())
+            }) {
+                chars.next();
+            }
+            let mut rest_len = 0usize;
+            let mut rest_has_letter = false;
+            let mut last = c;
+            while let Some(&next) = chars.peek() {
+                if !next.is_alphanumeric() {
+                    break;
+                }
+                rest_len += 1;
+                rest_has_letter |= next.is_alphabetic();
+                last = next;
+                chars.next();
+            }
+            if rest_len >= 5 && rest_has_letter {
+                return true;
+            }
+            prev = Some(last);
+            continue;
+        }
+        prev = Some(c);
     }
     false
 }
@@ -3859,30 +4127,76 @@ fn filler_prefix_shaped(
 }
 
 /// The shared generative tail judgement, one
-/// category across head positions and sinks: a
-/// short tail of one or two letters, any
-/// letters, behind a named head is the same
-/// tail unit as the `x` tail (`passwordw` /
-/// `loginww` / `wireguardw` as `passwordx`),
-/// and one tail letter plus alternating-filler
-/// padding, or filler padding directly behind
-/// the head, is that unit with padding behind
-/// it (`loginw` + `gh`x100 as `loginx` +
-/// `gh`x100), so the verdict cannot expire on
-/// the tail letter, the head position, or the
-/// filler spelling. A head of at least four
-/// letters carries the category bare; a
-/// three-letter head carries it only behind a
-/// synthetic filler prefix (`xyzsshw`,
-/// `efefsshw`), because bare it is an ordinary
-/// word shape (`aged`, `mace`, `pine`, `keyw`
-/// stand, exactly as a weak synthetic marker
-/// needs its four-letter head). A longer
-/// ordinary suffix (`secretary`, `tokenize`,
-/// `authentic`, `wireguardbanana`) is not this
-/// category and stands unless a qualifier /
-/// credential / pair tail or exact benign
-/// cover says otherwise at the caller.
+/// category across head positions, tail lengths,
+/// and sinks: an alphabetic tail of any length
+/// behind a named head is the same tail unit as
+/// the `x` tail (`passwordw` / `loginww` /
+/// `passwordabc` / `loginflurp` /
+/// `wireguardbanana` as `passwordx`), and a tail
+/// letter plus alternating-filler padding, or
+/// filler padding directly behind the head, is
+/// that unit with padding behind it (`loginw` +
+/// `gh`x100, `loginabc` between alternating
+/// filler), so the verdict cannot expire on the
+/// tail letter, the tail length, the head
+/// position, or the filler spelling. The
+/// separated sink already judged the long tail
+/// (a credential head glued to any other
+/// alphabetic word); segment/glued/slash capped
+/// it at two letters, which was the divergence.
+/// A head of at least four letters carries the
+/// category bare; a three-letter head carries it
+/// only behind a synthetic filler prefix
+/// (`xyzsshw`, `efefsshw`, `xyzotpabc`), because
+/// bare it is an ordinary word shape (`aged`,
+/// `mace`, `pine`, `keyw`, `otpww` stand in
+/// segment/glued/slash, exactly as a weak
+/// synthetic marker needs its four-letter head;
+/// the separated/display fail-closed verdict on
+/// the bare short form stands as flagged).
+/// Exact benign cover stands at the caller
+/// (`secretary`, `tokenize`, `passwordless`,
+/// `author`, `keyboard`), and an exact unit word
+/// keeps its surface semantics at the caller
+/// (`authentication` stands glued/slash/spaced
+/// as a lone noun while segment/separated judge
+/// it). Fail-closed cost, flagged: an ordinary
+/// word beginning with a named head and no exact
+/// cover (`authentic`, `saltwater`, `hashing`,
+/// `certified`, `basically`) judges in every
+/// sink, as separated already judged it.
+fn generative_tail(head: &str, tail: &str, prefix_filler: bool) -> bool {
+    generative_tail_inner(head, tail, prefix_filler, false)
+}
+
+/// `tail_alnum` is set only by callers that have
+/// already verified the whole segment is ASCII
+/// alphanumeric, so the tail scan below would
+/// re-verify every flood character per head
+/// occurrence for the same answer.
+fn generative_tail_inner(head: &str, tail: &str, prefix_filler: bool, tail_alnum: bool) -> bool {
+    if head.len() < 4 && !(prefix_filler && head.len() >= 3) {
+        return false;
+    }
+    // A letter-led alphanumeric tail of any
+    // length: the letters are the tail unit, a
+    // digit run behind them is numbering on that
+    // unit (`passwordabc2` as `passwordabc`),
+    // while a digit-led tail is the digit
+    // separator boundary (`token2fast` stands).
+    !tail.is_empty()
+        && tail.as_bytes()[0].is_ascii_lowercase()
+        && (tail_alnum || tail.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+/// The short/filler sub-shape of the generative
+/// tail: one or two letters, one tail letter
+/// plus alternating-filler padding, or filler
+/// padding directly behind the head. Kept for
+/// callers where an exact unit word keeps its
+/// surface semantics under a long ordinary
+/// suffix (`authentication`) while a short or
+/// filler tail still judges it as a compound.
 fn short_or_filler_tail(head: &str, tail: &str, prefix_filler: bool) -> bool {
     if head.len() < 4 && !(prefix_filler && head.len() >= 3) {
         return false;
@@ -3890,9 +4204,6 @@ fn short_or_filler_tail(head: &str, tail: &str, prefix_filler: bool) -> bool {
     if tail.len() <= 2 {
         return !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_lowercase());
     }
-    // One tail letter with filler padding behind
-    // it, or filler padding directly behind the
-    // head.
     (tail.as_bytes()[0].is_ascii_lowercase() && filler_tail_shape(&tail[1..]))
         || filler_tail_shape(tail)
 }
@@ -3905,14 +4216,161 @@ fn short_or_filler_tail(head: &str, tail: &str, prefix_filler: bool) -> bool {
 /// the single-segment judgement for sinks that
 /// judge a bare segment without pair/segment
 /// context (glued, slash), so they agree with
-/// the separated sink. Ordinary suffixes stand
+/// the separated sink. Exact benign cover stands
 /// (`secretary`, `author`, `keyboard`,
 /// `passwordless`, `tokenize`, `demo`,
-/// `macintosh`, `randomly`).
-fn head_tailed_key(seg: &str) -> bool {
-    if seg.len() < 3 || BENIGN_COMPOUND_WORDS.contains(&seg) {
+/// `macintosh`, `randomly`), and an exact unit
+/// word keeps its surface semantics under a long
+/// ordinary suffix (`authentication`,
+/// `certificate`, `signature` stand glued/slash
+/// as lone nouns, as segment/separated already
+/// judge them bare), while any other alphabetic
+/// tail of any length behind the head judges
+/// (`passwordabc`, `loginflurp`,
+/// `wireguardbanana`) exactly as separated
+/// judged it.
+/// Exact benign cover carrying only repeated-run
+/// filler padding (`secretary` + `x`x200,
+/// `x`x40 + `randomly` + `x`x40): the padded
+/// benign neighbour every sink stands, compressed
+/// exactly as it stands short. A short run is a
+/// generative tail, not padding (`secretaryxx`
+/// judges, as separated already judged it), and
+/// content beside the benign word
+/// (`secretarydata`, `monkeystuff`) is not
+/// padding either.
+fn benign_filler_padded(seg: &str) -> bool {
+    // Memoised for long segments: the same flood
+    // segment (and its leet variant) is judged by
+    // every sink in the display pipeline, and the
+    // per-offset scans per sink were the flood
+    // timing trap. Pure function, bounded
+    // entries, a long segment clears at 512.
+    if seg.len() <= 128 || seg.len() > 8192 {
+        return benign_filler_padded_uncached(seg);
+    }
+    thread_local! {
+        static CACHE: std::cell::RefCell<
+            std::collections::HashMap<String, bool>,
+        > = std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    if let Some(verdict) = CACHE.with(|cache| cache.borrow().get(&seg.to_string()).copied()) {
+        return verdict;
+    }
+    let verdict = benign_filler_padded_uncached(seg);
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 512 {
+            cache.clear();
+        }
+        cache.insert(seg.to_string(), verdict);
+    });
+    verdict
+}
+
+fn benign_filler_padded_uncached(seg: &str) -> bool {
+    // Structural form of the same judgement: the
+    // padding before the word is empty or a single
+    // repeated byte of length at least eight, so
+    // the word starts at 0 or inside the leading
+    // byte run (the run can merge with the word's
+    // first byte, `s`x8 + `secretary`), and the
+    // padding behind it is empty or a repeated
+    // byte inside the trailing run. Checking only
+    // those starts keeps a flood segment linear
+    // with a small constant instead of rescanning
+    // it once per benign word.
+    // The word is ASCII and the padding is a
+    // single repeated byte, so a non-ASCII
+    // segment cannot carry this shape.
+    if !seg.is_ascii() {
         return false;
     }
+    let bytes = seg.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let prefix_run = bytes.iter().take_while(|&&b| b == bytes[0]).count();
+    let suffix_run = bytes
+        .iter()
+        .rev()
+        .take_while(|&&b| b == bytes[bytes.len() - 1])
+        .count();
+    BENIGN_COMPOUND_WORDS.iter().any(|word| {
+        if word.len() > seg.len() {
+            return false;
+        }
+        let max_start = seg.len() - word.len();
+        // Candidate starts: 0, plus every start in
+        // the leading run at or past eight whose
+        // prefix is the run itself.
+        let starts = std::iter::once(0).chain(if prefix_run >= 8 {
+            8..=prefix_run.min(max_start)
+        } else {
+            1..=0
+        });
+        starts.filter(|&start| start <= max_start).any(|start| {
+            if &seg[start..start + word.len()] != *word {
+                return false;
+            }
+            let after_len = seg.len() - (start + word.len());
+            let after_ok = after_len == 0 || (after_len >= 8 && after_len <= suffix_run);
+            (start > 0 || after_len > 0) && after_ok
+        })
+    })
+}
+
+fn head_tailed_key(seg: &str) -> bool {
+    head_tailed_key_inner(seg, true)
+}
+
+/// `allow_long_tail` is false only for a dotted
+/// host label in the glued sink
+/// (`passwordExample.com/guide`): the host guard
+/// stands there exactly as it stood before the
+/// long tail judged, while a qualifier /
+/// credential / short / `x` tail in the label
+/// (`magicdata.example.com`, `passwordx` label)
+/// keeps judging as it always did.
+fn head_tailed_key_inner(seg: &str, allow_long_tail: bool) -> bool {
+    // Memoised for long segments: the same flood
+    // segment (and its leet variant) is judged by
+    // every sink in the display pipeline, and the
+    // per-offset scans per sink were the flood
+    // timing trap. Pure function, bounded
+    // entries, a long segment clears at 512.
+    if seg.len() <= 128 || seg.len() > 8192 {
+        return head_tailed_key_inner_uncached(seg, allow_long_tail);
+    }
+    thread_local! {
+        static CACHE: std::cell::RefCell<
+            std::collections::HashMap<(String, bool), bool>,
+        > = std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    if let Some(verdict) = CACHE.with(|cache| {
+        cache
+            .borrow()
+            .get(&(seg.to_string(), allow_long_tail))
+            .copied()
+    }) {
+        return verdict;
+    }
+    let verdict = head_tailed_key_inner_uncached(seg, allow_long_tail);
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 512 {
+            cache.clear();
+        }
+        cache.insert((seg.to_string(), allow_long_tail), verdict);
+    });
+    verdict
+}
+
+fn head_tailed_key_inner_uncached(seg: &str, allow_long_tail: bool) -> bool {
+    if seg.len() < 3 || BENIGN_COMPOUND_WORDS.contains(&seg) || benign_filler_padded(seg) {
+        return false;
+    }
+    let exact_unit = SEGMENT_CREDENTIAL_WORDS.contains(&seg) || FOUNDATION_HEADS.contains(&seg);
     // A qualifier/credential tail word must end
     // the segment or carry only a generative
     // `x` run behind it (`magicdatax`,
@@ -3937,6 +4395,7 @@ fn head_tailed_key(seg: &str) -> bool {
                 !tail.is_empty()
                     && (tail.starts_with('x')
                         || short_or_filler_tail(head, tail, false)
+                        || (allow_long_tail && !exact_unit && generative_tail(head, tail, false))
                         || VALUE_QUALIFIER_WORDS.iter().any(|w| tail_word(tail, w))
                         || SEGMENT_CREDENTIAL_WORDS.iter().any(|w| tail_word(tail, w))
                         || PAIR_COMPOUNDS
@@ -3953,9 +4412,12 @@ fn head_tailed_key(seg: &str) -> bool {
 /// (`xyzunknownx`, `abcunknownx`): the
 /// plain-spelling twin of the pattern judgement's
 /// foundation rule, for sinks that judge a
-/// single segment. Ordinary suffixes
-/// (`randomly`, `vaulted`, `macintosh`, `salty`)
-/// do not fire. A long segment judges by a scan
+/// single segment. Exact benign cover stands
+/// (`randomly`, `vaulted`, `macintosh`, `salty`);
+/// any other alphabetic tail of any length
+/// behind the head judges (`digestabc`,
+/// `saltwater`, `wireguardbanana`), as separated
+/// already judged it. A long segment judges by a scan
 /// over the whole segment (run-compressed form
 /// first, `wireguard` + `x`x200 as
 /// `wireguardxx`), so padding cannot expire the
@@ -3968,6 +4430,35 @@ fn head_tailed_key(seg: &str) -> bool {
 /// scan stays linear in the segment length
 /// however long it is.
 fn foundation_head_tailed(seg: &str) -> bool {
+    // Memoised for long segments: the same flood
+    // segment (and its leet variant) is judged by
+    // every sink in the display pipeline, and the
+    // per-offset scans per sink were the flood
+    // timing trap. Pure function, bounded
+    // entries, a long segment clears at 512.
+    if seg.len() <= 128 || seg.len() > 8192 {
+        return foundation_head_tailed_uncached(seg);
+    }
+    thread_local! {
+        static CACHE: std::cell::RefCell<
+            std::collections::HashMap<String, bool>,
+        > = std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    if let Some(verdict) = CACHE.with(|cache| cache.borrow().get(&seg.to_string()).copied()) {
+        return verdict;
+    }
+    let verdict = foundation_head_tailed_uncached(seg);
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 512 {
+            cache.clear();
+        }
+        cache.insert(seg.to_string(), verdict);
+    });
+    verdict
+}
+
+fn foundation_head_tailed_uncached(seg: &str) -> bool {
     if seg.len() < 3 {
         return false;
     }
@@ -3989,7 +4480,7 @@ fn foundation_head_tailed(seg: &str) -> bool {
     // word the cover names, while the same head
     // with any other short tail (`saltw`,
     // `digestw`) judges like its `x` twin.
-    if BENIGN_COMPOUND_WORDS.contains(&seg) {
+    if BENIGN_COMPOUND_WORDS.contains(&seg) || benign_filler_padded(seg) {
         return false;
     }
     if !seg.bytes().all(|b| b.is_ascii_alphanumeric()) {
@@ -4017,7 +4508,7 @@ fn foundation_head_tailed(seg: &str) -> bool {
                 let tail = &seg[start + head.len()..];
                 !tail.is_empty()
                     && (tail.starts_with('x')
-                        || short_or_filler_tail(head, tail, prefix_filler)
+                        || generative_tail_inner(head, tail, prefix_filler, true)
                         || VALUE_QUALIFIER_WORDS.iter().any(|w| tail.starts_with(w))
                         || SEGMENT_CREDENTIAL_WORDS.iter().any(|w| tail.starts_with(w)))
             })
@@ -4086,7 +4577,7 @@ fn foundation_head_tailed(seg: &str) -> bool {
                 let tail = &seg[start + head.len()..];
                 !tail.is_empty()
                     && (tail.starts_with('x')
-                        || short_or_filler_tail(head, tail, prefix_filler)
+                        || generative_tail_inner(head, tail, prefix_filler, true)
                         || VALUE_QUALIFIER_WORDS.iter().any(|w| tail.starts_with(w))
                         || SEGMENT_CREDENTIAL_WORDS.iter().any(|w| tail.starts_with(w)))
             })
@@ -4112,6 +4603,51 @@ fn foundation_head_tailed(seg: &str) -> bool {
 /// middle head `loginx` with filler behind the
 /// tail in a long segment).
 fn prefixed_credential_head(seg: &str) -> bool {
+    prefixed_credential_head_inner(seg, true)
+}
+
+/// `allow_long_tail` is false only for a dotted
+/// host label in the glued sink, exactly as in
+/// `head_tailed_key_inner`: a long ordinary tail
+/// behind a prefixed head in the label
+/// (`xyzpasswordabc.example.com`) keeps the host
+/// guard, a short/filler/qualifier/`x` tail
+/// keeps judging as it always did.
+fn prefixed_credential_head_inner(seg: &str, allow_long_tail: bool) -> bool {
+    // Memoised for long segments: the same flood
+    // segment (and its leet variant) is judged by
+    // every sink in the display pipeline, and the
+    // per-offset scans per sink were the flood
+    // timing trap. Pure function, bounded
+    // entries, a long segment clears at 512.
+    if seg.len() <= 128 || seg.len() > 8192 {
+        return prefixed_credential_head_inner_uncached(seg, allow_long_tail);
+    }
+    thread_local! {
+        static CACHE: std::cell::RefCell<
+            std::collections::HashMap<(String, bool), bool>,
+        > = std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    if let Some(verdict) = CACHE.with(|cache| {
+        cache
+            .borrow()
+            .get(&(seg.to_string(), allow_long_tail))
+            .copied()
+    }) {
+        return verdict;
+    }
+    let verdict = prefixed_credential_head_inner_uncached(seg, allow_long_tail);
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 512 {
+            cache.clear();
+        }
+        cache.insert((seg.to_string(), allow_long_tail), verdict);
+    });
+    verdict
+}
+
+fn prefixed_credential_head_inner_uncached(seg: &str, allow_long_tail: bool) -> bool {
     if seg.len() < 3 {
         return false;
     }
@@ -4253,19 +4789,29 @@ fn prefixed_credential_head(seg: &str) -> bool {
                 // letters.
                 &[]
             };
-        let prefix_filler = filler_prefix_shaped(
-            seg,
-            start,
-            initial_run,
-            *first_violation.get_or_init(|| first_period_two_violation(seg)),
-        );
+        // The filler-prefix verdict is computed
+        // only once a head actually matches at
+        // this offset: most flood offsets match
+        // no head, and judging their prefix was
+        // per-offset work for no verdict.
+        let prefix_filler = std::cell::OnceCell::new();
+        let prefix_filler = || {
+            *prefix_filler.get_or_init(|| {
+                filler_prefix_shaped(
+                    seg,
+                    start,
+                    initial_run,
+                    *first_violation.get_or_init(|| first_period_two_violation(seg)),
+                )
+            })
+        };
         for &(head, kind) in heads {
-            if kind == 1 && head.len() <= 3 && !prefix_filler {
-                continue;
-            }
             let Some(tail) = rest.strip_prefix(head) else {
                 continue;
             };
+            if kind == 1 && head.len() <= 3 && !prefix_filler() {
+                continue;
+            }
             if tail.is_empty() {
                 if kind == 2 {
                     continue;
@@ -4287,8 +4833,11 @@ fn prefixed_credential_head(seg: &str) -> bool {
             // qualifier / credential tail only
             // (`xyzmacx`, `xyzvaultdata`): an ordinary
             // suffix (`xyzrandomly`, `xyzvaulted`,
-            // `xyzmacintosh`) stands. Full heads keep
-            // the short generative tail, and a
+            // `xyzmacintosh`) stands by exact benign
+            // cover. Full and foundation heads keep
+            // the generative tail at any length
+            // (`xyzpasswordabc`, middle `loginabc`
+            // between alternating filler), and a
             // three-letter full/foundation head takes
             // the one-letter `x` tail (`xyzapix`,
             // `xyzmacx`) without eating ordinary
@@ -4301,8 +4850,11 @@ fn prefixed_credential_head(seg: &str) -> bool {
             // behind the `x`): the `x` is the tail
             // unit, the filler behind it is padding,
             // not a different word.
-            if short_or_filler_tail(head, tail, prefix_filler)
-                || VALUE_QUALIFIER_WORDS.iter().any(|t| tail.starts_with(t))
+            if (if allow_long_tail {
+                generative_tail_inner(head, tail, prefix_filler(), true)
+            } else {
+                short_or_filler_tail(head, tail, prefix_filler())
+            }) || VALUE_QUALIFIER_WORDS.iter().any(|t| tail.starts_with(t))
                 || PAIR_COMPOUNDS
                     .iter()
                     .any(|(h, t)| *h == head && tail.starts_with(t))
@@ -4346,7 +4898,11 @@ pub fn segment_credential_key(k: &str) -> bool {
     // hostile stream of distinct keys cannot grow
     // it without limit (same shape as the pattern
     // judgement cache).
-    if k.len() > 512 {
+    // Long keys memoise too (see the pattern
+    // judgement): a flood key is judged by every
+    // sink in the display pipeline, and the table
+    // scans per sink were the flood timing trap.
+    if k.len() > 8192 {
         return segment_credential_key_uncached(k);
     }
     thread_local! {
@@ -4359,7 +4915,9 @@ pub fn segment_credential_key(k: &str) -> bool {
     let verdict = segment_credential_key_uncached(k);
     CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if cache.len() >= 4096 {
+        // A long key clears at 512 entries so the
+        // cache cannot hold 4096 flood keys.
+        if cache.len() >= if k.len() > 512 { 512 } else { 4096 } {
             cache.clear();
         }
         cache.insert(k.to_string(), verdict);
@@ -4368,7 +4926,8 @@ pub fn segment_credential_key(k: &str) -> bool {
 }
 
 fn segment_credential_key_uncached(k: &str) -> bool {
-    segment_credential_key_inner(k)
+    symbol_repeat_pair_marker(k)
+        || segment_credential_key_inner(k)
         || pattern_credential_key(k, false)
         || leet_variants(k)
             .iter()
@@ -4415,6 +4974,13 @@ fn segment_credential_key_inner(k: &str) -> bool {
         "sid",
         "jwt",
         "mfa",
+        // `pw` ends a segment as a credential
+        // suffix exactly as the glued sink already
+        // judged it (`otpw`, `abpw`): without it
+        // the segment sink alone waved through
+        // what separated/glued/slash/display
+        // redacted. No ordinary word ends in `pw`.
+        "pw",
         "key",
         "passkey",
         "webauthn",
@@ -4545,8 +5111,8 @@ fn segment_credential_key_inner(k: &str) -> bool {
         {
             return true;
         }
-        bases(seg).iter().any(|base| {
-            SEGMENT_CREDENTIAL_WORDS.contains(&base.as_str())
+        let base_cred = |base: &str| {
+            SEGMENT_CREDENTIAL_WORDS.contains(&base)
                 || SUFFIXES
                     .iter()
                     .any(|w| base.len() > w.len() && base.ends_with(w))
@@ -4570,7 +5136,33 @@ fn segment_credential_key_inner(k: &str) -> bool {
                     base.strip_prefix(word)
                         .is_some_and(|rest| quals.contains(&rest))
                 })
-        })
+        };
+        if seg.len() > 64 {
+            // Mega-segment bases are prefixes of
+            // the segment (digit/plural trims), so
+            // judge the slices directly instead of
+            // cloning each flood-length variant;
+            // equal-length prefixes are identical,
+            // so dedupe is by length.
+            let mut seen_lens: Vec<usize> = Vec::new();
+            [
+                seg,
+                seg.trim_end_matches(|c: char| c.is_ascii_digit()),
+                seg.trim_end_matches('s'),
+                seg.trim_end_matches(|c: char| c.is_ascii_digit())
+                    .trim_end_matches('s'),
+            ]
+            .into_iter()
+            .filter(|variant| {
+                !variant.is_empty() && !seen_lens.contains(&variant.len()) && {
+                    seen_lens.push(variant.len());
+                    true
+                }
+            })
+            .any(base_cred)
+        } else {
+            bases(seg).iter().any(|base| base_cred(base))
+        }
     };
     if segments.iter().any(|seg| {
         segment_cred(seg)
@@ -4585,7 +5177,7 @@ fn segment_credential_key_inner(k: &str) -> bool {
             // (`monkey` + `x`x200 as `monkeyxx`,
             // `linux` + `x`x200) stand compressed
             // exactly as they stand short.
-            || (seg.len() > 64 && {
+            || (seg.len() > 64 && !benign_filler_padded(seg) && {
                 let compressed = compress_char_runs(seg, 2);
                 compressed.len() < seg.len()
                     && (segment_cred(&compressed) || head_tailed_key(&compressed))
@@ -4713,7 +5305,11 @@ pub fn separated_credential_key(k: &str) -> bool {
     // Memoised like the segment judgement: the
     // same key is judged by every sink, and a
     // template preview judges thousands of lines.
-    if k.len() > 512 {
+    // Long keys memoise too (see the pattern
+    // judgement): a flood key is judged by every
+    // sink in the display pipeline, and the table
+    // scans per sink were the flood timing trap.
+    if k.len() > 8192 {
         return separated_credential_key_uncached(k);
     }
     thread_local! {
@@ -4726,7 +5322,9 @@ pub fn separated_credential_key(k: &str) -> bool {
     let verdict = separated_credential_key_uncached(k);
     CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if cache.len() >= 4096 {
+        // A long key clears at 512 entries so the
+        // cache cannot hold 4096 flood keys.
+        if cache.len() >= if k.len() > 512 { 512 } else { 4096 } {
             cache.clear();
         }
         cache.insert(k.to_string(), verdict);
@@ -4735,7 +5333,8 @@ pub fn separated_credential_key(k: &str) -> bool {
 }
 
 fn separated_credential_key_uncached(k: &str) -> bool {
-    separated_credential_key_inner(k)
+    symbol_repeat_pair_marker(k)
+        || separated_credential_key_inner(k)
         || pattern_credential_key(k, true)
         || leet_variants(k)
             .iter()
@@ -5263,11 +5862,12 @@ fn separated_credential_key_inner(k: &str) -> bool {
             // length judges, one letter included
             // (`magicx`, `loginx`, `app.magicx`), or the
             // judgement expires at an arbitrary length.
-            // A foundation-only head takes a
-            // generative `x` tail only here
-            // (`macx`, `cipherx`): ordinary suffixes
-            // (`randomly`, `vaulted`, `macintosh`,
-            // `salty`, `peppery`) stand.
+            // A foundation-only head takes the
+            // generative tail here (`macx`,
+            // `cipherx`, `digestabc`, `saltwater`):
+            // exact benign cover (`randomly`,
+            // `vaulted`, `macintosh`, `salty`,
+            // `peppery`) stands above.
             if !whole_is_unit
                 && !right.is_empty()
                 && !(left.ends_with("de") && right == "mo")
@@ -5275,7 +5875,7 @@ fn separated_credential_key_inner(k: &str) -> bool {
                 && !segment_credential_key(&right)
                 && (!foundation_only
                     || right.starts_with('x')
-                    || short_or_filler_tail(&left, &right, false))
+                    || generative_tail(&left, &right, false))
             {
                 return 2;
             }
@@ -5727,6 +6327,29 @@ pub fn slash_secret_key(k: &str) -> bool {
     if filler_only(k) {
         return false;
     }
+    // Memoised like the glued judgement.
+    if k.len() > 8192 {
+        return slash_secret_key_uncached(k);
+    }
+    thread_local! {
+        static CACHE: std::cell::RefCell<std::collections::HashMap<String, bool>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    if let Some(verdict) = CACHE.with(|cache| cache.borrow().get(k).copied()) {
+        return verdict;
+    }
+    let verdict = slash_secret_key_uncached(k);
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= if k.len() > 512 { 512 } else { 4096 } {
+            cache.clear();
+        }
+        cache.insert(k.to_string(), verdict);
+    });
+    verdict
+}
+
+fn slash_secret_key_uncached(k: &str) -> bool {
     if glued_secret_key(k) {
         return true;
     }
@@ -6034,6 +6657,66 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
 /// pipeline is the only production caller, and every other
 /// sink goes through [`redact_exec_capped`] above.
 pub(crate) fn redact_exec_capped_guarded(exec: &str, cap: usize) -> String {
+    // Memoised: the display pipeline scans the
+    // same window through this stage repeatedly
+    // (whole text, probe, verify, hint fragment),
+    // and re-judging a flood token per stage was
+    // the flood timing trap. The judgement is a
+    // pure function of (exec, cap); entries are
+    // bounded and a long input clears the cache
+    // at 128 entries so it cannot hold a window
+    // per hostile field.
+    if exec.len() > 8192 {
+        return redact_exec_capped_guarded_uncached(exec, cap);
+    }
+    thread_local! {
+        static CACHE: std::cell::RefCell<
+            std::collections::HashMap<String, Vec<(usize, String)>>,
+        > = std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    // A cached verdict whose scan window covered
+    // the whole input and whose output was not
+    // truncated by its cap is the verdict for
+    // every larger cap that also covers both:
+    // the pipeline calls this stage with a
+    // display cap and a probe cap on the same
+    // window, and re-judging per cap was the
+    // flood timing trap.
+    let exec_chars = exec.chars().count();
+    if let Some(hit) = CACHE.with(|cache| {
+        cache.borrow().get(exec).and_then(|entries| {
+            entries
+                .iter()
+                .find(|(entry_cap, verdict)| {
+                    if *entry_cap == cap {
+                        return true;
+                    }
+                    let verdict_chars = verdict.chars().count();
+                    verdict_chars < *entry_cap
+                        && entry_cap.saturating_add(8192) >= exec_chars
+                        && cap >= verdict_chars
+                        && cap.saturating_add(8192) >= exec_chars
+                })
+                .map(|(_, verdict)| verdict.clone())
+        })
+    }) {
+        return hit;
+    }
+    let verdict = redact_exec_capped_guarded_uncached(exec, cap);
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= if exec.len() > 512 { 128 } else { 1024 } {
+            cache.clear();
+        }
+        let entries = cache.entry(exec.to_string()).or_default();
+        if entries.len() < 4 {
+            entries.push((cap, verdict.clone()));
+        }
+    });
+    verdict
+}
+
+fn redact_exec_capped_guarded_uncached(exec: &str, cap: usize) -> String {
     // Filler alone (`s`x5000 in an audit field) is
     // its own redaction: no head, no value, nothing
     // for any sink to judge. Running it through the
@@ -14183,17 +14866,36 @@ mod remy_1910_unitfiles_tests {
         }
         // Recorded short-head boundary: a bare
         // three-letter head with a non-`x` letter
-        // tail is an ordinary word shape (`aged`,
-        // `mace`, `pine`) and stands in the
-        // segment/glued/slash sinks; behind a
-        // synthetic filler prefix the same head
+        // tail of any length is an ordinary word
+        // shape (`aged`, `mace`, `pine`) and stands
+        // in the segment/glued/slash sinks; behind
+        // a synthetic filler prefix the same head
         // judges above (`xyzsshw`, `xyzkeyw`), and
-        // the separated sink's fail-closed verdict
-        // on the bare form stands as flagged.
-        for key in ["sshw", "agew", "macw", "tlsw", "keyw", "pinw", "apiw"] {
+        // the separated/display fail-closed verdict
+        // on the bare form stands as flagged. The
+        // acronym heads are the same boundary, not
+        // an exception (`otpww`, `otpabc`, `jwtw`,
+        // `mfaw`, `sidw`, `pskw`, `pwdw`, `sigw`
+        // stand segment/glued/slash exactly like
+        // `keyw`/`pinw`/`apiw`).
+        for key in [
+            "sshw", "agew", "macw", "tlsw", "keyw", "pinw", "apiw", "otpww", "otpabc", "jwtw",
+            "mfaw", "sidw", "pskw", "pwdw", "sigw", "keyabc",
+        ] {
             assert!(!segment_credential_key(key), "segment short {key:?}");
             assert!(!glued_secret_key(key), "glued short {key:?}");
             assert!(!slash_secret_key(key), "slash short {key:?}");
+        }
+        // `otpw` is not that boundary: the segment
+        // ends in the `pw` credential suffix the
+        // glued sink already judged, so every sink
+        // judges it (segment included), like
+        // `abpw`.
+        for key in ["otpw", "abpw"] {
+            assert!(segment_credential_key(key), "segment {key:?}");
+            assert!(separated_credential_key(key), "separated {key:?}");
+            assert!(glued_secret_key(key), "glued {key:?}");
+            assert!(slash_secret_key(key), "slash {key:?}");
         }
         // Benign middle words stand between
         // alternating filler, as before.
@@ -14315,6 +15017,186 @@ mod remy_1910_unitfiles_tests {
             assert!(!separated_credential_key(key), "separated protect {key:?}");
             assert!(!glued_secret_key(key), "glued protect {key:?}");
             assert!(!slash_secret_key(key), "slash protect {key:?}");
+        }
+
+        // Long alphabetic tail behind a named head
+        // judges in every sink at every length, not
+        // only separated/display: the tail category
+        // does not expire at three letters
+        // (`passwordabc` as `passwordw`), between
+        // alternating filler either side, or behind
+        // a foundation head (`wireguardabc`,
+        // `digestabc`). Exact benign cover and
+        // exact unit words keep standing where they
+        // stood (`secretary`, `tokenize`,
+        // `passwordless` in every sink;
+        // `authentication` glued/slash as a lone
+        // noun). Ordinary head-initial words with
+        // no exact cover (`authentic`, `saltwater`,
+        // `hashing`) judge in every sink, as
+        // separated already judged them: flagged
+        // fail-closed cost.
+        for key in [
+            "passwordabc",
+            "passwordqwe",
+            "passwordflurp",
+            "loginabc",
+            "tokenabc",
+            "secretabc",
+            "authabc",
+            "wireguardabc",
+            "digestabc",
+            "cipherabc",
+            "certabc",
+            "codeabc",
+            "seedabc",
+            "authentic",
+            "saltwater",
+            "hashing",
+            "passwordabc2",
+        ] {
+            assert!(segment_credential_key(key), "segment long tail {key:?}");
+            assert!(separated_credential_key(key), "separated long tail {key:?}");
+            assert!(glued_secret_key(key), "glued long tail {key:?}");
+            assert!(slash_secret_key(key), "slash long tail {key:?}");
+            for exec in [
+                format!("/bin/app {key}:hunter2secret"),
+                format!("/bin/app {key}=hunter2secret"),
+                format!("/bin/app {key}/hunter2secret"),
+                format!("/bin/app {key} hunter2secret"),
+            ] {
+                let out = redact_exec(&exec);
+                assert!(!out.contains("hunter2secret"), "{exec:?} -> {out}");
+                let capped = redact_exec_capped(&exec, 512);
+                assert!(
+                    !capped.contains("hunter2secret"),
+                    "capped {exec:?} -> {capped}"
+                );
+            }
+        }
+        for key in [
+            format!("{}loginabc{}", "ef".repeat(100), "gh".repeat(100)),
+            format!("{}loginabc{}", "ef".repeat(10), "gh".repeat(10)),
+            format!("{}passwordflurp{}", "mn".repeat(100), "cd".repeat(100)),
+        ] {
+            assert!(segment_credential_key(&key), "segment middle long tail");
+            assert!(separated_credential_key(&key), "separated middle long tail");
+            assert!(glued_secret_key(&key), "glued middle long tail");
+            assert!(slash_secret_key(&key), "slash middle long tail");
+            for exec in [
+                format!("/bin/app {key}:hunter2secret"),
+                format!("/bin/app {key}/hunter2secret"),
+                format!("/bin/app {key} hunter2secret"),
+            ] {
+                let out = redact_exec(&exec);
+                assert!(!out.contains("hunter2secret"), "middle long tail leaked");
+            }
+        }
+        // Exact unit word keeps its surface
+        // semantics glued/slash/spaced (lone noun),
+        // while segment/separated judge it bare.
+        assert!(segment_credential_key("authentication"));
+        assert!(separated_credential_key("authentication"));
+        assert!(!glued_secret_key("authentication"));
+        assert!(!slash_secret_key("authentication"));
+        let out = redact_exec("/bin/app authentication required");
+        assert!(out.contains("required"), "lone noun spaced -> {out}");
+        // Benign middle word between alternating
+        // filler, disclosed conflict retained:
+        // stands segment/glued/slash, judges
+        // separated and redacts in guarded display
+        // assignment/spaced forms (fail-closed
+        // over-redaction, pinned as intended).
+        let benign_middle = format!("{}monkey{}", "ef".repeat(100), "gh".repeat(100));
+        assert!(!segment_credential_key(&benign_middle));
+        assert!(!glued_secret_key(&benign_middle));
+        assert!(!slash_secret_key(&benign_middle));
+        assert!(separated_credential_key(&benign_middle));
+        for exec in [
+            format!("/bin/app {benign_middle}=hunter2secret"),
+            format!("/bin/app {benign_middle} hunter2secret"),
+        ] {
+            let out = redact_exec(&exec);
+            assert!(
+                !out.contains("hunter2secret"),
+                "benign middle display -> {out}"
+            );
+        }
+
+        // Symbol repeat-pair marker, one judgement
+        // across glyph categories and sinks: a
+        // non-structural pair (leet-spelled or not)
+        // or a shared-leet-reading pair before a
+        // head-and-tail rest judges segment,
+        // separated, glued, slash, and every display
+        // form, spaced included, exactly like the
+        // letter/digit pairs (`bbflurpx`,
+        // `11flurpx`). Recorded chief-call boundary:
+        // a structural-separator pair with no leet
+        // reading (`##`, `--`, `__`, `//`, `::`,
+        // `==`, `&&`, `??`) is syntax and stands in
+        // the key sinks and the spaced/slash display
+        // forms; a pair behind letters
+        // (`app!!flurpx`) and a short rest
+        // (`!!demo`) stand everywhere.
+        for key in [
+            "!!flurpx",
+            "@@flurpx",
+            "$$flurpx",
+            "++flurpx",
+            "%%flurpx",
+            "**flurpx",
+            "~~flurpx",
+            "^^flurpx",
+            "||flurpx",
+            "!|flurpx",
+            "!!!flurpx",
+            "!!@@flurpx",
+            "app.!!flurpx",
+        ] {
+            assert!(segment_credential_key(key), "segment symbol pair {key:?}");
+            assert!(
+                separated_credential_key(key),
+                "separated symbol pair {key:?}"
+            );
+            assert!(glued_secret_key(key), "glued symbol pair {key:?}");
+            assert!(slash_secret_key(key), "slash symbol pair {key:?}");
+            for exec in [
+                format!("/bin/app {key}:hunter2secret"),
+                format!("/bin/app {key}=hunter2secret"),
+                format!("/bin/app {key}/hunter2secret"),
+                format!("/bin/app {key} hunter2secret"),
+            ] {
+                let out = redact_exec(&exec);
+                assert!(!out.contains("hunter2secret"), "{exec:?} -> {out}");
+            }
+        }
+        for key in [
+            "##flurpx",
+            "--flurpx",
+            "__flurpx",
+            "//flurpx",
+            "::flurpx",
+            "==flurpx",
+            "&&flurpx",
+            "??flurpx",
+            "app!!flurpx",
+            "!!demo",
+            "!!abx",
+        ] {
+            assert!(
+                !segment_credential_key(key),
+                "segment structural pair {key:?}"
+            );
+            assert!(!glued_secret_key(key), "glued structural pair {key:?}");
+            assert!(!slash_secret_key(key), "slash structural pair {key:?}");
+            for exec in [
+                format!("/bin/app {key}/hunter2secret"),
+                format!("/bin/app {key} hunter2secret"),
+            ] {
+                let out = redact_exec(&exec);
+                assert!(out.contains("hunter2secret"), "{exec:?} -> {out}");
+            }
         }
 
         // Merge-union display pins: a query `@`

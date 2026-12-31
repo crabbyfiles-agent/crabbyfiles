@@ -1341,6 +1341,36 @@ impl ProbeReasons {
 /// through the whole-text scan), and standalone probing of
 /// credential-hint tokens a shield may have covered.
 fn probe_reasons(text: &str) -> ProbeReasons {
+    // Memoised: verify re-probes the same
+    // candidate every repair round, and the
+    // display pipeline probes the window it just
+    // redacted; re-judging a flood token per
+    // probe was the flood timing trap. Pure
+    // function of the text, bounded entries, a
+    // long text clears at 128 entries.
+    if text.len() > 8192 {
+        return probe_reasons_uncached(text);
+    }
+    thread_local! {
+        static CACHE: std::cell::RefCell<
+            std::collections::HashMap<String, ProbeReasons>,
+        > = std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    if let Some(hit) = CACHE.with(|cache| cache.borrow().get(text).copied()) {
+        return hit;
+    }
+    let verdict = probe_reasons_uncached(text);
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= if text.len() > 512 { 128 } else { 1024 } {
+            cache.clear();
+        }
+        cache.insert(text.to_string(), verdict);
+    });
+    verdict
+}
+
+fn probe_reasons_uncached(text: &str) -> ProbeReasons {
     let cleaned = sanitize_wide(text, usize::MAX);
     let mut reasons = ProbeReasons {
         residue: marker_residue(&cleaned),
