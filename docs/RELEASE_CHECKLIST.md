@@ -541,6 +541,25 @@ and does not imply that every planned asset shipped.
       nearby-share dialog were not exercised in this run,
       and hands-on smoke in a real desktop session is still
       owed, so this box stays unchecked.)
+      (2026-12-31 dark-mode + nearby-dialog partial, main
+      `e81b23239`: offline release `crabbyfiles` (cargo-fresh
+      against this main; last code change `5cba6a9c0`) under
+      Xvfb 1280x800, fresh HOME, wizard suppressed, index
+      disabled, one-file fixture, screenshot mean luminance
+      plus frame hashes, run twice: 9/9 checks passed both
+      runs — light theme luminance 189.13 (RSS 28,600 /
+      28,652 kB), dark theme via `settings.toml` luminance
+      26.26 / 26.25, nearby-share dialog opened in-session
+      with the receiver toggled on (`CRABBY_NEARBY_OPEN` /
+      `CRABBY_NEARBY_RECEIVE`) changed the frame and the
+      receiver was measured LISTENing on an ephemeral port
+      via `ss` (46561 / 40433, RSS 28,788 / 28,852 kB),
+      and Escape closed the dialog (luminance back to
+      26.27 / 26.25, matching dark plain) with the app
+      alive at end. No peer transfer was exercised, and
+      hands-on smoke in a real desktop session plus a real
+      LAN transfer are still owed, so this box stays
+      unchecked.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
