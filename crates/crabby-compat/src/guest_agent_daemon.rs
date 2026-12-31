@@ -1173,13 +1173,13 @@ where
         None => config.handshake_timeout,
     };
     let handshake_deadline = started + handshake_wait;
-    let ack = loop {
+    let ack = {
         let remaining = handshake_deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err("timed out waiting for host hello-ack".into());
         }
         match rx.recv_timeout(remaining) {
-            Ok(Inbound::Message(msg)) => break msg,
+            Ok(Inbound::Message(msg)) => msg,
             Ok(Inbound::Closed) => return Err("host closed the connection before hello-ack".into()),
             Ok(Inbound::Failed(e)) => return Err(e),
             Err(mpsc::RecvTimeoutError::Timeout) => {

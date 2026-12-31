@@ -69,7 +69,21 @@ and does not imply that every planned asset shipped.
 ## Quality gates
 - [ ] `cargo test --workspace` green (record the count).
 - [ ] `cargo fmt --check` and clippy clean (zero warnings).
-- [ ] Parser fuzz suite passes (`crates/core/tests/fuzz_parsers.rs`).
+      (2026-12-31 partial, main `ac99c19f1`: fmt drift fixed
+      mechanically, 84 hunks / 33 files, `cargo fmt --all --
+      --check` clean after. Clippy 0.1.100 workspace
+      `--all-targets` is not clean: two deny-level
+      `never_loop` errors (compat `guest_agent_daemon.rs`
+      fixed same day, semantics preserved; calendar
+      `caldav_sync.rs:909` remains) and 6,861 warning
+      diagnostics on a `--cap-lints warn` full run including
+      cross-target duplicates — per-crate clippy cleanup
+      still owed, so this box stays unchecked.)
+- [x] Parser fuzz suite passes (`crates/core/tests/fuzz_parsers.rs`).
+      (2026-12-31, main `ac99c19f1`: 9/9 passed offline —
+      archive/preview/config/sidecar parsers plus WAV and
+      archive-dispatch truncation and single-byte-mutation
+      sweeps, no panics.)
 - [ ] No new external dependencies beyond the ADR 0002 allowlist
       (`Cargo.lock` holds the 51 workspace crates plus 197 external
       pure-Rust crates with transitive deps (62 in the default

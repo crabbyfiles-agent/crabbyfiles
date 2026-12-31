@@ -1356,15 +1356,8 @@ mod depth2_tests {
 
     #[test]
     fn upsert_and_delete_use_folded_identity() {
-        let make = || {
-            SavedView::new(
-                "Errors only",
-                None,
-                Filter::default(),
-                EventSort::Newest,
-            )
-            .unwrap()
-        };
+        let make =
+            || SavedView::new("Errors only", None, Filter::default(), EventSort::Newest).unwrap();
         let mut views = vec![make(), make()];
         assert!(upsert_view(&mut views, make()).is_err());
         assert_eq!(views.len(), 2, "failed upsert leaves list unchanged");

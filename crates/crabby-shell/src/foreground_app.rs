@@ -1392,7 +1392,10 @@ mod tests {
         let temp = TempDir::new("lock-raw");
         let lock = temp.base.join("lock");
         std::fs::write(&lock, "owner record\n").unwrap();
-        assert_eq!(read_alias_lock_raw(&lock).as_deref(), Some("owner record\n"));
+        assert_eq!(
+            read_alias_lock_raw(&lock).as_deref(),
+            Some("owner record\n")
+        );
         assert!(read_alias_lock_raw(&temp.base).is_none());
         #[cfg(unix)]
         {

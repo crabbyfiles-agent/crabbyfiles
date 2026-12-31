@@ -864,9 +864,8 @@ pub fn typeahead_match(names: &[&str], buffer: &str, current: Option<usize>) -> 
     let cycle_first: Option<char> = if buffer.is_ascii() {
         let bytes = buffer.as_bytes();
         let first = bytes[0].to_ascii_lowercase();
-        (bytes.len() == 1
-            || bytes.iter().all(|b| b.to_ascii_lowercase() == first))
-        .then_some(first as char)
+        (bytes.len() == 1 || bytes.iter().all(|b| b.to_ascii_lowercase() == first))
+            .then_some(first as char)
     } else {
         let needle = lowered_needle();
         let mut chars = needle.chars();
@@ -887,8 +886,7 @@ pub fn typeahead_match(names: &[&str], buffer: &str, current: Option<usize>) -> 
             None => {
                 if buffer.is_ascii() && name.is_ascii() {
                     name.len() >= buffer.len()
-                        && name.as_bytes()[..buffer.len()]
-                            .eq_ignore_ascii_case(buffer.as_bytes())
+                        && name.as_bytes()[..buffer.len()].eq_ignore_ascii_case(buffer.as_bytes())
                 } else {
                     name.to_lowercase().starts_with(lowered_needle())
                 }
@@ -2790,7 +2788,13 @@ mod tests {
         // Finder tags: first casing wins, ASCII-insensitive,
         // non-ASCII exact, order preserved, empty stays empty.
         let tags = finder_tags_deduped([
-            "Work", "work", "HOME", "Home", "Caf\u{e9}", "CAF\u{c9}", "work",
+            "Work",
+            "work",
+            "HOME",
+            "Home",
+            "Caf\u{e9}",
+            "CAF\u{c9}",
+            "work",
         ]);
         let names: Vec<&str> = tags.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, ["Work", "HOME", "Caf\u{e9}", "CAF\u{c9}"]);

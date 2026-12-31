@@ -3107,8 +3107,7 @@ mod conpty_helpers {
         // merge when byte-identical, as `eq_ignore_ascii_case`
         // decided.
         let mut entries: Vec<(String, String)> = Vec::new();
-        let mut index: std::collections::HashMap<String, usize> =
-            std::collections::HashMap::new();
+        let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         let mut set = |name: &str, value: String| {
             if name.is_empty() || name.contains('=') {
                 return;
@@ -4675,7 +4674,11 @@ mod tests {
             ["COLORTERM=truecolor", "TERM=xterm-256color"].map(str::to_string)
         );
         // Non-ASCII names merge only when byte-identical.
-        let entries = decode(vec![("\u{c4}PFEL", "1"), ("\u{e4}pfel", "2"), ("\u{c4}PFEL", "3")]);
+        let entries = decode(vec![
+            ("\u{c4}PFEL", "1"),
+            ("\u{e4}pfel", "2"),
+            ("\u{c4}PFEL", "3"),
+        ]);
         assert!(entries.contains(&"\u{c4}PFEL=3".to_string()), "{entries:?}");
         assert!(entries.contains(&"\u{e4}pfel=2".to_string()), "{entries:?}");
         assert_eq!(entries.len(), 4, "{entries:?}");

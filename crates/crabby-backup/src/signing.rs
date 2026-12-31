@@ -210,14 +210,9 @@ impl ManifestSignature {
         ];
         let mut next = 0usize;
         for line in lines {
-            let (k, v) = line
-                .split_once('\t')
-                .ok_or_else(|| {
-                    BackupError::Invalid(format!(
-                        "bad signature line {:?}",
-                        crate::preview(line)
-                    ))
-                })?;
+            let (k, v) = line.split_once('\t').ok_or_else(|| {
+                BackupError::Invalid(format!("bad signature line {:?}", crate::preview(line)))
+            })?;
             if ORDER.get(next) != Some(&k) {
                 return invalid(format!(
                     "signature field {:?} out of order, duplicate or unknown",
