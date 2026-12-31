@@ -141,6 +141,21 @@ and does not imply that every planned asset shipped.
 
 ## Quality gates
 - [ ] `cargo test --workspace` green (record the count).
+      (2026-12-31 partial, main `72c53d17b`: the one known
+      pre-existing failure, crabby-pdf
+      `crabby_filled_fixture_matches_generator_and_reparses`,
+      is fixed. The checked-in fixture differed from the
+      deterministic generator by exactly one byte (double
+      space in `/TU (I agree)  /Kids`; remaining diff was
+      the three xref/startxref offsets shifted by that
+      byte), semantics identical. Fixture regenerated
+      deliberately from `write_form_values`; full
+      crabby-pdf suite green offline (387 lib + 39 bin +
+      29 corpus + 4 hostile + 5 third-party = 464 passed,
+      0 failed), poppler `pdfinfo` Title/Author,
+      `Form: AcroForm`, 3 pages, `pdftotext` extracts
+      "Ada Lovelace". Box stays unchecked until the full
+      workspace count is recorded.)
 - [ ] `cargo fmt --check` and clippy clean (zero warnings).
       (2026-12-31 partial, main `ac99c19f1`: fmt drift fixed
       mechanically, 84 hunks / 33 files, `cargo fmt --all --
