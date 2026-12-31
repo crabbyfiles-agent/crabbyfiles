@@ -108,8 +108,7 @@ impl UninstallTxn {
         let started_unix: i64 = started_field
             .parse()
             .map_err(|_| "uninstall journal started-unix is not a number")?;
-        if started_unix < 0
-            || started_unix > crate::state::MAX_STATE_EPOCH
+        if !(0..=crate::state::MAX_STATE_EPOCH).contains(&started_unix)
             || started_unix.to_string() != started_field
         {
             return Err("uninstall journal started-unix is not canonical".into());

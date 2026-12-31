@@ -372,7 +372,7 @@ mod tests {
         let batch = batch_requirement(&[a, b]);
         assert_eq!(batch.download_bytes, 3_000);
         assert_eq!(batch.peak_bytes, a.peak_bytes + b.peak_bytes);
-        assert!(assess_batch(&[a, b], Some(batch.peak_bytes)).blocks() == false);
+        assert!(!assess_batch(&[a, b], Some(batch.peak_bytes)).blocks());
         assert!(assess_batch(&[a, b], Some(batch.peak_bytes - 1)).blocks());
         assert!(matches!(
             assess_batch(&[a], None),
