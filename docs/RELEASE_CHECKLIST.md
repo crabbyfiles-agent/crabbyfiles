@@ -384,6 +384,15 @@ and does not imply that every planned asset shipped.
       match the published binaries, manifest + artifacts served over HTTPS.
 - [ ] Update path smoke-tested: previous version checks, downloads,
       verifies, restarts into the new version; tampered manifest refused.
+      (2026-12-31 partial, main `6ab67367e`: crabby-core update
+      module tests 6/6 passed offline — signed-manifest
+      round-trip + tamper refusal, manifest validation, version
+      ordering, canonical JSON/escapes, check-and-download over
+      loopback, stage/verify/apply; test seed only, no real
+      signing seed generated and nothing signed. Real seed
+      ceremony/backup, HTTPS serving of manifest + artifacts,
+      and a live previous-version update/restart smoke still
+      owed, so this box stays unchecked.)
 - [x] `docs/PRIVACY.md` still accurate (no new data leaves the machine
       without an opt-in documented there first).
       (2026-12-31, main `768d041a6`: audited against network
