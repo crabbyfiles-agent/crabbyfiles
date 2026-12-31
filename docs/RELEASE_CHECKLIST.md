@@ -85,7 +85,16 @@ and does not imply that every planned asset shipped.
       preserved); calendar diagnostics 148 -> 61 incl
       duplicates (88 -> 34 unique), remaining mostly
       `too_many_arguments`/`type_complexity` needing API
-      decisions. Other crates still owed.)
+      decisions. Other crates still owed.
+      2026-12-31 crabby-redact crate (audit-order next
+      substantial, workspace audit main `6a2cfd723`:
+      6,714 unique diagnostics): machine-applicable
+      fixes in `crates/crabby-redact/src/lib.rs` only;
+      redact diagnostics 19 -> 6 unique, remaining
+      manual lints (`empty_line_after_doc_comments` x2,
+      `explicit_counter_loop`, `if_same_then_else`,
+      `needless_range_loop`, `question_mark`). Other
+      crates still owed.)
 - [x] Parser fuzz suite passes (`crates/core/tests/fuzz_parsers.rs`).
       (2026-12-31, main `ac99c19f1`: 9/9 passed offline —
       archive/preview/config/sidecar parsers plus WAV and
