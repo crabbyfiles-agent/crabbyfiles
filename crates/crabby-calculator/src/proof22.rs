@@ -12,17 +12,11 @@
 #![cfg(test)]
 
 fn close(got: f64, want: f64, tol: f64, what: &str) {
-    assert!(
-        (got - want).abs() <= tol,
-        "{what}: got {got}, want {want} (tol {tol})"
-    );
+    foundation::geometry::assert_close(got, want, tol, what);
 }
 
 fn rel_close(got: f64, want: f64, rel: f64, what: &str) {
-    assert!(
-        (got - want).abs() <= rel * want.abs().max(1e-300),
-        "{what}: got {got}, want {want} (rel tol {rel})"
-    );
+    foundation::geometry::assert_rel_close(got, want, rel, what);
 }
 
 // ---------------------------------------------------------------------
