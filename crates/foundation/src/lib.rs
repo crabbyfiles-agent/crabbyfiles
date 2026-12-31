@@ -17,6 +17,7 @@ pub mod display;
 pub mod fs;
 pub mod geometry;
 pub mod i18n;
+pub mod lossy;
 pub mod p256;
 pub mod text;
 pub mod time;
