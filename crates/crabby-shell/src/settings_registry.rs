@@ -2323,10 +2323,22 @@ pub fn build_accessibility(cfg: &Config) -> settings_accessibility::Accessibilit
         "vision.reduce_transparency",
         &mut s.vision.reduce_transparency,
     );
+    // Toggle ids carry `.enabled` so they can coexist with their
+    // sub-rows in the nested config (a bare `vision.magnifier`
+    // string would be clobbered by `vision.magnifier.zoom_pct`);
+    // the bare spellings are still read for stored overrides
+    // written before the rename.
     set("vision.magnifier", &mut s.vision.magnifier.enabled);
+    set("vision.magnifier.enabled", &mut s.vision.magnifier.enabled);
     set("vision.narrator", &mut s.vision.narrator.enabled);
+    set("vision.narrator.enabled", &mut s.vision.narrator.enabled);
     set("vision.color_filter", &mut s.vision.color_filter.enabled);
+    set(
+        "vision.color_filter.enabled",
+        &mut s.vision.color_filter.enabled,
+    );
     set("hearing.captions", &mut s.hearing.captions.enabled);
+    set("hearing.captions.enabled", &mut s.hearing.captions.enabled);
     set(
         "hearing.live_captions",
         &mut s.hearing.captions.live_captions,
@@ -2528,7 +2540,14 @@ pub fn build_accessibility(cfg: &Config) -> settings_accessibility::Accessibilit
     if cfg.get_int("accessibility.text_scale_pct").is_some()
         || cfg.get_int("appearance.text_scale_pct").is_some()
     {
-        s.vision.text_scale_pct = core.text_scale_pct;
+        // The core override goes through the validated type like
+        // every other stepper: an off-step or out-of-range stored
+        // value is ignored, never assigned unchecked.
+        if let Some(valid) =
+            settings_accessibility::TextScalePct::try_new(core.text_scale_pct as i64)
+        {
+            s.vision.text_scale_pct = valid.get() as u16;
+        }
     }
     if cfg.get_bool("accessibility.high_contrast").is_some() {
         s.vision.contrast_mode = if core.high_contrast {
@@ -2549,7 +2568,125 @@ pub fn build_accessibility(cfg: &Config) -> settings_accessibility::Accessibilit
     if cfg.get_bool("accessibility.screen_reader").is_some() {
         s.vision.narrator.enabled = core.screen_reader;
     }
+    // Fail closed on the whole built model. Per-field overrides
+    // can combine into states the transition layer would refuse
+    // (flash without visual alerts, magnifier at 100%, mono with
+    // a balance, live captions without captions, filter keys with
+    // every delay 0, agent access with a default-Allow policy
+    // stored without confirmation). Repair in the restrictive
+    // direction driven by validate()'s own errors; if a state
+    // cannot be repaired that way, fall back to defaults rather
+    // than handing the host executor an invalid model.
+    if s.agent.enabled && s.agent.default_permission == settings_accessibility::Permission::Allow {
+        s.agent.default_permission = settings_accessibility::Permission::Ask;
+    }
+    for _ in 0..16 {
+        let Err(errors) = s.validate() else {
+            return s;
+        };
+        let mut repaired = false;
+        for e in &errors {
+            repaired |= repair_accessibility_field(&mut s, e.field, e.code);
+        }
+        if !repaired {
+            return settings_accessibility::AccessibilitySettings::default();
+        }
+    }
+    if s.validate().is_err() {
+        return settings_accessibility::AccessibilitySettings::default();
+    }
     s
+}
+
+/// One restrictive repair for a validation error on the registry
+/// rebuild path. Returns false when the field has no safe
+/// restrictive repair, so the caller falls back to defaults.
+fn repair_accessibility_field(
+    s: &mut settings_accessibility::AccessibilitySettings,
+    field: &str,
+    code: &str,
+) -> bool {
+    match field {
+        "accessibility.vision.magnifier.zoom_pct" => {
+            s.vision.magnifier.enabled = false;
+            if code != "no_op" {
+                s.vision.magnifier.zoom_pct = 200;
+            }
+        }
+        "accessibility.vision.narrator.volume_pct" => {
+            s.vision.narrator.enabled = false;
+            if code != "no_op" {
+                s.vision.narrator.volume_pct = 80;
+            }
+        }
+        "accessibility.vision.narrator.voice_id" => {
+            s.vision.narrator.voice_id = "default".into();
+        }
+        "accessibility.vision.color_filter.intensity_pct" => {
+            s.vision.color_filter.enabled = false;
+            if code != "no_op" {
+                s.vision.color_filter.intensity_pct = 100;
+            }
+        }
+        "accessibility.vision.custom_foreground" | "accessibility.vision.custom_link" => {
+            s.vision.contrast_mode = settings_accessibility::ContrastMode::Off;
+        }
+        "accessibility.hearing.captions.live_captions" => {
+            s.hearing.captions.live_captions = false;
+        }
+        "accessibility.hearing.captions.foreground" => {
+            s.hearing.captions.enabled = false;
+            s.hearing.captions.live_captions = false;
+        }
+        "accessibility.hearing.captions.language" => {
+            s.hearing.captions.language = "en".into();
+        }
+        "accessibility.hearing.audio_balance_pct" => {
+            s.hearing.audio_balance_pct = 0;
+        }
+        "accessibility.hearing.flash_for_alerts" => {
+            s.hearing.flash_for_alerts = false;
+        }
+        "accessibility.mobility.filter_keys" => {
+            s.mobility.filter_keys.enabled = false;
+        }
+        "accessibility.mobility.voice_control.language" => {
+            s.mobility.voice_control.language = "en".into();
+        }
+        "accessibility.mobility.voice_control.wake_phrase" => {
+            s.mobility.voice_control.wake_phrase.clear();
+            s.mobility.voice_control.require_wake_phrase = false;
+        }
+        "accessibility.mobility.voice_control.confirm_destructive_commands" => {
+            s.mobility.voice_control.allow_destructive_commands = false;
+            s.mobility.voice_control.confirm_destructive_commands = true;
+        }
+        "accessibility.agent.audit.enabled" => {
+            s.agent.audit.enabled = true;
+        }
+        "accessibility.agent.audit.retention_days" => {
+            s.agent.audit.retention_days = 90;
+        }
+        "accessibility.agent.audit.max_entries" => {
+            s.agent.audit.max_entries = 10_000;
+        }
+        "accessibility.agent.audit.redact_sensitive_content" => {
+            s.agent.default_permission = settings_accessibility::Permission::Ask;
+            s.agent.audit.redact_sensitive_content = true;
+        }
+        "accessibility.agent.session_timeout_minutes" => {
+            if code == "background_session_too_long" {
+                s.agent.allow_background_actions = false;
+            } else {
+                s.agent.session_timeout_minutes = 30;
+            }
+        }
+        "accessibility.agent.grants" => {
+            s.agent.grants.clear();
+        }
+        _ => return false,
+    }
+    true
 }
 
 fn build_time_language(cfg: &Config) -> settings_time_language::TimeLanguageSettings {
@@ -4295,6 +4432,97 @@ mod tests {
             built.vision.contrast_mode,
             settings_accessibility::ContrastMode::High
         );
+    }
+
+    #[test]
+    fn accessibility_rebuild_fails_closed_on_invalid_combinations() {
+        fn cfg_with(pairs: &[(&str, &str)]) -> Config {
+            let mut cfg = Config::new();
+            for (k, v) in pairs {
+                cfg.set(
+                    &format!("ext.accessibility.{k}"),
+                    ConfigValue::String((*v).into()),
+                );
+            }
+            cfg
+        }
+        // Agent enabled with a stored default-Allow (no
+        // confirmation on record) downgrades to Ask.
+        let built = build_accessibility(&cfg_with(&[
+            ("agent.enabled", "on"),
+            ("agent.default_permission", "allow"),
+        ]));
+        assert!(built.agent.enabled);
+        assert_eq!(
+            built.agent.default_permission,
+            settings_accessibility::Permission::Ask
+        );
+        assert!(built.validate().is_ok(), "{:?}", built.validate().err());
+
+        // Flash without visual alerts turns flash off, not the
+        // reverse.
+        let built = build_accessibility(&cfg_with(&[("hearing.flash_for_alerts", "on")]));
+        assert!(!built.hearing.flash_for_alerts);
+        assert!(built.validate().is_ok());
+
+        // Magnifier enabled at 100% zoom is a no-op: disabled.
+        let built = build_accessibility(&cfg_with(&[
+            ("vision.magnifier.enabled", "on"),
+            ("vision.magnifier.zoom_pct", "100%"),
+        ]));
+        assert!(!built.vision.magnifier.enabled);
+        assert!(built.validate().is_ok());
+
+        // Mono with a non-zero balance zeroes the balance.
+        let built = build_accessibility(&cfg_with(&[
+            ("hearing.mono_audio", "on"),
+            ("hearing.audio_balance_pct", "40%"),
+        ]));
+        assert!(built.hearing.mono_audio);
+        assert_eq!(built.hearing.audio_balance_pct, 0);
+        assert!(built.validate().is_ok());
+
+        // Live captions without captions turns live off.
+        let built = build_accessibility(&cfg_with(&[("hearing.live_captions", "on")]));
+        assert!(!built.hearing.captions.live_captions);
+        assert!(built.validate().is_ok());
+
+        // Filter keys enabled with every delay 0 disables them.
+        let built = build_accessibility(&cfg_with(&[("mobility.filter_keys.enabled", "on")]));
+        assert!(!built.mobility.filter_keys.enabled);
+        assert!(built.validate().is_ok());
+
+        // Core text-scale override is validated, not assigned raw.
+        let mut cfg = Config::new();
+        cfg.set("accessibility.text_scale_pct", ConfigValue::Integer(103));
+        let built = build_accessibility(&cfg);
+        // The core model snaps 103 onto the grid (105); the
+        // rebuild validates that result instead of assigning the
+        // raw stored value unchecked.
+        assert_eq!(built.vision.text_scale_pct, 105);
+        assert!(built.validate().is_ok());
+        let mut cfg = Config::new();
+        cfg.set("accessibility.text_scale_pct", ConfigValue::Integer(150));
+        let built = build_accessibility(&cfg);
+        assert_eq!(
+            built.vision.text_scale_pct, 150,
+            "on-step core value stands"
+        );
+
+        // Benign twin: a valid combination stands exact.
+        let built = build_accessibility(&cfg_with(&[
+            ("vision.magnifier.enabled", "on"),
+            ("vision.magnifier.zoom_pct", "400%"),
+            ("hearing.visual_alerts", "on"),
+            ("hearing.flash_for_alerts", "on"),
+            ("hearing.captions.enabled", "on"),
+            ("hearing.live_captions", "on"),
+        ]));
+        assert!(built.vision.magnifier.enabled);
+        assert_eq!(built.vision.magnifier.zoom_pct, 400);
+        assert!(built.hearing.flash_for_alerts);
+        assert!(built.hearing.captions.live_captions);
+        assert!(built.validate().is_ok(), "{:?}", built.validate().err());
     }
 
     #[test]

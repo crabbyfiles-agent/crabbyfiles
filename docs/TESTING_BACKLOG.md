@@ -6,10 +6,13 @@ testing still owed before the app can be called done.
 
 ## Accessibility settings transitions (2026-12-31, chief/settings-accessibility-1511)
 
-Validated numeric types, atomic transitions, bounded config
-parse/serialize, whole-surface rows, and deny-by-default agent
-verbs landed in `settings_accessibility` with registry wiring;
-offline unit tests only, no CI (workflows disabled).
+Owner: chief lane (settings). Validated numeric types, atomic
+transitions, bounded config parse/serialize, whole-surface rows,
+and deny-by-default agent verbs landed in
+`settings_accessibility` with registry wiring; offline unit
+tests only, no CI (workflows disabled). The items below are
+owed real-host/screen-reader/photosensitivity/audit proof; the
+chief lane owns scheduling them and recording the outcome here.
 
 - [ ] Real-host proof per OS: change text scale, cursor size,
       magnifier zoom, contrast, sticky/filter/mouse keys, visual
