@@ -12,13 +12,13 @@ The unsigned macOS beta (Apple Silicon and Intel) was added on
 for the published files; the checklist below records preparation
 and does not imply that every planned asset shipped.
 
-- [x] Version 0.2.0 consistent across all 51 crate manifests
-      (50 workspace + quarantined tls-rustls), root `Cargo.lock`,
+- [x] Version 0.2.0 consistent across all 52 crate manifests
+      (51 workspace + quarantined tls-rustls), root `Cargo.lock`,
       Inno `.iss`, macOS `Info.plist`, AUR, Nix —
       `packaging/check-suite-catalog.py` green and now checks
       every crate manifest (`crabby-office` 0.1.3 slip fixed).
 - [x] Screenshots: gallery index recounted exact against disk
-      (3,141 PNGs on `main` at refresh; recount at publish),
+      (3,238 PNGs on `main` at 2026-12-31 recount; recount at publish),
       sha256 audit = no exact duplicates, no blank frames;
       Light/Dark/Glass for explorer, suite apps (36 via
       `tools/render-suite-screenshots.sh`), shell and Settings.
@@ -71,9 +71,11 @@ and does not imply that every planned asset shipped.
 - [ ] `cargo fmt --check` and clippy clean (zero warnings).
 - [ ] Parser fuzz suite passes (`crates/core/tests/fuzz_parsers.rs`).
 - [ ] No new external dependencies beyond the ADR 0002 allowlist
-      (`Cargo.lock` holds the 50 workspace crates plus 62 external
-      pure-Rust crypto crates with transitive deps — 12 direct:
-      11 in `foundation` + `argon2` in `crabby-security` — each
+      (`Cargo.lock` holds the 51 workspace crates plus 197 external
+      pure-Rust crates with transitive deps (62 in the default
+      shipped tree, 135 optional Boa/html5ever) — 15 direct:
+      12 in `foundation` + `argon2` in `crabby-security` +
+      optional `boa_engine`/`html5ever` in `crabby-browser` — each
       exact-pinned, allowlisted in CI and covered by
       `cargo audit`; any addition updates the allowlist and
       `docs/DEPENDENCY_AUDIT.md` in the same commit).

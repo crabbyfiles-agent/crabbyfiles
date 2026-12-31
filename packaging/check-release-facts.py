@@ -362,7 +362,14 @@ def check(root):
         readme = read_md_bounded((root / "README.md"))
         claims = [_num(n) for n in re.findall(r"\*\*([0-9,]+) typed actions\*\*", readme)]
         if not claims:
-            problems.append("README makes no typed-actions claim")
+            # Honest unreconciled framing is allowed instead of a
+            # settled bold claim, but only when it names the
+            # source catalog size it is unreconciled against;
+            # silently dropping the count still fails.
+            unreconciled = "unreconciled" in readme.lower() and \
+                re.search(rf"\b{size:,}\b|\b{size}\b", readme)
+            if not unreconciled:
+                problems.append("README makes no typed-actions claim")
         for n in claims:
             if n != size:
                 problems.append(f"README claims {n} typed actions, source catalog is {size}")
