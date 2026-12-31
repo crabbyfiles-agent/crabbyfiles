@@ -94,7 +94,15 @@ and does not imply that every planned asset shipped.
       manual lints (`empty_line_after_doc_comments` x2,
       `explicit_counter_loop`, `if_same_then_else`,
       `needless_range_loop`, `question_mark`). Other
-      crates still owed.)
+      crates still owed.
+      2026-12-31 ui + crabby-task-manager crates
+      (audit-order next, main `369ecd813`):
+      machine-applicable fixes only, diff reviewed
+      (ui `density.rs` doc_lazy_continuation machine
+      hunk reverted — it corrupted doc text);
+      ui diagnostics 22 -> 9 unique, task-manager
+      22 -> 8 unique, remaining manual/API lints
+      counted. Other crates still owed.)
 - [x] Parser fuzz suite passes (`crates/core/tests/fuzz_parsers.rs`).
       (2026-12-31, main `ac99c19f1`: 9/9 passed offline —
       archive/preview/config/sidecar parsers plus WAV and

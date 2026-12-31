@@ -64,7 +64,7 @@ pub fn canonical_refs<'a>(rows: &[&'a ProcRow]) -> Vec<&'a ProcRow> {
 }
 
 /// [`canonical_refs`] over owned rows.
-pub fn canonical_rows<'a>(rows: &'a [ProcRow]) -> Vec<&'a ProcRow> {
+pub fn canonical_rows(rows: &[ProcRow]) -> Vec<&ProcRow> {
     canonical_refs(&rows.iter().collect::<Vec<_>>())
 }
 

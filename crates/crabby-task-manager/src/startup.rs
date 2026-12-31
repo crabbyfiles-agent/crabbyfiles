@@ -866,8 +866,9 @@ pub fn parse_windows_run_command(command: &str) -> ParsedStartupCommand {
 
 /// Which Windows Run key a record came from. The same value
 /// name in different scopes both run at login.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub enum WindowsRunScope {
+    #[default]
     CurrentUser,
     LocalMachine,
     CurrentUserOnce,
@@ -1134,12 +1135,14 @@ pub fn decode_registry_string(value: &WindowsRegistryValue) -> Result<String, Re
     if value.value_type != REG_SZ && value.value_type != REG_EXPAND_SZ {
         return Err(RegistryValueIssue::UnsupportedType(value.value_type));
     }
-    if value.data.len() % 2 != 0 {
+    if !value.data.len().is_multiple_of(2) {
         return Err(RegistryValueIssue::OddByteLength);
     }
     let units: Vec<u16> = value
         .data
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .take_while(|u| *u != 0)
         .collect();
@@ -1268,12 +1271,6 @@ pub struct WindowsRegistryKeyData {
     pub values: Vec<WindowsRegistryValue>,
 }
 
-impl Default for WindowsRunScope {
-    fn default() -> Self {
-        Self::CurrentUser
-    }
-}
-
 /// What building registry entries had to leave out, so the
 /// scan note can say it instead of silently shrinking.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1286,10 +1283,7 @@ pub struct WindowsRegistryScanStats {
     pub unknown_approved: usize,
 }
 
-fn approved_lookup<'a>(
-    approved: &'a [WindowsRegistryValue],
-    name: &str,
-) -> Option<StartupApprovedState> {
+fn approved_lookup(approved: &[WindowsRegistryValue], name: &str) -> Option<StartupApprovedState> {
     // Value names are case-insensitive on Windows. On a
     // (hostile/merged) duplicate, Disabled wins over Enabled
     // and Unknown over Enabled: never claim a possibly
@@ -3872,7 +3866,7 @@ pub(crate) fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), String
                 let _ = std::fs::remove_file(&tmp);
                 format!("cannot replace {}: {e}", path.display())
             })
-            .and_then(|()| {
+            .map(|()| {
                 // Durability of the rename itself (Unix; a
                 // directory handle cannot be synced this way on
                 // Windows, where rename is still atomic).
@@ -3882,7 +3876,6 @@ pub(crate) fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), String
                         let _ = dir_file.sync_all();
                     }
                 }
-                Ok(())
             });
     }
     Err(format!(

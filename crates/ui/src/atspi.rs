@@ -935,17 +935,17 @@ pub fn diff_events(old: Option<&A11yNode>, new: Option<&A11yNode>) -> Vec<TreeEv
         }
 
         // Selection container: selected-child identity set changed.
-        if matches!(node.role, Role::List | Role::Tree | Role::TabList) {
-            if selected_child_identities(o) != selected_child_identities(node) {
-                detail_events.push(TreeEvent::object(
-                    node.id,
-                    "SelectionChanged",
-                    "",
-                    0,
-                    0,
-                    EventData::None,
-                ));
-            }
+        if matches!(node.role, Role::List | Role::Tree | Role::TabList)
+            && selected_child_identities(o) != selected_child_identities(node)
+        {
+            detail_events.push(TreeEvent::object(
+                node.id,
+                "SelectionChanged",
+                "",
+                0,
+                0,
+                EventData::None,
+            ));
         }
 
         // Bounds.
