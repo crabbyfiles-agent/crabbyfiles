@@ -4095,29 +4095,26 @@ fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
         if dir.as_os_str().is_empty() {
             break;
         }
-        match std::fs::symlink_metadata(dir) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    let canonical = std::fs::canonicalize(dir).unwrap_or_default();
-                    let exempt = matches!(dir.to_str(), Some("/tmp" | "/var" | "/etc"))
-                        && canonical
-                            .to_str()
-                            .map(|c| c.starts_with("/private/"))
-                            .unwrap_or(false);
-                    if !exempt {
-                        return Err(format!(
-                            "refusing symlinked render parent {}",
-                            dir.display()
-                        ));
-                    }
-                } else if !meta.is_dir() {
+        if let Ok(meta) = std::fs::symlink_metadata(dir) {
+            if meta.file_type().is_symlink() {
+                let canonical = std::fs::canonicalize(dir).unwrap_or_default();
+                let exempt = matches!(dir.to_str(), Some("/tmp" | "/var" | "/etc"))
+                    && canonical
+                        .to_str()
+                        .map(|c| c.starts_with("/private/"))
+                        .unwrap_or(false);
+                if !exempt {
                     return Err(format!(
-                        "render parent is not a directory: {}",
+                        "refusing symlinked render parent {}",
                         dir.display()
                     ));
                 }
+            } else if !meta.is_dir() {
+                return Err(format!(
+                    "render parent is not a directory: {}",
+                    dir.display()
+                ));
             }
-            Err(_) => {}
         }
         cur = dir.parent();
     }
@@ -5322,12 +5319,11 @@ fn main() {
                     PKey::Enter
                         if w >= breakpoint::COMPACT_W as u32
                             && h >= breakpoint::COMPACT_H as u32
-                            && app.tab == 0 =>
+                            && app.tab == 0
+                            && app.dialog == Dialog::None =>
                     {
-                        if app.dialog == Dialog::None {
-                            if let Some(id) = app.selected {
-                                app.dialog = Dialog::Details(id);
-                            }
+                        if let Some(id) = app.selected {
+                            app.dialog = Dialog::Details(id);
                         }
                     }
                     _ => {}
