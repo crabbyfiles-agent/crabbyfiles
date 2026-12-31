@@ -492,11 +492,7 @@ mod tests {
     use super::*;
 
     fn fixture(hex: &str) -> Vec<u8> {
-        let digits: Vec<u8> = hex.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-        digits
-            .chunks(2)
-            .map(|c| u8::from_str_radix(std::str::from_utf8(c).unwrap(), 16).unwrap())
-            .collect()
+        foundation::fixture::fixture_hex_ascii(hex)
     }
 
     fn lcg(n: usize) -> Vec<u8> {

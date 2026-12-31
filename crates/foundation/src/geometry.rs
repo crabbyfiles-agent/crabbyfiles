@@ -4,6 +4,7 @@
 //! points down, matching every windowing system we target.
 
 use std::ops::{Add, Sub};
+use std::time::{Duration, Instant};
 
 /// A 2D point.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -574,6 +575,20 @@ pub fn assert_close_what(actual: f64, expected: f64, tol: f64, what: &str) {
     );
 }
 
+/// Assert two values are within 1e-9 (shared proof helper).
+pub fn assert_close_e9(a: f64, b: f64) {
+    assert!((a - b).abs() < 1e-9, "{a} != {b}");
+}
+
+/// Assert an operation finished within two seconds (shared proof helper).
+pub fn assert_fast(t: Instant, what: &str) {
+    assert!(
+        t.elapsed() < Duration::from_secs(2),
+        "{what} too slow: {:?}",
+        t.elapsed()
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -719,6 +734,8 @@ mod tests {
         assert_close_rel_what(105.0, 100.0, 0.1, "rel-what");
         assert_close_abs(1.0, 1.05, 0.1);
         assert_close_what(1.0, 1.05, 0.1, "abs-what");
+        assert_close_e9(1.0, 1.0 + 1e-10);
+        assert_fast(Instant::now(), "fast");
     }
 
     #[test]
