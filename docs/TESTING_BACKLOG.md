@@ -3588,6 +3588,13 @@ is not lost while they wait.
       attacker (no O_NOFOLLOW/openat2 equivalent in use)
 - [ ] Shell/Search/notifications: real-input + live D-Bus
       toast/snooze proof on a real session
+- [ ] Notifications focus schedules (owner: chief lane):
+      real-desktop proof of the Schedules dialog (name text
+      input/IME, steppers, Light/Dark/Glass screenshots at
+      default size and the 720x520 minimum, populated list
+      and editor-with-refusal), schedule boundary crossing
+      in a live session incl. DST nights, agent-bus catalog
+      wiring for schedule_status/set_schedule_enabled
 - [ ] Security vault/TOTP (Glint landings): live GUI session
       proof, screenshot verification Light/Dark/Glass
 - [ ] Full workspace test suite + CI re-enable only at
