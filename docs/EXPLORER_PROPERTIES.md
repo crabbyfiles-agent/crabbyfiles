@@ -42,6 +42,7 @@ dispatched by magic bytes:
 | --- | --- | --- |
 | ID3v2.2 / v2.3 / v2.4 (+ bare MP3) | TIT2/TPE1/TALB/TYER+TDRC/TRCK/TCON/TCOM/COMM (v2.2 TT2/TP1/TAL/TYE/TRK/TCO/TCM/COM) | Unknown frames byte-exact with frame flags preserved; v2.2 upgrades to v2.3 on write (three-char ids mapped, PIC->APIC MIME conversion, LNK->LINK), v2.3 stays v2.3 (UTF-16 text), v2.4 UTF-8; unsynchronisation decoded (whole-tag v2.2/v2.3, per-frame v2.4), extended headers skipped, v2.4 footer accounted so audio is preserved exactly; tag created for bare frame streams |
 | FLAC | Vorbis TITLE/ARTIST/ALBUM/DATE/TRACKNUMBER/GENRE/COMPOSER/COMMENT | Unknown keys, vendor, all other blocks and audio frames preserved; padding rebuilt to keep file size stable when it fits |
+| MP4 / M4A / MOV | iTunes `meta/ilst` atoms ©nam/©ART/©alb/©day/trkn/©gen/©wrt/©cmt (aART + gnre ID3v1-index + desc read fallbacks; QuickTime `udta` direct entries read as fallback) | Unknown atoms/boxes byte-exact; only `moov` rebuilt (udta/meta/hdlr/ilst created when absent), `stco`/`co64` chunk offsets past the old `moov` shifted by the size delta so faststart files stay playable; fragmented (`moof`/`mfra`/`sidx`), `iloc`-carrying, and chunk-offset-inside-`moov` files refuse rewrites (reads still work); AVIF/HEIC image brands not claimed |
 | Ogg Vorbis / Opus | Vorbis-comment TITLE/ARTIST/ALBUM/DATE/TRACKNUMBER/GENRE/COMPOSER/COMMENT (DESCRIPTION read as Comment) in the comment header packet (`\x03vorbis` / `OpusTags`) | Packet-preserving repagination: packet bytes/order, serial, BOS/EOS and observable granule positions kept; unknown entries (incl. Opus `METADATA_BLOCK_PICTURE`), vendor and OpusTags trailing padding byte-exact; multiplexed/chained/sequence-gap/bad-CRC streams refuse rewrites |
 | PNG | iTXt Title/Author/Album/Creation Time/Track/Genre/Composer/Comment (reads tEXt/zTXt too) | CRC-validated chunk walk; IDAT untouched; bad CRC refuses the rewrite |
 | JPEG | COM comment only | Scan data verbatim; other fields refused honestly |
@@ -60,7 +61,9 @@ information" action: EXIF/XMP (`APP1`, PNG `eXIf`, PDF catalog
 `/Metadata` reference), comments (PDF `/Subject`), or
 all embedded tags (whole ID3 tag, whole Vorbis comment block
 including unknown keys, Ogg comment entries cleared (the header
-packet itself must remain, vendor kept), PNG text chunks, JPEG APP1/APP2/APP13/COM,
+packet itself must remain, vendor kept), MP4 `ilst` removed +
+QuickTime user-data entries dropped + top-level XMP `uuid`
+replaced by a same-size `free` box, PNG text chunks, JPEG APP1/APP2/APP13/COM,
 PDF info dictionary emptied + XMP reference removed),
 reporting exactly what was removed. PDF strip is also an appended
 incremental update, so earlier revisions still contain the old

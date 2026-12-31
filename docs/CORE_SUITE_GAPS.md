@@ -8,6 +8,32 @@ Calculator, Clock, Clipboard), depth-first per project direction
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Files/MP4-M4A-MOV iTunes tag editing (2026-12-31, chief lane)
+
+- Closed: MP4/M4A/MOV files had no editable metadata —
+  `read_tags`/`edit_tags`/`strip_metadata` returned
+  Unsupported for ISO-BMFF and preview showed brand/duration
+  only, while ID3/FLAC/Ogg/PNG/JPEG/PDF were editable. Core
+  `mp4_tags` now reads/edits/batch-edits/strips the
+  `moov/udta/meta/ilst` atoms (©nam/©ART/©alb/©day/trkn/
+  ©gen/©wrt/©cmt, aART/gnre/desc and QuickTime `udta`
+  read fallbacks) through the existing dispatch (Properties
+  dialog + agent `files.properties`, no catalog change), and
+  preview `mp4_metadata` surfaces the tag fields (M4A brands
+  now report Audio, and the audio preview branch consults
+  it). Rewrites rebuild only `moov` (creating
+  udta/meta/hdlr/ilst when absent), preserve unknown
+  atoms/boxes byte-exact, and shift `stco`/`co64` chunk
+  offsets past the old `moov` so faststart files stay
+  playable. VM tests only.
+- Still open: fragmented MP4 (`moof`/`mfra`/`sidx`),
+  `iloc`-carrying `meta`, and chunk offsets inside `moov`
+  refuse rewrites by name (reads work); AVIF/HEIC image
+  brands not claimed; cover art (`covr`) preserved but not
+  editable; no real encoder corpus (ffmpeg/iTunes/QuickTime
+  files), Windows Explorer/Finder, or live-UI proof yet
+  (TESTING_BACKLOG).
+
 ## Office/Sheets text + information functions (2026-12-23, chief lane 4)
 
 - Closed: `ASC`/`DBCS`/`JIS`, `BAHTTEXT`, `NUMBERVALUE`,

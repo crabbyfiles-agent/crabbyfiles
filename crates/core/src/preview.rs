@@ -1184,6 +1184,9 @@ pub fn preview_document(name: &str, data: &[u8], max_lines: usize) -> PreviewDoc
             if let Some(meta) = ogg_metadata(data) {
                 doc.absorb(meta);
             }
+            if let Some(meta) = mp4_metadata(data) {
+                doc.absorb(meta);
+            }
         }
         H::Video => {
             if let Some(meta) = mp4_metadata(data) {
@@ -1914,14 +1917,25 @@ pub fn wav_metadata(data: &[u8]) -> Option<Metadata> {
     Some(meta)
 }
 
-/// MP4/MOV (ISO-BMFF) brand, duration, and track dimensions from boxes.
+/// MP4/MOV (ISO-BMFF) brand, duration, track dimensions, and
+/// iTunes-style tag fields from boxes. Tag fields appear only
+/// when the `moov` box is inside the bytes the preview holds
+/// (faststart files); a moov-at-end file shows none here,
+/// while Properties reads the whole file.
 pub fn mp4_metadata(data: &[u8]) -> Option<Metadata> {
     if data.len() < 12 || &data[4..8] != b"ftyp" {
         return None;
     }
-    let mut meta = Metadata::new("Video");
+    let kind = match &data[8..12] {
+        b"M4A " | b"M4B " | b"M4P " | b"F4A " => "Audio",
+        _ => "Video",
+    };
+    let mut meta = Metadata::new(kind);
     let brand = String::from_utf8_lossy(&data[8..12]).trim().to_string();
     meta.push("Brand", brand);
+    for (field, value) in crate::mp4_tags::mp4_tag_fields(data) {
+        meta.push(field.label(), value);
+    }
     fn boxes(data: &[u8], start: usize, end: usize, depth: usize, meta: &mut Metadata) {
         if depth > 4 {
             return;

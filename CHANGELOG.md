@@ -6,6 +6,24 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Explorer: MP4/M4A/MOV tag editing
+
+AI-assisted. No new dependencies.
+
+- MP4, M4A and MOV files now carry editable Details fields
+  like MP3/FLAC/Ogg already did: Title, Artist, Album,
+  Year, Track, Genre, Composer and Comment read, edit,
+  batch-edit and strip through the iTunes-style
+  `meta/ilst` atoms (with album-artist, legacy genre-index
+  and QuickTime user-data read fallbacks), unknown atoms
+  and cover art preserved, and chunk offsets shifted with
+  the rebuilt `moov` so faststart files keep playing.
+  Fragmented MP4 files refuse rewrites by name instead of
+  risking their absolute offsets. Preview shows the tag
+  fields, and M4A files report as audio. VM tests only;
+  real-producer and Windows/macOS proof owed
+  (docs/TESTING_BACKLOG.md).
+
 ### Calendar: resource booking cancellation
 
 AI-assisted. No new dependencies.
