@@ -67,6 +67,16 @@ where:
   (6 offline unittest cases for release-dry-run failure
   handling and zip checks -- live update smoke still owed,
   nothing signed/submitted);
+- tools/signing/test_generate_winget.py regressions pass
+  (19 offline unittest cases for the winget manifest
+  generator; pinned as a packaging.yml step but executed
+  by nothing locally while workflows are disabled --
+  winget submission still owed, nothing submitted);
+- distro harness dry-runs pass (qemu-persistence
+  --dry-run/--luks-dry-run, qemu-install --dry-run,
+  qemu-powerloss --dry-run; plan/fixture plumbing only,
+  no ISO boot -- green ISO/QEMU/LUKS/USB runs,
+  execute_real and guest journal still owed);
 - android/check-android.py passes, and fails on a fixture whose
   Protocol.kt frame kind drifts from crates/core/src/nearby.rs
   (static lockstep only -- Gradle/device build still owed);
@@ -320,6 +330,28 @@ def test_checker(rows, tmp):
     check(proc.returncode == 0 and "Ran 6 tests" in proc.stderr
           and proc.stderr.rstrip().endswith("OK"),
           "release-dry-run regression suite passes (6 tests)")
+    proc = run([sys.executable,
+                "tools/signing/test_generate_winget.py"])
+    check(proc.returncode == 0 and "Ran 19 tests" in proc.stderr
+          and proc.stderr.rstrip().endswith("OK"),
+          "winget manifest generator regression suite passes "
+          "(19 tests, nothing submitted)")
+    for argv, marker, label in (
+            (["packaging/distro/qemu-persistence-test.sh",
+              "--dry-run"], "DRY-RUN OK",
+             "persistence dry-run (image construction only)"),
+            (["packaging/distro/qemu-persistence-test.sh",
+              "--luks-dry-run"], "LUKS DRY-RUN OK",
+             "LUKS dry-run (plan + fixture only)"),
+            (["packaging/distro/qemu-install-test.sh",
+              "--dry-run"], "DRY-RUN OK",
+             "install dry-run (virtual-disk plumbing only)"),
+            (["packaging/distro/qemu-powerloss-test.sh",
+              "--dry-run"], "DRY-RUN OK",
+             "power-loss dry-run (fixture/plumbing only)")):
+        proc = run(["sh", *argv])
+        check(proc.returncode == 0 and marker in proc.stdout,
+              f"distro harness {label} passes")
     for script in ("packaging/aur/check-aur.py",
                    "packaging/check-suite-catalog.py"):
         for bad in (["--root", ".", "--root", "."],
