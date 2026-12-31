@@ -80,13 +80,27 @@ and does not imply that every planned asset shipped.
       `cargo audit`; any addition updates the allowlist and
       `docs/DEPENDENCY_AUDIT.md` in the same commit).
 - [ ] Budgets re-measured: binary size, idle RSS, cold start, 100k-folder scroll.
+      (2026-12-31 partial, main `5cc9669b1`, Xvfb: binary 11.8 MiB,
+      idle RSS 53.5 MiB small folder / 79.6 MiB at 100k — over the
+      ≤30 MiB target, see `docs/ARCHITECTURE.md`; `--version` cold
+      proxy 7-9 ms. Window settle + 100k scroll fps still owed on a
+      real display, so this box stays unchecked.)
 
 ## Linux
-- [ ] `cargo build --release` on a clean checkout.
-- [ ] `packaging/linux/package-zip.sh` from the release commit's
+- [x] `cargo build --release` on a clean checkout.
+      (2026-12-31: `git archive` of main `5cc9669b1`, no `.git`,
+      offline release build of `crabbyfiles` in 6m14s, ELF x86-64
+      12,342,232 B.)
+- [x] `packaging/linux/package-zip.sh` from the release commit's
       binary; zip is `crabbyfiles-linux-x86_64.zip` containing the
       core binary + LICENSE/README (suite via
       `packaging/linux/install.sh --suite` from a checkout).
+      (2026-12-31: zip 5,548,053 B, sha256
+      `60a8767d15939fa8a8a46e12267096b1c9cd0797ced05590aba5fa80e2466fe2`;
+      unzipped binary hash matches the built binary; core
+      `install.sh` into a throwaway prefix + `--help`/`--version`
+      0.2.0 + clean `--uninstall` also verified — desktop-entry
+      launch/icon and suite install still owed below.)
 - [ ] `packaging/linux/install.sh` installs to `~/.local`; app launches from
       the desktop entry; icon shows at all sizes; `--uninstall` removes cleanly.
 - [ ] Smoke test: navigate, search, copy/paste, trash, rename, tabs, dual
