@@ -1429,7 +1429,7 @@ fn parse_hash_algorithm_id(der: &[u8]) -> Option<HashAlg> {
         return None;
     }
     // Parameters, if present, must be exactly NULL and final.
-    if inner < seq.len() && &seq[inner..] != [0x05, 0x00] {
+    if inner < seq.len() && seq[inner..] != [0x05, 0x00] {
         return None;
     }
     HashAlg::from_oid(&oid_to_string(oid_content)?)
@@ -1496,9 +1496,8 @@ mod tests {
         "30450221009b98d3227779c342b0b0b3cdab8e7888414cbc612a2385226f7d9dda7c01997b022028f30c907c05d4e91c",
         "509ebcc8db20169f60257efc9a26b80d6429be722b2ca9",
     );
-    const ED_SPKI_DER: &str = concat!(
-        "302a300506032b6570032100a88f84f5755f7b334eb3394d0eeeba4cacfcd16260e65ed149757e763b6feff5",
-    );
+    const ED_SPKI_DER: &str =
+        "302a300506032b6570032100a88f84f5755f7b334eb3394d0eeeba4cacfcd16260e65ed149757e763b6feff5";
     const ED_SIG: &str = concat!(
         "626c9465d0f9ee61883d498250049589c2b9eabb5cc498047c7986aaf42e02951f8876abf18b095e581d58faa3fdd971",
         "3233315e8b083baf8246824d731aaa0b",

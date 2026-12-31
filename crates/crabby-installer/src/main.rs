@@ -223,7 +223,7 @@ fn clear_captured_password(state: &mut InstallerState) {
 /// to "0 GiB"; whole GiB stays GiB, anything else is exact
 /// MiB rather than a rounded GiB.
 fn format_size_mib(size_mib: u64) -> String {
-    if size_mib >= 1024 && size_mib % 1024 == 0 {
+    if size_mib >= 1024 && size_mib.is_multiple_of(1024) {
         format!("{} GiB", size_mib / 1024)
     } else {
         format!("{size_mib} MiB")
@@ -733,7 +733,6 @@ impl App {
         } else if id.starts_with("field:") {
             self.focus.focus(id);
             self.pending_focus = Some(id.to_string());
-            return;
         } else {
             match id {
                 "fs:ext4" => s.root_fs = RootFs::Ext4,
@@ -4546,12 +4545,12 @@ fn run_invoke_helper_cli(args: &[String]) -> i32 {
                             Ok(s) => Ok(Some(s)),
                             Err(e) => {
                                 eprintln!("crabby-installer: {name} fd: {e}");
-                                return Err(1);
+                                Err(1)
                             }
                         },
                         Err(e) => {
                             eprintln!("crabby-installer: {name} fd: {e}");
-                            return Err(1);
+                            Err(1)
                         }
                     }
                 }

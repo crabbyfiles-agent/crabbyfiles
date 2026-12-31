@@ -682,7 +682,7 @@ fn base64_decode(input: &str) -> Option<Vec<u8>> {
         }
     }
     let bytes = input.as_bytes();
-    if bytes.is_empty() || bytes.len() % 4 != 0 {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
         return None;
     }
     let pad = bytes.iter().rev().take_while(|b| **b == b'=').count();
@@ -698,7 +698,7 @@ fn base64_decode(input: &str) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
-    for chunk in bytes.chunks_exact(4) {
+    for chunk in bytes.as_chunks::<4>().0 {
         let mut n: u32 = 0;
         for &b in chunk {
             n <<= 6;
@@ -1133,7 +1133,7 @@ pub fn verify_certificate_verify(
             .p256_key()
             .map(|k| k.verify(HashAlg::Sha256, &content, signature))
             .unwrap_or(false),
-        0x0804 | 0x0805 | 0x0806 => {
+        0x0804..=0x0806 => {
             let hash = match scheme {
                 0x0804 => HashAlg::Sha256,
                 0x0805 => HashAlg::Sha384,
@@ -1769,12 +1769,14 @@ fn parse_encrypted_extensions(
                 // of u16 groups — non-empty, no zero/duplicate group.
                 if ext.len() < 4
                     || u16::from_be_bytes([ext[0], ext[1]]) as usize != ext.len() - 2
-                    || (ext.len() - 2) % 2 != 0
+                    || !(ext.len() - 2).is_multiple_of(2)
                 {
                     return protocol("malformed supported_groups in EncryptedExtensions");
                 }
                 let groups: Vec<u16> = ext[2..]
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|c| u16::from_be_bytes([c[0], c[1]]))
                     .collect();
                 if groups.contains(&0)

@@ -25,19 +25,10 @@ fn query_over_cap(query: &str) -> bool {
     query.len() > MAX_SEARCH_QUERY_CHARS * 4 || query.chars().count() > MAX_SEARCH_QUERY_CHARS
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct SearchOptions {
     pub case_sensitive: bool,
     pub whole_word: bool,
-}
-
-impl Default for SearchOptions {
-    fn default() -> Self {
-        SearchOptions {
-            case_sensitive: false,
-            whole_word: false,
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

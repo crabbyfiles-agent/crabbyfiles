@@ -2108,21 +2108,15 @@ impl Secret {
         }
         if bytes.is_empty() {
             // Zero the rejected copy too.
-            for b in &mut bytes {
-                *b = 0;
-            }
+            bytes.fill(0);
             return Err("secret is empty".into());
         }
         if bytes.len() > MAX_SECRET_BYTES {
-            for b in &mut bytes {
-                *b = 0;
-            }
+            bytes.fill(0);
             return Err(format!("secret exceeds {MAX_SECRET_BYTES} bytes"));
         }
         if bytes.contains(&0) || bytes.contains(&b'\n') || bytes.contains(&b'\r') {
-            for b in &mut bytes {
-                *b = 0;
-            }
+            bytes.fill(0);
             return Err("secret must be a single line without NUL bytes".into());
         }
         // Both secrets are typed text: non-UTF-8 bytes would
@@ -2130,9 +2124,7 @@ impl Secret {
         // the login/LUKS prompt, and lossy character counting
         // would misjudge the length floor.
         if std::str::from_utf8(&bytes).is_err() {
-            for b in &mut bytes {
-                *b = 0;
-            }
+            bytes.fill(0);
             return Err("secret must be valid UTF-8 text".into());
         }
         Ok(Secret(bytes))
@@ -2168,9 +2160,7 @@ impl Secret {
     /// Overwrite the bytes in place (used after transport /
     /// hashing, before drop, so the live window is minimal).
     pub fn clear(&mut self) {
-        for b in &mut self.0 {
-            *b = 0;
-        }
+        self.0.fill(0);
         std::hint::black_box(&self.0);
         self.0.clear();
     }
@@ -2185,9 +2175,7 @@ impl std::fmt::Debug for Secret {
 
 impl Drop for Secret {
     fn drop(&mut self) {
-        for b in &mut self.0 {
-            *b = 0;
-        }
+        self.0.fill(0);
         std::hint::black_box(&self.0);
     }
 }
@@ -3257,7 +3245,7 @@ mod tests {
         let reseal_lines = |f: &dyn Fn(&str) -> Option<String>| -> String {
             let out: String = body
                 .lines()
-                .filter_map(|l| f(l))
+                .filter_map(f)
                 .map(|l| format!("{l}\n"))
                 .collect();
             seal_body(&out)

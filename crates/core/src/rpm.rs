@@ -546,11 +546,7 @@ mod tests {
     use super::*;
 
     fn fixture(hex: &str) -> Vec<u8> {
-        let hex: String = hex.chars().filter(|c| !c.is_whitespace()).collect();
-        (0..hex.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
-            .collect()
+        foundation::fixture::fixture_hex_char(hex)
     }
 
     #[test]

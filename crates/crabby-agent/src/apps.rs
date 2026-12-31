@@ -2128,7 +2128,7 @@ fn response_json(r: &AgentResponse) -> Json {
                                 ("label", Json::s(i.kind.label())),
                                 (
                                     "suggestion",
-                                    i.suggestion.as_ref().map(|s| Json::s(s)).unwrap_or(Json::Null),
+                                    i.suggestion.as_ref().map(Json::s).unwrap_or(Json::Null),
                                 ),
                             ])
                         })

@@ -1809,7 +1809,7 @@ pub fn event_to_jscalendar(ev: &Event) -> JVal {
 pub fn import_jscalendar(json: &str, calendar_id: &str) -> JsCalResult<ImportReport> {
     let j = parse_json(json)?;
     let mut report = ImportReport::default();
-    let mut ingest = |obj: &JVal, report: &mut ImportReport| -> JsCalResult<()> {
+    let ingest = |obj: &JVal, report: &mut ImportReport| -> JsCalResult<()> {
         let (ev, losses) = event_from_jscalendar(obj, calendar_id)?;
         report.events.push(ev);
         report.losses.extend(losses);

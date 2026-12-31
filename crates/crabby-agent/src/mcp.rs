@@ -110,11 +110,9 @@ pub fn handle_message(
         ]));
     }
     let id = msg.get("id").cloned();
-    if id.is_none() {
-        // Notification (initialized, cancelled, …): no reply,
-        // and never executed as a request.
-        return None;
-    }
+    // Notification (initialized, cancelled, …): no reply,
+    // and never executed as a request.
+    id.as_ref()?;
     let id = id.unwrap();
     // Strict envelope, fail closed: a frame that is not a
     // well-formed JSON-RPC 2.0 request must not reach dispatch

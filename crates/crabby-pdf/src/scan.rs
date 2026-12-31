@@ -1922,7 +1922,9 @@ fn read_xref_stream(
     };
     let index = match dict_int_list(&obj.dict, "Index")? {
         Some(list) if list.len() % 2 == 0 && !list.is_empty() => list
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|p| (p[0], p[1]))
             .collect::<Vec<_>>(),
         Some(_) => return Err("xref stream has invalid /Index".into()),
@@ -3284,7 +3286,9 @@ pub(crate) fn decode_hex_bytes(hex: &[u8]) -> Vec<u8> {
 pub fn decode_pdf_string(bytes: &[u8]) -> String {
     if bytes.len() >= 2 && bytes[0] == 0xfe && bytes[1] == 0xff {
         let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
             .collect();
         return String::from_utf16_lossy(&units);
@@ -4158,11 +4162,10 @@ fn font_encoding_map(
             let dict: &str = if rest.starts_with("<<") {
                 dict_text = extract_balanced_dict(rest)?.0.to_string();
                 &dict_text
-            } else if let Some(r) = parse_ref(rest) {
+            } else {
+                let r = parse_ref(rest)?;
                 dict_text = objects.get(&r)?.dict.clone();
                 &dict_text
-            } else {
-                return None;
             };
             let base = dict_name(dict, "BaseEncoding");
             let diffs = match key_value_rest(dict, "Differences") {
@@ -4536,23 +4539,21 @@ fn extract_content(
                             push_capped(out, "\n", truncated);
                         }
                     }
-                    "Do" => {
-                        if visible(&marked) {
-                            if let Some(name) = names.last().cloned() {
-                                enter_form(
-                                    &name,
-                                    resources,
-                                    page_resources,
-                                    objects,
-                                    optional_content,
-                                    depth,
-                                    stack,
-                                    budget,
-                                    &current_font,
-                                    out,
-                                    truncated,
-                                );
-                            }
+                    "Do" if visible(&marked) => {
+                        if let Some(name) = names.last().cloned() {
+                            enter_form(
+                                &name,
+                                resources,
+                                page_resources,
+                                objects,
+                                optional_content,
+                                depth,
+                                stack,
+                                budget,
+                                &current_font,
+                                out,
+                                truncated,
+                            );
                         }
                     }
                     _ => {}
@@ -5122,7 +5123,7 @@ pub fn format_pdf_date(raw: &str) -> String {
     // YYYY[MM[DD[HH[mm[SS]]]]] only, with in-range fields:
     // formatting D:20269999 as "2026-99-99" presents a corrupt
     // date as a real one; verbatim is the honest answer.
-    if digits.len() < 4 || digits.len() > 14 || digits.len() % 2 != 0 {
+    if digits.len() < 4 || digits.len() > 14 || !digits.len().is_multiple_of(2) {
         return raw.trim().to_string();
     }
     let field = |a: usize| -> u32 {
@@ -5741,7 +5742,9 @@ fn link_annotations(
                     if nums.len() > 64 * 8 {
                         truncated = true;
                     }
-                    nums.chunks_exact(8)
+                    nums.as_chunks::<8>()
+                        .0
+                        .iter()
                         .take(64)
                         .map(|c| [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])
                         .collect()
@@ -5936,14 +5939,14 @@ fn xmp_metadata(catalog: &str, objects: &HashMap<u32, Object>) -> Option<XmpMeta
     let xml = &xml;
     let cap = |s: Option<String>| s.map(|v| v.chars().take(4096).collect());
     let xmp = XmpMetadata {
-        title: cap(xmp_element(&xml, "dc:title")),
-        creators: xmp_list(&xml, "dc:creator"),
-        description: cap(xmp_element(&xml, "dc:description")),
-        keywords: cap(xmp_element(&xml, "pdf:Keywords")),
-        producer: cap(xmp_element(&xml, "pdf:Producer")),
-        create_date: cap(xmp_element(&xml, "xmp:CreateDate")),
-        modify_date: cap(xmp_element(&xml, "xmp:ModifyDate")),
-        metadata_date: cap(xmp_element(&xml, "xmp:MetadataDate")),
+        title: cap(xmp_element(xml, "dc:title")),
+        creators: xmp_list(xml, "dc:creator"),
+        description: cap(xmp_element(xml, "dc:description")),
+        keywords: cap(xmp_element(xml, "pdf:Keywords")),
+        producer: cap(xmp_element(xml, "pdf:Producer")),
+        create_date: cap(xmp_element(xml, "xmp:CreateDate")),
+        modify_date: cap(xmp_element(xml, "xmp:ModifyDate")),
+        metadata_date: cap(xmp_element(xml, "xmp:MetadataDate")),
     };
     (!xmp.is_empty()).then_some(xmp)
 }
@@ -7753,7 +7756,7 @@ mod proof3_tests {
     fn proof3_flat_decode_cap_is_signalled_not_silent() {
         // 600k codes x 32 chars = 19.2M decoded, past the cap.
         let mut content = b"BT /F1 12 Tf (".to_vec();
-        content.extend(std::iter::repeat(b'A').take(600_000));
+        content.extend(std::iter::repeat_n(b'A', 600_000));
         content.extend_from_slice(b") Tj ET");
         let (text, truncated) = extract_text_with_fonts_capped(&content, &expanding_font());
         assert!(truncated, "capped decode must be signalled");
@@ -7769,7 +7772,7 @@ mod proof3_tests {
         let mut content = b"BT /F1 12 Tf [".to_vec();
         for _ in 0..40 {
             content.push(b'(');
-            content.extend(std::iter::repeat(b'A').take(20_000));
+            content.extend(std::iter::repeat_n(b'A', 20_000));
             content.extend_from_slice(b") -300 ");
         }
         content.extend_from_slice(b"] TJ ET");
@@ -7793,7 +7796,7 @@ mod proof3_tests {
             )
         };
         let mut content = b"BT /F1 12 Tf (".to_vec();
-        content.extend(std::iter::repeat(b'A').take(600_000));
+        content.extend(std::iter::repeat_n(b'A', 600_000));
         content.extend_from_slice(b") Tj ET");
         let stream = |data: &[u8]| {
             let mut out = format!("<< /Length {} >>\nstream\n", data.len()).into_bytes();

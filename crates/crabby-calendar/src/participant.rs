@@ -177,12 +177,10 @@ impl Participant {
     /// `mailto:` stripped, lowercased) for attendee reconciliation.
     pub fn match_keys(&self) -> Vec<String> {
         let mut keys = Vec::new();
-        for raw in [&self.calendar_address, &self.email] {
-            if let Some(v) = raw {
-                let k = normalize_address(v);
-                if !k.is_empty() && !keys.contains(&k) {
-                    keys.push(k);
-                }
+        for v in [&self.calendar_address, &self.email].into_iter().flatten() {
+            let k = normalize_address(v);
+            if !k.is_empty() && !keys.contains(&k) {
+                keys.push(k);
             }
         }
         keys

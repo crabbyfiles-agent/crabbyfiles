@@ -267,9 +267,7 @@ pub fn parse_pressure_some_avg10(text: &str) -> Option<f32> {
                     return None;
                 }
                 found = canon_decimal2(v, 100.0);
-                if found.is_none() {
-                    return None;
-                }
+                found?;
             }
         }
     }
@@ -1566,7 +1564,7 @@ pub fn filter_rows<'a>(rows: &'a [ProcRow], query: &str) -> Vec<&'a ProcRow> {
 /// canonical process-tree model ([`proctree`]): duplicate
 /// pids count once, and a child whose recorded parent pid
 /// has been reused by a younger process is not a child.
-pub fn children_of<'a>(rows: &'a [ProcRow], pid: u32) -> Vec<&'a ProcRow> {
+pub fn children_of(rows: &[ProcRow], pid: u32) -> Vec<&ProcRow> {
     let canonical = proctree::canonical_rows(rows);
     proctree::children_map(&canonical)
         .remove(&pid)

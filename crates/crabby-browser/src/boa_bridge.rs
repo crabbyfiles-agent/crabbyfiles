@@ -1096,10 +1096,7 @@ mod host {
                     } else {
                         (&mut p.storage, &mut p.storage_bytes)
                     };
-                    let replaced = map
-                        .get(&k)
-                        .map(|old| k.len() + old.len())
-                        .unwrap_or(0);
+                    let replaced = map.get(&k).map(|old| k.len() + old.len()).unwrap_or(0);
                     let projected = *total - replaced + k.len() + v.len();
                     if projected > crate::storage::MAX_STORAGE_BYTES_PER_ORIGIN
                         || (replaced == 0
@@ -1604,7 +1601,11 @@ mod tests {
             "fetchNative=undefined",
             "driver=undefined",
         ] {
-            assert!(r.console.iter().any(|c| c == want), "{want} in {:?}", r.console);
+            assert!(
+                r.console.iter().any(|c| c == want),
+                "{want} in {:?}",
+                r.console
+            );
         }
         // Dynamic inline: nonce carried through structured
         // queue; unnonced and delimiter-smuggling payloads
@@ -1615,8 +1616,17 @@ mod tests {
         );
         let r = super::run_page_scripts_boa(&mut doc);
         assert!(doc.plain_text().contains("nonced"), "{}", doc.plain_text());
-        assert!(!doc.plain_text().contains("unnonced"), "{}", doc.plain_text());
-        assert!(r.skipped >= 1, "skipped={} errors={:?}", r.skipped, r.errors);
+        assert!(
+            !doc.plain_text().contains("unnonced"),
+            "{}",
+            doc.plain_text()
+        );
+        assert!(
+            r.skipped >= 1,
+            "skipped={} errors={:?}",
+            r.skipped,
+            r.errors
+        );
         // connect-src 'none': fetch blocked before any network.
         let mut doc = crate::engine::parse_html(
             "<html><head><meta http-equiv='Content-Security-Policy' content=\"script-src 'unsafe-inline'; connect-src 'none'\"></head><body><script>fetch('https://evil.example/').then(()=>console.log('fetch=allowed')).catch(()=>console.log('fetch=blocked'));</script></body></html>",

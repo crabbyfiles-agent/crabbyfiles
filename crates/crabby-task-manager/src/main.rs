@@ -838,7 +838,7 @@ impl App {
                 Some(id) => kill_process_verified(id, signal),
                 None => kill_process(pid, signal),
             }
-            .map_or_else(|e| e, |m| m);
+            .unwrap_or_else(|e| e);
             // Give the process a moment, then show the result honestly.
             std::thread::sleep(Duration::from_millis(150));
             self.refresh();

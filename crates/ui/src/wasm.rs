@@ -1135,7 +1135,7 @@ fn decode_instrs(
         let instr = match op {
             0x00 => Instr::Unreachable,
             0x01 => Instr::Nop,
-            0x02 | 0x03 | 0x04 => {
+            0x02..=0x04 => {
                 let ty = read_block_type(r)?;
                 blocks.push((code.len(), op == 0x04, None));
                 match op {

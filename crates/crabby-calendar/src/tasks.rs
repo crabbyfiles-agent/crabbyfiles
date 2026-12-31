@@ -449,7 +449,7 @@ impl Task {
 }
 
 /// Sorted copy of task references for display.
-pub fn sorted_tasks<'a>(tasks: &'a [Task], now: DateTime) -> Vec<&'a Task> {
+pub fn sorted_tasks(tasks: &[Task], now: DateTime) -> Vec<&Task> {
     let mut out: Vec<&Task> = tasks.iter().collect();
     // Cached key: sort_key allocates the lowercased summary,
     // so build it once per task, not twice per comparison.
@@ -457,7 +457,7 @@ pub fn sorted_tasks<'a>(tasks: &'a [Task], now: DateTime) -> Vec<&'a Task> {
     out
 }
 
-pub fn overdue_tasks<'a>(tasks: &'a [Task], now: DateTime) -> Vec<&'a Task> {
+pub fn overdue_tasks(tasks: &[Task], now: DateTime) -> Vec<&Task> {
     sorted_tasks(tasks, now)
         .into_iter()
         .filter(|t| t.is_overdue(now))
@@ -465,7 +465,7 @@ pub fn overdue_tasks<'a>(tasks: &'a [Task], now: DateTime) -> Vec<&'a Task> {
 }
 
 /// Open tasks due on `date` (all-day dues match their date).
-pub fn tasks_due_on<'a>(tasks: &'a [Task], date: Date) -> Vec<&'a Task> {
+pub fn tasks_due_on(tasks: &[Task], date: Date) -> Vec<&Task> {
     let now = DateTime::midnight(date);
     sorted_tasks(tasks, now)
         .into_iter()
@@ -474,7 +474,7 @@ pub fn tasks_due_on<'a>(tasks: &'a [Task], date: Date) -> Vec<&'a Task> {
 }
 
 /// Open tasks due in `[from, to)`.
-pub fn tasks_due_between<'a>(tasks: &'a [Task], from: DateTime, to: DateTime) -> Vec<&'a Task> {
+pub fn tasks_due_between(tasks: &[Task], from: DateTime, to: DateTime) -> Vec<&Task> {
     sorted_tasks(tasks, from)
         .into_iter()
         .filter(|t| t.status.is_open() && t.due.map(|d| d >= from && d < to).unwrap_or(false))
@@ -1105,7 +1105,7 @@ fn blocked_by_indexed(by_uid: &std::collections::HashMap<&str, &Task>, task: &Ta
 
 /// Open tasks with no unmet dependency, in due order
 /// ([`sorted_tasks`] order) — the "what can I start now" list.
-pub fn ready_tasks<'a>(tasks: &'a [Task], now: DateTime) -> Vec<&'a Task> {
+pub fn ready_tasks(tasks: &[Task], now: DateTime) -> Vec<&Task> {
     // One uid index for the whole list: calling
     // task_blocked_by per task rescanned all tasks per
     // relation (quadratic in task count).
@@ -1822,7 +1822,7 @@ mod tests {
         // duplicate remote twin is matched (no downloads
         // or deletes planned for them afterwards).
         let mut local: Vec<Task> = (0..200)
-            .map(|i| Task::new(&format!("t{i}"), "cal", "Task"))
+            .map(|i| Task::new(format!("t{i}"), "cal", "Task"))
             .collect();
         local.push(Task::new("dup-local", "cal", "A"));
         local.push(Task::new("dup-local", "cal", "B"));
@@ -1877,7 +1877,7 @@ mod tests {
         // discovered in DFS order, deduped, capped at 64.
         let mut tasks: Vec<Task> = Vec::new();
         for i in 0..300 {
-            let mut t = Task::new(&format!("n{i:03}"), "c", "T");
+            let mut t = Task::new(format!("n{i:03}"), "c", "T");
             if i + 1 < 300 {
                 t.relations.push(TaskRelation {
                     reltype: TaskRelType::DependsOn,
@@ -1963,7 +1963,7 @@ mod tests {
         };
         let mut tasks: Vec<Task> = Vec::new();
         for i in 0..10_000usize {
-            let mut t = Task::new(&format!("n{i:05}"), "c", "T");
+            let mut t = Task::new(format!("n{i:05}"), "c", "T");
             if i > 0 {
                 for _ in 0..8 {
                     t.relations.push(rel("n00000".into()));
@@ -1995,7 +1995,7 @@ mod tests {
         // stack overflow.
         let mut chain: Vec<Task> = Vec::new();
         for i in 0..20_000usize {
-            let mut t = Task::new(&format!("n{i:05}"), "c", "T");
+            let mut t = Task::new(format!("n{i:05}"), "c", "T");
             if i + 1 < 20_000 {
                 t.relations.push(rel(format!("n{:05}", i + 1)));
             }
@@ -2110,7 +2110,7 @@ mod tests {
         };
         let mut tasks: Vec<Task> = Vec::new();
         for i in 0..2_000usize {
-            let mut t = Task::new(&format!("n{i:05}"), "c", "T");
+            let mut t = Task::new(format!("n{i:05}"), "c", "T");
             if i + 1 < 2_000 {
                 t.relations.push(rel(format!("n{:05}", i + 1)));
             } else {

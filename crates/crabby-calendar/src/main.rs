@@ -3331,7 +3331,7 @@ impl App {
     /// free/busy here, so they read as free inside working
     /// hours — the dialog says so, never invents their time.
     fn open_scheduling(&mut self) {
-        let Some(Dialog::New(form)) = std::mem::replace(&mut self.dialog, None) else {
+        let Some(Dialog::New(form)) = self.dialog.take() else {
             return;
         };
         let window_days = 7;
@@ -3893,7 +3893,7 @@ impl App {
                 }
             }
             "scheduling:back" => {
-                if let Some(Dialog::Scheduling(sf)) = std::mem::replace(&mut self.dialog, None) {
+                if let Some(Dialog::Scheduling(sf)) = self.dialog.take() {
                     self.dialog = Some(Dialog::New(sf.return_form));
                     self.editing = true;
                     self.pending_focus = Some("form:find-time".into());
@@ -3907,9 +3907,7 @@ impl App {
                     _ => None,
                 };
                 if let Some((start, end)) = chosen {
-                    if let Some(Dialog::Scheduling(mut sf)) =
-                        std::mem::replace(&mut self.dialog, None)
-                    {
+                    if let Some(Dialog::Scheduling(mut sf)) = self.dialog.take() {
                         sf.return_form.date = start.date;
                         sf.return_form.start_hour = start.time.hour;
                         sf.return_form.start_minute = start.time.minute;
@@ -4573,13 +4571,13 @@ impl App {
                     self.pending_focus = Some("sync-configure".into());
                 }
             }
-            "caldav:sync" => {
-                if matches!(self.dialog, Some(Dialog::CalDav(_))) && self.save_caldav_form() {
-                    self.dialog = None;
-                    self.editing = true;
-                    self.pending_focus = Some("sync-configure".into());
-                    self.start_caldav_sync();
-                }
+            "caldav:sync"
+                if matches!(self.dialog, Some(Dialog::CalDav(_))) && self.save_caldav_form() =>
+            {
+                self.dialog = None;
+                self.editing = true;
+                self.pending_focus = Some("sync-configure".into());
+                self.start_caldav_sync();
             }
             _ => {}
         }
@@ -9171,7 +9169,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     .group(app.locale.caldav_fields)
                     .disabled(blocked),
                 );
-                if app.caldav_session.conflicts.first().is_some() {
+                if !app.caldav_session.conflicts.is_empty() {
                     for (rect, id, label) in [
                         (
                             conflict_btns[0],

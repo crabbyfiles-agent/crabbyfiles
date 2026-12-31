@@ -46,7 +46,7 @@ ttev registries still assert **1,295**; which number a real client
 sees is recorded as owed in
 [`docs/TESTING_BACKLOG.md`](docs/TESTING_BACKLOG.md), so neither
 figure is presented here as settled. There are
-**52 crates** (51 workspace + quarantined `tls-rustls`) and
+**52 crates** (51 workspace crates + quarantined `tls-rustls`) and
 **3,238 screenshots** in [`screenshots/`](screenshots/README.md), organized
 by OS function and verified in Light, Dark and Glass. Signing, standalone
 installers, and real-Mac, Wayland-compositor and real-LAN proof are still
@@ -444,7 +444,7 @@ audit logs and undo. See [docs/AGENT_API.md](docs/AGENT_API.md) and
 
 Own platform layer, renderer, text engine and widgets in pure Rust;
 audited pure-Rust dependencies only, exact-pinned with justification and
-cargo-audit per dependency. 52 crates (51 workspace + quarantined
+cargo-audit per dependency. 52 crates (51 workspace crates + quarantined
 `tls-rustls`): the explorer and engine, 19 suite
 apps, shell, Settings, system tools and the agent API. Design tokens are
 shared between the OS and [crabbyfiles.com](https://crabbyfiles.com) so the

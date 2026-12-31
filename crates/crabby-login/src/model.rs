@@ -716,19 +716,10 @@ pub const KEYBOARDS: &[KeyboardLayout] = &[
 /// to the greeter session is compositor/OS work (xkbcommon
 /// keymap, `localectl`, per-user AccountsService `Language` /
 /// `X11Layout`) and is not done in this preview.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct LocalePicker {
     pub locale: usize,
     pub keyboard: usize,
-}
-
-impl Default for LocalePicker {
-    fn default() -> Self {
-        Self {
-            locale: 0,
-            keyboard: 0,
-        }
-    }
 }
 
 impl LocalePicker {

@@ -429,18 +429,16 @@ impl App {
                     self.confirm_close = None;
                     self.status = "Close cancelled. No model window was closed.".into();
                 }
-                "dialog:confirm" => {
-                    if self.confirm_still_valid() {
-                        if let Some(confirm) = self.confirm_close.take() {
-                            match self.wm.close_window(confirm.id) {
-                                Ok(gone) => {
-                                    self.status = format!(
-                                        "Closed model window {} after confirmation (model only).",
-                                        clean_label(&gone.title)
-                                    )
-                                }
-                                Err(e) => self.status = clean_label(&e),
+                "dialog:confirm" if self.confirm_still_valid() => {
+                    if let Some(confirm) = self.confirm_close.take() {
+                        match self.wm.close_window(confirm.id) {
+                            Ok(gone) => {
+                                self.status = format!(
+                                    "Closed model window {} after confirmation (model only).",
+                                    clean_label(&gone.title)
+                                )
                             }
+                            Err(e) => self.status = clean_label(&e),
                         }
                     }
                 }

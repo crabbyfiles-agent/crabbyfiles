@@ -220,7 +220,7 @@ pub fn dbus_notify_to_new(params: &DBusNotifyParams) -> NewNotification {
     // At most 5 action pairs survive the model; scan no more
     // than a few candidates, each bounded.
     let mut seen_action_keys: Vec<String> = Vec::new();
-    for pair in params.action_pairs.chunks_exact(2).take(8) {
+    for pair in params.action_pairs.as_chunks::<2>().0.iter().take(8) {
         let key = bounded(&pair[0], 128);
         let label = bounded(&pair[1], 128);
         // Duplicate keys are ambiguous (which label/target
@@ -668,9 +668,7 @@ pub fn parse_session_bus_address(addr: &str) -> Option<String> {
         }
         if is_unix {
             found = socket;
-            if found.is_none() {
-                return None;
-            }
+            found.as_ref()?;
         }
     }
     found

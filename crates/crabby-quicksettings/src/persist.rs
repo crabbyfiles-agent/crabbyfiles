@@ -1554,12 +1554,9 @@ mod proof156_tests {
             "crabby-quicksettings 1\nschedule dnd off 01:00 02:00\n",
             "crabby-quicksettings 1\nschedule dnd 01:00 02:00 junk\n",
         ] {
-            match deserialize(text) {
-                Ok((state, repairs)) => {
-                    assert_eq!(state, QuickState::default(), "{text:?} applied");
-                    assert!(!repairs.is_empty(), "{text:?} silent");
-                }
-                Err(_) => {}
+            if let Ok((state, repairs)) = deserialize(text) {
+                assert_eq!(state, QuickState::default(), "{text:?} applied");
+                assert!(!repairs.is_empty(), "{text:?} silent");
             }
         }
         let (_s, _r, pins) = deserialize_with_tray_pins(

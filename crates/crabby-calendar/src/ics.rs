@@ -1481,10 +1481,8 @@ fn scan_vtimezones(
                         }
                     }
                 }
-                Some("VTIMEZONE") => {
-                    if tz_props.len() < MAX_PROPS_PER_EVENT {
-                        tz_props.push(prop);
-                    }
+                Some("VTIMEZONE") if tz_props.len() < MAX_PROPS_PER_EVENT => {
+                    tz_props.push(prop);
                 }
                 _ => {}
             },
@@ -2096,11 +2094,11 @@ fn build_event(
                 ),
             );
             p.param("CN")
-                .map(|s| sanitize_imported_text(s))
+                .map(sanitize_imported_text)
                 .unwrap_or_default()
         } else {
             p.param("CN")
-                .map(|s| sanitize_imported_text(s))
+                .map(sanitize_imported_text)
                 .unwrap_or_else(|| sanitize_imported_text(value))
         };
     }
@@ -2234,11 +2232,11 @@ fn build_event(
                 ),
             );
             p.param("CN")
-                .map(|s| sanitize_imported_text(s))
+                .map(sanitize_imported_text)
                 .unwrap_or_default()
         } else {
             p.param("CN")
-                .map(|s| sanitize_imported_text(s))
+                .map(sanitize_imported_text)
                 .unwrap_or_else(|| sanitize_imported_text(&addr))
         };
         if !who.is_empty() && event.attendees.len() < 5_000 && seen_attendees.insert(who.clone()) {

@@ -498,7 +498,7 @@ pub fn plan_merge(store: &Store, cluster: &[Id]) -> Result<MergePlan, String> {
         .or_else(|| notes.iter().find_map(|n| n.notebook_id));
     let reminder = notes
         .iter()
-        .filter_map(|n| n.reminder.clone())
+        .filter_map(|n| n.reminder)
         .filter(|r| !r.done)
         .min_by_key(|r| r.at);
     let have: HashSet<String> = survivor.attachments.iter().map(attachment_key).collect();
@@ -711,7 +711,7 @@ pub fn apply_merge(
         s.archived = plan.archived;
         s.notebook_id = plan.notebook_id;
         if plan.reminder.is_some() {
-            s.reminder = plan.reminder.clone();
+            s.reminder = plan.reminder;
         }
         let attachments_added = fresh_attachments.len();
         s.attachments.extend(fresh_attachments);

@@ -476,7 +476,10 @@ fn finish_command(
             && crate::bounded::redact_cmdline(&format!("{prev} probe")) != format!("{prev} probe");
         let masked = if prev_is_secret_flag {
             "\u{2022}\u{2022}\u{2022}".to_string()
-        } else if arg.contains('=') && crate::bounded::redact_cmdline(&arg).contains('\u{2022}') {
+        } else if arg.contains('=')
+            && (crate::bounded::redact_cmdline(&arg).contains('\u{2022}')
+                || crate::bounded::redact_cmdline(&arg).contains("[redacted]"))
+        {
             let key = arg.split('=').next().unwrap_or_default();
             format!("{key}=\u{2022}\u{2022}\u{2022}")
         } else {
@@ -492,16 +495,26 @@ fn finish_command(
             crate::bounded::MAX_ARG_CHARS,
         ));
     }
-    // Redact a credential-shaped program token (`--token=x`
-    // in program position) without letting the cmdline
+    // Redact a credential-shaped program token in program
+    // position by the same category as argument position,
+    // whatever joined spelling carries it (`bindpw=...`,
+    // `bindpw-...`, `bindpw:...`, `bindpw&equals;...`,
+    // `bindpw%3d...`), without letting the cmdline
     // redactor's whitespace handling eat a quoted/escaped
-    // space that is part of the program path.
+    // space that is part of the program path: only a
+    // redaction that introduces a marker replaces the
+    // raw token, so a benign program path stands exact.
+    let redacted_program = crate::bounded::redact_cmdline(&raw_program);
+    let marker_count =
+        |text: &str| text.matches("[redacted]").count() + text.matches('\u{2022}').count();
     let program = crate::bounded::truncate_chars(
         &if raw_program.contains('=')
-            && crate::bounded::redact_cmdline(&raw_program).contains('\u{2022}')
+            && marker_count(&redacted_program) > marker_count(&raw_program)
         {
             let key = raw_program.split('=').next().unwrap_or_default();
             format!("{key}=\u{2022}\u{2022}\u{2022}")
+        } else if marker_count(&redacted_program) > marker_count(&raw_program) {
+            redacted_program
         } else {
             raw_program.clone()
         },
@@ -853,8 +866,9 @@ pub fn parse_windows_run_command(command: &str) -> ParsedStartupCommand {
 
 /// Which Windows Run key a record came from. The same value
 /// name in different scopes both run at login.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub enum WindowsRunScope {
+    #[default]
     CurrentUser,
     LocalMachine,
     CurrentUserOnce,
@@ -1121,12 +1135,14 @@ pub fn decode_registry_string(value: &WindowsRegistryValue) -> Result<String, Re
     if value.value_type != REG_SZ && value.value_type != REG_EXPAND_SZ {
         return Err(RegistryValueIssue::UnsupportedType(value.value_type));
     }
-    if value.data.len() % 2 != 0 {
+    if !value.data.len().is_multiple_of(2) {
         return Err(RegistryValueIssue::OddByteLength);
     }
     let units: Vec<u16> = value
         .data
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .take_while(|u| *u != 0)
         .collect();
@@ -1255,12 +1271,6 @@ pub struct WindowsRegistryKeyData {
     pub values: Vec<WindowsRegistryValue>,
 }
 
-impl Default for WindowsRunScope {
-    fn default() -> Self {
-        Self::CurrentUser
-    }
-}
-
 /// What building registry entries had to leave out, so the
 /// scan note can say it instead of silently shrinking.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1273,10 +1283,7 @@ pub struct WindowsRegistryScanStats {
     pub unknown_approved: usize,
 }
 
-fn approved_lookup<'a>(
-    approved: &'a [WindowsRegistryValue],
-    name: &str,
-) -> Option<StartupApprovedState> {
+fn approved_lookup(approved: &[WindowsRegistryValue], name: &str) -> Option<StartupApprovedState> {
     // Value names are case-insensitive on Windows. On a
     // (hostile/merged) duplicate, Disabled wins over Enabled
     // and Unknown over Enabled: never claim a possibly
@@ -3859,7 +3866,7 @@ pub(crate) fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), String
                 let _ = std::fs::remove_file(&tmp);
                 format!("cannot replace {}: {e}", path.display())
             })
-            .and_then(|()| {
+            .map(|()| {
                 // Durability of the rename itself (Unix; a
                 // directory handle cannot be synced this way on
                 // Windows, where rename is still atomic).
@@ -3869,7 +3876,6 @@ pub(crate) fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), String
                         let _ = dir_file.sync_all();
                     }
                 }
-                Ok(())
             });
     }
     Err(format!(
@@ -4740,10 +4746,10 @@ mod tests {
         // Minimal MS-SHLLINK file: LinkInfo Unicode local
         // base + suffix, StringData name/arguments.
         fn push_u16(out: &mut Vec<u8>, v: u16) {
-            out.extend_from_slice(&v.to_le_bytes());
+            foundation::checksum::put_u16(out, v)
         }
         fn push_u32(out: &mut Vec<u8>, v: u32) {
-            out.extend_from_slice(&v.to_le_bytes());
+            foundation::checksum::put_u32(out, v)
         }
         fn utf16z(s: &str) -> Vec<u8> {
             let mut out = Vec::new();
@@ -5292,6 +5298,18 @@ mod tests {
             ("/opt/\"my app\"/run", "/opt/my app/run", &[]),
             ("prog \"a\"b\"c\"", "prog", &["abc"]),
             ("prog --token secret123", "prog", &["--token", "•••"]),
+            // Shared-marker parity: a union-key assignment
+            // masks in program and argument position alike.
+            ("bindpw=hunter2", "bindpw=•••", &[]),
+            ("prog bindpw=hunter2", "prog", &["bindpw=•••"]),
+            // Program position judges by the same
+            // category as argument position, whatever
+            // joined spelling carries the credential.
+            ("bindpw-plainsecret", "bindpw-[redacted]", &[]),
+            ("bindpw:plainsecret", "bindpw:[redacted]", &[]),
+            ("bindpw&equals;plainsecret", "bindpw&equals;[redacted]", &[]),
+            ("bindpw%3dplainsecret", "bindpw%3d[redacted]", &[]),
+            ("prog bindpw-plainsecret", "prog", &["bindpw-[redacted]"]),
             ("prog --token \"a b\"", "prog", &["--token", "•••"]),
             ("prog --token=secret123", "prog", &["--token=•••"]),
             (

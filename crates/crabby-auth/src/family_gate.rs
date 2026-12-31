@@ -356,7 +356,7 @@ fn near_match_name(a: &str, b: &str) -> bool {
                 let n = c as u32 - 0xac00;
                 out.push(char::from_u32(0x1100 + n / 588).unwrap_or(c));
                 out.push(char::from_u32(0x1161 + (n % 588) / 28).unwrap_or(c));
-                if n % 28 != 0 {
+                if !n.is_multiple_of(28) {
                     out.push(char::from_u32(0x11a7 + n % 28).unwrap_or(c));
                 }
                 continue;
@@ -2179,11 +2179,11 @@ mod auth2_family_fail_open_tests {
 
     #[test]
     fn auth2_invalid_reader_and_none_max_age_fail_closed() {
-        let allowed = parse_family_gate(&format!(
+        let allowed = parse_family_gate(
             "crabby-family-gate 3\nchild\troshan\ndate\t2026-12-18\nhour\t21\n\
              decision\tallowed\nremaining-mins\t45\ncategory\tnone\napp\tPaint\n\
-             writer-pid\t4242\nupdated-epoch-secs\t1000000\n"
-        ))
+             writer-pid\t4242\nupdated-epoch-secs\t1000000\n",
+        )
         .unwrap();
         // Padded/spoofed child, impossible date, hour past 23:
         // a broken reader, never NoProfile/stale-allowed.

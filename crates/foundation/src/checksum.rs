@@ -294,6 +294,13 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// Append `v` little-endian, matching the identical core
+/// links and task-manager startup/startup_binary `push_u16`
+/// copies this replaces.
+pub fn put_u16(buf: &mut Vec<u8>, v: u16) {
+    buf.extend_from_slice(&v.to_le_bytes());
+}
+
 /// Append `v` little-endian, matching the identical shell
 /// host_deep/host_next/host_next2/host_next3 `put_u32`
 /// copies this replaces.
@@ -448,9 +455,9 @@ mod tests {
         adler32, adler32_chunked, be_u16, be_u32, be_uint, below_max1, below_with, compensated_add,
         compensated_add_finite, constant_time_eq, crc32, decompose_f64, der_len, der_wrap,
         exp_neg_parts, fnv1a64, fnv1a64_hex, fnv1a64_parts, fnv1a64_seeded, gcd_u128, gcd_u64,
-        le_u16, le_u32, le_u64, leb_u32, lit_code, norm360, png_chunk, put_string, put_u32,
-        put_vint_u64, splitmix64_next, union_find, unit_f64, xorshift64_below, xorshift64_next,
-        xorshift64star_next,
+        le_u16, le_u32, le_u64, leb_u32, lit_code, norm360, png_chunk, put_string, put_u16,
+        put_u32, put_vint_u64, splitmix64_next, union_find, unit_f64, xorshift64_below,
+        xorshift64_next, xorshift64star_next,
     };
 
     #[test]
@@ -761,6 +768,15 @@ mod tests {
         assert!(!constant_time_eq(b"diges", b"digest"));
         assert!(!constant_time_eq(b"", b"x"));
         assert!(!constant_time_eq(b"x", b""));
+    }
+
+    #[test]
+    fn put_u16_pins_core_task_manager_le_copies() {
+        let mut buf = vec![0xaa];
+        put_u16(&mut buf, 0);
+        put_u16(&mut buf, 0x0102);
+        put_u16(&mut buf, u16::MAX);
+        assert_eq!(buf, vec![0xaa, 0, 0, 0x02, 0x01, 0xff, 0xff]);
     }
 
     #[test]

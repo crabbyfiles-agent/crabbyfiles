@@ -17,7 +17,7 @@
 //! of the crate. The text serialization is a versioned local
 //! format for the profile only, not an interchange standard.
 
-use crate::datetime::{Date, DateTime, Weekday};
+use crate::datetime::{Date, DateTime};
 use crate::model::{CalendarStore, EventStatus, Occurrence};
 use crate::textfold::char_count_exceeds;
 
@@ -860,6 +860,7 @@ pub fn parse_presence(text: &str) -> Result<PresenceProfile, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::datetime::Weekday;
     use crate::model::{Calendar, Event};
 
     fn date(y: i32, m: u32, d: u32) -> Date {

@@ -800,7 +800,7 @@ pub fn parse_candidate_list(bytes: &[u8]) -> Option<Candidates> {
     let mut items = Vec::with_capacity(count);
     for i in 0..count {
         let offset = dword(bytes, 6 + i)? as usize;
-        if offset < table_end || offset >= size || offset % 2 != 0 {
+        if offset < table_end || offset >= size || !offset.is_multiple_of(2) {
             return None;
         }
         let mut units = Vec::new();

@@ -8042,7 +8042,7 @@ impl SemanticApp for LauncherApp {
                     .list_apps(category)
                     .map_err(err)?
                     .iter()
-                    .map(|e| launcher_entry_json(e))
+                    .map(launcher_entry_json)
                     .collect();
                 read(Json::obj(vec![("apps", Json::Arr(apps))]))
             }
@@ -8052,14 +8052,14 @@ impl SemanticApp for LauncherApp {
                     .search(arg_str(args, "query")?, category)
                     .map_err(err)?
                     .iter()
-                    .map(|e| launcher_entry_json(e))
+                    .map(launcher_entry_json)
                     .collect();
                 read(Json::obj(vec![("apps", Json::Arr(apps))]))
             }
             "pinned_recent_frequent" => {
                 let limit = opt_u64(args, "limit")?.unwrap_or(10) as usize;
                 let section = |items: Vec<crabby_launcher::agent::AppSummary>| {
-                    Json::Arr(items.iter().map(|e| launcher_entry_json(e)).collect())
+                    Json::Arr(items.iter().map(launcher_entry_json).collect())
                 };
                 read(Json::obj(vec![
                     ("pinned", section(self.api.pinned().map_err(err)?)),
@@ -9462,7 +9462,7 @@ impl SemanticApp for DevmgrApp {
                     ("problem", Json::Num(h.problem as f64)),
                     (
                         "attention",
-                        Json::Arr(h.attention_ids.iter().map(|id| Json::s(id)).collect()),
+                        Json::Arr(h.attention_ids.iter().map(Json::s).collect()),
                     ),
                 ]))
             }
@@ -9496,11 +9496,11 @@ impl SemanticApp for DevmgrApp {
                     ("detail", Json::s(&diag.detail)),
                     (
                         "evidence",
-                        Json::Arr(diag.evidence.iter().map(|e| Json::s(e)).collect()),
+                        Json::Arr(diag.evidence.iter().map(Json::s).collect()),
                     ),
                     (
                         "next_steps",
-                        Json::Arr(diag.next_steps.iter().map(|e| Json::s(e)).collect()),
+                        Json::Arr(diag.next_steps.iter().map(Json::s).collect()),
                     ),
                 ]))
             }
@@ -10000,7 +10000,7 @@ impl SemanticApp for EventViewerApp {
                 let views = self.api.list_views().map_err(err)?;
                 read(Json::obj(vec![(
                     "views",
-                    Json::Arr(views.iter().map(|v| Json::s(v)).collect()),
+                    Json::Arr(views.iter().map(Json::s).collect()),
                 )]))
             }
             "save_view" => {
@@ -10039,7 +10039,7 @@ impl SemanticApp for EventViewerApp {
                 let nodes = self.api.describe(&filter, &current).map_err(err)?;
                 read(Json::obj(vec![(
                     "nodes",
-                    Json::Arr(nodes.iter().map(|n| Json::s(n)).collect()),
+                    Json::Arr(nodes.iter().map(Json::s).collect()),
                 )]))
             }
             "clear_view" => {
@@ -10231,7 +10231,7 @@ impl SemanticApp for ServicesApp {
                 let id = arg_str(args, "id")?;
                 let svc = self.api.get(id).map_err(err)?;
                 let det = crabby_services::service_detail(svc.backend, &svc.id).map_err(err)?;
-                let arr = |v: &[String]| Json::Arr(v.iter().map(|x| Json::s(x)).collect());
+                let arr = |v: &[String]| Json::Arr(v.iter().map(Json::s).collect());
                 read(Json::obj(vec![
                     ("id", Json::s(det.id)),
                     ("requires", arr(&det.requires)),

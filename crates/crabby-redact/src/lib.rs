@@ -180,7 +180,7 @@ impl Redactor {
             // bound must be kept, and a short multibyte key
             // must not pass the minimum on byte length.
             let chars = normalized.chars().count();
-            if chars < 4 || chars > MAX_EXTRA_KEY_CHARS || r.extra_keys.contains(&normalized) {
+            if !(4..=MAX_EXTRA_KEY_CHARS).contains(&chars) || r.extra_keys.contains(&normalized) {
                 continue;
             }
             r.max_extra_key_chars = r.max_extra_key_chars.max(chars);
@@ -1415,7 +1415,7 @@ fn following_word_original(text: &str) -> (bool, String) {
         .map(|c| c.is_alphanumeric())
         .unwrap_or(false);
     let mut word = String::new();
-    let mut rest = text.trim_start_matches(|c| matches!(c, ' ' | '\n' | '\t' | '\r'));
+    let mut rest = text.trim_start_matches([' ', '\n', '\t', '\r']);
     if rest.len() != text.len() {
         glued_alnum = false;
     }
@@ -1996,7 +1996,7 @@ fn match_pii_shape(norm: &[Norm], i: usize) -> Option<(usize, usize, usize)> {
                 }
                 sum += v;
             }
-            sum % 10 == 0
+            sum.is_multiple_of(10)
         };
         // Prefer a candidate ending at a group boundary,
         // then any longest valid prefix.
@@ -3569,9 +3569,7 @@ fn bracket_name_material(
     // `[]hunterletters]`) — is judged like any other
     // joiner position, so the scan does not bail on
     // the first glyph.
-    if norm.get(start).is_none() {
-        return None;
-    }
+    norm.get(start)?;
     let leading_joiner = !norm[start].ch.is_alphanumeric();
     let bound = (start + 4096).min(norm.len());
     let mut end = start;
@@ -6544,8 +6542,8 @@ fn token_is_secret(core: &str, original: &str) -> bool {
             && local.chars().all(is_email_local_char);
         let host_ok = host.len() >= 2
             && host.chars().any(|c| c.is_alphanumeric())
-            && !host.starts_with(|c| matches!(c, '.' | '-'))
-            && !host.ends_with(|c| matches!(c, '.' | '-'))
+            && !host.starts_with(['.', '-'])
+            && !host.ends_with(['.', '-'])
             && host
                 .chars()
                 .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-'));
@@ -6558,7 +6556,7 @@ fn token_is_secret(core: &str, original: &str) -> bool {
     // credential-shaped value (digit+letter, length >= 8)
     // after `;|=+` redacts the token. Innocent assignments
     // (`label=Photos`, `uid=1000`) survive.
-    if let Some(sep) = core.find(|c| matches!(c, ';' | '|' | '=' | '+')) {
+    if let Some(sep) = core.find([';', '|', '=', '+']) {
         let value = &core[sep + 1..];
         let value = value.split(['&', ',']).next().unwrap_or(value);
         if value.len() >= 8
@@ -6715,7 +6713,7 @@ fn token_is_secret(core: &str, original: &str) -> bool {
                         // tokens (32-63) are key material,
                         // not names.
                         || core.chars().all(|c| c.is_ascii_alphanumeric())
-                        || core.contains(|c| matches!(c, '_' | '+' | '/' | '='))))
+                        || core.contains(['_', '+', '/', '='])))
                 || (core.len() >= 24 && core.contains('_')))
         {
             return true;
@@ -6945,15 +6943,14 @@ fn decode_entity_or_escape(text: &str, i: usize) -> Option<(char, usize)> {
     let (digits, radix, prefix_len) =
         if let Some(hex) = ent.strip_prefix("#x").or_else(|| ent.strip_prefix("#X")) {
             (hex, 16, 3)
-        } else if let Some(dec) = ent.strip_prefix('#') {
-            (dec, 10, 2)
         } else {
-            return None;
+            let dec = ent.strip_prefix('#')?;
+            (dec, 10, 2)
         };
     let mut n = 0usize;
     while n < digits.len().min(7)
         && digits.as_bytes()[n].is_ascii_alphanumeric()
-        && (digits.as_bytes()[n] as char).to_digit(radix).is_some()
+        && (digits.as_bytes()[n] as char).is_digit(radix)
     {
         n += 1;
     }
@@ -7927,7 +7924,7 @@ mod tests {
         // Fence/YAML/markup spelling variants.
         for case in [
             format!("password: ```{SECRET}```"),
-            format!("password: ```hunterletters123```"),
+            "password: ```hunterletters123```".to_string(),
             format!("password: >-\n  {SECRET}"),
             format!("password: |-\n  {SECRET}"),
             format!("password: >+\n  {SECRET}"),
@@ -11537,7 +11534,8 @@ pub mod supplement {
                     }
                     let c = grammar_hex_value(&pair).map_or(' ', |v| v as u8 as char);
                     (c, base + x_len + used)
-                } else if let Some(u_len) = u_kind.map(|(len, _)| len) {
+                } else {
+                    let u_len = u_kind.map(|(len, _)| len)?;
                     let after = &tail[u_len..];
                     if let Some(braced) = after.strip_prefix('{') {
                         let (digits, used) = grammar_hex_run(braced, 16);
@@ -11570,8 +11568,6 @@ pub mod supplement {
                             .unwrap_or(' ');
                         (c, base + u_len + used)
                     }
-                } else {
-                    return None;
                 }
             }
             _ => return None,
@@ -12426,7 +12422,7 @@ pub mod supplement {
 
     fn supplement_tail_is_prose(tail: &str) -> bool {
         let segments: Vec<&str> = tail
-            .split(|c: char| matches!(c, '-' | '_' | '.' | '+' | '/'))
+            .split(['-', '_', '.', '+', '/'])
             .filter(|seg| !seg.is_empty())
             .collect();
         !segments.is_empty()
