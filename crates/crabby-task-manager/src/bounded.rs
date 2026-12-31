@@ -1864,11 +1864,15 @@ const DERIVATIONAL_SUFFIXES: &[&str] = &[
 /// neighbours (`passenger`, `passage`, `pinterest`)
 /// are lexicalised words, judged in the derivation
 /// list below, and a suffix after them (`passcode`)
-/// is a value compound. `auth` is excluded likewise:
-/// its writer/quality derivations stand by their own
-/// stem-plus-inflection category, and the credential
-/// process forms (`authorisation`, `authenticator`,
-/// `authentication`) keep masking.
+/// is a value compound. `auth` and `key` are included
+/// on the same terms as every other stem (`authless`,
+/// `keyless` stand exactly as `passwordless` does):
+/// only a derivational-suffix tail stands, so the
+/// credential-process forms (`authorisation`,
+/// `authenticator`, `authentication`) and the
+/// credential-container compounds (`keystore`,
+/// `keychain`, `keyfile`), whose tails are not
+/// derivational suffixes, keep masking.
 const DERIVATIONAL_STEMS: &[(&str, &str)] = &[
     ("token", "tokenizer"),
     ("secret", "secretary"),
@@ -1883,7 +1887,69 @@ const DERIVATIONAL_STEMS: &[(&str, &str)] = &[
     ("response", "author"),
     ("authorization", "author"),
     ("authorisation", "author"),
+    ("auth", "author"),
+    ("key", "keyboard"),
 ];
+
+/// Is `tail` a derivational-suffix tail, by category:
+/// one derivational suffix, or a composition of two
+/// (`secret` + `arial` + `ly`, `token` + `istic` +
+/// `ally`), with the regular `y` -> `i` spelling
+/// before a following suffix (`secretary` ->
+/// `secretarially` is `arial` + `ly`; a `-y` suffix
+/// composed with `-ly`/`-ness` spells `-ily`/`-iness`).
+/// Composition is judged generatively, so a derivation
+/// nobody listed is read the same way as the ones
+/// that were probed, instead of extending the suffix
+/// list with every composed spelling.
+fn is_derivational_tail(tail: &str) -> bool {
+    if DERIVATIONAL_SUFFIXES.contains(&tail) {
+        return true;
+    }
+    DERIVATIONAL_SUFFIXES.iter().any(|first| {
+        if let Some(rest) = tail.strip_prefix(first) {
+            if DERIVATIONAL_SUFFIXES.contains(&rest) {
+                return true;
+            }
+        }
+        // `-y` suffix composed with a following
+        // inflection spells the `y` as `i` (`-ary` +
+        // `-ly` is `-arily`, `-y` + `-ness` is
+        // `-iness`). Only an inflection composes this
+        // way: a derivational second piece after the
+        // `i` (`-ory` + `-ation` read into
+        // `authoriation`) is not a derivation of the
+        // stem, it is the credential-process spelling
+        // with its `z`/`s` set aside.
+        if let Some(base) = first.strip_suffix('y') {
+            if let Some(rest) = tail
+                .strip_prefix(base)
+                .and_then(|rest| rest.strip_prefix('i'))
+            {
+                if matches!(rest, "ly" | "ness" | "ed" | "er" | "est" | "fully" | "lessly") {
+                    return true;
+                }
+            }
+        }
+        false
+    })
+}
+
+/// Is `tail` a derivational tail on `stem`, including
+/// the regular doubled-consonant inflection spelling
+/// (`credential` + `led`/`ling`, the stem-final
+/// consonant doubled before `-ed`/`-ing`/`-er`/`-est`
+/// exactly as `credentialed` spells it single)?
+fn derivational_tail_for_stem(stem: &str, tail: &str) -> bool {
+    if is_derivational_tail(tail) {
+        return true;
+    }
+    let stem_last = stem.as_bytes()[stem.len() - 1];
+    tail.len() > 1
+        && !matches!(stem_last, b'a' | b'e' | b'i' | b'o' | b'u')
+        && tail.as_bytes()[0] == stem_last
+        && matches!(&tail[1..], "ed" | "ing" | "er" | "est")
+}
 
 /// Is `segment` a benign derivation of a credential
 /// stem (stem + derivational suffix, whole segment)?
@@ -1891,7 +1957,7 @@ fn benign_derivational_segment(segment: &str) -> bool {
     DERIVATIONAL_STEMS.iter().any(|(stem, _)| {
         segment
             .strip_prefix(stem)
-            .is_some_and(|tail| DERIVATIONAL_SUFFIXES.contains(&tail))
+            .is_some_and(|tail| derivational_tail_for_stem(stem, tail))
     })
 }
 
@@ -2005,7 +2071,7 @@ fn wildcard_benign_derivation(core: &[char]) -> Option<&'static str> {
         if let Some((_, canonical)) = DERIVATIONAL_STEMS.iter().find(|(stem, _)| {
             spelled
                 .strip_prefix(stem)
-                .is_some_and(|tail| DERIVATIONAL_SUFFIXES.contains(&tail))
+                .is_some_and(|tail| derivational_tail_for_stem(stem, tail))
         }) {
             return Some(canonical);
         }
@@ -2036,9 +2102,44 @@ fn wildcard_benign_derivation(core: &[char]) -> Option<&'static str> {
     ];
     if let Some((_, canonical)) = DERIVATIONAL_STEMS.iter().find(|(stem, _)| {
         wildcard_prefix_ends(core, stem).iter().any(|&end| {
-            DERIVATIONAL_SUFFIXES
+            let tail = &core[end..];
+            // One suffix, a composition of two (with the
+            // `y` -> `i` spelling), or the doubled-
+            // consonant inflection, judged by the same
+            // categories as the plain spelling.
+            if DERIVATIONAL_SUFFIXES
                 .iter()
-                .any(|tail| wildcard_match(&core[end..], tail))
+                .any(|suffix| wildcard_match(tail, suffix))
+            {
+                return true;
+            }
+            if tail.len() <= 24
+                && (1..tail.len()).any(|split| {
+                    DERIVATIONAL_SUFFIXES.iter().any(|first| {
+                        let plain = wildcard_match(&tail[..split], first);
+                        let y_variant = first.strip_suffix('y').is_some_and(|base| {
+                            wildcard_match(&tail[..split], &format!("{base}i"))
+                        });
+                        (plain
+                            && DERIVATIONAL_SUFFIXES
+                                .iter()
+                                .any(|second| wildcard_match(&tail[split..], second)))
+                            || (y_variant
+                                && ["ly", "ness", "ed", "er", "est", "fully", "lessly"]
+                                    .iter()
+                                    .any(|second| wildcard_match(&tail[split..], second)))
+                    })
+                })
+            {
+                return true;
+            }
+            let stem_last = stem.chars().last().unwrap_or_default();
+            tail.len() > 1
+                && !matches!(stem_last, 'a' | 'e' | 'i' | 'o' | 'u')
+                && (tail[0] == stem_last || is_unknown_name_letter(tail[0]))
+                && ["ed", "ing", "er", "est"]
+                    .iter()
+                    .any(|suffix| wildcard_match(&tail[1..], suffix))
         })
     }) {
         return Some(canonical);
@@ -3221,6 +3322,16 @@ fn key_is_secret(key: &str) -> bool {
         {
             return true;
         }
+        // A glued `key` compound with a non-derivational
+        // tail masks fail-closed (`keystore`, `keychain`,
+        // `keyfile`); the disclosed cost is that benign
+        // compounds of the same shape (`keylight`,
+        // `keypoint`, `keycap`) mask too, because no
+        // morphological category separates their tails
+        // from the credential-container tails — standing
+        // them would reintroduce a benign-compound list.
+        // Flagged for a chief call in the PR; the
+        // derivational tails (`keyless`) stand above.
         if let Some(tail) = segment.strip_prefix("key") {
             if tail.len() >= 3
                 && tail.chars().all(|c| c.is_ascii_alphabetic())
@@ -8810,6 +8921,125 @@ mod tests {
             "percent flood bound exceeded: {:?}",
             flood_start.elapsed()
         );
+        // Latest-round must-fixes. (1) A separator-carrying
+        // or pure-joiner segment after a bare ampersand
+        // following a secret name masks the following token
+        // in spaced position, whatever glyph the segment
+        // carries; the benign author twins stand whole.
+        for segment in [
+            "a/b", "a;b", "a\\b", "/ab", ";ab", "_", "-", "_-", "__", "..",
+        ] {
+            for cmd in [
+                format!("app password&{segment} hunter2 run"),
+                format!("app --password&{segment} hunter2 run"),
+                format!("app page=2&password&{segment} hunter2 run"),
+            ] {
+                let out = redact_cmdline(&cmd);
+                assert!(!out.contains("hunter2"), "{cmd} -> {out}");
+                assert!(out.contains("run"), "{cmd} -> {out}");
+            }
+            let cmd = format!("app author&{segment} ada run");
+            assert_eq!(redact_cmdline(&cmd), cmd, "{cmd}");
+        }
+        // (2) Percent residue judges by the joined name at
+        // every split position and decoded glyph, in plain
+        // and flag spelling alike; a recognised benign
+        // joined reading stands whole.
+        for cmd in [
+            "app %ffpassword hunter2 run",
+            "app %ff%ffpassword hunter2 run",
+            "app --p%ff%assword hunter2 run",
+            "app --pa%ff%ssword hunter2 run",
+            "app --pass%2fword hunter2 run",
+            "app --pass%5cword hunter2 run",
+            "app --pass%3bword hunter2 run",
+            "app pass%2fword hunter2 run",
+            "app pass%5cword hunter2 run",
+            "app pass%3bword hunter2 run",
+        ] {
+            let out = redact_cmdline(cmd);
+            assert!(!out.contains("hunter2"), "{cmd} -> {out}");
+            assert!(out.contains("run"), "{cmd} -> {out}");
+        }
+        for pos in 0..="password".len() {
+            let cmd = format!(
+                "app {}%ff{} hunter2 run",
+                &"password"[..pos],
+                &"password"[pos..]
+            );
+            let out = redact_cmdline(&cmd);
+            assert!(!out.contains("hunter2"), "{cmd} -> {out}");
+        }
+        for cmd in [
+            "app --auth%ff%or ada run",
+            "app auth%ff%or ada run",
+            "app --auth%2for ada run",
+            "app --auth%5cor ada run",
+            "app --auth%3bor ada run",
+        ] {
+            assert_eq!(redact_cmdline(cmd), cmd, "{cmd}");
+        }
+        for pos in 0..="author".len() {
+            let cmd = format!("app {}%ff{} ada run", &"author"[..pos], &"author"[pos..]);
+            assert_eq!(redact_cmdline(&cmd), cmd, "{cmd}");
+        }
+        // (3) Benign morphology stands whole by category in
+        // literal, flag, assignment and encoded-whitespace
+        // forms alike, including derivations nobody listed
+        // (composed suffixes, doubled-consonant inflection,
+        // `auth`/`key` + derivational suffix); a secret
+        // segment after the whitespace still masks.
+        for name in [
+            "secretive",
+            "secretly",
+            "tokenism",
+            "tokenize",
+            "keystone",
+            "whiskey",
+            "keyless",
+            "secretarial",
+            "secretarially",
+            "credentialed",
+            "credentialled",
+            "passwordless",
+            "authless",
+        ] {
+            for cmd in [
+                format!("app {name} ada run"),
+                format!("app --{name} ada run"),
+                format!("app {name}=ada run"),
+                format!("app --{name}=ada run"),
+            ] {
+                assert_eq!(redact_cmdline(&cmd), cmd, "{cmd}");
+            }
+            for ws in ["&Tab;", "%20", "%09", "+", "&nbsp;"] {
+                let cmd = format!("app {name}{ws}ada run");
+                assert_eq!(redact_cmdline(&cmd), cmd, "{cmd}");
+                let cmd = format!("app {name}{ws}password hunter2 run");
+                let out = redact_cmdline(&cmd);
+                assert!(!out.contains("hunter2"), "{cmd} -> {out}");
+                assert!(out.contains("run"), "{cmd} -> {out}");
+            }
+        }
+        // Disclosed fail-closed cost, flagged for a chief
+        // call: a glued `key` compound whose tail is not a
+        // derivational suffix (`keylight`, `keypoint`,
+        // `keycap`) still masks, because no morphological
+        // category separates those tails from the
+        // credential-container tails (`keystore`,
+        // `keychain`, `keyfile`) that must mask; standing
+        // them would need a benign-compound list, which is
+        // the finite-list judgement this bundle removes.
+        for name in ["keylight", "keypoint", "keycap"] {
+            for cmd in [
+                format!("app --{name} hunter2 run"),
+                format!("app {name}=hunter2 run"),
+            ] {
+                let out = redact_cmdline(&cmd);
+                assert!(!out.contains("hunter2"), "{cmd} -> {out}");
+                assert!(out.contains("run"), "{cmd} -> {out}");
+            }
+        }
     }
 
     #[cfg(unix)]
