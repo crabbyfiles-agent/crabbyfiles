@@ -1450,7 +1450,7 @@ impl App {
                     self.panel = Some(Panel::Library);
                     self.status = format!(
                         "Export the {name} notebook's live notes as markdown from Library.",
-                        name = crabby_notes::bounded::bounded_echo(name)
+                        name = crabby_notes::bounded::bounded_echo_plain(name)
                     );
                 }
             }
@@ -1559,7 +1559,7 @@ impl App {
                     self.sync_buffers();
                     self.status = format!(
                         "{name} notebook: notes filed under {name}.",
-                        name = crabby_notes::bounded::bounded_echo(name)
+                        name = crabby_notes::bounded::bounded_echo_plain(name)
                     );
                 }
             }
@@ -1888,8 +1888,8 @@ impl App {
                                 let keep = self.selected;
                                 self.after_change(format!(
                                     "Merged #{from} into #{to} on {changed} note(s); trashed notes untouched.",
-                                    from = crabby_notes::bounded::bounded_echo(from),
-                                    to = crabby_notes::bounded::bounded_echo(to)
+                                    from = crabby_notes::bounded::bounded_echo_plain(from),
+                                    to = crabby_notes::bounded::bounded_echo_plain(to)
                                 ));
                                 self.selected = keep;
                                 self.panel = Some(Panel::Health);
@@ -1900,8 +1900,8 @@ impl App {
                         self.health_merge_armed = Some((from.to_string(), to.to_string()));
                         self.status = format!(
                             "Merge #{from} into #{to}? Click the same suggestion again to confirm.",
-                            from = crabby_notes::bounded::bounded_echo(from),
-                            to = crabby_notes::bounded::bounded_echo(to)
+                            from = crabby_notes::bounded::bounded_echo_plain(from),
+                            to = crabby_notes::bounded::bounded_echo_plain(to)
                         );
                         self.panel = Some(Panel::Health);
                     }
@@ -1954,7 +1954,7 @@ impl App {
                     self.reminder_input = self.picker.format_input();
                     self.status = format!(
                         "Picked {} UTC. Set custom reminder applies it.",
-                        crabby_notes::bounded::bounded_echo(&self.reminder_input)
+                        crabby_notes::bounded::bounded_echo_plain(&self.reminder_input)
                     );
                 } else {
                     self.status = "That date is outside the reminder range (1970 to 2100).".into();
@@ -2118,7 +2118,7 @@ impl App {
                                 .unwrap_or_else(|| "Unfiled".into());
                             self.after_change(format!(
                                 "Moved to {name}.",
-                                name = crabby_notes::bounded::bounded_echo(name)
+                                name = crabby_notes::bounded::bounded_echo_plain(name)
                             ));
                             self.selected = Some(note_id);
                             self.panel = Some(Panel::Organize);
@@ -2144,7 +2144,7 @@ impl App {
                     self.after_change(format!(
                         "Tag #{tag} removed from {} note(s).",
                         report.notes_changed,
-                        tag = crabby_notes::bounded::bounded_echo(&tag)
+                        tag = crabby_notes::bounded::bounded_echo_plain(&tag)
                     ));
                     self.selected = keep.filter(|id| self.store.note(*id).is_some());
                     self.panel = Some(Panel::Organize);
@@ -2152,7 +2152,7 @@ impl App {
                     self.confirm_delete_tag = Some(tag.clone());
                     self.status = format!(
                         "Click Delete again to remove #{tag} from every note.",
-                        tag = crabby_notes::bounded::bounded_echo(&tag)
+                        tag = crabby_notes::bounded::bounded_echo_plain(&tag)
                     );
                 }
             }
@@ -2171,7 +2171,7 @@ impl App {
                             }
                             self.after_change(format!(
                                 "Notebook {name} deleted; its notes are now Unfiled.",
-                                name = crabby_notes::bounded::bounded_echo(name)
+                                name = crabby_notes::bounded::bounded_echo_plain(name)
                             ));
                             self.panel = Some(Panel::Organize);
                         }
@@ -2255,7 +2255,7 @@ impl App {
                                             report.attachments_missing.len()
                                         )
                                     },
-                                    name = crabby_notes::bounded::bounded_echo(&name)
+                                    name = crabby_notes::bounded::bounded_echo_plain(&name)
                                 )
                             }
                             Err(e) => self.status = format!("Export notebook failed: {e}"),
@@ -3041,7 +3041,7 @@ impl App {
                     if !tag.is_empty() && self.store.add_tag(id, &tag, now_unix()) {
                         self.after_change(format!(
                             "Tag #{tag} added.",
-                            tag = crabby_notes::bounded::bounded_echo(&tag)
+                            tag = crabby_notes::bounded::bounded_echo_plain(&tag)
                         ));
                         self.selected = Some(id);
                         self.sync_buffers();
@@ -3068,8 +3068,8 @@ impl App {
                             } else {
                                 String::new()
                             },
-                            old = crabby_notes::bounded::bounded_echo(&old),
-                            new_tag = crabby_notes::bounded::bounded_echo(
+                            old = crabby_notes::bounded::bounded_echo_plain(&old),
+                            new_tag = crabby_notes::bounded::bounded_echo_plain(
                                 crabby_notes::model::normalize_tag(&new)
                             )
                         ));
@@ -7518,6 +7518,44 @@ mod gui_wiring_tests {
                 app.reminder_input
             )
         );
+    }
+
+    #[test]
+    fn gui_status_echoes_escape_hostile_controls() {
+        // Notebook-name status: newline/ESC in the name are
+        // escaped, never raw, on the plain status surface.
+        let mut app = demo_app();
+        for nb in &mut app.store.notebooks {
+            nb.name = "Work\nForged\u{1b}[31m".into();
+        }
+        app.apply_render_state(Some("notebook"));
+        assert!(!app.status.contains('\n'), "{:?}", app.status);
+        assert!(!app.status.contains('\u{1b}'), "{:?}", app.status);
+        assert!(app.status.contains("Work\\nForged"), "{:?}", app.status);
+
+        // Tag status: delete confirm escapes controls.
+        let mut app = demo_app();
+        app.panel_action("tag-delete:fresh\nForged\u{1b}[31m");
+        assert!(!app.status.contains('\n'), "{:?}", app.status);
+        assert!(!app.status.contains('\u{1b}'), "{:?}", app.status);
+        assert!(app.status.contains("#fresh\\nForged"), "{:?}", app.status);
+
+        // Tag-merge confirm and result escape controls.
+        let from = "old-forged\u{1b}[31m";
+        let to = "new\rForged";
+        let mut app = demo_app();
+        if let Some(note) = app.store.notes.iter_mut().find(|n| !n.trashed) {
+            note.tags = vec![from.to_string()];
+        }
+        app.panel_action(&format!("tagmerge:{from}>{to}"));
+        assert!(!app.status.contains('\n'), "{:?}", app.status);
+        assert!(!app.status.contains('\u{1b}'), "{:?}", app.status);
+        assert!(app.status.contains("#old-forged"), "{:?}", app.status);
+        app.panel_action(&format!("tagmerge:{from}>{to}"));
+        assert!(app.status.starts_with("Merged #"), "{:?}", app.status);
+        assert!(!app.status.contains('\n'), "{:?}", app.status);
+        assert!(!app.status.contains('\u{1b}'), "{:?}", app.status);
+        assert!(!app.status.contains('\r'), "{:?}", app.status);
     }
 
     #[test]
