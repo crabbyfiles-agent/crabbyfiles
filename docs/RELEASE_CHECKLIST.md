@@ -448,3 +448,13 @@ and does not imply that every planned asset shipped.
       ProductCode/DisplayVersion, then PR to
       `microsoft/winget-pkgs` (see
       `packaging/windows/winget/README.md`).
+      (2026-12-31 partial, main `04aca8d1f`: store-prep
+      manifests re-proven and now gate-guarded —
+      `packaging/stores/check-stores.py` OK (191 generated
+      DO-NOT-SUBMIT files, 19 apps x 8 channels,
+      hashes/URLs match the v0.2.0 snapshot) and wired into
+      `packaging/test-packaging.py` with a fixture mutation
+      (stripped DO NOT SUBMIT marker fails); full
+      test-packaging run green. Nothing submitted/signed/
+      spent; store accounts, submission and real channel
+      review stay owed, so this box stays unchecked.)
