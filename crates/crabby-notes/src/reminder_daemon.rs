@@ -201,26 +201,50 @@ impl ReminderLedger {
             if let Some(rest) = line.strip_prefix("fired\t") {
                 let f: Vec<&str> = rest.splitn(5, '\t').collect();
                 if f.len() != 4 {
-                    return Err(format!("malformed fired line {line:?}"));
+                    return Err(format!(
+                        "malformed fired line {line:?}",
+                        line = crate::bounded::bounded_echo(line)
+                    ));
                 }
                 let note_id = parse_canonical_i64(f[0])
                     .filter(|v| *v > 0)
-                    .ok_or_else(|| format!("bad note id in {line:?}"))?
-                    as Id;
+                    .ok_or_else(|| {
+                        format!(
+                            "bad note id in {line:?}",
+                            line = crate::bounded::bounded_echo(line)
+                        )
+                    })? as Id;
                 let at = parse_canonical_i64(f[1])
                     .filter(|v| valid_reminder_at(*v))
-                    .ok_or_else(|| format!("bad reminder time in {line:?}"))?;
+                    .ok_or_else(|| {
+                        format!(
+                            "bad reminder time in {line:?}",
+                            line = crate::bounded::bounded_echo(line)
+                        )
+                    })?;
                 let fired_at = parse_canonical_i64(f[2])
                     .filter(|v| (0..=valid_reminder_at_max()).contains(v))
-                    .ok_or_else(|| format!("bad fired time in {line:?}"))?;
-                let outcome =
-                    LedgerOutcome::parse(f[3]).ok_or_else(|| format!("bad outcome in {line:?}"))?;
+                    .ok_or_else(|| {
+                        format!(
+                            "bad fired time in {line:?}",
+                            line = crate::bounded::bounded_echo(line)
+                        )
+                    })?;
+                let outcome = LedgerOutcome::parse(f[3]).ok_or_else(|| {
+                    format!(
+                        "bad outcome in {line:?}",
+                        line = crate::bounded::bounded_echo(line)
+                    )
+                })?;
                 if ledger
                     .entries
                     .insert((note_id, at), LedgerEntry { fired_at, outcome })
                     .is_some()
                 {
-                    return Err(format!("duplicate occurrence in {line:?}"));
+                    return Err(format!(
+                        "duplicate occurrence in {line:?}",
+                        line = crate::bounded::bounded_echo(line)
+                    ));
                 }
                 if ledger.entries.len() > MAX_LEDGER_ENTRIES {
                     return Err("reminder ledger has too many entries".into());

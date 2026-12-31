@@ -482,7 +482,10 @@ pub fn apply_tag_merge(store: &mut Store, from_tag: &str, to_tag: &str) -> Resul
         }
     }
     if changed == 0 {
-        return Err(format!("no live note carries #{from}"));
+        return Err(format!(
+            "no live note carries #{from}",
+            from = crate::bounded::bounded_echo(from)
+        ));
     }
     Ok(changed)
 }

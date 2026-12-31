@@ -6524,17 +6524,24 @@ fn parse_args() -> Result<Args, String> {
                     "light" => ThemeKind::Light,
                     "dark" => ThemeKind::Dark,
                     "glass" => ThemeKind::Glass,
-                    _ => return Err(format!("unknown theme {v:?} (light|dark|glass)")),
+                    _ => {
+                        return Err(format!(
+                            "unknown theme {v:?} (light|dark|glass)",
+                            v = crabby_notes::bounded::bounded_echo(v)
+                        ))
+                    }
                 });
             }
             "--render" => a.render = Some(value(&mut it, "--render")?),
             "--store" => a.store = Some(PathBuf::from(value(&mut it, "--store")?)),
             "--locale" => {
                 let v = value(&mut it, "--locale")?;
-                a.locale = Some(
-                    Locale::parse(&v)
-                        .ok_or_else(|| format!("unknown locale {v:?} (en|fr|de|es)"))?,
-                );
+                a.locale = Some(Locale::parse(&v).ok_or_else(|| {
+                    format!(
+                        "unknown locale {v:?} (en|fr|de|es)",
+                        v = crabby_notes::bounded::bounded_echo(v)
+                    )
+                })?);
             }
             "--window" => {
                 let v = value(&mut it, "--window")?;
@@ -6544,7 +6551,8 @@ fn parse_args() -> Result<Args, String> {
                         crabby_notes::MIN_WINDOW_WIDTH,
                         crabby_notes::MIN_WINDOW_HEIGHT,
                         crabby_notes::MAX_WINDOW_DIMENSION,
-                        crabby_notes::MAX_WINDOW_DIMENSION
+                        crabby_notes::MAX_WINDOW_DIMENSION,
+                        v = crabby_notes::bounded::bounded_echo(v)
                     )
                 })?);
             }
@@ -6565,20 +6573,31 @@ fn parse_args() -> Result<Args, String> {
             }
             "--reminder-interval-secs" => {
                 let v = value(&mut it, "--reminder-interval-secs")?;
-                a.reminder_interval_secs = v
-                    .parse()
-                    .map_err(|_| format!("invalid --reminder-interval-secs {v:?} (5 to 3600)"))?;
+                a.reminder_interval_secs = v.parse().map_err(|_| {
+                    format!(
+                        "invalid --reminder-interval-secs {v:?} (5 to 3600)",
+                        v = crabby_notes::bounded::bounded_echo(v)
+                    )
+                })?;
             }
             "--catch-up-days" => {
                 let v = value(&mut it, "--catch-up-days")?;
-                a.catch_up_days = v
-                    .parse()
-                    .map_err(|_| format!("invalid --catch-up-days {v:?} (0 to 365)"))?;
+                a.catch_up_days = v.parse().map_err(|_| {
+                    format!(
+                        "invalid --catch-up-days {v:?} (0 to 365)",
+                        v = crabby_notes::bounded::bounded_echo(v)
+                    )
+                })?;
             }
             "--include-excerpt" => a.include_excerpt = true,
             "--generic-title" => a.generic_title = true,
             "--dry-run" => a.dry_run = true,
-            other => return Err(format!("unknown argument {other:?} (try --help)")),
+            other => {
+                return Err(format!(
+                    "unknown argument {other:?} (try --help)",
+                    other = crabby_notes::bounded::bounded_echo(other)
+                ))
+            }
         }
     }
     Ok(a)
@@ -7005,7 +7024,10 @@ fn main() {
             Ok(v) => match suite::parse_render_size(&v) {
                 Some(size) => size,
                 None => {
-                    eprintln!("invalid CRABBY_NOTES_RENDER_SIZE {v:?} (want WxH)");
+                    eprintln!(
+                        "invalid CRABBY_NOTES_RENDER_SIZE {v:?} (want WxH)",
+                        v = crabby_notes::bounded::bounded_echo(v)
+                    );
                     std::process::exit(2);
                 }
             },

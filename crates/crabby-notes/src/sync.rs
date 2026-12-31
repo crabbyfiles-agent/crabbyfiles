@@ -481,10 +481,16 @@ pub fn parse_manifest(text: &str) -> Result<SyncManifest> {
                 }
                 let sync_id = unescape(fields[1])?;
                 if !valid_sync_id(&sync_id) {
-                    return Err(SyncError(format!("bad sync_id {sync_id:?}")));
+                    return Err(SyncError(format!(
+                        "bad sync_id {sync_id:?}",
+                        sync_id = crate::bounded::bounded_echo(sync_id)
+                    )));
                 }
                 if !valid_sha256_hex(fields[2]) {
-                    return Err(SyncError(format!("bad content hash for {sync_id}")));
+                    return Err(SyncError(format!(
+                        "bad content hash for {sync_id}",
+                        sync_id = crate::bounded::bounded_echo(sync_id)
+                    )));
                 }
                 let mut clock = VectorClock::new();
                 if !fields[5].is_empty() {
@@ -568,10 +574,18 @@ pub fn parse_manifest(text: &str) -> Result<SyncManifest> {
                     attachment_hashes,
                 };
                 if manifest.records.insert(sync_id.clone(), record).is_some() {
-                    return Err(SyncError(format!("duplicate sync_id {sync_id}")));
+                    return Err(SyncError(format!(
+                        "duplicate sync_id {sync_id}",
+                        sync_id = crate::bounded::bounded_echo(sync_id)
+                    )));
                 }
             }
-            _ => return Err(SyncError(format!("malformed manifest line: {line:?}"))),
+            _ => {
+                return Err(SyncError(format!(
+                    "malformed manifest line: {line:?}",
+                    line = crate::bounded::bounded_echo(line)
+                )))
+            }
         }
     }
     if !seen_device {

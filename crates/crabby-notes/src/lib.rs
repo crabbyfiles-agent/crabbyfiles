@@ -19,6 +19,7 @@
 
 pub mod agent;
 pub mod attachments;
+pub mod bounded;
 pub mod date_picker;
 pub mod dedup;
 pub mod editing;

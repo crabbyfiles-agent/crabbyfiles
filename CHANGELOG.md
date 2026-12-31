@@ -6,6 +6,23 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Notes: bounded hostile-input echoes
+
+AI-assisted. No new dependencies.
+
+- New `crabby_notes::bounded::bounded_echo` (128-char cap,
+  char-boundary, `…` marker, decided from a bounded prefix)
+  now funnels every production echo of an untrusted string
+  in Notes: agent audit details and refusals (titles, tags,
+  notebook names, template/frequency/view inputs), store
+  record parse errors, prefs value errors, sync manifest
+  and sync-state line errors, reminder-ledger line errors,
+  tag-merge and rename status lines, and CLI argument
+  errors. Short values stand verbatim inside the existing
+  Debug quotes; ENEX warnings already had their own
+  snippet bound and are unchanged.
+
+
 ### Browser: modern-site matrix + subresource time budget
 
 AI-assisted. No new dependencies.
