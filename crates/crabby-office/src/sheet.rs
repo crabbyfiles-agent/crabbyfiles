@@ -9860,8 +9860,13 @@ impl Sheet {
                 // far below one significance digit, so a
                 // genuinely-below value (0.2899999 at
                 // significance 2) still truncates down.
+                // Cap it below one scaled unit: at
+                // significance 15 the uncapped nudge is
+                // ~3.55 units and exact fractions would
+                // truncate up (0.5 -> 0.500000000000001).
                 let scaled = frac * scale;
-                let nudged = scaled + scaled.abs().max(1.0) * 16.0 * f64::EPSILON;
+                let nudge = (scaled.abs().max(1.0) * 16.0 * f64::EPSILON).min(0.25);
+                let nudged = scaled + nudge;
                 return Ok(CellValue::Number(nudged.trunc().min(scale) / scale));
             }
             "RAND" => {
@@ -19502,6 +19507,24 @@ mod tests {
         assert_eq!(num(&s, "B1"), 0.29);
         assert_eq!(num(&s, "B2"), 0.57);
         assert_eq!(num(&s, "B3"), 0.28);
+        // Significance 15: the truncation nudge must stay
+        // below one scaled unit, so exact fractions do
+        // not truncate up and 1/3 truncates down.
+        s.set(
+            CellAddr::parse("B4").unwrap(),
+            "=PERCENTRANK.INC(A1:A2,0.5,15)",
+        );
+        s.set(
+            CellAddr::parse("B5").unwrap(),
+            "=PERCENTRANK.INC(A1:A101,29,15)",
+        );
+        s.set(
+            CellAddr::parse("B6").unwrap(),
+            "=PERCENTRANK.INC(A1:A4,1,15)",
+        );
+        assert_eq!(num(&s, "B4"), 0.5);
+        assert_eq!(num(&s, "B5"), 0.29);
+        assert_eq!(num(&s, "B6"), 0.333333333333333);
         // Opposite-sign extremes interpolate finitely:
         // the midpoint of -1e308..1e308 is rank 0.5.
         let mut t = Sheet::new("t");
