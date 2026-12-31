@@ -184,7 +184,20 @@ and does not imply that every planned asset shipped.
       only, diff reviewed; notifications
       diagnostics 64 -> 27 unique, remaining
       manual/API lints counted. Other crates
-      still owed.)
+      still owed.
+      2026-12-31 text crate (audit-order next,
+      main `8e18e728a`, workspace 6,380 unique;
+      suite-ui visual-held, launcher held lane,
+      devmgr/services held until #2549,
+      calendar/store/notifications done residuals
+      and search held skipped): machine-applicable
+      fixes only, diff reviewed; text diagnostics
+      65 -> 24 unique, remaining manual lints
+      counted (`doc_lazy_continuation` x7,
+      `question_mark` x6, `needless_range_loop` x5,
+      `if_same_then_else` x3, `while_let_loop`,
+      `manual_strip`, `assertions_on_constants`).
+      Other crates still owed.)
 - [x] Parser fuzz suite passes (`crates/core/tests/fuzz_parsers.rs`).
       (2026-12-31, main `ac99c19f1`: 9/9 passed offline —
       archive/preview/config/sidecar parsers plus WAV and
