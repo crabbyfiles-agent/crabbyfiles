@@ -3,16 +3,19 @@
 CrabbyFiles is a complete file explorer, the UI engine it runs on,
 and — since the 2026-12-15 scope expansion — the Crabby suite apps,
 shell layer, Settings/Control Panel surfaces, and agent-native
-semantic API built on that engine: **50 workspace crates**
-(51 including the quarantined `tls-rustls`). The ~528k-lines figure
+semantic API built on that engine: **51 workspace crates**
+(52 including the quarantined `tls-rustls`). The ~528k-lines figure
 from 2026-12-16 is a historical snapshot, not a current count.
 Written entirely in Rust: **pure Rust, own UI engine, audited pure-Rust
 crypto — no C, no frameworks.** No UI framework, no windowing
 crate, no rendering or text crate; the only third-party crates in
 the shipped workspace are the pinned RustCrypto/dalek crypto
 primitives behind `foundation`'s internal APIs (12 direct there,
-plus `argon2` in `crabby-security` — 13 direct, 62 external crates
-with transitive deps in `Cargo.lock`). Everything else is Rust
+plus `argon2` in `crabby-security` and the optional
+off-by-default `boa_engine`/`html5ever` in `crabby-browser` —
+15 direct, 197 external crates in `Cargo.lock` (62 in the
+default shipped tree, 135 in the optional Boa/html5ever
+tree)). Everything else is Rust
 `std` plus OS APIs and protocols (Win32/COM on Windows;
 X11/Wayland, D-Bus, POSIX on Linux). The quarantined
 `crates/tls-rustls` rustls prototype and `research/kernel` are
@@ -22,7 +25,7 @@ product. See `docs/adr/0002-pure-rust-dependencies.md`
 
 ## Crate map
 
-50 workspace crates (root `Cargo.toml` members), grouped by layer.
+51 workspace crates (root `Cargo.toml` members), grouped by layer.
 Suite/shell crates are standalone binaries on the shared engine
 unless noted; per-crate detail lives in each `crates/*/Cargo.toml`
 description and the matching `docs/*.md`.
@@ -113,14 +116,17 @@ acceleration, never a requirement.
   build scripts, no UI frameworks/webview. Own engine stays ours.
 - Audited pure-Rust crates allowed where trust matters most:
   crypto primitives landed 2026-12-14 (12 direct crates in
-  `foundation` plus `argon2` in `crabby-security` = 13 direct,
+  `foundation` plus `argon2` in `crabby-security` and the
+  optional off-by-default `boa_engine`/`html5ever` in
+  `crabby-browser` = 15 direct,
   exact-pinned, dual-run tested against our labeled
   reference implementations); TLS via rustls is step 2, currently
   a quarantined prototype (`crates/tls-rustls`, excluded from the
   workspace, not in the shipped dependency tree). Every parser
   (fonts, images, ZIP, TLS, X.509, DNS-SD) is still ours, written
   from the spec and fuzzed (`crates/core/tests/fuzz_parsers.rs`).
-- Every external crate (direct + transitive, 62 total) is named at
+- Every external crate (direct + transitive, 197 total in
+  `Cargo.lock`; 62 in the default shipped tree) is named at
   its exact version in the CI allowlist and covered by
   `cargo audit` in the same workflow; bumping one updates
   `Cargo.lock`, the allowlist, and `docs/DEPENDENCY_AUDIT.md`
@@ -140,7 +146,7 @@ acceleration, never a requirement.
 | Cold start | ≤ 300 ms | window ~6 ms, settle ~27 ms (small folder, Xvfb VM) |
 | Binary size | single file, small | ~3.7 MiB release with full feature set |
 | 100k-file folder | no freeze, 60 fps scroll target | virtualized lists; startup ~351 ms, scroll CPU halved in perf pass |
-| External crates | few, pinned, pure Rust | 13 direct (62 with transitive), all crypto |
+| External crates | few, pinned, pure Rust | 15 direct (197 with transitive in `Cargo.lock`; 62 default shipped), crypto + optional Boa/html5ever |
 
 VM numbers are indicative, not real-hardware guarantees, and the
 binary-size row is the explorer binary as measured 2026-12-13
@@ -149,8 +155,8 @@ binary on the shared engine). Details: `docs/PERFORMANCE.md`.
 
 ## Current status (honest)
 
-Workspace: **51 crates** (50 workspace + quarantined tls-rustls),
-**3,210 screenshots** in `screenshots/`, agent registry at
+Workspace: **52 crates** (51 workspace + quarantined tls-rustls),
+**3,238 screenshots** in `screenshots/`, agent registry at
 **1295 typed actions** (1292 measured recount 2026-12-19
 integrator landing, +1 `search.explain_query` 2026-12-22,
 +1 `files.folder_customization` 2026-12-22;
