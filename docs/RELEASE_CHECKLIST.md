@@ -93,6 +93,13 @@ and does not imply that every planned asset shipped.
       exact-pinned, allowlisted in CI and covered by
       `cargo audit`; any addition updates the allowlist and
       `docs/DEPENDENCY_AUDIT.md` in the same commit).
+      (2026-12-31 partial, main `768d041a6`: allowlist verified
+      set-equal locally — 197 external in `Cargo.lock` = 197
+      exact-version CI allowlist entries, 0 missing/stale, 15
+      direct exact-pinned. `cargo-audit` is not installed on
+      the audit VM and workflows are manual/off, so advisory
+      status is owed from a real `cargo audit --deny warnings`
+      run; this box stays unchecked until then.)
 - [ ] Budgets re-measured: binary size, idle RSS, cold start, 100k-folder scroll.
       (2026-12-31 partial, main `5cc9669b1`, Xvfb: binary 11.8 MiB,
       idle RSS 53.5 MiB small folder / 79.6 MiB at 100k — over the
@@ -177,16 +184,27 @@ and does not imply that every planned asset shipped.
       match the published binaries, manifest + artifacts served over HTTPS.
 - [ ] Update path smoke-tested: previous version checks, downloads,
       verifies, restarts into the new version; tampered manifest refused.
-- [ ] `docs/PRIVACY.md` still accurate (no new data leaves the machine
+- [x] `docs/PRIVACY.md` still accurate (no new data leaves the machine
       without an opt-in documented there first).
+      (2026-12-31, main `768d041a6`: audited against network
+      surfaces in code — file-manager nearby/network-location/
+      update paths as documented; suite section added for
+      browser fetch/favicon, mail IMAP/SMTP/JMAP, calendar
+      CalDAV (all user-initiated/user-configured servers only)
+      and store local-catalog-only; no telemetry/analytics/
+      crash-upload path found.)
 
 ## Publish
-- [ ] Offline publish-path dry run green on the release commit:
+- [x] Offline publish-path dry run green on the release commit:
       `python3 tools/signing/release-dry-run.py` (add
       `--with-setup` when the installer asset ships) — stub
       binaries through all three package-zip scripts, exact
       draft-notes asset names in `dist/`, SHA256SUMS
       generate/verify round trip, tampered asset refused.
+      (2026-12-31, main `768d041a6`: green both modes — 3
+      assets + SHA256SUMS, `--with-setup` 4 assets, tamper
+      refused, checkout untouched. Stub binaries only; rerun
+      on the actual release commit at publish time.)
 - [ ] Tag the release commit (`vX.Y.Z`) with clean git history.
 - [ ] Attach binaries/installers + checksums (SHA-256) to the release.
 - [ ] Push to GitHub (public repo: crabbyfiles/crabbyfiles).

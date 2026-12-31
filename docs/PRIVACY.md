@@ -39,6 +39,23 @@ Only when you start it:
 Opening a file or folder never triggers a network request. The
 search index is built locally. Git badges run your local `git`.
 
+## Suite apps
+
+The same rule covers the bundled suite apps — no telemetry in
+any of them, and network use only to servers you chose:
+
+- **Browser** — fetches the pages (and their subresources and
+  favicons) you navigate to, like any browser. Nothing is sent
+  to us; there is no sync service and no usage reporting.
+- **Mail** — connects only to the IMAP/SMTP/JMAP servers of
+  accounts you configured. Passwords and refresh tokens live in
+  the OS keychain or memory, never in the local config file.
+- **Calendar** — CalDAV sync only against a server you
+  configured; local calendars never leave the machine.
+- **Store** — local catalog only. No remote store service or
+  signing key is configured in pre-release builds, so it makes
+  no network requests at all.
+
 ## If this ever changes
 
 Any future feature that sends data anywhere must be opt-in,
