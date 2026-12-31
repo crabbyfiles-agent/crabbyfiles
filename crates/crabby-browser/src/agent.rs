@@ -68,7 +68,9 @@
 //! registration is a confirmed destructive control action,
 //! audited like `clear_data`; page script can never act with
 //! agent permissions through a worker.
-//! Library facade only, not a network service or MCP endpoint;
+//! Local search: engine/rule reads and confirmed toggles
+//! only; planning returns URLs and fetches nothing, and the
+//! query text never enters the audit trail. Library facade only, not a network service or MCP endpoint;
 //! see README.
 
 use crate::download_queue::{plan_download_queue, QueueCandidate, QueuePolicy, QueuePriority};
@@ -76,6 +78,7 @@ use crate::import_export::{
     plan_export, plan_import, ExportFormat, ExportPolicy, ImportPolicy, ImportTarget,
 };
 use crate::library::{Bookmark, Bookmarks, Download, Downloads, History, HistoryEntry};
+use crate::local_search::LocalSearchSettings;
 use crate::memory_saver::{ExceptionKind, MemorySaver};
 use crate::permission_planner::SessionPermissionPlanner;
 use crate::permissions::{Decision, PermissionKind, SitePermissions};
@@ -487,6 +490,24 @@ pub struct ServiceWorkerView {
     pub navigation_preload_enabled: bool,
 }
 
+/// One built-in local-search engine as an agent sees it:
+/// name and enable flag only. Templates are built-in
+/// constants, never agent- or profile-supplied.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalSearchEngineView {
+    pub name: String,
+    pub enabled: bool,
+}
+
+/// Local-search settings as an agent sees them: engine
+/// enable flags plus blocked/boosted host rules.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalSearchView {
+    pub engines: Vec<LocalSearchEngineView>,
+    pub blocked_hosts: Vec<String>,
+    pub boosted_hosts: Vec<String>,
+}
+
 pub struct AgentApi {
     pub session: Session,
     pub history: History,
@@ -518,6 +539,10 @@ pub struct AgentApi {
     /// inactivity purge is user-only, like privacy settings.
     pub site_data_policy: SiteDataPolicy,
     pub downloads: Downloads,
+    /// Local meta-search settings (engine enable flags and
+    /// host rules). Hosts assign the profile's settings
+    /// here; `new` starts at the defaults.
+    pub local_search: LocalSearchSettings,
     pub privacy: PrivacySettings,
     pub stores: DataStores,
     pub permissions: AgentPermissions,
@@ -546,6 +571,7 @@ impl AgentApi {
             site_data_entries: Vec::new(),
             site_data_policy: SiteDataPolicy::default(),
             downloads,
+            local_search: LocalSearchSettings::default(),
             privacy,
             stores: DataStores::default(),
             permissions,
@@ -1400,6 +1426,34 @@ impl AgentApi {
                 false,
                 false,
                 "never delegable: erasing a site's data is user-only (confirmed clear_data covers the all-data selection)".into(),
+            ),
+            info(
+                "list_local_search_engines",
+                "List local-search engines, enable flags and blocked/boosted host rules",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "plan_local_search",
+                "Plan a local search: the exact engine URLs a query would request (nothing fetched; audited without the query text)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "set_local_search_engine",
+                "Enable or disable one built-in local-search engine",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "set_local_search_rule",
+                "Block, boost or clear one host rule for local-search results",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
             ),
             info(
                 "enable_memory_saver",
@@ -4158,6 +4212,151 @@ impl AgentApi {
         Ok(())
     }
 
+    fn local_search_view(&self) -> LocalSearchView {
+        LocalSearchView {
+            engines: self
+                .local_search
+                .engines()
+                .iter()
+                .map(|e| LocalSearchEngineView {
+                    name: e.name.to_string(),
+                    enabled: e.enabled,
+                })
+                .collect(),
+            blocked_hosts: self.local_search.rules.blocked_hosts.clone(),
+            boosted_hosts: self.local_search.rules.boosted_hosts.clone(),
+        }
+    }
+
+    /// Local-search engines and host rules (read grant).
+    pub fn list_local_search_engines(&self) -> Result<LocalSearchView, String> {
+        self.read_gate()?;
+        Ok(self.local_search_view())
+    }
+
+    /// Dry-run a local search: the exact (engine, URL)
+    /// requests the GUI would make. Nothing is fetched --
+    /// fetching stays an explicit user act in the GUI, so an
+    /// agent can never spray a query at third-party engines.
+    /// Audited by engine count only; the query text itself
+    /// never enters the audit trail.
+    pub fn plan_local_search(
+        &mut self,
+        query: &str,
+        now: i64,
+    ) -> Result<Vec<(String, String)>, String> {
+        self.read_gate()?;
+        match self.local_search.plan(query) {
+            Ok(plan) => {
+                self.log(
+                    now,
+                    "plan_local_search",
+                    format!("planned local search across {} engine(s)", plan.len()),
+                    true,
+                    "nothing fetched; no state changed",
+                );
+                Ok(plan)
+            }
+            Err(reason) => {
+                self.log(
+                    now,
+                    "plan_local_search",
+                    format!("refused: {reason}"),
+                    false,
+                    "no state changed",
+                );
+                Err(reason)
+            }
+        }
+    }
+
+    /// Enable/disable one built-in engine (confirmed
+    /// control; reversible in the GUI settings page).
+    pub fn set_local_search_engine(
+        &mut self,
+        engine: &str,
+        enabled: bool,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<LocalSearchView, String> {
+        self.gate("set_local_search_engine", confirmed, now)?;
+        match self.local_search.set_engine(engine, enabled) {
+            Ok(()) => {
+                self.log(
+                    now,
+                    "set_local_search_engine",
+                    format!(
+                        "engine {engine} {}",
+                        if enabled { "enabled" } else { "disabled" }
+                    ),
+                    true,
+                    "toggle it back in the GUI or with this verb",
+                );
+                Ok(self.local_search_view())
+            }
+            Err(reason) => {
+                self.log(
+                    now,
+                    "set_local_search_engine",
+                    format!("refused: {reason}"),
+                    false,
+                    "no state changed",
+                );
+                Err(reason)
+            }
+        }
+    }
+
+    /// Block (`"block"`), boost (`"boost"`) or clear
+    /// (`"clear"`) one host rule (confirmed control).
+    pub fn set_local_search_rule(
+        &mut self,
+        host: &str,
+        kind: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<LocalSearchView, String> {
+        self.gate("set_local_search_rule", confirmed, now)?;
+        let kind = match kind {
+            "block" => Some(true),
+            "boost" => Some(false),
+            "clear" => None,
+            other => {
+                let reason = format!("unknown rule kind: {other} (want block, boost or clear)");
+                self.log(
+                    now,
+                    "set_local_search_rule",
+                    format!("refused: {reason}"),
+                    false,
+                    "no state changed",
+                );
+                return Err(reason);
+            }
+        };
+        match self.local_search.set_rule(host, kind) {
+            Ok(host) => {
+                self.log(
+                    now,
+                    "set_local_search_rule",
+                    format!("host {host} rule updated"),
+                    true,
+                    "clear the rule in the GUI or with this verb",
+                );
+                Ok(self.local_search_view())
+            }
+            Err(reason) => {
+                self.log(
+                    now,
+                    "set_local_search_rule",
+                    format!("refused: {reason}"),
+                    false,
+                    "no state changed",
+                );
+                Err(reason)
+            }
+        }
+    }
+
     pub fn audit(&self) -> &[AuditEntry] {
         &self.audit
     }
@@ -4181,6 +4380,66 @@ mod tests {
             PrivacySettings::default(),
             perms,
         )
+    }
+
+    #[test]
+    fn local_search_verbs_gate_audit_and_never_fetch() {
+        let perms = AgentPermissions {
+            can_read: true,
+            can_read_history: false,
+            can_control: true,
+            require_confirmation: true,
+        };
+        let mut api = demo_api(perms);
+        let now = 1_700_000_200;
+        let view = api.list_local_search_engines().unwrap();
+        assert_eq!(view.engines.len(), 4);
+        assert!(view.engines.iter().any(|e| e.name == "Mojeek" && e.enabled));
+        // Plan returns URLs only; query text stays out of audit.
+        let plan = api.plan_local_search("secret query terms", now).unwrap();
+        assert_eq!(plan.len(), 3);
+        assert!(plan
+            .iter()
+            .all(|(_, url)| url.contains("secret+query+terms")));
+        assert!(api.audit().iter().all(|e| !e.detail.contains("secret")));
+        // Writes need confirmation.
+        assert!(api
+            .set_local_search_engine("Brave", false, false, now)
+            .is_err());
+        let view = api
+            .set_local_search_engine("Brave", false, true, now)
+            .unwrap();
+        assert!(
+            !view
+                .engines
+                .iter()
+                .find(|e| e.name == "Brave")
+                .unwrap()
+                .enabled
+        );
+        assert!(api
+            .set_local_search_engine("Nope", true, true, now)
+            .is_err());
+        let view = api
+            .set_local_search_rule("Spam.Example.", "block", true, now)
+            .unwrap();
+        assert_eq!(view.blocked_hosts, vec!["spam.example".to_string()]);
+        assert!(api
+            .set_local_search_rule("x.example", "hide", true, now)
+            .is_err());
+        assert!(api
+            .set_local_search_rule("https://x.example", "block", true, now)
+            .is_err());
+        // Actions advertise all four verbs.
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        for verb in [
+            "list_local_search_engines",
+            "plan_local_search",
+            "set_local_search_engine",
+            "set_local_search_rule",
+        ] {
+            assert!(names.contains(&verb), "{verb}");
+        }
     }
 
     #[test]

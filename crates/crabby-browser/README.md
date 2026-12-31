@@ -1256,3 +1256,27 @@ transport layer.
   Applying an import, writing an export and granting a
   permission stay user/GUI acts. Suite catalog wiring in
   `crabby-agent` is the integration step.
+
+## Local meta-search (2026-12-31)
+
+- `src/local_search.rs` previously had no GUI or agent
+  caller. It is now wired end to end: `crabby://search`
+  (menu: Local search) asks each enabled built-in engine
+  (Mojeek, Brave, DuckDuckGo; Marginalia opt-in) directly
+  from the user's machine on an explicit Search action,
+  then dedupes/filters/re-ranks locally. No Crabby server
+  sees the query; engines see it as if visited directly,
+  and per-engine failures are named, not hidden.
+- Engine enable flags and blocked/boosted host rules
+  persist in the profile (`localsearch` line). Templates
+  stay built-in constants; host rules are validated bare
+  hosts (subdomains match automatically).
+- Agent verbs: `browser.list_local_search_engines` and
+  `browser.plan_local_search` (sensitive reads; planning
+  returns URLs and fetches nothing, query text never
+  enters the audit trail), `browser.set_local_search_engine`
+  and `browser.set_local_search_rule` (confirmed control).
+- Owed proof: live-engine result extraction against the
+  real Mojeek/Brave/DuckDuckGo/Marginalia pages and a
+  real-host GUI run (see docs/TESTING_BACKLOG.md). Tests
+  use local fixtures only.

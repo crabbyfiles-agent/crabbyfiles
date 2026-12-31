@@ -8022,13 +8022,18 @@ mod catalog_pin_tests {
             // Shell-next37 host next7-depth legs (863 + 2).
             "shell.hostlegs10_state",
             "shell.hostlegs10_assess",
+            // Browser local meta-search wiring (1305 + 4 = 1309).
+            "browser.list_local_search_engines",
+            "browser.plan_local_search",
+            "browser.set_local_search_engine",
+            "browser.set_local_search_rule",
         ] {
             assert!(ids.contains(&verb), "missing {verb}");
         }
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 1305; // 1295 +10 facade descriptor drift measured 2026-12-26 (agent compile-drift fix #1691; providers count unchanged manual→facade)
+    const CATALOG_PIN: usize = 1309; // +4 browser local-search verbs // 1295 +10 facade descriptor drift measured 2026-12-26 (agent compile-drift fix #1691; providers count unchanged manual→facade)
 }
 
 #[cfg(test)]

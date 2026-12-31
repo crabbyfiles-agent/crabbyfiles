@@ -6975,3 +6975,15 @@ is not lost while they wait.
 - Chief 1911 (2026-12-26): real FTP/SFTP server streaming download proof; 7z LZMA2 streaming archive cross-check with 7-Zip/py7zr; ZIP64 deflated-entry >4 GiB saturation + reader at >4 GiB; app archive UI adoption of streaming 7z creation (progress/cancel/temp-rename).
 
 - Chief 2011 (2026-12-26): real OpenSSH SFTP pipelined-download proof (WAN latency, short-reply server); app streaming-7z archive cross-check with external 7-Zip; real >4 GiB deflated ZIP64 expansion (metadata/offset proof only); buffered SFTP read_file short-read-as-EOF alignment decision.
+
+## Browser local meta-search (2026-12-31, chief lane)
+- [ ] Live-engine proof owed: run `crabby://search` against
+      the real Mojeek/Brave/DuckDuckGo/Marginalia result
+      pages on a real host/network and confirm generic
+      anchor extraction still yields sane merged results
+      (unit tests use local fixtures only; engine redesigns
+      degrade extraction gracefully by design).
+- [ ] Real-host GUI proof owed: engine toggles persist
+      across restart, result rows open, Enter in the query
+      box searches, Light/Dark/Glass on Windows/macOS
+      (headless renders verified on the VM only).

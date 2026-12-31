@@ -201,7 +201,7 @@ pub fn host_of(url: &str) -> String {
     normalize_host(host)
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UserRules {
     /// Hosts (or suffixes) never shown.
     pub blocked_hosts: Vec<String>,
@@ -515,6 +515,277 @@ pub fn extract_results(html: &str, engine_name: &str, engine_host: &str) -> Vec<
     out
 }
 
+/// Cap on blocked/boosted host rules kept per list. Rules are
+/// user-typed; the cap keeps a planted profile from turning
+/// every merge into a rule flood (merge is already bounded,
+/// this bounds storage and display too).
+pub const MAX_RULE_HOSTS: usize = 512;
+/// Cap on a local-search query, in chars. Engines get the
+/// query verbatim in a URL, so an unbounded query is an
+/// unbounded request line.
+pub const MAX_QUERY_CHARS: usize = 512;
+/// Merged results shown for one local search.
+pub const MAX_LOCAL_RESULTS: usize = 50;
+
+/// Validate one user-typed blocked/boosted host rule and
+/// return its canonical spelling (the same normalization
+/// result hosts are judged by, so a rule can never be
+/// evaded by spelling). Schemes, paths, ports, userinfo and
+/// wildcards are refused rather than silently reinterpreted:
+/// a rule is a host, and subdomains match automatically.
+pub fn validate_host_rule(raw: &str) -> Result<String, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("host rule is empty".into());
+    }
+    if raw.len() > 253 {
+        return Err("host rule is too long".into());
+    }
+    if raw.starts_with('.') || raw.contains("..") {
+        return Err(format!("not a valid host name: {raw}"));
+    }
+    if raw.contains("://") || raw.contains(['/', '\\', '?', '#', '@', '*', ' ', '\t', '\n', '\r']) {
+        return Err("host rule must be a bare host name, without scheme, path or wildcard".into());
+    }
+    // A port is not part of a host rule (bracketed IPv6 keeps
+    // its colons; normalize_host folds mapped forms).
+    let unbracketed = raw
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(raw);
+    if !unbracketed.contains("::") && unbracketed.matches(':').count() == 1 {
+        return Err("host rule must not include a port".into());
+    }
+    let host = normalize_host(raw);
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '_'))
+    {
+        return Err(format!("not a valid host name: {raw}"));
+    }
+    if host.parse::<std::net::IpAddr>().is_err() && host != "localhost" && !host.contains('.') {
+        return Err(format!(
+            "host rule needs a dot (subdomains match automatically): {raw}"
+        ));
+    }
+    Ok(host)
+}
+
+/// Persisted local-search choices: which of the built-in
+/// engines are enabled, plus the user's blocked/boosted host
+/// rules. Engine templates stay built-in constants (a
+/// user-typed template would be a query-exfiltration vector
+/// in a planted profile); only the enable choice persists.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalSearchSettings {
+    /// Names of enabled engines, in `DEFAULT_ENGINES` order.
+    pub enabled_engines: Vec<String>,
+    pub rules: UserRules,
+}
+
+impl Default for LocalSearchSettings {
+    fn default() -> Self {
+        LocalSearchSettings {
+            enabled_engines: DEFAULT_ENGINES
+                .iter()
+                .filter(|e| e.enabled)
+                .map(|e| e.name.to_string())
+                .collect(),
+            rules: UserRules::default(),
+        }
+    }
+}
+
+impl LocalSearchSettings {
+    pub fn is_enabled(&self, engine_name: &str) -> bool {
+        self.enabled_engines.iter().any(|n| n == engine_name)
+    }
+
+    /// All built-in engines with this profile's enable flags.
+    pub fn engines(&self) -> Vec<SearchEngine> {
+        DEFAULT_ENGINES
+            .iter()
+            .map(|e| SearchEngine {
+                enabled: self.is_enabled(e.name),
+                ..*e
+            })
+            .collect()
+    }
+
+    pub fn set_engine(&mut self, engine_name: &str, enabled: bool) -> Result<(), String> {
+        if !DEFAULT_ENGINES.iter().any(|e| e.name == engine_name) {
+            return Err(format!("unknown local-search engine: {engine_name}"));
+        }
+        if enabled {
+            if !self.is_enabled(engine_name) {
+                self.enabled_engines.push(engine_name.to_string());
+                // Keep DEFAULT_ENGINES order so plans and the
+                // settings page are stable across toggles.
+                let order = |name: &str| {
+                    DEFAULT_ENGINES
+                        .iter()
+                        .position(|e| e.name == name)
+                        .unwrap_or(usize::MAX)
+                };
+                self.enabled_engines.sort_by_key(|n| order(n));
+            }
+        } else {
+            self.enabled_engines.retain(|n| n != engine_name);
+        }
+        Ok(())
+    }
+
+    /// Add (`Some(true)` block, `Some(false)` boost) or clear
+    /// (`None`) one host rule. A host is never both blocked
+    /// and boosted: adding one kind removes the other.
+    pub fn set_rule(&mut self, host: &str, kind: Option<bool>) -> Result<String, String> {
+        let host = validate_host_rule(host)?;
+        self.rules.blocked_hosts.retain(|h| h != &host);
+        self.rules.boosted_hosts.retain(|h| h != &host);
+        match kind {
+            Some(true) => {
+                if self.rules.blocked_hosts.len() >= MAX_RULE_HOSTS {
+                    return Err(format!("blocked-host list is full ({MAX_RULE_HOSTS})"));
+                }
+                self.rules.blocked_hosts.push(host.clone());
+            }
+            Some(false) => {
+                if self.rules.boosted_hosts.len() >= MAX_RULE_HOSTS {
+                    return Err(format!("boosted-host list is full ({MAX_RULE_HOSTS})"));
+                }
+                self.rules.boosted_hosts.push(host.clone());
+            }
+            None => {}
+        }
+        Ok(host)
+    }
+
+    fn validated_query(query: &str) -> Result<String, String> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Err("search query is empty".into());
+        }
+        if query.chars().count() > MAX_QUERY_CHARS {
+            return Err(format!(
+                "search query is longer than {MAX_QUERY_CHARS} characters"
+            ));
+        }
+        Ok(query.to_string())
+    }
+
+    /// The exact engine requests a search would make, in
+    /// order: (engine name, URL). Planning never fetches;
+    /// the GUI fetches these only on an explicit user search.
+    pub fn plan(&self, query: &str) -> Result<Vec<(String, String)>, String> {
+        let query = Self::validated_query(query)?;
+        let plan: Vec<(String, String)> = self
+            .engines()
+            .iter()
+            .filter(|e| e.enabled)
+            .map(|e| (e.name.to_string(), query_url(e, &query)))
+            .collect();
+        if plan.is_empty() {
+            return Err("no local-search engine is enabled".into());
+        }
+        Ok(plan)
+    }
+
+    /// One `key=value` per line; stored escaped in the
+    /// profile like the privacy config string.
+    pub fn to_config_string(&self) -> String {
+        let mut out = String::new();
+        if self.enabled_engines.is_empty() {
+            out.push_str("engine=none\n");
+        }
+        for name in &self.enabled_engines {
+            out.push_str(&format!("engine={name}\n"));
+        }
+        for host in &self.rules.blocked_hosts {
+            out.push_str(&format!("blocked={host}\n"));
+        }
+        for host in &self.rules.boosted_hosts {
+            out.push_str(&format!("boosted={host}\n"));
+        }
+        out
+    }
+
+    /// Tolerant parse: unknown engines, invalid hosts and
+    /// over-cap rules are dropped, never fatal. An absent
+    /// `engine=` set means the defaults (older profiles);
+    /// `engine=none` is how "all disabled" round-trips.
+    pub fn from_config_string(text: &str) -> LocalSearchSettings {
+        let mut settings = LocalSearchSettings {
+            enabled_engines: Vec::new(),
+            rules: UserRules::default(),
+        };
+        let mut saw_engine = false;
+        for line in text.lines().take(4 * MAX_RULE_HOSTS + 16) {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            match key.trim() {
+                "engine" => {
+                    saw_engine = true;
+                    let _ = settings.set_engine(value.trim(), true);
+                }
+                "blocked" => {
+                    let _ = settings.set_rule(value, Some(true));
+                }
+                "boosted" => {
+                    let _ = settings.set_rule(value, Some(false));
+                }
+                _ => {}
+            }
+        }
+        if !saw_engine {
+            settings.enabled_engines = LocalSearchSettings::default().enabled_engines;
+        }
+        settings
+    }
+}
+
+/// Outcome of one local search: merged results plus the
+/// per-engine failures, named honestly instead of silently
+/// shrinking the result set.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LocalSearchOutcome {
+    pub results: Vec<SearchResult>,
+    /// (engine name, failure reason) for engines that did
+    /// not answer.
+    pub engine_errors: Vec<(String, String)>,
+}
+
+/// Run one local search through an injected fetcher (the GUI
+/// passes the engine fetch; tests pass fixtures, so no test
+/// ever touches a live engine). Engines are queried
+/// sequentially at human rate, only on this explicit call.
+pub fn run_local_search(
+    settings: &LocalSearchSettings,
+    query: &str,
+    mut fetch: impl FnMut(&str) -> Result<String, String>,
+) -> Result<LocalSearchOutcome, String> {
+    let plan = settings.plan(query)?;
+    let mut per_engine: Vec<Vec<SearchResult>> = Vec::new();
+    let mut engine_errors: Vec<(String, String)> = Vec::new();
+    for (name, url) in &plan {
+        match fetch(url) {
+            Ok(html) => {
+                let engine_host = host_of(url);
+                per_engine.push(extract_results(&html, name, &engine_host));
+            }
+            Err(reason) => engine_errors.push((name.clone(), reason)),
+        }
+    }
+    Ok(LocalSearchOutcome {
+        results: merge_results(&per_engine, &settings.rules, MAX_LOCAL_RESULTS),
+        engine_errors,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -736,5 +1007,91 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].title, "Alpha result");
         assert_eq!(out[1].rank, 1);
+    }
+    #[test]
+    fn settings_defaults_plan_and_config_round_trip() {
+        let mut s = LocalSearchSettings::default();
+        assert!(s.is_enabled("Mojeek"));
+        assert!(!s.is_enabled("Marginalia"));
+        let plan = s.plan("rust browser").unwrap();
+        assert_eq!(plan.len(), 3);
+        assert_eq!(plan[0].0, "Mojeek");
+        assert!(plan[0].1.contains("q=rust+browser"));
+        s.set_engine("Marginalia", true).unwrap();
+        s.set_engine("Brave", false).unwrap();
+        assert!(s.set_engine("Nope", true).is_err());
+        s.set_rule("Spam.Example.", Some(true)).unwrap();
+        s.set_rule("good.example", Some(false)).unwrap();
+        let back = LocalSearchSettings::from_config_string(&s.to_config_string());
+        assert_eq!(back, s);
+        // All-disabled round-trips instead of reverting to defaults.
+        for e in DEFAULT_ENGINES {
+            s.set_engine(e.name, false).unwrap();
+        }
+        let back = LocalSearchSettings::from_config_string(&s.to_config_string());
+        assert!(back.enabled_engines.is_empty());
+        assert!(back.plan("x").is_err());
+        // Absent engine lines (older profile) mean defaults.
+        let back = LocalSearchSettings::from_config_string("blocked=a.example\n");
+        assert_eq!(back.enabled_engines.len(), 3);
+        assert_eq!(back.rules.blocked_hosts, vec!["a.example".to_string()]);
+    }
+
+    #[test]
+    fn host_rule_validation_refuses_non_hosts() {
+        assert_eq!(validate_host_rule("EXAMPLE.com.").unwrap(), "example.com");
+        assert_eq!(
+            validate_host_rule("[::ffff:127.0.0.1]").unwrap(),
+            "127.0.0.1"
+        );
+        for bad in [
+            "",
+            "https://example.com",
+            "example.com/path",
+            "example.com:8080",
+            "*.example.com",
+            "user@example.com",
+            "nodot",
+            "exa mple.com",
+            "..example.com",
+        ] {
+            assert!(validate_host_rule(bad).is_err(), "{bad:?}");
+        }
+        // Block then boost moves the host, never both.
+        let mut s = LocalSearchSettings::default();
+        s.set_rule("a.example", Some(true)).unwrap();
+        s.set_rule("a.example", Some(false)).unwrap();
+        assert!(s.rules.blocked_hosts.is_empty());
+        assert_eq!(s.rules.boosted_hosts.len(), 1);
+        s.set_rule("a.example", None).unwrap();
+        assert!(s.rules.boosted_hosts.is_empty());
+        // Query validation.
+        assert!(s.plan("   ").is_err());
+        assert!(s.plan(&"x".repeat(MAX_QUERY_CHARS + 1)).is_err());
+    }
+
+    #[test]
+    fn run_local_search_merges_fixtures_and_names_failures() {
+        let mut s = LocalSearchSettings::default();
+        s.set_rule("spam.example", Some(true)).unwrap();
+        let outcome = run_local_search(&s, "rust", |url| {
+            if url.contains("mojeek") {
+                Ok(r#"<a href="https://good.example/a">Good Result</a>
+                      <a href="https://spam.example/x">Spam Result</a>"#
+                    .to_string())
+            } else if url.contains("brave") {
+                Ok(r#"<a href="https://good.example/a">Good Result</a>
+                      <a href="https://other.example/b">Other Result</a>"#
+                    .to_string())
+            } else {
+                Err("connection refused".to_string())
+            }
+        })
+        .unwrap();
+        assert_eq!(outcome.results.len(), 2, "{outcome:?}");
+        assert_eq!(outcome.results[0].url, "https://good.example/a");
+        assert_eq!(outcome.results[0].source_engine, "Mojeek+Brave");
+        assert_eq!(outcome.engine_errors.len(), 1);
+        assert_eq!(outcome.engine_errors[0].0, "DuckDuckGo");
     }
 }

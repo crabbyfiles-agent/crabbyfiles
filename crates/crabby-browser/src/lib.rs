@@ -339,9 +339,10 @@ pub mod websocket;
 pub use agent::{
     redact_url_for_audit, ActionInfo as AgentActionInfo, AgentApi, AgentPermissions,
     AuditEntry as AgentAuditEntry, BrowserHealth, DiscardExceptionView, DiscardPlanView,
-    ExportPlanView, ImportPlanView, MemorySaverStatusView, PermissionPlanView, ReadingSnapshotView,
-    RestoreSummaryView, ServiceWorkerView, SiteDataCleanupView, SiteDataUsageView,
-    SiteDataWriteView, SitePermissionView, SnapshotView, TabGroupView, TabView, MAX_AUDIT_ENTRIES,
+    ExportPlanView, ImportPlanView, LocalSearchEngineView, LocalSearchView, MemorySaverStatusView,
+    PermissionPlanView, ReadingSnapshotView, RestoreSummaryView, ServiceWorkerView,
+    SiteDataCleanupView, SiteDataUsageView, SiteDataWriteView, SitePermissionView, SnapshotView,
+    TabGroupView, TabView, MAX_AUDIT_ENTRIES,
 };
 pub use anim_clock::{
     AnimEvent, AnimEventKind, AnimationRuntime, FRAME_MS as ANIM_FRAME_MS, MAX_ACTIVE_ANIMATIONS,
@@ -576,6 +577,11 @@ pub use library::{
     human_bytes, sanitize_filename, storable_url, Bookmark, Bookmarks, Download, DownloadState,
     Downloads, History, HistoryEntry, ResumePlan, MAX_BOOKMARKS, MAX_DOWNLOADS,
     MAX_DOWNLOAD_ATTEMPTS, MAX_TITLE_CHARS, MAX_URL_BYTES, MAX_VALIDATOR_CHARS,
+};
+pub use local_search::{
+    extract_results, host_of as local_search_host_of, merge_results, run_local_search,
+    validate_host_rule, LocalSearchOutcome, LocalSearchSettings, SearchResult as LocalSearchResult,
+    UserRules as LocalSearchRules, DEFAULT_ENGINES as LOCAL_SEARCH_ENGINES,
 };
 pub use memory_saver::{
     normalize_exception_pattern, ApplyReport, DiscardPlan, DiscardReason, DiscardTrigger,
