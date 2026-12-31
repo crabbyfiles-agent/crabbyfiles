@@ -804,6 +804,17 @@ pub struct VoiceControlSettings {
     pub show_command_overlay: bool,
 }
 
+impl VoiceControlSettings {
+    /// Destructive commands are live only while voice control is
+    /// on. A pre-armed `allow_destructive_commands` flag with the
+    /// feature off is inert; switching the feature on is the
+    /// transition that arms them, so gates judge this combined
+    /// state, not the flag alone.
+    fn destructive_commands_live(&self) -> bool {
+        self.enabled && self.allow_destructive_commands
+    }
+}
+
 impl Default for VoiceControlSettings {
     fn default() -> Self {
         Self {
@@ -2745,7 +2756,10 @@ impl AccessibilitySettings {
         // Wake-phrase and destructive-voice changes are never an
         // agent's to make, directly or by composition (a preset
         // replacing the mobility section would otherwise clear or
-        // set them under a generic setting-change grant).
+        // set them under a generic setting-change grant). Making
+        // destructive commands live counts too: enabling voice
+        // control over a pre-armed allow flag arms them even
+        // though the flag itself does not change.
         if actor == Actor::Agent
             && (matches!(
                 transition,
@@ -2753,7 +2767,9 @@ impl AccessibilitySettings {
             ) || candidate.mobility.voice_control.wake_phrase
                 != self.mobility.voice_control.wake_phrase
                 || candidate.mobility.voice_control.allow_destructive_commands
-                    != self.mobility.voice_control.allow_destructive_commands)
+                    != self.mobility.voice_control.allow_destructive_commands
+                || (candidate.mobility.voice_control.destructive_commands_live()
+                    && !self.mobility.voice_control.destructive_commands_live()))
         {
             return TransitionOutcome::Denied {
                 reason: "an agent can never change the wake phrase or destructive voice commands",
@@ -2769,6 +2785,14 @@ impl AccessibilitySettings {
             || (candidate.agent.enabled && !self.agent.enabled)
             || (candidate.mobility.voice_control.allow_destructive_commands
                 && !self.mobility.voice_control.allow_destructive_commands)
+            // Pre-armed while off, live once enabled: switching
+            // voice control on needs the same confirmation as
+            // setting the allow flag itself.
+            || (candidate
+                .mobility
+                .voice_control
+                .destructive_commands_live()
+                && !self.mobility.voice_control.destructive_commands_live())
             || (candidate.agent.default_permission == Permission::Allow
                 && self.agent.default_permission != Permission::Allow);
         if (transition.requires_confirmation() || newly_sensitive) && !confirmed {
@@ -2834,7 +2858,16 @@ impl AccessibilitySettings {
             || candidate.mobility.voice_control.wake_phrase
                 != self.mobility.voice_control.wake_phrase
             || candidate.mobility.voice_control.allow_destructive_commands
-                != self.mobility.voice_control.allow_destructive_commands;
+                != self.mobility.voice_control.allow_destructive_commands
+            // Enabling voice control over a pre-armed allow flag
+            // makes destructive commands live: forbidden to an
+            // agent even under a generic Allow (see
+            // apply_transition, which denies the same state).
+            || (candidate
+                .mobility
+                .voice_control
+                .destructive_commands_live()
+                && !self.mobility.voice_control.destructive_commands_live());
         let decision = if agent_forbidden {
             Permission::Deny
         } else {
@@ -5657,6 +5690,108 @@ mod transition_tests {
         let out = s.apply_agent_transition(&mut audit, &Transition::ApplyMobilityPreset, true, 104);
         assert!(!out.mutated());
         assert_eq!(s.mobility.voice_control.wake_phrase, "hey crabby");
+    }
+
+    #[test]
+    fn prearmed_destructive_voice_goes_live_only_through_the_gate() {
+        // Reachable valid state: voice control off, destructive
+        // commands pre-allowed (confirmed earlier, while off),
+        // confirmation on, wake phrase set. Switching voice
+        // control on is what makes destructive commands live.
+        let prearmed = || {
+            let mut s = AccessibilitySettings::default();
+            s.agent.enabled = true;
+            s.agent.grants = vec![AgentGrant::new(
+                AgentAction::ChangeAccessibilitySetting,
+                Permission::Allow,
+            )];
+            s.mobility.voice_control.allow_destructive_commands = true;
+            s.mobility.voice_control.confirm_destructive_commands = true;
+            s.mobility.voice_control.wake_phrase = "hey crabby".into();
+            assert!(s.validate().is_ok());
+            s
+        };
+
+        // An agent under a generic Allow cannot arm them, even
+        // confirmed, through either entry point.
+        let mut s = prearmed();
+        let mut audit = Vec::new();
+        let out = s.apply_agent_transition(
+            &mut audit,
+            &Transition::SetVoiceControlEnabled(true),
+            true,
+            100,
+        );
+        assert!(!out.mutated(), "{}", out.label());
+        assert!(!s.mobility.voice_control.enabled);
+        let out = s.apply_transition(
+            &Transition::SetVoiceControlEnabled(true),
+            Actor::Agent,
+            true,
+        );
+        assert!(!out.mutated(), "{}", out.label());
+        assert!(!s.mobility.voice_control.enabled);
+
+        // The user needs confirmation to arm them, and the
+        // confirmed transition applies.
+        let out = s.apply_transition(
+            &Transition::SetVoiceControlEnabled(true),
+            Actor::User,
+            false,
+        );
+        assert_eq!(out, TransitionOutcome::NeedsConfirmation);
+        assert!(!s.mobility.voice_control.enabled);
+        let out = s.apply_transition(&Transition::SetVoiceControlEnabled(true), Actor::User, true);
+        assert!(out.mutated(), "{}", out.label());
+        assert!(s.mobility.voice_control.destructive_commands_live());
+
+        // Disabling voice control is never gated, for the user
+        // or for an agent under a generic Allow.
+        let out = s.apply_transition(
+            &Transition::SetVoiceControlEnabled(false),
+            Actor::User,
+            false,
+        );
+        assert!(out.mutated(), "{}", out.label());
+        assert!(s
+            .apply_transition(&Transition::SetVoiceControlEnabled(true), Actor::User, true)
+            .mutated());
+        let out = s.apply_agent_transition(
+            &mut audit,
+            &Transition::SetVoiceControlEnabled(false),
+            false,
+            101,
+        );
+        assert!(out.mutated(), "{}", out.label());
+        assert!(!s.mobility.voice_control.enabled);
+
+        // Benign twin: with destructive commands off, an agent
+        // enabling voice control still applies under a generic
+        // Allow, and the user needs no confirmation.
+        let mut s = prearmed();
+        s.mobility.voice_control.allow_destructive_commands = false;
+        let out = s.apply_agent_transition(
+            &mut audit,
+            &Transition::SetVoiceControlEnabled(true),
+            false,
+            102,
+        );
+        assert!(out.mutated(), "{}", out.label());
+        assert!(s.mobility.voice_control.enabled);
+        assert!(s
+            .apply_transition(
+                &Transition::SetVoiceControlEnabled(false),
+                Actor::User,
+                false,
+            )
+            .mutated());
+        assert!(s
+            .apply_transition(
+                &Transition::SetVoiceControlEnabled(true),
+                Actor::User,
+                false
+            )
+            .mutated());
     }
 
     #[test]
