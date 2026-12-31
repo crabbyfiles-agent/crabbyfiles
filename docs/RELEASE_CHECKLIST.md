@@ -375,7 +375,21 @@ and does not imply that every planned asset shipped.
       rendering still owed, so this box stays unchecked.)
 - [ ] Smoke test: navigate, search, copy/paste, trash, rename, tabs, dual
       pane, dark mode, nearby-share dialog.
+      (2026-12-31 partial, main `bb79ee5f8`: crabbyfiles bin tests
+      274 passed + 1 load flake
+      (`nearby_net::tests::receiver_accept_prompt_roundtrip`,
+      passes alone in 0.64s) covering navigate/search/copy-paste/
+      trash/rename/tabs/dual-pane/dark-mode/nearby-share paths;
+      release binary launched under Xvfb with a fresh HOME on a
+      two-file folder, alive at 8s, RSS 29,724 kB, `--version`
+      0.2.0. Hands-on smoke in a real desktop session still owed,
+      so this box stays unchecked.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
+      (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
+      213 passed; release binary presented under Xvfb (X11) and
+      stayed up as above. Real X11 desktop session and any
+      Wayland session check still owed, so this box stays
+      unchecked.)
 
 ## Windows
 - [ ] `cargo build --release` on Windows; app launches, navigates, copies.
