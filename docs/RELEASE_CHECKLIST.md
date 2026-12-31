@@ -197,7 +197,28 @@ and does not imply that every planned asset shipped.
       `question_mark` x6, `needless_range_loop` x5,
       `if_same_then_else` x3, `while_let_loop`,
       `manual_strip`, `assertions_on_constants`).
-      Other crates still owed.)
+      Other crates still owed.
+      2026-12-31 crabby-security crate (audit-order
+      next, main `422dcc570`, workspace 6,339
+      unique; suite-ui visual-held, launcher held
+      lane, devmgr/services held until #2549,
+      calendar/store/notifications/text done
+      residuals, search held, backup held
+      overlapping #2867 and firewall held for
+      Tejaswi skipped): machine-applicable fixes
+      only, diff reviewed (depth `derivable_impls`
+      machine hunk reverted — derived `Default`
+      would change `PersistedState` semantics:
+      privacy/policy catalogs, quarantine
+      `next_id`, audit header bytes); security
+      diagnostics 94 -> 11 unique, remaining
+      manual/API lints counted
+      (`assertions_on_constants` x3,
+      `if_same_then_else` x2, `dead_code`,
+      `derivable_impls`, `explicit_counter_loop`,
+      `type_complexity`, `too_many_arguments`,
+      `large_enum_variant`). Other crates still
+      owed.)
 - [x] Parser fuzz suite passes (`crates/core/tests/fuzz_parsers.rs`).
       (2026-12-31, main `ac99c19f1`: 9/9 passed offline —
       archive/preview/config/sidecar parsers plus WAV and
