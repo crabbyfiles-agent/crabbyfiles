@@ -50,6 +50,20 @@ and does not imply that every planned asset shipped.
       QEMU ISO/LUKS green run, ISCC/MSIX/signing (Roshan),
       real `~/.local` + desktop-environment launch/icon and
       `cargo audit` still owed, so this box stays
+      unchecked.
+      2026-12-31 distro harness dry-run proof, main
+      `ecb5252a6`, workflows disabled, offline/no ISO boot:
+      `packaging/distro/validate-distro.sh` OK;
+      `qemu-persistence-test.sh --dry-run` DRY-RUN OK
+      (image construction only) and `--luks-dry-run` LUKS
+      DRY-RUN OK (plan + fixture only, nothing encrypted,
+      cryptsetup not run); `qemu-install-test.sh --dry-run`
+      DRY-RUN OK (plan + 16 GiB sparse virtual-disk plumbing
+      only); `qemu-powerloss-test.sh --dry-run` DRY-RUN OK
+      (fixture/plumbing only, no power cut simulated).
+      Green ISO/QEMU persistence/LUKS/install/power-loss
+      runs, `execute_real`, guest journal writing, real-USB
+      proof and `cargo audit` still owed, so this box stays
       unchecked.)
 - [ ] ISCC compile + silent-install smoke, clean Windows 10/11
       install/upgrade/uninstall, real-Mac smoke (see sections
