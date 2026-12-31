@@ -497,7 +497,8 @@ pub fn parse_manifest(text: &str) -> Result<SyncManifest> {
                     for part in split_unescaped_commas(fields[5], MAX_CLOCK_ENTRIES + 1) {
                         if clock.len() >= MAX_CLOCK_ENTRIES {
                             return Err(SyncError(format!(
-                                "more than {MAX_CLOCK_ENTRIES} clock entries for {sync_id}"
+                                "more than {MAX_CLOCK_ENTRIES} clock entries for {sync_id}",
+                                sync_id = crate::bounded::bounded_echo(&sync_id)
                             )));
                         }
                         // Last unescaped '=' separates device from count.
@@ -518,7 +519,10 @@ pub fn parse_manifest(text: &str) -> Result<SyncManifest> {
                         let (d, n) = (&part[..eq], &part[eq + 1..]);
                         let device = unescape(d)?;
                         if !valid_device_id(&device) {
-                            return Err(SyncError(format!("bad clock device for {sync_id}")));
+                            return Err(SyncError(format!(
+                                "bad clock device for {sync_id}",
+                                sync_id = crate::bounded::bounded_echo(&sync_id)
+                            )));
                         }
                         if clock
                             .insert(
@@ -528,7 +532,10 @@ pub fn parse_manifest(text: &str) -> Result<SyncManifest> {
                             )
                             .is_some()
                         {
-                            return Err(SyncError(format!("duplicate clock device for {sync_id}")));
+                            return Err(SyncError(format!(
+                                "duplicate clock device for {sync_id}",
+                                sync_id = crate::bounded::bounded_echo(&sync_id)
+                            )));
                         }
                     }
                 }
@@ -545,18 +552,23 @@ pub fn parse_manifest(text: &str) -> Result<SyncManifest> {
                 };
                 if attachment_hashes.len() > MAX_ATTACHMENT_HASHES {
                     return Err(SyncError(format!(
-                        "more than {MAX_ATTACHMENT_HASHES} attachment hashes for {sync_id}"
+                        "more than {MAX_ATTACHMENT_HASHES} attachment hashes for {sync_id}",
+                        sync_id = crate::bounded::bounded_echo(&sync_id)
                     )));
                 }
                 if attachment_hashes.iter().any(|h| !valid_sha256_hex(h)) {
-                    return Err(SyncError(format!("bad attachment hash for {sync_id}")));
+                    return Err(SyncError(format!(
+                        "bad attachment hash for {sync_id}",
+                        sync_id = crate::bounded::bounded_echo(&sync_id)
+                    )));
                 }
                 let mut deduped = attachment_hashes.clone();
                 deduped.sort();
                 deduped.dedup();
                 if deduped.len() != attachment_hashes.len() {
                     return Err(SyncError(format!(
-                        "duplicate attachment hash for {sync_id}"
+                        "duplicate attachment hash for {sync_id}",
+                        sync_id = crate::bounded::bounded_echo(&sync_id)
                     )));
                 }
                 let record = SyncRecord {
@@ -1450,6 +1462,46 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn manifest_sync_id_error_echoes_are_bounded() {
+        // A valid but long sync_id (<=256 bytes) still bounds
+        // to the 128-char echo cap on every error surface.
+        let sync_id = "s".repeat(200);
+        let bounded = format!("{}…", "s".repeat(128));
+        let hash = "a".repeat(64);
+        let record = |clock: &str, hashes: &str| {
+            format!(
+                "{MANIFEST_HEADER}\ndevice\tlaptop\t100\nrecord\t{sync_id}\t{hash}\t100\t0\t{clock}\t{hashes}\n"
+            )
+        };
+        let many_clock = (0..=MAX_CLOCK_ENTRIES)
+            .map(|i| format!("d{i}=1"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let many_hashes = vec![hash.as_str(); MAX_ATTACHMENT_HASHES + 1].join(",");
+        let dup_hash = format!("{hash},{hash}");
+        for text in [
+            record(&many_clock, ""),
+            record("bad\u{1}=1", ""),
+            record("laptop=1,laptop=2", ""),
+            record("", &many_hashes),
+            record("", "not-a-hash"),
+            record("", &dup_hash),
+        ] {
+            let err = parse_manifest(&text).unwrap_err().0;
+            assert!(err.contains(&bounded), "{err}");
+            assert!(!err.contains(&"s".repeat(129)), "{err}");
+        }
+        // Short sync_ids stand verbatim.
+        let text = format!(
+            "{MANIFEST_HEADER}\ndevice\tlaptop\t100\nrecord\tabc\t{hash}\t100\t0\t\tnot-a-hash\n"
+        );
+        assert_eq!(
+            parse_manifest(&text).unwrap_err().0,
+            "bad attachment hash for abc"
+        );
     }
 
     #[test]

@@ -538,7 +538,7 @@ impl AgentApi {
             now,
             "tag_merge_apply",
             format!(
-                "#{from_tag} merged into #{to_tag} on {changed} note(s)",
+                "#{from_tag:?} merged into #{to_tag:?} on {changed} note(s)",
                 from_tag = crate::bounded::bounded_echo(from_tag),
                 to_tag = crate::bounded::bounded_echo(to_tag)
             ),
@@ -2230,6 +2230,40 @@ mod tests {
 
     fn demo_api(perms: AgentPermissions) -> AgentApi {
         AgentApi::new(demo_store(1_700_000_000), perms)
+    }
+
+    #[test]
+    fn tag_merge_audit_detail_escapes_controls() {
+        let now = 1_700_000_100;
+        let mut api = demo_api(AgentPermissions {
+            can_read: true,
+            can_read_sensitive: true,
+            can_control: true,
+            require_confirmation: true,
+        });
+        let from = "evil\nforged\u{1b}[31m";
+        if let Some(note) = api.store.notes.iter_mut().find(|n| !n.trashed) {
+            note.tags = vec![from.to_string()];
+        }
+        assert_eq!(api.tag_merge_apply(from, "ok\nnext", true, now).unwrap(), 1);
+        let detail = &api.audit().last().unwrap().detail;
+        assert!(!detail.contains('\n'), "{detail}");
+        assert!(!detail.contains('\u{1b}'), "{detail}");
+        assert!(detail.contains("\\n"), "{detail}");
+        assert!(detail.contains("#\"evil"), "{detail}");
+        // Short values stand verbatim inside the Debug quotes.
+        if let Some(note) = api.store.notes.iter_mut().find(|n| !n.trashed) {
+            note.tags = vec!["projects".into()];
+        }
+        assert_eq!(
+            api.tag_merge_apply("projects", "project", true, now)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            api.audit().last().unwrap().detail,
+            "#\"projects\" merged into #\"project\" on 1 note(s)"
+        );
     }
 
     #[test]
