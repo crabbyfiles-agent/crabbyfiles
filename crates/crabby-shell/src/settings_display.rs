@@ -117,6 +117,40 @@ impl RefreshRate {
     pub fn is_valid(self) -> bool {
         (10_000..=1_000_000).contains(&self.millihz)
     }
+    /// Parse a canonical Hz spelling ("60", "59.94", "59.940")
+    /// exactly into millihertz. Signed, scientific, padded,
+    /// over-precise, or out-of-range spellings are refused rather
+    /// than rounded/clamped into a plausible rate; input length
+    /// is bounded before any scan.
+    pub fn parse_hz(text: &str) -> Option<RefreshRate> {
+        let text = text.trim();
+        if text.is_empty() || text.len() > 10 {
+            return None;
+        }
+        let (whole, frac) = match text.split_once('.') {
+            Some((w, f)) => (w, f),
+            None => (text, ""),
+        };
+        if whole.is_empty()
+            || !whole.bytes().all(|b| b.is_ascii_digit())
+            || (whole.len() > 1 && whole.starts_with('0'))
+            || frac.len() > 3
+            || !frac.bytes().all(|b| b.is_ascii_digit())
+            || (text.contains('.') && frac.is_empty())
+        {
+            return None;
+        }
+        let whole_millihz = whole.parse::<u32>().ok()?.checked_mul(1000)?;
+        let frac_millihz = if frac.is_empty() {
+            0
+        } else {
+            frac.parse::<u32>().ok()? * 10u32.pow(3 - frac.len() as u32)
+        };
+        let rate = RefreshRate {
+            millihz: whole_millihz.checked_add(frac_millihz)?,
+        };
+        rate.is_valid().then_some(rate)
+    }
     /// "59.94 Hz" / "60 Hz" (trailing zeros trimmed).
     pub fn label(self) -> String {
         let whole = self.millihz / 1000;
@@ -153,6 +187,23 @@ impl DisplayMode {
             preferred: false,
             interlaced: false,
         }
+    }
+    pub fn is_valid(self) -> bool {
+        self.resolution.is_valid() && self.refresh.is_valid()
+    }
+    /// Parse "1920x1080@59.94" (the spelling mode lists and
+    /// wlr-randr use). Both halves must be canonical and valid;
+    /// a missing refresh is refused, never defaulted to 60 Hz.
+    pub fn parse(text: &str) -> Option<DisplayMode> {
+        let text = text.trim();
+        if text.len() > 32 {
+            return None;
+        }
+        let (resolution, refresh) = text.split_once('@')?;
+        Some(DisplayMode::new(
+            Resolution::parse(resolution)?,
+            RefreshRate::parse_hz(refresh)?,
+        ))
     }
     pub fn label(&self) -> String {
         match self.resolution.friendly_name() {
@@ -226,6 +277,58 @@ impl Scale {
     }
     pub fn is_preset(self) -> bool {
         Scale::PRESETS.contains(&self.percent)
+    }
+    /// Parse a canonical percent ("125", optionally "125%").
+    /// Out-of-range values are refused, not clamped: a persisted
+    /// 0 or 1000 is corruption, not a scale choice.
+    pub fn parse_percent(text: &str) -> Option<Scale> {
+        let text = text.trim().strip_suffix('%').unwrap_or(text.trim());
+        if text.is_empty()
+            || text.len() > 3
+            || !text.bytes().all(|b| b.is_ascii_digit())
+            || (text.len() > 1 && text.starts_with('0'))
+        {
+            return None;
+        }
+        let percent = text.parse::<u16>().ok()?;
+        (Scale::MIN_PERCENT..=Scale::MAX_PERCENT)
+            .contains(&percent)
+            .then_some(Scale { percent })
+    }
+    /// Validated transition to `percent`: refused when out of
+    /// range, or fractional while fractional scaling is off
+    /// (the same rule `validate` enforces, checked before the
+    /// change is offered rather than after it is stored).
+    pub fn transition_to(percent: u16, fractional_scaling: bool) -> Option<Scale> {
+        if !(Scale::MIN_PERCENT..=Scale::MAX_PERCENT).contains(&percent)
+            || (!fractional_scaling && percent % 100 != 0)
+        {
+            return None;
+        }
+        Some(Scale { percent })
+    }
+    /// Next/previous UI slider step from the current value;
+    /// saturates at the ends instead of wrapping.
+    pub fn step_up(self) -> Scale {
+        let current = self.effective_percent();
+        Scale::new(
+            Scale::STEPS
+                .iter()
+                .copied()
+                .find(|step| *step > current)
+                .unwrap_or(Scale::MAX_PERCENT),
+        )
+    }
+    pub fn step_down(self) -> Scale {
+        let current = self.effective_percent();
+        Scale::new(
+            Scale::STEPS
+                .iter()
+                .rev()
+                .copied()
+                .find(|step| *step < current)
+                .unwrap_or(Scale::MIN_PERCENT),
+        )
     }
     /// Physical pixels -> logical pixels, rounded half away
     /// from zero in exact integer arithmetic. This is the one
@@ -498,6 +601,44 @@ impl Default for HdrSettings {
     }
 }
 
+impl HdrSettings {
+    pub const MIN_PEAK_NITS: u32 = 100;
+    pub const MAX_PEAK_NITS: u32 = 10_000;
+    pub fn is_valid(self) -> bool {
+        (Self::MIN_PEAK_NITS..=Self::MAX_PEAK_NITS).contains(&self.peak_nits)
+            && self.sdr_brightness_pct <= 100
+            && (self.mode == HdrMode::Off || self.panel_supports_hdr)
+    }
+    /// Validated transition: enabling HDR on a panel that does
+    /// not advertise it, or an out-of-range peak/SDR value, is
+    /// refused whole (no partial update, no silent clamp). The
+    /// panel-support fact itself is never changed here; it comes
+    /// from enumeration, not from a settings toggle.
+    pub fn transition(
+        self,
+        mode: HdrMode,
+        peak_nits: u32,
+        sdr_brightness_pct: u8,
+    ) -> Option<HdrSettings> {
+        let next = HdrSettings {
+            mode,
+            panel_supports_hdr: self.panel_supports_hdr,
+            peak_nits,
+            sdr_brightness_pct,
+        };
+        next.is_valid().then_some(next)
+    }
+    /// SDR white level implied by the tone-mapping settings, in
+    /// nits; `None` while HDR is off (SDR brightness is then the
+    /// ordinary backlight, not this ratio).
+    pub fn sdr_white_nits(self) -> Option<u32> {
+        if self.mode == HdrMode::Off || !self.is_valid() {
+            return None;
+        }
+        Some(self.peak_nits * u32::from(self.sdr_brightness_pct) / 100)
+    }
+}
+
 /// Minutes since midnight, 0..=1439.
 pub type MinuteOfDay = u16;
 
@@ -531,8 +672,41 @@ impl NightLight {
         (f64::from(Self::MAX_K) - t) / f64::from(Self::MAX_K - Self::MIN_K)
     }
     pub fn from_strength(strength: f64) -> u16 {
+        // Legacy slider helper: a non-finite strength is neutral,
+        // never a wrapped/clamped extreme.
+        if !strength.is_finite() {
+            return Self::MAX_K;
+        }
         let s = strength.clamp(0.0, 1.0);
         (f64::from(Self::MAX_K) - s * f64::from(Self::MAX_K - Self::MIN_K)).round() as u16
+    }
+    /// Checked strength conversion for persisted/agent input:
+    /// non-finite or out-of-range strengths are refused.
+    pub fn from_strength_checked(strength: f64) -> Option<u16> {
+        if !strength.is_finite() || !(0.0..=1.0).contains(&strength) {
+            return None;
+        }
+        Some(Self::from_strength(strength))
+    }
+    pub fn is_valid(self) -> bool {
+        (Self::MIN_K..=Self::MAX_K).contains(&self.temperature_k)
+            && match self.schedule {
+                NightLightSchedule::Custom { start, end } => start <= 1439 && end <= 1439,
+                _ => true,
+            }
+    }
+    /// Validated transition, refused whole on any invalid part.
+    pub fn transition(
+        enabled: bool,
+        temperature_k: u16,
+        schedule: NightLightSchedule,
+    ) -> Option<NightLight> {
+        let next = NightLight {
+            enabled,
+            temperature_k,
+            schedule,
+        };
+        next.is_valid().then_some(next)
     }
     /// Is night light active at `minute`, given sunset/sunrise
     /// minutes when the schedule needs them? Pure and testable.
@@ -542,11 +716,18 @@ impl NightLight {
         sunset: Option<MinuteOfDay>,
         sunrise: Option<MinuteOfDay>,
     ) -> bool {
-        if !self.enabled {
+        if !self.enabled || minute > 1439 || !self.is_valid() {
             return false;
         }
         let in_window = |start: MinuteOfDay, end: MinuteOfDay| {
-            if start <= end {
+            if start > 1439 || end > 1439 {
+                // Forged sunset/sunrise minutes: no claim.
+                false
+            } else if start == end {
+                // Equal bounds are a full-day window, pinned:
+                // a custom 21:00 -> 21:00 schedule means always.
+                true
+            } else if start < end {
                 minute >= start && minute < end
             } else {
                 // Window wraps past midnight, e.g. 21:00 -> 07:00.
@@ -666,9 +847,13 @@ pub struct MonitorId(pub String);
 
 impl MonitorId {
     pub fn new(raw: &str) -> MonitorId {
+        // Bounded: a hostile multi-megabyte id must not allocate
+        // or scan unboundedly; canonical ids are at most 64
+        // chars (the config parser refuses longer outright).
         let cleaned: String = raw
             .trim()
             .chars()
+            .take(64)
             .map(|c| {
                 if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
                     c
@@ -706,7 +891,11 @@ pub enum ConnectorKind {
 impl ConnectorKind {
     /// Classify from a DRM connector name like "HDMI-A-1" / "eDP-1".
     pub fn from_connector_name(name: &str) -> ConnectorKind {
-        let upper = name.to_ascii_uppercase();
+        let upper: String = name
+            .chars()
+            .take(64)
+            .collect::<String>()
+            .to_ascii_uppercase();
         if upper.starts_with("EDP") || upper.starts_with("LVDS") || upper.starts_with("DSI") {
             ConnectorKind::Internal
         } else if upper.starts_with("HDMI") {
@@ -769,6 +958,29 @@ impl MonitorInfo {
             .filter(|m| m.resolution == resolution)
             .map(|m| m.refresh)
             .max()
+    }
+    /// Validated mode selection: an exact refresh when asked,
+    /// otherwise the best refresh the panel enumerated at that
+    /// resolution. Unsupported resolutions/refreshes are
+    /// refused (`None`), never substituted with a near mode.
+    /// Scans are bounded to the first `MAX_MODES_PER_MONITOR`
+    /// enumerated modes so a hostile enumeration cannot make
+    /// selection quadratic/unbounded.
+    pub fn select_mode(
+        &self,
+        resolution: Resolution,
+        refresh: Option<RefreshRate>,
+    ) -> Option<DisplayMode> {
+        if !resolution.is_valid() || refresh.is_some_and(|r| !r.is_valid()) {
+            return None;
+        }
+        self.modes
+            .iter()
+            .take(MAX_MODES_PER_MONITOR)
+            .filter(|m| m.is_valid() && m.resolution == resolution)
+            .filter(|m| refresh.is_none_or(|r| m.refresh == r))
+            .max_by_key(|m| m.refresh.millihz)
+            .copied()
     }
     pub fn supports_mode(&self, mode: DisplayMode) -> bool {
         // An empty mode list means "backend did not enumerate", not
@@ -919,9 +1131,18 @@ impl DisplaySettings {
         let mut settings = DisplaySettings::default();
         let mut next_x: i32 = 0;
         for info in infos.iter().filter(|i| i.connected) {
-            let mut mode = info.preferred_mode().unwrap_or_else(|| {
-                DisplayMode::new(Resolution::new(1920, 1080), RefreshRate::from_hz(60))
-            });
+            if settings.monitors.len() >= MAX_MONITORS
+                || settings.monitors.iter().any(|m| m.id == info.id)
+            {
+                continue;
+            }
+            let mut mode = info
+                .preferred_mode()
+                .filter(|m| m.is_valid())
+                .or_else(|| info.modes.iter().copied().find(|m| m.is_valid()))
+                .unwrap_or_else(|| {
+                    DisplayMode::new(Resolution::new(1920, 1080), RefreshRate::from_hz(60))
+                });
             // `preferred` is a hardware fact, not a user choice; do
             // not persist it inside settings.
             mode.preferred = false;
@@ -977,6 +1198,16 @@ pub const MAX_DESKTOP_COORD: i32 = 65_536;
 /// Most monitors one persisted config may declare. Bounds the
 /// O(n^2) overlap validation against a hostile file.
 pub const MAX_MONITORS: usize = 32;
+/// Most enumerated modes selection/validation will scan for one
+/// monitor. Real panels list tens; beyond this the enumeration
+/// is hostile or corrupt and the tail is ignored, not scanned.
+pub const MAX_MODES_PER_MONITOR: usize = 512;
+/// Largest persisted display config accepted (bytes/lines/line
+/// length). A real config is a few KiB; floods are refused
+/// before per-line work.
+pub const MAX_CONFIG_BYTES: usize = 256 * 1024;
+pub const MAX_CONFIG_LINES: usize = 8192;
+pub const MAX_CONFIG_LINE_BYTES: usize = 4096;
 
 // ---------------------------------------------------------------------------
 // Mixed-DPI window placement
@@ -1203,6 +1434,7 @@ pub fn rescale_physical_rect(rect: WindowRect, from: Scale, to: Scale) -> Window
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum DisplayError {
     NoMonitors,
+    TooManyMonitors(usize),
     DuplicateMonitor(MonitorId),
     UnknownMonitor(MonitorId),
     /// Enabled monitor enumerated but not connected (proof28).
@@ -1243,6 +1475,7 @@ impl fmt::Display for DisplayError {
         use DisplayError::*;
         match self {
             NoMonitors => write!(f, "no displays configured"),
+            TooManyMonitors(n) => write!(f, "too many displays configured ({n})"),
             DuplicateMonitor(id) => write!(f, "duplicate display {id}"),
             UnknownMonitor(id) => write!(f, "unknown display {id}"),
             DisconnectedMonitor(id) => write!(f, "display {id} is not connected"),
@@ -1316,6 +1549,9 @@ impl DisplaySettings {
         if self.monitors.is_empty() {
             return Err(DisplayError::NoMonitors);
         }
+        if self.monitors.len() > MAX_MONITORS {
+            return Err(DisplayError::TooManyMonitors(self.monitors.len()));
+        }
         // Seen-set: monitors is a pub Vec, so a forged
         // duplicate-heavy list made the Vec scan quadratic.
         // First duplicate still errors, in order.
@@ -1381,7 +1617,7 @@ impl DisplaySettings {
             // (docked/undocked profiles), and empty `infos`
             // means enumeration unknown, not failure.
             if m.enabled && !infos.is_empty() {
-                match infos.iter().find(|i| i.id == m.id) {
+                match infos.iter().take(MAX_MONITORS * 4).find(|i| i.id == m.id) {
                     None => return Err(DisplayError::UnknownMonitor(m.id.clone())),
                     Some(info) if !info.connected => {
                         return Err(DisplayError::DisconnectedMonitor(m.id.clone()));
@@ -1392,7 +1628,7 @@ impl DisplaySettings {
                         }
                     }
                 }
-            } else if let Some(info) = infos.iter().find(|i| i.id == m.id) {
+            } else if let Some(info) = infos.iter().take(MAX_MONITORS * 4).find(|i| i.id == m.id) {
                 if info.connected && !info.supports_mode(m.mode) {
                     return Err(DisplayError::UnsupportedMode(m.id.clone(), m.mode));
                 }
@@ -1507,7 +1743,7 @@ impl DisplaySettings {
     /// out SDR content"). Never blocks applying settings.
     pub fn warnings(&self) -> Vec<String> {
         let mut out = Vec::new();
-        for m in &self.monitors {
+        for m in self.monitors.iter().take(MAX_MONITORS) {
             if m.hdr.mode == HdrMode::AlwaysOn {
                 out.push(format!(
                     "{}: HDR always-on can make SDR content look washed out",
@@ -1580,7 +1816,16 @@ impl DisplaySettings {
             }
             out.push_str(&format!("{p}.color_space={}\n", m.color.space.name()));
             if let Some(icc) = &m.color.icc_profile {
-                out.push_str(&format!("{p}.icc_profile={icc}\n"));
+                // Never emit a raw control/newline: it would
+                // inject extra config keys on re-parse. The
+                // parser refuses controls, so serialise them
+                // visibly replaced instead of laundering them.
+                let safe: String = icc
+                    .chars()
+                    .take(1024)
+                    .map(|c| if c.is_control() { '_' } else { c })
+                    .collect();
+                out.push_str(&format!("{p}.icc_profile={safe}\n"));
             }
             if let Some(k) = m.color.temperature_k {
                 out.push_str(&format!("{p}.color_temperature_k={k}\n"));
@@ -1671,6 +1916,12 @@ impl DisplaySettings {
             "overscan_percent",
             "prevent_sleep",
         ];
+        if text.len() > MAX_CONFIG_BYTES {
+            return Err(DisplayError::ParseError {
+                line: 1,
+                message: "display config too large".to_string(),
+            });
+        }
         let mut settings = DisplaySettings::default();
         // Monitors in first-seen order.
         let mut order: Vec<String> = Vec::new();
@@ -1687,6 +1938,9 @@ impl DisplaySettings {
 
         for (idx, raw) in text.lines().enumerate() {
             let line = idx + 1;
+            if line > MAX_CONFIG_LINES || raw.len() > MAX_CONFIG_LINE_BYTES {
+                return Err(err(line, "display config line flood"));
+            }
             // Tolerate a UTF-8 BOM (Windows editors) on line 1.
             let trimmed = raw.trim().trim_start_matches('\u{feff}').trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -2465,10 +2719,18 @@ pub struct AuditEntry {
 
 impl AuditEntry {
     pub fn to_log_line(&self) -> String {
+        // Actor is caller-supplied: bound it and neutralise
+        // control/newline so one entry stays one log line.
+        let actor: String = self
+            .actor
+            .chars()
+            .take(128)
+            .map(|c| if c.is_control() { '_' } else { c })
+            .collect();
         format!(
             "{} actor={} permission={:?} outcome={:?} action={:?}{}",
             self.timestamp_unix,
-            self.actor,
+            actor,
             self.permission,
             self.outcome,
             self.action,
@@ -4738,5 +5000,144 @@ mod proof28_tests {
             None,
             "empty persistent screen id accepted"
         );
+    }
+}
+
+#[cfg(test)]
+mod settings_display_transition_tests {
+    use super::*;
+
+    #[test]
+    fn settings_display_transitions_bounded_hostile() {
+        // Modes: canonical exact parse, no invented refresh.
+        let mode = DisplayMode::parse("1920x1080@59.94").unwrap();
+        assert_eq!(mode.refresh.millihz, 59_940);
+        assert!(mode.is_valid());
+        for bad in [
+            "1920x1080",
+            "1920x1080@60.0000",
+            "1920x1080@060",
+            "1920x1080@-60",
+            "1920x1080@1e2",
+            "0x1080@60",
+            "1920x1080@9",
+            "1920x1080@1001",
+        ] {
+            assert_eq!(DisplayMode::parse(bad), None, "{bad}");
+        }
+        assert_eq!(RefreshRate::parse_hz("144").unwrap().millihz, 144_000);
+        assert_eq!(RefreshRate::parse_hz("59.940").unwrap().millihz, 59_940);
+
+        // Mode selection refuses unsupported, picks best refresh.
+        let info = MonitorInfo {
+            id: MonitorId::new("DP-1"),
+            connector: ConnectorKind::DisplayPort,
+            connected: true,
+            display_name: None,
+            manufacturer: None,
+            modes: vec![
+                DisplayMode::parse("1920x1080@60").unwrap(),
+                DisplayMode::parse("1920x1080@144").unwrap(),
+                DisplayMode::parse("2560x1440@60").unwrap(),
+            ],
+            diagonal_inches: None,
+        };
+        assert_eq!(
+            info.select_mode(Resolution::new(1920, 1080), None)
+                .unwrap()
+                .refresh
+                .millihz,
+            144_000
+        );
+        assert!(info
+            .select_mode(Resolution::new(1920, 1080), Some(RefreshRate::from_hz(75)))
+            .is_none());
+        assert!(info.select_mode(Resolution::new(800, 600), None).is_none());
+
+        // Scaling: refuse, never clamp; fractional gate; steps saturate.
+        assert_eq!(Scale::parse_percent("125%").unwrap().percent, 125);
+        for bad in ["0", "49", "301", "0125", "12.5", "-100", ""] {
+            assert_eq!(Scale::parse_percent(bad), None, "{bad}");
+        }
+        assert!(Scale::transition_to(125, false).is_none());
+        assert_eq!(Scale::transition_to(125, true).unwrap().percent, 125);
+        assert_eq!(Scale::new(100).step_up().percent, 125);
+        assert_eq!(Scale::new(110).step_down().percent, 100);
+        assert_eq!(Scale::new(300).step_up().percent, 300);
+        assert_eq!(Scale::new(50).step_down().percent, 50);
+
+        // HDR: unsupported panel and out-of-range refused whole.
+        let hdr = HdrSettings::default();
+        assert!(hdr.transition(HdrMode::Auto, 600, 40).is_none());
+        let hdr = HdrSettings {
+            panel_supports_hdr: true,
+            ..hdr
+        };
+        let on = hdr.transition(HdrMode::Auto, 1000, 40).unwrap();
+        assert_eq!(on.sdr_white_nits(), Some(400));
+        assert!(hdr.transition(HdrMode::Auto, 99, 40).is_none());
+        assert!(hdr.transition(HdrMode::Auto, 1000, 101).is_none());
+        assert_eq!(hdr.sdr_white_nits(), None);
+
+        // Night light: checked strength, invalid minutes, full-day pin.
+        assert_eq!(NightLight::from_strength_checked(0.5), Some(3750));
+        assert_eq!(NightLight::from_strength_checked(f64::NAN), None);
+        assert_eq!(NightLight::from_strength_checked(1.5), None);
+        assert_eq!(NightLight::from_strength(f64::INFINITY), NightLight::MAX_K);
+        let all_day = NightLight::transition(
+            true,
+            3000,
+            NightLightSchedule::Custom {
+                start: 21 * 60,
+                end: 21 * 60,
+            },
+        )
+        .unwrap();
+        assert!(all_day.is_active_at(12 * 60, None, None));
+        assert!(!all_day.is_active_at(1440, None, None));
+        assert!(NightLight::transition(true, 999, NightLightSchedule::Manual).is_none());
+        assert!(NightLight::transition(
+            true,
+            3000,
+            NightLightSchedule::Custom {
+                start: 0,
+                end: 1440
+            }
+        )
+        .is_none());
+
+        // Hostile bounds: config flood, id flood, log/config injection.
+        let flood = "x=1\n".repeat(MAX_CONFIG_LINES + 1);
+        assert!(DisplaySettings::from_config_str(&flood).is_err());
+        assert!(DisplaySettings::from_config_str(&"x".repeat(MAX_CONFIG_BYTES + 1)).is_err());
+        assert_eq!(MonitorId::new(&"A".repeat(10_000)).0.len(), 64);
+        let mut settings = DisplaySettings::default();
+        let mut mon = MonitorSettings::new(MonitorId::new("DP-1"), mode);
+        mon.primary = true;
+        mon.color.icc_profile = Some("a.icc\nmonitor.DP-1.primary=false".to_string());
+        settings.monitors.push(mon);
+        let text = settings.to_config_string();
+        assert!(!text.contains("a.icc\nmonitor"));
+        let entry = AuditEntry {
+            timestamp_unix: 1,
+            actor: "evil\nforged=1".to_string(),
+            action: "x".to_string(),
+            permission: AgentPermission::ReadDisplay,
+            outcome: AuditOutcome::ModelOnly,
+            detail: None,
+        };
+        assert_eq!(entry.to_log_line().lines().count(), 1);
+
+        // Too many monitors refused before overlap work.
+        let mut many = DisplaySettings::default();
+        for i in 0..=MAX_MONITORS {
+            let mut m = MonitorSettings::new(MonitorId::new(&format!("DP-{i}")), mode);
+            m.primary = i == 0;
+            many.monitors.push(m);
+        }
+        assert!(matches!(
+            many.validate(&[]),
+            Err(DisplayError::TooManyMonitors(_))
+        ));
     }
 }
