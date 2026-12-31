@@ -779,8 +779,8 @@ Real today:
   (space/radius/motion, 18px crab mark, navy sidebar in every
   theme, accent picked in Settings from a fixed 8-color palette
   with a contrast guard, persisted in the profile;
-  `CRABBY_BROWSER_ACCENT=#RRGGBB` only seeds a fresh profile and
-  a saved pick wins over it; tab-rail density
+  `CRABBY_BROWSER_ACCENT=#RRGGBB` only seeds the accent until
+  a swatch is picked (seed not persisted; a saved pick wins); tab-rail density
   Compact/Comfortable/Spacious likewise picked in Settings and
   persisted, `--page appearance` seed) and region damage -- the static
   background is a cached layer, hover repaints coalesce to

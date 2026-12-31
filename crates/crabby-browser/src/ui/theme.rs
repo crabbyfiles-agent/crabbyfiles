@@ -86,12 +86,12 @@ pub fn luminance(c: Color) -> f32 {
 }
 
 /// Text color that stays legible on a filled accent surface.
+/// Delegates to the one shared WCAG judgement in the library
+/// (`appearance::text_on`); do not re-derive it here -- a
+/// gamma-luminance threshold chose white ink at 2.7-3.2:1 on
+/// Dark/Glass-lightened palette fills.
 pub fn accent_text_on(accent: Color) -> Color {
-    if luminance(accent) > 0.62 {
-        Color::rgb(0x14, 0x1c, 0x28)
-    } else {
-        Color::WHITE
-    }
+    crabby_browser::accent_text_on(accent)
 }
 
 /// Parse a user accent: `#RGB` or `#RRGGBB`, bounded length,
@@ -118,8 +118,17 @@ pub fn accent_from_env() -> Color {
 }
 
 pub fn tokens_for(kind: ThemeKind, accent: Color) -> BrowserTokens {
-    let accent_hover = mix(accent, Color::WHITE, 0.14);
+    // Judge the ink on the accent as painted (callers pass
+    // the theme-transformed accent), and step the hover fill
+    // away from that ink -- lighter under black text, darker
+    // under white -- so hover contrast never drops below the
+    // resting fill's.
     let accent_text = accent_text_on(accent);
+    let accent_hover = if accent_text == Color::WHITE {
+        mix(accent, Color::BLACK, 0.14)
+    } else {
+        mix(accent, Color::WHITE, 0.14)
+    };
     match kind {
         ThemeKind::Light => BrowserTokens {
             surface_window_top: Color::rgb(0xe8, 0xef, 0xf4),
@@ -209,9 +218,39 @@ mod tests {
 
     #[test]
     fn accent_text_contrast_guard() {
-        assert_eq!(accent_text_on(Color::WHITE), Color::rgb(0x14, 0x1c, 0x28));
+        assert_eq!(accent_text_on(Color::WHITE), Color::BLACK);
         assert_eq!(accent_text_on(NAVY), Color::WHITE);
-        assert_eq!(accent_text_on(CORAL), Color::WHITE);
+        // Raw coral takes black ink by WCAG ratio (white
+        // measures ~3.2:1 on it); the old gamma threshold
+        // chose white.
+        assert_eq!(accent_text_on(CORAL), Color::BLACK);
+    }
+
+    #[test]
+    fn filled_accent_text_clears_aa_in_every_theme() {
+        // The accent reaching tokens_for is theme-transformed
+        // (lightened in Dark/Glass, shaded in Light), so judge
+        // the painted fill and its hover step, for every
+        // palette accent plus a hostile custom green, in all
+        // three themes. Regression: white ink at 2.27-3.22:1.
+        let mut fills: Vec<Color> = crabby_browser::AccentChoice::ALL
+            .iter()
+            .map(|c| c.color())
+            .collect();
+        fills.push(Color::rgb(0x00, 0xdb, 0x12));
+        for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
+            for raw in &fills {
+                let theme = crabby_suite_ui::chrome::theme_for(kind).with_accent(*raw);
+                let tok = tokens_for(kind, theme.accent);
+                for fill in [tok.accent, tok.accent_hover] {
+                    let ratio = tok.accent_text.contrast_ratio(fill);
+                    assert!(
+                        ratio >= 4.5,
+                        "{kind:?} raw {raw:?} fill {fill:?} ratio {ratio}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

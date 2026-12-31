@@ -7,15 +7,18 @@
 //! the bounded parsers here (never partially applied).
 //!
 //! Precedence, stated once: a saved Settings choice wins over
-//! the env var; the env var only seeds a fresh profile. Theme
-//! (Light/Dark/Glass) switches keep the chosen accent.
+//! the env var; the env var only seeds a profile with no saved
+//! choice, and the seed itself is never persisted -- it
+//! re-seeds from the env on each run until the user actually
+//! picks a swatch. Theme (Light/Dark/Glass) switches keep the
+//! chosen accent.
 
 use foundation::Color;
 
-/// One fixed-palette accent. Coral is the brand default; the
-/// rest are chosen dark/saturated enough that white text on a
-/// filled accent surface stays legible (see `text_on`), except
-/// Amber, which takes dark text.
+/// One fixed-palette accent. Coral is the brand default.
+/// Filled-surface text on any of these (after the theme layer
+/// lightens/shades the accent per Light/Dark/Glass) is picked
+/// by WCAG contrast in `text_on`, never assumed white.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AccentChoice {
     Coral,
@@ -101,9 +104,11 @@ impl AccentChoice {
 }
 
 /// The accent actually in force: a palette pick, or a custom
-/// opaque color (from the env seed; picking a swatch replaces
-/// it, and the custom value round-trips through the profile
-/// until then so a restart does not silently recolor).
+/// opaque color from the env seed. The seed is not persisted
+/// (see module precedence); picking a swatch replaces it and
+/// that pick is what the profile stores. A custom value found
+/// in a saved profile (older builds persisted the seed) still
+/// parses and wins over the env, as a saved choice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AccentSetting {
     Palette(AccentChoice),
@@ -177,13 +182,18 @@ pub fn luminance(c: Color) -> f32 {
     (0.2126 * c.r as f32 + 0.7152 * c.g as f32 + 0.0722 * c.b as f32) / 255.0
 }
 
-/// Text color that stays legible on a filled accent surface.
+/// Text color that stays legible on a filled accent surface:
+/// whichever of black/white has the higher WCAG contrast
+/// ratio against the actual fill. This is the one shared
+/// judgement for filled surfaces (primary buttons, selected
+/// segments) and the Settings swatch check; callers must pass
+/// the fill as painted (the theme layer lightens the accent
+/// in Dark/Glass, so judging the raw palette color is wrong).
+/// Black/white is also the pair that always clears AA: the
+/// better of the two ratios is at least sqrt(21) ~= 4.58 for
+/// any fill, which a near-black ink cannot guarantee.
 pub fn text_on(accent: Color) -> Color {
-    if luminance(accent) > 0.62 {
-        Color::rgb(0x14, 0x1c, 0x28)
-    } else {
-        Color::WHITE
-    }
+    accent.best_text_color()
 }
 
 /// Vertical tab-rail density. Comfortable is the shipped
@@ -289,18 +299,31 @@ mod tests {
 
     #[test]
     fn palette_text_contrast_guard() {
-        // Every palette accent gets a legible filled-surface
-        // text color; Amber is the dark-text entry.
+        // WCAG AA (>= 4.5:1) for the chosen ink on every
+        // palette fill, plus a hostile custom green whose
+        // gamma luminance sits just under the old 0.62
+        // threshold (white ink measured 1.88:1 on it).
         for choice in AccentChoice::ALL {
-            let text = text_on(choice.color());
-            let diff = (luminance(choice.color()) - luminance(text)).abs();
-            assert!(diff > 0.35, "{} diff {diff}", choice.id());
+            let fill = choice.color();
+            let ratio = text_on(fill).contrast_ratio(fill);
+            assert!(ratio >= 4.5, "{} ratio {ratio}", choice.id());
         }
-        assert_eq!(
-            text_on(AccentChoice::Amber.color()),
-            Color::rgb(0x14, 0x1c, 0x28)
-        );
+        let hostile = Color::rgb(0x00, 0xdb, 0x12);
+        assert_eq!(text_on(hostile), Color::BLACK);
+        assert!(text_on(hostile).contrast_ratio(hostile) >= 4.5);
+        assert_eq!(text_on(AccentChoice::Amber.color()), Color::BLACK);
         assert_eq!(text_on(AccentChoice::Blue.color()), Color::WHITE);
+        // The black/white choice clears AA on any fill:
+        // sweep the sRGB cube coarsely to pin that.
+        for r in (0..=255).step_by(17) {
+            for g in (0..=255).step_by(17) {
+                for b in (0..=255).step_by(17) {
+                    let fill = Color::rgb(r as u8, g as u8, b as u8);
+                    let ratio = text_on(fill).contrast_ratio(fill);
+                    assert!(ratio >= 4.5, "{fill:?} ratio {ratio}");
+                }
+            }
+        }
     }
 
     #[test]

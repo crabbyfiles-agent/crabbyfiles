@@ -598,9 +598,14 @@ enum Action {
 
 struct App {
     theme: Theme,
-    /// Accent in force (Settings palette pick, or the custom
-    /// env seed until a swatch is picked). Persisted.
+    /// Accent in force (Settings palette pick, or the env
+    /// seed / coral default until a swatch is picked).
     accent: AccentSetting,
+    /// True only when `accent` is an actual pick (loaded from
+    /// the profile or chosen in Settings). Only then is it
+    /// persisted; an unpicked seed/default must not freeze
+    /// into the profile and shadow later env changes.
+    accent_picked: bool,
     /// Vertical tab-rail density. Persisted.
     rail_density: RailDensity,
     session: Session,
@@ -893,6 +898,9 @@ impl App {
         Self {
             theme,
             accent,
+            // Env seed / coral default: not a pick, so not
+            // persisted (see `accent_picked`).
+            accent_picked: false,
             rail_density: RailDensity::default(),
             session: Session::new(),
             history: History::new(),
@@ -3017,7 +3025,10 @@ impl App {
                 .to_string(),
             ),
             language: Some(self.locale.tag()),
-            accent: Some(self.accent),
+            // Only an actual pick is persisted; writing the
+            // env seed / coral default would freeze it and
+            // shadow later CRABBY_BROWSER_ACCENT changes.
+            accent: self.accent_picked.then_some(self.accent),
             rail_density: self.rail_density,
             skipped_lines: 0,
         };
@@ -3074,6 +3085,7 @@ impl App {
                 // profile parser, keeping the defaults here.
                 if let Some(accent) = profile.accent {
                     self.accent = accent;
+                    self.accent_picked = true;
                 }
                 self.rail_density = profile.rail_density;
                 let kind = profile
@@ -3745,6 +3757,7 @@ impl App {
             }
             Action::Accent(choice) => {
                 self.accent = AccentSetting::Palette(choice);
+                self.accent_picked = true;
                 self.theme = theme_for(self.theme.kind, self.accent.color());
                 self.status = format!("{}: {}", self.tr("accent"), self.tr(choice.i18n_key()));
                 self.save_profile();
@@ -13348,5 +13361,37 @@ fn main() {
             }
             dirty = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod accent_persistence_tests {
+    use super::*;
+
+    #[test]
+    fn unpicked_accent_seed_is_not_persisted() {
+        // Regression: save_profile always wrote the accent, so
+        // the env seed / coral default froze into the profile
+        // on the first save (e.g. a theme switch) and shadowed
+        // later CRABBY_BROWSER_ACCENT changes.
+        let dir =
+            std::env::temp_dir().join(format!("crabby-browser-accent-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut app = App::new(theme_for(ThemeKind::Light, CRAB));
+        app.profile_dir = Some(dir.clone());
+        assert!(!app.accent_picked);
+        app.apply(Action::Theme(ThemeKind::Dark));
+        app.save_profile();
+        let saved = Profile::load_from(&dir).expect("profile loads");
+        assert_eq!(saved.accent, None);
+        // An actual pick persists and round-trips.
+        app.apply(Action::Accent(AccentChoice::Teal));
+        assert!(app.accent_picked);
+        let saved = Profile::load_from(&dir).expect("profile loads");
+        assert_eq!(
+            saved.accent,
+            Some(AccentSetting::Palette(AccentChoice::Teal))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

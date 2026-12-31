@@ -737,8 +737,8 @@ what is real today; this file is the owed list.
   is owed. Rail overflow is a "+N more tabs" row that activates
   the first hidden tab (no scrollable rail yet). Accent and
   rail density are now picked in Settings and persisted in
-  the profile (fixed 8-color palette; env var seeds only a
-  fresh profile; `--page appearance` seed rendered and
+  the profile (fixed 8-color palette; env var seeds only
+  until a swatch is picked, seed not persisted; `--page appearance` seed rendered and
   inspected in Light/Dark/Glass at 1280x800, real-pointer and
   real-hardware proof owed; no free-form color picker
   in Settings yet, custom colors arrive only via the env
