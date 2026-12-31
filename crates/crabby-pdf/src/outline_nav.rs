@@ -105,7 +105,7 @@ pub fn outline_rows(outline: &[OutlineItem], page_count: usize) -> Vec<OutlineRo
 /// the last row (in document order) starting at or before it,
 /// preferring greater depth on ties. `None` before the first
 /// bookmark or when the outline is empty/unresolved.
-pub fn active_row<'a>(rows: &'a [OutlineRow], page: usize) -> Option<&'a OutlineRow> {
+pub fn active_row(rows: &[OutlineRow], page: usize) -> Option<&OutlineRow> {
     // Prefer a section that actually contains the page: a
     // child section that already ended must not shadow its
     // still-open parent in the breadcrumb. Rows with no

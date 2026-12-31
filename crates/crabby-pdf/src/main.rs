@@ -117,7 +117,7 @@
 
 use std::ops::Deref;
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use crabby_pdf::annotations::{backup_corrupt_sidecar, sidecar_path, AnnotationKind};
 use crabby_pdf::password_prompt::{
@@ -3930,7 +3930,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     // Register this frame's controls (Tab order) before
     // painting; modal dialogs register only their own.
     build_hits(app, w, h);
-    let theme = app.theme.clone();
+    let theme = app.theme;
     let t = &theme;
     let mut p = Painter::new(fb);
     p.set_scale(scale);
@@ -4421,7 +4421,7 @@ fn draw_password_prompt(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32)
 }
 
 fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
-    let t = app.theme.clone();
+    let t = app.theme;
     let pp = pdf_palette(t.kind);
     // Sidebar tabs: one pill track, coral active segment.
     {
@@ -4958,7 +4958,7 @@ fn wrap_text(
 }
 
 fn draw_page(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, _dark: bool) {
-    let t = app.theme.clone();
+    let t = app.theme;
     let pp = pdf_palette(t.kind);
     // Framed canvas card: warm paper-teal (light), teal-navy
     // (dark), opaque-enough teal glass. Rounded corners clip
@@ -5371,7 +5371,7 @@ fn print_dialog_rect(w: f32, h: f32) -> Rect {
 }
 
 fn draw_print_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
-    let t = app.theme.clone();
+    let t = app.theme;
     let rect = dialog_frame(app, text, p, w, h, 480.0, 430.0, "Print");
     let x = rect.x() + 22.0;
     let mut y = rect.y() + 66.0;
@@ -5491,7 +5491,7 @@ fn draw_print_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
 }
 
 fn draw_note_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, _id: u64) {
-    let t = app.theme.clone();
+    let t = app.theme;
     let rect = dialog_frame(app, text, p, w, h, 440.0, 240.0, "Note");
     let field = Rect::new(rect.x() + 22.0, rect.y() + 58.0, rect.width() - 44.0, 96.0);
     p.rounded_rect(field, 8.0, t.control);
@@ -5525,7 +5525,7 @@ fn draw_note_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, _id
 }
 
 fn draw_recent_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
-    let t = app.theme.clone();
+    let t = app.theme;
     let rect = dialog_frame(app, text, p, w, h, 520.0, 420.0, "Open");
     let x = rect.x() + 22.0;
     text.draw(
@@ -5621,7 +5621,7 @@ fn form_rows(app: &App, w: f32, h: f32) -> Vec<(usize, Rect)> {
 }
 
 fn draw_forms_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
-    let t = app.theme.clone();
+    let t = app.theme;
     let frame = forms_dialog_rect(app, w, h);
     let rect = dialog_frame(
         app,
@@ -5910,7 +5910,7 @@ fn attachment_rows(app: &App, w: f32, h: f32) -> Vec<(usize, Rect)> {
 }
 
 fn draw_attachments_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
-    let t = app.theme.clone();
+    let t = app.theme;
     let frame = attachments_dialog_rect(app, w, h);
     let rect = dialog_frame(
         app,
@@ -6048,7 +6048,7 @@ fn properties_dialog_rect(w: f32, h: f32) -> Rect {
 /// being silently merged. Missing values are omitted, never
 /// invented. Opaque in every theme (dialog_frame).
 fn draw_properties_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
-    let t = app.theme.clone();
+    let t = app.theme;
     let title = crabby_pdf::tr_chrome(app.locale, "properties");
     let frame = properties_dialog_rect(w, h);
     let rect = dialog_frame(app, text, p, w, h, frame.width(), frame.height(), title);
@@ -6210,7 +6210,7 @@ fn merge_split_buttons(w: f32, h: f32) -> Vec<(&'static str, &'static str, Rect)
 /// next to the source and never overwrite; failures land in
 /// the status line with the dialog left open.
 fn draw_merge_split_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
-    let t = app.theme.clone();
+    let t = app.theme;
     let frame = merge_split_dialog_rect(w, h);
     let rect = dialog_frame(
         app,
@@ -6375,7 +6375,7 @@ fn organize_buttons(app: &App, w: f32, h: f32) -> Vec<(&'static str, String, boo
 /// rotate / duplicate / blank / delete / reset edits and a
 /// Save-copy write. Opaque in every theme (dialog_frame).
 fn draw_organize_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
-    let t = app.theme.clone();
+    let t = app.theme;
     let title = crabby_pdf::tr_chrome(app.locale, "organize_pages");
     let frame = organize_dialog_rect(w, h);
     let rect = dialog_frame(app, text, p, w, h, frame.width(), frame.height(), title);
@@ -8157,10 +8157,10 @@ fn handle_key(app: &mut App, key: Key, ctrl: bool, shift: bool, alt: bool, w: f3
                 Key::Space => {
                     activate_focused(app, w, h);
                 }
-                Key::Backspace => {
-                    if app.a11y.focused_id().is_none() || focused_is(app, "note-field") {
-                        app.note_draft.pop();
-                    }
+                Key::Backspace
+                    if (app.a11y.focused_id().is_none() || focused_is(app, "note-field")) =>
+                {
+                    app.note_draft.pop();
                 }
                 _ => {}
             }
@@ -8203,12 +8203,12 @@ fn handle_key(app: &mut App, key: Key, ctrl: bool, shift: bool, alt: bool, w: f3
                 Key::Enter | Key::Space => {
                     activate_focused(app, w, h);
                 }
-                Key::Backspace => {
-                    if app.a11y.focused_id().is_none() || focused_is(app, "print:pages") {
-                        app.print_range_text.pop();
-                        if matches!(app.print.range, PageRange::Custom(_)) {
-                            app.print.range = PageRange::Custom(app.print_range_text.clone());
-                        }
+                Key::Backspace
+                    if (app.a11y.focused_id().is_none() || focused_is(app, "print:pages")) =>
+                {
+                    app.print_range_text.pop();
+                    if matches!(app.print.range, PageRange::Custom(_)) {
+                        app.print.range = PageRange::Custom(app.print_range_text.clone());
                     }
                 }
                 _ => {}
