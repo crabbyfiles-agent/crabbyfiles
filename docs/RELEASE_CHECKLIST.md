@@ -85,6 +85,17 @@ and does not imply that every planned asset shipped.
       (`python3 packaging/check-suite-catalog.py` checks the
       packaging subset). AUR `pkgver` pins tag `v<pkgver>`: do not
       push the recipe until that tag exists.
+      Partial evidence 2026-12-31 (main `0b468ead4`, offline):
+      all version surfaces verified consistent at `0.2.0` — 52
+      crate `Cargo.toml` versions, `crabbyfiles.iss`
+      `AppVersion`, AUR `PKGBUILD`/`.SRCINFO` `pkgver`
+      (`pkgrel=1`), nix `package.nix`, and 52 `Cargo.lock`
+      entries; `make-app.sh` derives its version from
+      `crates/app/Cargo.toml` and refuses to guess, so no
+      fallback value can drift; `check-suite-catalog.py` and
+      `check-release-facts.py` OK. Box stays unchecked: the
+      actual bump is a release decision, and nothing is
+      tagged or submitted.
 - [ ] Update `CHANGELOG.md` (move Unreleased → version + date).
 - [ ] Update `docs/TRACKER.md` status table and log.
 - [ ] README status/features still accurate; screenshots current
