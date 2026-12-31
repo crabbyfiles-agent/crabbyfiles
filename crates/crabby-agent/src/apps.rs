@@ -7545,6 +7545,15 @@ mod catalog_pin_tests {
             "files.cleanup_plan",
             // Chief lane 1 folder-customization read (1292 + 1 = 1293).
             "files.folder_customization",
+            // Notes saved searches / smart folders (+8).
+            "notes.list_saved_searches",
+            "notes.run_saved_search",
+            "notes.create_saved_search",
+            "notes.rename_saved_search",
+            "notes.update_saved_search_query",
+            "notes.delete_saved_search",
+            "notes.duplicate_saved_search",
+            "notes.move_saved_search",
             "task_manager.process_inspector",
             "task_manager.set_efficiency_mode",
             "task_manager.set_affinity",
@@ -8028,7 +8037,7 @@ mod catalog_pin_tests {
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 1305; // 1295 +10 facade descriptor drift measured 2026-12-26 (agent compile-drift fix #1691; providers count unchanged manual→facade)
+    const CATALOG_PIN: usize = 1313; // 1305 + 8 notes saved-search verbs (smart folders)
 }
 
 #[cfg(test)]

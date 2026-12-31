@@ -147,6 +147,13 @@ pub enum Key {
     RepeatWeekly,
     RepeatMonthly,
     RepeatYearly,
+    SavedSearches,
+    SavedTab,
+    SaveSearch,
+    NoSavedSearches,
+    SaveCurrentSearch,
+    UpdateToCurrent,
+    SavedSearchName,
 }
 
 const EN: &[(Key, &str)] = &[
@@ -246,6 +253,13 @@ const EN: &[(Key, &str)] = &[
     (Key::RepeatWeekly, "Weekly"),
     (Key::RepeatMonthly, "Monthly"),
     (Key::RepeatYearly, "Yearly"),
+    (Key::SavedSearches, "SAVED SEARCHES"),
+    (Key::SavedTab, "Saved"),
+    (Key::SaveSearch, "+ Save"),
+    (Key::NoSavedSearches, "No saved searches yet"),
+    (Key::SaveCurrentSearch, "Save current search"),
+    (Key::UpdateToCurrent, "Use current query"),
+    (Key::SavedSearchName, "Name for this saved search"),
 ];
 const FR: &[(Key, &str)] = &[
     (Key::NewNote, "Nouvelle note"),
@@ -341,6 +355,13 @@ const FR: &[(Key, &str)] = &[
     (Key::RepeatWeekly, "Chaque semaine"),
     (Key::RepeatMonthly, "Chaque mois"),
     (Key::RepeatYearly, "Chaque année"),
+    (Key::SavedSearches, "RECHERCHES ENREGISTRÉES"),
+    (Key::SavedTab, "Enregistrées"),
+    (Key::SaveSearch, "+ Enregistrer"),
+    (Key::NoSavedSearches, "Aucune recherche enregistrée"),
+    (Key::SaveCurrentSearch, "Enregistrer la recherche"),
+    (Key::UpdateToCurrent, "Utiliser la requête actuelle"),
+    (Key::SavedSearchName, "Nom de cette recherche"),
 ];
 const DE: &[(Key, &str)] = &[
     (Key::NewNote, "Neue Notiz"),
@@ -436,6 +457,13 @@ const DE: &[(Key, &str)] = &[
     (Key::RepeatWeekly, "Wöchentlich"),
     (Key::RepeatMonthly, "Monatlich"),
     (Key::RepeatYearly, "Jährlich"),
+    (Key::SavedSearches, "GESPEICHERTE SUCHEN"),
+    (Key::SavedTab, "Gespeichert"),
+    (Key::SaveSearch, "+ Speichern"),
+    (Key::NoSavedSearches, "Noch keine gespeicherten Suchen"),
+    (Key::SaveCurrentSearch, "Aktuelle Suche speichern"),
+    (Key::UpdateToCurrent, "Aktuelle Suche übernehmen"),
+    (Key::SavedSearchName, "Name für diese Suche"),
 ];
 const ES: &[(Key, &str)] = &[
     (Key::NewNote, "Nueva nota"),
@@ -531,6 +559,13 @@ const ES: &[(Key, &str)] = &[
     (Key::RepeatWeekly, "Cada semana"),
     (Key::RepeatMonthly, "Cada mes"),
     (Key::RepeatYearly, "Cada año"),
+    (Key::SavedSearches, "BÚSQUEDAS GUARDADAS"),
+    (Key::SavedTab, "Guardadas"),
+    (Key::SaveSearch, "+ Guardar"),
+    (Key::NoSavedSearches, "Sin búsquedas guardadas"),
+    (Key::SaveCurrentSearch, "Guardar búsqueda actual"),
+    (Key::UpdateToCurrent, "Usar consulta actual"),
+    (Key::SavedSearchName, "Nombre para esta búsqueda"),
 ];
 
 pub fn tr(locale: Locale, key: Key) -> &'static str {

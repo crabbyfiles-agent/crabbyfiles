@@ -8,6 +8,40 @@ Calculator, Clock, Clipboard), depth-first per project direction
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Notes saved searches / smart folders (2026-12-31, chief lane)
+
+- Closed: Notes search was session-only — the query box is
+  never persisted (prefs sidecar deliberately excludes it)
+  and no saved-search/smart-folder surface existed anywhere
+  in the crate (zero occurrences of saved search / smart
+  folder on main `a35bd0ea`), so every recurring slice
+  (pinned release work, open checklists, a notebook+tag
+  combination) had to be retyped. Now complete end to end:
+  `saved` module (named persisted queries, unique
+  case-insensitive names, clause-bearing bounded queries,
+  200 cap, display-order move, duplicate, suggested names,
+  live counts), store persistence as optional validated
+  `saved-search` records (older v2 files load with none;
+  corrupt/duplicate/clauseless records refuse the store;
+  save-side validation mirrors the loader), sidebar Saved
+  Searches section with live counts and "+ Save"
+  (Ctrl+Shift+S), list heading follows the active saved
+  search and diverges on query edit, Saved inspector panel
+  (create/rename/update-to-current/reorder/two-click
+  delete, paging), En/Fr/De/Es chrome, keyboard/AT wiring
+  (roving sidebar group, panel tab, labelled controls),
+  agent facade verbs plus suite-bus wiring with undo
+  tokens (catalog 1305 -> 1313), demo seeds and a
+  `saved-searches` render state. Match counts and running
+  a saved search respect the body-grant split (no body
+  oracle without it). VM tests + headless renders only.
+- Still open: saved searches do not travel with markdown/
+  ENEX export or folder sync (notes only, stated in the
+  crate README); sidebar shows the first six (manager panel
+  pages all); no per-saved-search sort order or icon/colour;
+  real Windows/macOS/Wayland click/keyboard/AT proof owed
+  (see TESTING_BACKLOG).
+
 ## Office/Sheets text + information functions (2026-12-23, chief lane 4)
 
 - Closed: `ASC`/`DBCS`/`JIS`, `BAHTTEXT`, `NUMBERVALUE`,
