@@ -41,6 +41,11 @@ where:
   core Info.plist version is hardcoded instead of the
   __VERSION__ token (static check only -- Gatekeeper/real-Mac
   smoke still owed);
+- packaging/stores/check-stores.py passes (191 generated
+  DO-NOT-SUBMIT prep manifests, 19 apps x 8 channels,
+  hashes/URLs match the v0.2.0 snapshot), and fails on a
+  fixture with a DO NOT SUBMIT marker stripped (prep only --
+  nothing submitted, store accounts/submission stay manual);
 - android/check-android.py passes, and fails on a fixture whose
   Protocol.kt frame kind drifts from crates/core/src/nearby.rs
   (static lockstep only -- Gradle/device build still owed);
@@ -193,6 +198,28 @@ def test_checker(rows, tmp):
           "AUR check fails on pkgbase desync")
     srcinfo.write_text(srcinfo.read_text().replace(
         "pkgbase = other", "pkgbase = crabbyfiles"))
+    proc = run([sys.executable, "packaging/stores/check-stores.py"])
+    check(proc.returncode == 0 and "191 generated files" in proc.stdout,
+          f"store-prep manifest check passes ({proc.stdout.strip()})")
+    stores = tmp / "stores-fixture"
+    shutil.copytree(ROOT / "packaging/stores",
+                    stores / "packaging/stores")
+    for meta in ROOT.glob("apps/*/generated/listing-metadata.json"):
+        dest = stores / "apps" / meta.parent.parent.name / "generated"
+        dest.mkdir(parents=True, exist_ok=True)
+        shutil.copy(meta, dest / "listing-metadata.json")
+    def stores_on_fixture():
+        return run([sys.executable,
+                    str(stores / "packaging/stores/check-stores.py")])
+    check(stores_on_fixture().returncode == 0,
+          "store-prep check passes on unmutated fixture")
+    scoop = sorted((stores / "packaging/stores/generated/scoop")
+                   .glob("*.json"))[0]
+    scoop.write_text(scoop.read_text().replace("DO NOT SUBMIT", ""))
+    proc = stores_on_fixture()
+    check(proc.returncode == 1 and "missing DO NOT SUBMIT" in proc.stdout,
+          "store-prep check fails on stripped DO NOT SUBMIT marker "
+          "(prep manifests must never look submittable)")
     for script in ("packaging/aur/check-aur.py",
                    "packaging/check-suite-catalog.py"):
         for bad in (["--root", ".", "--root", "."],
