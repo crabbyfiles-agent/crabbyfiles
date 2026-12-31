@@ -14,6 +14,10 @@ AI-assisted. No new dependencies.
   tags naming the placement only (no user identifier); the apps
   themselves still send no telemetry, and the README now says so
   explicitly next to the no-telemetry claim.
+- `docs/PRIVACY.md` now scopes the no-analytics claim to the apps
+  and suite and carries the same placement-only campaign-tag
+  disclosure as the README, so the canonical privacy doc matches
+  what the tagged links do.
 - `tools/app-manifest/app_manifest.py` is the generator/auditor of
   record for the README's generated sections: `readme_table_row()`
   emits the canonical apps-table row with the tagged app link, and
