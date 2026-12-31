@@ -76,8 +76,8 @@ granularity.
 |---|---|---|---|
 | Binary size | single file, small | 11.8 MiB | pass (no numeric cap) |
 | Idle RSS, small folder | ≤ 30 MiB | 28,640 kB (~28.0 MiB) | pass |
-| Cold start, window | ≤ 300 ms | 11-142 ms at 100k; 13 ms small | pass |
-| Cold start, settle | ≤ 300 ms | 414 ms small (200 ms poll floor); 813-1,955 ms at 100k under load | not proven headless |
+| Cold start, window | ≤ 300 ms | 11-142 ms at 100k; 9-14 ms small (x10, see below) | pass |
+| Cold start, settle | ≤ 300 ms | 110-173 ms small, index/nearby disabled; 361-516 ms small, default fresh HOME; 813-1,955 ms at 100k under load | pass services-disabled; fail default (background startup activity) |
 | RSS/PSS, 100k folder | — | 54.7-56.7 MB / 52.5-54.5 MB (was 79.6 MiB pre font-mmap/framebuffer) | improved, no cap |
 | Idle CPU | — | ~0.000-0.010 s over 2 s | pass (event-driven) |
 | 100k scroll frames | 60 fps CPU renderer | exactly 120 frames / 120 events, draw_avg 1.07-3.61 ms | draw passes; present_avg 8.1-16.5 ms is Xvfb present pacing, real-display fps still owed |
@@ -85,6 +85,24 @@ granularity.
 Startup CPU at 100k was 0.55-1.30 s across runs (load
 dependent). Window settle and 100k scroll fps on a real
 display remain owed; nothing here is a real-display claim.
+
+Cold start re-measured 2026-12-31 with a finer method
+(same release binary, code-identical to main `3797cfdf6`;
+Xvfb CPU presentation, 5-file folder, fresh `HOME` per
+run, spawn-to-X-window via `XQueryTree` polled at 2 ms,
+settle = process utime+stime stable for 300 ms polled at
+50 ms, ten runs per mode). With
+`CRABBY_INDEX_DISABLE=1 CRABBY_NEARBY_DISABLE=1`: window
+9-12 ms (median 10), settle 110-173 ms (median 160), RSS
+28,512-28,812 kB — cold start passes ≤ 300 ms. Default
+fresh `HOME` (index + nearby on): window 9-14 ms (median
+11) still passes, but settle is 361-516 ms (median 363),
+over budget; warm-`HOME` repeats settle at 361-378 ms
+after a 620 ms first run, so recurring background startup
+activity — not one-time index building — keeps the
+process CPU-busy for ~360 ms. The window is usable in
+~10 ms either way; the settle overage is background work,
+named here rather than averaged away.
 
 ## How to measure
 

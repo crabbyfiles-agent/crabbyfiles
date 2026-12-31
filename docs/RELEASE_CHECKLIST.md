@@ -367,6 +367,17 @@ and does not imply that every planned asset shipped.
       draw_avg 1.07-3.61 ms, present_avg 8.1-16.5 ms is
       Xvfb pacing. Real-display settle/scroll fps still
       owed, so this box stays unchecked.)
+      (2026-12-31 cold-start re-measure, code main
+      `bb79ee5f8` = `3797cfdf6` code-identical, Xvfb,
+      5-file folder, spawn-to-window 2 ms poll +
+      CPU-quiescence settle 50 ms poll, x10 per mode,
+      details in `docs/PERFORMANCE.md`: window 9-14 ms
+      pass ≤300 ms both modes; settle 110-173 ms pass
+      with index/nearby disabled, 361-516 ms default
+      fresh HOME and 361-378 ms warm — background
+      startup activity over the 300 ms budget, named.
+      Real-display settle/scroll fps still owed, so this
+      box stays unchecked.)
 
 ## Linux
 - [x] `cargo build --release` on a clean checkout.
