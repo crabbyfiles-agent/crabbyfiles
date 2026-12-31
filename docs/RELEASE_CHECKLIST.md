@@ -36,6 +36,35 @@ and does not imply that every planned asset shipped.
       publish; 2,878 was a historical count from an earlier prep
       snapshot, not an expected gate value; workspace rerun on
       the release commit still owed).
+      (2026-12-31 partial, main `b5d1872e3`, workflows
+      disabled: release/distro proof refresh offline —
+      crabby-installer 353 lib + 33 GUI bin + 2 helper bin +
+      17 integration passed; `packaging/test-packaging.py`
+      all checks passed (release gate 1 passed, 4 manual);
+      `packaging/distro/validate-distro.sh` OK;
+      check-release-facts / check-suite-catalog (40 rows) /
+      check-dependencies (197 shipped external) /
+      check-workspace (51 members) OK; release dry-run green
+      both modes (3 assets, `--with-setup` 4 assets, stub
+      binaries, tamper refused). Full workspace test,
+      QEMU ISO/LUKS green run, ISCC/MSIX/signing (Roshan),
+      real `~/.local` + desktop-environment launch/icon and
+      `cargo audit` still owed, so this box stays
+      unchecked.
+      2026-12-31 distro harness dry-run proof, main
+      `ecb5252a6`, workflows disabled, offline/no ISO boot:
+      `packaging/distro/validate-distro.sh` OK;
+      `qemu-persistence-test.sh --dry-run` DRY-RUN OK
+      (image construction only) and `--luks-dry-run` LUKS
+      DRY-RUN OK (plan + fixture only, nothing encrypted,
+      cryptsetup not run); `qemu-install-test.sh --dry-run`
+      DRY-RUN OK (plan + 16 GiB sparse virtual-disk plumbing
+      only); `qemu-powerloss-test.sh --dry-run` DRY-RUN OK
+      (fixture/plumbing only, no power cut simulated).
+      Green ISO/QEMU persistence/LUKS/install/power-loss
+      runs, `execute_real`, guest journal writing, real-USB
+      proof and `cargo audit` still owed, so this box stays
+      unchecked.)
 - [ ] ISCC compile + silent-install smoke, clean Windows 10/11
       install/upgrade/uninstall, real-Mac smoke (see sections
       below; none claimed from headless/CI evidence).
@@ -232,6 +261,23 @@ and does not imply that every planned asset shipped.
       counted (`field_reassign_with_default` x9,
       `type_complexity` x8, `too_many_arguments`
       x5, plus 8 singletons). Other crates still
+      owed.
+      2026-12-31 crabby-agent crate (audit-order
+      next, main `a35bd0ea8`, workspace 6,190
+      unique; suite-ui visual-held, launcher held
+      lane, devmgr/services held until #2549, done
+      residuals, search/firewall/backup held
+      skipped): machine-applicable fixes only, diff
+      reviewed (mcp `question_mark` machine hunk
+      dropped the notification comment; comment
+      restored above the `?`, semantics preserved);
+      agent diagnostics 107 -> 22 unique, 0
+      machine-applicable remaining, remaining
+      manual/API lints counted (`ptr_arg` x8,
+      `field_reassign_with_default` x7,
+      `match_single_binding` x3, `type_complexity`
+      x2, `empty_line_after_doc_comments`,
+      `too_many_arguments`). Other crates still
       owed.)
 - [x] Parser fuzz suite passes (`crates/core/tests/fuzz_parsers.rs`).
       (2026-12-31, main `ac99c19f1`: 9/9 passed offline —

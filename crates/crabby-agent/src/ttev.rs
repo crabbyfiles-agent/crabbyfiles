@@ -1081,16 +1081,10 @@ impl SemanticApp for TaskManagerApp {
                                     ("overrides_system", Json::Bool(a.overrides_system)),
                                     (
                                         "restriction",
-                                        a.restriction
-                                            .as_ref()
-                                            .map(|r| Json::s(r))
-                                            .unwrap_or(Json::Null),
+                                        a.restriction.as_ref().map(Json::s).unwrap_or(Json::Null),
                                     ),
                                     ("supported", Json::Bool(a.supported)),
-                                    (
-                                        "note",
-                                        a.note.as_ref().map(|n| Json::s(n)).unwrap_or(Json::Null),
-                                    ),
+                                    ("note", a.note.as_ref().map(Json::s).unwrap_or(Json::Null)),
                                 ])
                             })
                             .collect(),
@@ -1153,10 +1147,7 @@ impl SemanticApp for TaskManagerApp {
                                         ),
                                         (
                                             "name",
-                                            f.name
-                                                .as_ref()
-                                                .map(|n| Json::s(n))
-                                                .unwrap_or(Json::Null),
+                                            f.name.as_ref().map(Json::s).unwrap_or(Json::Null),
                                         ),
                                     ])
                                 })
@@ -1224,8 +1215,7 @@ impl SemanticApp for TaskManagerApp {
                 let r = self.api.resource_summary().map_err(classify)?;
                 let opt_f64_json = |v: Option<f64>| v.map(Json::Num).unwrap_or(Json::Null);
                 let opt_f32 = |v: Option<f32>| v.map(|n| Json::Num(n as f64)).unwrap_or(Json::Null);
-                let opt_s =
-                    |v: &Option<String>| v.as_ref().map(|s| Json::s(s)).unwrap_or(Json::Null);
+                let opt_s = |v: &Option<String>| v.as_ref().map(Json::s).unwrap_or(Json::Null);
                 Ok(CallOutcome::read(Json::obj(vec![
                     ("available", Json::Bool(r.available)),
                     ("net_source", Json::s(r.net_source)),
@@ -1253,10 +1243,7 @@ impl SemanticApp for TaskManagerApp {
                     .map_err(classify)?;
                 Ok(CallOutcome::read(Json::obj(vec![
                     ("available", Json::Bool(h.available)),
-                    (
-                        "note",
-                        h.note.as_ref().map(|n| Json::s(n)).unwrap_or(Json::Null),
-                    ),
+                    ("note", h.note.as_ref().map(Json::s).unwrap_or(Json::Null)),
                     ("total_samples", Json::Num(h.total_samples as f64)),
                     ("gap_count", Json::Num(h.gap_count as f64)),
                     ("total_cpu_secs", Json::Num(h.total_cpu_secs)),
@@ -1297,10 +1284,7 @@ impl SemanticApp for TaskManagerApp {
                     .map_err(classify)?;
                 Ok(CallOutcome::read(Json::obj(vec![
                     ("available", Json::Bool(h.available)),
-                    (
-                        "note",
-                        h.note.as_ref().map(|n| Json::s(n)).unwrap_or(Json::Null),
-                    ),
+                    ("note", h.note.as_ref().map(Json::s).unwrap_or(Json::Null)),
                     ("total_samples", Json::Num(h.total_samples as f64)),
                     ("gap_count", Json::Num(h.gap_count as f64)),
                     (
