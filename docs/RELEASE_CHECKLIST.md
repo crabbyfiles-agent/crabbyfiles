@@ -655,6 +655,21 @@ and does not imply that every planned asset shipped.
       the remap flags; wiring them into every release build
       entry point and sums from published assets remain owed,
       box stays unchecked.)
+      (2026-12-31 follow-up, main `ccc0c3cb5`: remap flags now
+      wired into every release entry point that runs
+      `cargo build` — `packaging/windows/package-zip.sh`,
+      `packaging/windows/package-zip.ps1`, and
+      `packaging/distro/build-iso.sh` append the home/source
+      remaps to caller `RUSTFLAGS` (Linux package-zip,
+      make-app, and install only stage prebuilt binaries);
+      `packaging/test-packaging.py` pins the wiring with a
+      stripped-remap mutation. Measured through the wired
+      flags: offline release `crabbyfiles` from a clean target
+      dir reproduces the canonical SHA-256 `a7d688ec...`
+      above byte-for-byte (12,343,584 bytes), embedded
+      builder-home paths 0, canonical `/build-home` panic
+      locations 14. Sums from published assets remain owed,
+      box stays unchecked.)
 - [ ] Signing status stated: unsigned until Authenticode/Developer ID
       certs exist; never imply signed when not.
 - [ ] winget (first submission still pending): only after the
