@@ -1330,7 +1330,13 @@ pub fn sync_jmap_account_with_progress(
                     report.already_present += 1;
                 }
                 None => {
-                    store.add_message(message);
+                    let new_id = store.add_message(message);
+                    // Leap-35: sender allow/block routing on
+                    // arrival, like the IMAP/POP3 import paths.
+                    // A move queues the usual Email/set edit;
+                    // Sent/Drafts/Trash/Archive mail is never
+                    // routed.
+                    let _ = crate::route_by_sender_list(store, &new_id);
                     report.imported += 1;
                 }
             }

@@ -97,6 +97,7 @@ pub(crate) fn draw_leap34_doors(app: &App, text: &Text, p: &mut Painter, l: &Lay
 impl App {
     fn leap34_open(&mut self, dialog: Leap34Dialog) {
         self.leap34 = Some(dialog);
+        self.leap35 = None;
         self.leap33 = None;
         self.leap32 = None;
         self.leap31 = None;

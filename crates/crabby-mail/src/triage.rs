@@ -12,7 +12,7 @@
 //! (In-Reply-To / References) or shares its normalized subject
 //! from a different sender after the send instant.
 
-use crate::{Message, MessageId};
+use crate::{FolderKind, MailStore, Message, MessageId};
 use std::collections::HashMap;
 
 /// Hard caps so a hostile or corrupted local store file cannot
@@ -456,7 +456,7 @@ pub struct SenderList {
     block: Vec<String>,
 }
 
-fn normalize_sender_entry(entry: &str) -> Option<String> {
+pub(crate) fn normalize_sender_entry(entry: &str) -> Option<String> {
     let e = entry.trim().trim_start_matches('@').to_ascii_lowercase();
     if e.is_empty() || e.len() > 254 || e.contains([' ', '\t', '\n', '\r', '<', '>']) {
         return None;
@@ -591,6 +591,52 @@ impl SenderList {
             }
         }
         list
+    }
+}
+
+/// What sender-list routing did to one message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SenderRoute {
+    BlockedToSpam,
+    AllowedToInbox,
+}
+
+impl SenderRoute {
+    pub fn log_line(self) -> &'static str {
+        match self {
+            SenderRoute::BlockedToSpam => "sender list: blocked sender moved to Spam",
+            SenderRoute::AllowedToInbox => "sender list: allowed sender rescued from Spam to Inbox",
+        }
+    }
+}
+
+/// Route one incoming message by the sender allow/block
+/// list (Leap-35). Blocked senders in Inbox/Custom move to
+/// Spam; allowed senders in Spam move back to Inbox.
+/// Flagged and legal-hold mail is exempt, and every other
+/// folder (Sent/Drafts/Outbox/Trash/Archive) is untouched,
+/// so this is safe to run on every newly imported message.
+/// Local move only: nothing is deleted, reported or sent.
+pub fn route_by_sender_list(store: &mut MailStore, message_id: &str) -> Option<SenderRoute> {
+    let msg = store.message(message_id)?.clone();
+    if crate::leap35::sender_exempt(&msg) {
+        return None;
+    }
+    let kind = store.folder(&msg.folder_id).map(|f| f.kind);
+    let (dest, route) = match (store.sender_list.verdict(&msg.from.email), kind) {
+        (SenderVerdict::Blocked, Some(FolderKind::Inbox) | Some(FolderKind::Custom)) => {
+            (FolderKind::Spam, SenderRoute::BlockedToSpam)
+        }
+        (SenderVerdict::Allowed, Some(FolderKind::Spam)) => {
+            (FolderKind::Inbox, SenderRoute::AllowedToInbox)
+        }
+        _ => return None,
+    };
+    let dest_id = store.system_folder(&msg.account_id, dest)?.id.clone();
+    if store.move_message(message_id, &dest_id) {
+        Some(route)
+    } else {
+        None
     }
 }
 

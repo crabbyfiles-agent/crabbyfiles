@@ -3771,6 +3771,156 @@ impl AgentApi {
         Ok(out)
     }
 
+    /// Leap-35 sender allow/block entries with live matching
+    /// counts. Sensitive read; entries are addresses/domains
+    /// the user listed, audit carries counts only.
+    pub fn sender_list(&mut self, now: i64) -> Result<Vec<crate::leap35::SenderEntryRow>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "sender_list",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let out = crate::leap35::sender_entries(&self.store);
+        self.log(
+            now,
+            "sender_list",
+            format!("{} sender entr(ies)", out.len()),
+            true,
+            "read only; local list, nothing reported or sent",
+        );
+        Ok(out)
+    }
+
+    /// Leap-35 block candidates (frequent Inbox senders) and
+    /// rescue candidates (Spam senders), by `kind`
+    /// ("block" | "rescue"). Sensitive read.
+    pub fn sender_candidates(
+        &mut self,
+        kind: &str,
+        limit: usize,
+        now: i64,
+    ) -> Result<Vec<crate::leap35::SenderCandidate>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "sender_candidates",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let out = match kind.trim().to_ascii_lowercase().as_str() {
+            "block" => crate::leap35::block_candidates(&self.store, limit),
+            "rescue" => crate::leap35::rescue_candidates(&self.store, limit),
+            other => {
+                return Err(format!(
+                    "unknown sender candidate kind {other:?} (block|rescue)"
+                ))
+            }
+        };
+        self.log(
+            now,
+            "sender_candidates",
+            format!("{} candidate sender(s)", out.len()),
+            true,
+            "read only; counts only in audit",
+        );
+        Ok(out)
+    }
+
+    /// Leap-35 preview one block/allow/remove with its exact
+    /// existing-mail impact. Assess only, nothing moves.
+    pub fn sender_plan(
+        &mut self,
+        action: &str,
+        entry: &str,
+        now: i64,
+    ) -> Result<crate::leap35::SenderPlan, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "sender_plan",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let action = crate::leap35::SenderAction::parse(action)?;
+        let out = crate::leap35::plan_sender_action(&self.store, action, entry)?;
+        self.log(
+            now,
+            "sender_plan",
+            format!(
+                "{} plan: {} to Spam, {} rescued, {} exempt",
+                action.as_str(),
+                out.would_move_to_spam,
+                out.would_rescue_to_inbox,
+                out.exempt
+            ),
+            true,
+            "assess only; nothing moved",
+        );
+        Ok(out)
+    }
+
+    /// Leap-35 apply one block/allow/remove, optionally
+    /// moving existing matching mail in the same step.
+    /// Always-confirm; never deletes or reports mail.
+    pub fn sender_apply(
+        &mut self,
+        action: &str,
+        entry: &str,
+        move_existing: bool,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<crate::leap35::SenderApplyReport, String> {
+        self.gate("sender_apply", confirmed, now)?;
+        let action = crate::leap35::SenderAction::parse(action)?;
+        let out =
+            crate::leap35::apply_sender_action(&mut self.store, action, entry, move_existing)?;
+        self.log(
+            now,
+            "sender_apply",
+            format!(
+                "{} applied: {} to Spam, {} rescued, {} exempt",
+                action.as_str(),
+                out.moved_to_spam,
+                out.rescued_to_inbox,
+                out.exempt
+            ),
+            true,
+            "remove the entry to undo the list change; moved mail stays filed",
+        );
+        Ok(out)
+    }
+
+    /// Leap-35 enforcement sweep over stored mail: blocked
+    /// Inbox/Custom mail to Spam, allowed Spam mail to
+    /// Inbox, flagged/legal-hold exempt. Always-confirm.
+    pub fn sender_enforce_apply(
+        &mut self,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(usize, usize, usize), String> {
+        self.gate("sender_enforce_apply", confirmed, now)?;
+        let out = crate::leap35::apply_enforcement(&mut self.store);
+        self.log(
+            now,
+            "sender_enforce_apply",
+            format!("{} to Spam, {} rescued, {} exempt", out.0, out.1, out.2),
+            true,
+            "local moves only; nothing deleted or reported",
+        );
+        Ok(out)
+    }
+
     /// CardDAV configuration status (Leap-26). Status only:
     /// this facade holds no password and no transport, so
     /// live sync stays in the GUI Contacts dialog. The
@@ -4442,6 +4592,11 @@ impl AgentApi {
             info("waiting_on_list","Sent mail with no stored reply plus nudge draft text; read only, nothing sent",p.can_read,false,read_reason.clone()),
             info("attachment_audit","Attachment audit: risky/disguised/large/duplicate verdicts by name and size; read only, files never opened",p.can_read,false,read_reason.clone()),
             info("folder_forecast","Per-folder size and 30-day growth forecast; quota ETA only when recorded; read only",p.can_read,false,read_reason.clone()),
+            info("sender_list","Sender allow/block entries with live matching counts; sensitive read, local list only",p.can_read,false,read_reason.clone()),
+            info("sender_candidates","Block candidates (frequent Inbox senders) or rescue candidates (Spam senders); sensitive read",p.can_read,false,read_reason.clone()),
+            info("sender_plan","Preview block/allow/remove with exact existing-mail impact; assess only, nothing moves",p.can_read,false,read_reason.clone()),
+            info("sender_apply","Apply block/allow/remove, optionally moving existing matching mail; always-confirm, never deletes or reports",p.can_control,true,control_reason.clone()),
+            info("sender_enforce_apply","Enforcement sweep: blocked mail to Spam, allowed mail rescued to Inbox, flagged/legal-hold exempt; always-confirm",p.can_control,true,control_reason.clone()),
             info(
                 "carddav_status",
                 "CardDAV configuration status (server, collection, last sync/error; no password held, no live sync in this facade)",
@@ -6443,6 +6598,47 @@ mod tests {
             "waiting_on_list",
             "attachment_audit",
             "folder_forecast",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name),
+                "{name} advertised"
+            );
+        }
+    }
+
+    #[test]
+    fn leap35_verbs_gate_and_work() {
+        let now = 1_797_422_400;
+        let perms = AgentPermissions {
+            can_control: true,
+            ..AgentPermissions::default()
+        };
+        let (mut api, _account, _inbox) = demo_api(perms);
+        assert!(api.sender_list(now).unwrap().is_empty());
+        let candidates = api.sender_candidates("block", 10, now).unwrap();
+        assert!(!candidates.is_empty());
+        assert!(api.sender_candidates("bogus", 10, now).is_err());
+        let entry = candidates[0].email.clone();
+        let plan = api.sender_plan("block", &entry, now).unwrap();
+        assert!(plan.would_move_to_spam >= 1, "{}", plan.summary());
+        // Unconfirmed apply is refused and changes nothing.
+        assert!(api.sender_apply("block", &entry, true, false, now).is_err());
+        assert!(api.store.sender_list.is_empty());
+        let report = api.sender_apply("block", &entry, true, true, now).unwrap();
+        assert!(report.list_changed);
+        assert_eq!(report.moved_to_spam, plan.would_move_to_spam);
+        assert_eq!(api.sender_list(now).unwrap().len(), 1);
+        assert!(api.sender_enforce_apply(false, now).is_err());
+        assert_eq!(api.sender_enforce_apply(true, now).unwrap().0, 0);
+        // Allow rescues the same mail back out of Spam.
+        let rescued = api.sender_apply("allow", &entry, true, true, now).unwrap();
+        assert_eq!(rescued.rescued_to_inbox, report.moved_to_spam);
+        for name in [
+            "sender_list",
+            "sender_candidates",
+            "sender_plan",
+            "sender_apply",
+            "sender_enforce_apply",
         ] {
             assert!(
                 api.actions().iter().any(|a| a.name == name),
