@@ -26,10 +26,7 @@ mod tests {
     }
 
     fn close_abs(actual: f64, expected: f64, abs: f64) {
-        assert!(
-            actual.is_finite() && (actual - expected).abs() <= abs,
-            "expected {expected} +- {abs}, got {actual}"
-        );
+        foundation::geometry::assert_close_abs(actual, expected, abs)
     }
 
     // ---- leap12 time-series analytics.
