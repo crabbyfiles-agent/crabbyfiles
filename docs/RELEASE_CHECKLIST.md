@@ -677,6 +677,24 @@ and does not imply that every planned asset shipped.
       ceremony/backup, HTTPS serving of manifest + artifacts,
       and a live previous-version update/restart smoke still
       owed, so this box stays unchecked.)
+      (2026-12-31 partial, main `dba099fe1`: live update-path
+      smoke on the real binary, run twice with identical
+      outcomes — debug build (env update overrides are
+      debug-only by design, inert in release), Xvfb 1280x800,
+      fresh HOME, wizard suppressed, loopback HTTP manifest
+      server, test seed only. Signed manifest v0.2.1, artifact
+      = same binary with appended marker (SHA-256 differs,
+      `--version` runs): startup check fetched the manifest,
+      dialog Enter downloaded + staged (manifest.json,
+      staged.bin, staged.json), restart-prompt Enter applied
+      and re-executed — stderr `updated to 0.2.1, restarting`,
+      exe SHA-256 `ca34b2ce…` → `221b1e81…` = artifact, alive
+      after re-exec, RSS 40,664 / 43,072 kB debug. Tampered
+      manifest (version edited after signing) refused both
+      runs: manifest request only, no artifact request, no
+      stage dir, exe SHA-256 unchanged, frame hash unchanged.
+      Real seed ceremony/backup and HTTPS serving of manifest
+      + artifacts still owed, so this box stays unchecked.)
 - [x] `docs/PRIVACY.md` still accurate (no new data leaves the machine
       without an opt-in documented there first).
       (2026-12-31, main `768d041a6`: audited against network
