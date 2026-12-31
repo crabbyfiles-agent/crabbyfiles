@@ -263,7 +263,7 @@ pub(crate) fn same_version(a: &Version, b: &Version) -> bool {
 /// A caller-supplied clock outside the expressible state epoch
 /// range must refuse before it is journaled or recorded.
 pub(crate) fn check_now_unix(now_unix: i64) -> Result<(), String> {
-    if now_unix < 0 || now_unix > crate::state::MAX_STATE_EPOCH {
+    if !(0..=crate::state::MAX_STATE_EPOCH).contains(&now_unix) {
         return Err(format!(
             "refusing: timestamp {now_unix} is outside the valid epoch range"
         ));
