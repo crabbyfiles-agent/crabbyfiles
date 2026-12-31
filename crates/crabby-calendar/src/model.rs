@@ -3206,7 +3206,7 @@ fn apply_by_set_pos<T: Copy>(dates: Vec<T>, positions: &[i16]) -> Vec<T> {
 /// is exactly the WKST-aligned week containing Jan 4 (for any
 /// WKST: if Jan 1 sits at offset <= 3 in its week that week has
 /// >= 4 days in the year and contains Jan 4; otherwise Jan 4
-/// falls in the following week, the first qualifying one).
+/// > falls in the following week, the first qualifying one).
 fn week_one_start(year: i32, wkst: Weekday) -> Date {
     Date::new(year, 1, 4).unwrap().start_of_week(wkst)
 }
@@ -3293,15 +3293,11 @@ fn week_no_candidate_dates(rule: &RecurrenceRule, year: i32) -> Vec<Date> {
                     return false;
                 }
             }
-            if !rule.by_weekday.is_empty()
+            !(!rule.by_weekday.is_empty()
                 && !rule
                     .by_weekday
                     .iter()
-                    .any(|w| w.ordinal.is_none() && w.weekday == d.weekday())
-            {
-                return false;
-            }
-            true
+                    .any(|w| w.ordinal.is_none() && w.weekday == d.weekday()))
         })
         .collect()
 }
@@ -3351,15 +3347,11 @@ fn year_day_candidate_dates(rule: &RecurrenceRule, year: i32) -> Vec<Date> {
                     return false;
                 }
             }
-            if !rule.by_weekday.is_empty()
+            !(!rule.by_weekday.is_empty()
                 && !rule
                     .by_weekday
                     .iter()
-                    .any(|w| weekday_rule_matches_year_day(rule, *w, *d, days_in_year))
-            {
-                return false;
-            }
-            true
+                    .any(|w| weekday_rule_matches_year_day(rule, *w, *d, days_in_year)))
         })
         .collect()
 }
@@ -3651,13 +3643,9 @@ fn date_matches_filters(rule: &RecurrenceRule, date: Date, _dtstart: Date) -> bo
             return false;
         }
     }
-    if rule.freq == Frequency::Daily
+    !(rule.freq == Frequency::Daily
         && !rule.by_weekday.is_empty()
-        && !rule.by_weekday.iter().any(|w| w.weekday == date.weekday())
-    {
-        return false;
-    }
-    true
+        && !rule.by_weekday.iter().any(|w| w.weekday == date.weekday()))
 }
 
 /// One concrete instance of an event in a queried range.

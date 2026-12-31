@@ -523,7 +523,7 @@ impl TailWatcher {
                 }
             }
         }
-        let capped = complete_end < data.len() && data[complete_end..].iter().any(|b| *b == b'\n');
+        let capped = complete_end < data.len() && data[complete_end..].contains(&b'\n');
         let data_snapshot = data.clone();
         let (complete_bytes, mut rest) = if lines == MAX_POLL_LINES && capped {
             (data[..complete_end].to_vec(), Vec::new())

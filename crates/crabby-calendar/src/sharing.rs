@@ -225,9 +225,7 @@ impl Attendee {
         // For an email attendee CN is display only and
         // sanitisation stays.
         let name_only_cn = if self.address.contains('@') {
-            if sanitize_addr(&self.address).is_none() {
-                return None;
-            }
+            sanitize_addr(&self.address)?;
             None
         } else {
             let cn = display_name.unwrap_or(&self.address);

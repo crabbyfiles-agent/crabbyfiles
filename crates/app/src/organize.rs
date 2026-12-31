@@ -2007,7 +2007,11 @@ mod tests {
     fn chief2141_shelf_add_remove_and_common_tags() {
         // Pre-existing duplicates stay; only genuinely new
         // paths append, in input order, counted once each.
-        let mut shelf = vec![PathBuf::from("/a"), PathBuf::from("/a"), PathBuf::from("/b")];
+        let mut shelf = vec![
+            PathBuf::from("/a"),
+            PathBuf::from("/a"),
+            PathBuf::from("/b"),
+        ];
         assert_eq!(
             shelf_add(
                 &mut shelf,
@@ -2020,10 +2024,7 @@ mod tests {
             ),
             2
         );
-        assert_eq!(
-            shelf,
-            ["/a", "/a", "/b", "/c", "/d"].map(PathBuf::from)
-        );
+        assert_eq!(shelf, ["/a", "/a", "/b", "/c", "/d"].map(PathBuf::from));
         assert_eq!(shelf_add(&mut shelf, &[]), 0);
         let mut empty: Vec<PathBuf> = Vec::new();
         assert_eq!(shelf_add(&mut empty, &[PathBuf::from("/x")]), 1);
@@ -2034,7 +2035,11 @@ mod tests {
         shelf_remove_paths(
             &mut shelf,
             &mut sel,
-            &[PathBuf::from("/a"), PathBuf::from("/a"), PathBuf::from("/q")],
+            &[
+                PathBuf::from("/a"),
+                PathBuf::from("/a"),
+                PathBuf::from("/q"),
+            ],
         );
         assert_eq!(shelf, ["/b", "/c", "/d"].map(PathBuf::from));
         assert_eq!(sel, ["/c", "/z"].map(PathBuf::from).into());
@@ -2057,7 +2062,10 @@ mod tests {
         assert_eq!(
             common_tags(
                 tags(&["Work", "home", "WORK", "Caf\u{e9}", "gone"]),
-                [tags(&["work", "HOME", "caf\u{e9}"]), tags(&["WoRk", "Home", "CAF\u{c9}"])],
+                [
+                    tags(&["work", "HOME", "caf\u{e9}"]),
+                    tags(&["WoRk", "Home", "CAF\u{c9}"])
+                ],
             ),
             tags(&["Work", "home", "WORK"]),
             "Caf\u{e9} vs CAF\u{c9} differ outside ASCII, so neither survives"

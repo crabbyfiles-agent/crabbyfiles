@@ -744,7 +744,7 @@ fn validate_descriptors(list: &[CredentialDescriptor], what: &str) -> PasskeyRes
 fn validate_timeout(timeout_ms: u64) -> PasskeyResult<()> {
     // Whole-second ceremony clock: sub-second timeouts are
     // unenforceable and would silently gain <1s grace.
-    if timeout_ms < 1000 || timeout_ms > MAX_TIMEOUT_MS || timeout_ms % 1000 != 0 {
+    if !(1000..=MAX_TIMEOUT_MS).contains(&timeout_ms) || !timeout_ms.is_multiple_of(1000) {
         return Err(PasskeyError::Validation(format!(
             "timeout must be 1000..={MAX_TIMEOUT_MS} ms"
         )));
@@ -983,7 +983,7 @@ impl<'a> CborReader<'a> {
                 }
                 v
             }
-            25 | 26 | 27 => {
+            25..=27 => {
                 let n = 1usize << (info - 24);
                 let mut v: u64 = 0;
                 for _ in 0..n {
@@ -3589,10 +3589,7 @@ mod tests {
     }
 
     fn hex(s: &str) -> Vec<u8> {
-        (0..s.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-            .collect()
+        foundation::text::unhex(s)
     }
 
     /// COSE EC2 key for the OpenSSL-generated P-256 test vector.
@@ -3780,7 +3777,7 @@ mod tests {
     fn hostile_client_data_and_origins_rejected() {
         let good = build_client_data_json(
             CeremonyType::Get,
-            &&vec![
+            &vec![
                 0x9e, 0x37, 0x11, 0xc4, 0x5a, 0x02, 0xf1, 0x88, 0x3d, 0x6b, 0xd0, 0x27, 0x94, 0x4e,
                 0xa9, 0x13, 0x7c, 0xe5, 0x60, 0x1f, 0xb8, 0x42, 0xdd, 0x09, 0x86, 0x53, 0xfa, 0x2c,
                 0x71, 0x0d, 0xc9, 0x68,
@@ -3813,7 +3810,7 @@ mod tests {
         assert!(check_client_data(
             &parsed,
             CeremonyType::Get,
-            &&vec![
+            &vec![
                 0x9e, 0x37, 0x11, 0xc4, 0x5a, 0x02, 0xf1, 0x88, 0x3d, 0x6b, 0xd0, 0x27, 0x94, 0x4e,
                 0xa9, 0x13, 0x7c, 0xe5, 0x60, 0x1f, 0xb8, 0x42, 0xdd, 0x09, 0x86, 0x53, 0xfa, 0x2c,
                 0x71, 0x0d, 0xc9, 0x68
@@ -4346,10 +4343,7 @@ mod auth2_binding_tests {
     use super::*;
 
     fn hex(s: &str) -> Vec<u8> {
-        (0..s.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-            .collect()
+        foundation::text::unhex(s)
     }
     // OpenSSL Ed25519 vector: authData rpIdHash=SHA256(example.com),
     // flags UP|UV|BE|BS, signCount 41; clientDataJSON is the
@@ -4383,7 +4377,7 @@ mod auth2_binding_tests {
             ),
             client_data_json: build_client_data_json(
                 CeremonyType::Create,
-                &&vec![0x9e,0x37,0x11,0xc4,0x5a,0x02,0xf1,0x88,0x3d,0x6b,0xd0,0x27,0x94,0x4e,0xa9,0x13,0x7c,0xe5,0x60,0x1f,0xb8,0x42,0xdd,0x09,0x86,0x53,0xfa,0x2c,0x71,0x0d,0xc9,0x68],
+                &vec![0x9e,0x37,0x11,0xc4,0x5a,0x02,0xf1,0x88,0x3d,0x6b,0xd0,0x27,0x94,0x4e,0xa9,0x13,0x7c,0xe5,0x60,0x1f,0xb8,0x42,0xdd,0x09,0x86,0x53,0xfa,0x2c,0x71,0x0d,0xc9,0x68],
                 "https://example.com",
                 false,
             ),
@@ -4640,10 +4634,7 @@ mod auth3_tests {
     use super::*;
 
     fn hex(s: &str) -> Vec<u8> {
-        (0..s.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-            .collect()
+        foundation::text::unhex(s)
     }
     fn cose_okp() -> Vec<u8> {
         hex("a401010327200621582060b9e7406189aff35b017111a9e75e0153d93c85674d3ebc710de204ed446f00")
@@ -4811,7 +4802,7 @@ mod auth5_tests {
     #[test]
     fn auth5_predictable_challenge_and_weak_keys_refused() {
         assert!(RequestOptions::new("example.com", (0..32u8).collect()).is_err());
-        assert!(RequestOptions::new("example.com", vec![0xab, 0xcd].repeat(16)).is_err());
+        assert!(RequestOptions::new("example.com", [0xab, 0xcd].repeat(16)).is_err());
         assert!(base64url_decode("Zg==").is_err());
         // Identity Ed25519 point in COSE OKP.
         let mut cose = vec![0xa4, 0x01, 0x01, 0x03, 0x27, 0x20, 0x06, 0x21, 0x58, 0x20];

@@ -6,7 +6,6 @@
 //! Accessibility high-contrast / reduced-transparency palettes
 //! (resolved by `SuiteA11y::palette`) always win over the brand
 //! surfaces — see `design_from` in main.rs.
-use foundation::Color;
 
 pub(crate) const LOGO_PX: f32 = 20.0;
 pub(crate) const WINDOW_RADIUS: f32 = 14.0;

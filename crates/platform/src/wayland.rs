@@ -113,7 +113,9 @@ impl Message {
     /// (size fits the u16 header field, 4-byte aligned, non-zero
     /// object id).
     pub fn is_wire_valid(&self) -> bool {
-        self.object_id != 0 && self.wire_len() <= u16::MAX as usize && self.wire_len() % 4 == 0
+        self.object_id != 0
+            && self.wire_len() <= u16::MAX as usize
+            && self.wire_len().is_multiple_of(4)
     }
 
     /// Encode, or `None` without touching `out` when the message
@@ -182,7 +184,7 @@ pub fn header_size(bytes: &[u8]) -> Option<usize> {
     }
     let word = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
     let size = (word >> 16) as usize;
-    if size < HEADER_LEN || size % 4 != 0 {
+    if size < HEADER_LEN || !size.is_multiple_of(4) {
         return None;
     }
     Some(size)

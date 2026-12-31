@@ -673,6 +673,11 @@ def _(fx):
     t = p.read_text()
     t2 = re.sub(r"\*\*([0-9,]+) typed actions\*\*",
                 r"<!-- **\1 typed actions** -->", t)
+    if t2 == t:
+        # Honest unreconciled framing carries no bold claim;
+        # dropping the unreconciled marker must still fail.
+        t2 = t.replace("unreconciled", "reconciled") \
+              .replace("Unreconciled", "Reconciled")
     assert t2 != t
     p.write_text(t2)
 

@@ -4370,10 +4370,10 @@ impl BoundedOutput {
         !self.timed_out && self.status.success()
     }
     pub fn stdout_text(&self) -> String {
-        String::from_utf8_lossy(&self.stdout).into_owned()
+        foundation::lossy::lossy_string(&self.stdout)
     }
     pub fn stderr_text(&self) -> String {
-        String::from_utf8_lossy(&self.stderr).into_owned()
+        foundation::lossy::lossy_string(&self.stderr)
     }
 }
 
@@ -4586,7 +4586,7 @@ mod chunk3_guard_tests {
     fn freshness_labels() {
         assert_eq!(freshness_label(0, 100, 30), "capture time unknown");
         assert_eq!(freshness_label(95, 100, 30), "captured 5s ago");
-        assert!(freshness_label(0 + 10, 1000, 30).starts_with("stale"));
+        assert!(freshness_label(10, 1000, 30).starts_with("stale"));
         assert!(snapshot_is_stale(0, 100, 30));
         assert!(!snapshot_is_stale(95, 100, 30));
     }
@@ -4997,16 +4997,12 @@ pub fn encode_png_argb(pixels: &[u32], width: u32, height: u32) -> Vec<u8> {
         return Vec::new();
     }
     let (w, h) = (width as usize, height as usize);
-    let Some(raw_len) = h.checked_mul(
-        1usize
-            .checked_add(w.checked_mul(3).unwrap_or(usize::MAX))
-            .unwrap_or(usize::MAX),
-    ) else {
+    let Some(raw_len) = h.checked_mul(1usize.saturating_add(w.saturating_mul(3))) else {
         return Vec::new();
     };
     // Exact pixel slice: short slices were silently padded
     // with invented black pixels.
-    if pixels.len() != w.checked_mul(h).unwrap_or(usize::MAX) {
+    if pixels.len() != w.saturating_mul(h) {
         return Vec::new();
     }
     // Reserve room for zlib stored-block + chunk overhead so
@@ -6398,7 +6394,7 @@ mod event6_tests {
         let view = crate::correlate::parse_view_query(&q, 0).unwrap();
         let e = ev("hello".into());
         assert!(view.matches(&e));
-        assert_eq!(view.evaluate(&[e.clone()]).len(), 1);
+        assert_eq!(view.evaluate(std::slice::from_ref(&e)).len(), 1);
         for leak in [
             "pass\u{200b}word=SECRETVALUE",
             "{\"api key\": \"SECRETVALUE\"}",
@@ -7050,11 +7046,7 @@ mod depth2_section_a_tests {
         assert!(events[0].message.ends_with("[truncated]"));
         // Unicode-space padding after the provider colon is
         // still trimmed, not retained as the message.
-        let e = parse_syslog_line(
-            "Dec 15 21:33:33 myhost unit:\u{a0}hello",
-            "file:/x",
-            2,
-        );
+        let e = parse_syslog_line("Dec 15 21:33:33 myhost unit:\u{a0}hello", "file:/x", 2);
         assert_eq!(e.message, "hello");
     }
 

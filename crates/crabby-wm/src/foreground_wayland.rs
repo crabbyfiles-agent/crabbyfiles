@@ -917,7 +917,7 @@ fn push_string(body: &mut Vec<u8>, s: &str) {
     body.extend_from_slice(&(len as u32).to_ne_bytes());
     body.extend_from_slice(s.as_bytes());
     body.push(0);
-    while body.len() % 4 != 0 {
+    while !body.len().is_multiple_of(4) {
         body.push(0);
     }
 }
@@ -1011,7 +1011,7 @@ impl<'a> Cursor<'a> {
 
     fn array_u32(&mut self) -> Result<Vec<u32>, String> {
         let len = self.u32()? as usize;
-        if len % 4 != 0 || len > 4096 {
+        if !len.is_multiple_of(4) || len > 4096 {
             return Err(format!("implausible Wayland array length {len}"));
         }
         let mut out = Vec::with_capacity(len / 4);
@@ -1241,7 +1241,7 @@ impl WaylandForeground {
         }
         let word = u32::from_ne_bytes(self.buf[4..8].try_into().unwrap());
         let size = (word >> 16) as usize;
-        if size < 8 || size > MAX_MESSAGE_BYTES || size % 4 != 0 {
+        if !(8..=MAX_MESSAGE_BYTES).contains(&size) || !size.is_multiple_of(4) {
             return Err(format!(
                 "compositor sent a message with implausible size {size}"
             ));

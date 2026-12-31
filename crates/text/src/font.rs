@@ -11,7 +11,145 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::ops::Deref;
 use std::sync::Arc;
+
+/// Font file bytes, owned or memory-mapped read-only.
+///
+/// Mapping keeps a multi-megabyte system collection (Linux
+/// NotoSansCJK `.ttc` is ~19.5 MB) out of the heap: only the
+/// cmap/glyph pages actually touched become resident, as clean
+/// file-backed pages the kernel can evict under pressure. Owned
+/// bytes remain the fallback (embedded fonts, tests, non-Unix,
+/// and any mapping failure).
+pub struct FontData {
+    inner: FontDataInner,
+}
+
+enum FontDataInner {
+    Owned(Vec<u8>),
+    #[cfg(unix)]
+    Mapped(MappedFontData),
+}
+
+#[cfg(unix)]
+struct MappedFontData {
+    ptr: *const u8,
+    len: usize,
+}
+
+// SAFETY: the mapping is PROT_READ/MAP_PRIVATE and never written
+// through this handle; sharing it between threads only shares
+// reads. Another process truncating the file could fault a later
+// read (SIGBUS) or change bytes under the parser, so every read
+// stays bounds-checked exactly as for owned bytes.
+#[cfg(unix)]
+unsafe impl Send for MappedFontData {}
+#[cfg(unix)]
+unsafe impl Sync for MappedFontData {}
+
+#[cfg(unix)]
+impl Drop for MappedFontData {
+    fn drop(&mut self) {
+        extern "C" {
+            fn munmap(addr: *mut std::ffi::c_void, len: usize) -> i32;
+        }
+        // SAFETY: ptr/len came from a successful mmap of len bytes.
+        unsafe {
+            munmap(self.ptr as *mut std::ffi::c_void, self.len);
+        }
+    }
+}
+
+impl FontData {
+    pub fn from_vec(bytes: Vec<u8>) -> Arc<FontData> {
+        Arc::new(FontData {
+            inner: FontDataInner::Owned(bytes),
+        })
+    }
+
+    /// Map `path` read-only when it is a regular file of at most
+    /// `max_len` bytes (and non-empty); `None` on any failure, so
+    /// callers fall back to reading. Non-Unix always returns
+    /// `None` (the read path is the portable one).
+    #[cfg(unix)]
+    pub fn map_file(path: &std::path::Path, max_len: u64) -> Option<Arc<FontData>> {
+        use std::os::unix::io::AsRawFd;
+        extern "C" {
+            fn mmap(
+                addr: *mut std::ffi::c_void,
+                len: usize,
+                prot: i32,
+                flags: i32,
+                fd: i32,
+                offset: i64,
+            ) -> *mut std::ffi::c_void;
+        }
+        const PROT_READ: i32 = 1;
+        const MAP_PRIVATE: i32 = 2;
+        let file = std::fs::File::open(path).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.len() == 0 || meta.len() > max_len {
+            return None;
+        }
+        let len = usize::try_from(meta.len()).ok()?;
+        // SAFETY: fd is open for reading, len is the file's exact
+        // size (checked above), and the result is validated
+        // against MAP_FAILED before use. The fd may close after
+        // mapping; the mapping keeps the file alive.
+        let ptr = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                len,
+                PROT_READ,
+                MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr.is_null() || ptr as isize == -1 {
+            return None;
+        }
+        Some(Arc::new(FontData {
+            inner: FontDataInner::Mapped(MappedFontData {
+                ptr: ptr as *const u8,
+                len,
+            }),
+        }))
+    }
+
+    #[cfg(not(unix))]
+    pub fn map_file(_path: &std::path::Path, _max_len: u64) -> Option<Arc<FontData>> {
+        None
+    }
+
+    /// True when these bytes are a read-only file mapping rather
+    /// than a heap copy (idle-memory accounting/tests).
+    pub fn is_mapped(&self) -> bool {
+        #[cfg(unix)]
+        {
+            matches!(self.inner, FontDataInner::Mapped(_))
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+}
+
+impl Deref for FontData {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match &self.inner {
+            FontDataInner::Owned(bytes) => bytes,
+            #[cfg(unix)]
+            // SAFETY: ptr/len describe the live mapping checked in
+            // map_file; it is unmapped only in Drop, after the
+            // last Arc (and so the last borrow) is gone.
+            FontDataInner::Mapped(m) => unsafe { std::slice::from_raw_parts(m.ptr, m.len) },
+        }
+    }
+}
 
 /// A glyph index within a font. Glyph 0 is `.notdef`.
 pub type GlyphId = u16;
@@ -177,7 +315,7 @@ impl<'a> Reader<'a> {
 /// faces unpacked from the same collection so a multi-face `.ttc` is
 /// held in memory once, not once per face.
 pub struct Font {
-    data: Arc<Vec<u8>>,
+    data: Arc<FontData>,
     /// Index of this face within its collection (0 for a plain font).
     face_index: usize,
     tables: HashMap<[u8; 4], (usize, usize)>, // tag -> (offset, length)
@@ -235,7 +373,7 @@ impl Font {
     /// first face that parses; use [`Font::load_face`] /
     /// [`Font::load_faces`] to address faces explicitly.
     pub fn load(bytes: Vec<u8>) -> Result<Font> {
-        let data = Arc::new(bytes);
+        let data = FontData::from_vec(bytes);
         match collection_offsets(&data)? {
             None => Self::parse(data, 0, 0),
             Some(offsets) => {
@@ -262,7 +400,13 @@ impl Font {
     /// Parse face `index` of a collection (index 0 for a plain font).
     /// Strict: a corrupt face errors even if siblings parse.
     pub fn load_face(bytes: Vec<u8>, index: usize) -> Result<Font> {
-        let data = Arc::new(bytes);
+        Self::load_face_data(FontData::from_vec(bytes), index)
+    }
+
+    /// [`Font::load_face`] over shared/mapped bytes: the face
+    /// keeps the mapping alive, so a system collection is held
+    /// as file-backed pages instead of a heap copy.
+    pub fn load_face_data(data: Arc<FontData>, index: usize) -> Result<Font> {
         match collection_offsets(&data)? {
             None if index == 0 => Self::parse(data, 0, 0),
             None => Err(FontError::Malformed("face index out of range")),
@@ -280,7 +424,11 @@ impl Font {
     /// offsets. All returned faces share one copy of the file bytes;
     /// each keeps its collection index in [`Font::face_index`].
     pub fn load_faces(bytes: Vec<u8>) -> Vec<Font> {
-        let data = Arc::new(bytes);
+        Self::load_faces_data(FontData::from_vec(bytes))
+    }
+
+    /// [`Font::load_faces`] over shared/mapped bytes.
+    pub fn load_faces_data(data: Arc<FontData>) -> Vec<Font> {
         let offsets = match collection_offsets(&data) {
             Ok(Some(offsets)) => offsets,
             Ok(None) => vec![0],
@@ -307,7 +455,7 @@ impl Font {
     /// Parse the sfnt directory at `base` (0 for a plain font, the
     /// face's directory offset inside a collection). Table record
     /// offsets are absolute from the start of `data` in both cases.
-    fn parse(data: Arc<Vec<u8>>, base: usize, face_index: usize) -> Result<Font> {
+    fn parse(data: Arc<FontData>, base: usize, face_index: usize) -> Result<Font> {
         let r = Reader::new(&data);
         let sfnt_version = r.u32(base)?;
         match sfnt_version {
@@ -1295,6 +1443,35 @@ pub(crate) mod ttc_tests {
         let font = Font::load(ttc).unwrap();
         assert_eq!(font.face_index(), 1);
         assert_eq!(font.family_name().as_deref(), Some("DejaVu Sans"));
+    }
+
+    #[test]
+    fn mapped_font_data_matches_owned_bytes() {
+        // The embedded fallback asset is a real font file on
+        // disk; mapping it must yield identical bytes and a
+        // face that parses/renders the same as the owned copy,
+        // without a heap copy of the file. Caps and missing
+        // files return None so callers fall back to reading.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets/crabby-fallback-sans.ttf");
+        let owned = std::fs::read(&path).unwrap();
+        assert!(FontData::map_file(&path, 1).is_none(), "cap enforced");
+        assert!(
+            FontData::map_file(std::path::Path::new("/nonexistent/font.ttf"), u64::MAX).is_none()
+        );
+        let Some(data) = FontData::map_file(&path, u64::MAX) else {
+            // Non-Unix: mapping unsupported, read path is used.
+            assert!(!cfg!(unix));
+            return;
+        };
+        assert!(data.is_mapped());
+        let mapped_bytes: &[u8] = &data;
+        assert!(mapped_bytes == &owned[..]);
+        let mapped = Font::load_face_data(data, 0).unwrap();
+        let heap = Font::load(owned).unwrap();
+        assert_eq!(mapped.units_per_em(), heap.units_per_em());
+        assert_eq!(mapped.glyph_id('A'), heap.glyph_id('A'));
+        assert!(!mapped.outline(mapped.glyph_id('A')).is_empty());
     }
 
     #[test]

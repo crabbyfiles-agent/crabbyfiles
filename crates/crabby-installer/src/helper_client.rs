@@ -1300,9 +1300,7 @@ mod unix {
                 }
             }
         }
-        for b in &mut bytes {
-            *b = 0;
-        }
+        bytes.fill(0);
         std::hint::black_box(&bytes);
         result
     }
@@ -1654,8 +1652,7 @@ mod tests {
             // pipe buffer, refuse without reading the secret
             // (client secret write hits EPIPE or the buffer;
             // either way the verdict must surface).
-            let script = format!(
-                "#!/usr/bin/python3\n\
+            let script = "#!/usr/bin/python3\n\
                  import socket, sys\n\
                  path = sys.argv[sys.argv.index('--socket') + 1]\n\
                  srv = socket.socket(socket.AF_UNIX)\n\
@@ -1666,10 +1663,12 @@ mod tests {
                  sys.stderr.write('x' * 200000)\n\
                  sys.stderr.flush()\n\
                  conn.sendall(b'event=request_received\\n"
-            ) + &format!(
-                "event=validated digest={} target={}\\n",
-                req.approved_digest, req.typed_device
-            ) + "event=refused code=qemu-gate\\n\
+                .to_string()
+                + &format!(
+                    "event=validated digest={} target={}\\n",
+                    req.approved_digest, req.typed_device
+                )
+                + "event=refused code=qemu-gate\\n\
                  event=finished verdict=refused\\n')\n\
                  conn.close()\n";
             let helper = write_script(&dir, "helper", &script);

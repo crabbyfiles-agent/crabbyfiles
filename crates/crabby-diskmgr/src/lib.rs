@@ -11098,10 +11098,10 @@ impl BoundedOutput {
     /// Raw helper output: parse it or run it through
     /// `sanitize_subprocess_output`; never display it directly.
     pub fn stdout_text(&self) -> String {
-        String::from_utf8_lossy(&self.stdout).into_owned()
+        foundation::lossy::lossy_string(&self.stdout)
     }
     pub fn stderr_text(&self) -> String {
-        String::from_utf8_lossy(&self.stderr).into_owned()
+        foundation::lossy::lossy_string(&self.stderr)
     }
 }
 

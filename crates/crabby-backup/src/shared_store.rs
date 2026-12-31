@@ -1769,8 +1769,14 @@ mod tests {
     fn migration_summary_saturates_retired_bytes() {
         let report = SharedStoreMigrationReport {
             jobs: vec![
-                SharedStoreJobReport { retired_bytes: u64::MAX, ..Default::default() },
-                SharedStoreJobReport { retired_bytes: 1, ..Default::default() },
+                SharedStoreJobReport {
+                    retired_bytes: u64::MAX,
+                    ..Default::default()
+                },
+                SharedStoreJobReport {
+                    retired_bytes: 1,
+                    ..Default::default()
+                },
             ],
             ..Default::default()
         };

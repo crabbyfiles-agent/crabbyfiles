@@ -12,13 +12,13 @@ The unsigned macOS beta (Apple Silicon and Intel) was added on
 for the published files; the checklist below records preparation
 and does not imply that every planned asset shipped.
 
-- [x] Version 0.2.0 consistent across all 51 crate manifests
-      (50 workspace + quarantined tls-rustls), root `Cargo.lock`,
+- [x] Version 0.2.0 consistent across all 52 crate manifests
+      (51 workspace + quarantined tls-rustls), root `Cargo.lock`,
       Inno `.iss`, macOS `Info.plist`, AUR, Nix —
       `packaging/check-suite-catalog.py` green and now checks
       every crate manifest (`crabby-office` 0.1.3 slip fixed).
 - [x] Screenshots: gallery index recounted exact against disk
-      (3,141 PNGs on `main` at refresh; recount at publish),
+      (3,238 PNGs on `main` at 2026-12-31 recount; recount at publish),
       sha256 audit = no exact duplicates, no blank frames;
       Light/Dark/Glass for explorer, suite apps (36 via
       `tools/render-suite-screenshots.sh`), shell and Settings.
@@ -69,24 +69,142 @@ and does not imply that every planned asset shipped.
 ## Quality gates
 - [ ] `cargo test --workspace` green (record the count).
 - [ ] `cargo fmt --check` and clippy clean (zero warnings).
-- [ ] Parser fuzz suite passes (`crates/core/tests/fuzz_parsers.rs`).
+      (2026-12-31 partial, main `ac99c19f1`: fmt drift fixed
+      mechanically, 84 hunks / 33 files, `cargo fmt --all --
+      --check` clean after. Clippy 0.1.100 workspace
+      `--all-targets` is not clean: two deny-level
+      `never_loop` errors (compat `guest_agent_daemon.rs`
+      fixed same day, semantics preserved; calendar
+      `caldav_sync.rs:909` remains) and 6,861 warning
+      diagnostics on a `--cap-lints warn` full run including
+      cross-target duplicates — per-crate clippy cleanup
+      still owed, so this box stays unchecked.
+      2026-12-31 calendar crate: machine-applicable fixes
+      applied in 20 files incl the `caldav_sync.rs`
+      `never_loop` (single-probe block, semantics
+      preserved); calendar diagnostics 148 -> 61 incl
+      duplicates (88 -> 34 unique), remaining mostly
+      `too_many_arguments`/`type_complexity` needing API
+      decisions. Other crates still owed.
+      2026-12-31 crabby-redact crate (audit-order next
+      substantial, workspace audit main `6a2cfd723`:
+      6,714 unique diagnostics): machine-applicable
+      fixes in `crates/crabby-redact/src/lib.rs` only;
+      redact diagnostics 19 -> 6 unique, remaining
+      manual lints (`empty_line_after_doc_comments` x2,
+      `explicit_counter_loop`, `if_same_then_else`,
+      `needless_range_loop`, `question_mark`). Other
+      crates still owed.
+      2026-12-31 ui + crabby-task-manager crates
+      (audit-order next, main `369ecd813`):
+      machine-applicable fixes only, diff reviewed
+      (ui `density.rs` doc_lazy_continuation machine
+      hunk reverted — it corrupted doc text);
+      ui diagnostics 22 -> 9 unique, task-manager
+      22 -> 8 unique, remaining manual/API lints
+      counted. Other crates still owed.
+      2026-12-31 crabby-widgets + crabby-quicksettings
+      crates (audit-order next, main `62a8988ee`,
+      workspace 6,525 unique; crabby-launcher 20 held
+      lane skipped): machine-applicable fixes only,
+      diff reviewed; widgets diagnostics 21 -> 9
+      unique, quicksettings 22 -> 16 unique,
+      remaining manual/API lints counted. Other
+      crates still owed.
+      2026-12-31 crabby-auth + crabby-notes crates
+      (audit-order next, main `25aa1d845`):
+      machine-applicable fixes only, diff reviewed;
+      auth diagnostics 24 -> 13 unique, notes
+      26 -> 11 unique, remaining manual/API lints
+      counted. Other crates still owed.
+      2026-12-31 crabby-lock + crabby-wm crates
+      (audit-order next, main `262b59219`, workspace
+      6,629 unique; launcher held lane and devmgr
+      held until #2549 skipped):
+      machine-applicable fixes only, diff reviewed;
+      lock diagnostics 26 -> 9 unique, wm
+      27 -> 4 unique, remaining manual/API lints
+      counted. Other crates still owed.
+      2026-12-31 crabby-login + crabby-eventviewer
+      crates (audit-order next, main `fdd0c6790`):
+      machine-applicable fixes only, diff reviewed
+      (login unused-import fix needed `app_palette`
+      import moved into tests mod, same claimed file);
+      login diagnostics 32 -> 11 unique, eventviewer
+      33 -> 12 unique, remaining manual/API lints
+      counted. Other crates still owed.
+      2026-12-31 crabby-installer + platform crates
+      (audit-order next, main `57e8528c6`, workspace
+      6,547 unique; suite-ui visual-held, launcher
+      held lane and devmgr held until #2549 skipped):
+      machine-applicable fixes only, diff reviewed
+      (platform `as_chunks` machine hunks needed the
+      array deref restored in 3 spots — the raw
+      suggestion did not compile); installer
+      diagnostics 34 -> 13 unique, platform
+      39 -> 19 unique, remaining manual/API lints
+      counted. Other crates still owed.)
+- [x] Parser fuzz suite passes (`crates/core/tests/fuzz_parsers.rs`).
+      (2026-12-31, main `ac99c19f1`: 9/9 passed offline —
+      archive/preview/config/sidecar parsers plus WAV and
+      archive-dispatch truncation and single-byte-mutation
+      sweeps, no panics.)
 - [ ] No new external dependencies beyond the ADR 0002 allowlist
-      (`Cargo.lock` holds the 50 workspace crates plus 62 external
-      pure-Rust crypto crates with transitive deps — 12 direct:
-      11 in `foundation` + `argon2` in `crabby-security` — each
+      (`Cargo.lock` holds the 51 workspace crates plus 197 external
+      pure-Rust crates with transitive deps (62 in the default
+      shipped tree, 135 optional Boa/html5ever) — 15 direct:
+      12 in `foundation` + `argon2` in `crabby-security` +
+      optional `boa_engine`/`html5ever` in `crabby-browser` — each
       exact-pinned, allowlisted in CI and covered by
       `cargo audit`; any addition updates the allowlist and
       `docs/DEPENDENCY_AUDIT.md` in the same commit).
+      (2026-12-31 partial, main `768d041a6`: allowlist verified
+      set-equal locally — 197 external in `Cargo.lock` = 197
+      exact-version CI allowlist entries, 0 missing/stale, 15
+      direct exact-pinned. `cargo-audit` is not installed on
+      the audit VM and workflows are manual/off, so advisory
+      status is owed from a real `cargo audit --deny warnings`
+      run; this box stays unchecked until then.)
 - [ ] Budgets re-measured: binary size, idle RSS, cold start, 100k-folder scroll.
+      (2026-12-31 partial, main `5cc9669b1`, Xvfb: binary 11.8 MiB,
+      idle RSS 53.5 MiB small folder / 79.6 MiB at 100k — over the
+      ≤30 MiB target, see `docs/ARCHITECTURE.md`; font-mmap
+      follow-up same day: idle RSS 53,768 kB -> ~35,600 kB
+      (~34.7 MiB, still over target); framebuffer lever same
+      day (tile-hash damage prev + X11 direct present):
+      28,816/28,716/28,900 kB (~28.1 MiB, under the ≤30 MiB
+      idle target); `--version` cold proxy 7-9 ms. Window
+      settle + 100k scroll fps still owed on a real display,
+      so this box stays unchecked.)
 
 ## Linux
-- [ ] `cargo build --release` on a clean checkout.
-- [ ] `packaging/linux/package-zip.sh` from the release commit's
+- [x] `cargo build --release` on a clean checkout.
+      (2026-12-31: `git archive` of main `5cc9669b1`, no `.git`,
+      offline release build of `crabbyfiles` in 6m14s, ELF x86-64
+      12,342,232 B.)
+- [x] `packaging/linux/package-zip.sh` from the release commit's
       binary; zip is `crabbyfiles-linux-x86_64.zip` containing the
       core binary + LICENSE/README (suite via
       `packaging/linux/install.sh --suite` from a checkout).
+      (2026-12-31: zip 5,548,053 B, sha256
+      `60a8767d15939fa8a8a46e12267096b1c9cd0797ced05590aba5fa80e2466fe2`;
+      unzipped binary hash matches the built binary; core
+      `install.sh` into a throwaway prefix + `--help`/`--version`
+      0.2.0 + clean `--uninstall` also verified — suite install
+      proven below; real desktop-entry launch/icon still owed.)
 - [ ] `packaging/linux/install.sh` installs to `~/.local`; app launches from
       the desktop entry; icon shows at all sizes; `--uninstall` removes cleanly.
+      (2026-12-31 partial, main `826060f15`: clean `git archive`
+      tree, offline release build of all 42 workspace bins,
+      `install.sh --suite=all` into a throwaway prefix — 40/40
+      catalog binaries byte-identical to the built ones, 40
+      desktop entries with Exec rewritten to the prefix, every
+      Icon name resolves (32 scalable SVG + core PNG 16–512),
+      manifest 40 rows, prefix 244M; `crabby-terminal` launched
+      via its desktop Exec under Xvfb and stayed up; `--uninstall`
+      left 0 files and reinstall + uninstall repeated clean.
+      Real `~/.local` install and desktop-environment launch/icon
+      rendering still owed, so this box stays unchecked.)
 - [ ] Smoke test: navigate, search, copy/paste, trash, rename, tabs, dual
       pane, dark mode, nearby-share dialog.
 - [ ] X11 session verified; Wayland session checked (note limitations).
@@ -131,16 +249,27 @@ and does not imply that every planned asset shipped.
       match the published binaries, manifest + artifacts served over HTTPS.
 - [ ] Update path smoke-tested: previous version checks, downloads,
       verifies, restarts into the new version; tampered manifest refused.
-- [ ] `docs/PRIVACY.md` still accurate (no new data leaves the machine
+- [x] `docs/PRIVACY.md` still accurate (no new data leaves the machine
       without an opt-in documented there first).
+      (2026-12-31, main `768d041a6`: audited against network
+      surfaces in code — file-manager nearby/network-location/
+      update paths as documented; suite section added for
+      browser fetch/favicon, mail IMAP/SMTP/JMAP, calendar
+      CalDAV (all user-initiated/user-configured servers only)
+      and store local-catalog-only; no telemetry/analytics/
+      crash-upload path found.)
 
 ## Publish
-- [ ] Offline publish-path dry run green on the release commit:
+- [x] Offline publish-path dry run green on the release commit:
       `python3 tools/signing/release-dry-run.py` (add
       `--with-setup` when the installer asset ships) — stub
       binaries through all three package-zip scripts, exact
       draft-notes asset names in `dist/`, SHA256SUMS
       generate/verify round trip, tampered asset refused.
+      (2026-12-31, main `768d041a6`: green both modes — 3
+      assets + SHA256SUMS, `--with-setup` 4 assets, tamper
+      refused, checkout untouched. Stub binaries only; rerun
+      on the actual release commit at publish time.)
 - [ ] Tag the release commit (`vX.Y.Z`) with clean git history.
 - [ ] Attach binaries/installers + checksums (SHA-256) to the release.
 - [ ] Push to GitHub (public repo: crabbyfiles/crabbyfiles).

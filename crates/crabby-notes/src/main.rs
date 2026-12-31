@@ -2508,10 +2508,9 @@ impl App {
             _ => {
                 if let Some(n) = rest.strip_prefix("notebook:") {
                     View::Notebook(n.parse().ok()?)
-                } else if let Some(tag) = rest.strip_prefix("tag:") {
-                    View::Tag(tag.to_string())
                 } else {
-                    return None;
+                    let tag = rest.strip_prefix("tag:")?;
+                    View::Tag(tag.to_string())
                 }
             }
         })
@@ -5330,7 +5329,7 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
                                 .map(|rep| format!(" · {}", rep.label()))
                                 .unwrap_or_default()
                         ),
-                        &note.display_title().to_string(),
+                        note.display_title(),
                         None,
                         pal,
                     );
@@ -5837,7 +5836,7 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
                     false,
                 );
             }
-            y += ((page_targets.len() + 1) / 2) as f32 * 40.0 + 8.0;
+            y += page_targets.len().div_ceil(2) as f32 * 40.0 + 8.0;
             if move_pages > 1 {
                 let bw = (inner_w - 8.0) / 3.0;
                 panel_button(
