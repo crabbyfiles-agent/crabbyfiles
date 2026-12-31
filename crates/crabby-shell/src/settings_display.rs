@@ -26,6 +26,35 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+/// Canonical enum-name lookup input: raw length is bounded
+/// *before* trim/lowercase, so a multi-megabyte padded spelling
+/// is refused without scanning or allocating for it. Surrounding
+/// whitespace within the bound is tolerated (persisted values
+/// are already trimmed by the config parser); internal padding
+/// never matches a canonical name.
+fn bounded_name(name: &str) -> Option<String> {
+    if name.len() > 64 {
+        return None;
+    }
+    Some(name.trim().to_ascii_lowercase())
+}
+
+/// Two independent FNV-1a 64-bit hashes of `bytes`, hex-encoded.
+/// Used only to preserve distinction when a bounded rendering
+/// must shorten a caller-supplied value: distinct long values
+/// keep distinct bounded forms instead of colliding on a shared
+/// truncated prefix. Not a security hash.
+fn distinction_hash(bytes: impl Iterator<Item = u8>) -> String {
+    let mut a: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut b: u64 = 0x8422_2325_cbf2_9ce4;
+    for byte in bytes {
+        a = (a ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        b = (b ^ u64::from(byte).rotate_left(3)).wrapping_mul(0x0000_0100_0000_01b3);
+        b ^= a >> 29;
+    }
+    format!("{a:016x}{b:016x}")
+}
+
 // ---------------------------------------------------------------------------
 // Basic value types
 // ---------------------------------------------------------------------------
@@ -47,8 +76,14 @@ impl Resolution {
     /// "1920x1080" as found in `/sys/class/drm/*/modes`.
     pub fn parse(text: &str) -> Option<Resolution> {
         // Canonical "1920x1080" only, and in the valid range:
-        // signed/leading-zero/padded/uppercase-separator or
-        // absurd dimensions are not a mode.
+        // signed/leading-zero/internal-padding/uppercase-
+        // separator or absurd dimensions are not a mode. Raw
+        // length is bounded before trim (surrounding whitespace
+        // within the bound is tolerated), so padded floods are
+        // refused without a scan.
+        if text.len() > 32 {
+            return None;
+        }
         let text = text.trim();
         let (w, h) = text.split_once('x')?;
         let canonical = |v: &str| {
@@ -117,6 +152,45 @@ impl RefreshRate {
     pub fn is_valid(self) -> bool {
         (10_000..=1_000_000).contains(&self.millihz)
     }
+    /// Parse a canonical Hz spelling ("60", "59.94", "59.940")
+    /// exactly into millihertz. Signed, scientific, internally
+    /// padded, over-precise, or out-of-range spellings are
+    /// refused rather than rounded/clamped into a plausible
+    /// rate. Raw length is bounded before trim (surrounding
+    /// whitespace within the bound is tolerated), so a padded
+    /// flood is refused without a scan.
+    pub fn parse_hz(text: &str) -> Option<RefreshRate> {
+        if text.len() > 32 {
+            return None;
+        }
+        let text = text.trim();
+        if text.is_empty() || text.len() > 10 {
+            return None;
+        }
+        let (whole, frac) = match text.split_once('.') {
+            Some((w, f)) => (w, f),
+            None => (text, ""),
+        };
+        if whole.is_empty()
+            || !whole.bytes().all(|b| b.is_ascii_digit())
+            || (whole.len() > 1 && whole.starts_with('0'))
+            || frac.len() > 3
+            || !frac.bytes().all(|b| b.is_ascii_digit())
+            || (text.contains('.') && frac.is_empty())
+        {
+            return None;
+        }
+        let whole_millihz = whole.parse::<u32>().ok()?.checked_mul(1000)?;
+        let frac_millihz = if frac.is_empty() {
+            0
+        } else {
+            frac.parse::<u32>().ok()? * 10u32.pow(3 - frac.len() as u32)
+        };
+        let rate = RefreshRate {
+            millihz: whole_millihz.checked_add(frac_millihz)?,
+        };
+        rate.is_valid().then_some(rate)
+    }
     /// "59.94 Hz" / "60 Hz" (trailing zeros trimmed).
     pub fn label(self) -> String {
         let whole = self.millihz / 1000;
@@ -153,6 +227,27 @@ impl DisplayMode {
             preferred: false,
             interlaced: false,
         }
+    }
+    pub fn is_valid(self) -> bool {
+        self.resolution.is_valid() && self.refresh.is_valid()
+    }
+    /// Parse "1920x1080@59.94" (the spelling mode lists and
+    /// wlr-randr use). Both halves must be canonical and valid;
+    /// a missing refresh is refused, never defaulted to 60 Hz.
+    pub fn parse(text: &str) -> Option<DisplayMode> {
+        // Raw bound before trim, as in the half parsers.
+        if text.len() > 64 {
+            return None;
+        }
+        let text = text.trim();
+        if text.len() > 32 {
+            return None;
+        }
+        let (resolution, refresh) = text.split_once('@')?;
+        Some(DisplayMode::new(
+            Resolution::parse(resolution)?,
+            RefreshRate::parse_hz(refresh)?,
+        ))
     }
     pub fn label(&self) -> String {
         match self.resolution.friendly_name() {
@@ -226,6 +321,62 @@ impl Scale {
     }
     pub fn is_preset(self) -> bool {
         Scale::PRESETS.contains(&self.percent)
+    }
+    /// Parse a canonical percent ("125", optionally "125%").
+    /// Out-of-range values are refused, not clamped: a persisted
+    /// 0 or 1000 is corruption, not a scale choice.
+    pub fn parse_percent(text: &str) -> Option<Scale> {
+        // Raw bound before trim, as in the other parsers.
+        if text.len() > 16 {
+            return None;
+        }
+        let text = text.trim().strip_suffix('%').unwrap_or(text.trim());
+        if text.is_empty()
+            || text.len() > 3
+            || !text.bytes().all(|b| b.is_ascii_digit())
+            || (text.len() > 1 && text.starts_with('0'))
+        {
+            return None;
+        }
+        let percent = text.parse::<u16>().ok()?;
+        (Scale::MIN_PERCENT..=Scale::MAX_PERCENT)
+            .contains(&percent)
+            .then_some(Scale { percent })
+    }
+    /// Validated transition to `percent`: refused when out of
+    /// range, or fractional while fractional scaling is off
+    /// (the same rule `validate` enforces, checked before the
+    /// change is offered rather than after it is stored).
+    pub fn transition_to(percent: u16, fractional_scaling: bool) -> Option<Scale> {
+        if !(Scale::MIN_PERCENT..=Scale::MAX_PERCENT).contains(&percent)
+            || (!fractional_scaling && percent % 100 != 0)
+        {
+            return None;
+        }
+        Some(Scale { percent })
+    }
+    /// Next/previous UI slider step from the current value;
+    /// saturates at the ends instead of wrapping.
+    pub fn step_up(self) -> Scale {
+        let current = self.effective_percent();
+        Scale::new(
+            Scale::STEPS
+                .iter()
+                .copied()
+                .find(|step| *step > current)
+                .unwrap_or(Scale::MAX_PERCENT),
+        )
+    }
+    pub fn step_down(self) -> Scale {
+        let current = self.effective_percent();
+        Scale::new(
+            Scale::STEPS
+                .iter()
+                .rev()
+                .copied()
+                .find(|step| *step < current)
+                .unwrap_or(Scale::MIN_PERCENT),
+        )
     }
     /// Physical pixels -> logical pixels, rounded half away
     /// from zero in exact integer arithmetic. This is the one
@@ -349,7 +500,7 @@ impl Orientation {
         Orientation::ALL
             .iter()
             .copied()
-            .find(|o| o.name() == name.trim().to_ascii_lowercase())
+            .find(|o| bounded_name(name).as_deref() == Some(o.name()))
     }
     pub fn swaps_axes(self) -> bool {
         matches!(self, Orientation::Portrait | Orientation::PortraitFlipped)
@@ -415,7 +566,7 @@ impl ColorSpace {
         ]
         .iter()
         .copied()
-        .find(|c| c.name() == name.trim().to_ascii_lowercase())
+        .find(|c| bounded_name(name).as_deref() == Some(c.name()))
     }
 }
 
@@ -466,10 +617,10 @@ impl HdrMode {
         }
     }
     pub fn from_name(name: &str) -> Option<HdrMode> {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "off" => Some(HdrMode::Off),
-            "auto" => Some(HdrMode::Auto),
-            "always" => Some(HdrMode::AlwaysOn),
+        match bounded_name(name).as_deref() {
+            Some("off") => Some(HdrMode::Off),
+            Some("auto") => Some(HdrMode::Auto),
+            Some("always") => Some(HdrMode::AlwaysOn),
             _ => None,
         }
     }
@@ -495,6 +646,44 @@ impl Default for HdrSettings {
             peak_nits: 600,
             sdr_brightness_pct: 40,
         }
+    }
+}
+
+impl HdrSettings {
+    pub const MIN_PEAK_NITS: u32 = 100;
+    pub const MAX_PEAK_NITS: u32 = 10_000;
+    pub fn is_valid(self) -> bool {
+        (Self::MIN_PEAK_NITS..=Self::MAX_PEAK_NITS).contains(&self.peak_nits)
+            && self.sdr_brightness_pct <= 100
+            && (self.mode == HdrMode::Off || self.panel_supports_hdr)
+    }
+    /// Validated transition: enabling HDR on a panel that does
+    /// not advertise it, or an out-of-range peak/SDR value, is
+    /// refused whole (no partial update, no silent clamp). The
+    /// panel-support fact itself is never changed here; it comes
+    /// from enumeration, not from a settings toggle.
+    pub fn transition(
+        self,
+        mode: HdrMode,
+        peak_nits: u32,
+        sdr_brightness_pct: u8,
+    ) -> Option<HdrSettings> {
+        let next = HdrSettings {
+            mode,
+            panel_supports_hdr: self.panel_supports_hdr,
+            peak_nits,
+            sdr_brightness_pct,
+        };
+        next.is_valid().then_some(next)
+    }
+    /// SDR white level implied by the tone-mapping settings, in
+    /// nits; `None` while HDR is off (SDR brightness is then the
+    /// ordinary backlight, not this ratio).
+    pub fn sdr_white_nits(self) -> Option<u32> {
+        if self.mode == HdrMode::Off || !self.is_valid() {
+            return None;
+        }
+        Some(self.peak_nits * u32::from(self.sdr_brightness_pct) / 100)
     }
 }
 
@@ -531,8 +720,41 @@ impl NightLight {
         (f64::from(Self::MAX_K) - t) / f64::from(Self::MAX_K - Self::MIN_K)
     }
     pub fn from_strength(strength: f64) -> u16 {
+        // Legacy slider helper: a non-finite strength is neutral,
+        // never a wrapped/clamped extreme.
+        if !strength.is_finite() {
+            return Self::MAX_K;
+        }
         let s = strength.clamp(0.0, 1.0);
         (f64::from(Self::MAX_K) - s * f64::from(Self::MAX_K - Self::MIN_K)).round() as u16
+    }
+    /// Checked strength conversion for persisted/agent input:
+    /// non-finite or out-of-range strengths are refused.
+    pub fn from_strength_checked(strength: f64) -> Option<u16> {
+        if !strength.is_finite() || !(0.0..=1.0).contains(&strength) {
+            return None;
+        }
+        Some(Self::from_strength(strength))
+    }
+    pub fn is_valid(self) -> bool {
+        (Self::MIN_K..=Self::MAX_K).contains(&self.temperature_k)
+            && match self.schedule {
+                NightLightSchedule::Custom { start, end } => start <= 1439 && end <= 1439,
+                _ => true,
+            }
+    }
+    /// Validated transition, refused whole on any invalid part.
+    pub fn transition(
+        enabled: bool,
+        temperature_k: u16,
+        schedule: NightLightSchedule,
+    ) -> Option<NightLight> {
+        let next = NightLight {
+            enabled,
+            temperature_k,
+            schedule,
+        };
+        next.is_valid().then_some(next)
     }
     /// Is night light active at `minute`, given sunset/sunrise
     /// minutes when the schedule needs them? Pure and testable.
@@ -542,11 +764,23 @@ impl NightLight {
         sunset: Option<MinuteOfDay>,
         sunrise: Option<MinuteOfDay>,
     ) -> bool {
-        if !self.enabled {
+        if !self.enabled || minute > 1439 || !self.is_valid() {
             return false;
         }
-        let in_window = |start: MinuteOfDay, end: MinuteOfDay| {
-            if start <= end {
+        // Equal bounds are pinned per schedule kind, not as a
+        // blanket rule: a *custom* 21:00 -> 21:00 schedule is a
+        // disclosed full-day window (always active; this was a
+        // deliberate behaviour change from never-active), while
+        // sunset == sunrise is a degenerate/forged enumeration
+        // (polar day/night has no sunset/sunrise pair to claim)
+        // and makes no claim at any minute.
+        let in_window = |start: MinuteOfDay, end: MinuteOfDay, equal_is_full_day: bool| {
+            if start > 1439 || end > 1439 {
+                // Forged sunset/sunrise minutes: no claim.
+                false
+            } else if start == end {
+                equal_is_full_day
+            } else if start < end {
                 minute >= start && minute < end
             } else {
                 // Window wraps past midnight, e.g. 21:00 -> 07:00.
@@ -555,9 +789,9 @@ impl NightLight {
         };
         match self.schedule {
             NightLightSchedule::Manual => true,
-            NightLightSchedule::Custom { start, end } => in_window(start, end),
+            NightLightSchedule::Custom { start, end } => in_window(start, end, true),
             NightLightSchedule::SunsetToSunrise => match (sunset, sunrise) {
-                (Some(s), Some(r)) => in_window(s, r),
+                (Some(s), Some(r)) => in_window(s, r, false),
                 // Without location data we cannot claim it is night.
                 _ => false,
             },
@@ -592,10 +826,10 @@ impl VrrMode {
         }
     }
     pub fn from_name(name: &str) -> Option<VrrMode> {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "off" => Some(VrrMode::Off),
-            "fullscreen" => Some(VrrMode::FullscreenOnly),
-            "always" => Some(VrrMode::Always),
+        match bounded_name(name).as_deref() {
+            Some("off") => Some(VrrMode::Off),
+            Some("fullscreen") => Some(VrrMode::FullscreenOnly),
+            Some("always") => Some(VrrMode::Always),
             _ => None,
         }
     }
@@ -615,9 +849,9 @@ impl RgbRange {
         }
     }
     pub fn from_name(name: &str) -> Option<RgbRange> {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "full" => Some(RgbRange::Full),
-            "limited" => Some(RgbRange::Limited),
+        match bounded_name(name).as_deref() {
+            Some("full") => Some(RgbRange::Full),
+            Some("limited") => Some(RgbRange::Limited),
             _ => None,
         }
     }
@@ -665,29 +899,84 @@ impl Default for AdvancedSettings {
 pub struct MonitorId(pub String);
 
 impl MonitorId {
+    /// Longest canonical id (config-key component). The config
+    /// parser refuses longer outright.
+    pub const MAX_CHARS: usize = 64;
+
+    /// Sanitise a backend id into canonical form. Ids whose
+    /// cleaned form fits keep it exactly. A longer cleaned form
+    /// is *not* truncated into a collision with every other id
+    /// sharing its prefix: it keeps a readable prefix plus a
+    /// hash of the whole cleaned form, so distinct long ids
+    /// stay distinct identities at canonical length. The scan
+    /// is linear in the caller's own input; allocation is
+    /// bounded by `MAX_CHARS`.
     pub fn new(raw: &str) -> MonitorId {
-        let cleaned: String = raw
-            .trim()
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    c
-                } else {
-                    '-'
-                }
-            })
-            .collect();
-        MonitorId(if cleaned.is_empty() {
-            "display".to_string()
-        } else {
-            cleaned
-        })
+        let cleaned = |c: char| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        };
+        let mut prefix = String::new();
+        let mut total = 0usize;
+        for c in raw.trim().chars() {
+            total += 1;
+            if prefix.len() < 31 {
+                prefix.push(cleaned(c));
+            }
+        }
+        if total == 0 {
+            return MonitorId("display".to_string());
+        }
+        if total <= Self::MAX_CHARS {
+            // Re-collect the short form exactly (prefix above
+            // holds only its first 31 chars).
+            return MonitorId(raw.trim().chars().map(cleaned).collect());
+        }
+        let hash = distinction_hash(raw.trim().chars().map(cleaned).flat_map(|c| {
+            let mut buf = [0u8; 4];
+            c.encode_utf8(&mut buf).as_bytes().to_vec()
+        }));
+        MonitorId(format!("{prefix}-{hash}"))
+    }
+
+    /// Strict constructor: refuse (rather than sanitise/hash)
+    /// anything that is not already a canonical id.
+    pub fn try_new(raw: &str) -> Option<MonitorId> {
+        let id = MonitorId(raw.to_string());
+        id.is_canonical().then_some(id)
+    }
+
+    /// Canonical form: 1..=64 ASCII alphanumerics, `-`, `_`.
+    /// A directly constructed `MonitorId(pub String)` may not
+    /// be canonical; serialisers must check this before
+    /// emitting it as a config key component.
+    pub fn is_canonical(&self) -> bool {
+        // Length first: a forged huge id is refused without a
+        // scan (canonical ids are ASCII, so bytes == chars).
+        !self.0.is_empty()
+            && self.0.len() <= Self::MAX_CHARS
+            && self
+                .0
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     }
 }
 
 impl fmt::Display for MonitorId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
+        // A forged non-canonical id must not inject newlines or
+        // unbounded text into logs/UI: render canonical ids
+        // exactly, anything else bounded with controls escaped
+        // by Debug quoting.
+        if self.is_canonical() {
+            write!(f, "{}", self.0)
+        } else {
+            let bounded: String = self.0.chars().take(64).collect();
+            write!(f, "{bounded:?}")
+        }
     }
 }
 
@@ -706,7 +995,11 @@ pub enum ConnectorKind {
 impl ConnectorKind {
     /// Classify from a DRM connector name like "HDMI-A-1" / "eDP-1".
     pub fn from_connector_name(name: &str) -> ConnectorKind {
-        let upper = name.to_ascii_uppercase();
+        let upper: String = name
+            .chars()
+            .take(64)
+            .collect::<String>()
+            .to_ascii_uppercase();
         if upper.starts_with("EDP") || upper.starts_with("LVDS") || upper.starts_with("DSI") {
             ConnectorKind::Internal
         } else if upper.starts_with("HDMI") {
@@ -755,28 +1048,89 @@ pub struct MonitorInfo {
 }
 
 impl MonitorInfo {
+    /// One enumeration policy for every mode query and for
+    /// validation: an enumeration over `MAX_MODES_PER_MONITOR`
+    /// is refused whole (no query answers from its prefix, so
+    /// select/supports/preferred/best/validate can never
+    /// disagree about a tail mode), and every scan is bounded
+    /// by that cap. Real panels list tens of modes.
+    fn enumerated_modes(&self) -> Option<&[DisplayMode]> {
+        (self.modes.len() <= MAX_MODES_PER_MONITOR).then_some(&self.modes)
+    }
     pub fn preferred_mode(&self) -> Option<DisplayMode> {
-        self.modes
+        let modes = self.enumerated_modes()?;
+        modes
             .iter()
-            .find(|m| m.preferred)
+            .find(|m| m.preferred && m.is_valid())
             .copied()
-            .or_else(|| self.modes.first().copied())
+            .or_else(|| modes.iter().find(|m| m.is_valid()).copied())
     }
     /// Highest refresh available at a resolution, if any.
     pub fn best_refresh_at(&self, resolution: Resolution) -> Option<RefreshRate> {
-        self.modes
+        if !resolution.is_valid() {
+            return None;
+        }
+        self.enumerated_modes()?
             .iter()
-            .filter(|m| m.resolution == resolution)
+            .filter(|m| m.is_valid() && m.resolution == resolution)
             .map(|m| m.refresh)
             .max()
     }
+    /// Validated mode selection: an exact refresh when asked,
+    /// otherwise the best refresh the panel enumerated at that
+    /// resolution. Unsupported resolutions/refreshes are
+    /// refused (`None`), never substituted with a near mode.
+    /// Over-cap enumerations are refused whole (see
+    /// `enumerated_modes`). Ties break deterministically:
+    /// higher refresh, then progressive over interlaced (the
+    /// stated de-prioritisation), then preferred, then first
+    /// enumerated — never last-wins.
+    pub fn select_mode(
+        &self,
+        resolution: Resolution,
+        refresh: Option<RefreshRate>,
+    ) -> Option<DisplayMode> {
+        if !resolution.is_valid() || refresh.is_some_and(|r| !r.is_valid()) {
+            return None;
+        }
+        let mut best: Option<DisplayMode> = None;
+        for mode in self.enumerated_modes()?.iter().copied().filter(|m| {
+            m.is_valid() && m.resolution == resolution && refresh.is_none_or(|r| m.refresh == r)
+        }) {
+            let better = match best {
+                None => true,
+                Some(current) => {
+                    (mode.refresh.millihz, !mode.interlaced, mode.preferred)
+                        > (
+                            current.refresh.millihz,
+                            !current.interlaced,
+                            current.preferred,
+                        )
+                }
+            };
+            if better {
+                best = Some(mode);
+            }
+        }
+        best
+    }
     pub fn supports_mode(&self, mode: DisplayMode) -> bool {
+        if !mode.is_valid() {
+            return false;
+        }
         // An empty mode list means "backend did not enumerate", not
         // "nothing is supported"; validation treats it as unknown.
-        self.modes.is_empty()
-            || self.modes.iter().any(|m| {
-                m.resolution == mode.resolution && m.refresh.millihz == mode.refresh.millihz
-            })
+        // An over-cap enumeration supports nothing here: it is
+        // refused whole, agreeing with select/validate.
+        match self.enumerated_modes() {
+            None => false,
+            Some([]) => true,
+            Some(modes) => modes.iter().any(|m| {
+                m.is_valid()
+                    && m.resolution == mode.resolution
+                    && m.refresh.millihz == mode.refresh.millihz
+            }),
+        }
     }
     pub fn label(&self) -> String {
         match &self.display_name {
@@ -878,10 +1232,10 @@ impl ArrangementMode {
         }
     }
     pub fn from_name(name: &str) -> Option<ArrangementMode> {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "extend" => Some(ArrangementMode::Extend),
-            "mirror" => Some(ArrangementMode::Mirror),
-            "primary-only" => Some(ArrangementMode::PrimaryOnly),
+        match bounded_name(name).as_deref() {
+            Some("extend") => Some(ArrangementMode::Extend),
+            Some("mirror") => Some(ArrangementMode::Mirror),
+            Some("primary-only") => Some(ArrangementMode::PrimaryOnly),
             _ => None,
         }
     }
@@ -918,10 +1272,24 @@ impl DisplaySettings {
     pub fn from_detected(infos: &[MonitorInfo]) -> DisplaySettings {
         let mut settings = DisplaySettings::default();
         let mut next_x: i32 = 0;
-        for info in infos.iter().filter(|i| i.connected) {
-            let mut mode = info.preferred_mode().unwrap_or_else(|| {
-                DisplayMode::new(Resolution::new(1920, 1080), RefreshRate::from_hz(60))
-            });
+        // Same enumeration cap as validation: a hostile
+        // enumeration tail is not scanned for defaults.
+        for info in infos
+            .iter()
+            .take(MAX_ENUMERATED_MONITORS)
+            .filter(|i| i.connected)
+        {
+            if settings.monitors.len() >= MAX_MONITORS
+                || settings.monitors.iter().any(|m| m.id == info.id)
+            {
+                continue;
+            }
+            let mut mode = info
+                .preferred_mode()
+                .filter(|m| m.is_valid())
+                .unwrap_or_else(|| {
+                    DisplayMode::new(Resolution::new(1920, 1080), RefreshRate::from_hz(60))
+                });
             // `preferred` is a hardware fact, not a user choice; do
             // not persist it inside settings.
             mode.preferred = false;
@@ -977,6 +1345,28 @@ pub const MAX_DESKTOP_COORD: i32 = 65_536;
 /// Most monitors one persisted config may declare. Bounds the
 /// O(n^2) overlap validation against a hostile file.
 pub const MAX_MONITORS: usize = 32;
+/// Most enumerated modes selection/validation will accept for
+/// one monitor. Real panels list tens; beyond this the
+/// enumeration is hostile or corrupt and is refused whole by
+/// every mode query and by validation (never prefix-scanned,
+/// so no query can disagree about a tail mode).
+pub const MAX_MODES_PER_MONITOR: usize = 512;
+/// Most enumerated monitors validation/defaults will accept.
+/// Beyond this the enumeration is refused whole (validation)
+/// or its tail is not scanned (defaults), rather than a
+/// monitor at position cap+1 being falsely unknown while a
+/// disabled tail monitor escapes mode checks.
+pub const MAX_ENUMERATED_MONITORS: usize = MAX_MONITORS * 4;
+/// Longest ICC profile path/name accepted (chars). Longer is
+/// refused by the parser and not serialised, never truncated
+/// into a different profile.
+pub const MAX_ICC_PROFILE_CHARS: usize = 1024;
+/// Largest persisted display config accepted (bytes/lines/line
+/// length). A real config is a few KiB; floods are refused
+/// before per-line work.
+pub const MAX_CONFIG_BYTES: usize = 256 * 1024;
+pub const MAX_CONFIG_LINES: usize = 8192;
+pub const MAX_CONFIG_LINE_BYTES: usize = 4096;
 
 // ---------------------------------------------------------------------------
 // Mixed-DPI window placement
@@ -1203,6 +1593,12 @@ pub fn rescale_physical_rect(rect: WindowRect, from: Scale, to: Scale) -> Window
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum DisplayError {
     NoMonitors,
+    TooManyMonitors(usize),
+    /// Enumeration over `MAX_ENUMERATED_MONITORS`: refused
+    /// whole rather than prefix-scanned.
+    TooManyEnumeratedMonitors(usize),
+    /// One monitor's enumeration over `MAX_MODES_PER_MONITOR`.
+    TooManyEnumeratedModes(MonitorId, usize),
     DuplicateMonitor(MonitorId),
     UnknownMonitor(MonitorId),
     /// Enabled monitor enumerated but not connected (proof28).
@@ -1243,6 +1639,13 @@ impl fmt::Display for DisplayError {
         use DisplayError::*;
         match self {
             NoMonitors => write!(f, "no displays configured"),
+            TooManyMonitors(n) => write!(f, "too many displays configured ({n})"),
+            TooManyEnumeratedMonitors(n) => {
+                write!(f, "too many displays enumerated ({n})")
+            }
+            TooManyEnumeratedModes(id, n) => {
+                write!(f, "too many modes enumerated for {id} ({n})")
+            }
             DuplicateMonitor(id) => write!(f, "duplicate display {id}"),
             UnknownMonitor(id) => write!(f, "unknown display {id}"),
             DisconnectedMonitor(id) => write!(f, "display {id} is not connected"),
@@ -1316,6 +1719,9 @@ impl DisplaySettings {
         if self.monitors.is_empty() {
             return Err(DisplayError::NoMonitors);
         }
+        if self.monitors.len() > MAX_MONITORS {
+            return Err(DisplayError::TooManyMonitors(self.monitors.len()));
+        }
         // Seen-set: monitors is a pub Vec, so a forged
         // duplicate-heavy list made the Vec scan quadratic.
         // First duplicate still errors, in order.
@@ -1337,6 +1743,21 @@ impl DisplaySettings {
                 }
             }
             _ => return Err(DisplayError::MultiplePrimaries),
+        }
+        // Enumeration policy, agreeing with every mode query:
+        // over-cap enumerations are refused whole before any
+        // per-monitor lookup, and duplicate enumerated ids are
+        // ambiguous identity, not first-wins. The map makes
+        // lookup one bounded pass, not a scan per monitor.
+        if infos.len() > MAX_ENUMERATED_MONITORS {
+            return Err(DisplayError::TooManyEnumeratedMonitors(infos.len()));
+        }
+        let mut enumerated: std::collections::HashMap<&MonitorId, &MonitorInfo> =
+            std::collections::HashMap::new();
+        for info in infos {
+            if enumerated.insert(&info.id, info).is_some() {
+                return Err(DisplayError::DuplicateMonitor(info.id.clone()));
+            }
         }
         if self.sleep_after_minutes > 24 * 60 {
             return Err(DisplayError::InvalidSleepTimeout(self.sleep_after_minutes));
@@ -1380,8 +1801,19 @@ impl DisplaySettings {
             // ready. Disabled stored monitors may be absent
             // (docked/undocked profiles), and empty `infos`
             // means enumeration unknown, not failure.
+            // A matched monitor whose enumeration is over the
+            // mode cap is refused by name, enabled or disabled:
+            // no fail-open tail, no prefix answer.
+            if let Some(info) = enumerated.get(&m.id) {
+                if info.modes.len() > MAX_MODES_PER_MONITOR {
+                    return Err(DisplayError::TooManyEnumeratedModes(
+                        m.id.clone(),
+                        info.modes.len(),
+                    ));
+                }
+            }
             if m.enabled && !infos.is_empty() {
-                match infos.iter().find(|i| i.id == m.id) {
+                match enumerated.get(&m.id) {
                     None => return Err(DisplayError::UnknownMonitor(m.id.clone())),
                     Some(info) if !info.connected => {
                         return Err(DisplayError::DisconnectedMonitor(m.id.clone()));
@@ -1392,7 +1824,7 @@ impl DisplaySettings {
                         }
                     }
                 }
-            } else if let Some(info) = infos.iter().find(|i| i.id == m.id) {
+            } else if let Some(info) = enumerated.get(&m.id) {
                 if info.connected && !info.supports_mode(m.mode) {
                     return Err(DisplayError::UnsupportedMode(m.id.clone(), m.mode));
                 }
@@ -1460,6 +1892,20 @@ impl DisplaySettings {
                     return Err(DisplayError::InvalidGamma(m.id.clone()));
                 }
             }
+            if let Some(icc) = &m.color.icc_profile {
+                // Same bound the parser/serialiser enforce: an
+                // overlong/control/padded profile is refused,
+                // never truncated into a different profile.
+                // Byte length first so a forged huge value is
+                // refused without a scan (4 bytes/char max).
+                if icc.len() > MAX_ICC_PROFILE_CHARS * 4
+                    || icc.chars().count() > MAX_ICC_PROFILE_CHARS
+                    || icc.chars().any(|c| c.is_control())
+                    || icc.trim() != icc.as_str()
+                {
+                    return Err(DisplayError::MissingIccProfile(m.id.clone()));
+                }
+            }
             if m.color.space == ColorSpace::CustomIcc
                 && m.color
                     .icc_profile
@@ -1507,7 +1953,7 @@ impl DisplaySettings {
     /// out SDR content"). Never blocks applying settings.
     pub fn warnings(&self) -> Vec<String> {
         let mut out = Vec::new();
-        for m in &self.monitors {
+        for m in self.monitors.iter().take(MAX_MONITORS) {
             if m.hdr.mode == HdrMode::AlwaysOn {
                 out.push(format!(
                     "{}: HDR always-on can make SDR content look washed out",
@@ -1566,6 +2012,16 @@ impl DisplaySettings {
             }
         }
         for m in &self.monitors {
+            // Every serialised field is bounded/escaped by
+            // refusal: a forged non-canonical id (newline, dot,
+            // overlong) is not emitted as a config key at all,
+            // so it cannot inject keys or merge identities.
+            // The refusal is disclosed as a comment; no raw
+            // caller value is echoed.
+            if !m.id.is_canonical() {
+                out.push_str("# refused monitor with non-canonical id (not serialised)\n");
+                continue;
+            }
             let p = format!("monitor.{}", m.id.0);
             out.push_str(&format!("{p}.enabled={}\n", bool_str(m.enabled)));
             out.push_str(&format!("{p}.primary={}\n", bool_str(m.primary)));
@@ -1580,7 +2036,23 @@ impl DisplaySettings {
             }
             out.push_str(&format!("{p}.color_space={}\n", m.color.space.name()));
             if let Some(icc) = &m.color.icc_profile {
-                out.push_str(&format!("{p}.icc_profile={icc}\n"));
+                // Refuse, never truncate/replace: a control/
+                // newline would inject config keys, truncation
+                // would load a different profile, and outer
+                // padding would not round-trip. Disclosed as a
+                // comment with no raw value echoed.
+                let refused = icc.is_empty()
+                    || icc.len() > MAX_ICC_PROFILE_CHARS * 4
+                    || icc.chars().count() > MAX_ICC_PROFILE_CHARS
+                    || icc.chars().any(|c| c.is_control())
+                    || icc.trim() != icc.as_str();
+                if refused {
+                    out.push_str(&format!(
+                        "# {p}.icc_profile refused: empty, control, padded, or overlong (not serialised)\n"
+                    ));
+                } else {
+                    out.push_str(&format!("{p}.icc_profile={icc}\n"));
+                }
             }
             if let Some(k) = m.color.temperature_k {
                 out.push_str(&format!("{p}.color_temperature_k={k}\n"));
@@ -1671,6 +2143,12 @@ impl DisplaySettings {
             "overscan_percent",
             "prevent_sleep",
         ];
+        if text.len() > MAX_CONFIG_BYTES {
+            return Err(DisplayError::ParseError {
+                line: 1,
+                message: "display config too large".to_string(),
+            });
+        }
         let mut settings = DisplaySettings::default();
         // Monitors in first-seen order.
         let mut order: Vec<String> = Vec::new();
@@ -1687,6 +2165,9 @@ impl DisplaySettings {
 
         for (idx, raw) in text.lines().enumerate() {
             let line = idx + 1;
+            if line > MAX_CONFIG_LINES || raw.len() > MAX_CONFIG_LINE_BYTES {
+                return Err(err(line, "display config line flood"));
+            }
             // Tolerate a UTF-8 BOM (Windows editors) on line 1.
             let trimmed = raw.trim().trim_start_matches('\u{feff}').trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -1787,7 +2268,7 @@ impl DisplaySettings {
                         // sanitise-and-merge, and subsumes it:
                         // accepted ids are already canonical.
                         // (Also covers proof28's empty id.)
-                        if id.is_empty() || id.len() > 64 || MonitorId::new(id).0 != id {
+                        if !MonitorId(id.to_string()).is_canonical() {
                             return Err(err(line, "non-canonical monitor id"));
                         }
                         let id = id.to_string();
@@ -1856,7 +2337,7 @@ impl DisplaySettings {
                                 if value.is_empty() || value.chars().any(|c| c.is_control()) {
                                     return Err(err(line, "empty or control icc_profile"));
                                 }
-                                if value.chars().count() > 1024 {
+                                if value.chars().count() > MAX_ICC_PROFILE_CHARS {
                                     return Err(err(line, "icc profile path too long"));
                                 }
                                 m.color.icc_profile = Some(value.to_string())
@@ -2465,15 +2946,31 @@ pub struct AuditEntry {
 
 impl AuditEntry {
     pub fn to_log_line(&self) -> String {
+        // Every caller-supplied field is quoted and bounded:
+        // spaces/`=`/quotes/controls inside a field cannot
+        // forge apparent log fields or extra lines, and a
+        // huge field cannot make a huge log line. A shortened
+        // field carries a hash of its whole value, so distinct
+        // long values stay distinguishable in the log.
+        fn quoted(field: &str, max_chars: usize) -> String {
+            let mut chars = field.chars();
+            let head: String = chars.by_ref().take(max_chars).collect();
+            if chars.next().is_none() {
+                format!("{head:?}")
+            } else {
+                let hash = distinction_hash(field.bytes());
+                format!("{:?}", format!("{head}…#{hash}"))
+            }
+        }
         format!(
-            "{} actor={} permission={:?} outcome={:?} action={:?}{}",
+            "{} actor={} permission={:?} outcome={:?} action={}{}",
             self.timestamp_unix,
-            self.actor,
+            quoted(&self.actor, 128),
             self.permission,
             self.outcome,
-            self.action,
+            quoted(&self.action, 256),
             match &self.detail {
-                Some(d) => format!(" detail={d:?}"),
+                Some(d) => format!(" detail={}", quoted(d, 512)),
                 None => String::new(),
             }
         )
@@ -3992,7 +4489,7 @@ mod tests {
         .unwrap();
         assert_eq!(entry.outcome, AuditOutcome::ModelOnly);
         assert!(entry.action.contains("125%"));
-        assert!(entry.to_log_line().contains("actor=agent"));
+        assert!(entry.to_log_line().contains("actor=\"agent\""));
         assert_eq!(settings.monitors[1].scale.percent, 125);
 
         // Invalid change (unsupported resolution) rolls back fully.
@@ -4738,5 +5235,334 @@ mod proof28_tests {
             None,
             "empty persistent screen id accepted"
         );
+    }
+}
+
+#[cfg(test)]
+mod settings_display_transition_tests {
+    use super::*;
+
+    #[test]
+    fn settings_display_transitions_bounded_hostile() {
+        // Modes: canonical exact parse, no invented refresh.
+        let mode = DisplayMode::parse("1920x1080@59.94").unwrap();
+        assert_eq!(mode.refresh.millihz, 59_940);
+        assert!(mode.is_valid());
+        for bad in [
+            "1920x1080",
+            "1920x1080@60.0000",
+            "1920x1080@060",
+            "1920x1080@-60",
+            "1920x1080@1e2",
+            "0x1080@60",
+            "1920x1080@9",
+            "1920x1080@1001",
+        ] {
+            assert_eq!(DisplayMode::parse(bad), None, "{bad}");
+        }
+        assert_eq!(RefreshRate::parse_hz("144").unwrap().millihz, 144_000);
+        assert_eq!(RefreshRate::parse_hz("59.940").unwrap().millihz, 59_940);
+
+        // Mode selection refuses unsupported, picks best refresh.
+        let info = MonitorInfo {
+            id: MonitorId::new("DP-1"),
+            connector: ConnectorKind::DisplayPort,
+            connected: true,
+            display_name: None,
+            manufacturer: None,
+            modes: vec![
+                DisplayMode::parse("1920x1080@60").unwrap(),
+                DisplayMode::parse("1920x1080@144").unwrap(),
+                DisplayMode::parse("2560x1440@60").unwrap(),
+            ],
+            diagonal_inches: None,
+        };
+        assert_eq!(
+            info.select_mode(Resolution::new(1920, 1080), None)
+                .unwrap()
+                .refresh
+                .millihz,
+            144_000
+        );
+        assert!(info
+            .select_mode(Resolution::new(1920, 1080), Some(RefreshRate::from_hz(75)))
+            .is_none());
+        assert!(info.select_mode(Resolution::new(800, 600), None).is_none());
+
+        // Scaling: refuse, never clamp; fractional gate; steps saturate.
+        assert_eq!(Scale::parse_percent("125%").unwrap().percent, 125);
+        for bad in ["0", "49", "301", "0125", "12.5", "-100", ""] {
+            assert_eq!(Scale::parse_percent(bad), None, "{bad}");
+        }
+        assert!(Scale::transition_to(125, false).is_none());
+        assert_eq!(Scale::transition_to(125, true).unwrap().percent, 125);
+        assert_eq!(Scale::new(100).step_up().percent, 125);
+        assert_eq!(Scale::new(110).step_down().percent, 100);
+        assert_eq!(Scale::new(300).step_up().percent, 300);
+        assert_eq!(Scale::new(50).step_down().percent, 50);
+
+        // HDR: unsupported panel and out-of-range refused whole.
+        let hdr = HdrSettings::default();
+        assert!(hdr.transition(HdrMode::Auto, 600, 40).is_none());
+        let hdr = HdrSettings {
+            panel_supports_hdr: true,
+            ..hdr
+        };
+        let on = hdr.transition(HdrMode::Auto, 1000, 40).unwrap();
+        assert_eq!(on.sdr_white_nits(), Some(400));
+        assert!(hdr.transition(HdrMode::Auto, 99, 40).is_none());
+        assert!(hdr.transition(HdrMode::Auto, 1000, 101).is_none());
+        assert_eq!(hdr.sdr_white_nits(), None);
+
+        // Night light: checked strength, invalid minutes, full-day pin.
+        assert_eq!(NightLight::from_strength_checked(0.5), Some(3750));
+        assert_eq!(NightLight::from_strength_checked(f64::NAN), None);
+        assert_eq!(NightLight::from_strength_checked(1.5), None);
+        assert_eq!(NightLight::from_strength(f64::INFINITY), NightLight::MAX_K);
+        let all_day = NightLight::transition(
+            true,
+            3000,
+            NightLightSchedule::Custom {
+                start: 21 * 60,
+                end: 21 * 60,
+            },
+        )
+        .unwrap();
+        assert!(all_day.is_active_at(12 * 60, None, None));
+        assert!(!all_day.is_active_at(1440, None, None));
+        assert!(NightLight::transition(true, 999, NightLightSchedule::Manual).is_none());
+        assert!(NightLight::transition(
+            true,
+            3000,
+            NightLightSchedule::Custom {
+                start: 0,
+                end: 1440
+            }
+        )
+        .is_none());
+
+        // Hostile bounds: config flood, id flood, log/config injection.
+        let flood = "x=1\n".repeat(MAX_CONFIG_LINES + 1);
+        assert!(DisplaySettings::from_config_str(&flood).is_err());
+        assert!(DisplaySettings::from_config_str(&"x".repeat(MAX_CONFIG_BYTES + 1)).is_err());
+        assert_eq!(MonitorId::new(&"A".repeat(10_000)).0.len(), 64);
+        let mut settings = DisplaySettings::default();
+        let mut mon = MonitorSettings::new(MonitorId::new("DP-1"), mode);
+        mon.primary = true;
+        mon.color.icc_profile = Some("a.icc\nmonitor.DP-1.primary=false".to_string());
+        settings.monitors.push(mon);
+        let text = settings.to_config_string();
+        assert!(!text.contains("a.icc\nmonitor"));
+        let entry = AuditEntry {
+            timestamp_unix: 1,
+            actor: "evil\nforged=1".to_string(),
+            action: "x".to_string(),
+            permission: AgentPermission::ReadDisplay,
+            outcome: AuditOutcome::ModelOnly,
+            detail: None,
+        };
+        assert_eq!(entry.to_log_line().lines().count(), 1);
+
+        // Too many monitors refused before overlap work.
+        let mut many = DisplaySettings::default();
+        for i in 0..=MAX_MONITORS {
+            let mut m = MonitorSettings::new(MonitorId::new(&format!("DP-{i}")), mode);
+            m.primary = i == 0;
+            many.monitors.push(m);
+        }
+        assert!(matches!(
+            many.validate(&[]),
+            Err(DisplayError::TooManyMonitors(_))
+        ));
+    }
+
+    #[test]
+    fn settings_display_bound_escape_scan_tie_schedules() {
+        let mode = DisplayMode::parse("1920x1080@60").unwrap();
+        let info_with = |id: MonitorId, modes: Vec<DisplayMode>| MonitorInfo {
+            id,
+            connector: ConnectorKind::DisplayPort,
+            connected: true,
+            display_name: None,
+            manufacturer: None,
+            modes,
+            diagonal_inches: None,
+        };
+        let one_monitor = |id: MonitorId, enabled: bool| {
+            let mut settings = DisplaySettings::default();
+            let mut mon = MonitorSettings::new(id, mode);
+            mon.primary = true;
+            mon.enabled = enabled;
+            settings.monitors.push(mon);
+            settings
+        };
+
+        // Identity: long ids differing only past the canonical
+        // bound stay distinct; strict construction refuses.
+        let long_a = MonitorId::new(&format!("{}A", "D".repeat(100)));
+        let long_b = MonitorId::new(&format!("{}B", "D".repeat(100)));
+        assert_ne!(long_a, long_b);
+        assert!(long_a.is_canonical() && long_a.0.len() <= MonitorId::MAX_CHARS);
+        assert_eq!(MonitorId::try_new("DP-1"), Some(MonitorId::new("DP-1")));
+        assert_eq!(MonitorId::try_new(&"D".repeat(65)), None);
+        assert_eq!(MonitorId::try_new("DP.1"), None);
+        assert_eq!(MonitorId::try_new(""), None);
+
+        // Serialisation refuses forged id / overlong icc whole:
+        // no injected keys, no truncated profile, disclosed.
+        let mut settings = one_monitor(
+            MonitorId("DP-1\nmonitor.EVIL.primary=true".to_string()),
+            true,
+        );
+        let text = settings.to_config_string();
+        assert!(!text.contains("EVIL"), "{text}");
+        assert!(text.contains("refused monitor with non-canonical id"));
+        settings = one_monitor(MonitorId::new("DP-1"), true);
+        settings.monitors[0].color.icc_profile =
+            Some(format!("{}.icc", "a".repeat(MAX_ICC_PROFILE_CHARS)));
+        let text = settings.to_config_string();
+        assert!(text.contains("icc_profile refused"), "{text}");
+        assert!(!text.contains(&"a".repeat(64)));
+        assert!(settings.validate(&[]).is_err());
+        settings.monitors[0].color.icc_profile = Some("ok.icc".to_string());
+        assert!(settings
+            .to_config_string()
+            .contains("monitor.DP-1.icc_profile=ok.icc"));
+        assert!(settings.validate(&[]).is_ok());
+
+        // Enumeration caps agree at cap-1/cap/cap+1 for modes:
+        // over-cap refused whole by every query and validate,
+        // enabled or disabled; at-cap tail mode is supported.
+        for count in [
+            MAX_MODES_PER_MONITOR - 1,
+            MAX_MODES_PER_MONITOR,
+            MAX_MODES_PER_MONITOR + 1,
+        ] {
+            let mut modes = vec![DisplayMode::parse("1280x720@60").unwrap(); count - 1];
+            modes.push(mode);
+            let info = info_with(MonitorId::new("DP-1"), modes);
+            let over = count > MAX_MODES_PER_MONITOR;
+            assert_eq!(info.supports_mode(mode), !over, "count {count}");
+            assert_eq!(
+                info.select_mode(Resolution::new(1920, 1080), None)
+                    .is_some(),
+                !over,
+                "count {count}"
+            );
+            assert_eq!(info.preferred_mode().is_some(), !over, "count {count}");
+            assert_eq!(
+                info.best_refresh_at(Resolution::new(1920, 1080)).is_some(),
+                !over,
+                "count {count}"
+            );
+            for enabled in [true, false] {
+                let mut settings = one_monitor(MonitorId::new("DP-1"), enabled);
+                if !enabled {
+                    // Keep a primary enabled monitor beside it.
+                    let mut primary = MonitorSettings::new(MonitorId::new("DP-2"), mode);
+                    primary.primary = true;
+                    settings.monitors[0].primary = false;
+                    settings.monitors.push(primary);
+                }
+                let infos = vec![info.clone(), info_with(MonitorId::new("DP-2"), vec![mode])];
+                let result = settings.validate(&infos);
+                if over {
+                    assert!(
+                        matches!(result, Err(DisplayError::TooManyEnumeratedModes(_, _))),
+                        "count {count} enabled {enabled}: {result:?}"
+                    );
+                } else {
+                    assert!(
+                        result.is_ok(),
+                        "count {count} enabled {enabled}: {result:?}"
+                    );
+                }
+            }
+        }
+
+        // Enumeration cap for monitors: at-cap tail monitor is
+        // known; cap+1 enumeration refused whole by name.
+        for count in [MAX_ENUMERATED_MONITORS, MAX_ENUMERATED_MONITORS + 1] {
+            let mut infos: Vec<MonitorInfo> = (0..count - 1)
+                .map(|i| info_with(MonitorId::new(&format!("DP-{i}")), vec![mode]))
+                .collect();
+            infos.push(info_with(MonitorId::new("TAIL-1"), vec![mode]));
+            let settings = one_monitor(MonitorId::new("TAIL-1"), true);
+            let result = settings.validate(&infos);
+            if count > MAX_ENUMERATED_MONITORS {
+                assert!(
+                    matches!(result, Err(DisplayError::TooManyEnumeratedMonitors(_))),
+                    "{result:?}"
+                );
+            } else {
+                assert!(result.is_ok(), "{result:?}");
+            }
+        }
+        // Duplicate enumerated identity is ambiguous, not first-wins.
+        let dup = vec![
+            info_with(MonitorId::new("DP-1"), vec![mode]),
+            info_with(MonitorId::new("DP-1"), vec![mode]),
+        ];
+        assert!(matches!(
+            one_monitor(MonitorId::new("DP-1"), true).validate(&dup),
+            Err(DisplayError::DuplicateMonitor(_))
+        ));
+
+        // Tie: progressive preferred beats later interlaced at
+        // the same resolution/refresh; first wins exact ties.
+        let mut interlaced = mode;
+        interlaced.interlaced = true;
+        let mut preferred = mode;
+        preferred.preferred = true;
+        let info = info_with(MonitorId::new("DP-1"), vec![preferred, interlaced]);
+        assert_eq!(
+            info.select_mode(Resolution::new(1920, 1080), None),
+            Some(preferred)
+        );
+        let info = info_with(MonitorId::new("DP-1"), vec![interlaced, mode]);
+        assert_eq!(
+            info.select_mode(Resolution::new(1920, 1080), None),
+            Some(mode)
+        );
+
+        // Audit: every caller field quoted/bounded, no forged
+        // fields, distinct long values stay distinct.
+        let entry = AuditEntry {
+            timestamp_unix: 1,
+            actor: "x permission=ReadDisplay outcome=AppliedByBackend".to_string(),
+            action: "a".repeat(100_000),
+            permission: AgentPermission::ReadDisplay,
+            outcome: AuditOutcome::ModelOnly,
+            detail: Some("d".repeat(100_000)),
+        };
+        let line = entry.to_log_line();
+        assert_eq!(line.lines().count(), 1);
+        assert!(line.len() < 4096, "{}", line.len());
+        assert!(line.contains("actor=\"x permission=ReadDisplay"));
+        let other = AuditEntry {
+            action: format!("{}b", "a".repeat(100_000)),
+            ..entry.clone()
+        };
+        assert_ne!(line, other.to_log_line());
+
+        // Schedules pinned per kind: custom equal is full-day,
+        // sunset == sunrise makes no claim.
+        let sunset =
+            NightLight::transition(true, 3000, NightLightSchedule::SunsetToSunrise).unwrap();
+        assert!(!sunset.is_active_at(12 * 60, Some(19 * 60), Some(19 * 60)));
+        assert!(sunset.is_active_at(20 * 60, Some(19 * 60), Some(6 * 60)));
+        assert!(!sunset.is_active_at(12 * 60, Some(1440), Some(6 * 60)));
+
+        // Parse bounds before trim: padded flood refused,
+        // surrounding whitespace within bound tolerated,
+        // internal padding refused.
+        assert_eq!(RefreshRate::parse_hz(&" ".repeat(100_000)), None);
+        assert_eq!(DisplayMode::parse(&" ".repeat(100_000)), None);
+        assert_eq!(Scale::parse_percent(&" ".repeat(100_000)), None);
+        assert_eq!(Resolution::parse(&" ".repeat(100_000)), None);
+        assert_eq!(RefreshRate::parse_hz(" 60 ").unwrap().millihz, 60_000);
+        assert_eq!(RefreshRate::parse_hz("6 0"), None);
+        assert_eq!(HdrMode::from_name(&" ".repeat(100_000)), None);
+        assert_eq!(HdrMode::from_name(" auto "), Some(HdrMode::Auto));
     }
 }
