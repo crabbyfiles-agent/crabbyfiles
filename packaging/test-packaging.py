@@ -53,6 +53,11 @@ where:
   tools/check-doc-links.py passes, and fails on a fixture
   with a broken local Markdown link (offline checks only --
   live site deploy/outreach stay manual);
+- tools/test_check_doc_links.py regressions pass (15 offline
+  unittest cases for the doc-links checker) and
+  packaging/guest-agent/test-guest-agent-proof46.py passes
+  29/29 hostile/false-ready guest-agent checks (fixture
+  evidence only -- live guest/VM proof still owed);
 - android/check-android.py passes, and fails on a fixture whose
   Protocol.kt frame kind drifts from crates/core/src/nearby.rs
   (static lockstep only -- Gradle/device build still owed);
@@ -272,6 +277,16 @@ def test_checker(rows, tmp):
     proc = doclinks_on_fixture()
     check(proc.returncode == 1 and "MISSING.md" in proc.stdout,
           "doc-links check fails on broken local Markdown link")
+    proc = run([sys.executable, "tools/test_check_doc_links.py"])
+    check(proc.returncode == 0 and "Ran 15 tests" in proc.stderr
+          and proc.stderr.rstrip().endswith("OK"),
+          "doc-links regression suite passes (15 tests)")
+    proc = run([sys.executable,
+                "packaging/guest-agent/test-guest-agent-proof46.py"])
+    check(proc.returncode == 0
+          and "29/29 checks passed" in proc.stdout,
+          "guest-agent proof46 hostile suite passes (29/29, "
+          "fixture evidence only)")
     for script in ("packaging/aur/check-aur.py",
                    "packaging/check-suite-catalog.py"):
         for bad in (["--root", ".", "--root", "."],
