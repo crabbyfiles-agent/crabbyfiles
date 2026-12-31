@@ -355,6 +355,18 @@ and does not imply that every planned asset shipped.
       idle target); `--version` cold proxy 7-9 ms. Window
       settle + 100k scroll fps still owed on a real display,
       so this box stays unchecked.)
+      (2026-12-31 re-measure, code main `bb79ee5f8` =
+      `a15495b58` code-identical, Xvfb CPU presentation,
+      100k fixture, 60 wheel + 60 Down synthetic X11 events
+      x3, details in `docs/PERFORMANCE.md`: binary 11.8 MiB;
+      idle RSS small 28,640 kB pass ≤30 MiB; window 11-142 ms
+      pass ≤300 ms, settle 414 ms small / 813-1,955 ms at
+      100k under load with 200 ms poll granularity, not
+      proven headless; 100k RSS 54.7-56.7 MB (was 79.6 MiB);
+      idle CPU ~0; scroll exactly 120 frames/120 events,
+      draw_avg 1.07-3.61 ms, present_avg 8.1-16.5 ms is
+      Xvfb pacing. Real-display settle/scroll fps still
+      owed, so this box stays unchecked.)
 
 ## Linux
 - [x] `cargo build --release` on a clean checkout.
