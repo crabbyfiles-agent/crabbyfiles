@@ -888,8 +888,20 @@ mod tests {
             },
         ];
         let probes = [
-            "", "/", "/abs", "a/b.txt", "a/c.txt", "1-notes", "1-notes/deep/c.txt",
-            "1-notes-old/c.txt", "x//y", "x//y/z", "x/y/z", "dir", "dir/f", "dir-old/f",
+            "",
+            "/",
+            "/abs",
+            "a/b.txt",
+            "a/c.txt",
+            "1-notes",
+            "1-notes/deep/c.txt",
+            "1-notes-old/c.txt",
+            "x//y",
+            "x//y/z",
+            "x/y/z",
+            "dir",
+            "dir/f",
+            "dir-old/f",
         ];
         for sel in &selections {
             let compiled = sel.compile();

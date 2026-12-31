@@ -507,8 +507,7 @@ pub fn plan_fill(
             // The type is authoritative even if the caller
             // forgot the flag: a type=hidden field is the
             // classic exfiltration trap either way.
-            let hidden = field.hidden
-                || field.input_type.trim().eq_ignore_ascii_case("hidden");
+            let hidden = field.hidden || field.input_type.trim().eq_ignore_ascii_case("hidden");
             let decision = if hidden {
                 FillDecision::RefusedHidden
             } else if kind.is_sensitive() {

@@ -7050,11 +7050,7 @@ mod depth2_section_a_tests {
         assert!(events[0].message.ends_with("[truncated]"));
         // Unicode-space padding after the provider colon is
         // still trimmed, not retained as the message.
-        let e = parse_syslog_line(
-            "Dec 15 21:33:33 myhost unit:\u{a0}hello",
-            "file:/x",
-            2,
-        );
+        let e = parse_syslog_line("Dec 15 21:33:33 myhost unit:\u{a0}hello", "file:/x", 2);
         assert_eq!(e.message, "hello");
     }
 

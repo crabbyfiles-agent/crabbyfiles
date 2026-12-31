@@ -2611,7 +2611,10 @@ mod tests {
         // dots/spaces Windows would strip after saving.
         let dotted = format!("{}. . . .{}", "a".repeat(196), "b".repeat(30));
         let clean = sanitize_filename(&dotted);
-        assert!(clean.len() <= 200 && !clean.ends_with(['.', ' ']), "{clean}");
+        assert!(
+            clean.len() <= 200 && !clean.ends_with(['.', ' ']),
+            "{clean}"
+        );
     }
 
     #[test]

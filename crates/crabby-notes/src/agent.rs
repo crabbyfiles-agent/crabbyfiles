@@ -293,13 +293,12 @@ impl AgentApi {
         // `store.notebook()` per candidate was
         // candidates x notebooks, paid even for plain
         // term searches.
-        let notebook_names = if parsed.field_filters.is_empty()
-            && parsed.excluded_field_filters.is_empty()
-        {
-            std::collections::HashMap::new()
-        } else {
-            self.store.notebook_name_index()
-        };
+        let notebook_names =
+            if parsed.field_filters.is_empty() && parsed.excluded_field_filters.is_empty() {
+                std::collections::HashMap::new()
+            } else {
+                self.store.notebook_name_index()
+            };
         let hits: Vec<SearchHit> = self
             .store
             .list(&View::All)

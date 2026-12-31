@@ -578,8 +578,7 @@ fn upsert_component(
         // Membership sets: a hostile master can carry
         // thousands of EXDATEs and sibling overrides;
         // per-event linear scans were quadratic in both.
-        let exdates: std::collections::HashSet<DateTime> =
-            stored.exdates.iter().copied().collect();
+        let exdates: std::collections::HashSet<DateTime> = stored.exdates.iter().copied().collect();
         let doomed: Vec<String> = store
             .events
             .iter()
@@ -592,8 +591,7 @@ fn upsert_component(
                             &stored.timezone,
                         )
                         .unwrap_or(rid);
-                        exdates.contains(&wall)
-                            && !sibling_rids.contains(&(uid.clone(), rid))
+                        exdates.contains(&wall) && !sibling_rids.contains(&(uid.clone(), rid))
                     })
             })
             .map(|e| e.id.clone())
