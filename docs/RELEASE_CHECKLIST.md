@@ -82,7 +82,9 @@ and does not imply that every planned asset shipped.
 - [ ] Budgets re-measured: binary size, idle RSS, cold start, 100k-folder scroll.
       (2026-12-31 partial, main `5cc9669b1`, Xvfb: binary 11.8 MiB,
       idle RSS 53.5 MiB small folder / 79.6 MiB at 100k — over the
-      ≤30 MiB target, see `docs/ARCHITECTURE.md`; `--version` cold
+      ≤30 MiB target, see `docs/ARCHITECTURE.md`; font-mmap
+      follow-up same day: idle RSS 53,768 kB -> ~35,600 kB
+      (~34.7 MiB, still over target); `--version` cold
       proxy 7-9 ms. Window settle + 100k scroll fps still owed on a
       real display, so this box stays unchecked.)
 
