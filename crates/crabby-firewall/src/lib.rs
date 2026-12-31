@@ -7916,10 +7916,10 @@ impl BoundedOutput {
         !self.timed_out && !self.truncated && self.status.success()
     }
     pub fn stdout_text(&self) -> String {
-        String::from_utf8_lossy(&self.stdout).into_owned()
+        foundation::lossy::lossy_string(&self.stdout)
     }
     pub fn stderr_text(&self) -> String {
-        String::from_utf8_lossy(&self.stderr).into_owned()
+        foundation::lossy::lossy_string(&self.stderr)
     }
 }
 
