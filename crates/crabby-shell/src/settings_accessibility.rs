@@ -11,10 +11,10 @@
 //! OS, the filesystem, or the clock — callers pass `now_unix` in.
 //!
 //! Honesty rule, mirroring `settings.rs`: a field existing here does
-//! not claim a backend applies it yet. Integration (wiring into
-//! `lib.rs`, persistence keys, rendering rows) is deliberately left to
-//! the integrator; this file compiles and tests standalone with
-//! `rustc --test settings_accessibility.rs`.
+//! not claim a backend applies it yet. Rows carry a [`Capability`]
+//! saying whether a value is host-applied, shell-applied, or stored
+//! only, and transitions report the backend still owed instead of
+//! claiming the system changed.
 //!
 //! Security invariants for agent access (an AI/agent acting through
 //! accessibility APIs on the user's behalf):
@@ -190,12 +190,41 @@ impl std::error::Error for ValidationError {}
 /// (feedback loops, double inversion, ...). Warnings never block save.
 pub type ValidationWarning = ValidationError;
 
+/// Hostile-input caps. Config text, grant lists, and echoed strings
+/// are attacker-controlled on import paths, so every collection and
+/// every error report is bounded before it is built.
+pub const MAX_CONFIG_BYTES: usize = 64 * 1024;
+pub const MAX_CONFIG_LINES: usize = 1024;
+pub const MAX_CONFIG_LINE_BYTES: usize = 1024;
+pub const MAX_VALIDATION_ERRORS: usize = 64;
+/// One grant per agent action at most; duplicates are invalid anyway.
+pub const MAX_GRANTS: usize = AgentAction::ALL.len();
+pub const MAX_VOICE_ID_CHARS: usize = 64;
+pub const MAX_WAKE_PHRASE_CHARS: usize = 64;
+pub const MAX_LANGUAGE_TAG_BYTES: usize = 35;
+pub const MAX_AUDIT_DETAIL_CHARS: usize = 160;
+
+/// Bound a hostile string before echoing it in an error, summary, or
+/// audit detail: at most 32 chars verbatim, plus its true length so
+/// distinct inputs stay distinguishable without unbounded output.
+pub fn bounded_echo(text: &str) -> String {
+    let total = text.chars().count();
+    if total <= 32 {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(32).collect();
+    format!("{head}...({total} chars)")
+}
+
 fn err(
     errors: &mut Vec<ValidationError>,
     field: &'static str,
     code: &'static str,
     message: String,
 ) {
+    if errors.len() >= MAX_VALIDATION_ERRORS {
+        return;
+    }
     errors.push(ValidationError {
         field,
         code,
@@ -224,6 +253,9 @@ fn check_range(
 /// `-` separated alphanumeric subtags of 2-8 chars (`en`, `en-US`,
 /// `zh-Hant-TW`). Full registry validation is out of scope for std.
 fn is_language_tag(tag: &str) -> bool {
+    if tag.len() > MAX_LANGUAGE_TAG_BYTES {
+        return false;
+    }
     let mut parts = tag.split('-');
     let Some(primary) = parts.next() else {
         return false;
@@ -240,7 +272,10 @@ fn check_language(errors: &mut Vec<ValidationError>, field: &'static str, tag: &
             errors,
             field,
             "invalid_language",
-            format!("{tag:?} is not a language tag like \"en\" or \"en-US\""),
+            format!(
+                "{:?} is not a language tag like \"en\" or \"en-US\"",
+                bounded_echo(tag)
+            ),
         );
     }
 }
@@ -1284,7 +1319,9 @@ impl AccessibilitySettings {
                 "narrator is enabled but no voice is selected".into(),
             );
         }
-        if n.voice_id.len() > 64 || n.voice_id.chars().any(|c| c.is_control()) {
+        if n.voice_id.chars().count() > MAX_VOICE_ID_CHARS
+            || n.voice_id.chars().any(|c| c.is_control())
+        {
             err(
                 errors,
                 "accessibility.vision.narrator.voice_id",
@@ -1491,7 +1528,9 @@ impl AccessibilitySettings {
                 );
             }
         }
-        if voice.wake_phrase.len() > 64 || voice.wake_phrase.chars().any(|c| c.is_control()) {
+        if voice.wake_phrase.chars().count() > MAX_WAKE_PHRASE_CHARS
+            || voice.wake_phrase.chars().any(|c| c.is_control())
+        {
             err(
                 errors,
                 "accessibility.mobility.voice_control.wake_phrase",
@@ -1570,6 +1609,14 @@ impl AccessibilitySettings {
             );
         }
 
+        if agent.grants.len() > MAX_GRANTS {
+            err(
+                errors,
+                "accessibility.agent.grants",
+                "too_many_grants",
+                format!("at most {MAX_GRANTS} grants (one per agent action)"),
+            );
+        }
         let mut seen: Vec<AgentAction> = Vec::new();
         for grant in &agent.grants {
             if seen.contains(&grant.action) {
@@ -1773,8 +1820,1974 @@ impl AccessibilitySettings {
                 None => grants.push(grant),
             }
         }
+        grants.truncate(MAX_GRANTS);
         agent.grants = grants;
         self
+    }
+}
+
+// ---------------------------------------------------------------------
+// Validated numeric values
+// ---------------------------------------------------------------------
+//
+// Raw numeric fields stay for compatibility with existing consumers,
+// but every write path (GUI stepper, config import, agent verb) goes
+// through these types: construction refuses out-of-range or off-step
+// values instead of clamping them into a different setting than the
+// one requested, and text parsing refuses floats, exponents, signs
+// where unsigned, non-ASCII digits, and overflowing literals.
+
+macro_rules! validated_number {
+    ($name:ident, $min:expr, $max:expr, $step:expr, $signed:expr) => {
+        #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, PartialOrd, Ord)]
+        pub struct $name(i64);
+        impl $name {
+            pub const MIN: i64 = $min;
+            pub const MAX: i64 = $max;
+            pub const STEP: i64 = $step;
+            pub fn try_new(value: i64) -> Option<Self> {
+                // On the step grid (multiples of STEP), or exactly
+                // an endpoint: some ranges start off-grid (mouse
+                // keys speed 10..=5000 in 50s, session timeout
+                // 1..=480 in 5s) and their endpoints stay valid.
+                if (Self::MIN..=Self::MAX).contains(&value)
+                    && (value % Self::STEP == 0 || value == Self::MIN || value == Self::MAX)
+                {
+                    Some(Self(value))
+                } else {
+                    None
+                }
+            }
+            pub fn is_valid_value(value: i64) -> bool {
+                Self::try_new(value).is_some()
+            }
+            /// Strict decimal parse: optional surrounding whitespace,
+            /// ASCII digits only (a leading `-` only for signed
+            /// types), at most 10 digits, no `+`, `.`, or exponent.
+            pub fn parse(text: &str) -> Option<Self> {
+                let t = text.trim();
+                if t.is_empty() || t.len() > 11 {
+                    return None;
+                }
+                let digits = if $signed {
+                    t.strip_prefix('-').unwrap_or(t)
+                } else {
+                    t
+                };
+                if digits.is_empty()
+                    || digits.len() > 10
+                    || !digits.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return None;
+                }
+                Self::try_new(t.parse::<i64>().ok()?)
+            }
+            pub fn get(self) -> i64 {
+                self.0
+            }
+            pub fn step_up(self) -> Self {
+                let next = (self.0.div_euclid(Self::STEP) + 1) * Self::STEP;
+                Self(next.min(Self::MAX))
+            }
+            pub fn step_down(self) -> Self {
+                let next = (self.0 - 1).div_euclid(Self::STEP) * Self::STEP;
+                Self(next.max(Self::MIN))
+            }
+            /// Fraction of the range, for stepper bars.
+            pub fn frac(self) -> f32 {
+                (self.0 - Self::MIN) as f32 / (Self::MAX - Self::MIN) as f32
+            }
+        }
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}", self.0)
+            }
+        }
+    };
+}
+
+validated_number!(TextScalePct, 80, 225, 5, false);
+validated_number!(TextSpacingPct, 100, 200, 5, false);
+validated_number!(CursorSizePx, 16, 128, 4, false);
+validated_number!(FocusIndicatorPx, 1, 8, 1, false);
+validated_number!(MagnifierZoomPct, 100, 1600, 25, false);
+validated_number!(LensPct, 10, 90, 5, false);
+validated_number!(NarratorRateWpm, 80, 450, 10, false);
+validated_number!(NarratorPitchPct, 50, 200, 5, false);
+validated_number!(VolumePct, 0, 100, 5, false);
+validated_number!(ColorFilterIntensityPct, 0, 100, 5, false);
+validated_number!(CaptionFontScalePct, 75, 300, 25, false);
+validated_number!(CaptionOpacityPct, 0, 100, 5, false);
+validated_number!(AudioBalancePct, -100, 100, 5, true);
+validated_number!(FilterDelayMs, 0, 2000, 50, false);
+validated_number!(RepeatRatePerSec, 0, 30, 1, false);
+validated_number!(MouseKeysSpeedPxPerSec, 10, 5000, 50, false);
+validated_number!(MouseKeysAccelMs, 0, 5000, 100, false);
+validated_number!(DwellTimeMs, 200, 5000, 100, false);
+validated_number!(DwellTolerancePx, 0, 64, 1, false);
+validated_number!(SessionTimeoutMin, 1, 480, 5, false);
+validated_number!(AuditRetentionDays, 1, 365, 5, false);
+
+// ---------------------------------------------------------------------
+// Transitions: the only write path
+// ---------------------------------------------------------------------
+
+/// Who is asking for a change. Agent actors can never change agent
+/// permissions, whatever the stored grants say.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Actor {
+    User,
+    Agent,
+    System,
+}
+
+/// One validated change to the whole model. Applying a transition
+/// mutates a candidate, validates the whole candidate, and commits
+/// only if valid: a refused transition never leaves a half-applied
+/// setting behind, and a no-op enable (magnifier at 100%, narrator
+/// at volume 0) is refused by validation rather than stored.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Transition {
+    SetTextScale(TextScalePct),
+    SetTextSpacing(TextSpacingPct),
+    SetCursorSize(CursorSizePx),
+    SetFocusIndicator(FocusIndicatorPx),
+    SetBoldText(bool),
+    SetReduceMotion(bool),
+    SetReduceTransparency(bool),
+    SetContrastMode(ContrastMode),
+    SetCustomColors {
+        foreground: Rgb,
+        background: Rgb,
+        link: Rgb,
+    },
+    SetMagnifierEnabled(bool),
+    SetMagnifierZoom(MagnifierZoomPct),
+    SetMagnifierMode(MagnifierMode),
+    SetMagnifierLens {
+        width: LensPct,
+        height: LensPct,
+    },
+    SetMagnifierFollow {
+        keyboard_focus: bool,
+        text_caret: bool,
+        mouse: bool,
+    },
+    SetMagnifierSmoothEdges(bool),
+    SetNarratorEnabled(bool),
+    SetNarratorVoice(String),
+    SetNarratorRate(NarratorRateWpm),
+    SetNarratorPitch(NarratorPitchPct),
+    SetNarratorVolume(VolumePct),
+    SetNarratorVerbosity(NarratorVerbosity),
+    SetNarratorStartAtSignIn(bool),
+    SetColorFilterEnabled(bool),
+    SetColorFilterKind(ColorFilterKind),
+    SetColorFilterIntensity(ColorFilterIntensityPct),
+    SetCaptionsEnabled(bool),
+    /// Enabling live captions also enables captions (documented
+    /// coupling; validation requires the pair).
+    SetLiveCaptions(bool),
+    SetCaptionLanguage(String),
+    SetCaptionFontScale(CaptionFontScalePct),
+    SetCaptionColors {
+        foreground: Rgb,
+        background: Rgb,
+    },
+    SetCaptionOpacity(CaptionOpacityPct),
+    SetCaptionPosition(CaptionPosition),
+    /// Enabling mono zeroes the balance (documented coupling).
+    SetMonoAudio(bool),
+    SetAudioBalance(AudioBalancePct),
+    SetVisualAlerts(bool),
+    /// Enabling flash also enables visual alerts; confirmation
+    /// required (photosensitivity).
+    SetFlashForAlerts(bool),
+    SetStickyKeysEnabled(bool),
+    SetFilterKeysEnabled(bool),
+    SetSlowKeysDelay(FilterDelayMs),
+    SetBounceKeysDelay(FilterDelayMs),
+    SetRepeatDelay(FilterDelayMs),
+    SetRepeatRate(RepeatRatePerSec),
+    SetMouseKeysEnabled(bool),
+    SetMouseKeysSpeed(MouseKeysSpeedPxPerSec),
+    SetMouseKeysAccel(MouseKeysAccelMs),
+    SetVoiceControlEnabled(bool),
+    SetVoiceLanguage(String),
+    SetWakePhrase(String),
+    /// Confirmation required; confirmation of each destructive
+    /// command stays mandatory while this is on.
+    SetAllowDestructiveVoiceCommands(bool),
+    SetOnScreenKeyboard(bool),
+    SetDwellClickEnabled(bool),
+    SetDwellTime(DwellTimeMs),
+    SetDwellTolerance(DwellTolerancePx),
+    /// Confirmation required. Never available to agent actors.
+    SetAgentAccessEnabled(bool),
+    SetAgentDefaultPermission(Permission),
+    UpsertAgentGrant(AgentGrant),
+    RemoveAgentGrant(AgentAction),
+    SetAgentBackgroundActions(bool),
+    SetAgentSessionTimeout(SessionTimeoutMin),
+    SetAuditRetention(AuditRetentionDays),
+    /// Section presets; never touch agent access.
+    ApplyLowVisionPreset,
+    ApplyHearingPreset,
+    ApplyMobilityPreset,
+}
+
+impl Transition {
+    pub fn id(&self) -> &'static str {
+        match self {
+            Transition::SetTextScale(_) => "accessibility.vision.text_scale",
+            Transition::SetTextSpacing(_) => "accessibility.vision.text_spacing",
+            Transition::SetCursorSize(_) => "accessibility.vision.cursor_size",
+            Transition::SetFocusIndicator(_) => "accessibility.vision.focus_indicator",
+            Transition::SetBoldText(_) => "accessibility.vision.bold_text",
+            Transition::SetReduceMotion(_) => "accessibility.vision.reduce_motion",
+            Transition::SetReduceTransparency(_) => "accessibility.vision.reduce_transparency",
+            Transition::SetContrastMode(_) => "accessibility.vision.contrast_mode",
+            Transition::SetCustomColors { .. } => "accessibility.vision.custom_colors",
+            Transition::SetMagnifierEnabled(_) => "accessibility.vision.magnifier.enabled",
+            Transition::SetMagnifierZoom(_) => "accessibility.vision.magnifier.zoom",
+            Transition::SetMagnifierMode(_) => "accessibility.vision.magnifier.mode",
+            Transition::SetMagnifierLens { .. } => "accessibility.vision.magnifier.lens",
+            Transition::SetMagnifierFollow { .. } => "accessibility.vision.magnifier.follow",
+            Transition::SetMagnifierSmoothEdges(_) => "accessibility.vision.magnifier.smooth",
+            Transition::SetNarratorEnabled(_) => "accessibility.vision.narrator.enabled",
+            Transition::SetNarratorVoice(_) => "accessibility.vision.narrator.voice",
+            Transition::SetNarratorRate(_) => "accessibility.vision.narrator.rate",
+            Transition::SetNarratorPitch(_) => "accessibility.vision.narrator.pitch",
+            Transition::SetNarratorVolume(_) => "accessibility.vision.narrator.volume",
+            Transition::SetNarratorVerbosity(_) => "accessibility.vision.narrator.verbosity",
+            Transition::SetNarratorStartAtSignIn(_) => "accessibility.vision.narrator.sign_in",
+            Transition::SetColorFilterEnabled(_) => "accessibility.vision.color_filter.enabled",
+            Transition::SetColorFilterKind(_) => "accessibility.vision.color_filter.kind",
+            Transition::SetColorFilterIntensity(_) => "accessibility.vision.color_filter.intensity",
+            Transition::SetCaptionsEnabled(_) => "accessibility.hearing.captions.enabled",
+            Transition::SetLiveCaptions(_) => "accessibility.hearing.captions.live",
+            Transition::SetCaptionLanguage(_) => "accessibility.hearing.captions.language",
+            Transition::SetCaptionFontScale(_) => "accessibility.hearing.captions.font_scale",
+            Transition::SetCaptionColors { .. } => "accessibility.hearing.captions.colors",
+            Transition::SetCaptionOpacity(_) => "accessibility.hearing.captions.opacity",
+            Transition::SetCaptionPosition(_) => "accessibility.hearing.captions.position",
+            Transition::SetMonoAudio(_) => "accessibility.hearing.mono_audio",
+            Transition::SetAudioBalance(_) => "accessibility.hearing.audio_balance",
+            Transition::SetVisualAlerts(_) => "accessibility.hearing.visual_alerts",
+            Transition::SetFlashForAlerts(_) => "accessibility.hearing.flash_for_alerts",
+            Transition::SetStickyKeysEnabled(_) => "accessibility.mobility.sticky_keys",
+            Transition::SetFilterKeysEnabled(_) => "accessibility.mobility.filter_keys.enabled",
+            Transition::SetSlowKeysDelay(_) => "accessibility.mobility.filter_keys.slow_delay",
+            Transition::SetBounceKeysDelay(_) => "accessibility.mobility.filter_keys.bounce_delay",
+            Transition::SetRepeatDelay(_) => "accessibility.mobility.filter_keys.repeat_delay",
+            Transition::SetRepeatRate(_) => "accessibility.mobility.filter_keys.repeat_rate",
+            Transition::SetMouseKeysEnabled(_) => "accessibility.mobility.mouse_keys.enabled",
+            Transition::SetMouseKeysSpeed(_) => "accessibility.mobility.mouse_keys.speed",
+            Transition::SetMouseKeysAccel(_) => "accessibility.mobility.mouse_keys.acceleration",
+            Transition::SetVoiceControlEnabled(_) => "accessibility.mobility.voice.enabled",
+            Transition::SetVoiceLanguage(_) => "accessibility.mobility.voice.language",
+            Transition::SetWakePhrase(_) => "accessibility.mobility.voice.wake_phrase",
+            Transition::SetAllowDestructiveVoiceCommands(_) => {
+                "accessibility.mobility.voice.destructive"
+            }
+            Transition::SetOnScreenKeyboard(_) => "accessibility.mobility.on_screen_keyboard",
+            Transition::SetDwellClickEnabled(_) => "accessibility.mobility.dwell.enabled",
+            Transition::SetDwellTime(_) => "accessibility.mobility.dwell.time",
+            Transition::SetDwellTolerance(_) => "accessibility.mobility.dwell.tolerance",
+            Transition::SetAgentAccessEnabled(_) => "accessibility.agent.enabled",
+            Transition::SetAgentDefaultPermission(_) => "accessibility.agent.default_permission",
+            Transition::UpsertAgentGrant(_) => "accessibility.agent.grant.upsert",
+            Transition::RemoveAgentGrant(_) => "accessibility.agent.grant.remove",
+            Transition::SetAgentBackgroundActions(_) => "accessibility.agent.background",
+            Transition::SetAgentSessionTimeout(_) => "accessibility.agent.session_timeout",
+            Transition::SetAuditRetention(_) => "accessibility.agent.audit.retention",
+            Transition::ApplyLowVisionPreset => "accessibility.preset.low_vision",
+            Transition::ApplyHearingPreset => "accessibility.preset.hearing",
+            Transition::ApplyMobilityPreset => "accessibility.preset.mobility",
+        }
+    }
+
+    /// Sensitive writes need an explicit confirmation even from the
+    /// user: granting agent access, allowing destructive voice
+    /// commands, screen flashing, and pre-allowing an agent action.
+    pub fn requires_confirmation(&self) -> bool {
+        match self {
+            Transition::SetAgentAccessEnabled(true)
+            | Transition::SetAllowDestructiveVoiceCommands(true)
+            | Transition::SetFlashForAlerts(true) => true,
+            Transition::UpsertAgentGrant(g) => g.permission == Permission::Allow,
+            Transition::SetAgentDefaultPermission(Permission::Allow) => true,
+            _ => false,
+        }
+    }
+
+    /// Transitions that change agent permissions themselves.
+    pub fn is_agent_permission_change(&self) -> bool {
+        matches!(
+            self,
+            Transition::SetAgentAccessEnabled(_)
+                | Transition::SetAgentDefaultPermission(_)
+                | Transition::UpsertAgentGrant(_)
+                | Transition::RemoveAgentGrant(_)
+                | Transition::SetAgentBackgroundActions(_)
+                | Transition::SetAgentSessionTimeout(_)
+                | Transition::SetAuditRetention(_)
+        )
+    }
+
+    /// Backend that must still act before the system changes, if
+    /// any. `None` means the shell itself applies the stored value
+    /// where it renders; it never means a host change happened.
+    pub fn backend_needed(&self) -> Option<&'static str> {
+        match self {
+            Transition::SetTextScale(_)
+            | Transition::SetCursorSize(_)
+            | Transition::SetReduceMotion(_)
+            | Transition::SetReduceTransparency(_)
+            | Transition::SetContrastMode(_)
+            | Transition::SetMagnifierEnabled(_)
+            | Transition::SetMagnifierZoom(_)
+            | Transition::SetNarratorEnabled(_)
+            | Transition::SetStickyKeysEnabled(_)
+            | Transition::SetFilterKeysEnabled(_)
+            | Transition::SetMouseKeysEnabled(_)
+            | Transition::SetOnScreenKeyboard(_)
+            | Transition::SetVisualAlerts(_)
+            | Transition::SetFlashForAlerts(_) => {
+                Some("host accessibility settings (apply_accessibility_with)")
+            }
+            Transition::SetMonoAudio(_) | Transition::SetAudioBalance(_) => {
+                Some("sound settings audio routing")
+            }
+            _ => None,
+        }
+    }
+
+    /// Audit-safe summary: bounded, and wake-phrase content is
+    /// never included.
+    pub fn summary(&self) -> String {
+        let s = match self {
+            Transition::SetTextScale(v) => format!("text_scale={v}%"),
+            Transition::SetMagnifierZoom(v) => format!("magnifier_zoom={v}%"),
+            Transition::SetNarratorVoice(v) => format!("narrator_voice={:?}", bounded_echo(v)),
+            Transition::SetWakePhrase(v) => {
+                format!("wake_phrase set ({} chars)", v.chars().count())
+            }
+            Transition::SetCaptionLanguage(v) | Transition::SetVoiceLanguage(v) => {
+                format!("language={:?}", bounded_echo(v))
+            }
+            Transition::UpsertAgentGrant(g) => {
+                format!("grant {}={}", g.action.as_str(), g.permission.as_str())
+            }
+            Transition::RemoveAgentGrant(a) => format!("grant removed {}", a.as_str()),
+            other => other.id().to_string(),
+        };
+        s.chars().take(MAX_AUDIT_DETAIL_CHARS).collect()
+    }
+
+    fn apply_to(&self, s: &mut AccessibilitySettings) {
+        match self {
+            Transition::SetTextScale(v) => s.vision.text_scale_pct = v.get() as u16,
+            Transition::SetTextSpacing(v) => s.vision.text_spacing_pct = v.get() as u16,
+            Transition::SetCursorSize(v) => s.vision.cursor_size_px = v.get() as u16,
+            Transition::SetFocusIndicator(v) => s.vision.focus_indicator_px = v.get() as u8,
+            Transition::SetBoldText(on) => s.vision.bold_text = *on,
+            Transition::SetReduceMotion(on) => s.vision.reduce_motion = *on,
+            Transition::SetReduceTransparency(on) => s.vision.reduce_transparency = *on,
+            Transition::SetContrastMode(m) => s.vision.contrast_mode = *m,
+            Transition::SetCustomColors {
+                foreground,
+                background,
+                link,
+            } => {
+                s.vision.custom_foreground = *foreground;
+                s.vision.custom_background = *background;
+                s.vision.custom_link = *link;
+            }
+            Transition::SetMagnifierEnabled(on) => s.vision.magnifier.enabled = *on,
+            Transition::SetMagnifierZoom(v) => s.vision.magnifier.zoom_pct = v.get() as u16,
+            Transition::SetMagnifierMode(m) => s.vision.magnifier.mode = *m,
+            Transition::SetMagnifierLens { width, height } => {
+                s.vision.magnifier.lens_width_pct = width.get() as u8;
+                s.vision.magnifier.lens_height_pct = height.get() as u8;
+            }
+            Transition::SetMagnifierFollow {
+                keyboard_focus,
+                text_caret,
+                mouse,
+            } => {
+                s.vision.magnifier.follow_keyboard_focus = *keyboard_focus;
+                s.vision.magnifier.follow_text_caret = *text_caret;
+                s.vision.magnifier.follow_mouse = *mouse;
+            }
+            Transition::SetMagnifierSmoothEdges(on) => s.vision.magnifier.smooth_edges = *on,
+            Transition::SetNarratorEnabled(on) => s.vision.narrator.enabled = *on,
+            Transition::SetNarratorVoice(v) => s.vision.narrator.voice_id = v.clone(),
+            Transition::SetNarratorRate(v) => s.vision.narrator.rate_wpm = v.get() as u16,
+            Transition::SetNarratorPitch(v) => s.vision.narrator.pitch_pct = v.get() as u16,
+            Transition::SetNarratorVolume(v) => s.vision.narrator.volume_pct = v.get() as u8,
+            Transition::SetNarratorVerbosity(v) => s.vision.narrator.verbosity = *v,
+            Transition::SetNarratorStartAtSignIn(on) => s.vision.narrator.start_at_sign_in = *on,
+            Transition::SetColorFilterEnabled(on) => s.vision.color_filter.enabled = *on,
+            Transition::SetColorFilterKind(k) => s.vision.color_filter.kind = *k,
+            Transition::SetColorFilterIntensity(v) => {
+                s.vision.color_filter.intensity_pct = v.get() as u8
+            }
+            Transition::SetCaptionsEnabled(on) => {
+                s.hearing.captions.enabled = *on;
+                if !on {
+                    s.hearing.captions.live_captions = false;
+                }
+            }
+            Transition::SetLiveCaptions(on) => {
+                s.hearing.captions.live_captions = *on;
+                if *on {
+                    s.hearing.captions.enabled = true;
+                }
+            }
+            Transition::SetCaptionLanguage(v) => s.hearing.captions.language = v.clone(),
+            Transition::SetCaptionFontScale(v) => {
+                s.hearing.captions.font_scale_pct = v.get() as u16
+            }
+            Transition::SetCaptionColors {
+                foreground,
+                background,
+            } => {
+                s.hearing.captions.foreground = *foreground;
+                s.hearing.captions.background = *background;
+            }
+            Transition::SetCaptionOpacity(v) => {
+                s.hearing.captions.background_opacity_pct = v.get() as u8
+            }
+            Transition::SetCaptionPosition(p) => s.hearing.captions.position = *p,
+            Transition::SetMonoAudio(on) => {
+                s.hearing.mono_audio = *on;
+                if *on {
+                    s.hearing.audio_balance_pct = 0;
+                }
+            }
+            Transition::SetAudioBalance(v) => s.hearing.audio_balance_pct = v.get() as i16,
+            Transition::SetVisualAlerts(on) => {
+                s.hearing.visual_alerts = *on;
+                if !on {
+                    s.hearing.flash_for_alerts = false;
+                }
+            }
+            Transition::SetFlashForAlerts(on) => {
+                s.hearing.flash_for_alerts = *on;
+                if *on {
+                    s.hearing.visual_alerts = true;
+                }
+            }
+            Transition::SetStickyKeysEnabled(on) => s.mobility.sticky_keys.enabled = *on,
+            Transition::SetFilterKeysEnabled(on) => s.mobility.filter_keys.enabled = *on,
+            Transition::SetSlowKeysDelay(v) => {
+                s.mobility.filter_keys.slow_keys_delay_ms = v.get() as u32
+            }
+            Transition::SetBounceKeysDelay(v) => {
+                s.mobility.filter_keys.bounce_keys_delay_ms = v.get() as u32
+            }
+            Transition::SetRepeatDelay(v) => {
+                s.mobility.filter_keys.repeat_delay_ms = v.get() as u32
+            }
+            Transition::SetRepeatRate(v) => {
+                s.mobility.filter_keys.repeat_rate_per_sec = v.get() as u16
+            }
+            Transition::SetMouseKeysEnabled(on) => s.mobility.mouse_keys.enabled = *on,
+            Transition::SetMouseKeysSpeed(v) => {
+                s.mobility.mouse_keys.max_speed_px_per_sec = v.get() as u32
+            }
+            Transition::SetMouseKeysAccel(v) => {
+                s.mobility.mouse_keys.acceleration_ms = v.get() as u32
+            }
+            Transition::SetVoiceControlEnabled(on) => s.mobility.voice_control.enabled = *on,
+            Transition::SetVoiceLanguage(v) => s.mobility.voice_control.language = v.clone(),
+            Transition::SetWakePhrase(v) => s.mobility.voice_control.wake_phrase = v.clone(),
+            Transition::SetAllowDestructiveVoiceCommands(on) => {
+                s.mobility.voice_control.allow_destructive_commands = *on;
+                if *on {
+                    s.mobility.voice_control.confirm_destructive_commands = true;
+                }
+            }
+            Transition::SetOnScreenKeyboard(on) => s.mobility.on_screen_keyboard = *on,
+            Transition::SetDwellClickEnabled(on) => s.mobility.dwell_click.enabled = *on,
+            Transition::SetDwellTime(v) => s.mobility.dwell_click.dwell_time_ms = v.get() as u32,
+            Transition::SetDwellTolerance(v) => {
+                s.mobility.dwell_click.movement_tolerance_px = v.get() as u16
+            }
+            Transition::SetAgentAccessEnabled(on) => {
+                s.agent.enabled = *on;
+                if *on {
+                    // Agent access requires the audit log; enabling
+                    // access turns it on rather than storing an
+                    // invalid pair.
+                    s.agent.audit.enabled = true;
+                }
+            }
+            Transition::SetAgentDefaultPermission(p) => s.agent.default_permission = *p,
+            Transition::UpsertAgentGrant(g) => {
+                s.agent.grants.retain(|x| x.action != g.action);
+                s.agent.grants.push(*g);
+            }
+            Transition::RemoveAgentGrant(a) => s.agent.grants.retain(|x| x.action != *a),
+            Transition::SetAgentBackgroundActions(on) => s.agent.allow_background_actions = *on,
+            Transition::SetAgentSessionTimeout(v) => {
+                s.agent.session_timeout_minutes = v.get() as u16
+            }
+            Transition::SetAuditRetention(v) => s.agent.audit.retention_days = v.get() as u16,
+            Transition::ApplyLowVisionPreset => {
+                let preset = AccessibilitySettings::low_vision_preset();
+                s.vision = preset.vision;
+            }
+            Transition::ApplyHearingPreset => {
+                let preset = AccessibilitySettings::hearing_preset();
+                s.hearing = preset.hearing;
+            }
+            Transition::ApplyMobilityPreset => {
+                let preset = AccessibilitySettings::mobility_preset();
+                s.mobility = preset.mobility;
+            }
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum TransitionOutcome {
+    /// Stored and valid. `backend_needed` names what must still
+    /// act before the host changes; never report that as applied.
+    Applied {
+        backend_needed: Option<&'static str>,
+    },
+    NeedsConfirmation,
+    Denied {
+        reason: &'static str,
+    },
+    Invalid {
+        errors: Vec<ValidationError>,
+    },
+}
+
+impl TransitionOutcome {
+    pub fn mutated(&self) -> bool {
+        matches!(self, TransitionOutcome::Applied { .. })
+    }
+    pub fn label(&self) -> String {
+        match self {
+            TransitionOutcome::Applied { backend_needed } => match backend_needed {
+                Some(b) => format!("stored; needs backend: {b}"),
+                None => "stored; shell applies where it renders".into(),
+            },
+            TransitionOutcome::NeedsConfirmation => "needs confirmation".into(),
+            TransitionOutcome::Denied { reason } => format!("denied: {reason}"),
+            TransitionOutcome::Invalid { errors } => format!(
+                "invalid: {}",
+                errors
+                    .iter()
+                    .map(|e| e.to_string())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ),
+        }
+    }
+}
+
+impl AccessibilitySettings {
+    /// Apply one transition atomically for `actor`. Denied,
+    /// unconfirmed, and invalid transitions never mutate.
+    pub fn apply_transition(
+        &mut self,
+        transition: &Transition,
+        actor: Actor,
+        confirmed: bool,
+    ) -> TransitionOutcome {
+        if actor == Actor::Agent && transition.is_agent_permission_change() {
+            return TransitionOutcome::Denied {
+                reason: "an agent can never change agent permissions",
+            };
+        }
+        if transition.requires_confirmation() && !confirmed {
+            return TransitionOutcome::NeedsConfirmation;
+        }
+        let mut candidate = self.clone();
+        transition.apply_to(&mut candidate);
+        match candidate.validate() {
+            Ok(()) => {
+                *self = candidate;
+                TransitionOutcome::Applied {
+                    backend_needed: transition.backend_needed(),
+                }
+            }
+            Err(errors) => TransitionOutcome::Invalid { errors },
+        }
+    }
+
+    /// Agent verb: deny-by-default through the stored agent-access
+    /// policy. Narrator/magnifier toggles use their dedicated
+    /// actions; every other setting change uses
+    /// `ChangeAccessibilitySetting`. `Ask` needs `confirmed`;
+    /// agent-permission changes are always denied. Every attempt
+    /// the audit config records is appended to `audit`, bounded by
+    /// the configured retention cap.
+    pub fn apply_agent_transition(
+        &mut self,
+        audit: &mut Vec<AuditEntry>,
+        transition: &Transition,
+        confirmed: bool,
+        now_unix: u64,
+    ) -> TransitionOutcome {
+        let action = match transition {
+            Transition::SetNarratorEnabled(_) => AgentAction::ToggleNarrator,
+            Transition::SetMagnifierEnabled(_) => AgentAction::ToggleMagnifier,
+            _ => AgentAction::ChangeAccessibilitySetting,
+        };
+        let decision = if transition.is_agent_permission_change() {
+            Permission::Deny
+        } else {
+            self.agent.decision(action, now_unix)
+        };
+        let outcome = match decision {
+            Permission::Deny => TransitionOutcome::Denied {
+                reason: "agent access policy denies this change",
+            },
+            Permission::Ask if !confirmed => TransitionOutcome::NeedsConfirmation,
+            _ => self.apply_transition(transition, Actor::Agent, confirmed),
+        };
+        if self.agent.audit.should_log(action, decision) {
+            audit.push(AuditEntry {
+                timestamp_unix: now_unix,
+                action,
+                decision,
+                detail: format!("{} -> {}", transition.summary(), outcome.label())
+                    .chars()
+                    .take(MAX_AUDIT_DETAIL_CHARS)
+                    .collect(),
+            });
+            let max = (self.agent.audit.max_entries as usize).clamp(1, 1_000_000);
+            if audit.len() > max {
+                let excess = audit.len() - max;
+                audit.drain(..excess);
+            }
+        }
+        outcome
+    }
+}
+
+// ---------------------------------------------------------------------
+// Config serialize / parse (key = value, bounded, strict)
+// ---------------------------------------------------------------------
+
+fn escape_config_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn unescape_config_string(s: &str) -> Option<String> {
+    let inner = s.strip_prefix('"')?.strip_suffix('"')?;
+    if inner.chars().count() > 256 {
+        return None;
+    }
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            if c.is_control() {
+                return None;
+            }
+            out.push(c);
+            continue;
+        }
+        match chars.next()? {
+            '"' => out.push('"'),
+            '\\' => out.push('\\'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'u' => {
+                let hex: String = chars.by_ref().take(4).collect();
+                if hex.len() != 4 {
+                    return None;
+                }
+                let code = u32::from_str_radix(&hex, 16).ok()?;
+                out.push(char::from_u32(code)?);
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn is_secret_config_key(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    [
+        "password",
+        "passwd",
+        "secret",
+        "psk",
+        "private_key",
+        "privatekey",
+        "token",
+        "credential",
+    ]
+    .iter()
+    .any(|needle| k.contains(needle))
+}
+
+impl AccessibilitySettings {
+    /// Deterministic serialization of the whole model, grants
+    /// included. No secret field exists, so none is written; the
+    /// wake phrase is a user preference, stored as written.
+    pub fn serialize(&self) -> String {
+        let v = &self.vision;
+        let h = &self.hearing;
+        let m = &self.mobility;
+        let a = &self.agent;
+        let mut lines: Vec<String> = Vec::new();
+        macro_rules! kv {
+            ($k:expr, $val:expr) => {
+                lines.push(format!("{} = {}", $k, $val))
+            };
+        }
+        kv!("vision.contrast_mode", v.contrast_mode.as_str());
+        kv!("vision.custom_foreground", v.custom_foreground.to_hex());
+        kv!("vision.custom_background", v.custom_background.to_hex());
+        kv!("vision.custom_link", v.custom_link.to_hex());
+        kv!("vision.text_scale_pct", v.text_scale_pct);
+        kv!("vision.bold_text", v.bold_text);
+        kv!("vision.text_spacing_pct", v.text_spacing_pct);
+        kv!("vision.cursor_size_px", v.cursor_size_px);
+        kv!("vision.focus_indicator_px", v.focus_indicator_px);
+        kv!("vision.reduce_motion", v.reduce_motion);
+        kv!("vision.reduce_transparency", v.reduce_transparency);
+        kv!("vision.magnifier.enabled", v.magnifier.enabled);
+        kv!("vision.magnifier.zoom_pct", v.magnifier.zoom_pct);
+        kv!("vision.magnifier.mode", v.magnifier.mode.as_str());
+        kv!(
+            "vision.magnifier.lens_width_pct",
+            v.magnifier.lens_width_pct
+        );
+        kv!(
+            "vision.magnifier.lens_height_pct",
+            v.magnifier.lens_height_pct
+        );
+        kv!(
+            "vision.magnifier.follow_keyboard_focus",
+            v.magnifier.follow_keyboard_focus
+        );
+        kv!(
+            "vision.magnifier.follow_text_caret",
+            v.magnifier.follow_text_caret
+        );
+        kv!("vision.magnifier.follow_mouse", v.magnifier.follow_mouse);
+        kv!("vision.magnifier.smooth_edges", v.magnifier.smooth_edges);
+        kv!("vision.narrator.enabled", v.narrator.enabled);
+        kv!(
+            "vision.narrator.start_at_sign_in",
+            v.narrator.start_at_sign_in
+        );
+        kv!(
+            "vision.narrator.voice_id",
+            escape_config_string(&v.narrator.voice_id)
+        );
+        kv!("vision.narrator.rate_wpm", v.narrator.rate_wpm);
+        kv!("vision.narrator.pitch_pct", v.narrator.pitch_pct);
+        kv!("vision.narrator.volume_pct", v.narrator.volume_pct);
+        kv!("vision.narrator.verbosity", v.narrator.verbosity.as_str());
+        kv!(
+            "vision.narrator.announce_punctuation",
+            v.narrator.announce_punctuation
+        );
+        kv!(
+            "vision.narrator.read_hovered_text",
+            v.narrator.read_hovered_text
+        );
+        kv!(
+            "vision.narrator.highlight_caret",
+            v.narrator.highlight_caret
+        );
+        kv!("vision.color_filter.enabled", v.color_filter.enabled);
+        kv!("vision.color_filter.kind", v.color_filter.kind.as_str());
+        kv!(
+            "vision.color_filter.intensity_pct",
+            v.color_filter.intensity_pct
+        );
+        kv!("hearing.captions.enabled", h.captions.enabled);
+        kv!("hearing.captions.live_captions", h.captions.live_captions);
+        kv!(
+            "hearing.captions.language",
+            escape_config_string(&h.captions.language)
+        );
+        kv!("hearing.captions.font_scale_pct", h.captions.font_scale_pct);
+        kv!(
+            "hearing.captions.foreground",
+            h.captions.foreground.to_hex()
+        );
+        kv!(
+            "hearing.captions.background",
+            h.captions.background.to_hex()
+        );
+        kv!(
+            "hearing.captions.background_opacity_pct",
+            h.captions.background_opacity_pct
+        );
+        kv!("hearing.captions.position", h.captions.position.as_str());
+        kv!(
+            "hearing.captions.show_speaker_labels",
+            h.captions.show_speaker_labels
+        );
+        kv!(
+            "hearing.captions.filter_profanity",
+            h.captions.filter_profanity
+        );
+        kv!("hearing.mono_audio", h.mono_audio);
+        kv!("hearing.audio_balance_pct", h.audio_balance_pct);
+        kv!("hearing.visual_alerts", h.visual_alerts);
+        kv!("hearing.flash_for_alerts", h.flash_for_alerts);
+        kv!("mobility.sticky_keys.enabled", m.sticky_keys.enabled);
+        kv!(
+            "mobility.sticky_keys.lock_modifier_on_double_press",
+            m.sticky_keys.lock_modifier_on_double_press
+        );
+        kv!(
+            "mobility.sticky_keys.beep_on_modifier",
+            m.sticky_keys.beep_on_modifier
+        );
+        kv!(
+            "mobility.sticky_keys.shortcut_enabled",
+            m.sticky_keys.shortcut_enabled
+        );
+        kv!("mobility.filter_keys.enabled", m.filter_keys.enabled);
+        kv!(
+            "mobility.filter_keys.slow_keys_delay_ms",
+            m.filter_keys.slow_keys_delay_ms
+        );
+        kv!(
+            "mobility.filter_keys.bounce_keys_delay_ms",
+            m.filter_keys.bounce_keys_delay_ms
+        );
+        kv!(
+            "mobility.filter_keys.repeat_delay_ms",
+            m.filter_keys.repeat_delay_ms
+        );
+        kv!(
+            "mobility.filter_keys.repeat_rate_per_sec",
+            m.filter_keys.repeat_rate_per_sec
+        );
+        kv!("mobility.mouse_keys.enabled", m.mouse_keys.enabled);
+        kv!(
+            "mobility.mouse_keys.max_speed_px_per_sec",
+            m.mouse_keys.max_speed_px_per_sec
+        );
+        kv!(
+            "mobility.mouse_keys.acceleration_ms",
+            m.mouse_keys.acceleration_ms
+        );
+        kv!(
+            "mobility.mouse_keys.ctrl_shift_adjusts_speed",
+            m.mouse_keys.ctrl_shift_adjusts_speed
+        );
+        kv!("mobility.voice_control.enabled", m.voice_control.enabled);
+        kv!(
+            "mobility.voice_control.language",
+            escape_config_string(&m.voice_control.language)
+        );
+        kv!(
+            "mobility.voice_control.require_wake_phrase",
+            m.voice_control.require_wake_phrase
+        );
+        kv!(
+            "mobility.voice_control.wake_phrase",
+            escape_config_string(&m.voice_control.wake_phrase)
+        );
+        kv!(
+            "mobility.voice_control.allow_destructive_commands",
+            m.voice_control.allow_destructive_commands
+        );
+        kv!(
+            "mobility.voice_control.confirm_destructive_commands",
+            m.voice_control.confirm_destructive_commands
+        );
+        kv!(
+            "mobility.voice_control.show_command_overlay",
+            m.voice_control.show_command_overlay
+        );
+        kv!("mobility.on_screen_keyboard", m.on_screen_keyboard);
+        kv!("mobility.dwell_click.enabled", m.dwell_click.enabled);
+        kv!(
+            "mobility.dwell_click.dwell_time_ms",
+            m.dwell_click.dwell_time_ms
+        );
+        kv!(
+            "mobility.dwell_click.movement_tolerance_px",
+            m.dwell_click.movement_tolerance_px
+        );
+        kv!("agent.enabled", a.enabled);
+        kv!("agent.default_permission", a.default_permission.as_str());
+        kv!("agent.allow_background_actions", a.allow_background_actions);
+        kv!("agent.session_timeout_minutes", a.session_timeout_minutes);
+        kv!("agent.audit.enabled", a.audit.enabled);
+        kv!("agent.audit.log_allowed", a.audit.log_allowed);
+        kv!("agent.audit.log_denied", a.audit.log_denied);
+        kv!("agent.audit.log_asks", a.audit.log_asks);
+        kv!(
+            "agent.audit.log_setting_changes",
+            a.audit.log_setting_changes
+        );
+        kv!(
+            "agent.audit.redact_sensitive_content",
+            a.audit.redact_sensitive_content
+        );
+        kv!("agent.audit.retention_days", a.audit.retention_days);
+        kv!("agent.audit.max_entries", a.audit.max_entries);
+        let mut grants: Vec<&AgentGrant> = a.grants.iter().collect();
+        grants.sort_by_key(|g| g.action.as_str());
+        for g in grants {
+            match g.expires_at_unix {
+                Some(expiry) => kv!(
+                    format!("agent.grant.{}", g.action.as_str()),
+                    format!("{}@{expiry}", g.permission.as_str())
+                ),
+                None => kv!(
+                    format!("agent.grant.{}", g.action.as_str()),
+                    g.permission.as_str()
+                ),
+            }
+        }
+        lines.join("\n") + "\n"
+    }
+
+    /// Strict parse: bounded size/lines/line length, unknown and
+    /// secret-looking keys refused, duplicates refused, every value
+    /// validated, whole model validated at the end. Errors are
+    /// collected (bounded) with bounded echoes of hostile input.
+    pub fn parse(text: &str) -> Result<Self, Vec<ValidationError>> {
+        let (settings, errors) = Self::parse_lenient(text);
+        if errors.is_empty() {
+            Ok(settings)
+        } else {
+            Err(errors)
+        }
+    }
+
+    /// Lenient parse for import: valid lines apply, invalid lines
+    /// are reported and skipped, never clamped into a guess.
+    pub fn parse_lenient(text: &str) -> (Self, Vec<ValidationError>) {
+        let mut errors: Vec<ValidationError> = Vec::new();
+        let mut s = Self::default();
+        if text.len() > MAX_CONFIG_BYTES {
+            err(
+                &mut errors,
+                "accessibility.config",
+                "config_too_large",
+                format!("config exceeds {MAX_CONFIG_BYTES} bytes"),
+            );
+            return (s, errors);
+        }
+        let mut seen: Vec<String> = Vec::new();
+        for (index, raw) in text.lines().enumerate() {
+            if index >= MAX_CONFIG_LINES {
+                err(
+                    &mut errors,
+                    "accessibility.config",
+                    "too_many_lines",
+                    format!("config exceeds {MAX_CONFIG_LINES} lines"),
+                );
+                break;
+            }
+            if raw.len() > MAX_CONFIG_LINE_BYTES {
+                err(
+                    &mut errors,
+                    "accessibility.config",
+                    "line_too_long",
+                    format!("line {} exceeds {MAX_CONFIG_LINE_BYTES} bytes", index + 1),
+                );
+                continue;
+            }
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                err(
+                    &mut errors,
+                    "accessibility.config",
+                    "malformed_line",
+                    format!(
+                        "line {} is not key = value: {:?}",
+                        index + 1,
+                        bounded_echo(line)
+                    ),
+                );
+                continue;
+            };
+            let key = key.trim();
+            let value = value.trim();
+            if is_secret_config_key(key) {
+                err(
+                    &mut errors,
+                    "accessibility.config",
+                    "secret_key_refused",
+                    format!("secret-looking key refused: {:?}", bounded_echo(key)),
+                );
+                continue;
+            }
+            if seen.iter().any(|k| k == key) {
+                err(
+                    &mut errors,
+                    "accessibility.config",
+                    "duplicate_key",
+                    format!("duplicate key: {:?}", bounded_echo(key)),
+                );
+                continue;
+            }
+            seen.push(key.to_string());
+            if !apply_config_value(&mut s, key, value) {
+                err(
+                    &mut errors,
+                    "accessibility.config",
+                    "invalid_value",
+                    format!(
+                        "invalid or unknown setting {:?} = {:?}",
+                        bounded_echo(key),
+                        bounded_echo(value)
+                    ),
+                );
+            }
+        }
+        if let Err(validation) = s.validate() {
+            for e in validation {
+                err(&mut errors, e.field, e.code, e.message);
+            }
+        }
+        (s, errors)
+    }
+}
+
+fn parse_config_bool(value: &str) -> Option<bool> {
+    match value {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+/// Apply one config key. Returns false for unknown keys and for
+/// values the validated types refuse; the caller reports it.
+fn apply_config_value(s: &mut AccessibilitySettings, key: &str, value: &str) -> bool {
+    macro_rules! set_bool {
+        ($slot:expr) => {
+            match parse_config_bool(value) {
+                Some(v) => {
+                    $slot = v;
+                    true
+                }
+                None => false,
+            }
+        };
+    }
+    macro_rules! set_num {
+        ($ty:ty, $slot:expr) => {
+            match <$ty>::parse(value) {
+                Some(v) => {
+                    $slot = v.get() as _;
+                    true
+                }
+                None => false,
+            }
+        };
+    }
+    let v = &mut s.vision;
+    let h = &mut s.hearing;
+    let m = &mut s.mobility;
+    let a = &mut s.agent;
+    match key {
+        "vision.contrast_mode" => match ContrastMode::parse(value) {
+            Some(x) => {
+                v.contrast_mode = x;
+                true
+            }
+            None => false,
+        },
+        "vision.custom_foreground" => match Rgb::parse_hex(value) {
+            Some(x) => {
+                v.custom_foreground = x;
+                true
+            }
+            None => false,
+        },
+        "vision.custom_background" => match Rgb::parse_hex(value) {
+            Some(x) => {
+                v.custom_background = x;
+                true
+            }
+            None => false,
+        },
+        "vision.custom_link" => match Rgb::parse_hex(value) {
+            Some(x) => {
+                v.custom_link = x;
+                true
+            }
+            None => false,
+        },
+        "vision.text_scale_pct" => set_num!(TextScalePct, v.text_scale_pct),
+        "vision.bold_text" => set_bool!(v.bold_text),
+        "vision.text_spacing_pct" => set_num!(TextSpacingPct, v.text_spacing_pct),
+        "vision.cursor_size_px" => set_num!(CursorSizePx, v.cursor_size_px),
+        "vision.focus_indicator_px" => set_num!(FocusIndicatorPx, v.focus_indicator_px),
+        "vision.reduce_motion" => set_bool!(v.reduce_motion),
+        "vision.reduce_transparency" => set_bool!(v.reduce_transparency),
+        "vision.magnifier.enabled" => set_bool!(v.magnifier.enabled),
+        "vision.magnifier.zoom_pct" => set_num!(MagnifierZoomPct, v.magnifier.zoom_pct),
+        "vision.magnifier.mode" => match MagnifierMode::parse(value) {
+            Some(x) => {
+                v.magnifier.mode = x;
+                true
+            }
+            None => false,
+        },
+        "vision.magnifier.lens_width_pct" => set_num!(LensPct, v.magnifier.lens_width_pct),
+        "vision.magnifier.lens_height_pct" => set_num!(LensPct, v.magnifier.lens_height_pct),
+        "vision.magnifier.follow_keyboard_focus" => {
+            set_bool!(v.magnifier.follow_keyboard_focus)
+        }
+        "vision.magnifier.follow_text_caret" => set_bool!(v.magnifier.follow_text_caret),
+        "vision.magnifier.follow_mouse" => set_bool!(v.magnifier.follow_mouse),
+        "vision.magnifier.smooth_edges" => set_bool!(v.magnifier.smooth_edges),
+        "vision.narrator.enabled" => set_bool!(v.narrator.enabled),
+        "vision.narrator.start_at_sign_in" => set_bool!(v.narrator.start_at_sign_in),
+        "vision.narrator.voice_id" => match unescape_config_string(value) {
+            Some(x) if x.chars().count() <= MAX_VOICE_ID_CHARS => {
+                v.narrator.voice_id = x;
+                true
+            }
+            _ => false,
+        },
+        "vision.narrator.rate_wpm" => set_num!(NarratorRateWpm, v.narrator.rate_wpm),
+        "vision.narrator.pitch_pct" => set_num!(NarratorPitchPct, v.narrator.pitch_pct),
+        "vision.narrator.volume_pct" => set_num!(VolumePct, v.narrator.volume_pct),
+        "vision.narrator.verbosity" => match NarratorVerbosity::parse(value) {
+            Some(x) => {
+                v.narrator.verbosity = x;
+                true
+            }
+            None => false,
+        },
+        "vision.narrator.announce_punctuation" => set_bool!(v.narrator.announce_punctuation),
+        "vision.narrator.read_hovered_text" => set_bool!(v.narrator.read_hovered_text),
+        "vision.narrator.highlight_caret" => set_bool!(v.narrator.highlight_caret),
+        "vision.color_filter.enabled" => set_bool!(v.color_filter.enabled),
+        "vision.color_filter.kind" => match ColorFilterKind::parse(value) {
+            Some(x) => {
+                v.color_filter.kind = x;
+                true
+            }
+            None => false,
+        },
+        "vision.color_filter.intensity_pct" => {
+            set_num!(ColorFilterIntensityPct, v.color_filter.intensity_pct)
+        }
+        "hearing.captions.enabled" => set_bool!(h.captions.enabled),
+        "hearing.captions.live_captions" => set_bool!(h.captions.live_captions),
+        "hearing.captions.language" => match unescape_config_string(value) {
+            Some(x) if is_language_tag(&x) => {
+                h.captions.language = x;
+                true
+            }
+            _ => false,
+        },
+        "hearing.captions.font_scale_pct" => {
+            set_num!(CaptionFontScalePct, h.captions.font_scale_pct)
+        }
+        "hearing.captions.foreground" => match Rgb::parse_hex(value) {
+            Some(x) => {
+                h.captions.foreground = x;
+                true
+            }
+            None => false,
+        },
+        "hearing.captions.background" => match Rgb::parse_hex(value) {
+            Some(x) => {
+                h.captions.background = x;
+                true
+            }
+            None => false,
+        },
+        "hearing.captions.background_opacity_pct" => {
+            set_num!(CaptionOpacityPct, h.captions.background_opacity_pct)
+        }
+        "hearing.captions.position" => match CaptionPosition::parse(value) {
+            Some(x) => {
+                h.captions.position = x;
+                true
+            }
+            None => false,
+        },
+        "hearing.captions.show_speaker_labels" => set_bool!(h.captions.show_speaker_labels),
+        "hearing.captions.filter_profanity" => set_bool!(h.captions.filter_profanity),
+        "hearing.mono_audio" => set_bool!(h.mono_audio),
+        "hearing.audio_balance_pct" => set_num!(AudioBalancePct, h.audio_balance_pct),
+        "hearing.visual_alerts" => set_bool!(h.visual_alerts),
+        "hearing.flash_for_alerts" => set_bool!(h.flash_for_alerts),
+        "mobility.sticky_keys.enabled" => set_bool!(m.sticky_keys.enabled),
+        "mobility.sticky_keys.lock_modifier_on_double_press" => {
+            set_bool!(m.sticky_keys.lock_modifier_on_double_press)
+        }
+        "mobility.sticky_keys.beep_on_modifier" => set_bool!(m.sticky_keys.beep_on_modifier),
+        "mobility.sticky_keys.shortcut_enabled" => set_bool!(m.sticky_keys.shortcut_enabled),
+        "mobility.filter_keys.enabled" => set_bool!(m.filter_keys.enabled),
+        "mobility.filter_keys.slow_keys_delay_ms" => {
+            set_num!(FilterDelayMs, m.filter_keys.slow_keys_delay_ms)
+        }
+        "mobility.filter_keys.bounce_keys_delay_ms" => {
+            set_num!(FilterDelayMs, m.filter_keys.bounce_keys_delay_ms)
+        }
+        "mobility.filter_keys.repeat_delay_ms" => {
+            set_num!(FilterDelayMs, m.filter_keys.repeat_delay_ms)
+        }
+        "mobility.filter_keys.repeat_rate_per_sec" => {
+            set_num!(RepeatRatePerSec, m.filter_keys.repeat_rate_per_sec)
+        }
+        "mobility.mouse_keys.enabled" => set_bool!(m.mouse_keys.enabled),
+        "mobility.mouse_keys.max_speed_px_per_sec" => {
+            set_num!(MouseKeysSpeedPxPerSec, m.mouse_keys.max_speed_px_per_sec)
+        }
+        "mobility.mouse_keys.acceleration_ms" => {
+            set_num!(MouseKeysAccelMs, m.mouse_keys.acceleration_ms)
+        }
+        "mobility.mouse_keys.ctrl_shift_adjusts_speed" => {
+            set_bool!(m.mouse_keys.ctrl_shift_adjusts_speed)
+        }
+        "mobility.voice_control.enabled" => set_bool!(m.voice_control.enabled),
+        "mobility.voice_control.language" => match unescape_config_string(value) {
+            Some(x) if is_language_tag(&x) => {
+                m.voice_control.language = x;
+                true
+            }
+            _ => false,
+        },
+        "mobility.voice_control.require_wake_phrase" => {
+            set_bool!(m.voice_control.require_wake_phrase)
+        }
+        "mobility.voice_control.wake_phrase" => match unescape_config_string(value) {
+            Some(x) if x.chars().count() <= MAX_WAKE_PHRASE_CHARS => {
+                m.voice_control.wake_phrase = x;
+                true
+            }
+            _ => false,
+        },
+        "mobility.voice_control.allow_destructive_commands" => {
+            set_bool!(m.voice_control.allow_destructive_commands)
+        }
+        "mobility.voice_control.confirm_destructive_commands" => {
+            set_bool!(m.voice_control.confirm_destructive_commands)
+        }
+        "mobility.voice_control.show_command_overlay" => {
+            set_bool!(m.voice_control.show_command_overlay)
+        }
+        "mobility.on_screen_keyboard" => set_bool!(m.on_screen_keyboard),
+        "mobility.dwell_click.enabled" => set_bool!(m.dwell_click.enabled),
+        "mobility.dwell_click.dwell_time_ms" => set_num!(DwellTimeMs, m.dwell_click.dwell_time_ms),
+        "mobility.dwell_click.movement_tolerance_px" => {
+            set_num!(DwellTolerancePx, m.dwell_click.movement_tolerance_px)
+        }
+        "agent.enabled" => set_bool!(a.enabled),
+        "agent.default_permission" => match Permission::parse(value) {
+            Some(x) => {
+                a.default_permission = x;
+                true
+            }
+            None => false,
+        },
+        "agent.allow_background_actions" => set_bool!(a.allow_background_actions),
+        "agent.session_timeout_minutes" => {
+            set_num!(SessionTimeoutMin, a.session_timeout_minutes)
+        }
+        "agent.audit.enabled" => set_bool!(a.audit.enabled),
+        "agent.audit.log_allowed" => set_bool!(a.audit.log_allowed),
+        "agent.audit.log_denied" => set_bool!(a.audit.log_denied),
+        "agent.audit.log_asks" => set_bool!(a.audit.log_asks),
+        "agent.audit.log_setting_changes" => set_bool!(a.audit.log_setting_changes),
+        "agent.audit.redact_sensitive_content" => set_bool!(a.audit.redact_sensitive_content),
+        "agent.audit.retention_days" => set_num!(AuditRetentionDays, a.audit.retention_days),
+        "agent.audit.max_entries" => match value.parse::<u32>() {
+            Ok(x) if (100..=1_000_000).contains(&x) && value.len() <= 7 => {
+                a.audit.max_entries = x;
+                true
+            }
+            _ => false,
+        },
+        _ => {
+            if let Some(action_name) = key.strip_prefix("agent.grant.") {
+                let Some(action) = AgentAction::parse(action_name) else {
+                    return false;
+                };
+                let (perm_text, expiry) = match value.split_once('@') {
+                    Some((p, e)) => match e.parse::<u64>() {
+                        Ok(x) if e.len() <= 20 => (p, Some(x)),
+                        _ => return false,
+                    },
+                    None => (value, None),
+                };
+                let Some(permission) = Permission::parse(perm_text) else {
+                    return false;
+                };
+                if a.grants.len() >= MAX_GRANTS {
+                    return false;
+                }
+                a.grants.retain(|g| g.action != action);
+                a.grants.push(AgentGrant {
+                    action,
+                    permission,
+                    expires_at_unix: expiry,
+                });
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Rows: the GUI page model, values from the actual settings
+// ---------------------------------------------------------------------
+
+/// How real a row's effect is today, rendered in its description so
+/// a stored preference is never presented as a live host state.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Capability {
+    /// Applied to the host by `apply_accessibility_with` on confirm.
+    HostBackend,
+    /// Applied by the Crabby shell where it renders.
+    ShellApplied,
+    /// Validated and stored; no consumer applies it yet.
+    StoredOnly,
+}
+
+impl Capability {
+    pub fn label(self) -> &'static str {
+        match self {
+            Capability::HostBackend => "applies to the host on confirm",
+            Capability::ShellApplied => "applied by the Crabby shell",
+            Capability::StoredOnly => "stored preference; not applied yet",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Section {
+    Vision,
+    Hearing,
+    Mobility,
+    AgentAccess,
+}
+
+impl Section {
+    pub const ALL: [Section; 4] = [
+        Section::Vision,
+        Section::Hearing,
+        Section::Mobility,
+        Section::AgentAccess,
+    ];
+    pub fn title(self) -> &'static str {
+        match self {
+            Section::Vision => "Vision",
+            Section::Hearing => "Hearing",
+            Section::Mobility => "Mobility",
+            Section::AgentAccess => "Agent access",
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum RowKind {
+    Info(String),
+    Toggle {
+        on: bool,
+        locked: bool,
+    },
+    Choice {
+        options: Vec<String>,
+        selected: usize,
+    },
+    Stepper {
+        label: String,
+        frac: f32,
+    },
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Row {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub desc: String,
+    pub kind: RowKind,
+    pub capability: Capability,
+}
+
+fn make_row(
+    id: &'static str,
+    label: &'static str,
+    desc: &str,
+    kind: RowKind,
+    capability: Capability,
+) -> Row {
+    Row {
+        id,
+        label,
+        desc: format!("{desc} ({})", capability.label()),
+        kind,
+        capability,
+    }
+}
+
+fn toggle_row(
+    id: &'static str,
+    label: &'static str,
+    desc: &str,
+    on: bool,
+    capability: Capability,
+) -> Row {
+    make_row(
+        id,
+        label,
+        desc,
+        RowKind::Toggle { on, locked: false },
+        capability,
+    )
+}
+
+fn stepper_row(
+    id: &'static str,
+    label: &'static str,
+    desc: &str,
+    value_label: String,
+    frac: f32,
+    capability: Capability,
+) -> Row {
+    make_row(
+        id,
+        label,
+        desc,
+        RowKind::Stepper {
+            label: value_label,
+            frac: frac.clamp(0.0, 1.0),
+        },
+        capability,
+    )
+}
+
+fn choice_row(
+    id: &'static str,
+    label: &'static str,
+    desc: &str,
+    options: &[&str],
+    selected: &str,
+    capability: Capability,
+) -> Row {
+    make_row(
+        id,
+        label,
+        desc,
+        RowKind::Choice {
+            options: options.iter().map(|o| o.to_string()).collect(),
+            selected: options.iter().position(|o| *o == selected).unwrap_or(0),
+        },
+        capability,
+    )
+}
+
+fn frac_of(value: i64, min: i64, max: i64) -> f32 {
+    if max <= min {
+        0.0
+    } else {
+        ((value - min) as f32 / (max - min) as f32).clamp(0.0, 1.0)
+    }
+}
+
+/// Rows for one section, read from `s` (never from defaults), so
+/// the page shows the user's actual stored values.
+pub fn rows(section: Section, s: &AccessibilitySettings) -> Vec<Row> {
+    use Capability::{HostBackend, ShellApplied, StoredOnly};
+    let v = &s.vision;
+    let h = &s.hearing;
+    let m = &s.mobility;
+    match section {
+        Section::Vision => vec![
+            choice_row(
+                "vision.contrast_mode",
+                "Contrast",
+                "Off, built-in high contrast, or custom colours checked against WCAG AA",
+                &["off", "high", "custom"],
+                v.contrast_mode.as_str(),
+                HostBackend,
+            ),
+            stepper_row(
+                "vision.text_scale_pct",
+                "Text scale",
+                "System text size, 80-225% in 5% steps",
+                format!("{}%", v.text_scale_pct),
+                frac_of(
+                    v.text_scale_pct as i64,
+                    TextScalePct::MIN,
+                    TextScalePct::MAX,
+                ),
+                HostBackend,
+            ),
+            toggle_row(
+                "vision.bold_text",
+                "Bold text",
+                "Heavier text weight",
+                v.bold_text,
+                ShellApplied,
+            ),
+            stepper_row(
+                "vision.text_spacing_pct",
+                "Text spacing",
+                "Line and letter spacing scale",
+                format!("{}%", v.text_spacing_pct),
+                frac_of(
+                    v.text_spacing_pct as i64,
+                    TextSpacingPct::MIN,
+                    TextSpacingPct::MAX,
+                ),
+                ShellApplied,
+            ),
+            stepper_row(
+                "vision.cursor_size_px",
+                "Cursor size",
+                "Pointer size in pixels",
+                format!("{} px", v.cursor_size_px),
+                frac_of(
+                    v.cursor_size_px as i64,
+                    CursorSizePx::MIN,
+                    CursorSizePx::MAX,
+                ),
+                HostBackend,
+            ),
+            stepper_row(
+                "vision.focus_indicator_px",
+                "Focus indicator",
+                "Keyboard focus ring thickness",
+                format!("{} px", v.focus_indicator_px),
+                frac_of(
+                    v.focus_indicator_px as i64,
+                    FocusIndicatorPx::MIN,
+                    FocusIndicatorPx::MAX,
+                ),
+                ShellApplied,
+            ),
+            toggle_row(
+                "vision.reduce_motion",
+                "Reduce motion",
+                "Minimise animation",
+                v.reduce_motion,
+                HostBackend,
+            ),
+            toggle_row(
+                "vision.reduce_transparency",
+                "Reduce transparency",
+                "Opaque surfaces instead of glass",
+                v.reduce_transparency,
+                HostBackend,
+            ),
+            toggle_row(
+                "vision.magnifier",
+                "Magnifier",
+                "Screen magnification; zoom must exceed 100% while on",
+                v.magnifier.enabled,
+                HostBackend,
+            ),
+            stepper_row(
+                "vision.magnifier.zoom_pct",
+                "Magnifier zoom",
+                "100-1600% in 25% steps",
+                format!("{}%", v.magnifier.zoom_pct),
+                frac_of(
+                    v.magnifier.zoom_pct as i64,
+                    MagnifierZoomPct::MIN,
+                    MagnifierZoomPct::MAX,
+                ),
+                HostBackend,
+            ),
+            choice_row(
+                "vision.magnifier.mode",
+                "Magnifier mode",
+                "Full screen, lens, or docked",
+                &["full_screen", "lens", "docked"],
+                v.magnifier.mode.as_str(),
+                StoredOnly,
+            ),
+            toggle_row(
+                "vision.narrator",
+                "Narrator",
+                "Screen reader; needs a voice and volume above 0 while on",
+                v.narrator.enabled,
+                HostBackend,
+            ),
+            stepper_row(
+                "vision.narrator.rate_wpm",
+                "Narrator rate",
+                "Speaking rate in words per minute",
+                format!("{}", v.narrator.rate_wpm),
+                frac_of(
+                    v.narrator.rate_wpm as i64,
+                    NarratorRateWpm::MIN,
+                    NarratorRateWpm::MAX,
+                ),
+                StoredOnly,
+            ),
+            stepper_row(
+                "vision.narrator.pitch_pct",
+                "Narrator pitch",
+                "Voice pitch scale",
+                format!("{}%", v.narrator.pitch_pct),
+                frac_of(
+                    v.narrator.pitch_pct as i64,
+                    NarratorPitchPct::MIN,
+                    NarratorPitchPct::MAX,
+                ),
+                StoredOnly,
+            ),
+            stepper_row(
+                "vision.narrator.volume_pct",
+                "Narrator volume",
+                "Speech volume",
+                format!("{}%", v.narrator.volume_pct),
+                frac_of(v.narrator.volume_pct as i64, VolumePct::MIN, VolumePct::MAX),
+                StoredOnly,
+            ),
+            choice_row(
+                "vision.narrator.verbosity",
+                "Narrator verbosity",
+                "How much context is announced",
+                &["low", "normal", "high"],
+                v.narrator.verbosity.as_str(),
+                StoredOnly,
+            ),
+            toggle_row(
+                "vision.color_filter",
+                "Color filter",
+                "Colour-vision filter; intensity must exceed 0% while on",
+                v.color_filter.enabled,
+                ShellApplied,
+            ),
+            choice_row(
+                "vision.color_filter.kind",
+                "Color filter kind",
+                "Filter simulation applied by the shell",
+                &[
+                    "grayscale",
+                    "inverted",
+                    "protanopia",
+                    "deuteranopia",
+                    "tritanopia",
+                    "achromatopsia",
+                ],
+                v.color_filter.kind.as_str(),
+                ShellApplied,
+            ),
+            stepper_row(
+                "vision.color_filter.intensity_pct",
+                "Color filter intensity",
+                "Blend strength",
+                format!("{}%", v.color_filter.intensity_pct),
+                frac_of(
+                    v.color_filter.intensity_pct as i64,
+                    ColorFilterIntensityPct::MIN,
+                    ColorFilterIntensityPct::MAX,
+                ),
+                ShellApplied,
+            ),
+        ],
+        Section::Hearing => vec![
+            toggle_row(
+                "hearing.captions",
+                "Captions",
+                "Caption text rendered by the shell",
+                h.captions.enabled,
+                ShellApplied,
+            ),
+            toggle_row(
+                "hearing.live_captions",
+                "Live captions",
+                "Generate captions for audio without them; also turns captions on",
+                h.captions.live_captions,
+                StoredOnly,
+            ),
+            stepper_row(
+                "hearing.captions.font_scale_pct",
+                "Caption text size",
+                "Caption font scale",
+                format!("{}%", h.captions.font_scale_pct),
+                frac_of(
+                    h.captions.font_scale_pct as i64,
+                    CaptionFontScalePct::MIN,
+                    CaptionFontScalePct::MAX,
+                ),
+                ShellApplied,
+            ),
+            stepper_row(
+                "hearing.captions.background_opacity_pct",
+                "Caption background",
+                "Caption background opacity",
+                format!("{}%", h.captions.background_opacity_pct),
+                frac_of(
+                    h.captions.background_opacity_pct as i64,
+                    CaptionOpacityPct::MIN,
+                    CaptionOpacityPct::MAX,
+                ),
+                ShellApplied,
+            ),
+            choice_row(
+                "hearing.captions.position",
+                "Caption position",
+                "Top or bottom of the screen",
+                &["top", "bottom"],
+                h.captions.position.as_str(),
+                ShellApplied,
+            ),
+            toggle_row(
+                "hearing.mono_audio",
+                "Mono audio",
+                "Down-mix stereo to mono; zeroes the balance",
+                h.mono_audio,
+                StoredOnly,
+            ),
+            stepper_row(
+                "hearing.audio_balance_pct",
+                "Audio balance",
+                "-100% full left to 100% full right; no effect under mono",
+                format!("{}%", h.audio_balance_pct),
+                frac_of(
+                    h.audio_balance_pct as i64,
+                    AudioBalancePct::MIN,
+                    AudioBalancePct::MAX,
+                ),
+                StoredOnly,
+            ),
+            toggle_row(
+                "hearing.visual_alerts",
+                "Visual alerts",
+                "Banner or icon for sounds",
+                h.visual_alerts,
+                HostBackend,
+            ),
+            toggle_row(
+                "hearing.flash_for_alerts",
+                "Flash for alerts",
+                "Flash the screen border; asks first (photosensitivity)",
+                h.flash_for_alerts,
+                HostBackend,
+            ),
+        ],
+        Section::Mobility => vec![
+            toggle_row(
+                "mobility.sticky_keys",
+                "Sticky keys",
+                "Press modifiers one at a time",
+                m.sticky_keys.enabled,
+                HostBackend,
+            ),
+            toggle_row(
+                "mobility.filter_keys.enabled",
+                "Filter keys",
+                "Ignore brief or repeated key presses; needs a delay or rate above 0",
+                m.filter_keys.enabled,
+                HostBackend,
+            ),
+            stepper_row(
+                "mobility.filter_keys.slow_keys_delay_ms",
+                "Slow keys delay",
+                "Hold a key this long before it registers; 0 is off",
+                format!("{} ms", m.filter_keys.slow_keys_delay_ms),
+                frac_of(
+                    m.filter_keys.slow_keys_delay_ms as i64,
+                    FilterDelayMs::MIN,
+                    FilterDelayMs::MAX,
+                ),
+                StoredOnly,
+            ),
+            stepper_row(
+                "mobility.filter_keys.bounce_keys_delay_ms",
+                "Bounce keys delay",
+                "Ignore a repeat of the same key within this window; 0 is off",
+                format!("{} ms", m.filter_keys.bounce_keys_delay_ms),
+                frac_of(
+                    m.filter_keys.bounce_keys_delay_ms as i64,
+                    FilterDelayMs::MIN,
+                    FilterDelayMs::MAX,
+                ),
+                StoredOnly,
+            ),
+            stepper_row(
+                "mobility.filter_keys.repeat_delay_ms",
+                "Repeat delay",
+                "Delay before a held key repeats; 0 is the system default",
+                format!("{} ms", m.filter_keys.repeat_delay_ms),
+                frac_of(
+                    m.filter_keys.repeat_delay_ms as i64,
+                    FilterDelayMs::MIN,
+                    FilterDelayMs::MAX,
+                ),
+                StoredOnly,
+            ),
+            stepper_row(
+                "mobility.filter_keys.repeat_rate_per_sec",
+                "Repeat rate",
+                "Repeats per second once repeating; 0 is no auto-repeat",
+                format!("{}/s", m.filter_keys.repeat_rate_per_sec),
+                frac_of(
+                    m.filter_keys.repeat_rate_per_sec as i64,
+                    RepeatRatePerSec::MIN,
+                    RepeatRatePerSec::MAX,
+                ),
+                StoredOnly,
+            ),
+            toggle_row(
+                "mobility.mouse_keys.enabled",
+                "Mouse keys",
+                "Move the pointer from the keyboard",
+                m.mouse_keys.enabled,
+                HostBackend,
+            ),
+            stepper_row(
+                "mobility.mouse_keys.max_speed_px_per_sec",
+                "Mouse keys speed",
+                "Maximum pointer speed in pixels per second",
+                format!("{}", m.mouse_keys.max_speed_px_per_sec),
+                frac_of(
+                    m.mouse_keys.max_speed_px_per_sec as i64,
+                    MouseKeysSpeedPxPerSec::MIN,
+                    MouseKeysSpeedPxPerSec::MAX,
+                ),
+                StoredOnly,
+            ),
+            stepper_row(
+                "mobility.mouse_keys.acceleration_ms",
+                "Mouse keys acceleration",
+                "Time to reach maximum speed",
+                format!("{} ms", m.mouse_keys.acceleration_ms),
+                frac_of(
+                    m.mouse_keys.acceleration_ms as i64,
+                    MouseKeysAccelMs::MIN,
+                    MouseKeysAccelMs::MAX,
+                ),
+                StoredOnly,
+            ),
+            toggle_row(
+                "mobility.voice_control.enabled",
+                "Voice control",
+                "Spoken commands; destructive commands always confirm",
+                m.voice_control.enabled,
+                StoredOnly,
+            ),
+            toggle_row(
+                "mobility.on_screen_keyboard",
+                "On-screen keyboard",
+                "Touch keyboard",
+                m.on_screen_keyboard,
+                HostBackend,
+            ),
+            toggle_row(
+                "mobility.dwell_click.enabled",
+                "Dwell click",
+                "Hover to click",
+                m.dwell_click.enabled,
+                ShellApplied,
+            ),
+            stepper_row(
+                "mobility.dwell_click.dwell_time_ms",
+                "Dwell time",
+                "Hover this long over a target to click it",
+                format!("{} ms", m.dwell_click.dwell_time_ms),
+                frac_of(
+                    m.dwell_click.dwell_time_ms as i64,
+                    DwellTimeMs::MIN,
+                    DwellTimeMs::MAX,
+                ),
+                ShellApplied,
+            ),
+            stepper_row(
+                "mobility.dwell_click.movement_tolerance_px",
+                "Dwell tolerance",
+                "Pointer drift allowed during a dwell",
+                format!("{} px", m.dwell_click.movement_tolerance_px),
+                frac_of(
+                    m.dwell_click.movement_tolerance_px as i64,
+                    DwellTolerancePx::MIN,
+                    DwellTolerancePx::MAX,
+                ),
+                ShellApplied,
+            ),
+        ],
+        Section::AgentAccess => vec![
+            toggle_row(
+                "agent.enabled",
+                "Agent access",
+                "Let an agent act through accessibility APIs; asks first, audit log required",
+                s.agent.enabled,
+                ShellApplied,
+            ),
+            choice_row(
+                "agent.default_permission",
+                "Agent default permission",
+                "For actions with no explicit grant; high-risk actions still ask",
+                &["deny", "ask", "allow"],
+                s.agent.default_permission.as_str(),
+                ShellApplied,
+            ),
+            toggle_row(
+                "agent.allow_background_actions",
+                "Background agent actions",
+                "Act while the user is not interacting; session capped at 120 minutes",
+                s.agent.allow_background_actions,
+                ShellApplied,
+            ),
+            stepper_row(
+                "agent.session_timeout_minutes",
+                "Agent session timeout",
+                "An approved session lapses after this long",
+                format!("{} min", s.agent.session_timeout_minutes),
+                frac_of(
+                    s.agent.session_timeout_minutes as i64,
+                    SessionTimeoutMin::MIN,
+                    SessionTimeoutMin::MAX,
+                ),
+                ShellApplied,
+            ),
+            stepper_row(
+                "agent.audit.retention_days",
+                "Audit retention",
+                "How long agent audit entries are kept",
+                format!("{} days", s.agent.audit.retention_days),
+                frac_of(
+                    s.agent.audit.retention_days as i64,
+                    AuditRetentionDays::MIN,
+                    AuditRetentionDays::MAX,
+                ),
+                ShellApplied,
+            ),
+            make_row(
+                "agent.grants",
+                "Agent grants",
+                "Per-action grants; an agent can never change these",
+                RowKind::Info(format!("{} grant(s)", s.agent.grants.len())),
+                ShellApplied,
+            ),
+        ],
     }
 }
 
@@ -2566,5 +4579,319 @@ mod proof28_tests {
             Permission::Allow,
             "allowed with retention_days=0 audit"
         );
+    }
+}
+
+#[cfg(test)]
+mod transition_tests {
+    use super::*;
+
+    #[test]
+    fn validated_numbers_refuse_hostile_text() {
+        assert_eq!(TextScalePct::parse("150"), TextScalePct::try_new(150));
+        assert_eq!(TextScalePct::parse(" 150 "), TextScalePct::try_new(150));
+        for bad in [
+            "103",
+            "75",
+            "230",
+            "-100",
+            "+100",
+            "100.0",
+            "1e2",
+            "0x64",
+            "",
+            "abc",
+            "99999999999999999999",
+            "١٥٠",
+            "15 0",
+            "150%",
+            "--150",
+        ] {
+            assert_eq!(TextScalePct::parse(bad), None, "{bad:?} must refuse");
+        }
+        assert_eq!(MagnifierZoomPct::parse("210"), None, "off-step zoom");
+        assert_eq!(AudioBalancePct::parse("-40"), AudioBalancePct::try_new(-40));
+        assert_eq!(AudioBalancePct::parse("-105"), None);
+        assert_eq!(TextScalePct::try_new(225).unwrap().step_up().get(), 225);
+        assert_eq!(TextScalePct::try_new(80).unwrap().step_down().get(), 80);
+        assert_eq!(
+            MagnifierZoomPct::try_new(1600).unwrap().step_up().get(),
+            1600
+        );
+    }
+
+    #[test]
+    fn transitions_apply_atomically_and_refuse_no_ops() {
+        let mut s = AccessibilitySettings::default();
+        let out = s.apply_transition(
+            &Transition::SetTextScale(TextScalePct::try_new(150).unwrap()),
+            Actor::User,
+            false,
+        );
+        assert!(out.mutated(), "{}", out.label());
+        assert_eq!(s.vision.text_scale_pct, 150);
+        assert!(out.label().contains("needs backend"), "{}", out.label());
+
+        // Magnifier at 100% is a no-op enable: refused, no mutation.
+        let mut s = AccessibilitySettings::default();
+        s.vision.magnifier.zoom_pct = 100;
+        let before = s.clone();
+        let out = s.apply_transition(&Transition::SetMagnifierEnabled(true), Actor::User, false);
+        assert!(!out.mutated());
+        assert_eq!(s, before);
+
+        // Custom colours below AA are refused as a whole.
+        let mut s = AccessibilitySettings::default();
+        s.vision.contrast_mode = ContrastMode::Custom;
+        let out = s.apply_transition(
+            &Transition::SetCustomColors {
+                foreground: Rgb::parse_hex("#777777").unwrap(),
+                background: Rgb::WHITE,
+                link: Rgb::parse_hex("#0645ad").unwrap(),
+            },
+            Actor::User,
+            false,
+        );
+        assert!(!out.mutated());
+        assert_eq!(s.vision.custom_foreground, Rgb::BLACK);
+    }
+
+    #[test]
+    fn transition_couplings_are_documented_and_consistent() {
+        let mut s = AccessibilitySettings::hearing_preset();
+        s.hearing.mono_audio = false;
+        s.hearing.audio_balance_pct = 40;
+        assert!(s
+            .apply_transition(&Transition::SetMonoAudio(true), Actor::User, false)
+            .mutated());
+        assert_eq!(s.hearing.audio_balance_pct, 0);
+        // Non-zero balance under mono is invalid, not clamped.
+        let out = s.apply_transition(
+            &Transition::SetAudioBalance(AudioBalancePct::try_new(20).unwrap()),
+            Actor::User,
+            false,
+        );
+        assert!(!out.mutated());
+        assert_eq!(s.hearing.audio_balance_pct, 0);
+
+        let mut s = AccessibilitySettings::default();
+        assert!(s
+            .apply_transition(&Transition::SetLiveCaptions(true), Actor::User, false)
+            .mutated());
+        assert!(s.hearing.captions.enabled && s.hearing.captions.live_captions);
+        assert!(s
+            .apply_transition(&Transition::SetCaptionsEnabled(false), Actor::User, false)
+            .mutated());
+        assert!(!s.hearing.captions.live_captions);
+    }
+
+    #[test]
+    fn sensitive_transitions_need_confirmation() {
+        let mut s = AccessibilitySettings::default();
+        for t in [
+            Transition::SetAgentAccessEnabled(true),
+            Transition::SetFlashForAlerts(true),
+            Transition::SetAllowDestructiveVoiceCommands(true),
+            Transition::UpsertAgentGrant(AgentGrant::new(
+                AgentAction::ReadAccessibilityTree,
+                Permission::Allow,
+            )),
+            Transition::SetAgentDefaultPermission(Permission::Allow),
+        ] {
+            let out = s.apply_transition(&t, Actor::User, false);
+            assert_eq!(out, TransitionOutcome::NeedsConfirmation, "{}", t.id());
+        }
+        assert!(!s.agent.enabled && !s.hearing.flash_for_alerts);
+        // Confirmed flash also enables visual alerts.
+        assert!(s
+            .apply_transition(&Transition::SetFlashForAlerts(true), Actor::User, true)
+            .mutated());
+        assert!(s.hearing.visual_alerts && s.hearing.flash_for_alerts);
+        // Confirmed agent enable forces the audit log on.
+        s.agent.audit.enabled = false;
+        assert!(s
+            .apply_transition(&Transition::SetAgentAccessEnabled(true), Actor::User, true)
+            .mutated());
+        assert!(s.agent.enabled && s.agent.audit.enabled);
+    }
+
+    #[test]
+    fn agent_verbs_are_deny_by_default_and_audited() {
+        let mut s = AccessibilitySettings::default();
+        let mut audit = Vec::new();
+        // Agent access off: denied, nothing mutates.
+        let out = s.apply_agent_transition(
+            &mut audit,
+            &Transition::SetTextScale(TextScalePct::try_new(150).unwrap()),
+            true,
+            100,
+        );
+        assert!(!out.mutated());
+        assert_eq!(s.vision.text_scale_pct, 100);
+
+        // Ask policy: unconfirmed needs confirmation, confirmed applies.
+        s.agent.enabled = true;
+        let out = s.apply_agent_transition(
+            &mut audit,
+            &Transition::SetTextScale(TextScalePct::try_new(150).unwrap()),
+            false,
+            101,
+        );
+        assert_eq!(out, TransitionOutcome::NeedsConfirmation);
+        let out = s.apply_agent_transition(
+            &mut audit,
+            &Transition::SetTextScale(TextScalePct::try_new(150).unwrap()),
+            true,
+            102,
+        );
+        assert!(out.mutated(), "{}", out.label());
+        assert_eq!(s.vision.text_scale_pct, 150);
+        assert!(!audit.is_empty(), "attempts are audited");
+        assert!(audit
+            .iter()
+            .all(|e| e.detail.chars().count() <= MAX_AUDIT_DETAIL_CHARS));
+
+        // An agent can never change agent permissions, even confirmed.
+        let out = s.apply_agent_transition(
+            &mut audit,
+            &Transition::UpsertAgentGrant(AgentGrant::new(
+                AgentAction::ControlPointer,
+                Permission::Allow,
+            )),
+            true,
+            103,
+        );
+        assert!(!out.mutated());
+        assert!(s.agent.grants.is_empty());
+        let out = s.apply_transition(
+            &Transition::SetAgentAccessEnabled(false),
+            Actor::Agent,
+            true,
+        );
+        assert!(!out.mutated());
+        assert!(s.agent.enabled);
+    }
+
+    #[test]
+    fn config_round_trips_the_whole_model() {
+        let mut s = AccessibilitySettings::low_vision_preset();
+        s.hearing = AccessibilitySettings::hearing_preset().hearing;
+        s.mobility = AccessibilitySettings::mobility_preset().mobility;
+        s.mobility.voice_control.wake_phrase = "hey \"crabby\" \\ now".into();
+        s.agent.enabled = true;
+        s.agent.grants = vec![
+            AgentGrant::new(AgentAction::ReadAccessibilityTree, Permission::Allow),
+            AgentGrant {
+                action: AgentAction::ToggleMagnifier,
+                permission: Permission::Ask,
+                expires_at_unix: Some(1_900_000_000),
+            },
+        ];
+        let text = s.serialize();
+        let parsed = AccessibilitySettings::parse(&text).expect("round trip");
+        assert_eq!(parsed, s);
+        assert_eq!(parsed.serialize(), text, "serialization is deterministic");
+    }
+
+    #[test]
+    fn config_parse_bounds_hostile_input() {
+        // Oversized, unknown, duplicate, secret-looking, off-step,
+        // and over-long lines are refused with bounded echoes.
+        let huge = "x".repeat(MAX_CONFIG_BYTES + 1);
+        let (_, errors) = AccessibilitySettings::parse_lenient(&huge);
+        assert!(errors.iter().any(|e| e.code == "config_too_large"));
+
+        let long_value = "a".repeat(5000);
+        let text = format!(
+            "vision.text_scale_pct = 103\nvision.text_scale_pct = 150\n\
+             narrator.password = hunter2\nunknown.key = {long_value}\n\
+             vision.cursor_size_px = notanumber\n"
+        );
+        let (s, errors) = AccessibilitySettings::parse_lenient(&text);
+        let codes: Vec<&str> = errors.iter().map(|e| e.code).collect();
+        assert!(codes.contains(&"invalid_value"), "{codes:?}");
+        assert!(codes.contains(&"duplicate_key"), "{codes:?}");
+        assert!(codes.contains(&"secret_key_refused"), "{codes:?}");
+        assert_eq!(
+            s.vision.text_scale_pct, 100,
+            "off-step value not clamped in"
+        );
+        for e in &errors {
+            assert!(e.message.len() < 300, "bounded echo: {}", e.message);
+            assert!(!e.message.contains("hunter2"));
+        }
+        assert!(AccessibilitySettings::parse(&text).is_err());
+
+        // Error collection itself is capped.
+        let many: String = (0..5000).map(|i| format!("bad.key.{i} = x\n")).collect();
+        let (_, errors) = AccessibilitySettings::parse_lenient(&many);
+        assert!(errors.len() <= MAX_VALIDATION_ERRORS);
+    }
+
+    #[test]
+    fn grants_and_strings_are_bounded() {
+        let mut s = AccessibilitySettings::default();
+        s.agent.grants = (0..100)
+            .map(|_| AgentGrant::new(AgentAction::ReadAccessibilityTree, Permission::Ask))
+            .collect();
+        let codes: Vec<&str> = s.validate().unwrap_err().iter().map(|e| e.code).collect();
+        assert!(codes.contains(&"too_many_grants"), "{codes:?}");
+        assert!(s.clone().normalized().agent.grants.len() <= MAX_GRANTS);
+
+        // Char-count bounds, not byte-count: 64 multibyte chars pass,
+        // 65 fail, and the error never echoes the whole string.
+        let mut s = AccessibilitySettings::default();
+        s.vision.narrator.voice_id = "é".repeat(64);
+        assert!(s.validate().is_ok());
+        s.vision.narrator.voice_id = "é".repeat(65);
+        assert!(s.validate().is_err());
+        s.hearing.captions.enabled = true;
+        s.hearing.captions.language = "x".repeat(500);
+        let errors = s.validate().unwrap_err();
+        assert!(errors.iter().all(|e| e.message.len() < 300));
+    }
+
+    #[test]
+    fn rows_show_actual_values_with_honest_capability() {
+        let mut s = AccessibilitySettings::default();
+        s.vision.text_scale_pct = 175;
+        s.vision.magnifier.enabled = true;
+        let vision = rows(Section::Vision, &s);
+        let scale = vision
+            .iter()
+            .find(|r| r.id == "vision.text_scale_pct")
+            .unwrap();
+        assert!(matches!(&scale.kind, RowKind::Stepper { label, .. } if label == "175%"));
+        assert_eq!(scale.capability, Capability::HostBackend);
+        let mono = rows(Section::Hearing, &s)
+            .into_iter()
+            .find(|r| r.id == "hearing.mono_audio")
+            .unwrap();
+        assert_eq!(mono.capability, Capability::StoredOnly);
+        assert!(mono.desc.contains("not applied yet"));
+        // Every section renders, ids are unique across the page.
+        let mut ids: Vec<&str> = Vec::new();
+        for section in Section::ALL {
+            for row in rows(section, &s) {
+                assert!(!ids.contains(&row.id), "duplicate row id {}", row.id);
+                ids.push(row.id);
+            }
+        }
+        assert!(ids.len() >= 40, "whole surface, got {}", ids.len());
+    }
+
+    #[test]
+    fn presets_never_touch_agent_access() {
+        let mut s = AccessibilitySettings::default();
+        s.agent.enabled = true;
+        for t in [
+            Transition::ApplyLowVisionPreset,
+            Transition::ApplyHearingPreset,
+            Transition::ApplyMobilityPreset,
+        ] {
+            assert!(s.apply_transition(&t, Actor::User, false).mutated());
+        }
+        assert!(s.agent.enabled);
+        assert!(s.validate().is_ok());
     }
 }
