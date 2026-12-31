@@ -468,6 +468,29 @@ and does not imply that every planned asset shipped.
       rc=0, crabby-agent/crabby-compat rc=2 usage). No launch
       failures. Headless Xvfb only: real desktop-entry launch
       and icon rendering still owed, box stays unchecked.)
+      (2026-12-31 desktop-entry launch, main `db663e9da`:
+      offline release `crabbyfiles` rebuilt on current main,
+      `install.sh --suite=all` into a throwaway prefix (40
+      entries, 40 binaries; suite binaries from the sweep
+      build, entry generation is binary-content independent),
+      every entry launched through `gio launch` — glib's real
+      freedesktop GDesktopAppInfo parser/spawner — under Xvfb
+      1280x800, fresh HOME, `XDG_DATA_DIRS` at the prefix:
+      37/37 GUI entries alive at 2.5s (RSS 5,504 kB crabby-wm
+      to 36,520 kB crabby-agent-host; crabbyfiles 29,892 kB),
+      core entry x3 spawn 16–54 ms, alive at 3s, RSS
+      29,460–29,652 kB, CPU presentation (no Vulkan ICD). The
+      3 CLI entries are `Terminal=true`/`NoDisplay=true`: GIO
+      refused them with "Unable to find terminal" (correct
+      behavior, no terminal emulator in this environment) and
+      launched all 3 rc=0 once an `xterm` shim was on PATH,
+      shim log showing the exact prefix Exec paths. Icons:
+      core PNG 16–512 + scalable SVG and 32 suite SVGs present
+      in the prefix hicolor tree, but the tree ships no
+      `index.theme`, so `gtk-update-icon-cache` refuses it —
+      a real desktop merges it with the system hicolor theme.
+      Real `~/.local` install and desktop-environment icon
+      rendering still owed, box stays unchecked.)
 - [ ] Smoke test: navigate, search, copy/paste, trash, rename, tabs, dual
       pane, dark mode, nearby-share dialog.
       (2026-12-31 partial, main `bb79ee5f8`: crabbyfiles bin tests
