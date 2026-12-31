@@ -5662,11 +5662,7 @@ impl SearchSurface {
                 // rule); only a missing file starts empty.
                 let Some(disk_text) =
                     crate::read_text_capped(path, crate::settings::MAX_SETTINGS_BYTES)
-                        .or_else(|| {
-                            std::fs::symlink_metadata(path)
-                                .is_err()
-                                .then(String::new)
-                        })
+                        .or_else(|| std::fs::symlink_metadata(path).is_err().then(String::new))
                 else {
                     return SurfaceOutcome::refused(
                         "search write refused: settings document unreadable or oversize; \

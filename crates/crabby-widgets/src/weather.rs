@@ -886,7 +886,7 @@ fn decode_chunked(bytes: &[u8], eof: bool) -> Result<Option<Vec<u8>>, String> {
         if bytes.len() < pos + size + 2 {
             // Chunk data plus its trailing CRLF not all here.
             // A lone trailing '\n' is tolerated below.
-            if bytes.len() >= pos + size + 1 && bytes[pos + size] == b'\n' {
+            if bytes.len() > pos + size && bytes[pos + size] == b'\n' {
                 // fall through to the LF check
             } else {
                 return if eof {
@@ -2303,16 +2303,20 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-T: 1\r\r\n\r\n".to_vec(),
         ];
         // Invisible format characters in reason/header/trailer.
-        bad.push(format!("HTTP/1.1 200 O\u{202e}K\r\nContent-Length: 0\r\n\r\n").into_bytes());
         bad.push(
-            format!("HTTP/1.1 200 OK\r\nLocation: /v1\u{13430}\r\nContent-Length: 0\r\n\r\n")
+            "HTTP/1.1 200 O\u{202e}K\r\nContent-Length: 0\r\n\r\n"
+                .to_string()
                 .into_bytes(),
         );
         bad.push(
-            format!(
-                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-T: \u{202e}1\r\n\r\n"
-            )
-            .into_bytes(),
+            "HTTP/1.1 200 OK\r\nLocation: /v1\u{13430}\r\nContent-Length: 0\r\n\r\n"
+                .to_string()
+                .into_bytes(),
+        );
+        bad.push(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-T: \u{202e}1\r\n\r\n"
+                .to_string()
+                .into_bytes(),
         );
         // Trailer count is capped like the header count.
         let mut many = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n".to_vec();

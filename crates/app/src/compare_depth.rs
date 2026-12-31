@@ -2233,9 +2233,7 @@ mod tests {
 
         // Action kinds: first action per rel wins; no plan and
         // empty plan both yield an empty map.
-        use crabby_core::folder_compare::{
-            FolderCompareKind, FolderSyncAction, FolderSyncPlan,
-        };
+        use crabby_core::folder_compare::{FolderCompareKind, FolderSyncAction, FolderSyncPlan};
         let action = |rel: &str, kind: FolderSyncActionKind| FolderSyncAction {
             rel: rel.to_string(),
             kind,
@@ -2257,7 +2255,10 @@ mod tests {
             action("y.txt", FolderSyncActionKind::Skip),
         ]);
         let kinds = action_kinds_by_rel(Some(&plan));
-        assert_eq!(kinds.get("x.txt"), Some(&FolderSyncActionKind::CopyLeftToRight));
+        assert_eq!(
+            kinds.get("x.txt"),
+            Some(&FolderSyncActionKind::CopyLeftToRight)
+        );
         assert_eq!(kinds.get("y.txt"), Some(&FolderSyncActionKind::Skip));
         assert_eq!(kinds.get("z.txt"), None);
         assert!(action_kinds_by_rel(None).is_empty());

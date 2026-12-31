@@ -98,13 +98,11 @@ impl Locale {
     /// counts as unset; padded-but-nonempty is decisive and
     /// fails parse, resolving to English.
     fn resolve_os(values: impl IntoIterator<Item = Option<std::ffi::OsString>>) -> Locale {
-        for value in values {
-            if let Some(v) = value {
-                if v.to_str().is_some_and(|t| t.trim().is_empty()) {
-                    continue;
-                }
-                return v.to_str().and_then(Locale::parse).unwrap_or(Locale::En);
+        for v in values.into_iter().flatten() {
+            if v.to_str().is_some_and(|t| t.trim().is_empty()) {
+                continue;
             }
+            return v.to_str().and_then(Locale::parse).unwrap_or(Locale::En);
         }
         Locale::En
     }

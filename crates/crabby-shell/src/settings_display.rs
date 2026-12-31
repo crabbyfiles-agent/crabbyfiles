@@ -2192,14 +2192,13 @@ pub fn read_drm_monitors(drm_root: &Path) -> Vec<MonitorInfo> {
         let Some(connector) = connector_name_from_sysfs(entry) else {
             continue;
         };
-        let status =
-            crate::read_text_capped(&path.join("status"), 4 * 1024).unwrap_or_default();
+        let status = crate::read_text_capped(&path.join("status"), 4 * 1024).unwrap_or_default();
         let connected = status.trim() == "connected";
         let modes = crate::read_text_capped(&path.join("modes"), 256 * 1024)
             .map(|t| parse_drm_modes(&t))
             .unwrap_or_default();
-        let edid =
-            crate::core::read_bytes_bounded(&path.join("edid"), 64 * 1024, true).unwrap_or_default();
+        let edid = crate::core::read_bytes_bounded(&path.join("edid"), 64 * 1024, true)
+            .unwrap_or_default();
         monitors.push(MonitorInfo {
             id: MonitorId::new(&connector),
             connector: ConnectorKind::from_connector_name(&connector),

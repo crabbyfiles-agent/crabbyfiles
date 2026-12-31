@@ -40,7 +40,7 @@ use crate::wizard_run::InstallStepView;
 /// sub-GiB partitions (512 MiB ESP, 2 MiB bios_grub) must not
 /// be announced as "0 GiB".
 fn format_size_mib(size_mib: u64) -> String {
-    if size_mib >= 1024 && size_mib % 1024 == 0 {
+    if size_mib >= 1024 && size_mib.is_multiple_of(1024) {
         format!("{} GiB", size_mib / 1024)
     } else {
         format!("{size_mib} MiB")

@@ -258,7 +258,7 @@ impl TextField {
 
     fn snap(&self, pos: usize) -> usize {
         let b = self.boundaries();
-        b.iter().copied().filter(|&x| x <= pos).last().unwrap_or(0)
+        b.iter().copied().rfind(|&x| x <= pos).unwrap_or(0)
     }
 
     fn snapshot(&mut self) {
@@ -406,8 +406,7 @@ impl TextField {
             .boundaries()
             .iter()
             .copied()
-            .filter(|&x| x < self.cursor)
-            .last();
+            .rfind(|&x| x < self.cursor);
         if let Some(prev) = prev {
             self.snapshot();
             self.text.replace_range(prev..self.cursor, "");
@@ -471,8 +470,7 @@ impl TextField {
             .boundaries()
             .iter()
             .copied()
-            .filter(|&x| x < self.cursor)
-            .last()
+            .rfind(|&x| x < self.cursor)
         {
             self.cursor = prev;
         }

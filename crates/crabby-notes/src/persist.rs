@@ -1710,16 +1710,14 @@ pub fn parse_imported_markdown(text: &str, fallback_title: &str) -> ImportedNote
                     "updated_at" => updated_at = parse_epoch(value).or(updated_at),
                     "created" => created_at = created_at.or_else(|| parse_rfc3339_utc(value)),
                     "updated" => updated_at = updated_at.or_else(|| parse_rfc3339_utc(value)),
-                    "attachment" => {
-                        if attachments.len() < MAX_ATTACHMENTS_PER_NOTE {
-                            if let Some(att) = parse_attachment_line(value) {
-                                // Unsafe/oversized records are kept
-                                // here so import can report them as
-                                // missing; import_into refuses to
-                                // register them in the store.
-                                if attachment_paths.insert(att.relative_path.clone()) {
-                                    attachments.push(att);
-                                }
+                    "attachment" if attachments.len() < MAX_ATTACHMENTS_PER_NOTE => {
+                        if let Some(att) = parse_attachment_line(value) {
+                            // Unsafe/oversized records are kept
+                            // here so import can report them as
+                            // missing; import_into refuses to
+                            // register them in the store.
+                            if attachment_paths.insert(att.relative_path.clone()) {
+                                attachments.push(att);
                             }
                         }
                     }

@@ -895,7 +895,7 @@ mod tests {
             weekday_minute_from_unix(0, i32::MAX),
             weekday_minute_from_unix(0, 840)
         );
-        assert_eq!(weekday_minute_from_unix(i64::MAX, i32::MIN).0 <= 6, true);
+        assert!(weekday_minute_from_unix(i64::MAX, i32::MIN).0 <= 6);
     }
 
     #[test]

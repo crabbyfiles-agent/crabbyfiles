@@ -815,8 +815,14 @@ mod tests {
         // the PTR-listed one is not re-appended.
         let packet = DnsPacket {
             answers: vec![
-                rec("_crabby._tcp.local", RecordData::Ptr("alpha._crabby._tcp.local".into())),
-                rec("_crabby._tcp.local", RecordData::Ptr("alpha._crabby._tcp.local".into())),
+                rec(
+                    "_crabby._tcp.local",
+                    RecordData::Ptr("alpha._crabby._tcp.local".into()),
+                ),
+                rec(
+                    "_crabby._tcp.local",
+                    RecordData::Ptr("alpha._crabby._tcp.local".into()),
+                ),
                 rec("alpha._crabby._tcp.local", srv(5001, "alpha.local")),
                 rec("beta._crabby._tcp.local", srv(5002, "beta.local")),
                 rec("alpha.local", RecordData::A(Ipv4Addr::new(192, 168, 1, 10))),

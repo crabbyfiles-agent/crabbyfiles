@@ -893,7 +893,7 @@ mod tests {
 
         // An iterator repeating one output forever is bounded.
         let mut m = SessionLockMachine::new(LockBackend::ExtSessionLock);
-        assert!(!m.request_lock(std::iter::repeat(1).take(100_000)));
+        assert!(!m.request_lock(std::iter::repeat_n(1, 100_000)));
         assert_eq!(m.state(), LockState::Unlocked);
         // Hotplug while unlocked tracks nothing; unlock clears.
         m.on_output_added(7);

@@ -134,7 +134,7 @@ fn local_parts(epoch_secs: i64, utc_offset_minutes: i32) -> (usize, u16) {
 }
 
 /// Device facts the host reports at decision time.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct DeviceConditions {
     pub metered_connection: bool,
     pub on_battery: bool,
@@ -145,19 +145,6 @@ pub struct DeviceConditions {
     pub user_active: bool,
     /// Free disk bytes when known.
     pub free_disk_bytes: Option<u64>,
-}
-
-impl Default for DeviceConditions {
-    fn default() -> Self {
-        DeviceConditions {
-            metered_connection: false,
-            on_battery: false,
-            battery_percent: None,
-            charging: false,
-            user_active: false,
-            free_disk_bytes: None,
-        }
-    }
 }
 
 /// The user's scheduling policy.

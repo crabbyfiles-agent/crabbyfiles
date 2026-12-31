@@ -4254,9 +4254,8 @@ pub fn parse_netsh_rule(text: &str) -> Option<Rule> {
         }
         fields.push((key, value.trim_start_matches(' ')));
     }
-    let get = |key: &str| -> Option<&str> {
-        fields.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
-    };
+    let get =
+        |key: &str| -> Option<&str> { fields.iter().find(|(k, _)| *k == key).map(|(_, v)| *v) };
     // Conflicting duplicate fields are spoofing: refuse the record
     // rather than letting whichever copy is read first win silently.
     for key in [
@@ -12292,7 +12291,13 @@ mod firewall_residuals2_tests {
     #[test]
     fn search_compiles_terms_once_with_same_results() {
         let snap = demo_snapshot();
-        for query in ["", "ssh", "allow tcp", "nonexistent-thing", "  ALLOW   Tcp  "] {
+        for query in [
+            "",
+            "ssh",
+            "allow tcp",
+            "nonexistent-thing",
+            "  ALLOW   Tcp  ",
+        ] {
             let via_search: Vec<&str> = snap.search(query).iter().map(|r| r.id.as_str()).collect();
             let via_matches: Vec<&str> = snap
                 .rules

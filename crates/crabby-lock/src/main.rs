@@ -883,7 +883,7 @@ impl App {
             // Gate reason is file-derived text (depth2):
             // sanitise/redact/cap before retaining it in
             // status/announcement state.
-            let reason = sanitize_redacted(&reason, 160);
+            let reason = sanitize_redacted(reason, 160);
             app.status = format!("Family limits: {reason}");
             app.controller.announcement =
                 format!("{reason} This window does not lock your session.");
@@ -1582,7 +1582,7 @@ impl App {
                 } else if let Some(reason) = self.controller.family_blocked_reason(now) {
                     self.status = format!(
                         "Entry refused: family limits ({}).",
-                        sanitize_redacted(&reason, 120)
+                        sanitize_redacted(reason, 120)
                     );
                 } else if let Some(reason) = self.controller.method_refusal() {
                     self.status = format!("Entry refused: {reason}");
@@ -1675,7 +1675,7 @@ impl App {
                 "Already unlocked. This window does not lock your session.".into()
             }
             SubmitResult::FamilyBlocked { reason } => {
-                format!("Family limits: {}", sanitize_redacted(&reason, 160))
+                format!("Family limits: {}", sanitize_redacted(reason, 160))
             }
             SubmitResult::MethodNotConfigured => self
                 .controller
@@ -1900,7 +1900,7 @@ impl App {
                         } else if let Some(reason) = self.controller.family_blocked_reason(now) {
                             self.status = format!(
                                 "Entry refused: family limits ({}).",
-                                sanitize_redacted(&reason, 120)
+                                sanitize_redacted(reason, 120)
                             );
                         } else if let Some(reason) = self.controller.method_refusal() {
                             self.status = format!("Entry refused: {reason}");
@@ -4503,7 +4503,7 @@ fn prefs_path_from_env(
         return Err("CRABBY_LOCK_PREFS must be an absolute path".into());
     }
     match v
-        .filter(|v| !v.is_empty() && v.to_str().map_or(true, |s| !s.trim().is_empty()))
+        .filter(|v| !v.is_empty() && v.to_str().is_none_or(|s| !s.trim().is_empty()))
         .map(std::path::PathBuf::from)
     {
         Some(p) if !p.is_absolute() => Err("CRABBY_LOCK_PREFS must be an absolute path".into()),
@@ -4881,21 +4881,20 @@ fn main() {
                                 }
                             }
                         }
-                        PKey::Tab => {
+                        PKey::Tab
                             if app.controller.phase == LockPhase::Locked
                                 && app.policy.allow_user_switching
-                                && !app.controller.users.is_empty()
-                            {
-                                // Shift+Tab steps backwards (exact
-                                // direction, not forward alias).
-                                let len = app.controller.users.len();
-                                let next = if modifiers.shift {
-                                    (app.controller.selected % len + len - 1) % len
-                                } else {
-                                    app.controller.selected.saturating_add(1) % len
-                                };
-                                app.activate(&format!("user:{next}"));
-                            }
+                                && !app.controller.users.is_empty() =>
+                        {
+                            // Shift+Tab steps backwards (exact
+                            // direction, not forward alias).
+                            let len = app.controller.users.len();
+                            let next = if modifiers.shift {
+                                (app.controller.selected % len + len - 1) % len
+                            } else {
+                                app.controller.selected.saturating_add(1) % len
+                            };
+                            app.activate(&format!("user:{next}"));
                         }
                         _ => {}
                     }
@@ -5310,7 +5309,7 @@ mod proof5_policy_tests {
             SeedState::Locked,
             None,
         );
-        let before = app.policy.clone();
+        let before = app.policy;
         for id in [
             "privacy-cycle",
             "idle-next",

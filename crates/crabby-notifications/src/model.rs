@@ -2561,7 +2561,7 @@ impl Center {
     /// plus a digest rescan per id were both quadratic at
     /// the item cap (same fix as `expire_due_ids`).
     fn partition_closed(&mut self, close: impl Fn(&Notification) -> bool) -> Vec<Notification> {
-        if !self.items.iter().any(|n| close(n)) {
+        if !self.items.iter().any(&close) {
             return Vec::new();
         }
         let mut closed: Vec<Notification> = Vec::new();
@@ -3908,8 +3908,8 @@ mod tests {
             c.snooze(id, i64::MAX, i64::MAX - 10).unwrap(),
             MAX_TIMESTAMP_UNIX
         );
-        assert_eq!(relative_label(i64::MAX, i64::MIN).contains("w ago"), true);
-        assert_eq!(future_label(i64::MIN, i64::MAX).contains("in "), true);
+        assert!(relative_label(i64::MAX, i64::MIN).contains("w ago"));
+        assert!(future_label(i64::MIN, i64::MAX).contains("in "));
         // Far-future is labelled future, never "just now".
         assert!(relative_label(i64::MIN, i64::MAX).starts_with("in "));
         // Oversized parse inputs are rejected, not allocated.

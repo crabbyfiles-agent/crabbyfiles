@@ -219,10 +219,7 @@ impl JournalEntry {
 }
 
 /// Newest first (undated last), cancelled excluded unless asked.
-pub fn sorted_journal<'a>(
-    entries: &'a [JournalEntry],
-    include_cancelled: bool,
-) -> Vec<&'a JournalEntry> {
+pub fn sorted_journal(entries: &[JournalEntry], include_cancelled: bool) -> Vec<&JournalEntry> {
     let mut out: Vec<&JournalEntry> = entries
         .iter()
         .filter(|e| include_cancelled || e.status.is_visible())
@@ -242,7 +239,7 @@ pub fn sorted_journal<'a>(
     out
 }
 
-pub fn journal_on<'a>(entries: &'a [JournalEntry], date: Date) -> Vec<&'a JournalEntry> {
+pub fn journal_on(entries: &[JournalEntry], date: Date) -> Vec<&JournalEntry> {
     sorted_journal(entries, false)
         .into_iter()
         .filter(|e| e.starts.map(|d| d.date == date).unwrap_or(false))
@@ -250,11 +247,11 @@ pub fn journal_on<'a>(entries: &'a [JournalEntry], date: Date) -> Vec<&'a Journa
 }
 
 /// Entries starting in `[from, to)`, newest first.
-pub fn journal_between<'a>(
-    entries: &'a [JournalEntry],
+pub fn journal_between(
+    entries: &[JournalEntry],
     from: DateTime,
     to: DateTime,
-) -> Vec<&'a JournalEntry> {
+) -> Vec<&JournalEntry> {
     sorted_journal(entries, false)
         .into_iter()
         .filter(|e| e.starts.map(|d| d >= from && d < to).unwrap_or(false))

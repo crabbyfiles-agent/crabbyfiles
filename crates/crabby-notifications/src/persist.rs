@@ -1334,7 +1334,7 @@ pub fn acquire_store_lock_with_timeout(
                 if std::time::Instant::now() >= deadline {
                     return Err(format!(
                         "notification store {} is locked by another writer;                          not overwriting it (retry)",
-                        path_label(&path)
+                        path_label(path)
                     ));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(5));
@@ -1581,7 +1581,7 @@ pub(crate) fn save_locked(center: &Center, path: &Path) -> Result<(), String> {
     if text.len() as u64 > MAX_STORE_BYTES {
         return Err(format!(
             "serialized store exceeds {MAX_STORE_BYTES} byte cap; not writing {}",
-            path_label(&path)
+            path_label(path)
         ));
     }
     // Unique create_new temp (0600 on Unix) so a pre-planted
@@ -1694,7 +1694,7 @@ pub(crate) fn save_locked(center: &Center, path: &Path) -> Result<(), String> {
                 }
                 std::fs::rename(&tmp, path).map_err(|e| {
                     let _ = std::fs::remove_file(&tmp);
-                    format!("rename to {}: {e}", path_label(&path))
+                    format!("rename to {}: {e}", path_label(path))
                 })?;
                 #[cfg(unix)]
                 if let Some(dir) = parent {
@@ -1759,16 +1759,16 @@ fn open_store_file(path: &Path) -> Result<std::fs::File, StoreOpenError> {
         if e.kind() == std::io::ErrorKind::NotFound && std::fs::symlink_metadata(path).is_err() {
             StoreOpenError::Absent
         } else {
-            StoreOpenError::Other(format!("read {}: {e}", path_label(&path)))
+            StoreOpenError::Other(format!("read {}: {e}", path_label(path)))
         }
     })?;
     let meta = file
         .metadata()
-        .map_err(|e| StoreOpenError::Other(format!("read {}: {e}", path_label(&path))))?;
+        .map_err(|e| StoreOpenError::Other(format!("read {}: {e}", path_label(path))))?;
     if !meta.is_file() {
         return Err(StoreOpenError::Other(format!(
             "{} is not a regular file",
-            path_label(&path)
+            path_label(path)
         )));
     }
     // A group/other-writable store could have been planted or
@@ -1783,20 +1783,20 @@ fn open_store_file(path: &Path) -> Result<std::fs::File, StoreOpenError> {
         if meta.permissions().mode() & 0o077 != 0 {
             return Err(StoreOpenError::Other(format!(
                 "{} is group/other-accessible; refusing",
-                path_label(&path)
+                path_label(path)
             )));
         }
         if meta.uid() != effective_uid() {
             return Err(StoreOpenError::Other(format!(
                 "{} is owned by another user; refusing",
-                path_label(&path)
+                path_label(path)
             )));
         }
     }
     if meta.len() > MAX_STORE_BYTES {
         return Err(StoreOpenError::Other(format!(
             "store {} exceeds {MAX_STORE_BYTES} byte cap",
-            path_label(&path)
+            path_label(path)
         )));
     }
     Ok(file)
@@ -1828,17 +1828,17 @@ fn store_absent(path: &Path) -> bool {
 pub fn load(path: &Path) -> Result<Center, String> {
     use std::io::Read;
     let file = open_store_file(path).map_err(|e| match e {
-        StoreOpenError::Absent => format!("read {}: no such file", path_label(&path)),
+        StoreOpenError::Absent => format!("read {}: no such file", path_label(path)),
         StoreOpenError::Other(m) => m,
     })?;
     let mut text = String::new();
     file.take(MAX_STORE_BYTES + 1)
         .read_to_string(&mut text)
-        .map_err(|e| format!("read {}: {e}", path_label(&path)))?;
+        .map_err(|e| format!("read {}: {e}", path_label(path)))?;
     if text.len() as u64 > MAX_STORE_BYTES {
         return Err(format!(
             "store {} exceeds {MAX_STORE_BYTES} byte cap",
-            path_label(&path)
+            path_label(path)
         ));
     }
     deserialize(&text)
@@ -1871,11 +1871,11 @@ pub fn store_fingerprint(path: &Path) -> Result<Option<StoreFingerprint>, String
     let mut buf = Vec::new();
     file.take(MAX_STORE_BYTES + 1)
         .read_to_end(&mut buf)
-        .map_err(|e| format!("read {}: {e}", path_label(&path)))?;
+        .map_err(|e| format!("read {}: {e}", path_label(path)))?;
     if buf.len() as u64 > MAX_STORE_BYTES {
         return Err(format!(
             "store {} exceeds {MAX_STORE_BYTES} byte cap",
-            path_label(&path)
+            path_label(path)
         ));
     }
     Ok(Some(fingerprint_bytes(&buf)))
@@ -2344,7 +2344,7 @@ pub fn merge_centers(base: &Center, local: &Center, disk: &Center) -> Center {
                         .iter()
                         .chain(disk.schedules.schedules().iter())
                         .any(|s| crate::schedule::schedule_name_key(&s.name) == key)
-                        || allocated_schedule_names.iter().any(|k| *k == key);
+                        || allocated_schedule_names.contains(&key);
                     if !taken {
                         allocated_schedule_names.push(key);
                         d.name = candidate;
@@ -3678,13 +3678,13 @@ mod depth2_tests {
         for i in 0..40 {
             local
                 .post(
-                    NewNotification::new("mail", "Mail", &format!("Local {i}"), "b"),
+                    NewNotification::new("mail", "Mail", format!("Local {i}"), "b"),
                     NOW,
                 )
                 .unwrap();
             let out = disk
                 .post(
-                    NewNotification::new("cal", "Cal", &format!("Disk {i}"), "b"),
+                    NewNotification::new("cal", "Cal", format!("Disk {i}"), "b"),
                     NOW,
                 )
                 .unwrap();

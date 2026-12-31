@@ -906,7 +906,9 @@ fn well_known_base(transport: &dyn CalDavTransport, base: &ServerUrl) -> Option<
         return None;
     }
     let url = format!("{}/.well-known/caldav", base.origin());
-    for _ in 0..4 {
+    // Single probe: every outcome returns (redirect target,
+    // landed DAV base, or None); there is no retry loop.
+    {
         let request = CalDavRequest {
             method: "GET",
             url: url.clone(),
@@ -945,9 +947,8 @@ fn well_known_base(transport: &dyn CalDavTransport, base: &ServerUrl) -> Option<
         if matches!(response.status, 200 | 207 | 401) {
             return ServerUrl::parse(&url).ok();
         }
-        return None;
+        None
     }
-    None
 }
 
 /// One round's remote listing: the resources to plan against,
@@ -2470,9 +2471,9 @@ mod tests {
         store.add_calendar(Calendar::new("personal", "Personal", "#F06423"));
         for i in 0..30 {
             store.add_event(Event::new(
-                &format!("ev-{i}@crabby"),
+                format!("ev-{i}@crabby"),
                 "personal",
-                &format!("Event {i}"),
+                format!("Event {i}"),
                 DateTime::at(Date::new(2026, 12, 16).unwrap(), 9, 30),
                 DateTime::at(Date::new(2026, 12, 16).unwrap(), 10, 0),
             ));

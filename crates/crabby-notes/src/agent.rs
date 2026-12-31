@@ -1042,7 +1042,7 @@ impl AgentApi {
                 crate::bounded::bounded_echo(before.display_title()),
                 before.word_count(),
                 crate::bounded::bounded_echo(title.unwrap_or_else(|| before.display_title())),
-                body.map(|b| crate::markdown::word_count(b))
+                body.map(crate::markdown::word_count)
                     .unwrap_or_else(|| before.word_count())
             ),
             true,

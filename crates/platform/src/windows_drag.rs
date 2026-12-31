@@ -253,7 +253,7 @@ pub fn decode_cf_hdrop(bytes: &[u8]) -> Option<Vec<String>> {
         return None;
     }
     let wide = i32::from_le_bytes(bytes[16..20].try_into().ok()?) != 0;
-    if wide && offset % 2 != 0 {
+    if wide && !offset.is_multiple_of(2) {
         return None;
     }
     let list = bytes.get(offset..)?;

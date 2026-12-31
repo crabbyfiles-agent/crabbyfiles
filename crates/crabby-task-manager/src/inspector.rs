@@ -923,10 +923,10 @@ mod tests {
         assert_eq!(classify_fd_target("/home/u/doc.txt"), FdKind::File);
         // stat: pid (comm) state ppid ... utime field14 stime15
         let mut fields = vec!["S", "1"];
-        fields.extend(std::iter::repeat("0").take(9)); // fields 5..13
+        fields.extend(std::iter::repeat_n("0", 9)); // fields 5..13
         fields.push("300"); // utime
         fields.push("100"); // stime
-        fields.extend(std::iter::repeat("0").take(23)); // 16..38
+        fields.extend(std::iter::repeat_n("0", 23)); // 16..38
         fields.push("7"); // processor field 39
         let stat = format!("4242 (my (thread)) {}", fields.join(" "));
         let thread = parse_thread_stat(4242, &stat).unwrap();

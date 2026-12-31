@@ -2305,7 +2305,14 @@ fn draw_calendar(
 
     // Month header + navigation.
     let my = y + 138.0;
-    let title = format!("{} {}", MONTHS.get(app.cal_month.wrapping_sub(1) as usize).copied().unwrap_or("Unknown"), app.cal_year);
+    let title = format!(
+        "{} {}",
+        MONTHS
+            .get(app.cal_month.wrapping_sub(1) as usize)
+            .copied()
+            .unwrap_or("Unknown"),
+        app.cal_year
+    );
     text.draw_bold(p, &title, x + 28.0, my + 8.0, 19.0, pal.ink);
     for (label, id, dx) in [
         ("<", "cal-prev", -168.0),
@@ -2401,7 +2408,10 @@ fn draw_calendar(
         &format!(
             "{}, {} {} {}",
             WEEKDAYS[sel_wd as usize],
-            MONTHS.get(sm.wrapping_sub(1) as usize).copied().unwrap_or("Unknown"),
+            MONTHS
+                .get(sm.wrapping_sub(1) as usize)
+                .copied()
+                .unwrap_or("Unknown"),
             sd,
             sy
         ),

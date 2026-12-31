@@ -339,9 +339,9 @@ pub fn extract_reader(html: &str) -> ReaderDoc {
     let mut fallback = String::new();
 
     let push_text = |text: &str,
-                         block: &mut Option<(&'static str, String)>,
-                         fallback: &mut String,
-                         paragraphs_empty: bool| {
+                     block: &mut Option<(&'static str, String)>,
+                     fallback: &mut String,
+                     paragraphs_empty: bool| {
         if let Some((_, inner)) = block {
             inner.push_str(text);
         }

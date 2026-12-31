@@ -449,15 +449,25 @@ mod tests {
     fn fires_once_then_snooze_refires() {
         let mut e = ReminderEngine::new();
         let d = due("a", dt(10, 0), 15); // trigger 09:45
-        assert!(e.poll(&[d.clone()], dt(9, 44)).is_empty(), "not yet");
-        assert_eq!(e.poll(&[d.clone()], dt(9, 45)).len(), 1);
-        assert!(e.poll(&[d.clone()], dt(9, 46)).is_empty(), "no re-fire");
+        assert!(
+            e.poll(std::slice::from_ref(&d), dt(9, 44)).is_empty(),
+            "not yet"
+        );
+        assert_eq!(e.poll(std::slice::from_ref(&d), dt(9, 45)).len(), 1);
+        assert!(
+            e.poll(std::slice::from_ref(&d), dt(9, 46)).is_empty(),
+            "no re-fire"
+        );
         let key = ReminderKey::of(&d);
         let until = e.snooze(&key, SnoozePreset::TenMinutes, dt(9, 46)).unwrap();
         assert_eq!(until, dt(9, 56));
         assert_eq!(e.next_snooze_wakeup(), Some(dt(9, 56)));
-        assert!(e.poll(&[d.clone()], dt(9, 55)).is_empty());
-        assert_eq!(e.poll(&[d.clone()], dt(9, 56)).len(), 1, "snooze expiry");
+        assert!(e.poll(std::slice::from_ref(&d), dt(9, 55)).is_empty());
+        assert_eq!(
+            e.poll(std::slice::from_ref(&d), dt(9, 56)).len(),
+            1,
+            "snooze expiry"
+        );
         e.dismiss(&key);
         assert!(e
             .snooze(&key, SnoozePreset::FiveMinutes, dt(10, 0))
@@ -473,7 +483,7 @@ mod tests {
         assert_eq!(e.poll(&[d], dt(10, 10)).len(), 1);
         // First poll at 12:00: missed, never shown.
         let d2 = due("b", dt(10, 0), 15);
-        assert!(e.poll(&[d2.clone()], dt(12, 0)).is_empty());
+        assert!(e.poll(std::slice::from_ref(&d2), dt(12, 0)).is_empty());
         assert_eq!(e.state(&ReminderKey::of(&d2)), Some(ReminderState::Missed));
         // A day-before reminder for a future event still fires late.
         let d3 = due("c", dt(23, 0), 1440);
@@ -487,7 +497,7 @@ mod tests {
         let mut day2 = day1.clone();
         day2.occurrence_start = day2.occurrence_start.add_days(1);
         day2.trigger = day2.trigger.add_days(1);
-        assert_eq!(e.poll(&[day1.clone()], dt(8, 50)).len(), 1);
+        assert_eq!(e.poll(std::slice::from_ref(&day1), dt(8, 50)).len(), 1);
         e.dismiss(&ReminderKey::of(&day1));
         assert_eq!(
             e.poll(&[day2], dt(8, 50).add_days(1)).len(),
@@ -560,7 +570,7 @@ mod tests {
         );
         let mut e = ReminderEngine::new();
         let d = due("ev\t1", dt(10, 0), 15);
-        e.poll(&[d.clone()], dt(9, 45));
+        e.poll(std::slice::from_ref(&d), dt(9, 45));
         e.snooze(&ReminderKey::of(&d), SnoozePreset::OneHour, dt(9, 45));
         let back = ReminderEngine::deserialize(&e.serialize()).unwrap();
         assert_eq!(back, e);
