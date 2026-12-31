@@ -156,6 +156,32 @@ and does not imply that every planned asset shipped.
       `Form: AcroForm`, 3 pages, `pdftotext` extracts
       "Ada Lovelace". Box stays unchecked until the full
       workspace count is recorded.)
+      (2026-12-31 measured, main `0b04cc45b`, offline:
+      full workspace count assembled per package group
+      (51 packages, `CARGO_PROFILE_DEV_DEBUG=0`, `-j1`,
+      test threads 1-4; a single `--workspace` invocation
+      OOM-killed this VM at crabby-backup under parallel
+      load): **32,631 passed, 20 failed, 12 ignored**.
+      Not green; box stays unchecked. Failures:
+      7 deterministic crabby-agent registry/schema tests
+      (registry measured 1305 vs pinned 1295 in
+      `suite_actions_and_registry_listing`,
+      `session_readonly_excludes_sensitive_and_unavailable_never_grantable`,
+      `editor_whole_app_verbs_are_dispatched_with_gates`,
+      `mcp_listing_matches_registry_and_hides_client_confirmation_for_destructive`,
+      `registry_lists_all_four_apps_with_honest_availability`;
+      facade set mismatch in
+      `every_facade_action_registered_exactly_once`;
+      `mail.plan_imap_session` schema property
+      `capabilities` collides with a reserved authority
+      key in `every_verb_schema_is_well_formed_and_enforced`);
+      10 perf-bound render pdf decoy-enumeration tests
+      (proof201/215-223, time-bound panics under load at
+      opt0; proof201 passes alone, the 9 decoy tests
+      still fail filtered under load); 2 firewall timing
+      tests and editor `proof19_sort_entries` pass alone
+      (load flakes). Registry/schema fix and a green
+      recount stay owed.)
 - [ ] `cargo fmt --check` and clippy clean (zero warnings).
       (2026-12-31 partial, main `ac99c19f1`: fmt drift fixed
       mechanically, 84 hunks / 33 files, `cargo fmt --all --
@@ -431,6 +457,17 @@ and does not imply that every planned asset shipped.
       left 0 files and reinstall + uninstall repeated clean.
       Real `~/.local` install and desktop-environment launch/icon
       rendering still owed, so this box stays unchecked.)
+      (2026-12-31 suite launch sweep, main `76c435df3`: offline
+      release build (`-j1`; `-j2` OOM-killed at crabby-agent-host
+      LTO) of all 40 catalog binaries, each launched under Xvfb
+      1280x800 with a fresh HOME, alive/RSS sampled at 4s —
+      37/37 GUI apps alive, RSS 5,348 kB (crabby-wm) to
+      36,544 kB (crabby-agent-host), median 13,692 kB;
+      crabbyfiles 29,148 kB on CPU presentation (no Vulkan ICD);
+      the 3 CLI entries probed with `--help` (crabby-agent-mcp
+      rc=0, crabby-agent/crabby-compat rc=2 usage). No launch
+      failures. Headless Xvfb only: real desktop-entry launch
+      and icon rendering still owed, box stays unchecked.)
 - [ ] Smoke test: navigate, search, copy/paste, trash, rename, tabs, dual
       pane, dark mode, nearby-share dialog.
       (2026-12-31 partial, main `bb79ee5f8`: crabbyfiles bin tests
