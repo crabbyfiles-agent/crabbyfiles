@@ -367,7 +367,7 @@ mod tests {
         assert_eq!(parse_scale_override("150").unwrap().get(), 1.5);
         assert_eq!(parse_scale_override("3/2").unwrap().get(), 1.5);
         assert_eq!(parse_scale_override(" 2 ").unwrap().get(), 2.0);
-        assert_eq!(parse_scale_override("").is_none(), true);
+        assert!(parse_scale_override("").is_none());
         assert!(parse_scale_override("banana").is_none());
         assert!(parse_scale_override("-1").is_none());
         assert!(parse_scale_override("1/0").is_none());

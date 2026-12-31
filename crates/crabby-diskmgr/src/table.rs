@@ -781,7 +781,9 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
                     }
                     {
                         let units: Vec<u16> = e[56..128]
-                            .chunks_exact(2)
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
                             .map(|c| u16::from_le_bytes([c[0], c[1]]))
                             .collect();
                         if let Some(nul) = units.iter().position(|&u| u == 0) {
@@ -804,7 +806,9 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
                     }
                     let tg = guid_str(&e[0..16]);
                     let name_units: Vec<u16> = e[56..128]
-                        .chunks_exact(2)
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
                         .map(|c| u16::from_le_bytes([c[0], c[1]]))
                         .take_while(|&u| u != 0)
                         .collect();
@@ -1355,10 +1359,7 @@ fn probe_candidate_plausible_inner(
         ranges.push((p.first_lba, p.last_lba));
     }
     ranges.sort_unstable();
-    if ranges.windows(2).any(|w| w[1].0 <= w[0].1) {
-        return false;
-    }
-    true
+    !ranges.windows(2).any(|w| w[1].0 <= w[0].1)
 }
 
 /// Read-only header probe of a device path (never writes). Errors are
@@ -1651,8 +1652,7 @@ impl FstabEntry {
         // Last ro/rw wins, matching mount option application order.
         self.options
             .iter()
-            .filter(|o| matches!(o.as_str(), "ro" | "rw"))
-            .last()
+            .rfind(|o| matches!(o.as_str(), "ro" | "rw"))
             .map(String::as_str)
             == Some("ro")
     }
@@ -1679,10 +1679,7 @@ pub fn parse_fstab(text: &str) -> Vec<FstabEntry> {
         // fstab fields are separated by ASCII space/tab only; NBSP
         // and other Unicode spaces stay inside a field and then
         // fail the cleanliness check below.
-        let f: Vec<&str> = line
-            .split(|c| c == ' ' || c == '\t')
-            .filter(|x| !x.is_empty())
-            .collect();
+        let f: Vec<&str> = line.split([' ', '\t']).filter(|x| !x.is_empty()).collect();
         if !(3..=6).contains(&f.len()) {
             continue;
         }
@@ -1827,7 +1824,7 @@ fn unescape_octal(s: &str) -> String {
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'\\'
-            && i + 3 < b.len() + 0
+            && i + 3 < b.len()
             && i + 4 <= b.len()
             && b[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c))
         {
@@ -2032,17 +2029,15 @@ impl DiskPrefs {
         })?;
         // Refuse a symlinked config/crabby directory: it would
         // redirect the atomic replace into another tree.
-        for ancestor in [dir.parent(), Some(dir)] {
-            if let Some(a) = ancestor {
-                if std::fs::symlink_metadata(a)
-                    .map(|m| m.file_type().is_symlink())
-                    .unwrap_or(false)
-                {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "prefs directory is a symlink; refusing to save through it",
-                    ));
-                }
+        for a in [dir.parent(), Some(dir)].into_iter().flatten() {
+            if std::fs::symlink_metadata(a)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "prefs directory is a symlink; refusing to save through it",
+                ));
             }
         }
         std::fs::create_dir_all(dir)?;
@@ -2889,7 +2884,7 @@ mod proof39_tests {
         assert_eq!(p.theme, "dark");
         assert!(p.show_pseudo);
         assert_eq!(p.selected_disk.as_deref(), Some("sda"));
-        assert_eq!(DiskPrefs::parse("show_pseudo=yes\n").show_pseudo, false);
+        assert!(!DiskPrefs::parse("show_pseudo=yes\n").show_pseudo);
         assert!(DiskPrefs::parse("selected_disk=../evil\n")
             .selected_disk
             .is_none());
@@ -3000,7 +2995,7 @@ mod proof168_tests {
         ] {
             assert_eq!(DiskPrefs::parse(bad), DiskPrefs::default(), "{bad:?}");
         }
-        assert_eq!(DiskPrefs::parse("show_pseudo= true\n").show_pseudo, false);
+        assert!(!DiskPrefs::parse("show_pseudo= true\n").show_pseudo);
         assert!(DiskPrefs::parse("selected_disk= sda\n")
             .selected_disk
             .is_none());

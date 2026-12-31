@@ -500,7 +500,7 @@ fn proof84_chain_issuer_eku_constrains() {
         issuer.extensions = vec![("2.5.29.37".into(), false, value)];
         let mut roots = RootStore::new();
         roots.add_certificate(issuer);
-        let err = verify_chain(&[leaf.clone()], &roots, "example.com", 100)
+        let err = verify_chain(std::slice::from_ref(&leaf), &roots, "example.com", 100)
             .unwrap_err()
             .to_string();
         assert_eq!(
