@@ -94,6 +94,19 @@ and does not imply that every planned asset shipped.
       shots). Draft release notes prepared (v0.2.0:
       `docs/releases/v0.2.0-draft-notes.md`) with the planned
       asset set and honest limits.
+      (2026-12-31 partial, main `c235f8c61`: updates page +
+      doc links re-proven and now gate-guarded —
+      `site/check-updates.py` OK (feed/sitemap well-formed,
+      3 dated articles anchors unique/descending, no emoji,
+      feed links match HTML anchors, 19 app links ==
+      generated paths) and `tools/check-doc-links.py` OK
+      (local Markdown links/anchors valid), both wired into
+      `packaging/test-packaging.py` with fixture mutations
+      (renamed article anchor and broken local link fail);
+      full test-packaging run green. Nothing submitted/
+      signed/spent; live site deploy and outreach stay
+      chief/Roshan, screenshots/README accuracy still owed,
+      so this box stays unchecked.)
 
 ## Quality gates
 - [ ] `cargo test --workspace` green (record the count).

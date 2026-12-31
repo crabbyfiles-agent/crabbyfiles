@@ -46,6 +46,13 @@ where:
   hashes/URLs match the v0.2.0 snapshot), and fails on a
   fixture with a DO NOT SUBMIT marker stripped (prep only --
   nothing submitted, store accounts/submission stay manual);
+- site/check-updates.py passes (feed/sitemap well-formed,
+  dated article anchors unique/descending, no emoji, feed
+  links match HTML anchors, app links == generated paths),
+  and fails on a fixture with a renamed article anchor;
+  tools/check-doc-links.py passes, and fails on a fixture
+  with a broken local Markdown link (offline checks only --
+  live site deploy/outreach stay manual);
 - android/check-android.py passes, and fails on a fixture whose
   Protocol.kt frame kind drifts from crates/core/src/nearby.rs
   (static lockstep only -- Gradle/device build still owed);
@@ -220,6 +227,51 @@ def test_checker(rows, tmp):
     check(proc.returncode == 1 and "missing DO NOT SUBMIT" in proc.stdout,
           "store-prep check fails on stripped DO NOT SUBMIT marker "
           "(prep manifests must never look submittable)")
+    proc = run([sys.executable, "site/check-updates.py"])
+    check(proc.returncode == 0 and "all checks passed" in proc.stdout,
+          "updates-page check passes (feed/sitemap/anchors/app links)")
+    updates = tmp / "updates-fixture"
+    shutil.copytree(ROOT / "site", updates / "site")
+    for page in ROOT.glob("apps/*/generated/website-page.json"):
+        dest = updates / "apps" / page.parent.parent.name / "generated"
+        dest.mkdir(parents=True, exist_ok=True)
+        shutil.copy(page, dest / "website-page.json")
+    def updates_on_fixture():
+        return run([sys.executable,
+                    str(updates / "site/check-updates.py")])
+    check(updates_on_fixture().returncode == 0,
+          "updates-page check passes on unmutated fixture")
+    page_html = updates / "site/updates.html"
+    page_html.write_text(page_html.read_text().replace(
+        'id="2026-12-25-app-spotlight-files"',
+        'id="2026-12-25-renamed-anchor"', 1))
+    proc = updates_on_fixture()
+    check(proc.returncode == 1 and "FAIL" in proc.stdout,
+          "updates-page check fails on renamed article anchor "
+          "(feed links must match HTML anchors)")
+    proc = run([sys.executable, "tools/check-doc-links.py"])
+    check(proc.returncode == 0
+          and "links and anchors are valid" in proc.stdout,
+          f"doc-links check passes ({proc.stdout.strip()})")
+    doclinks = tmp / "doclinks-fixture"
+    (doclinks / "tools").mkdir(parents=True)
+    shutil.copy(ROOT / "tools/check-doc-links.py",
+                doclinks / "tools/check-doc-links.py")
+    (doclinks / "README.md").write_text(
+        "# Fixture\n\nSee [guide](docs/GUIDE.md).\n")
+    (doclinks / "CONTRIBUTING.md").write_text("# Contributing\n")
+    (doclinks / "docs").mkdir()
+    (doclinks / "docs/GUIDE.md").write_text("# Guide\n")
+    def doclinks_on_fixture():
+        return run([sys.executable,
+                    str(doclinks / "tools/check-doc-links.py")])
+    check(doclinks_on_fixture().returncode == 0,
+          "doc-links check passes on unmutated fixture")
+    (doclinks / "README.md").write_text(
+        "# Fixture\n\nSee [guide](docs/MISSING.md).\n")
+    proc = doclinks_on_fixture()
+    check(proc.returncode == 1 and "MISSING.md" in proc.stdout,
+          "doc-links check fails on broken local Markdown link")
     for script in ("packaging/aur/check-aur.py",
                    "packaging/check-suite-catalog.py"):
         for bad in (["--root", ".", "--root", "."],
