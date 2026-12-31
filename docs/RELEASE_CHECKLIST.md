@@ -132,6 +132,17 @@ and does not imply that every planned asset shipped.
       import moved into tests mod, same claimed file);
       login diagnostics 32 -> 11 unique, eventviewer
       33 -> 12 unique, remaining manual/API lints
+      counted. Other crates still owed.
+      2026-12-31 crabby-installer + platform crates
+      (audit-order next, main `57e8528c6`, workspace
+      6,547 unique; suite-ui visual-held, launcher
+      held lane and devmgr held until #2549 skipped):
+      machine-applicable fixes only, diff reviewed
+      (platform `as_chunks` machine hunks needed the
+      array deref restored in 3 spots — the raw
+      suggestion did not compile); installer
+      diagnostics 34 -> 13 unique, platform
+      39 -> 19 unique, remaining manual/API lints
       counted. Other crates still owed.)
 - [x] Parser fuzz suite passes (`crates/core/tests/fuzz_parsers.rs`).
       (2026-12-31, main `ac99c19f1`: 9/9 passed offline —

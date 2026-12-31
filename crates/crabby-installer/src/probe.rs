@@ -2215,12 +2215,11 @@ pub fn requirements_from_facts(
         .map(|(_, online)| *online)
         .collect();
     // Conflicting mains evidence is not on-AC by any()-wins.
-    let mains_conflict =
-        mains.iter().any(|o| *o == Some(true)) && mains.iter().any(|o| *o == Some(false));
+    let mains_conflict = mains.contains(&Some(true)) && mains.contains(&Some(false));
     if mains_conflict {
         notes.push("conflicting mains power evidence; power check is a warning".into());
     }
-    let on_ac_power = if !mains_conflict && mains.iter().any(|o| *o == Some(true)) {
+    let on_ac_power = if !mains_conflict && mains.contains(&Some(true)) {
         true
     } else if mains_conflict {
         false

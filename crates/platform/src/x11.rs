@@ -2113,8 +2113,10 @@ impl X11Window {
                                 XA_ATOM,
                             ) {
                                 types = bytes
-                                    .chunks_exact(8)
-                                    .map(|c| u64::from_ne_bytes(c.try_into().unwrap()))
+                                    .as_chunks::<8>()
+                                    .0
+                                    .iter()
+                                    .map(|c| u64::from_ne_bytes(*c))
                                     .collect();
                             }
                         }
@@ -2127,8 +2129,8 @@ impl X11Window {
                         if let Some((_ty, _fmt, bytes)) =
                             self.read_foreign_property(source, self.atoms.xdnd_action_list, XA_ATOM)
                         {
-                            for chunk in bytes.chunks_exact(8) {
-                                let atom = u64::from_ne_bytes(chunk.try_into().unwrap());
+                            for chunk in bytes.as_chunks::<8>().0 {
+                                let atom = u64::from_ne_bytes(*chunk);
                                 if let Some(action) = self.action_for_atom(atom) {
                                     if !self.xdnd_offered.contains(&action) {
                                         self.xdnd_offered.push(action);
@@ -3305,23 +3307,21 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let target_thread = std::thread::spawn(move || {
             for _ in 0..200 {
-                match target.next_event(Duration::from_millis(100)) {
-                    Some(Event::DropFiles {
-                        paths,
-                        x,
-                        y,
-                        action,
-                        source_deletes,
-                    }) => {
-                        // The finish is held until confirmed; a
-                        // performed Move would delete at the source.
-                        assert_eq!(action, Some(crate::dnd::DropAction::Copy));
-                        assert!(!source_deletes);
-                        target.confirm_external_drop(true);
-                        let _ = tx.send((paths, x, y));
-                        return;
-                    }
-                    _ => {}
+                if let Some(Event::DropFiles {
+                    paths,
+                    x,
+                    y,
+                    action,
+                    source_deletes,
+                }) = target.next_event(Duration::from_millis(100))
+                {
+                    // The finish is held until confirmed; a
+                    // performed Move would delete at the source.
+                    assert_eq!(action, Some(crate::dnd::DropAction::Copy));
+                    assert!(!source_deletes);
+                    target.confirm_external_drop(true);
+                    let _ = tx.send((paths, x, y));
+                    return;
                 }
             }
         });
