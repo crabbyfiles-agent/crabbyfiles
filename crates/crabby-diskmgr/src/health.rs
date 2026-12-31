@@ -646,10 +646,13 @@ pub fn parse_ata_smart(data: &[u8], thresholds: Option<&[u8]>) -> Result<AtaSmar
                 }
                 // First wins: an appended duplicate must not
                 // lower a threshold and hide a failure.
-                if threshold_by_id.contains_key(&id) {
-                    warnings.push(format!("duplicate SMART threshold for attribute {id}"));
-                } else {
-                    threshold_by_id.insert(id, e[1]);
+                match threshold_by_id.entry(id) {
+                    std::collections::hash_map::Entry::Occupied(_) => {
+                        warnings.push(format!("duplicate SMART threshold for attribute {id}"));
+                    }
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(e[1]);
+                    }
                 }
             }
         }
@@ -987,7 +990,7 @@ impl AtaSmart {
             ));
         }
         if let Some(temp) = temps.iter().copied().filter(|t| *t != 0).max() {
-            if temp < -20 || temp > 100 {
+            if !(-20..=100).contains(&temp) {
                 reasons.push((
                     HealthVerdict::Warning,
                     format!("implausible drive temperature {temp} C; sensor data may be corrupt"),
@@ -1123,7 +1126,9 @@ fn gpt_entry_structural_problems(
             ));
         }
         let units: Vec<u16> = e[56..128]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         if let Some(nul) = units.iter().position(|&u| u == 0) {
@@ -1216,7 +1221,7 @@ enum BackupHeaderProbe {
 /// destroyed primary header still has a backup; reporting it as
 /// "not GPT" would hide the only recovery source.
 fn backup_header_probe(image: &[u8], sector_size: usize) -> BackupHeaderProbe {
-    if image.len() % sector_size != 0 || image.len() < sector_size * 2 {
+    if !image.len().is_multiple_of(sector_size) || image.len() < sector_size * 2 {
         return BackupHeaderProbe::Unknown;
     }
     let off = image.len() - sector_size;
@@ -1431,7 +1436,7 @@ pub fn assess_gpt_image(image: &[u8], sector_size: usize) -> GptAssessment {
     for w in &primary_structural {
         notes.push(format!("primary structural warning: {w}"));
     }
-    let aligned = sector_size > 0 && image.len() % sector_size == 0;
+    let aligned = sector_size > 0 && image.len().is_multiple_of(sector_size);
     if !aligned {
         notes.push(format!(
             "image length {} is not a multiple of the {sector_size}-byte sector size; \

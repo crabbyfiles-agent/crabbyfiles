@@ -313,11 +313,11 @@ impl Text {
             if cache.len() >= 4096 && !cache.contains_key(&key) {
                 cache.clear();
             }
-            if !cache.contains_key(&key) {
+            cache.entry(key).or_insert_with(|| {
                 let gid = font.glyph_id(ch);
                 let adv = font.advance(gid) * size / font.units_per_em() as f32;
-                cache.insert(key, (font.rasterize(gid, ds), adv));
-            }
+                (font.rasterize(gid, ds), adv)
+            });
             let (bmp, adv) = &cache[&key];
             let adv = *adv;
             p.glyph_at(
@@ -3870,7 +3870,7 @@ fn main() {
             Ok(t) => {
                 println!(
                     "{} table{} header_crc={:?} entries_crc={:?}",
-                    disp(&t.kind),
+                    disp(t.kind),
                     t.disk_guid
                         .as_ref()
                         .map(|g| format!(" {}", disp(g)))

@@ -143,6 +143,16 @@ and does not imply that every planned asset shipped.
       suggestion did not compile); installer
       diagnostics 34 -> 13 unique, platform
       39 -> 19 unique, remaining manual/API lints
+      counted. Other crates still owed.
+      2026-12-31 crabby-diskmgr crate (audit-order
+      next, main `5e5778962`, search held):
+      machine-applicable fixes only, diff reviewed
+      (health `map_entry` machine hunk did not
+      compile — entry variable shadowed the SMART
+      entry slice; rewritten as an explicit
+      Occupied/Vacant match, same claimed file,
+      first-wins preserved); diskmgr diagnostics
+      43 -> 10 unique, remaining manual lints
       counted. Other crates still owed.)
 - [x] Parser fuzz suite passes (`crates/core/tests/fuzz_parsers.rs`).
       (2026-12-31, main `ac99c19f1`: 9/9 passed offline —
