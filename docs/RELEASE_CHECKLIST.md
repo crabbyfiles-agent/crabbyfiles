@@ -116,6 +116,17 @@ and does not imply that every planned asset shipped.
       full test-packaging run green. Fixture/offline evidence
       only; live guest/VM proof, screenshots/README accuracy
       and live site deploy stay owed, box stays unchecked.)
+      (2026-12-31 partial, main `c7bed86a0`: last unwired
+      offline checkers now gate-guarded —
+      `packaging/distro/check-persistence.py` passes both
+      shipped templates (home-only union, explicit full
+      union) and refuses an outside-home fixture path, and
+      `tools/signing/test_release_dry_run.py` 6/6 regressions
+      pass, both wired into `packaging/test-packaging.py`;
+      full test-packaging run green. Nothing submitted/
+      signed/spent; green ISO/QEMU/LUKS/USB runs, live update
+      smoke, screenshots/README accuracy and live site deploy
+      stay owed, box stays unchecked.)
 
 ## Quality gates
 - [ ] `cargo test --workspace` green (record the count).
