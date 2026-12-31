@@ -899,7 +899,7 @@ mod tests {
         assert_eq!(plan.report.working_windows, 10);
         assert!(plan.slots.iter().all(|s| {
             let h = s.local_start.time.hour;
-            h < 12 || h >= 13
+            !(12..13).contains(&h)
         }));
     }
 
@@ -1251,7 +1251,7 @@ mod tests {
         for ev in &events {
             if let Some(n) = ev.id.strip_prefix("ev-") {
                 let n: u32 = n.parse().unwrap();
-                assert_eq!(ev.busy, n % 2 == 0, "{}", ev.id);
+                assert_eq!(ev.busy, n.is_multiple_of(2), "{}", ev.id);
             }
         }
         // Both duplicate occurrences read the first series.

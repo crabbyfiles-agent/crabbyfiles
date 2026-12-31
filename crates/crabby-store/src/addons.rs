@@ -836,7 +836,7 @@ mod tests {
             .join("\n");
         assert!(plan.contains("meets the 1.2 requirement"), "{plan}");
         assert!(book.collection_quote("com.example.nope").is_err());
-        assert!(version_at_least("2.0", "10.0").unwrap() == false);
+        assert!(!version_at_least("2.0", "10.0").unwrap());
     }
 
     #[test]

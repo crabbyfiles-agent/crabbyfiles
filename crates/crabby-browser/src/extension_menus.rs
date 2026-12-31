@@ -1739,10 +1739,7 @@ impl ExtensionMenus {
     /// register paths dispatch uses.
     pub fn save_state(&self) -> String {
         fn field(out: &mut String, value: &str) {
-            out.push_str(&value.len().to_string());
-            out.push('\n');
-            out.push_str(value);
-            out.push('\n');
+            foundation::field::write_len_field(out, value);
         }
         fn opt_field(out: &mut String, value: Option<&str>) {
             match value {

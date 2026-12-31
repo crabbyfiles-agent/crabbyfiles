@@ -5650,7 +5650,7 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let args = match parse_args(argv.into_iter()) {
+    let args = match parse_args(argv) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("crabby-security: {}", term(&e.to_string()));
@@ -6971,7 +6971,8 @@ mod sidebar_token_tests {
             }
             .metrics()
         };
-        for nominal in [248.0] {
+        {
+            let nominal = 248.0;
             assert_eq!(
                 crabby_suite_ui::sidebar_token_with(at(100), nominal),
                 nominal

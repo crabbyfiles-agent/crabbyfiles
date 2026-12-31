@@ -683,9 +683,7 @@ pub fn username_for_uid(content: &str, uid: u32) -> Option<String> {
         // First row for the uid claims it even with a
         // non-canonical gid (proof22): it resolves to no
         // login identity, never to a later twin.
-        if parse_canonical_id(f[3]).is_none() {
-            return None;
-        }
+        parse_canonical_id(f[3])?;
         if !claimed {
             claimed = true;
             // An overlong, `\r`-bearing, or wrong-field-count
@@ -1117,10 +1115,7 @@ pub fn parse_default_route(content: &str) -> Option<String> {
     }
     let mut lines = content.lines();
     let first = lines.next()?;
-    let header: Vec<&str> = first
-        .split(|c| c == ' ' || c == '\t')
-        .filter(|f| !f.is_empty())
-        .collect();
+    let header: Vec<&str> = first.split([' ', '\t']).filter(|f| !f.is_empty()).collect();
     let base = [
         "Iface",
         "Destination",
@@ -1171,7 +1166,7 @@ pub fn parse_default_route(content: &str) -> Option<String> {
             continue;
         }
         let f: Vec<&str> = line
-            .split(|c| c == ' ' || c == '\t')
+            .split([' ', '\t'])
             .filter(|x| !x.is_empty())
             .take(64)
             .collect();
@@ -1293,7 +1288,7 @@ pub fn parse_wireless(content: &str) -> Vec<(String, f64)> {
             continue;
         }
         let fields: Vec<&str> = rest
-            .split(|c| c == ' ' || c == '\t')
+            .split([' ', '\t'])
             .filter(|x| !x.is_empty())
             .take(64)
             .collect();
@@ -4261,9 +4256,9 @@ mod proof134_tests {
             None
         );
         assert_eq!(
-            parse_default_route(&format!(
+            parse_default_route(
                 "Iface Destination Gateway Flags\neth0 00000000 0101A8C0 0003 0 0 100 00000000\n"
-            )),
+            ),
             None
         );
         // CRLF is not /proc shape.

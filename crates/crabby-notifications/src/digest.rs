@@ -774,7 +774,7 @@ pub fn merge_digest(base: &DigestQueue, local: &DigestQueue, disk: &DigestQueue)
     // Indexed by id (first entry per id wins, exactly like
     // the old per-id linear finds): ids x entries x 3 sides
     // was quadratic in the queue size.
-    fn by_id<'a>(queue: &'a DigestQueue) -> std::collections::HashMap<u64, &'a DigestEntry> {
+    fn by_id(queue: &DigestQueue) -> std::collections::HashMap<u64, &DigestEntry> {
         let mut map = std::collections::HashMap::with_capacity(queue.entries().len());
         for e in queue.entries() {
             map.entry(e.notification_id).or_insert(e);

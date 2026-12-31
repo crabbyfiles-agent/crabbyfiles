@@ -1619,7 +1619,7 @@ mod login_depth_tests {
         let users: Vec<LoginUser> = (0..513)
             .map(|i| {
                 LoginUser::new(
-                    &format!("user{i}"),
+                    format!("user{i}"),
                     "Alice",
                     1000 + i as u32,
                     "/bin/bash",
@@ -2262,7 +2262,7 @@ mod login_redact_migration_tests {
         let mut users: Vec<LoginUser> = (0..512)
             .map(|i| {
                 LoginUser::new(
-                    &format!("user{i}"),
+                    format!("user{i}"),
                     "U",
                     1000 + i as u32,
                     "/bin/bash",

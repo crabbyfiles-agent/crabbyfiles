@@ -200,7 +200,7 @@ fn known_time(sort_key: i64) -> bool {
 
 /// Events sorted oldest-first by (sort_key, id): the canonical
 /// order every analysis below walks.
-fn sorted_refs<'a>(events: &'a [Event]) -> Vec<&'a Event> {
+fn sorted_refs(events: &[Event]) -> Vec<&Event> {
     let mut refs: Vec<&Event> = events.iter().collect();
     refs.sort_by(|a, b| a.sort_key.cmp(&b.sort_key).then_with(|| a.id.cmp(&b.id)));
     refs

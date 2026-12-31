@@ -41,6 +41,42 @@ where:
   core Info.plist version is hardcoded instead of the
   __VERSION__ token (static check only -- Gatekeeper/real-Mac
   smoke still owed);
+- packaging/stores/check-stores.py passes (191 generated
+  DO-NOT-SUBMIT prep manifests, 19 apps x 8 channels,
+  hashes/URLs match the v0.2.0 snapshot), and fails on a
+  fixture with a DO NOT SUBMIT marker stripped (prep only --
+  nothing submitted, store accounts/submission stay manual);
+- site/check-updates.py passes (feed/sitemap well-formed,
+  dated article anchors unique/descending, no emoji, feed
+  links match HTML anchors, app links == generated paths),
+  and fails on a fixture with a renamed article anchor;
+  tools/check-doc-links.py passes, and fails on a fixture
+  with a broken local Markdown link (offline checks only --
+  live site deploy/outreach stay manual);
+- tools/test_check_doc_links.py regressions pass (15 offline
+  unittest cases for the doc-links checker) and
+  packaging/guest-agent/test-guest-agent-proof46.py passes
+  29/29 hostile/false-ready guest-agent checks (fixture
+  evidence only -- live guest/VM proof still owed);
+- packaging/distro/check-persistence.py passes both shipped
+  templates (home-only union and explicit full union), and
+  fails on a fixture conf with a path outside the live
+  user's home (read-only design check -- green ISO/QEMU/
+  LUKS/USB runs still owed);
+- tools/signing/test_release_dry_run.py regressions pass
+  (6 offline unittest cases for release-dry-run failure
+  handling and zip checks -- live update smoke still owed,
+  nothing signed/submitted);
+- tools/signing/test_generate_winget.py regressions pass
+  (19 offline unittest cases for the winget manifest
+  generator; pinned as a packaging.yml step but executed
+  by nothing locally while workflows are disabled --
+  winget submission still owed, nothing submitted);
+- distro harness dry-runs pass (qemu-persistence
+  --dry-run/--luks-dry-run, qemu-install --dry-run,
+  qemu-powerloss --dry-run; plan/fixture plumbing only,
+  no ISO boot -- green ISO/QEMU/LUKS/USB runs,
+  execute_real and guest journal still owed);
 - android/check-android.py passes, and fails on a fixture whose
   Protocol.kt frame kind drifts from crates/core/src/nearby.rs
   (static lockstep only -- Gradle/device build still owed);
@@ -193,6 +229,129 @@ def test_checker(rows, tmp):
           "AUR check fails on pkgbase desync")
     srcinfo.write_text(srcinfo.read_text().replace(
         "pkgbase = other", "pkgbase = crabbyfiles"))
+    proc = run([sys.executable, "packaging/stores/check-stores.py"])
+    check(proc.returncode == 0 and "191 generated files" in proc.stdout,
+          f"store-prep manifest check passes ({proc.stdout.strip()})")
+    stores = tmp / "stores-fixture"
+    shutil.copytree(ROOT / "packaging/stores",
+                    stores / "packaging/stores")
+    for meta in ROOT.glob("apps/*/generated/listing-metadata.json"):
+        dest = stores / "apps" / meta.parent.parent.name / "generated"
+        dest.mkdir(parents=True, exist_ok=True)
+        shutil.copy(meta, dest / "listing-metadata.json")
+    def stores_on_fixture():
+        return run([sys.executable,
+                    str(stores / "packaging/stores/check-stores.py")])
+    check(stores_on_fixture().returncode == 0,
+          "store-prep check passes on unmutated fixture")
+    scoop = sorted((stores / "packaging/stores/generated/scoop")
+                   .glob("*.json"))[0]
+    scoop.write_text(scoop.read_text().replace("DO NOT SUBMIT", ""))
+    proc = stores_on_fixture()
+    check(proc.returncode == 1 and "missing DO NOT SUBMIT" in proc.stdout,
+          "store-prep check fails on stripped DO NOT SUBMIT marker "
+          "(prep manifests must never look submittable)")
+    proc = run([sys.executable, "site/check-updates.py"])
+    check(proc.returncode == 0 and "all checks passed" in proc.stdout,
+          "updates-page check passes (feed/sitemap/anchors/app links)")
+    updates = tmp / "updates-fixture"
+    shutil.copytree(ROOT / "site", updates / "site")
+    for page in ROOT.glob("apps/*/generated/website-page.json"):
+        dest = updates / "apps" / page.parent.parent.name / "generated"
+        dest.mkdir(parents=True, exist_ok=True)
+        shutil.copy(page, dest / "website-page.json")
+    def updates_on_fixture():
+        return run([sys.executable,
+                    str(updates / "site/check-updates.py")])
+    check(updates_on_fixture().returncode == 0,
+          "updates-page check passes on unmutated fixture")
+    page_html = updates / "site/updates.html"
+    page_html.write_text(page_html.read_text().replace(
+        'id="2026-12-25-app-spotlight-files"',
+        'id="2026-12-25-renamed-anchor"', 1))
+    proc = updates_on_fixture()
+    check(proc.returncode == 1 and "FAIL" in proc.stdout,
+          "updates-page check fails on renamed article anchor "
+          "(feed links must match HTML anchors)")
+    proc = run([sys.executable, "tools/check-doc-links.py"])
+    check(proc.returncode == 0
+          and "links and anchors are valid" in proc.stdout,
+          f"doc-links check passes ({proc.stdout.strip()})")
+    doclinks = tmp / "doclinks-fixture"
+    (doclinks / "tools").mkdir(parents=True)
+    shutil.copy(ROOT / "tools/check-doc-links.py",
+                doclinks / "tools/check-doc-links.py")
+    (doclinks / "README.md").write_text(
+        "# Fixture\n\nSee [guide](docs/GUIDE.md).\n")
+    (doclinks / "CONTRIBUTING.md").write_text("# Contributing\n")
+    (doclinks / "docs").mkdir()
+    (doclinks / "docs/GUIDE.md").write_text("# Guide\n")
+    def doclinks_on_fixture():
+        return run([sys.executable,
+                    str(doclinks / "tools/check-doc-links.py")])
+    check(doclinks_on_fixture().returncode == 0,
+          "doc-links check passes on unmutated fixture")
+    (doclinks / "README.md").write_text(
+        "# Fixture\n\nSee [guide](docs/MISSING.md).\n")
+    proc = doclinks_on_fixture()
+    check(proc.returncode == 1 and "MISSING.md" in proc.stdout,
+          "doc-links check fails on broken local Markdown link")
+    proc = run([sys.executable, "tools/test_check_doc_links.py"])
+    check(proc.returncode == 0 and "Ran 15 tests" in proc.stderr
+          and proc.stderr.rstrip().endswith("OK"),
+          "doc-links regression suite passes (15 tests)")
+    proc = run([sys.executable,
+                "packaging/guest-agent/test-guest-agent-proof46.py"])
+    check(proc.returncode == 0
+          and "29/29 checks passed" in proc.stdout,
+          "guest-agent proof46 hostile suite passes (29/29, "
+          "fixture evidence only)")
+    proc = run([sys.executable,
+                "packaging/distro/check-persistence.py"])
+    check(proc.returncode == 0
+          and "home-only union" in proc.stdout,
+          "persistence check passes home-only template")
+    proc = run([sys.executable,
+                "packaging/distro/check-persistence.py",
+                "--full-union"])
+    check(proc.returncode == 0
+          and "full union (explicit)" in proc.stdout,
+          "persistence check passes full-union template")
+    bad_conf = tmp / "bad-persistence.conf"
+    bad_conf.write_text("/etc union\n")
+    proc = run([sys.executable,
+                "packaging/distro/check-persistence.py",
+                str(bad_conf)])
+    check(proc.returncode == 1
+          and "outside the live user's home" in proc.stdout,
+          "persistence check fails on outside-home path")
+    proc = run([sys.executable,
+                "tools/signing/test_release_dry_run.py"])
+    check(proc.returncode == 0 and "Ran 6 tests" in proc.stderr
+          and proc.stderr.rstrip().endswith("OK"),
+          "release-dry-run regression suite passes (6 tests)")
+    proc = run([sys.executable,
+                "tools/signing/test_generate_winget.py"])
+    check(proc.returncode == 0 and "Ran 19 tests" in proc.stderr
+          and proc.stderr.rstrip().endswith("OK"),
+          "winget manifest generator regression suite passes "
+          "(19 tests, nothing submitted)")
+    for argv, marker, label in (
+            (["packaging/distro/qemu-persistence-test.sh",
+              "--dry-run"], "DRY-RUN OK",
+             "persistence dry-run (image construction only)"),
+            (["packaging/distro/qemu-persistence-test.sh",
+              "--luks-dry-run"], "LUKS DRY-RUN OK",
+             "LUKS dry-run (plan + fixture only)"),
+            (["packaging/distro/qemu-install-test.sh",
+              "--dry-run"], "DRY-RUN OK",
+             "install dry-run (virtual-disk plumbing only)"),
+            (["packaging/distro/qemu-powerloss-test.sh",
+              "--dry-run"], "DRY-RUN OK",
+             "power-loss dry-run (fixture/plumbing only)")):
+        proc = run(["sh", *argv])
+        check(proc.returncode == 0 and marker in proc.stdout,
+              f"distro harness {label} passes")
     for script in ("packaging/aur/check-aur.py",
                    "packaging/check-suite-catalog.py"):
         for bad in (["--root", ".", "--root", "."],

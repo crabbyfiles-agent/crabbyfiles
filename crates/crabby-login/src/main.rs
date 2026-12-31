@@ -53,7 +53,7 @@ use crabby_login::model::{
 };
 use crabby_login::persist::{default_path, GreeterPrefs, PrefsLoadStatus};
 use crabby_login::shell::{sanitize_identity_display, sanitize_redacted};
-use crabby_suite_ui::{app_palette, app_palette_with_accent, load_shared_accent, AccentChoice};
+use crabby_suite_ui::{app_palette_with_accent, load_shared_accent, AccentChoice};
 
 /// Family-limits gate from `CRABBY_FAMILY_GATE_FILE`, when set:
 /// `(gate, load_error)`. An explicitly configured file that
@@ -673,7 +673,7 @@ impl App {
             .iter()
             // A locale tag is short; a megabyte env value is
             // refused by length before it is copied/scanned.
-            .filter_map(|k| std::env::var_os(k))
+            .filter_map(std::env::var_os)
             .filter(|v| v.len() <= 64)
             .filter_map(|v| v.into_string().ok())
             .find(|v| !v.trim().is_empty())
@@ -749,7 +749,7 @@ impl App {
         app.controller.policy = crabby_auth::lock_policy::load_enforced().lockout_policy();
         if let Some(reason) = app.controller.family_blocked_reason(now) {
             app.status = format!("Family limits: {reason}");
-            app.controller.announcement = format!("{reason}");
+            app.controller.announcement = reason.to_string();
         }
         if app.greetd {
             app.controller.enable_secure_entry();
@@ -1312,7 +1312,7 @@ impl App {
         // entry): swapping the readout under a typed secret
         // is exactly the binding hazard entry binding guards,
         // and greetd_submit forces a refresh before begin.
-        if self.prompt.is_some() || self.controller.entry.len() > 0 {
+        if self.prompt.is_some() || !self.controller.entry.is_empty() {
             return;
         }
         let prev_user = self
@@ -1414,7 +1414,7 @@ impl App {
                 self.controller.announcement = self.status.clone();
             }
         } else if self.prompt.is_none()
-            && self.controller.entry.len() > 0
+            && !self.controller.entry.is_empty()
             && self
                 .last_entry_input
                 .is_some_and(|t| now.duration_since(t) >= PROMPT_IDLE_TIMEOUT)
@@ -1476,7 +1476,7 @@ impl App {
             let mut entry = self
                 .controller
                 .secure_entry_mut()
-                .map(|e| std::mem::take(e))
+                .map(std::mem::take)
                 .unwrap_or_default();
             let result = match kind {
                 AuthMessageKind::Secret => session.answer_secret(&mut entry),
@@ -4915,12 +4915,11 @@ fn main() {
             }
         },
     };
-    let env_render = env_or_exit("CRABBY_LOGIN_RENDER").map(|v| {
-        if let Err(e) = check_path_value("CRABBY_LOGIN_RENDER", &v) {
+    let env_render = env_or_exit("CRABBY_LOGIN_RENDER").inspect(|v| {
+        if let Err(e) = check_path_value("CRABBY_LOGIN_RENDER", v) {
             eprintln!("crabby-login: {}", clean(&e, 200));
             std::process::exit(2);
         }
-        v
     });
     let render = args.render.clone().or(env_render);
     if args.prefs.is_some() && render.is_some() {
@@ -4979,12 +4978,11 @@ fn main() {
             }
         }
     };
-    let env_prefs = env_or_exit("CRABBY_LOGIN_PREFS").map(|v| {
-        if let Err(e) = check_path_value("CRABBY_LOGIN_PREFS", &v) {
+    let env_prefs = env_or_exit("CRABBY_LOGIN_PREFS").inspect(|v| {
+        if let Err(e) = check_path_value("CRABBY_LOGIN_PREFS", v) {
             eprintln!("crabby-login: {}", clean(&e, 200));
             std::process::exit(2);
         }
-        v
     });
     let prefs_path = if demo {
         if env_prefs.is_some() {
@@ -5238,10 +5236,9 @@ fn main() {
                     PKey::Backspace if chord_allows(key, modifiers) => {
                         if app.power.phase == PowerPhase::Idle
                             && app.controller.phase == GreeterPhase::Greeter
+                            && app.controller.entry_backspace()
                         {
-                            if app.controller.entry_backspace() {
-                                app.note_entry_input();
-                            }
+                            app.note_entry_input();
                         }
                     }
                     PKey::Enter if chord_allows(key, modifiers) => {
@@ -5276,29 +5273,29 @@ fn main() {
                             app.status = "Entry cleared.".into();
                         }
                     }
-                    PKey::Tab if chord_allows(key, modifiers) => {
-                        if app.power.phase == PowerPhase::Idle
-                            && app.controller.phase == GreeterPhase::Greeter
-                        {
-                            if modifiers.ctrl {
-                                // Ctrl+Tab cycles sessions (all of
-                                // them, not just the visible three).
-                                let len = app.controller.sessions.len().max(1);
-                                let next = if modifiers.shift {
-                                    (app.controller.selected_session + len - 1) % len
-                                } else {
-                                    (app.controller.selected_session + 1) % len
-                                };
-                                app.activate(&format!("session:{next}"));
+                    PKey::Tab
+                        if chord_allows(key, modifiers)
+                            && app.power.phase == PowerPhase::Idle
+                            && app.controller.phase == GreeterPhase::Greeter =>
+                    {
+                        if modifiers.ctrl {
+                            // Ctrl+Tab cycles sessions (all of
+                            // them, not just the visible three).
+                            let len = app.controller.sessions.len().max(1);
+                            let next = if modifiers.shift {
+                                (app.controller.selected_session + len - 1) % len
                             } else {
-                                let len = app.controller.users.len().max(1);
-                                let next = if modifiers.shift {
-                                    (app.controller.selected_user + len - 1) % len
-                                } else {
-                                    (app.controller.selected_user + 1) % len
-                                };
-                                app.activate(&format!("user:{next}"));
-                            }
+                                (app.controller.selected_session + 1) % len
+                            };
+                            app.activate(&format!("session:{next}"));
+                        } else {
+                            let len = app.controller.users.len().max(1);
+                            let next = if modifiers.shift {
+                                (app.controller.selected_user + len - 1) % len
+                            } else {
+                                (app.controller.selected_user + 1) % len
+                            };
+                            app.activate(&format!("user:{next}"));
                         }
                     }
                     _ => {}
@@ -5960,7 +5957,7 @@ mod login3_tests {
         for c in "password".chars() {
             app.controller.entry.push(c);
         }
-        assert!(app.controller.entry.len() > 0);
+        assert!(!app.controller.entry.is_empty());
         app.activate("power:shutdown");
         assert_eq!(app.controller.entry.len(), 0, "entry survived power open");
         assert!(matches!(app.power.phase, PowerPhase::Confirming(_)));
@@ -6220,6 +6217,7 @@ mod login7_tests {
 #[cfg(test)]
 mod ui_overhaul_tests {
     use super::*;
+    use crabby_suite_ui::app_palette;
     #[test]
     fn accent_state_size_strict() {
         assert_eq!(AccentChoice::from_name("coral"), Some(AccentChoice::Coral));
@@ -6433,7 +6431,8 @@ mod icon_token_tests {
             }
             .metrics()
         };
-        for nominal in [9.0] {
+        {
+            let nominal = 9.0;
             assert_eq!(crabby_suite_ui::icon_token_with(at(100), nominal), nominal);
             assert_eq!(
                 crabby_suite_ui::icon_token_with(at(200), nominal),
@@ -6558,7 +6557,8 @@ mod sidebar_token_tests {
             }
             .metrics()
         };
-        for nominal in [264.0] {
+        {
+            let nominal = 264.0;
             assert_eq!(
                 crabby_suite_ui::sidebar_token_with(at(100), nominal),
                 nominal

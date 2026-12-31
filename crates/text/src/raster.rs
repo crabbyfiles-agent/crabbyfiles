@@ -237,7 +237,7 @@ pub fn rasterize_outline(outline: &Outline, scale: f32) -> AlphaBitmap {
         }
     }
 
-    let max = (ss * ss) as u32;
+    let max = ss * ss;
     let data: Vec<u8> = coverage
         .into_iter()
         .map(|c| ((c as u32 * 255 + max / 2) / max) as u8)

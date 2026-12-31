@@ -1040,15 +1040,16 @@ impl std::fmt::Debug for GreeterPrefs {
 /// in freed heap. `Clone` still duplicates while alive.
 impl Drop for GreeterPrefs {
     fn drop(&mut self) {
-        for field in [
+        for value in [
             &mut self.last_user,
             &mut self.last_session,
             &mut self.locale_code,
             &mut self.keyboard_code,
-        ] {
-            if let Some(value) = field {
-                crate::model::wipe_string(value);
-            }
+        ]
+        .into_iter()
+        .flatten()
+        {
+            crate::model::wipe_string(value);
         }
     }
 }
@@ -1218,18 +1219,16 @@ impl GreeterPrefs {
             next = pos + 1;
             // Manual filter: `Option::filter` would drop a
             // non-canonical value unwiped.
-            let mut value = match clean_value(raw) {
-                Some(mut value) => {
-                    let mut escaped = esc(&value);
-                    let exact = escaped == raw;
-                    crate::model::wipe_string(&mut escaped);
-                    if !exact {
-                        crate::model::wipe_string(&mut value);
-                        return None;
-                    }
-                    value
+            let mut value = {
+                let mut value = clean_value(raw)?;
+                let mut escaped = esc(&value);
+                let exact = escaped == raw;
+                crate::model::wipe_string(&mut escaped);
+                if !exact {
+                    crate::model::wipe_string(&mut value);
+                    return None;
                 }
-                None => return None,
+                value
             };
             match key {
                 // Remembered values must pass the discovery
@@ -1486,15 +1485,16 @@ impl GreeterPrefs {
                 return;
             }
         };
-        for field in [
+        for old in [
             &mut self.last_user,
             &mut self.last_session,
             &mut self.locale_code,
             &mut self.keyboard_code,
-        ] {
-            if let Some(old) = field {
-                crate::model::wipe_string(old);
-            }
+        ]
+        .into_iter()
+        .flatten()
+        {
+            crate::model::wipe_string(old);
         }
         self.last_user = Some(user);
         self.last_session = Some(session);

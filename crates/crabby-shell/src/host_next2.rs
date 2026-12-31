@@ -2763,7 +2763,10 @@ mod tests {
         let dir = temp_dir("wasm-interp");
         let rows = wasm_interp_proof(&dir, 3300).unwrap();
         assert!(rows[0].contains("result=42"), "{rows:?}");
-        assert!(rows[1].contains("capability-denied:\"announce\""), "{rows:?}");
+        assert!(
+            rows[1].contains("capability-denied:\"announce\""),
+            "{rows:?}"
+        );
         assert!(rows[2].contains("out-of-fuel"), "{rows:?}");
         #[cfg(unix)]
         {

@@ -1501,7 +1501,7 @@ mod tests {
         // height() is infinite before open_at: this used to loop ~forever.
         assert_eq!(m.handle_key(MenuKey::PageDown), MenuOutcome::None);
         assert_eq!(m.handle_key(MenuKey::PageUp), MenuOutcome::None);
-        assert_eq!(m.mouse_wheel(f32::NAN), false);
+        assert!(!m.mouse_wheel(f32::NAN));
     }
     #[test]
     fn proof62_menu_sanitizes_direct_entries_and_duplicate_ids() {

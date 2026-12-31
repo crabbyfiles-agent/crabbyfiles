@@ -578,8 +578,7 @@ fn upsert_component(
         // Membership sets: a hostile master can carry
         // thousands of EXDATEs and sibling overrides;
         // per-event linear scans were quadratic in both.
-        let exdates: std::collections::HashSet<DateTime> =
-            stored.exdates.iter().copied().collect();
+        let exdates: std::collections::HashSet<DateTime> = stored.exdates.iter().copied().collect();
         let doomed: Vec<String> = store
             .events
             .iter()
@@ -592,8 +591,7 @@ fn upsert_component(
                             &stored.timezone,
                         )
                         .unwrap_or(rid);
-                        exdates.contains(&wall)
-                            && !sibling_rids.contains(&(uid.clone(), rid))
+                        exdates.contains(&wall) && !sibling_rids.contains(&(uid.clone(), rid))
                     })
             })
             .map(|e| e.id.clone())
@@ -3534,7 +3532,7 @@ mod tests {
         let text = format!(
             "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\nMETHOD:REQUEST\r\n{}",
             override_component(1, "20261220T120000Z")
-        ) + &series_doc("REQUEST", 1, "20261220T120000Z", "")
+        ) + series_doc("REQUEST", 1, "20261220T120000Z", "")
             .split("METHOD:REQUEST\r\n")
             .nth(1)
             .unwrap();

@@ -5052,7 +5052,7 @@ impl App {
         }
         lines.extend(self.bundles.lines(8));
         if let Some(first) = self.bundles.bundles.first() {
-            if let Ok(quote) = first.quote(&[self.selected.clone()]) {
+            if let Ok(quote) = first.quote(std::slice::from_ref(&self.selected)) {
                 lines.extend(quote.lines());
             }
         }
@@ -5061,7 +5061,7 @@ impl App {
 
     fn bundles_quote_gui(&mut self) {
         match self.bundles.bundles.first() {
-            Some(bundle) => match bundle.quote(&[self.selected.clone()]) {
+            Some(bundle) => match bundle.quote(std::slice::from_ref(&self.selected)) {
                 Ok(quote) => {
                     self.status = format!(
                         "Quote {}: complete for {} (quote only; nothing bought)",
@@ -5110,7 +5110,7 @@ impl App {
             .unwrap_or(0);
         match self
             .bundles
-            .record_plan(&bundle_id, &[self.selected.clone()], now)
+            .record_plan(&bundle_id, std::slice::from_ref(&self.selected), now)
             .and_then(|quote| save_bundles(&self.home, &self.bundles).map(|_| quote))
         {
             Ok(quote) => {
@@ -16754,10 +16754,8 @@ fn main() {
                 key,
                 pressed: true,
                 modifiers,
-            }) => {
-                if !app.handle_key(key, modifiers) {
-                    dirty = false;
-                }
+            }) if !app.handle_key(key, modifiers) => {
+                dirty = false;
             }
             _ => {}
         }

@@ -3005,7 +3005,7 @@ mod chief0641_tests {
         for i in 0..50 {
             center
                 .post(
-                    NewNotification::new("mail", "Mail", &format!("T{i}"), "body"),
+                    NewNotification::new("mail", "Mail", format!("T{i}"), "body"),
                     NOW,
                 )
                 .unwrap();

@@ -3455,13 +3455,12 @@ impl WaylandWindow {
         };
         if let Some(text) = text {
             if self.compose.is_composing() && text.chars().count() == 1 {
-                match self.compose.character(text.chars().next().unwrap()) {
-                    ComposeOutcome::Commit(composed) => {
-                        self.push_routed(route, Event::Preedit(None));
-                        self.push_routed(route, Event::Text(composed));
-                        return;
-                    }
-                    _ => {}
+                if let ComposeOutcome::Commit(composed) =
+                    self.compose.character(text.chars().next().unwrap())
+                {
+                    self.push_routed(route, Event::Preedit(None));
+                    self.push_routed(route, Event::Text(composed));
+                    return;
                 }
             }
             self.push_routed(route, Event::Text(text));

@@ -171,7 +171,7 @@ pub fn decode_cf_hdrop_paths(data: &[u8]) -> Vec<PathBuf> {
         let mut current: Vec<u16> = Vec::new();
         let mut oversize = false;
         let mut terminated = false;
-        for pair in body.chunks_exact(2) {
+        for pair in body.as_chunks::<2>().0 {
             let unit = u16::from_le_bytes([pair[0], pair[1]]);
             if terminated {
                 if unit != 0 {

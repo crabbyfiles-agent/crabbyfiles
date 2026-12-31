@@ -449,7 +449,7 @@ impl StoreState {
                     return Err(bad("duplicate last-seen-manifest-epoch"));
                 }
                 let epoch: i64 = v.parse().map_err(|_| bad("bad epoch"))?;
-                if epoch < 0 || epoch > MAX_STATE_EPOCH || epoch.to_string() != v {
+                if !(0..=MAX_STATE_EPOCH).contains(&epoch) || epoch.to_string() != v {
                     return Err(bad("bad epoch"));
                 }
                 state.last_seen_manifest_epoch = Some(epoch);
@@ -562,7 +562,7 @@ impl StoreState {
                     return Err(bad("duplicate hold-until-unix"));
                 }
                 let until: i64 = v.parse().map_err(|_| bad("bad hold epoch"))?;
-                if until < 0 || until > MAX_STATE_EPOCH || until.to_string() != v {
+                if !(0..=MAX_STATE_EPOCH).contains(&until) || until.to_string() != v {
                     return Err(bad("bad hold epoch"));
                 }
                 state.hold_until_unix = Some(until);

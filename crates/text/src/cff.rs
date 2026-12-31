@@ -704,7 +704,7 @@ impl Interp<'_> {
             // rlineto / hlineto / vlineto (alternating)
             5 => {
                 let args = std::mem::take(&mut self.stack);
-                for pair in args.chunks_exact(2) {
+                for pair in args.as_chunks::<2>().0 {
                     self.line_to(self.x + pair[0], self.y + pair[1]);
                 }
             }
@@ -723,7 +723,7 @@ impl Interp<'_> {
             // rrcurveto / hhcurveto / hvcurveto / vhcurveto / vvcurveto
             8 => {
                 let args = std::mem::take(&mut self.stack);
-                for c in args.chunks_exact(6) {
+                for c in args.as_chunks::<6>().0 {
                     let p0 = (self.x, self.y);
                     let c1 = (p0.0 + c[0], p0.1 + c[1]);
                     let c2 = (c1.0 + c[2], c1.1 + c[3]);
@@ -738,7 +738,7 @@ impl Interp<'_> {
                 if args.len() % 4 == 1 {
                     dy1 = args.remove(0);
                 }
-                for (i, c) in args.chunks_exact(4).enumerate() {
+                for (i, c) in args.as_chunks::<4>().0.iter().enumerate() {
                     let p0 = (self.x, self.y);
                     let c1 = (p0.0 + c[0], p0.1 + if i == 0 { dy1 } else { 0.0 });
                     let c2 = (c1.0 + c[1], c1.1 + c[2]);
@@ -753,7 +753,7 @@ impl Interp<'_> {
                 if args.len() % 4 == 1 {
                     dx1 = args.remove(0);
                 }
-                for (i, c) in args.chunks_exact(4).enumerate() {
+                for (i, c) in args.as_chunks::<4>().0.iter().enumerate() {
                     let p0 = (self.x, self.y);
                     let c1 = (p0.0 + if i == 0 { dx1 } else { 0.0 }, p0.1 + c[0]);
                     let c2 = (c1.0 + c[1], c1.1 + c[2]);
@@ -894,7 +894,7 @@ impl Interp<'_> {
             35 => {
                 let a = std::mem::take(&mut self.stack);
                 if a.len() >= 12 {
-                    for c in a.chunks_exact(6).take(2) {
+                    for c in a.as_chunks::<6>().0.iter().take(2) {
                         let p0 = (self.x, self.y);
                         let c1 = (p0.0 + c[0], p0.1 + c[1]);
                         let c2 = (c1.0 + c[2], c1.1 + c[3]);
@@ -924,7 +924,7 @@ impl Interp<'_> {
                     let start = (self.x, self.y);
                     let mut dx = 0.0;
                     let mut dy = 0.0;
-                    for c in a[..6].chunks_exact(6) {
+                    for c in a[..6].as_chunks::<6>().0 {
                         dx += c[0] + c[2] + c[4];
                         dy += c[1] + c[3] + c[5];
                         let p0 = (self.x, self.y);

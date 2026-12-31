@@ -733,7 +733,6 @@ pub struct X11Window {
     image: *mut XImage,
     image_w: u32,
     image_h: u32,
-    buffer: Vec<u32>,
     queue: VecDeque<Event>,
     atoms: Atoms,
     root: XID,
@@ -918,7 +917,6 @@ impl X11Window {
                 image: ptr::null_mut(),
                 image_w: 0,
                 image_h: 0,
-                buffer: Vec::new(),
                 queue: VecDeque::new(),
                 atoms: Atoms::default(),
                 root,
@@ -2115,8 +2113,10 @@ impl X11Window {
                                 XA_ATOM,
                             ) {
                                 types = bytes
-                                    .chunks_exact(8)
-                                    .map(|c| u64::from_ne_bytes(c.try_into().unwrap()))
+                                    .as_chunks::<8>()
+                                    .0
+                                    .iter()
+                                    .map(|c| u64::from_ne_bytes(*c))
                                     .collect();
                             }
                         }
@@ -2129,8 +2129,8 @@ impl X11Window {
                         if let Some((_ty, _fmt, bytes)) =
                             self.read_foreign_property(source, self.atoms.xdnd_action_list, XA_ATOM)
                         {
-                            for chunk in bytes.chunks_exact(8) {
-                                let atom = u64::from_ne_bytes(chunk.try_into().unwrap());
+                            for chunk in bytes.as_chunks::<8>().0 {
+                                let atom = u64::from_ne_bytes(*chunk);
                                 if let Some(action) = self.action_for_atom(atom) {
                                     if !self.xdnd_offered.contains(&action) {
                                         self.xdnd_offered.push(action);
@@ -2734,17 +2734,16 @@ impl Window for X11Window {
         unsafe {
             if self.image.is_null() || (self.image_w, self.image_h) != (width, height) {
                 if !self.image.is_null() {
-                    (*self.image).data = ptr::null_mut(); // buffer owned by us
+                    (*self.image).data = ptr::null_mut(); // data owned by caller
                     XDestroyImage(self.image);
                 }
-                self.buffer = vec![0; (width as usize) * (height as usize)];
                 self.image = XCreateImage(
                     self.display,
                     XDefaultVisual(self.display, self.screen),
                     XDefaultDepth(self.display, self.screen) as c_uint,
                     2, // ZPixmap
                     0,
-                    self.buffer.as_mut_ptr() as *mut c_char,
+                    ptr::null_mut(),
                     width,
                     height,
                     32,
@@ -2756,14 +2755,13 @@ impl Window for X11Window {
                     return;
                 }
             }
-            // Copy only the damaged rows into the XImage buffer;
-            // XPutImage then sends just that sub-rectangle.
-            for row in ry..ry + rh {
-                let src = (row as usize) * (width as usize) + rx as usize;
-                self.buffer[src..src + rw as usize]
-                    .copy_from_slice(&framebuffer[src..src + rw as usize]);
-            }
-            (*self.image).data = self.buffer.as_mut_ptr() as *mut c_char;
+            // Present directly from the caller's framebuffer: the
+            // retained XImage copy cost a full framebuffer of idle
+            // RSS. XPutImage consumes the image data synchronously
+            // (copies it into the PutImage request) and retains no
+            // pointer, so the borrow ends with the call; null the
+            // cached pointer so it never dangles.
+            (*self.image).data = framebuffer.as_ptr() as *mut c_char;
             XPutImage(
                 self.display,
                 self.window,
@@ -2777,6 +2775,7 @@ impl Window for X11Window {
                 rh,
             );
             XFlush(self.display);
+            (*self.image).data = ptr::null_mut();
         }
     }
 
@@ -3308,23 +3307,21 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let target_thread = std::thread::spawn(move || {
             for _ in 0..200 {
-                match target.next_event(Duration::from_millis(100)) {
-                    Some(Event::DropFiles {
-                        paths,
-                        x,
-                        y,
-                        action,
-                        source_deletes,
-                    }) => {
-                        // The finish is held until confirmed; a
-                        // performed Move would delete at the source.
-                        assert_eq!(action, Some(crate::dnd::DropAction::Copy));
-                        assert!(!source_deletes);
-                        target.confirm_external_drop(true);
-                        let _ = tx.send((paths, x, y));
-                        return;
-                    }
-                    _ => {}
+                if let Some(Event::DropFiles {
+                    paths,
+                    x,
+                    y,
+                    action,
+                    source_deletes,
+                }) = target.next_event(Duration::from_millis(100))
+                {
+                    // The finish is held until confirmed; a
+                    // performed Move would delete at the source.
+                    assert_eq!(action, Some(crate::dnd::DropAction::Copy));
+                    assert!(!source_deletes);
+                    target.confirm_external_drop(true);
+                    let _ = tx.send((paths, x, y));
+                    return;
                 }
             }
         });

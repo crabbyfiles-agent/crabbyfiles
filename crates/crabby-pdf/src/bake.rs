@@ -366,11 +366,11 @@ pub(crate) fn existing_annots(dict: &str) -> Result<Vec<u32>> {
             }
         }
         let tokens: Vec<&str> = cleaned.split_whitespace().collect();
-        if tokens.len() % 3 != 0 {
+        if !tokens.len().is_multiple_of(3) {
             return err("existing /Annots array holds a non-reference entry; refusing to rewrite");
         }
         let mut refs: Vec<u32> = Vec::new();
-        for triple in tokens.chunks_exact(3) {
+        for triple in tokens.as_chunks::<3>().0 {
             let (Ok(n), Ok(_gen)) = (triple[0].parse::<u32>(), triple[1].parse::<u32>()) else {
                 return err(
                     "existing /Annots array holds a non-reference entry; refusing to rewrite",
@@ -472,11 +472,11 @@ fn parse_pdf_string_value(dict: &str, key: &str) -> Option<String> {
                 return None;
             }
         }
-        if digits.len() % 2 != 0 {
+        if !digits.len().is_multiple_of(2) {
             digits.push(b'0');
         }
         let mut bytes = Vec::with_capacity(digits.len() / 2);
-        for pair in digits.chunks_exact(2) {
+        for pair in digits.as_chunks::<2>().0 {
             bytes.push(u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?);
         }
         Some(decode_pdf_string(&bytes))
@@ -650,7 +650,7 @@ pub fn import_pdf_annotations(data: &[u8]) -> Result<AnnotationStore> {
                     None => Vec::new(),
                 };
                 let mut rects = Vec::new();
-                for quad in quads.chunks_exact(8) {
+                for quad in quads.as_chunks::<8>().0 {
                     let xs = [quad[0], quad[2], quad[4], quad[6]];
                     let ys = [quad[1], quad[3], quad[5], quad[7]];
                     let x0 = xs.iter().cloned().fold(f32::MAX, f32::min);

@@ -904,7 +904,7 @@ fn aead_mac_data(aad: &[u8], ciphertext: &[u8]) -> Vec<u8> {
         data.push(0);
     }
     data.extend_from_slice(ciphertext);
-    while (data.len() - ((aad.len() + 15) / 16 * 16)) % 16 != 0 {
+    while !(data.len() - (aad.len().div_ceil(16) * 16)).is_multiple_of(16) {
         data.push(0);
     }
     data.extend_from_slice(&(aad.len() as u64).to_le_bytes());

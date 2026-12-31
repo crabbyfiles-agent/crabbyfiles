@@ -227,7 +227,7 @@ fn parse_item_variation_store(d: &[u8], off: usize) -> Option<ItemVariationStore
         || data_count > 4096
         || region_count
             .checked_mul(axis_count)
-            .map_or(true, |n| n > 262_144)
+            .is_none_or(|n| n > 262_144)
     {
         return None;
     }
@@ -256,7 +256,7 @@ fn parse_item_variation_store(d: &[u8], off: usize) -> Option<ItemVariationStore
             || short_delta_count > region_index_count
             || item_count
                 .checked_mul(region_index_count)
-                .map_or(true, |n| n > 4_194_304)
+                .is_none_or(|n| n > 4_194_304)
         {
             return None;
         }

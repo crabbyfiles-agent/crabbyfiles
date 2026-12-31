@@ -1257,7 +1257,7 @@ pub fn validate_bootloader_text(kind: BootloaderKind, text: &str) -> ValidationR
         return r;
     }
     let real = real_boot_lines(text);
-    let has_exact = |line: &str| real.iter().any(|l| *l == line);
+    let has_exact = |line: &str| real.contains(&line);
     // Versioned kernel/initrd path: the version suffix must be
     // a non-empty token, not the bare `vmlinuz-` prefix.
     let has_versioned = |prefix: &str| {
@@ -1780,7 +1780,7 @@ pub fn validate_bootloader_text_for(
         return r;
     }
     let real = real_boot_lines(text);
-    let has_exact = |line: &str| real.iter().any(|l| *l == line);
+    let has_exact = |line: &str| real.contains(&line);
     let kernel_tokens: Vec<&str> = real
         .iter()
         .filter(|l| l.starts_with("linux ") || l.starts_with("options "))

@@ -232,7 +232,6 @@ impl Store {
             let _ = std::fs::remove_file(&tmp);
         }
     }
-
 }
 
 fn is_canonical_origin(origin: &str) -> bool {

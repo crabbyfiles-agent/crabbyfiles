@@ -23,9 +23,9 @@
 //! contacts a server; invitees are local records until the
 //! user hands an invitation to Crabby Mail themselves.
 
-use crate::graph::json_escape;
 use crate::datetime::{DateTime, TimeZone};
 use crate::exceptions::{cancel_occurrence, detach_occurrence, restore_occurrence, OccurrenceEdit};
+use crate::graph::json_escape;
 use crate::jscalendar::{parse_json, JVal};
 use crate::model::{CalendarStore, Event, Frequency, RecurrenceRule, Reminder};
 use crate::series_split::{plan_series_split, split_series};

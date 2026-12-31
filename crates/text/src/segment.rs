@@ -116,7 +116,7 @@ fn jamo_class(c: char) -> Jamo {
         0x11A8..=0x11FF | 0xD7FB..=0xD7FF => Jamo::T,
         0xD7B0..=0xD7C6 => Jamo::V,
         0xAC00..=0xD7A3 => {
-            if (c as u32 - 0xAC00) % 28 == 0 {
+            if (c as u32 - 0xAC00).is_multiple_of(28) {
                 Jamo::Lv
             } else {
                 Jamo::Lvt
@@ -291,7 +291,7 @@ pub fn grapheme_boundaries(s: &str) -> Vec<usize> {
         } else if is_prepend(prev_c) {
             false // GB9b
         } else if is_linker(prev_c)
-            && before_prev_solid.map_or(false, |p| {
+            && before_prev_solid.is_some_and(|p| {
                 is_indic(p) && matches!(p as u32 & 0x7F, 0x15..=0x39 | 0x58..=0x5F)
             })
             && c.is_alphabetic()
@@ -305,9 +305,9 @@ pub fn grapheme_boundaries(s: &str) -> Vec<usize> {
             // GB11: ExtPic Extend* ZWJ x ExtPic only; "a ZWJ b"
             // breaks before b.
             !(is_extended_pictographic(c)
-                && before_prev_non_mark.map_or(false, is_extended_pictographic))
+                && before_prev_non_mark.is_some_and(is_extended_pictographic))
         } else if is_regional_indicator(prev_c) && is_regional_indicator(c) {
-            ri_run % 2 == 0 // GB12/13: flags are RI pairs
+            ri_run.is_multiple_of(2) // GB12/13: flags are RI pairs
         } else {
             // GB6–GB8: Hangul Jamo sequences.
             !matches!(

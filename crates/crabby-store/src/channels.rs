@@ -491,8 +491,7 @@ impl VersionHistory {
             let installed_at_unix: i64 = parts[1]
                 .parse()
                 .map_err(|_| format!("history line {}: bad timestamp", i + 1))?;
-            if installed_at_unix < 0
-                || installed_at_unix > crate::state::MAX_STATE_EPOCH
+            if !(0..=crate::state::MAX_STATE_EPOCH).contains(&installed_at_unix)
                 || installed_at_unix.to_string() != parts[1]
             {
                 return Err(format!("history line {}: bad timestamp", i + 1));

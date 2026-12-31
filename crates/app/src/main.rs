@@ -5944,49 +5944,81 @@ impl App {
     }
 }
 
-/// Bounding box `(x, y, w, h)` of pixels that differ between the
-/// previous presented frame and the new one. `None` when identical
-/// (skip present); full frame when sizes differ / no previous frame.
+/// Previous presented frame reduced to one 128-bit hash per
+/// 16x16 tile. Retaining the full previous frame for damage
+/// computation cost a whole extra framebuffer of idle RSS
+/// (3.4 MiB at the default 1180x760); the hashes cost ~56 KiB.
+/// Damage is the tile-aligned bounding box of changed tiles: a
+/// superset of the exact pixel box, so present copies a few
+/// unchanged pixels and shows identical output.
+#[derive(Default)]
+struct PrevFrameHashes {
+    width: u32,
+    height: u32,
+    hashes: Vec<u128>,
+}
+
+const DAMAGE_TILE: u32 = 16;
+
+fn tile_hash(pixels: &[u32], width: u32, tx: u32, ty: u32, tw: u32, th: u32) -> u128 {
+    // Two independent FNV-1a lanes; a changed tile is missed only
+    // on a 128-bit collision.
+    let (mut a, mut b) = (0xcbf2_9ce4_8422_2325u64, 0x8422_2325_cbf2_9ce4u64);
+    for y in ty..ty + th {
+        let row = (y * width + tx) as usize;
+        for &px in &pixels[row..row + tw as usize] {
+            a = (a ^ px as u64).wrapping_mul(0x0000_0100_0000_01b3);
+            b = (b ^ (px as u64).rotate_left(32)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    ((a as u128) << 64) | b as u128
+}
+
+/// Damage bounding box `(x, y, w, h)` versus the previous
+/// presented frame, plus the new frame's tile hashes to retain.
+/// `None` when identical (skip present); full frame when sizes
+/// differ / no previous frame.
 fn damage_region(
-    prev: &Framebuffer,
+    prev: &PrevFrameHashes,
     pixels: &[u32],
     width: u32,
     height: u32,
-) -> Option<(u32, u32, u32, u32)> {
-    if prev.width() != width || prev.height() != height {
-        return Some((0, 0, width, height));
-    }
-    let old = prev.pixels();
-    let w = width as usize;
+) -> (Option<(u32, u32, u32, u32)>, PrevFrameHashes) {
+    let cols = width.div_ceil(DAMAGE_TILE);
+    let rows = height.div_ceil(DAMAGE_TILE);
+    let mut hashes = Vec::with_capacity((cols * rows) as usize);
+    let same_size = prev.width == width && prev.height == height;
     let (mut x0, mut y0) = (width, height);
     let (mut x1, mut y1) = (0u32, 0u32);
-    for y in 0..height as usize {
-        let row = y * w;
-        let (old_row, new_row) = (&old[row..row + w], &pixels[row..row + w]);
-        if old_row == new_row {
-            continue;
+    for ty in 0..rows {
+        for tx in 0..cols {
+            let (px, py) = (tx * DAMAGE_TILE, ty * DAMAGE_TILE);
+            let tw = DAMAGE_TILE.min(width - px);
+            let th = DAMAGE_TILE.min(height - py);
+            let hash = tile_hash(pixels, width, px, py, tw, th);
+            let changed = !same_size || prev.hashes[(ty * cols + tx) as usize] != hash;
+            hashes.push(hash);
+            if changed {
+                x0 = x0.min(px);
+                y0 = y0.min(py);
+                x1 = x1.max(px + tw);
+                y1 = y1.max(py + th);
+            }
         }
-        let first = old_row
-            .iter()
-            .zip(new_row)
-            .position(|(a, b)| a != b)
-            .unwrap_or(0) as u32;
-        let last = w - old_row
-            .iter()
-            .rev()
-            .zip(new_row.iter().rev())
-            .position(|(a, b)| a != b)
-            .unwrap_or(0);
-        x0 = x0.min(first);
-        x1 = x1.max(last as u32);
-        y0 = y0.min(y as u32);
-        y1 = y1.max(y as u32 + 1);
     }
-    if y1 == 0 {
+    let region = if y1 == 0 {
         None
     } else {
         Some((x0, y0, x1 - x0, y1 - y0))
-    }
+    };
+    (
+        region,
+        PrevFrameHashes {
+            width,
+            height,
+            hashes,
+        },
+    )
 }
 
 /// Localized undo/redo action description (core `describe` is
@@ -6446,10 +6478,9 @@ fn main() {
     let mut fb = Framebuffer::new(phys.0, phys.1);
     let mut gpu_present = gpu_present::GpuPresent::new();
     let mut dirty = true;
-    // Previous presented frame, for damage-region computation.
-    // Swapped with `fb` after each present (draw repaints fully),
-    // so keeping it costs no copy.
-    let mut prev_fb = Framebuffer::new(0, 0);
+    // Previous presented frame as tile hashes, for damage-region
+    // computation without retaining a second full framebuffer.
+    let mut prev_hashes = PrevFrameHashes::default();
     // Hash of the last GPU-presented scene: identical scenes skip
     // the present entirely (the swapchain already shows them).
     // Reset on resize/expose and whenever a CPU frame is presented.
@@ -6488,7 +6519,7 @@ fn main() {
                     phys = scale.physical_size(width, height);
                     fb.resize(phys.0, phys.1);
                     // Also fires on Expose: force a full present.
-                    prev_fb = Framebuffer::new(0, 0);
+                    prev_hashes = PrevFrameHashes::default();
                     prev_scene_hash = None;
                     dirty = true;
                 }
@@ -6609,7 +6640,7 @@ fn main() {
                     scale = ScaleFactor::new(new_scale);
                     phys = scale.physical_size(width, height);
                     fb.resize(phys.0, phys.1);
-                    prev_fb = Framebuffer::new(0, 0);
+                    prev_hashes = PrevFrameHashes::default();
                     prev_scene_hash = None;
                     dirty = true;
                 }
@@ -6898,22 +6929,24 @@ fn main() {
                 app.draw(&mut p, width as f32, height as f32, &text);
                 present_start = Instant::now();
             }
-            if !presented_gpu {
+            if presented_gpu {
+                // The screen now shows the GPU frame; CPU damage
+                // hashes no longer describe it, so the next CPU
+                // present must be a full frame.
+                prev_hashes = PrevFrameHashes::default();
+            } else {
                 prev_scene_hash = None;
                 // Damage region vs the previous presented frame:
                 // present only what changed (selection moves, status
                 // updates), skip identical frames entirely.
-                let damage = damage_region(&prev_fb, fb.pixels(), phys.0, phys.1);
+                let (damage, hashes) = damage_region(&prev_hashes, fb.pixels(), phys.0, phys.1);
+                prev_hashes = hashes;
                 if let Some(region) = damage {
                     window.present_region(fb.pixels(), phys.0, phys.1, region);
                     if perf_log {
                         perf_damage +=
                             (region.2 as f64 * region.3 as f64) / (phys.0 as f64 * phys.1 as f64);
                     }
-                }
-                std::mem::swap(&mut fb, &mut prev_fb);
-                if fb.width() != phys.0 || fb.height() != phys.1 {
-                    fb.resize(phys.0, phys.1);
                 }
             }
             if perf_log {
@@ -7028,18 +7061,36 @@ mod perf_tests {
 
     #[test]
     fn damage_region_bounds() {
-        let mut prev = Framebuffer::new(10, 8);
-        prev.fill(Color::BLACK);
+        let prev_pixels = vec![0xff00_0000u32; 64 * 48];
+        let (region, prev) = damage_region(&PrevFrameHashes::default(), &prev_pixels, 64, 48);
+        // No previous frame: full frame.
+        assert_eq!(region, Some((0, 0, 64, 48)));
         // Identical frame: no present.
-        assert_eq!(damage_region(&prev, prev.pixels(), 10, 8), None);
-        // Two changed pixels define the bounding box.
-        let mut next = prev.pixels().to_vec();
-        next[2 * 10 + 3] = 0xffff_ffff;
-        next[5 * 10 + 7] = 0xffff_ffff;
-        assert_eq!(damage_region(&prev, &next, 10, 8), Some((3, 2, 5, 4)));
+        assert_eq!(damage_region(&prev, &prev_pixels, 64, 48).0, None);
+        // One changed pixel damages its whole 16x16 tile.
+        let mut next = prev_pixels.clone();
+        next[20 * 64 + 20] = 0xffff_ffff;
+        assert_eq!(
+            damage_region(&prev, &next, 64, 48).0,
+            Some((16, 16, 16, 16))
+        );
+        // Changed pixels in two tiles: tile-aligned bounding box.
+        next[2 * 64 + 3] = 0xffff_ffff;
+        assert_eq!(damage_region(&prev, &next, 64, 48).0, Some((0, 0, 32, 32)));
+        // Edge tile clamps to the frame.
+        let small = vec![0xff00_0000u32; 10 * 8];
+        let (_, prev_small) = damage_region(&PrevFrameHashes::default(), &small, 10, 8);
+        let mut next_small = small.clone();
+        next_small[5 * 10 + 7] = 0xffff_ffff;
+        assert_eq!(
+            damage_region(&prev_small, &next_small, 10, 8).0,
+            Some((0, 0, 10, 8))
+        );
         // Size mismatch: full frame.
-        let empty = Framebuffer::new(0, 0);
-        assert_eq!(damage_region(&empty, &next, 10, 8), Some((0, 0, 10, 8)));
+        assert_eq!(
+            damage_region(&prev, &next_small, 10, 8).0,
+            Some((0, 0, 10, 8))
+        );
     }
 
     #[test]

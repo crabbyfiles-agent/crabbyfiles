@@ -318,7 +318,7 @@ pub fn discover_offset_min() -> (i32, OffsetSource) {
         };
         // Present-but-invalid explicit config must not silently
         // fall through to a different offset source.
-        return match parse_env_offset_secs(&v) {
+        return match parse_env_offset_secs(v) {
             Some(min) => (min, OffsetSource::Env),
             None => (0, OffsetSource::InvalidEnv),
         };

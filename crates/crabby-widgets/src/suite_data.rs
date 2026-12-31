@@ -917,7 +917,7 @@ fn parse_ics_duration(value: &str) -> Option<i64> {
         return None;
     }
     // One canonical number + unit at the head of `rest`.
-    fn component<'a>(rest: &'a str) -> Option<(i64, u8, &'a str)> {
+    fn component(rest: &str) -> Option<(i64, u8, &str)> {
         let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
         if digits == 0 || (digits > 1 && rest.starts_with('0')) {
             return None;
