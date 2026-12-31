@@ -1275,10 +1275,10 @@ mod tests {
     // ---- .lnk fixture builder (test-only writer) ----
 
     fn push_u16(out: &mut Vec<u8>, v: u16) {
-        out.extend_from_slice(&v.to_le_bytes());
+        foundation::checksum::put_u16(out, v);
     }
     fn push_u32(out: &mut Vec<u8>, v: u32) {
-        out.extend_from_slice(&v.to_le_bytes());
+        foundation::checksum::put_u32(out, v);
     }
     fn utf16z(s: &str) -> Vec<u8> {
         let mut out = Vec::new();
