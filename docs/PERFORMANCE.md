@@ -58,6 +58,34 @@ wizard/index/a11y enabled: 36,708/36,884/36,760 kB ->
 30,008/29,624/29,476 kB. Window settle and 100k scroll fps
 remain owed on a real display.
 
+## Budgets re-measured 2026-12-31 (100k scroll/settle/RSS)
+
+Release binary built from main `bb79ee5f8` (12,343,600 B,
+11.8 MiB; `bb79ee5f8..a15495b58` is checklist-only, so the
+code is current-main identical), Xvfb 1280x800, CPU
+presentation (Vulkan unavailable), fresh `HOME`,
+`CRABBY_INDEX_DISABLE=1 CRABBY_WIZARD=0 CRABBY_A11Y_DISABLE=1`,
+100,000 empty `.txt` fixture, three runs under parallel
+machine load. Scroll input: 60 wheel + 60 Down synthetic
+X11 events at 16 ms intervals via `XSendEvent` (xdotool not
+installed on the audit VM); settle = CPU quiescence polled
+at 200 ms, so settle readings carry up to 200 ms of poll
+granularity.
+
+| Measure | Budget | Measured | Verdict |
+|---|---|---|---|
+| Binary size | single file, small | 11.8 MiB | pass (no numeric cap) |
+| Idle RSS, small folder | ≤ 30 MiB | 28,640 kB (~28.0 MiB) | pass |
+| Cold start, window | ≤ 300 ms | 11-142 ms at 100k; 13 ms small | pass |
+| Cold start, settle | ≤ 300 ms | 414 ms small (200 ms poll floor); 813-1,955 ms at 100k under load | not proven headless |
+| RSS/PSS, 100k folder | — | 54.7-56.7 MB / 52.5-54.5 MB (was 79.6 MiB pre font-mmap/framebuffer) | improved, no cap |
+| Idle CPU | — | ~0.000-0.010 s over 2 s | pass (event-driven) |
+| 100k scroll frames | 60 fps CPU renderer | exactly 120 frames / 120 events, draw_avg 1.07-3.61 ms | draw passes; present_avg 8.1-16.5 ms is Xvfb present pacing, real-display fps still owed |
+
+Startup CPU at 100k was 0.55-1.30 s across runs (load
+dependent). Window settle and 100k scroll fps on a real
+display remain owed; nothing here is a real-display claim.
+
 ## How to measure
 
 `CRABBY_PERF_LOG=1` prints one line on exit:
