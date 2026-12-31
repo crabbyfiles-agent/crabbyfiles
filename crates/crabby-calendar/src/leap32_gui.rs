@@ -14,6 +14,9 @@ pub(crate) struct Leap32State {
     pub(crate) selected: usize,
     pub(crate) notice: String,
     pub(crate) confirm: bool,
+    /// Two-step arm for cancelling the selected
+    /// resource's earliest active booking.
+    pub(crate) cancel_confirm: bool,
 }
 
 pub(crate) enum Leap32Dialog {
@@ -82,6 +85,7 @@ impl App {
             selected: 0,
             notice,
             confirm: false,
+            cancel_confirm: false,
         })));
     }
 
@@ -126,6 +130,7 @@ impl App {
             selected: 0,
             notice,
             confirm: false,
+            cancel_confirm: false,
         })));
     }
 
@@ -178,6 +183,7 @@ impl App {
             selected: (self.focus.month.saturating_sub(1)) as usize,
             notice,
             confirm: false,
+            cancel_confirm: false,
         })));
     }
 
@@ -252,6 +258,55 @@ impl App {
                 if let Some(Leap32Dialog::Resources(state)) = &mut self.leap32 {
                     if armed {
                         state.confirm = false;
+                    }
+                    state.notice = notice;
+                }
+            }
+            "leap32:cancel-booking" => {
+                let (selected, armed) = match &self.leap32 {
+                    Some(Leap32Dialog::Resources(s)) => (s.selected, s.cancel_confirm),
+                    _ => (0, false),
+                };
+                let resource = self.resources.resources.get(selected).cloned();
+                let target = resource.as_ref().and_then(|r| {
+                    self.resources
+                        .active_bookings_for(&r.id)
+                        .first()
+                        .map(|b| (*b).clone())
+                });
+                let notice = match (resource, target) {
+                    (Some(resource), Some(booking)) if !armed => {
+                        if let Some(Leap32Dialog::Resources(state)) = &mut self.leap32 {
+                            state.cancel_confirm = true;
+                        }
+                        format!(
+                            "Cancel {} booking {:?} on {} ({}-{})? Confirm to free the slot; nothing is sent anywhere.",
+                            resource.name,
+                            booking.title,
+                            booking.start.date.iso(),
+                            booking.start.time.pretty12(),
+                            booking.end.time.pretty12()
+                        )
+                    }
+                    (Some(resource), Some(booking)) => {
+                        if self.resources.cancel_booking(&booking.id) {
+                            self.persist();
+                            format!(
+                                "Cancelled {} booking {:?}; the slot is free again. Local record only, nothing was sent.",
+                                resource.name, booking.title
+                            )
+                        } else {
+                            format!("Booking {} was already cancelled.", booking.id)
+                        }
+                    }
+                    (Some(resource), None) => {
+                        format!("{} has no active booking to cancel.", resource.name)
+                    }
+                    _ => "No resource selected.".into(),
+                };
+                if let Some(Leap32Dialog::Resources(state)) = &mut self.leap32 {
+                    if armed {
+                        state.cancel_confirm = false;
                     }
                     state.notice = notice;
                 }
@@ -557,8 +612,10 @@ pub(crate) fn draw_leap32_dialog(app: &mut App, text: &Text, p: &mut Painter, w:
     match &app.leap32 {
         None => {}
         Some(Leap32Dialog::Resources(_)) => {
-            let (selected, notice_text, confirm) = match &app.leap32 {
-                Some(Leap32Dialog::Resources(s)) => (s.selected, s.notice.clone(), s.confirm),
+            let (selected, notice_text, confirm, cancel_confirm) = match &app.leap32 {
+                Some(Leap32Dialog::Resources(s)) => {
+                    (s.selected, s.notice.clone(), s.confirm, s.cancel_confirm)
+                }
                 _ => unreachable!(),
             };
             let book = app.resources.clone();
@@ -617,6 +674,15 @@ pub(crate) fn draw_leap32_dialog(app: &mut App, text: &Text, p: &mut Painter, w:
                             leap32_str(app.locale.tag, "resource_book").into()
                         },
                         true,
+                    ),
+                    (
+                        "leap32:cancel-booking",
+                        if cancel_confirm {
+                            leap32_str(app.locale.tag, "resource_confirm_cancel").into()
+                        } else {
+                            leap32_str(app.locale.tag, "resource_cancel_booking").into()
+                        },
+                        false,
                     ),
                     (
                         "leap32:availability",

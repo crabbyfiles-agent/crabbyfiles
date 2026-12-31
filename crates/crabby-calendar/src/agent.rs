@@ -3166,6 +3166,92 @@ impl AgentApi {
         Ok(id)
     }
 
+    /// Leap-32 booking list for one resource (active only,
+    /// earliest first). Titles are details: without the
+    /// details grant they are blanked, ids/times remain so
+    /// a cancel can still be addressed.
+    pub fn resource_booking_list(
+        &mut self,
+        resource_id: &str,
+        now: i64,
+    ) -> Result<Vec<crate::leap32::ResourceBooking>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "resource_booking_list",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        if self.resources.resource(resource_id).is_none() {
+            return Err(format!("no resource {resource_id}"));
+        }
+        let mut out: Vec<crate::leap32::ResourceBooking> = self
+            .resources
+            .active_bookings_for(resource_id)
+            .into_iter()
+            .cloned()
+            .collect();
+        if !self.permissions.can_read_details {
+            for booking in &mut out {
+                booking.title.clear();
+            }
+        }
+        self.log(
+            now,
+            "resource_booking_list",
+            format!("{resource_id}: {} active booking(s)", out.len()),
+            true,
+            "read-only list; local model",
+        );
+        Ok(out)
+    }
+
+    /// Leap-32 cancel one local resource booking by id.
+    /// Always-confirm; the freed slot stops blocking
+    /// conflicts/availability at once. Nothing is sent to
+    /// any resource server (there is none).
+    pub fn resource_book_cancel(
+        &mut self,
+        booking_id: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<crate::leap32::ResourceBooking, String> {
+        self.gate_inner("resource_book_cancel", confirmed, now, true)?;
+        let before = self
+            .resources
+            .booking(booking_id)
+            .cloned()
+            .ok_or_else(|| format!("no booking {booking_id}"))?;
+        if !self.resources.cancel_booking(booking_id) {
+            self.log(
+                now,
+                "resource_book_cancel",
+                format!("{booking_id} already {}", before.status.as_str()),
+                false,
+                "no state changed",
+            );
+            return Err(format!(
+                "booking {booking_id} is already {}",
+                before.status.as_str()
+            ));
+        }
+        let cancelled = self.resources.booking(booking_id).cloned().unwrap();
+        self.log(
+            now,
+            "resource_book_cancel",
+            format!(
+                "cancelled {booking_id} on {} (local)",
+                cancelled.resource_id
+            ),
+            true,
+            "book the resource again to undo",
+        );
+        Ok(cancelled)
+    }
+
     /// Leap-32 sharing assessment: invitees, roles, status,
     /// delegation, decision previews. Assess only.
     pub fn sharing_assess(
@@ -4937,6 +5023,8 @@ impl AgentApi {
             info("resource_assess","Assess resource booking conflicts/availability in a window; assess only",p.can_read,false,read_reason.clone()),
             info("resource_book_plan","Plan a resource booking request with conflicts and capacity check; plan only, nothing sent",p.can_read,false,read_reason.clone()),
             info("resource_book_apply","Book a resource locally for an event; always-confirm, conflicts refuse unless forced",p.can_control,true,control_reason.clone()),
+            info("resource_booking_list","List active bookings for a resource, earliest first; titles need details grant",p.can_read,false,read_reason.clone()),
+            info("resource_book_cancel","Cancel a local resource booking by id, freeing the slot; always-confirm, nothing sent",p.can_control,true,control_reason.clone()),
             info("sharing_assess","Assess shared-calendar invitees, roles, status and delegation; assess only, no server sync",p.can_read,false,read_reason.clone()),
             info("sharing_plan","Plan a sharing grant/revoke with permission decision preview (free-busy hides details); plan only",p.can_read,false,read_reason.clone()),
             info("sharing_apply","Apply a sharing role change or revoke locally; always-confirm, no invite sent",p.can_control,true,control_reason.clone()),
@@ -6191,7 +6279,7 @@ mod tests {
         assert!(
             !find("build_itip_message").allowed && find("build_itip_message").requires_confirmation
         );
-        assert_eq!(actions.len(), 103); // +Leap-34 load/focus/RSVP/alternatives/series (6); +Leap-33 picker/attach/search/planner/travel/escalation (10); +Leap-32 resources/sharing/year (8); +Leap-31 categories/work-hours/agenda (7); +Leap-30 polls/templates/scope (6); +Leap-29 tz/conflict/import-preview (4); +Leap-28 scheduling parse/freebusy plan/webcal (6); +Leap-27 presence publish preview/export (2); +Leap-26 tasks/journal/presence mutations (12); +Leap-25 sharing/free-busy (4); earlier: Leap-22 JSCalendar, Leap-9 scheduling, Leap-11 conflict, Leap-12 availability, Leap-13 transitions, Leap-14 series split, presence (4), Leap-15 preview/iTIP
+        assert_eq!(actions.len(), 105); // +booking list/cancel (2); +Leap-34 load/focus/RSVP/alternatives/series (6); +Leap-33 picker/attach/search/planner/travel/escalation (10); +Leap-32 resources/sharing/year (8); +Leap-31 categories/work-hours/agenda (7); +Leap-30 polls/templates/scope (6); +Leap-29 tz/conflict/import-preview (4); +Leap-28 scheduling parse/freebusy plan/webcal (6); +Leap-27 presence publish preview/export (2); +Leap-26 tasks/journal/presence mutations (12); +Leap-25 sharing/free-busy (4); earlier: Leap-22 JSCalendar, Leap-9 scheduling, Leap-11 conflict, Leap-12 availability, Leap-13 transitions, Leap-14 series split, presence (4), Leap-15 preview/iTIP
     }
 
     #[test]
@@ -7275,6 +7363,32 @@ mod tests {
             .len(),
             1
         );
+        // Booking lifecycle: list, unconfirmed cancel
+        // refused, confirmed cancel frees the slot, second
+        // cancel errors, catalog carries both verbs.
+        let listed = api.resource_booking_list("room-board", now).unwrap();
+        assert_eq!(listed.len(), 1);
+        let booking_id = listed[0].id.clone();
+        assert!(api.resource_book_cancel(&booking_id, false, now).is_err());
+        let cancelled = api.resource_book_cancel(&booking_id, true, now).unwrap();
+        assert_eq!(cancelled.status, crate::leap32::BookingStatus::Cancelled);
+        assert!(api.resource_book_cancel(&booking_id, true, now).is_err());
+        assert!(api.resource_book_cancel("booking-nope", true, now).is_err());
+        assert!(api
+            .resource_booking_list("room-board", now)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            api.resource_assess(
+                "room-board",
+                from.epoch_seconds_as_utc(),
+                to.epoch_seconds_as_utc(),
+                now
+            )
+            .unwrap()
+            .len(),
+            0
+        );
         let cal = api.store.calendars[0].id.clone();
         let plan = api
             .sharing_plan(&cal, "maya@example.com", "freebusy", now)
@@ -7293,6 +7407,8 @@ mod tests {
             "resource_assess",
             "resource_book_plan",
             "resource_book_apply",
+            "resource_booking_list",
+            "resource_book_cancel",
             "sharing_assess",
             "sharing_plan",
             "sharing_apply",

@@ -2625,6 +2625,8 @@ pub fn leap32_str(tag: &str, key: &'static str) -> &'static str {
         ),
         "resource_book" => ("Book resource", "Reservar recurso", "Réserver", "Ressource buchen"),
         "resource_availability" => ("Availability", "Disponibilidad", "Disponibilité", "Verfügbarkeit"),
+        "resource_cancel_booking" => ("Cancel booking", "Cancelar reserva", "Annuler la réservation", "Buchung stornieren"),
+        "resource_confirm_cancel" => ("Confirm cancel", "Confirmar cancelación", "Confirmer l'annulation", "Storno bestätigen"),
         "sharing32" => ("Sharing", "Compartir", "Partage", "Freigabe"),
         "sharing32_title" => ("Shared calendar permissions", "Permisos de calendario compartido", "Permissions du calendrier partagé", "Freigabe-Berechtigungen"),
         "sharing32_hint" => (
@@ -2667,6 +2669,8 @@ mod leap32_i18n_tests {
             "resources_hint",
             "resource_book",
             "resource_availability",
+            "resource_cancel_booking",
+            "resource_confirm_cancel",
             "sharing32",
             "sharing32_title",
             "sharing32_hint",

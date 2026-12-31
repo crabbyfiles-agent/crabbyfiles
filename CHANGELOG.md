@@ -6,6 +6,27 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Calendar: resource booking cancellation
+
+AI-assisted. No new dependencies.
+
+- Resource bookings could be created (dialog + agent
+  `resource_book_apply`, whose undo hint said "cancel the
+  booking") but nothing could cancel one:
+  `ResourceBook::cancel_booking` had no callers. Now the
+  Rooms and resources dialog has a two-step Cancel
+  booking footer action (arms with the booking named,
+  confirms, persists, frees the slot), and the agent
+  facade gains `resource_booking_list` (active bookings,
+  titles behind the details grant) and
+  `resource_book_cancel` (always-confirm, audited,
+  already-cancelled/unknown ids error without state
+  change). Cancelled rows stay as history and stop
+  blocking conflicts/availability immediately. Chrome
+  strings in en/es/fr/de. Local records only; nothing is
+  sent to any resource server.
+
+
 ### Browser: modern-site matrix + subresource time budget
 
 AI-assisted. No new dependencies.

@@ -368,13 +368,43 @@ impl ResourceBook {
         });
         Ok(id)
     }
+    pub fn booking(&self, booking_id: &str) -> Option<&ResourceBooking> {
+        self.bookings.iter().find(|b| b.id == booking_id)
+    }
+    /// Active (requested/confirmed) bookings for one
+    /// resource, earliest first. Cancelled and declined
+    /// rows stay in the book as history but never block.
+    pub fn active_bookings_for(&self, resource_id: &str) -> Vec<&ResourceBooking> {
+        let mut out: Vec<&ResourceBooking> = self
+            .bookings
+            .iter()
+            .filter(|b| {
+                b.resource_id == resource_id
+                    && matches!(
+                        b.status,
+                        BookingStatus::Requested | BookingStatus::ConfirmedLocal
+                    )
+            })
+            .collect();
+        out.sort_by_key(|b| b.start);
+        out
+    }
+    /// Cancel one booking by id. Returns true only on the
+    /// transition; unknown, already-cancelled and declined
+    /// ids return false so callers can tell a real cancel
+    /// from a no-op. The row is kept as history and stops
+    /// blocking conflicts/availability immediately.
     pub fn cancel_booking(&mut self, booking_id: &str) -> bool {
         if let Some(b) = self.bookings.iter_mut().find(|b| b.id == booking_id) {
-            b.status = BookingStatus::Cancelled;
-            true
-        } else {
-            false
+            if matches!(
+                b.status,
+                BookingStatus::Requested | BookingStatus::ConfirmedLocal
+            ) {
+                b.status = BookingStatus::Cancelled;
+                return true;
+            }
         }
+        false
     }
     /// Availability timeline rows for one resource/day:
     /// (start, end, title-or-free).
@@ -1139,6 +1169,34 @@ mod tests {
         let (added, warnings) = restored.import_json(&json).unwrap();
         assert_eq!(added, 3);
         assert!(warnings.is_empty());
+        // Cancellation frees the slot and is not repeatable.
+        let planning = book
+            .active_bookings_for("room-board")
+            .iter()
+            .find(|b| b.event_id == "ev1")
+            .map(|b| b.id.clone())
+            .unwrap();
+        assert!(book.cancel_booking(&planning));
+        assert!(!book.cancel_booking(&planning));
+        assert!(!book.cancel_booking("booking-nope"));
+        assert_eq!(
+            book.booking(&planning).unwrap().status,
+            BookingStatus::Cancelled
+        );
+        assert!(book
+            .active_bookings_for("room-board")
+            .iter()
+            .all(|b| b.event_id != "ev1"));
+        // The freed 10:00 slot books again without force.
+        book.book(
+            "room-board",
+            "ev4",
+            "Rebooked",
+            dt(2026, 12, 21, 10),
+            dt(2026, 12, 21, 11),
+            false,
+        )
+        .unwrap();
     }
 
     #[test]
