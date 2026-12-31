@@ -443,6 +443,20 @@ and does not imply that every planned asset shipped.
 ## Cross-platform
 - [ ] Nearby sharing between a real Windows and Linux machine (PIN match,
       file + folder transfer, wrong-PIN rejection).
+      (2026-12-31 partial, main `c278fa65c`, workflows
+      disabled, offline: crabby-core nearby lib tests 37
+      passed, 0 failed — incl.
+      `tcp_transfer_end_to_end_encrypted`,
+      `tcp_transfer_wrong_pin_fails_handshake`,
+      `pake_roundtrip_wrong_pin_and_token`,
+      `transfer_pause_resume_and_progress` and
+      `transfer_cancel_removes_partial`; crabbyfiles bin
+      nearby_net tests 4 passed, 0 failed — incl.
+      `receiver_accept_prompt_roundtrip` and
+      `trusted_auto_accept_skips_prompt`. Loopback/fixture
+      evidence only; PIN match and file + folder transfer
+      between a real Windows and a real Linux machine on a
+      LAN are still owed, so this box stays unchecked.)
 - [ ] Settings persist across restarts on both OSes.
       (2026-12-31 partial, main `13f9620ed`, workflows
       disabled, offline: settings-filtered crabbyfiles bin
