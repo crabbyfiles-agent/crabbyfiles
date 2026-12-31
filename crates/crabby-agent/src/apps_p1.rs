@@ -781,7 +781,7 @@ fn hex_decode(s: &str) -> Result<Vec<u8>, BusError> {
     let bad = || BusError::InvalidInput {
         reason: "expected even-length hex string".into(),
     };
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return Err(bad());
     }
     let mut out = Vec::with_capacity(s.len() / 2);
@@ -6494,7 +6494,7 @@ impl SemanticApp for MailApp {
                 // Counts/kinds only at the bus: no subjects,
                 // senders, or message ids.
                 ok_read(Json::obj(vec![
-                    ("summary", Json::s(&report.summary())),
+                    ("summary", Json::s(report.summary())),
                     ("scanned", Json::Num(report.scanned as f64)),
                     ("exact_groups", Json::Num(report.exact_groups as f64)),
                     ("near_groups", Json::Num(report.near_groups as f64)),
@@ -6529,7 +6529,7 @@ impl SemanticApp for MailApp {
                     .mailing_list_assess(arg_str(args, "id")?, now)
                     .map_err(classify)?;
                 ok_read(Json::obj(vec![
-                    ("summary", Json::s(&info.summary())),
+                    ("summary", Json::s(info.summary())),
                     ("is_mailing_list", Json::Bool(info.is_mailing_list())),
                     ("list_id", info.list_id.as_deref().map(Json::s).unwrap_or(Json::Null)),
                     ("one_click_offered", Json::Bool(info.one_click)),
@@ -6552,7 +6552,7 @@ impl SemanticApp for MailApp {
                             ("body", Json::s(oc.body)),
                             ("requires_confirm", Json::Bool(oc.requires_confirm)),
                             ("state", Json::s(oc.state_label)),
-                            ("summary", Json::s(&oc.summary())),
+                            ("summary", Json::s(oc.summary())),
                         ]),
                         None => Json::Null,
                     }),
@@ -6566,7 +6566,7 @@ impl SemanticApp for MailApp {
                     .autocrypt_assess(&recipients, now)
                     .map_err(classify)?;
                 ok_read(Json::obj(vec![
-                    ("summary", Json::s(&readiness.summary())),
+                    ("summary", Json::s(readiness.summary())),
                     ("own_prefer_encrypt", Json::Bool(readiness.own_prefer_encrypt)),
                     ("warnings", strs_json(&readiness.warnings)),
                     ("rows", Json::Arr(readiness.rows.iter().map(|r| Json::obj(vec![
@@ -6595,7 +6595,7 @@ impl SemanticApp for MailApp {
                     )
                     .map_err(classify)?;
                 ok_read(Json::obj(vec![
-                    ("summary", Json::s(&plan.summary())),
+                    ("summary", Json::s(plan.summary())),
                     ("decision", Json::s(plan.decision.as_str())),
                     ("downgrade_recipients", strs_json(&plan.downgrade_recipients)),
                     ("requires_plaintext_confirm", Json::Bool(plan.requires_plaintext_confirm)),
@@ -6627,7 +6627,7 @@ impl SemanticApp for MailApp {
                         ("emails", strs_json(&c.emails())),
                         ("key_usage", strs_json(&c.key_usage)),
                         ("ext_key_usage", strs_json(&c.ext_key_usage)),
-                        ("summary", Json::s(&c.summary(now))),
+                        ("summary", Json::s(c.summary(now))),
                     ])).collect())),
                     ("note", Json::s("public certificates only; private keys are never imported or stored; chain not validated")),
                 ]))
@@ -6656,7 +6656,7 @@ impl SemanticApp for MailApp {
                             .unwrap_or(Json::Null),
                     ),
                     ("warnings", strs_json(&warnings)),
-                    ("signing_plan", Json::s(&plan.summary())),
+                    ("signing_plan", Json::s(plan.summary())),
                     (
                         "missing_piece",
                         plan.missing_piece
@@ -6710,7 +6710,7 @@ impl SemanticApp for MailApp {
                                         ("id", Json::s(&t.id)),
                                         ("name", Json::s(&t.name)),
                                         ("category", Json::s(&t.category)),
-                                        ("summary", Json::s(&t.summary())),
+                                        ("summary", Json::s(t.summary())),
                                     ])
                                 })
                                 .collect(),
@@ -6740,7 +6740,7 @@ impl SemanticApp for MailApp {
             "reminder_assess" => {
                 let assessment = self.api.reminder_assess(now).map_err(classify)?;
                 ok_read(Json::obj(vec![
-                    ("summary", Json::s(&assessment.summary())),
+                    ("summary", Json::s(assessment.summary())),
                     ("badge_count", Json::Num(assessment.badge_count() as f64)),
                     (
                         "rows",
@@ -6818,7 +6818,7 @@ impl SemanticApp for MailApp {
                                         ("members", Json::Num(g.members as f64)),
                                         ("with_email", Json::Num(g.with_email as f64)),
                                         ("without_email", strs_json(&g.without_email)),
-                                        ("summary", Json::s(&g.summary())),
+                                        ("summary", Json::s(g.summary())),
                                     ])
                                 })
                                 .collect(),
@@ -6836,7 +6836,7 @@ impl SemanticApp for MailApp {
                     .contact_merge_plan(arg_str(args, "keep_id")?, arg_str(args, "other_id")?, now)
                     .map_err(classify)?;
                 ok_read(Json::obj(vec![
-                    ("summary", Json::s(&plan.summary())),
+                    ("summary", Json::s(plan.summary())),
                     ("reason", Json::s(&plan.reason)),
                     ("conflicts", Json::Num(plan.conflicts() as f64)),
                     (
@@ -6891,7 +6891,7 @@ impl SemanticApp for MailApp {
                     )
                     .map_err(classify)?;
                 ok_read(Json::obj(vec![
-                    ("summary", Json::s(&plan.summary())),
+                    ("summary", Json::s(plan.summary())),
                     ("format", Json::s(plan.format)),
                     ("importable", Json::Num(plan.importable as f64)),
                     ("duplicates", Json::Num(plan.duplicates as f64)),
@@ -6966,8 +6966,8 @@ impl SemanticApp for MailApp {
                     )
                     .map_err(classify)?;
                 ok_read(Json::obj(vec![
-                    ("summary", Json::s(&manifest.summary())),
-                    ("manifest_json", Json::s(&manifest.to_json())),
+                    ("summary", Json::s(manifest.summary())),
+                    ("manifest_json", Json::s(manifest.to_json())),
                     ("count", Json::Num(manifest.entries.len() as f64)),
                     ("total_bytes", Json::Num(manifest.total_bytes as f64)),
                     ("note", Json::s("manifest only; no file written, checksums are FNV-1a integrity not security")),
@@ -7012,13 +7012,13 @@ impl SemanticApp for MailApp {
                     .account_diagnostics(opt_str(args, "account_id")?.unwrap_or_default(), now)
                     .map_err(classify)?;
                 ok_read(Json::obj(vec![
-                    ("summary", Json::s(&diag.summary())),
+                    ("summary", Json::s(diag.summary())),
                     ("email_redacted", Json::s(&diag.email_redacted)),
                     ("reachability", Json::s(diag.reachability)),
                     ("auth_method", Json::s(&diag.auth_method)),
                     ("tls_summary", Json::s(&diag.tls_summary)),
                     ("quota_summary", Json::s(&diag.quota_summary)),
-                    ("redacted_report", Json::s(&diag.redacted_report())),
+                    ("redacted_report", Json::s(diag.redacted_report())),
                     (
                         "test_plan",
                         Json::Arr(
@@ -7056,7 +7056,7 @@ impl SemanticApp for MailApp {
             "retention_policy_list" => {
                 let book = self.api.retention_policy_list(now).map_err(classify)?;
                 ok_read(Json::obj(vec![
-                    ("summary", Json::s(&book.summary())),
+                    ("summary", Json::s(book.summary())),
                     ("policies", Json::Num(book.policies.len() as f64)),
                     ("legal_holds", Json::Num(book.legal_holds.len() as f64)),
                     (
@@ -7068,7 +7068,7 @@ impl SemanticApp for MailApp {
             "retention_dry_run" => {
                 let run = self.api.retention_dry_run(now).map_err(classify)?;
                 ok_read(Json::obj(vec![
-                    ("summary", Json::s(&run.summary())),
+                    ("summary", Json::s(run.summary())),
                     ("affected", Json::Num(run.affected as f64)),
                     ("exempt_legal_hold", Json::Num(run.exempt_legal_hold as f64)),
                     (
@@ -7115,10 +7115,10 @@ impl SemanticApp for MailApp {
                     .message_source_inspect(arg_str(args, "id")?, now)
                     .map_err(classify)?;
                 ok_read(Json::obj(vec![
-                    ("summary", Json::s(&out.summary())),
+                    ("summary", Json::s(out.summary())),
                     ("auth_summary", Json::s(&out.auth_summary)),
                     ("auth_verdict", Json::s(out.auth_verdict)),
-                    ("redacted_copy", Json::s(&out.redacted_copy())),
+                    ("redacted_copy", Json::s(out.redacted_copy())),
                     ("note", Json::s(out.note)),
                 ]))
             }
@@ -7128,7 +7128,7 @@ impl SemanticApp for MailApp {
                     .print_preview_plan(arg_str(args, "id")?, now)
                     .map_err(classify)?;
                 ok_read(Json::obj(vec![
-                    ("summary", Json::s(&out.summary())),
+                    ("summary", Json::s(out.summary())),
                     ("subject", Json::s(&out.subject)),
                     ("html_bytes", Json::Num(out.to_html().len() as f64)),
                     ("note", Json::s("plan only; escaped HTML, no file written")),
@@ -7145,7 +7145,7 @@ impl SemanticApp for MailApp {
                                 .map(|i| {
                                     Json::obj(vec![
                                         ("id", Json::s(&i.id)),
-                                        ("summary", Json::s(&i.summary())),
+                                        ("summary", Json::s(i.summary())),
                                     ])
                                 })
                                 .collect(),
@@ -7266,7 +7266,7 @@ impl SemanticApp for MailApp {
             "attachment_audit" => {
                 let audit = self.api.attachment_audit(now).map_err(classify)?;
                 ok_read(Json::obj(vec![
-                    ("summary", Json::s(&audit.summary())),
+                    ("summary", Json::s(audit.summary())),
                     ("risky", Json::Num(audit.risky as f64)),
                     ("disguised", Json::Num(audit.disguised as f64)),
                     ("large", Json::Num(audit.large as f64)),
@@ -7304,7 +7304,7 @@ impl SemanticApp for MailApp {
                                 .map(|f| {
                                     Json::obj(vec![
                                         ("folder", Json::s(&f.folder_name)),
-                                        ("summary", Json::s(&f.summary())),
+                                        ("summary", Json::s(f.summary())),
                                         ("bytes", Json::Num(f.bytes as f64)),
                                         ("daily_growth_bytes", Json::Num(f.daily_growth_bytes)),
                                     ])
@@ -7480,7 +7480,7 @@ impl SemanticApp for MailApp {
                     })?;
                 let decoded = self.api.tnef_inspect(&data, now).map_err(classify)?;
                 ok_read(Json::obj(vec![
-                    ("summary", Json::s(&decoded.summary())),
+                    ("summary", Json::s(decoded.summary())),
                     (
                         "subject",
                         decoded
@@ -10391,7 +10391,7 @@ impl SemanticApp for CalendarApp {
                     )
                     .map_err(classify)?;
                 ok_read(Json::obj(vec![
-                    ("summary", Json::s(&discovery.summary())),
+                    ("summary", Json::s(discovery.summary())),
                     (
                         "supports_scheduling",
                         Json::Bool(discovery.supports_scheduling()),
@@ -10431,7 +10431,7 @@ impl SemanticApp for CalendarApp {
                     .schedule_response_parse(arg_str(args, "xml")?, now)
                     .map_err(classify)?;
                 ok_read(Json::obj(vec![
-                    ("summary", Json::s(&response.summary())),
+                    ("summary", Json::s(response.summary())),
                     ("all_succeeded", Json::Bool(response.all_succeeded())),
                     (
                         "recipients",
@@ -10559,7 +10559,7 @@ impl SemanticApp for CalendarApp {
                         "converted_unix",
                         Json::Num(converted.epoch_seconds_as_utc() as f64),
                     ),
-                    ("converted_iso", Json::s(&converted.iso())),
+                    ("converted_iso", Json::s(converted.iso())),
                     ("label", Json::s(&label)),
                     (
                         "note",
@@ -10597,7 +10597,7 @@ impl SemanticApp for CalendarApp {
                     )
                     .map_err(classify)?;
                 ok_read(Json::obj(vec![
-                    ("banner", Json::s(&assessment.banner())),
+                    ("banner", Json::s(assessment.banner())),
                     ("has_conflicts", Json::Bool(assessment.has_conflicts())),
                     (
                         "conflicts",
@@ -10661,7 +10661,7 @@ impl SemanticApp for CalendarApp {
                     .import_classify(arg_str(args, "ics_text")?, now)
                     .map_err(classify)?;
                 ok_read(Json::obj(vec![
-                    ("summary", Json::s(&preview.summary())),
+                    ("summary", Json::s(preview.summary())),
                     ("new_count", Json::Num(preview.new_count as f64)),
                     ("duplicate_count", Json::Num(preview.duplicate_count as f64)),
                     ("updated_count", Json::Num(preview.updated_count as f64)),
@@ -10707,7 +10707,7 @@ impl SemanticApp for CalendarApp {
                                 .map(|pl| {
                                     Json::obj(vec![
                                         ("id", Json::s(&pl.id)),
-                                        ("summary", Json::s(&pl.summary())),
+                                        ("summary", Json::s(pl.summary())),
                                         ("status", Json::s(pl.status.as_str())),
                                         ("slots", Json::Num(pl.slots.len() as f64)),
                                         ("invitees", Json::Num(pl.invitees.len() as f64)),
@@ -10730,7 +10730,7 @@ impl SemanticApp for CalendarApp {
                     )
                     .map_err(classify)?;
                 ok_read(Json::obj(vec![
-                    ("summary", Json::s(&poll.summary())),
+                    ("summary", Json::s(poll.summary())),
                     ("status", Json::s(poll.status.as_str())),
                     (
                         "best_slot_id",
@@ -10793,7 +10793,7 @@ impl SemanticApp for CalendarApp {
                                 .map(|tp| {
                                     Json::obj(vec![
                                         ("id", Json::s(&tp.id)),
-                                        ("summary", Json::s(&tp.summary())),
+                                        ("summary", Json::s(tp.summary())),
                                         ("duration_minutes", Json::Num(tp.duration_minutes as f64)),
                                         (
                                             "recurrence_freq",
@@ -10840,7 +10840,7 @@ impl SemanticApp for CalendarApp {
                     )
                     .map_err(classify)?;
                 ok_read(Json::obj(vec![
-                    ("summary", Json::s(&plan.summary())),
+                    ("summary", Json::s(plan.summary())),
                     ("scope", Json::s(plan.scope.as_str())),
                     ("lines", strs_json(&plan.lines)),
                     ("requires_confirm", Json::Bool(plan.requires_confirm)),
@@ -10850,7 +10850,7 @@ impl SemanticApp for CalendarApp {
             "category_list" => {
                 let book = self.api.category_list(now).map_err(classify)?;
                 ok_read(Json::obj(vec![
-                    ("summary", Json::s(&book.summary())),
+                    ("summary", Json::s(book.summary())),
                     (
                         "categories",
                         Json::Arr(
@@ -10861,7 +10861,7 @@ impl SemanticApp for CalendarApp {
                                         ("id", Json::s(&c.id)),
                                         ("name", Json::s(&c.name)),
                                         ("color_hex", Json::s(&c.color_hex)),
-                                        ("summary", Json::s(&c.summary())),
+                                        ("summary", Json::s(c.summary())),
                                     ])
                                 })
                                 .collect(),
@@ -10921,7 +10921,7 @@ impl SemanticApp for CalendarApp {
                     )
                     .map_err(classify)?;
                 ok_read(Json::obj(vec![
-                    ("summary", Json::s(&plan.summary())),
+                    ("summary", Json::s(plan.summary())),
                     (
                         "decline_new_meetings",
                         Json::Bool(plan.decline_new_meetings),
@@ -10943,7 +10943,7 @@ impl SemanticApp for CalendarApp {
                     )
                     .map_err(classify)?;
                 ok_read(Json::obj(vec![
-                    ("summary", Json::s(&assessment.summary())),
+                    ("summary", Json::s(assessment.summary())),
                     (
                         "conflicts",
                         Json::Arr(
@@ -10976,7 +10976,7 @@ impl SemanticApp for CalendarApp {
                     )
                     .map_err(classify)?;
                 ok_read(Json::obj(vec![
-                    ("summary", Json::s(&agenda.summary())),
+                    ("summary", Json::s(agenda.summary())),
                     ("total_items", Json::Num(agenda.total_items as f64)),
                     (
                         "days",
@@ -10986,7 +10986,7 @@ impl SemanticApp for CalendarApp {
                                 .iter()
                                 .map(|d| {
                                     Json::obj(vec![
-                                        ("date", Json::s(&d.date.iso())),
+                                        ("date", Json::s(d.date.iso())),
                                         (
                                             "items",
                                             Json::Arr(
@@ -11078,7 +11078,7 @@ impl SemanticApp for CalendarApp {
                     )
                     .map_err(classify)?;
                 ok_read(Json::obj(vec![
-                    ("summary", Json::s(&plan.summary())),
+                    ("summary", Json::s(plan.summary())),
                     ("created", strs_json(&plan.created)),
                     ("skipped_duplicates", strs_json(&plan.skipped_duplicates)),
                     ("errors", strs_json(&plan.errors)),
@@ -11105,7 +11105,7 @@ impl SemanticApp for CalendarApp {
                                         ("capacity", Json::Num(r.capacity as f64)),
                                         ("location", Json::s(&r.location)),
                                         ("features", strs_json(&r.features)),
-                                        ("summary", Json::s(&r.summary())),
+                                        ("summary", Json::s(r.summary())),
                                     ])
                                 })
                                 .collect(),
@@ -11135,7 +11135,7 @@ impl SemanticApp for CalendarApp {
                                     Json::obj(vec![
                                         ("resource_name", Json::s(&c.resource_name)),
                                         ("existing_title", Json::s(&c.existing_title)),
-                                        ("summary", Json::s(&c.summary())),
+                                        ("summary", Json::s(c.summary())),
                                     ])
                                 })
                                 .collect(),
@@ -11157,7 +11157,7 @@ impl SemanticApp for CalendarApp {
                     )
                     .map_err(classify)?;
                 ok_read(Json::obj(vec![
-                    ("summary", Json::s(&plan.summary())),
+                    ("summary", Json::s(plan.summary())),
                     ("conflict_count", Json::Num(plan.conflicts.len() as f64)),
                     ("capacity_ok", Json::Bool(plan.capacity_ok)),
                     ("request_text", Json::s(&plan.request_text)),
@@ -11207,7 +11207,7 @@ impl SemanticApp for CalendarApp {
                                         (
                                             "preview",
                                             Json::s(
-                                                &crabby_calendar::permission_preview(i.role)
+                                                crabby_calendar::permission_preview(i.role)
                                                     .summary(),
                                             ),
                                         ),
@@ -11230,9 +11230,9 @@ impl SemanticApp for CalendarApp {
                     )
                     .map_err(classify)?;
                 ok_read(Json::obj(vec![
-                    ("summary", Json::s(&plan.summary())),
+                    ("summary", Json::s(plan.summary())),
                     ("action", Json::s(plan.action)),
-                    ("preview", Json::s(&plan.preview.summary())),
+                    ("preview", Json::s(plan.preview.summary())),
                     ("note", Json::s(plan.execution_label)),
                 ]))
             }
@@ -11269,7 +11269,7 @@ impl SemanticApp for CalendarApp {
                     )
                     .map_err(classify)?;
                 ok_read(Json::obj(vec![
-                    ("summary", Json::s(&heat.summary())),
+                    ("summary", Json::s(heat.summary())),
                     ("year", Json::Num(heat.year as f64)),
                     ("total_events", Json::Num(heat.total_events as f64)),
                     ("active_days", Json::Num(heat.active_days as f64)),
@@ -11280,7 +11280,7 @@ impl SemanticApp for CalendarApp {
                         heat.busiest
                             .map(|(d, n)| {
                                 Json::obj(vec![
-                                    ("date", Json::s(&d.iso())),
+                                    ("date", Json::s(d.iso())),
                                     ("count", Json::Num(n as f64)),
                                 ])
                             })
@@ -11302,7 +11302,7 @@ impl SemanticApp for CalendarApp {
                     )
                     .map_err(classify)?;
                 ok_read(Json::obj(vec![
-                    ("summary", Json::s(&plan.summary())),
+                    ("summary", Json::s(plan.summary())),
                     ("conflicts", Json::Num(plan.conflicts.len() as f64)),
                     ("request_text", Json::s(&plan.request_text)),
                     ("note", Json::s("plan only; nothing booked or sent")),
@@ -11344,8 +11344,8 @@ impl SemanticApp for CalendarApp {
                                 .map(|a| {
                                     Json::obj(vec![
                                         ("name", Json::s(&a.name)),
-                                        ("summary", Json::s(&a.summary())),
-                                        ("ics_attach", Json::s(&a.to_ics_attach())),
+                                        ("summary", Json::s(a.summary())),
+                                        ("ics_attach", Json::s(a.to_ics_attach())),
                                     ])
                                 })
                                 .collect(),
@@ -11403,7 +11403,7 @@ impl SemanticApp for CalendarApp {
                     )
                     .map_err(classify)?;
                 ok_read(Json::obj(vec![
-                    ("summary", Json::s(&plan.summary())),
+                    ("summary", Json::s(plan.summary())),
                     ("conflicts", strs_json(&plan.conflicts)),
                     ("note", Json::s("plan only; nothing moved")),
                 ]))
@@ -11438,7 +11438,7 @@ impl SemanticApp for CalendarApp {
                     )
                     .map_err(classify)?;
                 ok_read(Json::obj(vec![
-                    ("summary", Json::s(&out.summary())),
+                    ("summary", Json::s(out.summary())),
                     ("home", Json::s(&out.home_label)),
                     ("travel", Json::s(&out.travel_label)),
                     ("note", Json::s(out.note)),
@@ -11456,7 +11456,7 @@ impl SemanticApp for CalendarApp {
                                 .map(|r| {
                                     Json::obj(vec![
                                         ("event_id", Json::s(&r.event_id)),
-                                        ("summary", Json::s(&r.summary())),
+                                        ("summary", Json::s(r.summary())),
                                         ("state", Json::s(r.state.as_str())),
                                     ])
                                 })
@@ -11494,7 +11494,7 @@ impl SemanticApp for CalendarApp {
                     .meeting_load(opt_i64(args, "days")?.unwrap_or(7), now)
                     .map_err(classify)?;
                 ok_read(Json::obj(vec![
-                    ("summary", Json::s(&load.summary())),
+                    ("summary", Json::s(load.summary())),
                     ("total_meetings", Json::Num(load.total_meetings as f64)),
                     ("total_minutes", Json::Num(load.total_minutes as f64)),
                     ("back_to_back", Json::Num(load.back_to_back as f64)),
@@ -11543,7 +11543,7 @@ impl SemanticApp for CalendarApp {
                                 .take(50)
                                 .map(|b| {
                                     Json::obj(vec![
-                                        ("start", Json::s(&b.start.iso())),
+                                        ("start", Json::s(b.start.iso())),
                                         (
                                             "start_unix",
                                             Json::Num(b.start.epoch_seconds_as_utc() as f64),
@@ -11622,7 +11622,7 @@ impl SemanticApp for CalendarApp {
                                 .iter()
                                 .map(|a| {
                                     Json::obj(vec![
-                                        ("start", Json::s(&a.start.iso())),
+                                        ("start", Json::s(a.start.iso())),
                                         ("shift_minutes", Json::Num(a.shift_minutes as f64)),
                                     ])
                                 })
@@ -11635,7 +11635,7 @@ impl SemanticApp for CalendarApp {
             "series_health" => {
                 let health = self.api.series_health(now).map_err(classify)?;
                 ok_read(Json::obj(vec![
-                    ("summary", Json::s(&health.summary())),
+                    ("summary", Json::s(health.summary())),
                     ("series", Json::Num(health.series as f64)),
                     (
                         "orphan_overrides",
@@ -12436,17 +12436,11 @@ impl SemanticApp for CalendarApp {
                             ("summary", Json::s(&o.summary)),
                             (
                                 "reply_ics",
-                                o.reply_ics
-                                    .as_ref()
-                                    .map(|r| Json::s(r))
-                                    .unwrap_or(Json::Null),
+                                o.reply_ics.as_ref().map(Json::s).unwrap_or(Json::Null),
                             ),
                             (
                                 "reply_to",
-                                o.reply_to
-                                    .as_ref()
-                                    .map(|r| Json::s(r))
-                                    .unwrap_or(Json::Null),
+                                o.reply_to.as_ref().map(Json::s).unwrap_or(Json::Null),
                             ),
                             ("warnings", strs_json(&o.warnings)),
                             ("sent", Json::Bool(false)),
@@ -13963,7 +13957,7 @@ impl SemanticApp for NotesApp {
             "note_health" => {
                 let health = self.api.note_health(now).map_err(classify)?;
                 ok_read(Json::obj(vec![
-                    ("summary", Json::s(&health.summary())),
+                    ("summary", Json::s(health.summary())),
                     ("score", Json::Num(health.score() as f64)),
                     ("live_notes", Json::Num(health.live_notes as f64)),
                     ("orphan_notes", Json::Num(health.orphan_notes as f64)),
@@ -14004,7 +13998,7 @@ impl SemanticApp for NotesApp {
                                     Json::obj(vec![
                                         ("from_tag", Json::s(&r.from_tag)),
                                         ("to_tag", Json::s(&r.to_tag)),
-                                        ("summary", Json::s(&r.summary())),
+                                        ("summary", Json::s(r.summary())),
                                     ])
                                 })
                                 .collect(),
@@ -14061,7 +14055,7 @@ impl SemanticApp for NotesApp {
             "checklist_rollup" => {
                 let rollup = self.api.checklist_rollup(now).map_err(classify)?;
                 ok_read(Json::obj(vec![
-                    ("summary", Json::s(&rollup.summary())),
+                    ("summary", Json::s(rollup.summary())),
                     ("items_total", Json::Num(rollup.items_total as f64)),
                     ("items_done", Json::Num(rollup.items_done as f64)),
                     (
@@ -23238,10 +23232,7 @@ mod backup_leap29_shared_bus_tests {
         }
         let now = 1_767_744_100i64;
         let plan_args = Json::obj(vec![
-            (
-                "job_ids",
-                Json::Arr(job_ids.iter().map(|id| Json::s(id)).collect()),
-            ),
+            ("job_ids", Json::Arr(job_ids.iter().map(Json::s).collect())),
             ("shared_store", Json::s(shared_store.to_string_lossy())),
         ]);
         let plan = app

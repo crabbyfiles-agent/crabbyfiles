@@ -287,7 +287,7 @@ fn export_summary_and_action_are_redacted_and_csv_formula_guarded() {
         hash: None,
     };
     let out = crabby_agent::audit_export::export_entries(
-        &[entry.clone()],
+        std::slice::from_ref(&entry),
         &crabby_agent::AuditFilter::default(),
         crabby_agent::ExportFormat::Json,
         &crabby_agent::ExportOptions::default(),
