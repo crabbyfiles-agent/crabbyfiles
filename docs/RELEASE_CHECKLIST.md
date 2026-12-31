@@ -85,6 +85,17 @@ and does not imply that every planned asset shipped.
       (`python3 packaging/check-suite-catalog.py` checks the
       packaging subset). AUR `pkgver` pins tag `v<pkgver>`: do not
       push the recipe until that tag exists.
+      Partial evidence 2026-12-31 (main `0b468ead4`, offline):
+      all version surfaces verified consistent at `0.2.0` — 52
+      crate `Cargo.toml` versions, `crabbyfiles.iss`
+      `AppVersion`, AUR `PKGBUILD`/`.SRCINFO` `pkgver`
+      (`pkgrel=1`), nix `package.nix`, and 52 `Cargo.lock`
+      entries; `make-app.sh` derives its version from
+      `crates/app/Cargo.toml` and refuses to guess, so no
+      fallback value can drift; `check-suite-catalog.py` and
+      `check-release-facts.py` OK. Box stays unchecked: the
+      actual bump is a release decision, and nothing is
+      tagged or submitted.
 - [ ] Update `CHANGELOG.md` (move Unreleased → version + date).
 - [ ] Update `docs/TRACKER.md` status table and log.
 - [ ] README status/features still accurate; screenshots current
@@ -130,6 +141,47 @@ and does not imply that every planned asset shipped.
 
 ## Quality gates
 - [ ] `cargo test --workspace` green (record the count).
+      (2026-12-31 partial, main `72c53d17b`: the one known
+      pre-existing failure, crabby-pdf
+      `crabby_filled_fixture_matches_generator_and_reparses`,
+      is fixed. The checked-in fixture differed from the
+      deterministic generator by exactly one byte (double
+      space in `/TU (I agree)  /Kids`; remaining diff was
+      the three xref/startxref offsets shifted by that
+      byte), semantics identical. Fixture regenerated
+      deliberately from `write_form_values`; full
+      crabby-pdf suite green offline (387 lib + 39 bin +
+      29 corpus + 4 hostile + 5 third-party = 464 passed,
+      0 failed), poppler `pdfinfo` Title/Author,
+      `Form: AcroForm`, 3 pages, `pdftotext` extracts
+      "Ada Lovelace". Box stays unchecked until the full
+      workspace count is recorded.)
+      (2026-12-31 measured, main `0b04cc45b`, offline:
+      full workspace count assembled per package group
+      (51 packages, `CARGO_PROFILE_DEV_DEBUG=0`, `-j1`,
+      test threads 1-4; a single `--workspace` invocation
+      OOM-killed this VM at crabby-backup under parallel
+      load): **32,631 passed, 20 failed, 12 ignored**.
+      Not green; box stays unchecked. Failures:
+      7 deterministic crabby-agent registry/schema tests
+      (registry measured 1305 vs pinned 1295 in
+      `suite_actions_and_registry_listing`,
+      `session_readonly_excludes_sensitive_and_unavailable_never_grantable`,
+      `editor_whole_app_verbs_are_dispatched_with_gates`,
+      `mcp_listing_matches_registry_and_hides_client_confirmation_for_destructive`,
+      `registry_lists_all_four_apps_with_honest_availability`;
+      facade set mismatch in
+      `every_facade_action_registered_exactly_once`;
+      `mail.plan_imap_session` schema property
+      `capabilities` collides with a reserved authority
+      key in `every_verb_schema_is_well_formed_and_enforced`);
+      10 perf-bound render pdf decoy-enumeration tests
+      (proof201/215-223, time-bound panics under load at
+      opt0; proof201 passes alone, the 9 decoy tests
+      still fail filtered under load); 2 firewall timing
+      tests and editor `proof19_sort_entries` pass alone
+      (load flakes). Registry/schema fix and a green
+      recount stay owed.)
 - [ ] `cargo fmt --check` and clippy clean (zero warnings).
       (2026-12-31 partial, main `ac99c19f1`: fmt drift fixed
       mechanically, 84 hunks / 33 files, `cargo fmt --all --
@@ -344,6 +396,38 @@ and does not imply that every planned asset shipped.
       idle target); `--version` cold proxy 7-9 ms. Window
       settle + 100k scroll fps still owed on a real display,
       so this box stays unchecked.)
+      (2026-12-31 re-measure, code main `bb79ee5f8` =
+      `a15495b58` code-identical, Xvfb CPU presentation,
+      100k fixture, 60 wheel + 60 Down synthetic X11 events
+      x3, details in `docs/PERFORMANCE.md`: binary 11.8 MiB;
+      idle RSS small 28,640 kB pass ≤30 MiB; window 11-142 ms
+      pass ≤300 ms, settle 414 ms small / 813-1,955 ms at
+      100k under load with 200 ms poll granularity, not
+      proven headless; 100k RSS 54.7-56.7 MB (was 79.6 MiB);
+      idle CPU ~0; scroll exactly 120 frames/120 events,
+      draw_avg 1.07-3.61 ms, present_avg 8.1-16.5 ms is
+      Xvfb pacing. Real-display settle/scroll fps still
+      owed, so this box stays unchecked.)
+      (2026-12-31 cold-start re-measure, code main
+      `bb79ee5f8` = `3797cfdf6` code-identical, Xvfb,
+      5-file folder, spawn-to-window 2 ms poll +
+      CPU-quiescence settle 50 ms poll, x10 per mode,
+      details in `docs/PERFORMANCE.md`: window 9-14 ms
+      pass ≤300 ms both modes; settle 110-173 ms pass
+      with index/nearby disabled, 361-516 ms default
+      fresh HOME and 361-378 ms warm — background
+      startup activity over the 300 ms budget, named.
+      Real-display settle/scroll fps still owed, so this
+      box stays unchecked.)
+      (2026-12-31 cold-settle fix, Xvfb, same method:
+      overage root-caused to index-root watching forcing
+      a redraw for index-only plans from the app's own
+      HOME writes; index-only plans no longer redraw,
+      index work unchanged. Default fresh HOME settle
+      x10 median 151 ms (8/10 at 151 ms, 303/506 ms load
+      outliers) — pass ≤300 ms headless, details in
+      `docs/PERFORMANCE.md`. Real-display settle/scroll
+      fps still owed, so this box stays unchecked.)
 
 ## Linux
 - [x] `cargo build --release` on a clean checkout.
@@ -373,9 +457,34 @@ and does not imply that every planned asset shipped.
       left 0 files and reinstall + uninstall repeated clean.
       Real `~/.local` install and desktop-environment launch/icon
       rendering still owed, so this box stays unchecked.)
+      (2026-12-31 suite launch sweep, main `76c435df3`: offline
+      release build (`-j1`; `-j2` OOM-killed at crabby-agent-host
+      LTO) of all 40 catalog binaries, each launched under Xvfb
+      1280x800 with a fresh HOME, alive/RSS sampled at 4s —
+      37/37 GUI apps alive, RSS 5,348 kB (crabby-wm) to
+      36,544 kB (crabby-agent-host), median 13,692 kB;
+      crabbyfiles 29,148 kB on CPU presentation (no Vulkan ICD);
+      the 3 CLI entries probed with `--help` (crabby-agent-mcp
+      rc=0, crabby-agent/crabby-compat rc=2 usage). No launch
+      failures. Headless Xvfb only: real desktop-entry launch
+      and icon rendering still owed, box stays unchecked.)
 - [ ] Smoke test: navigate, search, copy/paste, trash, rename, tabs, dual
       pane, dark mode, nearby-share dialog.
+      (2026-12-31 partial, main `bb79ee5f8`: crabbyfiles bin tests
+      274 passed + 1 load flake
+      (`nearby_net::tests::receiver_accept_prompt_roundtrip`,
+      passes alone in 0.64s) covering navigate/search/copy-paste/
+      trash/rename/tabs/dual-pane/dark-mode/nearby-share paths;
+      release binary launched under Xvfb with a fresh HOME on a
+      two-file folder, alive at 8s, RSS 29,724 kB, `--version`
+      0.2.0. Hands-on smoke in a real desktop session still owed,
+      so this box stays unchecked.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
+      (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
+      213 passed; release binary presented under Xvfb (X11) and
+      stayed up as above. Real X11 desktop session and any
+      Wayland session check still owed, so this box stays
+      unchecked.)
 
 ## Windows
 - [ ] `cargo build --release` on Windows; app launches, navigates, copies.
@@ -388,6 +497,15 @@ and does not imply that every planned asset shipped.
 - [ ] Install / upgrade / uninstall on clean Windows 10 and 11 VMs.
 - [ ] Exe + installer code-signed; SmartScreen behavior checked.
 - [ ] `.ico` embedded (exe resources + `SetupIconFile`).
+      (2026-12-31 partial, main `04331fa82`: `assets/icons/
+      crabbyfiles.ico` is a valid 7-entry 32bpp PNG ICO
+      (16/24/32/48/64/128/256, entries byte-identical to the
+      ladder PNGs per `assets/check-icons.py` OK) and
+      `crabbyfiles.iss` `SetupIconFile` points at it
+      (`validate-iss.py` OK, ISCC compile not proven). Gap
+      found: no `build.rs`/resource embedding exists in
+      `crates/`, so the exe-resource half is not implemented
+      yet and stays owed, so this box stays unchecked.)
 
 ## macOS
 - [ ] `packaging/macos/package-zip.sh` from the release commit's
@@ -397,9 +515,22 @@ and does not imply that every planned asset shipped.
 - [ ] Architecture stated honestly (arm64-only until a universal
       build exists); minimum macOS version matches `Info.plist`
       and the binary's `LC_BUILD_VERSION`.
+      (2026-12-31 partial, main `04331fa82`: `INSTALL-MACOS.md`
+      states arm64-only / macOS 11 or newer and `Info.plist`
+      `LSMinimumSystemVersion` is 11.0, matching
+      (`packaging/macos/check-macos.py` OK, incl. suite plist
+      agreement and arm64/x86_64-only package-zip gate).
+      `LC_BUILD_VERSION` on a native binary still owed, so
+      this box stays unchecked.)
 - [ ] Developer ID signed + notarized, Gatekeeper checked on a
       clean Mac; until then release notes + `INSTALL-MACOS.md`
       state unsigned/unnotarized and the right-click-Open steps.
+      (2026-12-31 partial, main `04331fa82`: `INSTALL-MACOS.md`
+      and the v0.2.0 draft notes state unsigned/unnotarized
+      with Gatekeeper right-click-Open steps, pinned by
+      `check-macos.py` OK. Not tested on a real Mac;
+      signing/notarization/Gatekeeper on a clean Mac still
+      owed, so this box stays unchecked.)
 - [ ] Smoke test on a real Mac (still outstanding as of v0.1.3:
       CI runs tests + GUI smoke on Apple Silicon, but the app has
       never launched on a real Mac).
@@ -407,7 +538,32 @@ and does not imply that every planned asset shipped.
 ## Cross-platform
 - [ ] Nearby sharing between a real Windows and Linux machine (PIN match,
       file + folder transfer, wrong-PIN rejection).
+      (2026-12-31 partial, main `c278fa65c`, workflows
+      disabled, offline: crabby-core nearby lib tests 37
+      passed, 0 failed — incl.
+      `tcp_transfer_end_to_end_encrypted`,
+      `tcp_transfer_wrong_pin_fails_handshake`,
+      `pake_roundtrip_wrong_pin_and_token`,
+      `transfer_pause_resume_and_progress` and
+      `transfer_cancel_removes_partial`; crabbyfiles bin
+      nearby_net tests 4 passed, 0 failed — incl.
+      `receiver_accept_prompt_roundtrip` and
+      `trusted_auto_accept_skips_prompt`. Loopback/fixture
+      evidence only; PIN match and file + folder transfer
+      between a real Windows and a real Linux machine on a
+      LAN are still owed, so this box stays unchecked.)
 - [ ] Settings persist across restarts on both OSes.
+      (2026-12-31 partial, main `13f9620ed`, workflows
+      disabled, offline: settings-filtered crabbyfiles bin
+      tests 31 passed, 0 failed — incl.
+      `settings_round_trip_through_config`,
+      `keyboard_aids_settings_roundtrip_and_reach_input_path`,
+      legacy v0 alias migration, oversized-settings
+      blocked-and-preserved, portable detection and legacy
+      dir migration. Fixture/offline evidence only; a real
+      restart persistence check on Linux and on Windows is
+      still owed (macOS not tested on a real Mac), so this
+      box stays unchecked.)
 - [x] License: MIT, `LICENSE` at repo root; include it in installers/zips.
 
 ## Updates & signing
@@ -491,3 +647,16 @@ and does not imply that every planned asset shipped.
       test-packaging run green. Nothing submitted/signed/
       spent; store accounts, submission and real channel
       review stay owed, so this box stays unchecked.)
+      (2026-12-31 partial, main `6496d8c38`: winget
+      manifest generator regressions re-proven and now
+      gate-guarded — `tools/signing/test_generate_winget.py`
+      19/19 offline cases pass (pinned as a packaging.yml
+      step but executed by nothing locally while workflows
+      are disabled) and wired into
+      `packaging/test-packaging.py`, together with the four
+      distro harness dry-runs (persistence, LUKS, install,
+      power-loss; plan/fixture plumbing only, no ISO boot);
+      full test-packaging run green. Nothing submitted/
+      signed/spent; winget validate/test-install/submission,
+      green ISO/QEMU/LUKS/USB runs, `execute_real` and guest
+      journal stay owed, so this box stays unchecked.)
