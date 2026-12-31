@@ -566,6 +566,25 @@ and does not imply that every planned asset shipped.
       stayed up as above. Real X11 desktop session and any
       Wayland session check still owed, so this box stays
       unchecked.)
+      (2026-12-31 partial, main `2a13500d9`: Wayland checked at
+      protocol level on the real binary — no compositor exists
+      on this VM, so a minimal Python Wayland server
+      (wl_compositor/wl_shm/xdg_wm_base/wl_seat/wl_output over
+      a Unix socket) stood in, named honestly as not a real
+      compositor. `CRABBY_BACKEND=wayland` release binary,
+      fresh HOME, wizard suppressed, index/nearby disabled,
+      three-file fixture, run twice with identical frame
+      hashes: registry handshake and binds completed, title
+      `fixture — CrabbyFiles` and app_id `crabbyfiles` set,
+      1180x760 configure acked, first frame presented via
+      wl_shm ARGB8888 (hash `ecd6f3a4656a`, mean blue channel
+      218.64), keyboard enter plus Down (evdev 108) produced a
+      second frame (hash `06bee910457d`, mean blue 216.63,
+      selection moved), RSS 31,152 / 31,188 kB. GPU
+      presentation is unavailable on this backend (CPU shm
+      only, as the binary itself reports). A real compositor
+      session (Mutter/wlroots) and a real X11 desktop session
+      are still owed, so this box stays unchecked.)
 
 ## Windows
 - [ ] `cargo build --release` on Windows; app launches, navigates, copies.
