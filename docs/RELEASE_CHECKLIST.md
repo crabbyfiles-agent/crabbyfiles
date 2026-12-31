@@ -99,10 +99,21 @@ and does not imply that every planned asset shipped.
       `60a8767d15939fa8a8a46e12267096b1c9cd0797ced05590aba5fa80e2466fe2`;
       unzipped binary hash matches the built binary; core
       `install.sh` into a throwaway prefix + `--help`/`--version`
-      0.2.0 + clean `--uninstall` also verified — desktop-entry
-      launch/icon and suite install still owed below.)
+      0.2.0 + clean `--uninstall` also verified — suite install
+      proven below; real desktop-entry launch/icon still owed.)
 - [ ] `packaging/linux/install.sh` installs to `~/.local`; app launches from
       the desktop entry; icon shows at all sizes; `--uninstall` removes cleanly.
+      (2026-12-31 partial, main `826060f15`: clean `git archive`
+      tree, offline release build of all 42 workspace bins,
+      `install.sh --suite=all` into a throwaway prefix — 40/40
+      catalog binaries byte-identical to the built ones, 40
+      desktop entries with Exec rewritten to the prefix, every
+      Icon name resolves (32 scalable SVG + core PNG 16–512),
+      manifest 40 rows, prefix 244M; `crabby-terminal` launched
+      via its desktop Exec under Xvfb and stayed up; `--uninstall`
+      left 0 files and reinstall + uninstall repeated clean.
+      Real `~/.local` install and desktop-environment launch/icon
+      rendering still owed, so this box stays unchecked.)
 - [ ] Smoke test: navigate, search, copy/paste, trash, rename, tabs, dual
       pane, dark mode, nearby-share dialog.
 - [ ] X11 session verified; Wayland session checked (note limitations).
