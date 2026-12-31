@@ -1265,8 +1265,14 @@ transport layer.
   (Mojeek, Brave, DuckDuckGo; Marginalia opt-in) directly
   from the user's machine on an explicit Search action,
   then dedupes/filters/re-ranks locally. No Crabby server
-  sees the query; engines see it as if visited directly,
-  and per-engine failures are named, not hidden.
+  sees the query; the engine fetch sends and stores no
+  cookies and neither reads nor writes the HTTP cache, so
+  no logged-in engine identity rides along and the query
+  URL is never persisted in the profile. Engines still
+  see the query and the user's address. Per-engine
+  failures are named, not hidden. Results page 8 at a
+  time (all reachable); the rules summary is windowed
+  with an honest remainder count.
 - Engine enable flags and blocked/boosted host rules
   persist in the profile (`localsearch` line). Templates
   stay built-in constants; host rules are validated bare

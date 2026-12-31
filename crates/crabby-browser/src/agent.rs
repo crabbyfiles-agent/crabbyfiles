@@ -1376,7 +1376,7 @@ impl AgentApi {
                 "Dry-run a history import file (JSON); counts only, nothing applied (audited)",
                 p.can_read_history,
                 false,
-                history_reason,
+                history_reason.clone(),
             ),
             info(
                 "plan_library_export",
@@ -1429,17 +1429,17 @@ impl AgentApi {
             ),
             info(
                 "list_local_search_engines",
-                "List local-search engines, enable flags and blocked/boosted host rules",
-                p.can_read,
+                "List local-search engines, enable flags and blocked/boosted host rules (history grant; audited)",
+                p.can_read_history,
                 false,
-                read_reason.clone(),
+                history_reason.clone(),
             ),
             info(
                 "plan_local_search",
-                "Plan a local search: the exact engine URLs a query would request (nothing fetched; audited without the query text)",
-                p.can_read,
+                "Plan a local search: the exact engine URLs a query would request (nothing fetched; audited without the query text; history grant)",
+                p.can_read_history,
                 false,
-                read_reason.clone(),
+                history_reason.clone(),
             ),
             info(
                 "set_local_search_engine",
@@ -4228,9 +4228,14 @@ impl AgentApi {
         }
     }
 
-    /// Local-search engines and host rules (read grant).
+    /// Local-search engines and host rules. Sensitive:
+    /// the configured hosts are browsing-adjacent, so this
+    /// needs `can_read_history` in the API itself (matching
+    /// the facade's sensitive marking), not just read.
     pub fn list_local_search_engines(&self) -> Result<LocalSearchView, String> {
-        self.read_gate()?;
+        if !self.permissions.can_read_history {
+            return Err("permission denied: agent may not read local-search settings".into());
+        }
         Ok(self.local_search_view())
     }
 
@@ -4245,7 +4250,16 @@ impl AgentApi {
         query: &str,
         now: i64,
     ) -> Result<Vec<(String, String)>, String> {
-        self.read_gate()?;
+        if !self.permissions.can_read_history {
+            self.log(
+                now,
+                "plan_local_search",
+                "refused: no history permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read local-search settings".into());
+        }
         match self.local_search.plan(query) {
             Ok(plan) => {
                 self.log(
@@ -4322,7 +4336,10 @@ impl AgentApi {
             "boost" => Some(false),
             "clear" => None,
             other => {
-                let reason = format!("unknown rule kind: {other} (want block, boost or clear)");
+                let reason = format!(
+                    "unknown rule kind: {} (want block, boost or clear)",
+                    crate::library::clean_display_text(other, 64)
+                );
                 self.log(
                     now,
                     "set_local_search_rule",
@@ -4384,9 +4401,20 @@ mod tests {
 
     #[test]
     fn local_search_verbs_gate_audit_and_never_fetch() {
-        let perms = AgentPermissions {
+        // Read without the history grant is refused in the
+        // API itself, matching the facade's sensitive mark.
+        let read_only = AgentPermissions {
             can_read: true,
             can_read_history: false,
+            can_control: true,
+            require_confirmation: true,
+        };
+        let mut api = demo_api(read_only);
+        assert!(api.list_local_search_engines().is_err());
+        assert!(api.plan_local_search("rust", 1_700_000_200).is_err());
+        let perms = AgentPermissions {
+            can_read: true,
+            can_read_history: true,
             can_control: true,
             require_confirmation: true,
         };
@@ -4430,6 +4458,15 @@ mod tests {
         assert!(api
             .set_local_search_rule("https://x.example", "block", true, now)
             .is_err());
+        // Caller-string echoes in errors are bounded.
+        let err = api
+            .set_local_search_engine(&"x".repeat(100_000), true, true, now)
+            .unwrap_err();
+        assert!(err.len() < 200, "{} bytes", err.len());
+        let err = api
+            .set_local_search_rule("x.example", &"k".repeat(100_000), true, now)
+            .unwrap_err();
+        assert!(err.len() < 200, "{} bytes", err.len());
         // Actions advertise all four verbs.
         let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
         for verb in [

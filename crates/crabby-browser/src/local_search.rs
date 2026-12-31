@@ -104,10 +104,18 @@ pub fn normalize_url(raw: &str) -> String {
     let mut out = String::with_capacity(base.len() + query.map_or(0, |q| q.len() + 1));
     match base.split_once("://") {
         Some((scheme, rest)) => {
-            let (host, path) = match rest.find('/') {
+            let (authority, path) = match rest.find('/') {
                 Some(i) => (&rest[..i], &rest[i..]),
                 None => (rest, ""),
             };
+            // Userinfo is not part of the host: keeping it
+            // lets a result row lead with a trusted-looking
+            // name (`https://bank.example@evil.example/`)
+            // while the click goes elsewhere, and rides any
+            // embedded credentials into history. Strip it so
+            // display, dedupe key and click target all name
+            // the real host (host_of already judges past it).
+            let host = authority.rsplit('@').next().unwrap_or(authority);
             out.extend(scheme.chars().map(|c| c.to_ascii_lowercase()));
             out.push_str("://");
             out.extend(host.chars().map(|c| c.to_ascii_lowercase()));
@@ -327,15 +335,23 @@ pub fn merge_results(
                     if r.rank < existing.rank {
                         existing.rank = r.rank;
                         if existing.title.is_empty() {
-                            existing.title = r.title.clone();
+                            existing.title = crate::library::clean_display_text(
+                                &r.title,
+                                MAX_RESULT_TITLE_CHARS,
+                            );
                         }
                     }
                     if existing.snippet.is_empty() {
-                        existing.snippet = r.snippet.clone();
+                        existing.snippet =
+                            crate::library::clean_display_text(&r.snippet, MAX_RESULT_TITLE_CHARS);
                     }
                 }
                 None => {
                     let mut kept = r.clone();
+                    kept.title =
+                        crate::library::clean_display_text(&kept.title, MAX_RESULT_TITLE_CHARS);
+                    kept.snippet =
+                        crate::library::clean_display_text(&kept.snippet, MAX_RESULT_TITLE_CHARS);
                     kept.url = norm.clone();
                     by_url.insert(norm, (kept, score, vec![r.source_engine.clone()], host));
                 }
@@ -444,6 +460,13 @@ const MAX_EXAMINED_ANCHORS: usize = 1_000;
 /// display text, not page content.
 const MAX_TITLE_SOURCE_BYTES: usize = 16 * 1024;
 
+/// Cap on a stored result title, in chars. Titles are row
+/// display text; a hostile engine page must not park a
+/// multi-KiB title in the outcome (or the accessibility
+/// label) just because the stripped source was capped at
+/// 16 KiB.
+pub const MAX_RESULT_TITLE_CHARS: usize = 200;
+
 pub fn extract_results(html: &str, engine_name: &str, engine_host: &str) -> Vec<SearchResult> {
     // host_of returns the normalized spelling; judge the
     // engine's own host in the same spelling.
@@ -496,7 +519,14 @@ pub fn extract_results(html: &str, engine_name: &str, engine_host: &str) -> Vec<
         while title_end > pos && !html.is_char_boundary(title_end) {
             title_end -= 1;
         }
-        let title = strip_tags(&html[pos..title_end]);
+        // Engine pages are untrusted display text: drop
+        // control and bidi/format spoofing characters and
+        // cap the stored title, so a result row cannot be
+        // visually reordered or padded by its source page.
+        let title = crate::library::clean_display_text(
+            &strip_tags(&html[pos..title_end]),
+            MAX_RESULT_TITLE_CHARS,
+        );
         if title.chars().count() < 3 {
             continue;
         }
@@ -542,18 +572,26 @@ pub fn validate_host_rule(raw: &str) -> Result<String, String> {
         return Err("host rule is too long".into());
     }
     if raw.starts_with('.') || raw.contains("..") {
-        return Err(format!("not a valid host name: {raw}"));
+        return Err(format!(
+            "not a valid host name: {}",
+            crate::library::clean_display_text(raw, 64)
+        ));
     }
     if raw.contains("://") || raw.contains(['/', '\\', '?', '#', '@', '*', ' ', '\t', '\n', '\r']) {
         return Err("host rule must be a bare host name, without scheme, path or wildcard".into());
     }
-    // A port is not part of a host rule (bracketed IPv6 keeps
-    // its colons; normalize_host folds mapped forms).
+    // A port is not part of a host rule. A colon is only
+    // ever part of an IP literal (bracketed or bare;
+    // normalize_host folds mapped forms): every other
+    // colon spelling -- one colon, two colons, a colon
+    // run inside a DNS name -- can never match a result
+    // host, so accepting it would store an inert rule the
+    // user believes is blocking something.
     let unbracketed = raw
         .strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
         .unwrap_or(raw);
-    if !unbracketed.contains("::") && unbracketed.matches(':').count() == 1 {
+    if unbracketed.contains(':') && unbracketed.parse::<std::net::IpAddr>().is_err() {
         return Err("host rule must not include a port".into());
     }
     let host = normalize_host(raw);
@@ -563,13 +601,51 @@ pub fn validate_host_rule(raw: &str) -> Result<String, String> {
         || host.contains("..")
         || !host
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '_'))
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
     {
-        return Err(format!("not a valid host name: {raw}"));
-    }
-    if host.parse::<std::net::IpAddr>().is_err() && host != "localhost" && !host.contains('.') {
         return Err(format!(
-            "host rule needs a dot (subdomains match automatically): {raw}"
+            "not a valid host name: {}",
+            crate::library::clean_display_text(raw, 64)
+        ));
+    }
+    if host.parse::<std::net::IpAddr>().is_ok() || host == "localhost" {
+        return Ok(host);
+    }
+    if !host.contains('.') {
+        return Err(format!(
+            "host rule needs a dot (subdomains match automatically): {}",
+            crate::library::clean_display_text(raw, 64)
+        ));
+    }
+    // DNS label shape: a rule that is not a possible host
+    // name can never match a result host, so storing it
+    // would again be an inert rule. Each label is 1-63
+    // chars of letters/digits/hyphens, starting and ending
+    // alphanumeric (punycode `xn--...` fits), and the last
+    // label is not all digits (that is a malformed IPv4
+    // spelling, not a name).
+    let labels: Vec<&str> = host.split('.').collect();
+    let label_ok = |label: &str| {
+        !label.is_empty()
+            && label.len() <= 63
+            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            && label
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+            && label
+                .chars()
+                .last()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+    };
+    if !labels.iter().all(|l| label_ok(l))
+        || labels
+            .last()
+            .is_some_and(|l| l.chars().all(|c| c.is_ascii_digit()))
+    {
+        return Err(format!(
+            "not a valid host name: {}",
+            crate::library::clean_display_text(raw, 64)
         ));
     }
     Ok(host)
@@ -618,7 +694,10 @@ impl LocalSearchSettings {
 
     pub fn set_engine(&mut self, engine_name: &str, enabled: bool) -> Result<(), String> {
         if !DEFAULT_ENGINES.iter().any(|e| e.name == engine_name) {
-            return Err(format!("unknown local-search engine: {engine_name}"));
+            return Err(format!(
+                "unknown local-search engine: {}",
+                crate::library::clean_display_text(engine_name, 64)
+            ));
         }
         if enabled {
             if !self.is_enabled(engine_name) {
@@ -644,21 +723,26 @@ impl LocalSearchSettings {
     /// and boosted: adding one kind removes the other.
     pub fn set_rule(&mut self, host: &str, kind: Option<bool>) -> Result<String, String> {
         let host = validate_host_rule(host)?;
+        // Cap check BEFORE removing anything: a refused
+        // move must change no state. (Removing the host
+        // from the other list first meant a cap-full move
+        // silently deleted the existing rule while the
+        // caller was told the operation was refused.) A
+        // host already in the destination list needs no
+        // new slot.
+        let (dest, name) = match kind {
+            Some(true) => (&self.rules.blocked_hosts, "blocked"),
+            Some(false) => (&self.rules.boosted_hosts, "boosted"),
+            None => (&self.rules.blocked_hosts, ""),
+        };
+        if kind.is_some() && !dest.contains(&host) && dest.len() >= MAX_RULE_HOSTS {
+            return Err(format!("{name}-host list is full ({MAX_RULE_HOSTS})"));
+        }
         self.rules.blocked_hosts.retain(|h| h != &host);
         self.rules.boosted_hosts.retain(|h| h != &host);
         match kind {
-            Some(true) => {
-                if self.rules.blocked_hosts.len() >= MAX_RULE_HOSTS {
-                    return Err(format!("blocked-host list is full ({MAX_RULE_HOSTS})"));
-                }
-                self.rules.blocked_hosts.push(host.clone());
-            }
-            Some(false) => {
-                if self.rules.boosted_hosts.len() >= MAX_RULE_HOSTS {
-                    return Err(format!("boosted-host list is full ({MAX_RULE_HOSTS})"));
-                }
-                self.rules.boosted_hosts.push(host.clone());
-            }
+            Some(true) => self.rules.blocked_hosts.push(host.clone()),
+            Some(false) => self.rules.boosted_hosts.push(host.clone()),
             None => {}
         }
         Ok(host)
@@ -723,7 +807,15 @@ impl LocalSearchSettings {
             rules: UserRules::default(),
         };
         let mut saw_engine = false;
-        for line in text.lines().take(4 * MAX_RULE_HOSTS + 16) {
+        // Rule lines are budgeted (each set_rule scans the
+        // lists, so an unbounded rule flood is quadratic),
+        // but engine lines are read wherever they sit: a
+        // buried `engine=none` past a rule flood is an
+        // all-disabled privacy choice and must not revert
+        // to fetching defaults. Scanning itself is linear
+        // in the config text already in memory.
+        let mut rule_lines = 0usize;
+        for line in text.lines() {
             let Some((key, value)) = line.split_once('=') else {
                 continue;
             };
@@ -732,11 +824,12 @@ impl LocalSearchSettings {
                     saw_engine = true;
                     let _ = settings.set_engine(value.trim(), true);
                 }
-                "blocked" => {
-                    let _ = settings.set_rule(value, Some(true));
-                }
-                "boosted" => {
-                    let _ = settings.set_rule(value, Some(false));
+                "blocked" | "boosted" => {
+                    rule_lines += 1;
+                    if rule_lines > 4 * MAX_RULE_HOSTS + 16 {
+                        continue;
+                    }
+                    let _ = settings.set_rule(value, Some(key.trim() == "blocked"));
                 }
                 _ => {}
             }
@@ -746,6 +839,24 @@ impl LocalSearchSettings {
         }
         settings
     }
+}
+
+/// Results per GUI page and rule lines per frame: the
+/// page windows both lists instead of drawing up to
+/// MAX_LOCAL_RESULTS rows / 2*MAX_RULE_HOSTS rule lines
+/// every frame with the rest unreachable.
+pub const LOCAL_SEARCH_PAGE_SIZE: usize = 8;
+pub const LOCAL_SEARCH_RULE_LINES: usize = 8;
+
+/// (start, end, pages) window for `page` of `total` items,
+/// page clamped into range. Every item is reachable by
+/// paging; an empty list is one empty page.
+pub fn local_search_window(total: usize, page: usize, per_page: usize) -> (usize, usize, usize) {
+    let per_page = per_page.max(1);
+    let pages = total.div_ceil(per_page).max(1);
+    let page = page.min(pages - 1);
+    let start = page * per_page;
+    (start, total.min(start + per_page), pages)
 }
 
 /// Outcome of one local search: merged results plus the
@@ -777,7 +888,13 @@ pub fn run_local_search(
                 let engine_host = host_of(url);
                 per_engine.push(extract_results(&html, name, &engine_host));
             }
-            Err(reason) => engine_errors.push((name.clone(), reason)),
+            // Failure reasons come from the fetch layer and
+            // can embed server/URL text: bound and clean
+            // before they reach a row or an audit detail.
+            Err(reason) => engine_errors.push((
+                name.clone(),
+                crate::library::clean_display_text(&reason, 200),
+            )),
         }
     }
     Ok(LocalSearchOutcome {
@@ -977,9 +1094,12 @@ mod tests {
         // to match any host ending in `.` by accident.
         assert!(!rules.blocked("trailing."));
         assert!(rules.boosted("www.good.example"));
+        // Userinfo is stripped, never kept (see
+        // normalize_url): the row, dedupe key and click
+        // target name the real host only.
         assert_eq!(
             normalize_url("HTTP://User@EXAMPLE.com:8080/Path/?b=2&utm_x=1&a=1"),
-            "http://user@example.com:8080/Path?b=2&a=1"
+            "http://example.com:8080/Path?b=2&a=1"
         );
         assert_eq!(percent_encode_query("a+b\u{1f600}"), "a%2Bb%F0%9F%98%80");
     }
@@ -1093,5 +1213,183 @@ mod tests {
         assert_eq!(outcome.results[0].source_engine, "Mojeek+Brave");
         assert_eq!(outcome.engine_errors.len(), 1);
         assert_eq!(outcome.engine_errors[0].0, "DuckDuckGo");
+    }
+    #[test]
+    fn fix3048_colon_rules_only_ip_literals() {
+        // Probe cases: multi-colon spellings used to be
+        // accepted as inert rules.
+        for bad in [
+            "example.com:8080:9090",
+            "a::b.example",
+            "example.com::8080",
+            "example.com:8080",
+            "[example.com]:8080",
+            "1:2:3",
+        ] {
+            assert!(validate_host_rule(bad).is_err(), "{bad:?}");
+        }
+        // Benign twins: real IP literals keep their colons,
+        // mapped forms fold, DNS names stay exact.
+        assert_eq!(validate_host_rule("[::1]").unwrap(), "::1");
+        assert_eq!(validate_host_rule("::1").unwrap(), "::1");
+        assert_eq!(validate_host_rule("[2001:db8::1]").unwrap(), "2001:db8::1");
+        assert_eq!(
+            validate_host_rule("[::ffff:127.0.0.1]").unwrap(),
+            "127.0.0.1"
+        );
+        assert_eq!(validate_host_rule("example.com").unwrap(), "example.com");
+        // Label-invalid names are inert rules too.
+        for bad in [
+            "-bad.example",
+            "bad-.example",
+            "_dmarc.example",
+            "999.999.999.999",
+            "example.123",
+        ] {
+            assert!(validate_host_rule(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            validate_host_rule("a-b.xn--nxasmq6b.example").unwrap(),
+            "a-b.xn--nxasmq6b.example"
+        );
+        assert_eq!(validate_host_rule("localhost").unwrap(), "localhost");
+    }
+
+    #[test]
+    fn fix3048_titles_cleaned_and_capped() {
+        let html = "<a href=\"https://a.example/\">Real \u{202e}evil\u{1b}[31m Title</a>\
+                    <a href=\"https://b.example/\">Plain Benign Title</a>";
+        let got = extract_results(html, "E", "engine.example");
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(!got[0].title.contains('\u{202e}'), "{:?}", got[0].title);
+        assert!(!got[0].title.contains('\u{1b}'), "{:?}", got[0].title);
+        assert_eq!(got[1].title, "Plain Benign Title");
+        // Stored titles are capped, extraction and merge alike.
+        let long = "x".repeat(5_000);
+        let html = format!("<a href=\"https://a.example/\">{long}</a>");
+        let got = extract_results(&html, "E", "engine.example");
+        assert_eq!(got[0].title.chars().count(), MAX_RESULT_TITLE_CHARS);
+        let mut hostile = r("https://a.example/", 0, "E");
+        hostile.title = format!("hi \u{202e}{}", "y".repeat(5_000));
+        let merged = merge_results(&[vec![hostile]], &UserRules::default(), 10);
+        assert!(!merged[0].title.contains('\u{202e}'));
+        assert!(merged[0].title.chars().count() <= MAX_RESULT_TITLE_CHARS);
+    }
+
+    #[test]
+    fn fix3048_userinfo_stripped_everywhere() {
+        assert_eq!(
+            normalize_url("https://bank.example@evil.example/"),
+            "https://evil.example"
+        );
+        assert_eq!(
+            normalize_url("https://user:pass@evil.example:8443/x?y=1"),
+            "https://evil.example:8443/x?y=1"
+        );
+        // Benign twin: no userinfo, byte-exact as before;
+        // an @ in the path is not userinfo.
+        assert_eq!(
+            normalize_url("https://evil.example/@bank.example"),
+            "https://evil.example/@bank.example"
+        );
+        // Dedupe: userinfo and bare spellings are one result.
+        let merged = merge_results(
+            &[vec![
+                r("https://bank.example@evil.example/x", 0, "Mojeek"),
+                r("https://evil.example/x", 0, "Brave"),
+            ]],
+            &UserRules::default(),
+            10,
+        );
+        assert_eq!(merged.len(), 1, "{merged:?}");
+        assert_eq!(merged[0].url, "https://evil.example/x");
+    }
+
+    #[test]
+    fn fix3048_cap_full_move_changes_nothing() {
+        for (fill_blocked, kind) in [(true, Some(false)), (false, Some(true))] {
+            // Destination list full, victim in the other list:
+            // the refused move must keep the victim listed.
+            let mut s = LocalSearchSettings::default();
+            for i in 0..MAX_RULE_HOSTS {
+                let host = format!("h{i}.example");
+                if fill_blocked {
+                    s.rules.blocked_hosts.push(host);
+                } else {
+                    s.rules.boosted_hosts.push(host);
+                }
+            }
+            // kind is the move INTO the full list.
+            let (full, other) = if fill_blocked {
+                (Some(true), Some(false))
+            } else {
+                (Some(false), Some(true))
+            };
+            let _ = kind;
+            s.set_rule("victim.example", other).unwrap();
+            let before = s.clone();
+            assert!(s.set_rule("victim.example", full).is_err());
+            assert_eq!(s, before, "refused move mutated state");
+            // Benign twins at the cap: re-adding a host
+            // already in the full list, and clearing, work.
+            assert!(s.set_rule("h0.example", full).is_ok());
+            assert!(s.set_rule("victim.example", None).is_ok());
+        }
+    }
+
+    #[test]
+    fn fix3048_buried_engine_choice_survives_rule_flood() {
+        let mut text = String::new();
+        for i in 0..2100 {
+            text.push_str(&format!("blocked=h{i}.example\n"));
+        }
+        text.push_str("engine=none\n");
+        let back = LocalSearchSettings::from_config_string(&text);
+        assert!(
+            back.enabled_engines.is_empty(),
+            "buried engine=none reverted to defaults: {:?}",
+            back.enabled_engines
+        );
+        assert_eq!(back.rules.blocked_hosts.len(), MAX_RULE_HOSTS);
+        // A buried single-engine choice is read too.
+        let mut text = String::new();
+        for i in 0..2100 {
+            text.push_str(&format!("boosted=h{i}.example\n"));
+        }
+        text.push_str("engine=Brave\n");
+        let back = LocalSearchSettings::from_config_string(&text);
+        assert_eq!(back.enabled_engines, vec!["Brave".to_string()]);
+        // Benign twin: no engine lines still means defaults.
+        let back = LocalSearchSettings::from_config_string("blocked=a.example\n");
+        assert_eq!(back.enabled_engines.len(), 3);
+    }
+
+    #[test]
+    fn fix3048_error_echoes_bounded() {
+        let mut s = LocalSearchSettings::default();
+        let err = s.set_engine(&"x".repeat(100_000), true).unwrap_err();
+        assert!(err.len() < 200, "{} bytes", err.len());
+        let outcome = run_local_search(&s, "rust", |_| Err("e".repeat(100_000))).unwrap();
+        assert_eq!(outcome.engine_errors.len(), 3);
+        assert!(outcome
+            .engine_errors
+            .iter()
+            .all(|(_, reason)| reason.chars().count() <= 200));
+    }
+
+    #[test]
+    fn fix3048_result_window_reaches_every_result() {
+        assert_eq!(local_search_window(50, 0, 8), (0, 8, 7));
+        assert_eq!(local_search_window(50, 6, 8), (48, 50, 7));
+        assert_eq!(local_search_window(50, 99, 8), (48, 50, 7));
+        assert_eq!(local_search_window(0, 3, 8), (0, 0, 1));
+        assert_eq!(local_search_window(8, 0, 8), (0, 8, 1));
+        // Every index in exactly one page.
+        let mut seen = Vec::new();
+        for page in 0..7 {
+            let (start, end, _) = local_search_window(50, page, 8);
+            seen.extend(start..end);
+        }
+        assert_eq!(seen, (0..50).collect::<Vec<_>>());
     }
 }

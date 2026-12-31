@@ -595,6 +595,8 @@ enum Action {
     LocalSearchRun,
     LocalSearchEngine(&'static str),
     LocalSearchOpen(usize),
+    LocalSearchPrev,
+    LocalSearchNext,
 }
 
 struct App {
@@ -624,6 +626,7 @@ struct App {
     /// view-only; settings persist in the profile).
     local_search: LocalSearchSettings,
     local_search_outcome: Option<LocalSearchOutcome>,
+    local_search_page: usize,
     downloads: Downloads,
     privacy: PrivacySettings,
     stores: DataStores,
@@ -896,6 +899,7 @@ impl App {
             site_permissions: SitePermissions::new(),
             local_search: LocalSearchSettings::default(),
             local_search_outcome: None,
+            local_search_page: 0,
             downloads: Downloads::new(),
             privacy: PrivacySettings::default(),
             stores: DataStores::default(),
@@ -2995,12 +2999,17 @@ impl App {
     /// Explicit user search: fetch each enabled engine
     /// directly (sequentially, human rate) and merge
     /// locally. This is the only local-search fetch path;
-    /// planning/agent verbs never fetch.
+    /// planning/agent verbs never fetch. The fetch is
+    /// cookie- and cache-free (fetch_local_search), so no
+    /// logged-in engine identity rides along and the
+    /// query URL is never persisted in the profile cache.
     fn run_local_search(&mut self) {
         let query = self.manager_query.clone();
         self.status = format!("{}...", self.tr("local_search"));
         match run_local_search(&self.local_search, &query, |url| {
-            fetch(url).map(|f| f.body).map_err(|e| e.to_string())
+            fetch_local_search(url)
+                .map(|f| f.body)
+                .map_err(|e| e.to_string())
         }) {
             Ok(outcome) => {
                 self.status = format!(
@@ -3010,6 +3019,7 @@ impl App {
                     outcome.engine_errors.len()
                 );
                 self.local_search_outcome = Some(outcome);
+                self.local_search_page = 0;
             }
             Err(reason) => {
                 self.status = reason;
@@ -4198,6 +4208,20 @@ impl App {
                 }
             }
             Action::LocalSearchRun => self.run_local_search(),
+            Action::LocalSearchPrev => {
+                self.local_search_page = self.local_search_page.saturating_sub(1);
+            }
+            Action::LocalSearchNext => {
+                let total = self
+                    .local_search_outcome
+                    .as_ref()
+                    .map_or(0, |o| o.results.len());
+                let (_, _, pages) =
+                    local_search_window(total, self.local_search_page, LOCAL_SEARCH_PAGE_SIZE);
+                if self.local_search_page + 1 < pages {
+                    self.local_search_page += 1;
+                }
+            }
             Action::LocalSearchOpen(index) => {
                 if let Some(url) = self
                     .local_search_outcome
@@ -4607,6 +4631,8 @@ fn action_a11y(app: &App, action: &Action) -> (String, ui::Role) {
             format!("{} {name}", app.tr("local_search_engines")),
             Role::Button,
         ),
+        Action::LocalSearchPrev => (app.tr("local_search_prev"), Role::Button),
+        Action::LocalSearchNext => (app.tr("local_search_next"), Role::Button),
         Action::LocalSearchOpen(index) => (
             app.local_search_outcome
                 .as_ref()
@@ -8315,9 +8341,11 @@ fn segmented<T: Copy + PartialEq>(
 /// Local meta-search (crabby://search): the browser asks
 /// each enabled engine directly from this machine and
 /// merges results locally -- no Crabby server, no query
-/// database. Engines see the query exactly as if visited;
-/// the note under the title says so. Fetching happens only
-/// on the explicit Search action, sequentially.
+/// database, no cookies sent or stored, no HTTP cache
+/// read or written. Engines see the query and the user's
+/// address; the note under the title says so. Fetching
+/// happens only on the explicit Search action,
+/// sequentially.
 fn draw_local_search(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     let t = app.theme;
     let col = column(content, 920.0);
@@ -8331,10 +8359,16 @@ fn draw_local_search(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
         &title,
         &text.fit(&note, 13.5, col.width()),
     );
-    let (shown, total) = match &app.local_search_outcome {
-        Some(outcome) => (outcome.results.len(), outcome.results.len()),
-        None => (0, 0),
-    };
+    // Windowed honestly: shown is this page's row count,
+    // total is every merged result, and Prev/More below
+    // reach the rest.
+    let total = app
+        .local_search_outcome
+        .as_ref()
+        .map_or(0, |o| o.results.len());
+    let (win_start, win_end, win_pages) =
+        local_search_window(total, app.local_search_page, LOCAL_SEARCH_PAGE_SIZE);
+    let shown = win_end - win_start;
     let hint = app.tr("local_search_hint");
     let search_col = Rect::new(col.x(), y, col.width() - 148.0, col.height());
     y = manager_search(app, text, p, search_col, y, &hint, shown, total);
@@ -8364,7 +8398,8 @@ fn draw_local_search(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
             );
             y += 22.0;
         }
-        for (i, result) in outcome.results.iter().take(8).enumerate() {
+        for (i, result) in outcome.results[win_start..win_end].iter().enumerate() {
+            let i = win_start + i;
             let row = Rect::new(col.x(), y, col.width(), 52.0);
             card(p, app, row);
             let title = text.fit(&result.title, 14.5, row.width() - 220.0);
@@ -8393,6 +8428,29 @@ fn draw_local_search(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
             );
             hit(app, row, Action::LocalSearchOpen(i));
             y += 60.0;
+        }
+        if win_pages > 1 {
+            let prev_btn = Rect::new(col.x(), y, 180.0, 36.0);
+            button(
+                app,
+                text,
+                p,
+                prev_btn,
+                &app.tr("local_search_prev"),
+                app.local_search_page > 0,
+                Action::LocalSearchPrev,
+            );
+            let next_btn = trailing_rect(col, 0.0, y, 180.0, 36.0, app.rtl());
+            button(
+                app,
+                text,
+                p,
+                next_btn,
+                &app.tr("local_search_next"),
+                app.local_search_page + 1 < win_pages,
+                Action::LocalSearchNext,
+            );
+            y += 44.0;
         }
         if outcome.results.is_empty() && outcome.engine_errors.is_empty() {
             draw_anchor(
@@ -8478,29 +8536,44 @@ fn draw_local_search(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
             t.text_muted,
         );
     } else {
-        for host in &rules.blocked_hosts {
-            draw_anchor(
-                text,
-                p,
-                text_start(mr(col), 0.0, app.rtl()),
-                &format!("- {host}"),
-                y + 16.0,
-                12.5,
-                t.text_muted,
-            );
-            y += 20.0;
+        // Bounded per frame like the other manager pages:
+        // first LOCAL_SEARCH_RULE_LINES rules, then an
+        // honest count of the rest (the full list is in
+        // the profile / agent view).
+        let total_rules = rules.blocked_hosts.len() + rules.boosted_hosts.len();
+        let mut drawn = 0usize;
+        for (sign, hosts) in [("-", &rules.blocked_hosts), ("+", &rules.boosted_hosts)] {
+            for host in hosts {
+                if drawn >= LOCAL_SEARCH_RULE_LINES {
+                    break;
+                }
+                draw_anchor(
+                    text,
+                    p,
+                    text_start(mr(col), 0.0, app.rtl()),
+                    &format!("{sign} {host}"),
+                    y + 16.0,
+                    12.5,
+                    t.text_muted,
+                );
+                y += 20.0;
+                drawn += 1;
+            }
         }
-        for host in &rules.boosted_hosts {
+        if total_rules > drawn {
             draw_anchor(
                 text,
                 p,
                 text_start(mr(col), 0.0, app.rtl()),
-                &format!("+ {host}"),
+                &format!(
+                    "+{} {}",
+                    total_rules - drawn,
+                    app.tr("local_search_more_rules")
+                ),
                 y + 16.0,
                 12.5,
                 t.text_muted,
             );
-            y += 20.0;
         }
     }
 }

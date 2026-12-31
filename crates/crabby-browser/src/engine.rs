@@ -17399,6 +17399,24 @@ pub fn fetch(url: &str) -> FetchResult<Fetched> {
     )
 }
 
+/// Fetch one local meta-search engine page. Unlike a
+/// navigation this never sends cookies (so no logged-in
+/// engine identity rides along), never stores response
+/// cookies, and neither reads nor writes the HTTP cache
+/// (so the query URL is never persisted in the profile
+/// cache). No referrer is sent and service workers do not
+/// intercept. Redirect, scheme and body-cap guards are
+/// the shared fetch ones.
+pub fn fetch_local_search(url: &str) -> FetchResult<Fetched> {
+    let mut request = HttpRequest::get();
+    request.credentials = CredentialsMode::Omit;
+    request.cache = crate::netstate::CacheMode::NoStore;
+    request.referrer_url = Some(String::new());
+    let mut ctx = RequestContext::navigation();
+    ctx.bypass_service_worker = true;
+    fetch_kind(url, FetchKind::Document, &request, &ctx)
+}
+
 /// Fetch an agent-requested download: public http/https only
 /// (see [`validate_download_url`]), every redirect hop stays
 /// public and never downgrades https->http, and resolved
@@ -22977,6 +22995,63 @@ mod tests {
         let echo = fetch(&format!("http://127.0.0.1:{port}/echo")).unwrap();
         assert!(echo.body.contains("echo"));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn local_search_fetch_sends_no_cookies_and_uses_no_cache() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for i in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let req = read_request(&mut stream);
+                requests.push(req);
+                let cookies = match i {
+                    0 => "Set-Cookie: ls_planted=1; Path=/\r\n",
+                    1 => "Set-Cookie: ls_from_search=1; Path=/\r\n",
+                    _ => "",
+                };
+                let body = "<html><body>ok</body></html>";
+                stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n{cookies}Cache-Control: max-age=60\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .unwrap();
+            }
+            requests
+        });
+        // Navigation plants a cookie and caches (benign twin:
+        // ordinary fetch behaviour is unchanged).
+        fetch(&format!("http://127.0.0.1:{port}/set")).unwrap();
+        let cached = fetch(&format!("http://127.0.0.1:{port}/set")).unwrap();
+        assert!(cached.from_cache);
+        // Local search: network every time (no cache read or
+        // write), no Cookie header either time (the planted
+        // cookie is not sent, the search response's cookie
+        // is not stored), no Referer.
+        let first =
+            fetch_local_search(&format!("http://127.0.0.1:{port}/search?q=secret")).unwrap();
+        assert!(!first.from_cache);
+        let second =
+            fetch_local_search(&format!("http://127.0.0.1:{port}/search?q=secret")).unwrap();
+        assert!(!second.from_cache, "search response must not be cached");
+        // A later navigation carries the planted cookie but
+        // never the one the search response tried to set.
+        fetch(&format!("http://127.0.0.1:{port}/echo")).unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 4, "{requests:?}");
+        for req in &requests[1..3] {
+            assert!(req.starts_with("GET /search?q=secret "), "{req}");
+            assert!(!req.contains("Cookie:"), "{req}");
+            assert!(!req.contains("Referer:"), "{req}");
+        }
+        assert!(requests[3].contains("ls_planted=1"), "{}", requests[3]);
+        assert!(!requests[3].contains("ls_from_search"), "{}", requests[3]);
     }
 
     #[test]
