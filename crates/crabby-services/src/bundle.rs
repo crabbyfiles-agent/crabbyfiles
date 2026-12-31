@@ -2742,6 +2742,14 @@ fn key_assignment_judgement(text: &str) -> String {
 ///   slash/spaced display forms. Assignment and
 ///   colon forms keep their own judgement, and a
 ///   credential rest (`##password/hunter`) arms.
+///   The pair is judged on the decoded/folded
+///   spelling, so an encoded or fullwidth
+///   structural pair stands exactly where its
+///   ASCII twin stands (fullwidth `--verbose`
+///   assignment included, when the supplement
+///   stands the folded twin) and redacts where
+///   the twin redacts (`##verbose=today` in
+///   either spelling).
 fn shared_stage_stands(token: &str) -> bool {
     // Memoised: a spaced-chain flood repeats the
     // same tokens thousands of times, and the gate
@@ -2875,7 +2883,24 @@ fn shared_stage_stands_uncached(token: &str) -> bool {
             return true;
         }
     }
-    let mut chars = token.chars();
+    // Structural pair judged on the decoded/
+    // folded spelling: an encoded (`%23%23`,
+    // `&num;&num;`, `&#35;&#35;`) or fullwidth
+    // structural pair is the same recorded syntax
+    // as its ASCII twin, so it stands in the
+    // slash/spaced forms exactly where the twin
+    // stands, and in assignment/colon forms when
+    // the supplement stands the folded twin
+    // (fullwidth `--verbose=today` like
+    // `--verbose=today`, while `##verbose=today`
+    // redacts in either spelling because the
+    // folded twin redacts). The folded form is
+    // stable under decoding and differs from the
+    // token, so the supplement judgement on it
+    // cannot recurse back into this gate.
+    let decoded = crate::unitfiles::decode_symbol_spelling(token);
+    let pair_token: &str = &decoded;
+    let mut chars = pair_token.chars();
     if let (Some(first), Some(second)) = (chars.next(), chars.next()) {
         let structural_pair = first == second
             && matches!(
@@ -2904,19 +2929,21 @@ fn shared_stage_stands_uncached(token: &str) -> bool {
                     | '`'
             );
         if structural_pair {
-            let rest = &token[first.len_utf8() + second.len_utf8()..];
-            let key = rest.split('/').next().unwrap_or(rest);
-            // Slash/spaced forms only: an assignment
-            // or colon behind the pair keeps the
-            // display judgement those forms already
-            // make.
-            if !rest.contains(['=', ':', '\\'])
-                && key.len() <= 512
+            let rest = &pair_token[first.len_utf8() + second.len_utf8()..];
+            let key = rest
+                .split(['/', '=', ':'])
+                .next()
+                .unwrap_or(rest);
+            if key.len() <= 512
                 && !key.is_empty()
                 && !crate::unitfiles::segment_credential_key(key)
                 && !crate::unitfiles::separated_credential_key(key)
                 && !crate::unitfiles::glued_secret_key(key)
                 && !crate::unitfiles::slash_secret_key(key)
+                && (!rest.contains(['=', ':', '\\'])
+                    || (first != '\\'
+                        && pair_token != token
+                        && shared_supplement_token(pair_token) == pair_token))
             {
                 return true;
             }
@@ -2928,8 +2955,14 @@ fn shared_stage_stands_uncached(token: &str) -> bool {
     // marker, when the whole key judges benign and
     // the tail is benign. A credential segment
     // inside the key (`colleague#plainsecret`,
-    // `password★plainsecret`) still arms.
-    if let Some((key, tail)) = token.split_once('/') {
+    // `password★plainsecret`) still arms. Judged
+    // on the decoded spelling too, so a buried
+    // encoded pair (`app%21%21flurpx/...`) stands
+    // like its literal twin while a boundary
+    // encoded pair (`app.%21%21flurpx/...`)
+    // judges in the key sinks and never reaches
+    // this gate.
+    if let Some((key, tail)) = pair_token.split_once('/') {
         let symbol_pair = key.chars().zip(key.chars().skip(1)).any(|(a, b)| {
             !a.is_alphanumeric() && !a.is_whitespace() && !b.is_alphanumeric() && !b.is_whitespace()
         });
@@ -2996,7 +3029,7 @@ fn shared_stage_stands_uncached(token: &str) -> bool {
     false
 }
 
-fn shared_supplement_token(token: &str) -> String {
+pub(crate) fn shared_supplement_token(token: &str) -> String {
     // Memoised: flood chains repeat the same
     // tokens thousands of times. Pure function of
     // the token, bounded entries.

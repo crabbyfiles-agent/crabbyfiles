@@ -2158,6 +2158,38 @@ fn pattern_credential_key_uncached(k: &str, host_guard: bool) -> bool {
     if k.bytes().all(|b| b.is_ascii_alphabetic() || b == b' ') {
         return false;
     }
+    // Encoded/fullwidth structural pair stands
+    // like its literal twin: the substitution
+    // material spelling `&#35;&#35;flurpx` or
+    // `&#45;&#45;verbose` is not a synthetic
+    // marker, it is the recorded structural
+    // syntax (`##flurpx`, `--verbose`) in another
+    // spelling, and the pattern judgement must
+    // not resurrect a verdict every key sink
+    // stands on the decoded form. Narrow: only
+    // when the spelling actually decodes to a
+    // structural pair at a boundary and the
+    // decoded form stands in every key sink (a
+    // credential rest, `&#35;&#35;passwordx`,
+    // judges there and keeps judging here); a
+    // judging pair's encoded spelling
+    // (`&excl;&excl;verbose`) decodes to a
+    // non-structural pair and is untouched. The
+    // decoded form is stable under decoding, so
+    // the sink judgements below cannot recurse
+    // back into this guard.
+    {
+        let decoded = decode_symbol_spelling(k);
+        if decoded.as_ref() != k
+            && structural_pair_at_boundary(&decoded)
+            && !segment_credential_key(&decoded)
+            && !separated_credential_key(&decoded)
+            && !glued_secret_key(&decoded)
+            && !slash_secret_key(&decoded)
+        {
+            return false;
+        }
+    }
     let dec = decode_percent_rounds(k, 2);
     // Keep splice characters visible to the pattern
     // judgement as a generic substitution: the fold
@@ -3904,6 +3936,140 @@ fn synthetic_marker_key_uncached(seg: &str) -> bool {
     false
 }
 
+/// Decoded view of a key spelling for symbol
+/// judgement: percent spellings at any encoding
+/// depth, numeric and named entities, and
+/// backslash escapes collapse to the character
+/// they spell through the same decoder the
+/// display supplement judges with
+/// (`crabby_redact::supplement::encoded_char_at`,
+/// whose unlisted named entity is boundary
+/// material, exactly as in display), and the
+/// fullwidth presentation block (U+FF01..U+FF5E,
+/// plus the ideographic comma/full stop) folds
+/// to its ASCII twin, so a pair is judged by
+/// its decoded/folded category in every sink,
+/// never by the spelling that carries it:
+/// `%21%21flurpx`, `&excl;&excl;flurpx`,
+/// `&#33;&#33;flurpx`, a mixed `!` + fullwidth
+/// `!` pair, and `!!flurpx` are one marker, and
+/// the fullwidth structural pair
+/// (fullwidth `--verbose`, `##flurpx`, `__`,
+/// `//`, `::`, `==`, `&&`, `??`, `..`, `;;`,
+/// `,,`, `((`, `[[`, `{{`, `<<`, backslash and
+/// quote pairs) is the same recorded syntax as
+/// its ASCII twin, standing where the twin
+/// stands instead of judging as a non-structural
+/// pair. Rounds are bounded and each round is
+/// one linear pass, so a spelling flood
+/// (`%`/`&` runs, layered encodings) stays
+/// linear; a spelling with no encoded or
+/// fullwidth material is borrowed unchanged.
+pub(crate) fn decode_symbol_spelling(k: &str) -> std::borrow::Cow<'_, str> {
+    fn fold_fullwidth(c: char) -> char {
+        match c {
+            '\u{ff01}'..='\u{ff5e}' => {
+                char::from_u32(c as u32 - 0xfee0).unwrap_or(c)
+            }
+            '\u{3001}' => ',',
+            '\u{3002}' => '.',
+            _ => c,
+        }
+    }
+    fn needs_decode(s: &str) -> bool {
+        s.chars().any(|c| {
+            matches!(c, '%' | '&' | '\\' | '\u{3001}' | '\u{3002}')
+                || ('\u{ff01}'..='\u{ff5e}').contains(&c)
+        })
+    }
+    if !needs_decode(k) {
+        return std::borrow::Cow::Borrowed(k);
+    }
+    let mut cur = k.to_string();
+    for _ in 0..4 {
+        let mut out = String::with_capacity(cur.len());
+        let mut pos = 0usize;
+        while pos < cur.len() {
+            let rest = &cur[pos..];
+            if let Some((c, used)) =
+                crabby_redact::supplement::encoded_char_at(rest)
+            {
+                out.push(fold_fullwidth(c));
+                pos += used;
+                continue;
+            }
+            let c = rest.chars().next().unwrap_or('\0');
+            out.push(fold_fullwidth(c));
+            pos += c.len_utf8();
+        }
+        if out == cur || !needs_decode(&out) {
+            cur = out;
+            break;
+        }
+        cur = out;
+    }
+    std::borrow::Cow::Owned(cur)
+}
+
+/// Structural separator glyphs: the syntax
+/// category a repeat pair of which stands as
+/// recorded syntax (see
+/// `symbol_repeat_pair_marker`), shared by the
+/// pattern guard so an encoded structural pair
+/// stands exactly like its literal twin.
+fn structural_separator_char(c: char) -> bool {
+    matches!(
+        c,
+        '.' | '_'
+            | '-'
+            | '/'
+            | ':'
+            | '='
+            | ';'
+            | ','
+            | '&'
+            | '?'
+            | '#'
+            | '|'
+            | '\\'
+            | '('
+            | ')'
+            | '['
+            | ']'
+            | '{'
+            | '}'
+            | '<'
+            | '>'
+            | '"'
+            | '\''
+            | '`'
+    )
+}
+
+/// Whether the decoded spelling carries a
+/// structural repeat pair at a key boundary
+/// (start, whitespace, or a structural
+/// separator), the shape the pattern guard
+/// stands when every key sink stands the
+/// decoded form.
+fn structural_pair_at_boundary(decoded: &str) -> bool {
+    let mut prev: Option<char> = None;
+    let mut chars = decoded.chars().peekable();
+    while let Some(c) = chars.next() {
+        let boundary =
+            prev.map_or(true, |p| p.is_whitespace() || structural_separator_char(p));
+        if boundary
+            && structural_separator_char(c)
+            && chars.peek() == Some(&c)
+            && leet_readings(c).is_none()
+        {
+            return true;
+        }
+        prev = Some(c);
+    }
+    false
+}
+
 /// Repeat-pair marker spelled with symbol glyphs,
 /// one judgement across glyph categories and
 /// sinks: a pair of the same non-structural
@@ -3939,8 +4105,24 @@ fn synthetic_marker_key_uncached(seg: &str) -> bool {
 /// Fail-closed cost, flagged: a non-structural
 /// pair before an ordinary long word
 /// (`!!verbose`, `%%format`) judges like
-/// `bbverbose` already did.
+/// `bbverbose` already did, in every spelling
+/// of the pair (encoded and fullwidth included).
+/// The pair is judged on the decoded/folded
+/// spelling (`decode_symbol_spelling`), so the
+/// structural boundary above stands in every
+/// spelling of a structural pair and a judging
+/// pair judges in every spelling: the verdict
+/// cannot expire on percent/entity/escape
+/// encoding, on a mixed ASCII/fullwidth pair,
+/// or on the fullwidth costume of a structural
+/// glyph (quote pairs included: the fullwidth
+/// quote folds to the structural ASCII quote
+/// and stands in the key sinks like its twin,
+/// whatever the display assignment form does
+/// with either spelling).
 fn symbol_repeat_pair_marker(k: &str) -> bool {
+    let decoded = decode_symbol_spelling(k);
+    let k: &str = &decoded;
     // Byte prefilter: a symbol pair is two
     // adjacent symbol characters, whose boundary
     // bytes are both non-alphanumeric and
@@ -3954,32 +4136,7 @@ fn symbol_repeat_pair_marker(k: &str) -> bool {
         return false;
     }
     fn structural(c: char) -> bool {
-        matches!(
-            c,
-            '.' | '_'
-                | '-'
-                | '/'
-                | ':'
-                | '='
-                | ';'
-                | ','
-                | '&'
-                | '?'
-                | '#'
-                | '|'
-                | '\\'
-                | '('
-                | ')'
-                | '['
-                | ']'
-                | '{'
-                | '}'
-                | '<'
-                | '>'
-                | '"'
-                | '\''
-                | '`'
-        )
+        structural_separator_char(c)
     }
     fn symbol(c: char) -> bool {
         !c.is_alphanumeric() && !c.is_whitespace() && !c.is_control() && !is_splice_char(c)
@@ -7151,6 +7308,52 @@ fn redact_exec_capped_guarded_uncached(exec: &str, cap: usize) -> String {
         });
         if core.is_empty() {
             return false;
+        }
+        // Encoded/fullwidth structural-pair token
+        // whose folded twin stands whole: the
+        // foundation's generic assignment grammar
+        // eats the value behind a fullwidth flag
+        // (`--verbose=today` in fullwidth dashes)
+        // while the ASCII twin stands, so protect
+        // the token exactly when the decoded form
+        // is a structural pair (backslash pair
+        // excluded: path-escape material, its twin
+        // redacts in this stage) with a key
+        // standing in every sink, no secret
+        // anywhere in the decoded form (a
+        // credential-shaped value,
+        // `--verbose=hunter2secret` in either
+        // spelling, still judges), and the shared
+        // supplement standing the folded twin
+        // (`##verbose=today` redacts in either
+        // spelling because the twin redacts).
+        {
+            let decoded = decode_symbol_spelling(core);
+            if decoded.as_ref() != core {
+                let mut chars = decoded.chars();
+                if let (Some(first), Some(second)) = (chars.next(), chars.next()) {
+                    let key = decoded
+                        .split(['=', ':', '/'])
+                        .next()
+                        .unwrap_or(&decoded);
+                    if first == second
+                        && first != '\\'
+                        && structural_separator_char(first)
+                        && leet_readings(first).is_none()
+                        && key.len() <= 512
+                        && !secret_word(key)
+                        && !segment_credential_key(key)
+                        && !separated_credential_key(key)
+                        && !glued_secret_key(key)
+                        && !slash_secret_key(key)
+                        && !crabby_redact::contains_secret(&decoded)
+                        && crate::bundle::shared_supplement_token(&decoded)
+                            == decoded.as_ref()
+                    {
+                        return true;
+                    }
+                }
+            }
         }
         // Benign path segments
         // (`server\\share\\folder\\file.txt`): every
@@ -15343,6 +15546,227 @@ mod remy_1910_unitfiles_tests {
                 let out = redact_exec(&exec);
                 assert!(out.contains("hunter2secret"), "{exec:?} -> {out}");
             }
+        }
+
+        // Symbol pair judged by decoded/folded
+        // category, not spelling: an encoded
+        // (`%21%21`, `&excl;&excl;`, `&#33;&#33;`,
+        // `&#x21;&#x21;`, double-encoded, escape
+        // spelling), mixed ASCII/fullwidth, or
+        // fullwidth non-structural pair judges in
+        // every key sink and display form exactly
+        // like its literal twin, while the
+        // recorded structural boundary stands in
+        // every spelling of a structural pair
+        // (fullwidth, encoded, mixed) in the key
+        // sinks and the slash/spaced display
+        // forms, and a fullwidth/encoded flag
+        // assignment stands like its ASCII twin
+        // (`--verbose=today` in fullwidth dashes)
+        // where a pair whose twin redacts
+        // (`##verbose=today`) redacts in either
+        // spelling. Benign twins stand: a buried
+        // encoded pair (`app%21%21flurpx`) and a
+        // short rest (`%21%21demo`) are the same
+        // recorded boundary as their literal
+        // forms, and a credential rest behind a
+        // structural pair still judges in every
+        // spelling. Fail-closed cost extends to
+        // the encoded spelling (`%21%21verbose`
+        // judges like `!!verbose`, flagged above).
+        for key in [
+            "%21%21flurpx",
+            "&excl;&excl;flurpx",
+            "&#33;&#33;flurpx",
+            "&#x21;&#x21;flurpx",
+            "%2521%2521flurpx",
+            "\\x21\\x21flurpx",
+            "%40%40flurpx",
+            "&commat;&commat;flurpx",
+            "!\u{ff01}flurpx",
+            "\u{ff01}!flurpx",
+            "&excl;!flurpx",
+            "!&excl;flurpx",
+            "%21!flurpx",
+            "app.%21%21flurpx",
+            "\u{ff05}\u{ff05}flurpx",
+            "\u{ff04}\u{ff04}flurpx",
+            "\u{ff0b}\u{ff0b}flurpx",
+            "\u{ff5e}\u{ff5e}flurpx",
+            "\u{ff3e}\u{ff3e}flurpx",
+            "\u{ff5c}\u{ff5c}flurpx",
+            "!\u{ff5c}flurpx",
+            "%21%21verbose",
+            "&excl;&excl;verbose",
+        ] {
+            assert!(segment_credential_key(key), "segment encoded pair {key:?}");
+            assert!(
+                separated_credential_key(key),
+                "separated encoded pair {key:?}"
+            );
+            assert!(glued_secret_key(key), "glued encoded pair {key:?}");
+            assert!(slash_secret_key(key), "slash encoded pair {key:?}");
+            for exec in [
+                format!("/bin/app {key}:hunter2secret"),
+                format!("/bin/app {key}=hunter2secret"),
+                format!("/bin/app {key}/hunter2secret"),
+                format!("/bin/app {key} hunter2secret"),
+            ] {
+                let out = redact_exec(&exec);
+                assert!(!out.contains("hunter2secret"), "{exec:?} -> {out}");
+            }
+        }
+        for key in [
+            "\u{ff0d}\u{ff0d}verbose",
+            "\u{ff03}\u{ff03}flurpx",
+            "\u{ff3f}\u{ff3f}flurpx",
+            "\u{ff0f}\u{ff0f}flurpx",
+            "\u{ff1a}\u{ff1a}flurpx",
+            "\u{ff1d}\u{ff1d}flurpx",
+            "\u{ff06}\u{ff06}flurpx",
+            "\u{ff1f}\u{ff1f}flurpx",
+            "\u{ff0e}\u{ff0e}flurpx",
+            "\u{ff1b}\u{ff1b}flurpx",
+            "\u{ff0c}\u{ff0c}flurpx",
+            "\u{ff08}\u{ff08}flurpx",
+            "\u{ff3b}\u{ff3b}flurpx",
+            "\u{ff5b}\u{ff5b}flurpx",
+            "\u{ff1c}\u{ff1c}flurpx",
+            "\u{ff3c}\u{ff3c}flurpx",
+            "\u{ff02}\u{ff02}flurpx",
+            "\u{ff07}\u{ff07}flurpx",
+            "\u{ff40}\u{ff40}flurpx",
+            "-\u{ff0d}verbose",
+            "\u{ff0d}-verbose",
+            "#\u{ff03}flurpx",
+            "%23%23flurpx",
+            "&num;&num;flurpx",
+            "&#35;&#35;flurpx",
+            "%2d%2dverbose",
+            "&hyphen;&hyphen;verbose",
+            "&#45;&#45;verbose",
+            "app%21%21flurpx",
+            "%21%21demo",
+            "&excl;&excl;demo",
+        ] {
+            assert!(
+                !segment_credential_key(key),
+                "segment structural spelling {key:?}"
+            );
+            assert!(
+                !separated_credential_key(key),
+                "separated structural spelling {key:?}"
+            );
+            assert!(
+                !glued_secret_key(key),
+                "glued structural spelling {key:?}"
+            );
+            assert!(
+                !slash_secret_key(key),
+                "slash structural spelling {key:?}"
+            );
+            for exec in [
+                format!("/bin/app {key}/hunter2secret"),
+                format!("/bin/app {key} hunter2secret"),
+            ] {
+                let out = redact_exec(&exec);
+                // Slash/spaced display verdict
+                // matches the ASCII twin's: the
+                // bracket/backslash pairs redact in
+                // the slash form in either spelling,
+                // the rest stand in both.
+                let ascii_key: String = key
+                    .chars()
+                    .map(|c| match c {
+                        '\u{ff01}'..='\u{ff5e}' => {
+                            char::from_u32(c as u32 - 0xfee0).unwrap_or(c)
+                        }
+                        _ => c,
+                    })
+                    .collect();
+                let ascii_exec = exec.replace(key, &ascii_key);
+                let ascii_out = redact_exec(&ascii_exec);
+                assert_eq!(
+                    out.contains("hunter2secret"),
+                    ascii_out.contains("hunter2secret"),
+                    "{exec:?} -> {out} vs twin {ascii_exec:?} -> {ascii_out}"
+                );
+            }
+        }
+        // Benign flag assignment stands in every
+        // spelling of the structural pair; a pair
+        // whose ASCII twin redacts the value
+        // redacts in the fullwidth spelling too,
+        // and a credential key or credential-shaped
+        // value behind the pair still judges.
+        for exec in [
+            "/bin/app --verbose=today",
+            "/bin/app \u{ff0d}\u{ff0d}verbose=today",
+            "/bin/app __verbose=today",
+            "/bin/app \u{ff3f}\u{ff3f}verbose=today",
+            "/bin/app ==verbose=today",
+            "/bin/app \u{ff1d}\u{ff1d}verbose=today",
+            "/bin/app ::verbose=today",
+            "/bin/app \u{ff1a}\u{ff1a}verbose=today",
+            "/bin/app //verbose=today",
+            "/bin/app \u{ff0f}\u{ff0f}verbose=today",
+            "/bin/app ..verbose=today",
+            "/bin/app \u{ff0e}\u{ff0e}verbose=today",
+            "/bin/app &&verbose=today",
+            "/bin/app \u{ff06}\u{ff06}verbose=today",
+            "/bin/app ??verbose=today",
+            "/bin/app \u{ff1f}\u{ff1f}verbose=today",
+            "/bin/app ;;verbose=today",
+            "/bin/app \u{ff1b}\u{ff1b}verbose=today",
+            "/bin/app ,,verbose=today",
+            "/bin/app \u{ff0c}\u{ff0c}verbose=today",
+            "/bin/app %2d%2dverbose=today",
+            "/bin/app &hyphen;&hyphen;verbose=today",
+            "/bin/app &#45;&#45;verbose=today",
+            "/bin/app app!!flurpx/hunter2secret",
+            "/bin/app app%21%21flurpx/hunter2secret",
+        ] {
+            let out = redact_exec(exec);
+            assert!(
+                out.contains("today") || out.contains("hunter2secret"),
+                "{exec:?} -> {out}"
+            );
+        }
+        for exec in [
+            "/bin/app ##verbose=today",
+            "/bin/app \u{ff03}\u{ff03}verbose=today",
+            "/bin/app \"\"verbose=today",
+            "/bin/app \u{ff02}\u{ff02}verbose=today",
+            "/bin/app ''verbose=today",
+            "/bin/app \u{ff07}\u{ff07}verbose=today",
+            "/bin/app ``verbose=today",
+            "/bin/app \u{ff40}\u{ff40}verbose=today",
+            "/bin/app ((verbose=today",
+            "/bin/app \u{ff08}\u{ff08}verbose=today",
+            "/bin/app [[verbose=today",
+            "/bin/app \u{ff3b}\u{ff3b}verbose=today",
+            "/bin/app <<verbose=today",
+            "/bin/app \u{ff1c}\u{ff1c}verbose=today",
+            "/bin/app \\\\verbose=today",
+            "/bin/app \u{ff3c}\u{ff3c}verbose=today",
+            "/bin/app --verbose=hunter2secret",
+            "/bin/app \u{ff0d}\u{ff0d}verbose=hunter2secret",
+        ] {
+            let out = redact_exec(exec);
+            assert!(
+                !out.contains("today") && !out.contains("hunter2secret"),
+                "{exec:?} -> {out}"
+            );
+        }
+        for key in [
+            "&#35;&#35;passwordx",
+            "%23%23passwordx",
+            "\u{ff03}\u{ff03}passwordx",
+            "\u{ff0d}\u{ff0d}password",
+        ] {
+            assert!(segment_credential_key(key), "segment cred rest {key:?}");
+            assert!(glued_secret_key(key), "glued cred rest {key:?}");
+            assert!(slash_secret_key(key), "slash cred rest {key:?}");
         }
 
         // Merge-union display pins: a query `@`
