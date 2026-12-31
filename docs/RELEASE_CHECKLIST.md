@@ -124,6 +124,14 @@ and does not imply that every planned asset shipped.
       machine-applicable fixes only, diff reviewed;
       lock diagnostics 26 -> 9 unique, wm
       27 -> 4 unique, remaining manual/API lints
+      counted. Other crates still owed.
+      2026-12-31 crabby-login + crabby-eventviewer
+      crates (audit-order next, main `fdd0c6790`):
+      machine-applicable fixes only, diff reviewed
+      (login unused-import fix needed `app_palette`
+      import moved into tests mod, same claimed file);
+      login diagnostics 32 -> 11 unique, eventviewer
+      33 -> 12 unique, remaining manual/API lints
       counted. Other crates still owed.)
 - [x] Parser fuzz suite passes (`crates/core/tests/fuzz_parsers.rs`).
       (2026-12-31, main `ac99c19f1`: 9/9 passed offline —
