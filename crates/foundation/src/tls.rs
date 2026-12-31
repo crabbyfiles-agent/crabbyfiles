@@ -1850,12 +1850,14 @@ fn der_string(der: &Der) -> Result<String> {
         }
         // BMPString: UTF-16BE, even length, valid surrogates.
         0x1e => {
-            if der.content.len() % 2 != 0 {
+            if !der.content.len().is_multiple_of(2) {
                 return Err(TlsError::Malformed("BMPString odd length"));
             }
             let units: Vec<u16> = der
                 .content
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| u16::from_be_bytes([c[0], c[1]]))
                 .collect();
             String::from_utf16(&units).map_err(|_| TlsError::Malformed("BMPString surrogates"))?
