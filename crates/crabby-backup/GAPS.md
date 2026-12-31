@@ -411,8 +411,16 @@ Honest limits / not yet:
   live verdict and trace for one test path (trailing `/` =
   directory, refused specs named), en/es/de/fr chrome,
   modal in the semantic registry, Esc closes only the
-  sub-dialog. Core report wording stays English, as with
-  the timeline report; real screen-reader proof still owed.
+  sub-dialog. The Check patterns entry sits beside the
+  excludes field (reachable at every editor height); the
+  live summary strip shows only at dialog height >= 654px
+  where it clears the last field. The view is bounded
+  before materializing (borrowed pattern slices, 1,024-
+  pattern cap, capped lines/label/error echoes, oversized
+  SetText refused) and cached per change, never recomputed
+  per frame. Core report wording stays English, as with
+  the timeline report; real screen-reader + pointer proof
+  still owed (owner: chief, in docs/TESTING_BACKLOG.md).
 - **GUI limits.** No folder picker (paths typed or AT SetText);
   editor caret is end-of-field only, no selection model;
   cancellation is checked between files, so one huge file

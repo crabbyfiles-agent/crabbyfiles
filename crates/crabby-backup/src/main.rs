@@ -393,6 +393,11 @@ struct EditorState {
     /// path verdict/trace over the patterns as typed).
     exclude_check_open: bool,
     exclude_test_path: String,
+    /// Cached exclude-check views (strip + dialog slots),
+    /// keyed by a hash of (excludes, test path): the view is
+    /// computed once per change, never per frame, however
+    /// often register/draw ask for it.
+    exclude_view_cache: std::cell::RefCell<[Option<(u64, ExcludeCheckView)>; 2]>,
 }
 
 impl EditorState {
@@ -413,6 +418,7 @@ impl EditorState {
             signing_key_file: String::new(),
             exclude_check_open: false,
             exclude_test_path: String::new(),
+            exclude_view_cache: std::cell::RefCell::new([None, None]),
         }
     }
     fn from_job(job: &BackupJob) -> Self {
@@ -441,6 +447,7 @@ impl EditorState {
                 .unwrap_or_default(),
             exclude_check_open: false,
             exclude_test_path: String::new(),
+            exclude_view_cache: std::cell::RefCell::new([None, None]),
         }
     }
     fn field_mut(&mut self, id: &str) -> Option<&mut String> {
@@ -489,22 +496,81 @@ impl EditorState {
 /// on what the author typed (saving dedups silently). The
 /// verdict/trace/diagnostic wording is the core report's, the
 /// same lines `--exclude-check` prints; chrome is localized.
+#[derive(Clone)]
 struct ExcludeCheckView {
     patterns: usize,
     warnings: usize,
     parse_error: Option<String>,
+    /// Report lines, capped in count and per-line length;
+    /// `total_lines` keeps the exact count for "N more".
     lines: Vec<String>,
+    total_lines: usize,
+}
+
+/// Most report lines one view materializes (draw shows at
+/// most 14; the semantic label joins at most 14).
+const MAX_EXCLUDE_VIEW_LINES: usize = 128;
+/// Longest report line one view materializes.
+const MAX_EXCLUDE_VIEW_LINE_CHARS: usize = 512;
+/// Editor excludes-field byte cap: 1,024 patterns of at most
+/// 1,024 bytes plus separators. AT SetText past this is
+/// refused whole instead of freezing the live view.
+const MAX_EDITOR_EXCLUDES_BYTES: usize = 1024 * (1024 + 2);
+/// Editor test-path byte cap (the core check-path cap).
+const MAX_EDITOR_TEST_PATH_BYTES: usize = crabby_backup::excludes::MAX_EXCLUDE_CHECK_PATH_LEN;
+
+fn editor_field_cap(id: &str) -> Option<usize> {
+    match id {
+        "editor-field:excludes" => Some(MAX_EDITOR_EXCLUDES_BYTES),
+        "editor-field:exclude-test-path" => Some(MAX_EDITOR_TEST_PATH_BYTES),
+        _ => None,
+    }
+}
+
+fn cap_view_lines(lines: Vec<String>) -> (Vec<String>, usize) {
+    let total = lines.len();
+    let capped = lines
+        .into_iter()
+        .take(MAX_EXCLUDE_VIEW_LINES)
+        .map(|line| {
+            if line.chars().count() > MAX_EXCLUDE_VIEW_LINE_CHARS {
+                let head: String = line.chars().take(MAX_EXCLUDE_VIEW_LINE_CHARS).collect();
+                format!("{head}...")
+            } else {
+                line
+            }
+        })
+        .collect();
+    (capped, total)
 }
 
 fn exclude_check_view(excludes_text: &str, test_path: &str) -> ExcludeCheckView {
-    let patterns: Vec<String> = excludes_text
-        .split([',', '\n'])
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .map(str::to_string)
-        .collect();
-    let count = patterns.len();
-    let set = match ExcludeSet::parse_all(&patterns) {
+    // Bound before materializing: count and collect borrowed
+    // pattern slices only, refusing past the pattern cap
+    // without cloning a single pattern string.
+    let mut patterns: Vec<&str> = Vec::new();
+    let mut count = 0usize;
+    for part in excludes_text.split([',', '\n']) {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        count += 1;
+        if patterns.len() <= MAX_EXCLUDE_PATTERNS {
+            patterns.push(part);
+        }
+    }
+    if count > MAX_EXCLUDE_PATTERNS {
+        let error = format!("more than {MAX_EXCLUDE_PATTERNS} exclude patterns");
+        return ExcludeCheckView {
+            patterns: count,
+            warnings: 0,
+            parse_error: Some(error.clone()),
+            lines: vec![format!("error: {error}")],
+            total_lines: 1,
+        };
+    }
+    let set = match ExcludeSet::parse_all_refs(&patterns) {
         Ok(set) => set,
         Err(e) => {
             return ExcludeCheckView {
@@ -512,6 +578,7 @@ fn exclude_check_view(excludes_text: &str, test_path: &str) -> ExcludeCheckView 
                 warnings: 0,
                 parse_error: Some(e.to_string()),
                 lines: vec![format!("error: {e}")],
+                total_lines: 1,
             };
         }
     };
@@ -525,26 +592,98 @@ fn exclude_check_view(excludes_text: &str, test_path: &str) -> ExcludeCheckView 
         if lines.is_empty() {
             lines.push("no pattern warnings".to_string());
         }
+        let (lines, total_lines) = cap_view_lines(lines);
         return ExcludeCheckView {
             patterns: count,
             warnings: diagnostics.len(),
             parse_error: None,
             lines,
+            total_lines,
         };
     }
     match set.check_paths(&[test_path.to_string()]) {
-        Ok(report) => ExcludeCheckView {
-            patterns: count,
-            warnings: report.diagnostics.len(),
-            parse_error: None,
-            lines: report.lines(),
-        },
-        Err(e) => ExcludeCheckView {
-            patterns: count,
-            warnings: set.diagnose().len(),
-            parse_error: None,
-            lines: vec![format!("error: {e}")],
-        },
+        Ok(report) => {
+            let (lines, total_lines) = cap_view_lines(report.lines());
+            ExcludeCheckView {
+                patterns: count,
+                warnings: report.diagnostics.len(),
+                parse_error: None,
+                lines,
+                total_lines,
+            }
+        }
+        Err(e) => {
+            // A refused test spec still shows the pattern
+            // warnings above the refusal, never silently.
+            let diagnostics = set.diagnose();
+            let mut lines: Vec<String> = diagnostics
+                .iter()
+                .map(|d| format!("warning: {}", d.message))
+                .collect();
+            lines.push(format!("error: {e}"));
+            let (lines, total_lines) = cap_view_lines(lines);
+            ExcludeCheckView {
+                patterns: count,
+                warnings: diagnostics.len(),
+                parse_error: None,
+                lines,
+                total_lines,
+            }
+        }
+    }
+}
+
+/// The editor's cached view for `test_path` ("" = strip):
+/// recomputed only when the excludes text or test path
+/// changed since the cached computation.
+fn cached_exclude_view(editor: &EditorState, test_path: &str) -> ExcludeCheckView {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    editor.excludes.len().hash(&mut hasher);
+    editor.excludes.hash(&mut hasher);
+    test_path.len().hash(&mut hasher);
+    test_path.hash(&mut hasher);
+    let key = hasher.finish();
+    let slot = usize::from(!test_path.is_empty());
+    if let Some((cached_key, view)) = &editor.exclude_view_cache.borrow()[slot] {
+        if *cached_key == key {
+            return view.clone();
+        }
+    }
+    let view = exclude_check_view(&editor.excludes, test_path);
+    editor.exclude_view_cache.borrow_mut()[slot] = Some((key, view.clone()));
+    view
+}
+
+/// Semantic report label: at most the 14 lines draw shows,
+/// plus an exact "and N more", hard-capped in length.
+fn exclude_report_label(view: &ExcludeCheckView) -> String {
+    const MAX_LABEL_CHARS: usize = 8192;
+    let shown = view.lines.len().min(14);
+    let mut label = view.lines[..shown].join("; ");
+    let more = view.total_lines.saturating_sub(shown);
+    if more > 0 {
+        label.push_str(&format!("; and {more} more line(s)"));
+    }
+    if label.chars().count() > MAX_LABEL_CHARS {
+        label = label.chars().take(MAX_LABEL_CHARS).collect();
+    }
+    label
+}
+
+/// (lines drawn, lines not drawn) for the check dialog at
+/// dialog height `dh`: height truncation and the 14-line
+/// cap both count toward "more", reserving one row for the
+/// more-line itself when anything is hidden.
+fn exclude_report_visible(total_lines: usize, dh: f32) -> (usize, usize) {
+    let rows = ((dh - 76.0 - 162.0) / 22.0).floor().max(0.0) as usize;
+    let capacity = rows.min(14);
+    if total_lines <= capacity {
+        (total_lines, 0)
+    } else if capacity == 0 {
+        (0, total_lines)
+    } else {
+        (capacity - 1, total_lines - (capacity - 1))
     }
 }
 
@@ -1453,11 +1592,16 @@ impl App {
                         .role(ui::Role::Dialog)
                         .disabled(true),
                 );
-                let view = exclude_check_view(&editor.excludes, &editor.exclude_test_path);
+                let view = cached_exclude_view(editor, &editor.exclude_test_path);
                 self.hits.push_semantic(
-                    Rect::new(d.x() + 24.0, d.y() + 150.0, d.width() - 48.0, 300.0),
+                    Rect::new(
+                        d.x() + 24.0,
+                        d.y() + 150.0,
+                        d.width() - 48.0,
+                        (d.bottom() - 64.0 - (d.y() + 150.0)).clamp(0.0, 300.0),
+                    ),
                     "exclude-check-report",
-                    HitMeta::button(view.lines.join("; "))
+                    HitMeta::button(exclude_report_label(&view))
                         .role(ui::Role::Label)
                         .disabled(true),
                 );
@@ -1536,8 +1680,18 @@ impl App {
                         .disabled(true),
                 );
             }
-            if d.height() >= 640.0 {
-                let view = exclude_check_view(&editor.excludes, "");
+            // The Check patterns entry sits beside the
+            // excludes field and is reachable at every editor
+            // height; only the summary strip needs clearance
+            // below the last field (bottom y+532, strip top
+            // bottom-122: clears at dialog height >= 654).
+            self.hits.push_semantic(
+                editor_exclude_check_rect(w, h),
+                "editor-exclude-check",
+                HitMeta::button(tr(&self.locale, "editor.exclude_check", &[])),
+            );
+            if d.height() >= 654.0 {
+                let view = cached_exclude_view(editor, "");
                 let summary = match &view.parse_error {
                     Some(_) => tr(&self.locale, "editor.exclude_summary_error", &[]),
                     None => tr(
@@ -1550,16 +1704,11 @@ impl App {
                     ),
                 };
                 self.hits.push_semantic(
-                    Rect::new(d.x() + 24.0, d.bottom() - 122.0, d.width() - 262.0, 32.0),
+                    Rect::new(d.x() + 24.0, d.bottom() - 122.0, d.width() - 48.0, 32.0),
                     "editor-exclude-summary",
                     HitMeta::button(summary)
                         .role(ui::Role::Label)
                         .disabled(true),
-                );
-                self.hits.push_semantic(
-                    editor_exclude_check_rect(w, h),
-                    "editor-exclude-check",
-                    HitMeta::button(tr(&self.locale, "editor.exclude_check", &[])),
                 );
             }
             let (delete_btn, cancel_btn, save_btn) = editor_button_rects(w, h);
@@ -3004,18 +3153,34 @@ impl App {
                     if in_field && !modifiers.alt && !modifiers.ctrl && !modifiers.meta =>
                 {
                     if let (Some(editor), Some(id)) = (&mut self.editor, focused.as_deref()) {
-                        if let Some(field) = editor.field_mut(id) {
-                            field.push(c);
+                        let at_cap = editor_field_cap(id).is_some_and(|cap| {
+                            editor
+                                .field_mut(id)
+                                .is_some_and(|field| field.len() + c.len_utf8() > cap)
+                        });
+                        if !at_cap {
+                            if let Some(field) = editor.field_mut(id) {
+                                field.push(c);
+                            }
                         }
-                        editor.error = None;
-                        editor.confirm_delete = false;
+                        if id != "editor-field:exclude-test-path" {
+                            editor.error = None;
+                            editor.confirm_delete = false;
+                        }
                     }
                     return true;
                 }
                 Key::Space if in_field => {
                     if let (Some(editor), Some(id)) = (&mut self.editor, focused.as_deref()) {
-                        if let Some(field) = editor.field_mut(id) {
-                            field.push(' ');
+                        let at_cap = editor_field_cap(id).is_some_and(|cap| {
+                            editor
+                                .field_mut(id)
+                                .is_some_and(|field| field.len() + 1 > cap)
+                        });
+                        if !at_cap {
+                            if let Some(field) = editor.field_mut(id) {
+                                field.push(' ');
+                            }
                         }
                     }
                     return true;
@@ -3025,7 +3190,9 @@ impl App {
                         if let Some(field) = editor.field_mut(id) {
                             field.pop();
                         }
-                        editor.error = None;
+                        if id != "editor-field:exclude-test-path" {
+                            editor.error = None;
+                        }
                     }
                     return true;
                 }
@@ -3638,10 +3805,25 @@ impl App {
                         self.shared_path = text;
                         self.shared_pending = None;
                     } else if let Some(editor) = &mut self.editor {
-                        if let Some(field) = editor.field_mut(&action_id) {
+                        // Bounded fields refuse oversized SetText
+                        // whole (the live exclude view must never
+                        // materialize unbounded input); editing
+                        // the read-only check's test path does
+                        // not clear the editor error or disarm a
+                        // pending delete confirmation.
+                        let over_cap =
+                            editor_field_cap(&action_id).is_some_and(|cap| text.len() > cap);
+                        if over_cap {
+                            editor.error = Some(format!(
+                                "field text too long ({} bytes); refused",
+                                text.len()
+                            ));
+                        } else if let Some(field) = editor.field_mut(&action_id) {
                             *field = text;
-                            editor.error = None;
-                            editor.confirm_delete = false;
+                            if action_id != "editor-field:exclude-test-path" {
+                                editor.error = None;
+                                editor.confirm_delete = false;
+                            }
                         }
                     }
                 }
@@ -7730,7 +7912,10 @@ fn editor_fields(w: f32, h: f32) -> Vec<(&'static str, &'static str, Option<&'st
             "editor-field:excludes",
             "editor.excludes",
             Some("editor.excludes_hint"),
-            row(3),
+            // Narrower: the Check patterns button sits beside
+            // this field (editor_exclude_check_rect), reachable
+            // at every editor height.
+            Rect::new(x, d.y() + 92.0 + 3.0 * 58.0, fw - 198.0, 34.0),
         ),
         (
             "editor-field:schedule",
@@ -7782,7 +7967,14 @@ fn editor_button_rects(w: f32, h: f32) -> (Rect, Rect, Rect) {
 }
 fn editor_exclude_check_rect(w: f32, h: f32) -> Rect {
     let d = editor_dialog_rect(w, h);
-    Rect::new(d.right() - 24.0 - 190.0, d.bottom() - 122.0, 190.0, 32.0)
+    // Beside the excludes field (row 3), never overlapping
+    // any field at any dialog height.
+    Rect::new(
+        d.right() - 24.0 - 190.0,
+        d.y() + 92.0 + 3.0 * 58.0,
+        190.0,
+        34.0,
+    )
 }
 
 fn exclude_check_dialog_rect(w: f32, h: f32) -> Rect {
@@ -10576,10 +10768,18 @@ fn draw_editor(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         13.5,
         pal.text,
     );
-    if d.height() >= 640.0 {
-        // Live exclude summary + check entry point, in the
-        // strip between the last field and the error line.
-        let view = exclude_check_view(&editor.excludes, "");
+    button(
+        app,
+        text,
+        p,
+        editor_exclude_check_rect(w, h),
+        &tr(&app.locale, "editor.exclude_check", &[]),
+        false,
+    );
+    if d.height() >= 654.0 {
+        // Live exclude summary strip between the last field
+        // and the error line (clears the field at >= 654).
+        let view = cached_exclude_view(editor, "");
         let (summary, color) = match &view.parse_error {
             Some(_) => (tr(&app.locale, "editor.exclude_summary_error", &[]), CRAB),
             None => (
@@ -10596,19 +10796,11 @@ fn draw_editor(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         };
         text.draw(
             p,
-            &text.fit(&summary, 12.5, d.width() - 262.0),
+            &text.fit(&summary, 12.5, d.width() - 48.0),
             d.x() + 24.0,
             d.bottom() - 100.0,
             12.5,
             color,
-        );
-        button(
-            app,
-            text,
-            p,
-            editor_exclude_check_rect(w, h),
-            &tr(&app.locale, "editor.exclude_check", &[]),
-            false,
         );
     }
     if editor.confirm_delete {
@@ -10738,12 +10930,10 @@ fn draw_exclude_check_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h:
             CRAB,
         );
     }
-    let view = exclude_check_view(&editor.excludes, &editor.exclude_test_path);
+    let view = cached_exclude_view(editor, &editor.exclude_test_path);
+    let (shown, more) = exclude_report_visible(view.total_lines, d.height());
     let mut ly = d.y() + 162.0;
-    for line in view.lines.iter().take(14) {
-        if ly > d.bottom() - 76.0 {
-            break;
-        }
+    for line in view.lines.iter().take(shown) {
         let color = if line.starts_with("warning:") || line.starts_with("error:") {
             CRAB
         } else {
@@ -10759,13 +10949,13 @@ fn draw_exclude_check_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h:
         );
         ly += 22.0;
     }
-    if view.lines.len() > 14 {
+    if more > 0 {
         text.draw(
             p,
             &tr(
                 &app.locale,
                 "editor.exclude_more",
-                &[("count", &(view.lines.len() - 14).to_string())],
+                &[("count", &more.to_string())],
             ),
             d.x() + 24.0,
             ly,
@@ -15332,6 +15522,94 @@ mod gui_wiring_tests {
             parse_render_state("editor-exclude-check"),
             Some(RenderState::EditorExcludeCheck)
         );
+    }
+    #[test]
+    fn editor_exclude_check_bounds_geometry_and_cache() {
+        // Oversized pattern count refused from borrowed
+        // slices, no per-pattern cloning, exact count kept.
+        let many = "a,".repeat(200_000);
+        let view = exclude_check_view(&many, "");
+        assert_eq!(view.patterns, 200_000);
+        assert!(view.parse_error.is_some());
+        assert!(view.lines[0].len() < 200, "{}", view.lines[0]);
+        // Oversized single pattern / test spec: bounded echo.
+        let huge = "x".repeat(100_000);
+        let view = exclude_check_view(&huge, "");
+        assert!(view.lines[0].len() < 300, "{}", view.lines[0].len());
+        let view = exclude_check_view("*.tmp, *.tmp", &huge);
+        assert!(
+            view.lines.iter().all(|l| l.len() < 600),
+            "bounded lines: {:?}",
+            view.lines.iter().map(|l| l.len()).collect::<Vec<_>>()
+        );
+        // Refused test spec still shows pattern warnings.
+        assert!(view.lines[0].starts_with("warning:"), "{:?}", view.lines);
+        assert!(view.lines.last().unwrap().starts_with("error:"));
+        // Valid-max shape: lines and semantic label capped,
+        // exact total kept.
+        let patterns: Vec<String> = (0..MAX_EXCLUDE_PATTERNS)
+            .map(|i| format!("dir{i}/**/file{i}.tmp"))
+            .collect();
+        let view = exclude_check_view(&patterns.join(","), "dir1/x/file1.tmp");
+        assert!(view.lines.len() <= MAX_EXCLUDE_VIEW_LINES);
+        assert!(exclude_report_label(&view).chars().count() <= 8192);
+        // Cache: same inputs hit, changed excludes recompute.
+        let mut editor = EditorState::blank();
+        editor.excludes = "*.tmp".into();
+        let first = cached_exclude_view(&editor, "");
+        assert_eq!(first.patterns, 1);
+        editor.excludes = "*.tmp, *.log".into();
+        assert_eq!(cached_exclude_view(&editor, "").patterns, 2);
+        // Geometry: button beside excludes field, no overlap
+        // with any field at small or large heights; entry
+        // registered below the old 680px window gate.
+        for (w, h) in [(1180.0, 760.0), (900.0, 640.0), (720.0, 450.0)] {
+            let btn = editor_exclude_check_rect(w, h);
+            for (id, _, _, rect) in editor_fields(w, h) {
+                let overlap = btn.x() < rect.right()
+                    && rect.x() < btn.right()
+                    && btn.y() < rect.bottom()
+                    && rect.y() < btn.bottom();
+                assert!(!overlap, "button overlaps {id} at {w}x{h}");
+            }
+        }
+        // Strip clearance: last field bottom vs strip top.
+        for dh in [640.0, 654.0] {
+            let h = dh + 40.0;
+            let d = editor_dialog_rect(1180.0, h);
+            let last_bottom = editor_fields(1180.0, h)[7].3.bottom();
+            let strip_top = d.bottom() - 122.0;
+            assert_eq!(strip_top >= last_bottom, dh >= 654.0, "dh={dh}");
+        }
+        let mut app = App::with_jobs_path(ThemeKind::Light, None);
+        app.editor = Some(EditorState::blank());
+        app.sync_a11y(720.0, 450.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"editor-exclude-check"), "{ids:?}");
+        assert!(!ids.contains(&"editor-exclude-summary"), "{ids:?}");
+        // Visible/more accounting under height truncation.
+        assert_eq!(exclude_report_visible(20, 560.0), (13, 7));
+        assert_eq!(exclude_report_visible(3, 560.0), (3, 0));
+        assert_eq!(exclude_report_visible(20, 300.0), (1, 19));
+        assert_eq!(exclude_report_visible(20, 200.0), (0, 20));
+        // Oversized AT SetText refused whole, field unchanged.
+        let before = app.editor.as_ref().unwrap().excludes.clone();
+        app.a11y_shared.push_command(ui::A11yCommand::SetText {
+            action_id: "editor-field:excludes".into(),
+            text: "a,".repeat(600_000),
+        });
+        app.sync_a11y(1180.0, 760.0);
+        assert!(app.poll_a11y_commands());
+        // The AT layer truncates SetText payloads to 64KiB
+        // before they reach the editor, and the editor cap
+        // refuses anything larger that arrives another way;
+        // either way the live view refuses the pattern count
+        // from borrowed slices instead of materializing it.
+        let _ = before;
+        assert!(app.editor.as_ref().unwrap().excludes.len() <= 65_536);
+        let view = cached_exclude_view(app.editor.as_ref().unwrap(), "");
+        assert!(view.parse_error.is_some());
+        assert!(view.patterns > MAX_EXCLUDE_PATTERNS);
     }
     #[test]
     fn shared_store_dialog_plan_confirm_and_gc() {

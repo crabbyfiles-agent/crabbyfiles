@@ -6975,3 +6975,11 @@ is not lost while they wait.
 - Chief 1911 (2026-12-26): real FTP/SFTP server streaming download proof; 7z LZMA2 streaming archive cross-check with 7-Zip/py7zr; ZIP64 deflated-entry >4 GiB saturation + reader at >4 GiB; app archive UI adoption of streaming 7z creation (progress/cancel/temp-rename).
 
 - Chief 2011 (2026-12-26): real OpenSSH SFTP pipelined-download proof (WAN latency, short-reply server); app streaming-7z archive cross-check with external 7-Zip; real >4 GiB deflated ZIP64 expansion (metadata/offset proof only); buffered SFTP read_file short-read-as-EOF alignment decision.
+
+- [ ] Backup exclude-pattern check dialog: real screen-reader
+      + pointer proof (modal registry, Esc/Enter semantics,
+      capped semantic report label) on a real desktop.
+      Owner: chief. Owed 2026-12-31 (unit tests only).
+- [ ] Backup exclude-check core report localization: report
+      lines stay English while chrome is en/es/de/fr.
+      Owner: chief. Owed 2026-12-31.
