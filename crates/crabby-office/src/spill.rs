@@ -625,6 +625,55 @@ pub fn mode_mult(array: &ArrayGrid) -> Result<ArrayGrid, String> {
     )
 }
 
+/// `FREQUENCY(data, bins)`: counts of data values in each
+/// bin as a vertical spill with one more row than bins
+/// (the last row counts values above the highest bin).
+/// Non-numeric data and bin entries are ignored, as in
+/// Excel; bins are taken in the order given, each counting
+/// values at or below it that no earlier bin counted, so
+/// an out-of-order bin honestly counts zero rather than
+/// double-counting. No numeric bins is `#VALUE!`.
+pub fn frequency(data: &ArrayGrid, bins: &ArrayGrid) -> Result<ArrayGrid, String> {
+    let values: Vec<f64> = data
+        .rows
+        .iter()
+        .flatten()
+        .filter_map(|v| match v {
+            CellValue::Number(n) => Some(*n),
+            _ => None,
+        })
+        .collect();
+    let thresholds: Vec<f64> = bins
+        .rows
+        .iter()
+        .flatten()
+        .filter_map(|v| match v {
+            CellValue::Number(n) => Some(*n),
+            _ => None,
+        })
+        .collect();
+    if thresholds.is_empty() {
+        return Err("#VALUE!".into());
+    }
+    check_output_cells(thresholds.len() + 1, 1)?;
+    let mut counted = vec![false; values.len()];
+    let mut out: Vec<Vec<CellValue>> = Vec::with_capacity(thresholds.len() + 1);
+    for bin in &thresholds {
+        let mut count = 0usize;
+        for (i, v) in values.iter().enumerate() {
+            if !counted[i] && v <= bin {
+                counted[i] = true;
+                count += 1;
+            }
+        }
+        out.push(vec![CellValue::Number(count as f64)]);
+    }
+    out.push(vec![CellValue::Number(
+        counted.iter().filter(|c| !**c).count() as f64,
+    )]);
+    ArrayGrid::new(out)
+}
+
 /// `TREND(known_y, [known_x], [new_x])`: least-squares
 /// prediction, delegated to [`crate::regress`] (Swoop-D
 /// multi-variable model; Leap-25 was single-variable and
@@ -839,6 +888,7 @@ pub fn is_spill_function(name: &str) -> bool {
             | "PIVOTBY"
             | "TRANSPOSE"
             | "MODE.MULT"
+            | "FREQUENCY"
             | "TREND"
             | "RANDARRAY"
             | "LINEST"

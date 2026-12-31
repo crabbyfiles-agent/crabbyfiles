@@ -1780,6 +1780,16 @@ fn xlsx_formula_text(body: &str) -> String {
                         // are legacy and stay bare.
                         | "PDURATION"
                         | "RRI"
+                        // 2013 statistical names (chief
+                        // 2026-12-31); PERCENTRANK,
+                        // FREQUENCY and LOGINV are legacy
+                        // and stay bare.
+                        | "GAMMA"
+                        | "GAUSS"
+                        | "PHI"
+                        | "SKEW.P"
+                        | "PERCENTRANK.INC"
+                        | "PERCENTRANK.EXC"
                 ) && chars.get(i) == Some(&'(')
                 {
                     out.push_str("_xlfn.");

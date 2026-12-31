@@ -9281,6 +9281,12 @@ impl Sheet {
                 arity(1, 1)?;
                 spill::mode_mult(&self.array_arg(args, 0, visiting)?)
             }
+            "FREQUENCY" => {
+                arity(2, 2)?;
+                let data = self.array_arg(args, 0, visiting)?;
+                let bins = self.array_arg(args, 1, visiting)?;
+                spill::frequency(&data, &bins)
+            }
             "TREND" | "GROWTH" => {
                 arity(1, 4)?;
                 let y = self.array_arg(args, 0, visiting)?;
@@ -9770,6 +9776,70 @@ impl Sheet {
                 return Err("#CALC!".into());
             }
             "ISOMITTED" => return Err("#VALUE!".into()),
+            "PERCENTRANK" | "PERCENTRANK.INC" | "PERCENTRANK.EXC" => {
+                // PERCENTRANK(array, x, [significance=3]):
+                // rank of x in the array as a fraction,
+                // truncated (not rounded) to significance
+                // decimal digits. INC: the smallest value is
+                // 0 and the largest 1, interpolating over
+                // rank/(n-1). EXC: rank/(n+1), so neither
+                // extreme is reached. x outside the data
+                // range is #N/A; significance < 1 is #NUM!.
+                // Handled here because the array/x boundary
+                // is invisible once arguments flatten.
+                if args.len() < 2 || args.len() > 3 {
+                    return Err("#VALUE!".into());
+                }
+                if args.iter().any(|a| matches!(a, Expr::Missing)) {
+                    return Err("#VALUE!".into());
+                }
+                let mut ns: Vec<f64> = Vec::new();
+                for v in self.arg_values(&args[0], visiting)? {
+                    match v {
+                        CellValue::Number(n) => ns.push(n),
+                        CellValue::Error(e) => return Err(e),
+                        _ => {}
+                    }
+                }
+                if ns.is_empty() {
+                    return Err("#N/A".into());
+                }
+                let x = self.eval(&args[1], visiting)?.as_number()?;
+                let significance = match args.get(2) {
+                    Some(e) => self.eval(e, visiting)?.as_number()?.trunc(),
+                    None => 3.0,
+                };
+                if significance < 1.0 {
+                    return Err("#NUM!".into());
+                }
+                ns.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                if x < ns[0] || x > ns[ns.len() - 1] {
+                    return Err("#N/A".into());
+                }
+                // Fractional 0-based rank of x, interpolating
+                // between the bracketing distinct values.
+                let rank = if ns.len() == 1 {
+                    0.0
+                } else {
+                    let hi = ns.iter().position(|&v| v >= x).unwrap();
+                    if ns[hi] == x {
+                        hi as f64
+                    } else {
+                        let (lo_v, hi_v) = (ns[hi - 1], ns[hi]);
+                        (hi - 1) as f64 + (x - lo_v) / (hi_v - lo_v)
+                    }
+                };
+                let n = ns.len() as f64;
+                let frac = if name == "PERCENTRANK.EXC" {
+                    (rank + 1.0) / (n + 1.0)
+                } else if n == 1.0 {
+                    1.0
+                } else {
+                    rank / (n - 1.0)
+                };
+                let scale = 10f64.powf(significance.min(15.0));
+                return Ok(CellValue::Number((frac * scale).trunc() / scale));
+            }
             "RAND" => {
                 if !(args.is_empty()
                     || matches!(args.first(), Some(Expr::Missing)) && args.len() == 1)
@@ -11696,7 +11766,7 @@ impl Sheet {
             | "LOGNORMDIST" | "EXPONDIST" | "WEIBULL" | "BINOMDIST" | "CRITBINOM" | "POISSON"
             | "HYPGEOMDIST" | "NEGBINOMDIST" | "GAMMADIST" | "GAMMAINV" | "GAMMALN"
             | "BETADIST" | "BETAINV" | "CHIDIST" | "CHIINV" | "FDIST" | "FINV" | "TDIST"
-            | "TINV" | "CONFIDENCE" | "ERF" | "ERFC" => {
+            | "TINV" | "CONFIDENCE" | "ERF" | "ERFC" | "GAMMA" | "GAUSS" | "PHI" | "LOGINV" => {
                 // Probability-distribution family (chief
                 // lane 4, 2026-12-22 23:11 EST): modern
                 // dotted names plus legacy compatibility
@@ -12289,6 +12359,27 @@ impl Sheet {
                 } else {
                     ns.iter().map(|n| (n - mean) * (n - mean)).sum()
                 };
+                if !v.is_finite() {
+                    Err("#NUM!".into())
+                } else {
+                    Ok(CellValue::Number(v))
+                }
+            }
+            "SKEW.P" => {
+                // Population skewness m3 / m2^1.5 (2013 name);
+                // zero spread is #DIV/0!, as in Excel.
+                let ns = nums(&values)?;
+                if ns.is_empty() {
+                    return Err("#DIV/0!".into());
+                }
+                let n = ns.len() as f64;
+                let mean = ns.iter().sum::<f64>() / n;
+                let m2: f64 = ns.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n;
+                if m2 == 0.0 {
+                    return Err("#DIV/0!".into());
+                }
+                let m3: f64 = ns.iter().map(|v| (v - mean).powi(3)).sum::<f64>() / n;
+                let v = m3 / m2.powf(1.5);
                 if !v.is_finite() {
                     Err("#NUM!".into())
                 } else {
@@ -19252,6 +19343,62 @@ mod tests {
         assert_eq!(s.named_range("Values").unwrap().reference(), "A2:A4");
         s.delete_row(1);
         assert_eq!(s.named_range("Values").unwrap().reference(), "A2:A3");
+    }
+    #[test]
+    fn gamma_gauss_phi_skewp_percentrank_frequency_family() {
+        // Chief 2026-12-31: GAMMA/GAUSS/PHI/SKEW.P/
+        // PERCENTRANK(.INC/.EXC)/FREQUENCY/LOGINV were
+        // absent (dead names on import); now evaluated.
+        let mut s = Sheet::new("t");
+        for (i, v) in ["1", "2", "3", "4", "5"].iter().enumerate() {
+            s.set(CellAddr::new(0, i as u32), *v);
+        }
+        s.set(CellAddr::parse("B1").unwrap(), "2");
+        s.set(CellAddr::parse("B2").unwrap(), "4");
+        s.set(CellAddr::parse("C1").unwrap(), "=GAMMA(5)");
+        s.set(CellAddr::parse("C2").unwrap(), "=GAMMA(0.5)");
+        s.set(CellAddr::parse("C3").unwrap(), "=GAMMA(-0.5)");
+        s.set(CellAddr::parse("C4").unwrap(), "=GAMMA(0)");
+        s.set(CellAddr::parse("C5").unwrap(), "=GAMMA(-2)");
+        s.set(CellAddr::parse("C6").unwrap(), "=GAUSS(2)");
+        s.set(CellAddr::parse("C7").unwrap(), "=PHI(0)");
+        s.set(CellAddr::parse("C8").unwrap(), "=LOGINV(0.5,0,1)");
+        s.set(CellAddr::parse("D1").unwrap(), "=SKEW.P(2,4,4,4,5,5,7,9)");
+        s.set(CellAddr::parse("D2").unwrap(), "=SKEW.P(3,3,3)");
+        s.set(
+            CellAddr::parse("D3").unwrap(),
+            "=PERCENTRANK.INC(A1:A4,2.5)",
+        );
+        s.set(CellAddr::parse("D4").unwrap(), "=PERCENTRANK(A1:A4,2)");
+        s.set(CellAddr::parse("D5").unwrap(), "=PERCENTRANK.EXC(A1:A4,2)");
+        s.set(CellAddr::parse("D6").unwrap(), "=PERCENTRANK.INC(A1:A4,9)");
+        s.set(
+            CellAddr::parse("D7").unwrap(),
+            "=PERCENTRANK.INC(A1:A4,2,0)",
+        );
+        s.set(CellAddr::parse("D8").unwrap(), "=PERCENTRANK.INC(A1:A4,4)");
+        s.set(CellAddr::parse("E1").unwrap(), "=FREQUENCY(A1:A5,B1:B2)");
+        assert!((num(&s, "C1") - 24.0).abs() < 1e-9);
+        assert!((num(&s, "C2") - 1.772453850905516).abs() < 1e-12);
+        assert!((num(&s, "C3") + 3.544907701811032).abs() < 1e-12);
+        assert_eq!(val(&s, "C4"), CellValue::Error("#NUM!".into()));
+        assert_eq!(val(&s, "C5"), CellValue::Error("#NUM!".into()));
+        assert!((num(&s, "C6") - 0.4772498680518208).abs() < 1e-12);
+        assert!((num(&s, "C7") - 0.3989422804014327).abs() < 1e-12);
+        assert!((num(&s, "C8") - 1.0).abs() < 1e-12);
+        assert!((num(&s, "D1") - 0.65625).abs() < 1e-12);
+        assert_eq!(val(&s, "D2"), CellValue::Error("#DIV/0!".into()));
+        assert!((num(&s, "D3") - 0.5).abs() < 1e-12);
+        // 1/3 truncated to the default 3 significance digits.
+        assert!((num(&s, "D4") - 0.333).abs() < 1e-12);
+        assert!((num(&s, "D5") - 0.4).abs() < 1e-12);
+        assert_eq!(val(&s, "D6"), CellValue::Error("#N/A".into()));
+        assert_eq!(val(&s, "D7"), CellValue::Error("#NUM!".into()));
+        assert!((num(&s, "D8") - 1.0).abs() < 1e-12);
+        // FREQUENCY spills bins+1 rows: <=2, <=4, above.
+        assert_eq!(num(&s, "E1"), 2.0);
+        assert_eq!(num(&s, "E2"), 2.0);
+        assert_eq!(num(&s, "E3"), 1.0);
     }
     #[test]
     fn leap5_statistics_family() {

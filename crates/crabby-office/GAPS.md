@@ -1417,3 +1417,27 @@ function-picker entry; no real Windows/macOS proof.
   text-number schedule entries, RRI fv=0) unverified
   (testing backlog); no GUI function-picker entry; no
   real Windows/macOS proof.
+- Statistical completion (chief, 2026-12-31): `GAMMA`,
+  `GAUSS`, `PHI`, `SKEW.P`, `PERCENTRANK` /
+  `PERCENTRANK.INC` / `PERCENTRANK.EXC`, `FREQUENCY` and
+  legacy `LOGINV` as real evaluated functions (previously
+  absent, so workbooks using them imported dead names).
+  `GAMMA` refuses zero/negative-integer poles `#NUM!` and
+  evaluates negative non-integers by reflection; `GAUSS`
+  is Phi(z)-0.5, `PHI` the standard normal density;
+  `SKEW.P` is population skewness m3/m2^1.5 (zero spread
+  `#DIV/0!`); `PERCENTRANK` interpolates the fractional
+  rank (INC over n-1, EXC over n+1), truncates to the
+  significance digits (default 3), x outside the data is
+  `#N/A`, significance < 1 is `#NUM!`; `FREQUENCY` spills
+  bins+1 count rows, non-numeric data/bin entries ignored,
+  bins in given order (out-of-order bin counts zero, never
+  double-counts), no numeric bins `#VALUE!`. GAMMA/GAUSS/
+  PHI/SKEW.P/PERCENTRANK.INC/.EXC are 2013 names carrying
+  `_xlfn.` in `.xlsx`; PERCENTRANK/FREQUENCY/LOGINV are
+  legacy bare. ODS writes all of them bare (own roundtrip
+  evaluates; LibreOffice recalculation unverified, and
+  COM.MICROSOFT.* import stripping for these names is
+  still owed). Still open: Excel/LibreOffice recalculation
+  of edge semantics unverified (testing backlog); no GUI
+  function-picker entry; no real Windows/macOS proof.
