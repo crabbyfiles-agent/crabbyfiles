@@ -571,12 +571,12 @@ mod tests {
         // Every key resolves to its catalog text in every locale
         // (never the key itself, which is the missing-key fallback).
         for (key, en, es, fr, de) in CATALOG {
-            assert_eq!(tr(Locale::En, *key), *en, "{key} en");
-            assert_eq!(tr(Locale::Es, *key), *es, "{key} es");
-            assert_eq!(tr(Locale::Fr, *key), *fr, "{key} fr");
-            assert_eq!(tr(Locale::De, *key), *de, "{key} de");
+            assert_eq!(tr(Locale::En, key), *en, "{key} en");
+            assert_eq!(tr(Locale::Es, key), *es, "{key} es");
+            assert_eq!(tr(Locale::Fr, key), *fr, "{key} fr");
+            assert_eq!(tr(Locale::De, key), *de, "{key} de");
             for locale in Locale::ALL {
-                assert_ne!(tr(locale, *key), *key, "{key} unresolved in {locale:?}");
+                assert_ne!(tr(locale, key), *key, "{key} unresolved in {locale:?}");
             }
         }
     }

@@ -270,11 +270,13 @@ fn code_bytes(len: usize, value: u32) -> Vec<u8> {
 /// decodes as U+FFFD) instead of silently dropping the
 /// trailing byte and decoding a different character.
 fn utf16_units(bytes: &[u8]) -> Vec<u16> {
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         return Vec::new();
     }
     bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| u16::from_be_bytes([c[0], c[1]]))
         .collect()
 }
@@ -816,7 +818,7 @@ mod proof2_tests {
     #[test]
     fn proof2_oversize_destination_not_truncated_into_valid() {
         let mut data = b"1 beginbfchar <0001> <".to_vec();
-        data.extend(std::iter::repeat(b'0').take(100_000));
+        data.extend(std::iter::repeat_n(b'0', 100_000));
         data.extend_from_slice(b"41> endbfchar");
         let cmap = parse_cmap(&data);
         assert_eq!(cmap.decode(&[0, 1]), "\u{fffd}");
