@@ -184,8 +184,11 @@ is not lost while they wait.
 - [ ] Real producer corpus: ffmpeg, iTunes/Apple Music,
       QuickTime and phone-camera .mp4/.m4a/.mov files incl.
       faststart (moov-first) and moov-at-end layouts, cover
-      art (`covr`), and fragmented MP4 (must refuse rewrites
-      untouched); edit/strip Title/Artist/Track/Genre,
+      art (`covr`), classic no-`ftyp` QuickTime .mov,
+      multi-copy metadata files (second `meta`/`ilst` must
+      refuse rewrites untouched), GPS `©xyz`/XMP-bearing
+      files for EXIF/all-tags strip, and fragmented MP4
+      (must refuse rewrites untouched); edit/strip Title/Artist/Track/Genre,
       verify playback/seeking and tag round-trip in
       ffprobe/VLC/Windows Explorer/macOS Finder, and chunk
       offsets still land on media data.

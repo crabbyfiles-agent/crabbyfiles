@@ -28,11 +28,35 @@
 //! Shapes whose absolute offsets cannot be kept honest refuse
 //! edits/strips with a typed error instead of guessing:
 //! fragmented files (`moof`/`mfra`/`sidx`), `iloc` item
-//! locations in the metadata `meta`, chunk offsets pointing
-//! inside `moov`, `stco` entries that would overflow u32, and
-//! truncated/oversized box walks. Reads stay available for
-//! fragmented files. Image brands (AVIF/HEIC family) are not
-//! claimed here: their `meta` is a different structure.
+//! locations in any `meta`, chunk-offset boxes outside the
+//! expected `moov/.../stbl` shape (or nested past the walk
+//! depth cap), chunk offsets pointing inside `moov`,
+//! `stco`/`co64` entries that would overflow their width, and
+//! truncated/oversized box walks. More than one candidate
+//! metadata location (a second `meta`, a direct `moov/meta`
+//! beside `moov/udta/meta`, a bare `udta/ilst` beside a
+//! `meta/ilst`, a second `ilst`) likewise refuses rewrites by
+//! name: other players might read the copy we did not edit,
+//! so a strip must never claim success while a stale copy
+//! survives. Reads stay available for fragmented files and
+//! read the primary location. Classic QuickTime `.mov`
+//! files with no `ftyp` (starting `wide`/`mdat`/`moov`) are
+//! claimed when a top-level `moov` is present. Image brands
+//! (AVIF/HEIC family) are not claimed here: their `meta` is
+//! a different structure.
+//!
+//! Privacy strip is judged on box existence, never on
+//! whether a value still decodes: all-tags strip removes the
+//! whole `ilst`, every non-structural `udta` entry (GPS
+//! `©xyz`, encoder, custom entries; `meta`/`hinf` kept), and
+//! the XMP `uuid` wherever it sits (top level, `moov`,
+//! `udta`, `meta`; largesize form included), and zeroes
+//! `free`/`skip` padding payloads same-size so a previous
+//! editor's left-behind `ilst` copy in padding is not
+//! recoverable after a successful strip. Comments strip
+//! drops `©cmt`/`desc`/`ldes`; EXIF strip drops the XMP
+//! `uuid` and the `©xyz` location entry. Track-level
+//! (`trak/udta`) entries are not claimed.
 
 use crate::properties::{
     PropertiesError, PropertiesResult, StripOptions, TagEdit, TagField, TagFormat, TagSet,
@@ -56,9 +80,41 @@ const MAX_TEXT_BYTES: usize = 64 * 1024;
 
 /// True when `data` is an ISO-BMFF file this module handles:
 /// an `ftyp` box at offset 4 whose major brand is not an
-/// image brand.
+/// image brand, or a classic QuickTime shape with no `ftyp`
+/// at all — first box `wide`/`mdat`/`moov`/`skip`/`free`/
+/// `pnot` and a complete top-level `moov` among the boxes
+/// present. The lenient walk means a preview head that ends
+/// inside `mdat` before any `moov` simply does not claim
+/// the file yet; Properties holds the whole file.
 pub(crate) fn is_mp4(data: &[u8]) -> bool {
-    data.len() >= 12 && &data[4..8] == b"ftyp" && !IMAGE_BRANDS.iter().any(|b| b == &data[8..12])
+    if data.len() >= 12 && &data[4..8] == b"ftyp" {
+        return !IMAGE_BRANDS.iter().any(|b| b == &data[8..12]);
+    }
+    let top = parse_boxes_lenient(data, 0, data.len());
+    let Some(first) = top.first() else {
+        return false;
+    };
+    matches!(
+        &first.kind,
+        b"wide" | b"mdat" | b"moov" | b"skip" | b"free" | b"pnot"
+    ) && top.iter().any(|b| &b.kind == b"moov")
+}
+
+/// Bounded, printable label for a box kind, for error and
+/// removed-report strings: `©nam` renders readably, printable
+/// ASCII passes through, anything else (hostile kinds can
+/// carry ESC/control bytes) renders as hex — never echoed raw.
+fn kind_label(kind: &[u8; 4]) -> String {
+    if kind[0] == 0xA9 && kind[1..].iter().all(|b| (0x20..0x7F).contains(b)) {
+        format!("\u{00A9}{}", std::str::from_utf8(&kind[1..]).unwrap_or(""))
+    } else if kind.iter().all(|b| (0x20..0x7F).contains(b)) {
+        std::str::from_utf8(kind).unwrap_or("").to_string()
+    } else {
+        format!(
+            "0x{:02X}{:02X}{:02X}{:02X}",
+            kind[0], kind[1], kind[2], kind[3]
+        )
+    }
 }
 
 fn invalid(msg: impl Into<String>) -> PropertiesError {
@@ -119,13 +175,13 @@ fn parse_boxes(data: &[u8], start: usize, end: usize) -> PropertiesResult<Vec<Bo
         if size < header {
             return Err(invalid(format!(
                 "box {} declares size {size} smaller than its header",
-                String::from_utf8_lossy(&kind)
+                kind_label(&kind)
             )));
         }
         if size > end - pos {
             return Err(invalid(format!(
                 "box {} at {pos} overruns its container",
-                String::from_utf8_lossy(&kind)
+                kind_label(&kind)
             )));
         }
         boxes.push(BoxRef {
@@ -140,6 +196,48 @@ fn parse_boxes(data: &[u8], start: usize, end: usize) -> PropertiesResult<Vec<Bo
         pos += size;
     }
     Ok(boxes)
+}
+
+/// Lenient box walk for detection and the preview head:
+/// complete boxes only, stopping at the first truncated,
+/// overrunning, or partial box instead of erroring. A
+/// faststart file whose `mdat` declares far more than the
+/// preview head holds still yields its complete `moov`.
+fn parse_boxes_lenient(data: &[u8], start: usize, end: usize) -> Vec<BoxRef> {
+    let mut boxes = Vec::new();
+    let mut pos = start;
+    while pos < end && boxes.len() <= MAX_BOXES_PER_LEVEL {
+        if end - pos < 8 {
+            break;
+        }
+        let size32 = u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+        let kind: [u8; 4] = data[pos + 4..pos + 8].try_into().unwrap();
+        let (header, size) = if size32 == 1 {
+            if end - pos < 16 {
+                break;
+            }
+            let large = u64::from_be_bytes(data[pos + 8..pos + 16].try_into().unwrap());
+            let Ok(size) = usize::try_from(large) else {
+                break;
+            };
+            (16usize, size)
+        } else if size32 == 0 {
+            (8usize, end - pos)
+        } else {
+            (8usize, size32)
+        };
+        if size < header || size > end - pos {
+            break;
+        }
+        boxes.push(BoxRef {
+            start: pos,
+            header,
+            size,
+            kind,
+        });
+        pos += size;
+    }
+    boxes
 }
 
 fn find_box<'a>(boxes: &'a [BoxRef], kind: &[u8; 4]) -> Option<&'a BoxRef> {
@@ -163,7 +261,8 @@ fn atom_for(field: TagField) -> [u8; 4] {
 /// Which field an `ilst` atom feeds on read, including the
 /// read-fallback aliases. `aART` is deliberately absent: it is
 /// handled as an Artist fallback only when `©ART` is missing,
-/// and is never dropped by an Artist edit.
+/// preserved when Artist is set, and dropped when Artist is
+/// removed so it cannot resurrect as Artist.
 fn field_for_atom(kind: &[u8; 4]) -> Option<TagField> {
     match kind {
         [0xA9, b'n', b'a', b'm'] => Some(TagField::Title),
@@ -183,7 +282,9 @@ fn field_for_atom(kind: &[u8; 4]) -> Option<TagField> {
 /// value on a later read.
 fn alias_atoms_for(field: TagField) -> &'static [[u8; 4]] {
     const GNRE: [[u8; 4]; 1] = [*b"gnre"];
-    const DESC: [[u8; 4]; 1] = [*b"desc"];
+    // `desc` and the long-description `ldes` both resurrect
+    // as Comment-adjacent text in other players.
+    const DESC: [[u8; 4]; 2] = [*b"desc", *b"ldes"];
     match field {
         TagField::Genre => &GNRE,
         TagField::Comment => &DESC,
@@ -315,23 +416,75 @@ fn decode_qt_entry(body: &[u8]) -> Option<String> {
     }
 }
 
-/// Locate the primary metadata `meta` box: `moov/udta/meta`
-/// first, then a direct `moov/meta`. Returns the `meta` box
-/// and whether it sits under `udta`.
-fn primary_meta(data: &[u8], moov: &BoxRef) -> PropertiesResult<Option<(BoxRef, bool)>> {
+/// One candidate metadata location. Rewrites refuse when
+/// more than one candidate exists (see module docs); reads
+/// use the primary (first by the priority below).
+#[derive(Debug, Clone, Copy)]
+enum Primary {
+    /// `meta` box and whether it sits under `udta`.
+    Meta(BoxRef, bool),
+    /// Bare `ilst` directly under `udta` (no `meta`).
+    BareIlst(BoxRef),
+}
+
+struct MetadataLocations {
+    primary: Option<Primary>,
+    /// Total candidate locations, counting a second `ilst`
+    /// inside one `meta` as its own candidate.
+    count: usize,
+}
+
+/// Enumerate every candidate metadata location: each `meta`
+/// under any `udta`, a direct `moov/meta`, and each bare
+/// `ilst` under any `udta`. Priority for the primary:
+/// `udta/meta` (in file order), then `moov/meta`, then bare
+/// `udta/ilst` — so a second `udta` holding the only `meta`
+/// is found, not shadowed by an empty first `udta`.
+fn metadata_locations(data: &[u8], moov: &BoxRef) -> PropertiesResult<MetadataLocations> {
     let (ms, me) = moov.body();
     let children = parse_boxes(data, ms, me)?;
-    if let Some(udta) = find_box(&children, b"udta") {
-        let (us, ue) = udta.body();
-        let udta_children = parse_boxes(data, us, ue)?;
-        if let Some(meta) = find_box(&udta_children, b"meta") {
-            return Ok(Some((*meta, true)));
+    let mut udta_metas: Vec<BoxRef> = Vec::new();
+    let mut bare_ilsts: Vec<BoxRef> = Vec::new();
+    let mut count = 0usize;
+    for child in children.iter().filter(|b| &b.kind == b"udta") {
+        let (us, ue) = child.body();
+        for entry in parse_boxes(data, us, ue)? {
+            match &entry.kind {
+                b"meta" => {
+                    count += 1 + extra_ilsts(data, &entry)?;
+                    udta_metas.push(entry);
+                }
+                b"ilst" => {
+                    count += 1;
+                    bare_ilsts.push(entry);
+                }
+                _ => {}
+            }
         }
     }
-    if let Some(meta) = find_box(&children, b"meta") {
-        return Ok(Some((*meta, false)));
+    let mut direct_meta: Option<BoxRef> = None;
+    for child in children.iter().filter(|b| &b.kind == b"meta") {
+        count += 1 + extra_ilsts(data, child)?;
+        if direct_meta.is_none() {
+            direct_meta = Some(*child);
+        }
     }
-    Ok(None)
+    let primary = if let Some(meta) = udta_metas.first() {
+        Some(Primary::Meta(*meta, true))
+    } else if let Some(meta) = direct_meta {
+        Some(Primary::Meta(meta, false))
+    } else {
+        bare_ilsts.first().map(|ilst| Primary::BareIlst(*ilst))
+    };
+    Ok(MetadataLocations { primary, count })
+}
+
+/// `ilst` boxes past the first inside a `meta`: each is a
+/// further candidate copy a rewrite would have to guess at.
+fn extra_ilsts(data: &[u8], meta: &BoxRef) -> PropertiesResult<usize> {
+    let children = meta_children(data, meta)?;
+    let ilsts = children.iter().filter(|b| &b.kind == b"ilst").count();
+    Ok(ilsts.saturating_sub(1))
 }
 
 /// Children of a `meta` box (a full box: 4 bytes of
@@ -384,45 +537,56 @@ fn ilst_fields(data: &[u8], ilst: &BoxRef) -> PropertiesResult<Vec<(TagField, St
     Ok(fields)
 }
 
-/// QuickTime `udta` direct entries as field fallbacks.
+/// QuickTime `udta` direct entries as field fallbacks,
+/// merged across every `udta` in file order (first value
+/// per field wins).
 fn qt_udta_fields(data: &[u8], moov: &BoxRef) -> Vec<(TagField, String)> {
     let mut fields = Vec::new();
     let (ms, me) = moov.body();
     let Ok(children) = parse_boxes(data, ms, me) else {
         return fields;
     };
-    let Some(udta) = find_box(&children, b"udta") else {
-        return fields;
-    };
-    let (us, ue) = udta.body();
-    let Ok(entries) = parse_boxes(data, us, ue) else {
-        return fields;
-    };
-    for entry in &entries {
-        if let Some(field) = field_for_atom(&entry.kind) {
-            if fields.iter().any(|(f, _)| *f == field) {
-                continue;
-            }
-            let (es, ee) = entry.body();
-            if let Some(value) = decode_qt_entry(&data[es..ee]) {
-                fields.push((field, value));
+    for udta in children.iter().filter(|b| &b.kind == b"udta") {
+        let (us, ue) = udta.body();
+        let Ok(entries) = parse_boxes(data, us, ue) else {
+            continue;
+        };
+        for entry in &entries {
+            if let Some(field) = field_for_atom(&entry.kind) {
+                if fields.iter().any(|(f, _)| *f == field) {
+                    continue;
+                }
+                let (es, ee) = entry.body();
+                if let Some(value) = decode_qt_entry(&data[es..ee]) {
+                    fields.push((field, value));
+                }
             }
         }
     }
     fields
 }
 
-fn collect_fields(data: &[u8]) -> PropertiesResult<Vec<(TagField, String)>> {
-    let top = parse_boxes(data, 0, data.len())?;
+fn collect_fields(data: &[u8], lenient_top: bool) -> PropertiesResult<Vec<(TagField, String)>> {
+    let top = if lenient_top {
+        parse_boxes_lenient(data, 0, data.len())
+    } else {
+        parse_boxes(data, 0, data.len())?
+    };
     let Some(moov) = find_box(&top, b"moov") else {
         return Ok(Vec::new());
     };
     let mut fields = Vec::new();
-    if let Some((meta, _)) = primary_meta(data, moov)? {
-        let children = meta_children(data, &meta)?;
-        if let Some(ilst) = find_box(&children, b"ilst") {
-            fields = ilst_fields(data, ilst)?;
+    match metadata_locations(data, moov)?.primary {
+        Some(Primary::Meta(meta, _)) => {
+            let children = meta_children(data, &meta)?;
+            if let Some(ilst) = find_box(&children, b"ilst") {
+                fields = ilst_fields(data, ilst)?;
+            }
         }
+        Some(Primary::BareIlst(ilst)) => {
+            fields = ilst_fields(data, &ilst)?;
+        }
+        None => {}
     }
     for (field, value) in qt_udta_fields(data, moov) {
         if !fields.iter().any(|(f, _)| *f == field) {
@@ -448,19 +612,21 @@ fn collect_fields(data: &[u8]) -> PropertiesResult<Vec<(TagField, String)>> {
 pub(crate) fn read_mp4_tags(data: &[u8]) -> PropertiesResult<TagSet> {
     Ok(TagSet {
         format: TagFormat::Mp4,
-        fields: collect_fields(data)?,
+        fields: collect_fields(data, false)?,
     })
 }
 
-/// Lenient fields for the preview pane: never an error, and
-/// only when the `moov` sits inside the bounded head the
-/// preview already holds (a moov-at-end file simply shows no
-/// tags there; Properties reads the whole file).
+/// Lenient fields for the preview pane: never an error. The
+/// top-level walk stops at the first box the bounded head
+/// truncates (typically a multi-MiB `mdat`), so a complete
+/// faststart `moov` seen before it still yields its tags; a
+/// moov-at-end file shows none here, while Properties reads
+/// the whole file.
 pub(crate) fn mp4_tag_fields(data: &[u8]) -> Vec<(TagField, String)> {
     if !is_mp4(data) {
         return Vec::new();
     }
-    collect_fields(data).unwrap_or_default()
+    collect_fields(data, true).unwrap_or_default()
 }
 
 fn build_box(kind: &[u8; 4], body: &[u8]) -> PropertiesResult<Vec<u8>> {
@@ -530,10 +696,41 @@ enum Transform<'a> {
     Strip(StripOptions),
 }
 
+/// Container boxes whose bodies are plain box sequences and
+/// which the offset scan, strip sanitizer, and chunk-offset
+/// patcher all walk. `meta` bodies carry a 4-byte full-box
+/// header before their children.
+const CONTAINERS: &[[u8; 4]] = &[
+    *b"moov", *b"trak", *b"mdia", *b"minf", *b"stbl", *b"edts", *b"dinf", *b"udta", *b"meta",
+    *b"ilst", *b"mvex",
+];
+
+/// Deepest box nesting the rewrite walks model. Deeper
+/// nesting refuses rewrites by name instead of silently
+/// skipping offset-bearing or metadata boxes inside it.
+const MAX_BOX_DEPTH: usize = 16;
+/// Total boxes one scan/sanitize walk visits before refusing:
+/// bounds hostile-input work independent of file size.
+const MAX_BOXES_VISITED: usize = 262_144;
+
+fn container_child_range(data_len: usize, b: &BoxRef) -> PropertiesResult<(usize, usize)> {
+    let (bs, be) = b.body();
+    debug_assert!(be <= data_len);
+    if &b.kind == b"meta" {
+        if be - bs < 4 {
+            return Err(invalid("meta box shorter than its full-box header"));
+        }
+        Ok((bs + 4, be))
+    } else {
+        Ok((bs, be))
+    }
+}
+
 /// Rebuild `data` with the transform applied. Only the `moov`
-/// box changes (plus a same-size `free` replacement for a
-/// top-level XMP `uuid` on strip); chunk offsets past the old
-/// `moov` shift by the `moov` size delta.
+/// box changes size; strip additionally sanitizes in place
+/// same-size (XMP `uuid` -> zeroed `free`, `free`/`skip`
+/// payloads zeroed) before the rebuild. Chunk offsets past
+/// the old `moov` shift by the `moov` size delta.
 fn rebuild(
     data: &[u8],
     transform: &Transform,
@@ -551,79 +748,119 @@ fn rebuild(
         if find_box(&top, kind).is_some() {
             return Err(unsupported(format!(
                 "fragmented MP4 ({} box) carries absolute offsets a tag rewrite cannot keep honest",
-                String::from_utf8_lossy(kind)
+                kind_label(kind)
             )));
         }
     }
+    let strip_all = matches!(transform, Transform::Strip(o) if o.all_tags);
+    let strip_comments = matches!(transform, Transform::Strip(o) if o.comments && !o.all_tags);
+    let strip_exif = matches!(transform, Transform::Strip(o) if o.exif && !o.all_tags);
+    let strip_xmp = matches!(transform, Transform::Strip(o) if o.all_tags || o.exif);
 
-    // Which fields lose their atoms, and which new atoms land.
-    let (drop_fields, new_atoms): (Vec<TagField>, Vec<Vec<u8>>) = match transform {
-        Transform::Edits(edits) => {
-            let mut atoms = Vec::new();
-            for edit in *edits {
-                if let Some(value) = &edit.value {
-                    atoms.push(build_atom(edit.field, value)?);
+    // Strip sanitizes a same-size working copy first, so
+    // every byte the rebuild copies out of it (top-level,
+    // moov, udta, meta, trak subtrees) is already clean.
+    // Offsets and BoxRefs are unchanged by the sanitizer.
+    let (working, xmp_removed, padding_zeroed) = if matches!(transform, Transform::Strip(_)) {
+        sanitize_strip(data, strip_xmp)?
+    } else {
+        (data.to_vec(), 0, 0)
+    };
+    let data: &[u8] = &working;
+
+    // Which fields lose their atoms, which extra atoms go
+    // with them, and which new atoms land.
+    let (drop_fields, extra_drop, new_atoms): (Vec<TagField>, Vec<[u8; 4]>, Vec<Vec<u8>>) =
+        match transform {
+            Transform::Edits(edits) => {
+                let mut atoms = Vec::new();
+                let mut extra = Vec::new();
+                for edit in *edits {
+                    if let Some(value) = &edit.value {
+                        atoms.push(build_atom(edit.field, value)?);
+                    } else if edit.field == TagField::Artist {
+                        // Removing Artist must also drop the
+                        // album-artist fallback, or it
+                        // resurrects as Artist on the next read.
+                        // Setting Artist preserves `aART`.
+                        extra.push(*b"aART");
+                    }
+                }
+                (edits.iter().map(|e| e.field).collect(), extra, atoms)
+            }
+            Transform::Strip(options) => {
+                if options.all_tags {
+                    (
+                        vec![
+                            TagField::Title,
+                            TagField::Artist,
+                            TagField::Album,
+                            TagField::Year,
+                            TagField::Track,
+                            TagField::Genre,
+                            TagField::Composer,
+                            TagField::Comment,
+                        ],
+                        vec![*b"aART"],
+                        Vec::new(),
+                    )
+                } else if options.comments {
+                    (vec![TagField::Comment], Vec::new(), Vec::new())
+                } else if options.exif {
+                    // EXIF surface here is the XMP uuid
+                    // (sanitizer) plus the ©xyz GPS/location
+                    // entry, in ilst or QuickTime form.
+                    (Vec::new(), vec![[0xA9, b'x', b'y', b'z']], Vec::new())
+                } else {
+                    (Vec::new(), Vec::new(), Vec::new())
                 }
             }
-            (edits.iter().map(|e| e.field).collect(), atoms)
-        }
-        Transform::Strip(options) => {
-            if options.all_tags {
-                (
-                    vec![
-                        TagField::Title,
-                        TagField::Artist,
-                        TagField::Album,
-                        TagField::Year,
-                        TagField::Track,
-                        TagField::Genre,
-                        TagField::Composer,
-                        TagField::Comment,
-                    ],
-                    Vec::new(),
-                )
-            } else if options.comments {
-                (vec![TagField::Comment], Vec::new())
-            } else {
-                // EXIF-only: handled by the XMP uuid replacement
-                // below; ilst atoms are not EXIF.
-                (Vec::new(), Vec::new())
-            }
-        }
-    };
-    let strip_all = matches!(transform, Transform::Strip(o) if o.all_tags);
-    let strip_xmp = matches!(transform, Transform::Strip(o) if o.all_tags || o.exif);
+        };
 
     let drop_atom = |kind: &[u8; 4]| -> bool {
         if strip_all {
             return true; // whole ilst goes
         }
-        drop_fields
-            .iter()
-            .any(|f| &atom_for(*f) == kind || alias_atoms_for(*f).contains(kind))
+        extra_drop.contains(kind)
+            || drop_fields
+                .iter()
+                .any(|f| &atom_for(*f) == kind || alias_atoms_for(*f).contains(kind))
+    };
+    // QuickTime-form entries that must go with the transform,
+    // judged on box existence, never decodability.
+    let drop_qt_entry = |kind: &[u8; 4]| -> bool {
+        extra_drop.contains(kind) || is_qt_entry_for(kind, &drop_fields)
     };
 
-    // Rebuild the ilst body from the existing primary meta.
-    let primary = primary_meta(data, moov)?;
+    // Rebuild the ilst body from the sole metadata location;
+    // more than one candidate refuses by name.
+    let locations = metadata_locations(data, moov)?;
+    if locations.count > 1 {
+        return Err(unsupported(format!(
+            "{} candidate metadata locations (meta/ilst copies); refusing to guess which copy other players read",
+            locations.count
+        )));
+    }
+    let primary = locations.primary;
     let mut ilst_body: Vec<u8> = Vec::new();
     let mut had_ilst = false;
     let mut dropped_atoms = 0usize;
-    if let Some((meta, _)) = &primary {
-        let children = meta_children(data, meta)?;
-        if find_box(&children, b"iloc").is_some() {
-            return Err(unsupported(
-                "meta carries iloc item locations; refusing to shift them",
-            ));
+    let existing_ilst = match &primary {
+        Some(Primary::Meta(meta, _)) => {
+            let children = meta_children(data, meta)?;
+            find_box(&children, b"ilst").copied()
         }
-        if let Some(ilst) = find_box(&children, b"ilst") {
-            had_ilst = true;
-            let (is, ie) = ilst.body();
-            for atom in parse_boxes(data, is, ie)? {
-                if drop_atom(&atom.kind) {
-                    dropped_atoms += 1;
-                } else {
-                    ilst_body.extend_from_slice(&data[atom.start..atom.end()]);
-                }
+        Some(Primary::BareIlst(ilst)) => Some(*ilst),
+        None => None,
+    };
+    if let Some(ilst) = existing_ilst {
+        had_ilst = true;
+        let (is, ie) = ilst.body();
+        for atom in parse_boxes(data, is, ie)? {
+            if drop_atom(&atom.kind) {
+                dropped_atoms += 1;
+            } else {
+                ilst_body.extend_from_slice(&data[atom.start..atom.end()]);
             }
         }
     }
@@ -631,37 +868,73 @@ fn rebuild(
         ilst_body.extend_from_slice(atom);
     }
 
-    // Nothing to change: byte-identical return, so strip on a
-    // tagless file is an honest no-op (and never creates
-    // metadata just to remove it).
-    let qt_present = {
-        let fields = qt_udta_fields(data, moov);
-        fields.iter().any(|(f, _)| drop_fields.contains(f))
-    };
-    let xmp_uuid = top
-        .iter()
-        .find(|b| &b.kind == b"uuid" && is_xmp_uuid(data, b));
+    // Work detection, all by box existence: dropped atoms,
+    // QuickTime entries for dropped fields (even undecodable
+    // or oversized ones), unknown user-data entries on
+    // all-tags strip, an ilst box to remove, and whatever
+    // the sanitizer already changed.
+    let (ms, me) = moov.body();
+    let moov_children = parse_boxes(data, ms, me)?;
+    let mut qt_work = false;
+    for child in &moov_children {
+        if &child.kind == b"udta" {
+            let (us, ue) = child.body();
+            for entry in parse_boxes(data, us, ue)? {
+                let is_primary = match &primary {
+                    Some(Primary::Meta(meta, true)) => entry.start == meta.start,
+                    Some(Primary::BareIlst(ilst)) => entry.start == ilst.start,
+                    _ => false,
+                };
+                if is_primary {
+                    continue;
+                }
+                if drop_qt_entry(&entry.kind)
+                    || (strip_all && &entry.kind != b"meta" && &entry.kind != b"hinf")
+                {
+                    qt_work = true;
+                }
+            }
+        } else if drop_qt_entry(&child.kind) || (strip_all && child.kind[0] == 0xA9) {
+            qt_work = true;
+        }
+    }
     if new_atoms.is_empty()
         && dropped_atoms == 0
-        && !qt_present
-        && !(strip_xmp && xmp_uuid.is_some())
+        && !qt_work
+        && xmp_removed == 0
+        && padding_zeroed == 0
+        && !(strip_all && had_ilst)
     {
-        return Ok(data.to_vec());
+        // Nothing to change: byte-identical return, so strip
+        // on a tagless file is an honest no-op (and never
+        // creates metadata just to remove it).
+        return Ok(working);
+    }
+    if xmp_removed > 0 {
+        removed.push(format!("MP4 XMP uuid box ({xmp_removed})"));
+    }
+    if padding_zeroed > 0 {
+        removed.push(format!(
+            "MP4 free/skip padding payload ({padding_zeroed} bytes zeroed)"
+        ));
     }
     if strip_all && had_ilst && dropped_atoms > 0 {
         removed.push(format!("MP4 ilst metadata ({dropped_atoms} atoms)"));
-    } else if matches!(transform, Transform::Strip(o) if o.comments) && dropped_atoms > 0 {
+    } else if strip_comments && dropped_atoms > 0 {
         removed.push("MP4 comment atom".to_string());
+    } else if strip_exif && dropped_atoms > 0 {
+        removed.push("MP4 location (\u{00A9}xyz) atom".to_string());
     }
 
-    // Rebuild moov children: patch the primary meta in place,
-    // drop QuickTime entries for dropped fields, create
-    // udta/meta/ilst when absent and there is something to add.
-    let (ms, me) = moov.body();
-    let moov_children = parse_boxes(data, ms, me)?;
+    // Rebuild moov children: patch the primary location in
+    // place, drop QuickTime entries for dropped fields (and,
+    // on all-tags strip, every non-structural user-data
+    // entry), create udta/meta/ilst when absent and there is
+    // something to add.
     let mut new_moov_body: Vec<u8> = Vec::new();
-    let mut meta_done = false;
+    let mut location_done = false;
     let mut udta_seen = false;
+    let mut dropped_user_entries = 0usize;
     for child in &moov_children {
         match &child.kind {
             b"udta" => {
@@ -669,40 +942,65 @@ fn rebuild(
                 let (us, ue) = child.body();
                 let mut udta_body: Vec<u8> = Vec::new();
                 for entry in parse_boxes(data, us, ue)? {
-                    if &entry.kind == b"meta" && primary.map(|(_, under)| under) == Some(true) {
-                        udta_body
-                            .extend_from_slice(&rebuild_meta(data, &entry, &ilst_body, strip_all)?);
-                        meta_done = true;
-                    } else if is_qt_entry_for(&entry.kind, &drop_fields) {
-                        if matches!(transform, Transform::Strip(_)) {
-                            removed.push(format!(
-                                "QuickTime {} user-data entry",
-                                String::from_utf8_lossy(&entry.kind)
-                            ));
+                    match &primary {
+                        Some(Primary::Meta(meta, true)) if entry.start == meta.start => {
+                            udta_body.extend_from_slice(&rebuild_meta(
+                                data, &entry, &ilst_body, strip_all,
+                            )?);
+                            location_done = true;
                         }
-                        // dropped
-                    } else {
-                        udta_body.extend_from_slice(&data[entry.start..entry.end()]);
+                        Some(Primary::BareIlst(ilst)) if entry.start == ilst.start => {
+                            if !strip_all {
+                                udta_body.extend_from_slice(&build_box(b"ilst", &ilst_body)?);
+                            }
+                            location_done = true;
+                        }
+                        _ if strip_all && &entry.kind != b"meta" && &entry.kind != b"hinf" => {
+                            dropped_user_entries += 1;
+                        }
+                        _ if drop_qt_entry(&entry.kind) => {
+                            if matches!(transform, Transform::Strip(_)) && !strip_all {
+                                removed.push(format!(
+                                    "QuickTime {} user-data entry",
+                                    kind_label(&entry.kind)
+                                ));
+                            }
+                        }
+                        _ => udta_body.extend_from_slice(&data[entry.start..entry.end()]),
                     }
                 }
-                if !meta_done && primary.is_none() && !new_atoms.is_empty() {
+                if !location_done && primary.is_none() && !new_atoms.is_empty() {
                     udta_body.extend_from_slice(&build_meta(&ilst_body)?);
-                    meta_done = true;
+                    location_done = true;
                 }
                 new_moov_body.extend_from_slice(&build_box(b"udta", &udta_body)?);
             }
-            b"meta" if primary.map(|(_, under)| under) == Some(false) => {
+            b"meta" if matches!(&primary, Some(Primary::Meta(meta, false)) if child.start == meta.start) =>
+            {
                 new_moov_body.extend_from_slice(&rebuild_meta(data, child, &ilst_body, strip_all)?);
-                meta_done = true;
+                location_done = true;
+            }
+            _ if drop_qt_entry(&child.kind) || (strip_all && child.kind[0] == 0xA9) => {
+                if strip_all {
+                    dropped_user_entries += 1;
+                } else if matches!(transform, Transform::Strip(_)) {
+                    removed.push(format!(
+                        "QuickTime {} user-data entry",
+                        kind_label(&child.kind)
+                    ));
+                }
             }
             _ => new_moov_body.extend_from_slice(&data[child.start..child.end()]),
         }
     }
-    if !meta_done {
+    if dropped_user_entries > 0 {
+        removed.push(format!("MP4 user-data entries ({dropped_user_entries})"));
+    }
+    if !location_done {
         if new_atoms.is_empty() {
-            // Strip with only a QuickTime entry or XMP uuid to
-            // remove: no metadata structure to create.
-        } else if !udta_seen {
+            // Strip with only a QuickTime entry, XMP uuid, or
+            // padding to remove: no metadata structure to create.
+        } else if !udta_seen && primary.is_none() {
             let udta = build_box(b"udta", &build_meta(&ilst_body)?)?;
             new_moov_body.extend_from_slice(&udta);
         } else {
@@ -719,13 +1017,6 @@ fn rebuild(
     for b in &top {
         if b.start == moov.start {
             out.extend_from_slice(&new_moov);
-        } else if strip_xmp && &b.kind == b"uuid" && is_xmp_uuid(data, b) {
-            // Same-size free box: the XMP payload is gone and
-            // no offset in the file moves.
-            let mut free = build_box(b"free", &vec![0u8; b.size - 8])?;
-            free.truncate(b.size);
-            out.extend_from_slice(&free);
-            removed.push("MP4 XMP uuid box".to_string());
         } else {
             out.extend_from_slice(&data[b.start..b.end()]);
         }
@@ -733,9 +1024,84 @@ fn rebuild(
     Ok(out)
 }
 
+/// Same-size strip sanitization on a working copy: XMP
+/// `uuid` boxes (when `strip_xmp`) become zeroed `free`
+/// boxes wherever they sit in the walked containers — top
+/// level, `moov`, `udta`, `meta`, `trak` subtrees,
+/// largesize header included — and every `free`/`skip`
+/// payload is zeroed so padding cannot retain a previous
+/// editor's copy of the old metadata. Returns the copy, the
+/// XMP box count, and the number of padding bytes zeroed.
+fn sanitize_strip(data: &[u8], strip_xmp: bool) -> PropertiesResult<(Vec<u8>, usize, usize)> {
+    fn walk(
+        buf: &mut [u8],
+        start: usize,
+        end: usize,
+        depth: usize,
+        strip_xmp: bool,
+        visited: &mut usize,
+        xmp_removed: &mut usize,
+        padding_zeroed: &mut usize,
+    ) -> PropertiesResult<()> {
+        for b in parse_boxes(buf, start, end)? {
+            *visited += 1;
+            if *visited > MAX_BOXES_VISITED {
+                return Err(unsupported("too many boxes to strip honestly"));
+            }
+            let (bs, be) = b.body();
+            if &b.kind == b"free" || &b.kind == b"skip" {
+                for byte in &mut buf[bs..be] {
+                    if *byte != 0 {
+                        *padding_zeroed += 1;
+                        *byte = 0;
+                    }
+                }
+            } else if strip_xmp && &b.kind == b"uuid" && is_xmp_uuid(buf, &b) {
+                buf[b.start + 4..b.start + 8].copy_from_slice(b"free");
+                for byte in &mut buf[bs..be] {
+                    *byte = 0;
+                }
+                *xmp_removed += 1;
+            } else if CONTAINERS.contains(&b.kind) {
+                if depth + 1 > MAX_BOX_DEPTH {
+                    return Err(unsupported(
+                        "box nesting too deep to strip honestly; refusing",
+                    ));
+                }
+                let (cs, ce) = container_child_range(buf.len(), &b)?;
+                walk(
+                    buf,
+                    cs,
+                    ce,
+                    depth + 1,
+                    strip_xmp,
+                    visited,
+                    xmp_removed,
+                    padding_zeroed,
+                )?;
+            }
+        }
+        Ok(())
+    }
+    let mut buf = data.to_vec();
+    let (mut visited, mut xmp_removed, mut padding_zeroed) = (0usize, 0usize, 0usize);
+    let len = buf.len();
+    walk(
+        &mut buf,
+        0,
+        len,
+        0,
+        strip_xmp,
+        &mut visited,
+        &mut xmp_removed,
+        &mut padding_zeroed,
+    )?;
+    Ok((buf, xmp_removed, padding_zeroed))
+}
+
 /// Rebuild an existing `meta`, replacing (or, on all-tags
-/// strip, removing) its `ilst` and preserving every other
-/// child byte-exact.
+/// strip, removing, together with its `keys` index) its
+/// `ilst` and preserving every other child byte-exact.
 fn rebuild_meta(
     data: &[u8],
     meta: &BoxRef,
@@ -752,6 +1118,8 @@ fn rebuild_meta(
             if !strip_all {
                 body.extend_from_slice(&build_box(b"ilst", ilst_body)?);
             }
+        } else if strip_all && &child.kind == b"keys" {
+            // Custom-metadata key index for the removed ilst.
         } else {
             body.extend_from_slice(&data[child.start..child.end()]);
         }
@@ -764,22 +1132,26 @@ fn rebuild_meta(
 
 fn is_qt_entry_for(kind: &[u8; 4], fields: &[TagField]) -> bool {
     fields.iter().any(|f| &atom_for(*f) == kind)
-        || (fields.contains(&TagField::Comment) && kind == b"desc")
+        || (fields.contains(&TagField::Comment) && (kind == b"desc" || kind == b"ldes"))
 }
 
-/// The XMP packet uuid (BE7ACFCB-97A9-42E8-9C71-999491E3AFAC).
+/// The XMP packet uuid (BE7ACFCB-97A9-42E8-9C71-999491E3AFAC),
+/// after whichever header form the box uses.
 fn is_xmp_uuid(data: &[u8], b: &BoxRef) -> bool {
     const XMP_UUID: [u8; 16] = [
         0xBE, 0x7A, 0xCF, 0xCB, 0x97, 0xA9, 0x42, 0xE8, 0x9C, 0x71, 0x99, 0x94, 0x91, 0xE3, 0xAF,
         0xAC,
     ];
-    b.size >= 8 + 16 && data[b.start + 8..b.start + 24] == XMP_UUID
+    let (bs, be) = b.body();
+    be - bs >= 16 && data[bs..bs + 16] == XMP_UUID
 }
 
 /// Shift `stco`/`co64` entries in the rebuilt `moov` that
 /// pointed past the old `moov` end by `delta`. Entries before
-/// the old `moov` are untouched; entries inside it are
-/// corrupt and refuse the rewrite.
+/// the old `moov` are untouched; entries inside it were
+/// already refused by `scan_offset_boxes`. The walk mirrors
+/// the scan's reachable container shape exactly, and nesting
+/// past the depth cap refuses instead of silently skipping.
 fn patch_chunk_offsets(
     new_moov: &mut [u8],
     old_moov_end: usize,
@@ -793,11 +1165,7 @@ fn patch_chunk_offsets(
         old_moov_end: usize,
         delta: i64,
     ) -> PropertiesResult<()> {
-        if depth > 8 {
-            return Ok(());
-        }
-        let boxes = parse_boxes(buf, start, end)?;
-        for b in boxes {
+        for b in parse_boxes(buf, start, end)? {
             let (bs, be) = b.body();
             match &b.kind {
                 b"stco" | b"co64" => {
@@ -830,95 +1198,174 @@ fn patch_chunk_offsets(
                         }
                     }
                 }
-                b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" | b"edts" | b"dinf" => {
-                    walk(buf, bs, be, depth + 1, old_moov_end, delta)?;
+                kind if CONTAINERS.contains(kind) && kind != b"ilst" => {
+                    if depth + 1 > MAX_BOX_DEPTH {
+                        return Err(unsupported(
+                            "box nesting too deep to shift chunk offsets honestly; refusing",
+                        ));
+                    }
+                    let (cs, ce) = container_child_range(buf.len(), &b)?;
+                    walk(buf, cs, ce, depth + 1, old_moov_end, delta)?;
                 }
                 _ => {}
             }
         }
         Ok(())
     }
-    // Entries are absolute file offsets; the threshold is the
-    // old moov end. Entries inside the old moov were already
-    // refused by `check_entries_not_inside_moov`.
-    walk(new_moov, 8, new_moov.len(), 0, old_moov_end, delta)
+    walk(new_moov, 8, new_moov.len(), 1, old_moov_end, delta)
 }
 
 fn shift_entry(entry: u64, old_moov_end: usize, delta: i64) -> PropertiesResult<u64> {
     if entry >= old_moov_end as u64 {
         let shifted = entry as i128 + delta as i128;
-        if shifted < 0 {
-            return Err(invalid("chunk offset would move before the file start"));
-        }
-        Ok(shifted as u64)
+        u64::try_from(shifted)
+            .map_err(|_| unsupported("chunk offset would overflow 64 bits after the tag rewrite"))
     } else {
         // Before the old moov end: either genuinely before the
         // moov (mdat-first files; untouched) or inside it
-        // (corrupt). The caller distinguishes via
-        // `check_entries_not_inside_moov` on the old bytes
-        // before rebuilding, so here it is simply untouched.
+        // (corrupt, refused by the scan before rebuilding).
         Ok(entry)
     }
 }
 
-/// Refuse when any chunk offset points inside the old `moov`
-/// span: media data never lives there, so the file is corrupt
-/// or carries an offset scheme this rewrite cannot model.
-fn check_entries_not_inside_moov(data: &[u8], moov: &BoxRef) -> PropertiesResult<()> {
+/// Refuse rewrites whose absolute offsets this module cannot
+/// keep honest, wherever they hide:
+///
+/// - any `iloc` item-location box, in any `meta` or
+///   elsewhere (its extent offsets are absolute);
+/// - any `stco`/`co64` outside the reachable
+///   `moov/.../stbl` shape the patcher walks — under an
+///   unlisted container, at top level, or past the depth
+///   cap — found by probing unknown box bodies that parse
+///   as exact box sequences, so a crafted nesting cannot
+///   smuggle an unshifted offset table past the rewrite;
+/// - chunk offsets pointing inside the old `moov` span
+///   (media data never lives there).
+fn scan_offset_boxes(data: &[u8]) -> PropertiesResult<()> {
+    /// Known leaf boxes whose bodies are never box sequences;
+    /// probing them could only false-positive. Everything
+    /// else unknown is probed.
+    const OPAQUE: &[[u8; 4]] = &[
+        *b"mdat", *b"free", *b"skip", *b"data", *b"uuid", *b"mvhd", *b"tkhd", *b"mdhd", *b"vmhd",
+        *b"smhd", *b"nmhd", *b"hdlr", *b"elst", *b"stsd", *b"stts", *b"stss", *b"stsc", *b"stsz",
+        *b"stz2", *b"ctts", *b"sdtp", *b"esds", *b"avcC", *b"hvcC", *b"hevC", *b"vpcC", *b"av1C",
+        *b"colr", *b"pasp", *b"btrt",
+    ];
+    struct Ctx<'a> {
+        data: &'a [u8],
+        moov: Option<BoxRef>,
+        visited: usize,
+    }
     fn walk(
-        data: &[u8],
-        start: usize,
-        end: usize,
+        ctx: &mut Ctx,
+        boxes: Vec<BoxRef>,
         depth: usize,
-        moov: &BoxRef,
+        parent: Option<[u8; 4]>,
+        in_moov: bool,
+        reachable: bool,
     ) -> PropertiesResult<()> {
-        if depth > 8 {
-            return Ok(());
-        }
-        for b in parse_boxes(data, start, end)? {
+        for b in boxes {
+            ctx.visited += 1;
+            if ctx.visited > MAX_BOXES_VISITED {
+                return Err(unsupported("too many boxes to rewrite honestly"));
+            }
             let (bs, be) = b.body();
             match &b.kind {
+                b"iloc" => {
+                    return Err(unsupported(
+                        "iloc item locations carry absolute offsets; refusing to shift them",
+                    ));
+                }
                 b"stco" | b"co64" => {
+                    if !(in_moov && reachable && parent.as_ref() == Some(b"stbl")) {
+                        return Err(unsupported(format!(
+                            "{} chunk-offset box outside the expected moov/stbl shape; refusing to rewrite",
+                            kind_label(&b.kind)
+                        )));
+                    }
                     if be - bs < 8 {
                         return Err(invalid("truncated chunk-offset box"));
                     }
                     let count =
-                        u32::from_be_bytes(data[bs + 4..bs + 8].try_into().unwrap()) as usize;
+                        u32::from_be_bytes(ctx.data[bs + 4..bs + 8].try_into().unwrap()) as usize;
                     let width = if &b.kind == b"stco" { 4 } else { 8 };
                     if count > (be - bs - 8) / width {
                         return Err(invalid("chunk-offset count overruns its box"));
                     }
-                    for i in 0..count {
-                        let at = bs + 8 + i * width;
-                        let entry: u64 = if width == 4 {
-                            u32::from_be_bytes(data[at..at + 4].try_into().unwrap()) as u64
-                        } else {
-                            u64::from_be_bytes(data[at..at + 8].try_into().unwrap())
-                        };
-                        if entry >= moov.start as u64 && entry < moov.end() as u64 {
-                            return Err(unsupported(
-                                "chunk offset points inside moov; refusing to rewrite",
-                            ));
+                    if let Some(moov) = ctx.moov {
+                        for i in 0..count {
+                            let at = bs + 8 + i * width;
+                            let entry: u64 = if width == 4 {
+                                u32::from_be_bytes(ctx.data[at..at + 4].try_into().unwrap()) as u64
+                            } else {
+                                u64::from_be_bytes(ctx.data[at..at + 8].try_into().unwrap())
+                            };
+                            if entry >= moov.start as u64 && entry < moov.end() as u64 {
+                                return Err(unsupported(
+                                    "chunk offset points inside moov; refusing to rewrite",
+                                ));
+                            }
                         }
                     }
                 }
-                b"trak" | b"mdia" | b"minf" | b"stbl" | b"edts" | b"dinf" => {
-                    walk(data, bs, be, depth + 1, moov)?;
+                kind if CONTAINERS.contains(kind) => {
+                    if depth + 1 > MAX_BOX_DEPTH {
+                        return Err(unsupported(
+                            "box nesting too deep to rewrite honestly; refusing",
+                        ));
+                    }
+                    let (cs, ce) = container_child_range(ctx.data.len(), &b)?;
+                    let child_in_moov = in_moov || kind == b"moov";
+                    let child_reachable = if kind == b"moov" {
+                        true
+                    } else if in_moov {
+                        reachable
+                    } else {
+                        false
+                    };
+                    let children = parse_boxes(ctx.data, cs, ce)?;
+                    walk(
+                        ctx,
+                        children,
+                        depth + 1,
+                        Some(b.kind),
+                        child_in_moov,
+                        child_reachable,
+                    )?;
+                }
+                kind if !OPAQUE.contains(kind) => {
+                    // Unknown box: if its body is an exact box
+                    // sequence, look inside for smuggled
+                    // offset tables. Anything found there is
+                    // outside the patcher's shape by
+                    // construction (reachable = false).
+                    if let Ok(children) = parse_boxes(ctx.data, bs, be) {
+                        if !children.is_empty() {
+                            if depth + 1 > MAX_BOX_DEPTH {
+                                return Err(unsupported(
+                                    "box nesting too deep to rewrite honestly; refusing",
+                                ));
+                            }
+                            walk(ctx, children, depth + 1, Some(b.kind), in_moov, false)?;
+                        }
+                    }
                 }
                 _ => {}
             }
         }
         Ok(())
     }
-    let (ms, me) = moov.body();
-    walk(data, ms, me, 0, moov)
+    let top = parse_boxes(data, 0, data.len())?;
+    let mut ctx = Ctx {
+        data,
+        moov: find_box(&top, b"moov").copied(),
+        visited: 0,
+    };
+    walk(&mut ctx, top, 0, None, false, false)
 }
 
 pub(crate) fn edit_mp4(data: &[u8], edits: &[TagEdit]) -> PropertiesResult<Vec<u8>> {
-    let top = parse_boxes(data, 0, data.len())?;
-    if let Some(moov) = find_box(&top, b"moov") {
-        check_entries_not_inside_moov(data, moov)?;
-    }
+    scan_offset_boxes(data)?;
     let mut removed = Vec::new();
     rebuild(data, &Transform::Edits(edits), &mut removed)
 }
@@ -928,10 +1375,7 @@ pub(crate) fn strip_mp4(
     options: StripOptions,
     removed: &mut Vec<String>,
 ) -> PropertiesResult<Vec<u8>> {
-    let top = parse_boxes(data, 0, data.len())?;
-    if let Some(moov) = find_box(&top, b"moov") {
-        check_entries_not_inside_moov(data, moov)?;
-    }
+    scan_offset_boxes(data)?;
     rebuild(data, &Transform::Strip(options), removed)
 }
 
@@ -1321,5 +1765,421 @@ mod tests {
             let _ = read_mp4_tags(&mutated);
             let _ = edit_mp4(&mutated, &[TagEdit::set(TagField::Artist, "Y")]);
         }
+    }
+    const XMP_UUID_BYTES: [u8; 16] = [
+        0xBE, 0x7A, 0xCF, 0xCB, 0x97, 0xA9, 0x42, 0xE8, 0x9C, 0x71, 0x99, 0x94, 0x91, 0xE3, 0xAF,
+        0xAC,
+    ];
+
+    fn xmp_uuid_box(payload: &[u8], largesize: bool) -> Vec<u8> {
+        let mut body = XMP_UUID_BYTES.to_vec();
+        body.extend_from_slice(payload);
+        if largesize {
+            let mut out = Vec::new();
+            out.extend_from_slice(&1u32.to_be_bytes());
+            out.extend_from_slice(b"uuid");
+            out.extend_from_slice(&((16 + body.len()) as u64).to_be_bytes());
+            out.extend_from_slice(&body);
+            out
+        } else {
+            bx(b"uuid", &body)
+        }
+    }
+
+    fn file_with_moov(moov_children: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = ftyp(b"isom");
+        out.extend_from_slice(&bx(b"moov", &moov_children.concat()));
+        out.extend_from_slice(&bx(b"mdat", b"DATA"));
+        out
+    }
+
+    #[test]
+    fn preview_tags_survive_truncated_mdat_head() {
+        // Faststart moov complete in the head, mdat declaring
+        // far more than the head holds (any real file >4 MiB).
+        let mut data = faststart_fixture(&[text_atom(&[0xA9, b'n', b'a', b'm'], "Head Title")]);
+        let mdat = data.windows(4).position(|w| w == b"mdat").unwrap() - 4;
+        data[mdat..mdat + 4].copy_from_slice(&100_000_000u32.to_be_bytes());
+        let fields = mp4_tag_fields(&data);
+        assert!(
+            fields
+                .iter()
+                .any(|(f, v)| *f == TagField::Title && v == "Head Title"),
+            "preview must read the complete moov before the truncated mdat: {fields:?}"
+        );
+        // The strict Properties read still refuses the overrun.
+        assert!(read_mp4_tags(&data).is_err());
+    }
+
+    #[test]
+    fn secondary_metadata_locations_refuse_or_strip() {
+        let title = text_atom(&[0xA9, b'n', b'a', b'm'], "Second Copy");
+        // (a) First udta has no meta; the second holds the
+        // only meta/ilst. Read finds it and strip removes it.
+        let data = file_with_moov(&[
+            bx(b"udta", &bx(b"hinf", &[0u8; 4])),
+            bx(b"udta", &meta_with_ilst(std::slice::from_ref(&title))),
+        ]);
+        assert_eq!(
+            read_mp4_tags(&data).unwrap().get(TagField::Title),
+            Some("Second Copy")
+        );
+        let mut removed = Vec::new();
+        let out = strip_mp4(
+            &data,
+            StripOptions {
+                exif: false,
+                comments: false,
+                all_tags: true,
+            },
+            &mut removed,
+        )
+        .unwrap();
+        assert!(read_mp4_tags(&out).unwrap().fields.is_empty());
+        assert!(!out.windows(11).any(|w| w == b"Second Copy"));
+
+        // (b) udta/meta/ilst plus a direct moov/meta/ilst:
+        // edit and strip refuse by name, nothing half-done.
+        let data = file_with_moov(&[
+            bx(b"udta", &meta_with_ilst(std::slice::from_ref(&title))),
+            meta_with_ilst(std::slice::from_ref(&title)),
+        ]);
+        assert!(matches!(
+            edit_mp4(&data, &[TagEdit::set(TagField::Title, "New")]),
+            Err(PropertiesError::Unsupported(_))
+        ));
+        let mut removed = Vec::new();
+        assert!(matches!(
+            strip_mp4(
+                &data,
+                StripOptions {
+                    exif: false,
+                    comments: false,
+                    all_tags: true
+                },
+                &mut removed
+            ),
+            Err(PropertiesError::Unsupported(_))
+        ));
+
+        // (c) Two meta boxes under one udta: refuse, never
+        // duplicate the edited atoms into the unread copy.
+        let data = file_with_moov(&[bx(
+            b"udta",
+            &[
+                meta_with_ilst(std::slice::from_ref(&title)),
+                meta_with_ilst(&[]),
+            ]
+            .concat(),
+        )]);
+        assert!(matches!(
+            edit_mp4(&data, &[TagEdit::set(TagField::Title, "New")]),
+            Err(PropertiesError::Unsupported(_))
+        ));
+
+        // (d) Bare udta/ilst as the sole location: read,
+        // edit, and strip all work on it.
+        let data = file_with_moov(&[bx(b"udta", &bx(b"ilst", &title))]);
+        assert_eq!(
+            read_mp4_tags(&data).unwrap().get(TagField::Title),
+            Some("Second Copy")
+        );
+        let edited = edit_mp4(&data, &[TagEdit::set(TagField::Title, "Bare Edit")]).unwrap();
+        assert_eq!(
+            read_mp4_tags(&edited).unwrap().get(TagField::Title),
+            Some("Bare Edit")
+        );
+        let mut removed = Vec::new();
+        let out = strip_mp4(
+            &data,
+            StripOptions {
+                exif: false,
+                comments: false,
+                all_tags: true,
+            },
+            &mut removed,
+        )
+        .unwrap();
+        assert!(read_mp4_tags(&out).unwrap().fields.is_empty());
+        assert!(!out.windows(11).any(|w| w == b"Second Copy"));
+
+        // Bare ilst beside meta/ilst is a second copy: refuse.
+        let data = file_with_moov(&[bx(
+            b"udta",
+            &[meta_with_ilst(&[]), bx(b"ilst", &title)].concat(),
+        )]);
+        assert!(matches!(
+            edit_mp4(&data, &[TagEdit::set(TagField::Title, "New")]),
+            Err(PropertiesError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn artist_remove_drops_album_artist_and_undecodable_qt_strips() {
+        let data = faststart_fixture(&[
+            text_atom(&[0xA9, b'A', b'R', b'T'], "Artist"),
+            text_atom(b"aART", "Album Artist"),
+        ]);
+        // Setting Artist preserves aART.
+        let set = edit_mp4(&data, &[TagEdit::set(TagField::Artist, "New Artist")]).unwrap();
+        assert!(set.windows(12).any(|w| w == b"Album Artist"));
+        // Removing Artist drops aART too: no resurrection.
+        let removed_artist = edit_mp4(&data, &[TagEdit::remove(TagField::Artist)]).unwrap();
+        assert_eq!(
+            read_mp4_tags(&removed_artist)
+                .unwrap()
+                .get(TagField::Artist),
+            None
+        );
+        assert!(!removed_artist.windows(12).any(|w| w == b"Album Artist"));
+
+        // Undecodable QuickTime comment: presence is judged
+        // on the box, so comments strip removes it and says so.
+        let qt_comment = bx(&[0xA9, b'c', b'm', b't'], &[0xFF, 0xFF, 0xFE, 0x41]);
+        let data = file_with_moov(&[bx(b"udta", &qt_comment)]);
+        let mut removed = Vec::new();
+        let out = strip_mp4(
+            &data,
+            StripOptions {
+                exif: false,
+                comments: true,
+                all_tags: false,
+            },
+            &mut removed,
+        )
+        .unwrap();
+        assert!(!removed.is_empty(), "strip must report the removal");
+        assert!(!out.windows(4).any(|w| w == [0xFF, 0xFF, 0xFE, 0x41]));
+
+        // Oversized QuickTime title likewise goes on remove.
+        let big = vec![b'x'; MAX_TEXT_BYTES + 1];
+        let data = file_with_moov(&[bx(b"udta", &bx(&[0xA9, b'n', b'a', b'm'], &big))]);
+        let out = edit_mp4(&data, &[TagEdit::remove(TagField::Title)]).unwrap();
+        assert!(out.len() < data.len() - MAX_TEXT_BYTES);
+    }
+
+    #[test]
+    fn strip_completeness_gps_ldes_xmp_and_padding() {
+        let xyz = [0xA9, b'x', b'y', b'z'];
+        let udta = bx(
+            b"udta",
+            &[
+                meta_with_ilst(&[
+                    text_atom(&[0xA9, b'n', b'a', b'm'], "Keep Title"),
+                    text_atom(&xyz, "+37.7749-122.4194/"),
+                    text_atom(b"ldes", "Long secret description"),
+                    text_atom(&[0xA9, b'c', b'm', b't'], "Secret comment"),
+                ]),
+                bx(&xyz, b"+37.7749-122.4194/"),
+                bx(&[0xA9, b't', b'o', b'o'], b"SecretEncoder"),
+                bx(&[0xA9, b'c', b'p', b'y'], b"SecretCopyright"),
+                bx(b"hinf", &[0u8; 4]),
+                xmp_uuid_box(b"<x:xmpmeta>nested-secret</x:xmpmeta>", true),
+            ]
+            .concat(),
+        );
+        let mut data = ftyp(b"isom");
+        data.extend_from_slice(&bx(
+            b"moov",
+            &[udta, bx(b"free", b"STALE-ILST-COPY-IN-MOOV")].concat(),
+        ));
+        data.extend_from_slice(&bx(b"mdat", b"DATA"));
+        data.extend_from_slice(&bx(b"free", b"STALE-ILST-COPY-TOPLEVEL"));
+        data.extend_from_slice(&xmp_uuid_box(b"<x:xmpmeta>top-secret</x:xmpmeta>", true));
+
+        // Comments strip drops ldes as well as the comment.
+        let mut removed = Vec::new();
+        let out = strip_mp4(
+            &data,
+            StripOptions {
+                exif: false,
+                comments: true,
+                all_tags: false,
+            },
+            &mut removed,
+        )
+        .unwrap();
+        assert!(!out.windows(23).any(|w| w == b"Long secret description"));
+        assert!(!out.windows(14).any(|w| w == b"Secret comment"));
+        assert_eq!(
+            read_mp4_tags(&out).unwrap().get(TagField::Title),
+            Some("Keep Title")
+        );
+
+        // EXIF strip drops GPS in both forms and both XMP
+        // uuids (nested largesize included); title survives.
+        let mut removed = Vec::new();
+        let out = strip_mp4(
+            &data,
+            StripOptions {
+                exif: true,
+                comments: false,
+                all_tags: false,
+            },
+            &mut removed,
+        )
+        .unwrap();
+        assert!(!out.windows(18).any(|w| w == b"+37.7749-122.4194/"));
+        assert!(!out.windows(13).any(|w| w == b"nested-secret"));
+        assert!(!out.windows(10).any(|w| w == b"top-secret"));
+        assert_eq!(
+            read_mp4_tags(&out).unwrap().get(TagField::Title),
+            Some("Keep Title")
+        );
+
+        // All-tags strip drops unknown user-data entries,
+        // keeps structural hinf, and zeroes padding payloads.
+        let mut removed = Vec::new();
+        let out = strip_mp4(
+            &data,
+            StripOptions {
+                exif: false,
+                comments: false,
+                all_tags: true,
+            },
+            &mut removed,
+        )
+        .unwrap();
+        for secret in [
+            &b"Keep Title"[..],
+            b"SecretEncoder",
+            b"SecretCopyright",
+            b"STALE-ILST-COPY-IN-MOOV",
+            b"STALE-ILST-COPY-TOPLEVEL",
+            b"nested-secret",
+            b"top-secret",
+        ] {
+            assert!(
+                !out.windows(secret.len()).any(|w| w == secret),
+                "strip left {} behind",
+                String::from_utf8_lossy(secret)
+            );
+        }
+        assert!(out.windows(4).any(|w| w == b"hinf"), "hinf is structural");
+        assert!(read_mp4_tags(&out).unwrap().fields.is_empty());
+    }
+
+    #[test]
+    fn offset_boxes_outside_shape_and_co64_overflow_refuse() {
+        let title = text_atom(&[0xA9, b'n', b'a', b'm'], "T");
+        let udta = bx(b"udta", &meta_with_ilst(std::slice::from_ref(&title)));
+        let mut stco_body = Vec::new();
+        stco_body.extend_from_slice(&0u32.to_be_bytes());
+        stco_body.extend_from_slice(&1u32.to_be_bytes());
+        stco_body.extend_from_slice(&9999u32.to_be_bytes());
+        let stco = bx(b"stco", &stco_body);
+
+        // stco smuggled inside an unlisted container in stbl.
+        let stbl = bx(b"stbl", &bx(b"zzzz", &stco));
+        let trak = bx(b"trak", &bx(b"mdia", &bx(b"minf", &stbl)));
+        let data = file_with_moov(&[trak, udta.clone()]);
+        assert!(matches!(
+            edit_mp4(&data, &[TagEdit::set(TagField::Title, "Longer Title")]),
+            Err(PropertiesError::Unsupported(_))
+        ));
+
+        // stco directly under trak (wrong parent).
+        let data = file_with_moov(&[bx(b"trak", &stco), udta.clone()]);
+        assert!(matches!(
+            edit_mp4(&data, &[TagEdit::set(TagField::Title, "Longer Title")]),
+            Err(PropertiesError::Unsupported(_))
+        ));
+
+        // iloc in a top-level meta (not the primary meta).
+        let mut meta_body = Vec::new();
+        meta_body.extend_from_slice(&0u32.to_be_bytes());
+        meta_body.extend_from_slice(&bx(b"iloc", &[0u8; 8]));
+        let mut data = ftyp(b"isom");
+        data.extend_from_slice(&bx(b"meta", &meta_body));
+        data.extend_from_slice(&bx(b"moov", &udta));
+        data.extend_from_slice(&bx(b"mdat", b"DATA"));
+        assert!(matches!(
+            edit_mp4(&data, &[TagEdit::set(TagField::Title, "Longer Title")]),
+            Err(PropertiesError::Unsupported(_))
+        ));
+
+        // Container nesting past the depth cap refuses.
+        let mut nested = bx(b"stbl", &stco);
+        for _ in 0..20 {
+            nested = bx(b"udta", &nested);
+        }
+        let data = file_with_moov(&[nested, udta.clone()]);
+        assert!(matches!(
+            edit_mp4(&data, &[TagEdit::set(TagField::Title, "Longer Title")]),
+            Err(PropertiesError::Unsupported(_))
+        ));
+
+        // co64 entry near u64::MAX in a growing moov refuses
+        // instead of wrapping to a small offset.
+        let mut co64_body = Vec::new();
+        co64_body.extend_from_slice(&0u32.to_be_bytes());
+        co64_body.extend_from_slice(&1u32.to_be_bytes());
+        co64_body.extend_from_slice(&(u64::MAX - 1).to_be_bytes());
+        let stbl = bx(b"stbl", &bx(b"co64", &co64_body));
+        let trak = bx(b"trak", &bx(b"mdia", &bx(b"minf", &stbl)));
+        let data = file_with_moov(&[trak, udta]);
+        assert!(matches!(
+            edit_mp4(
+                &data,
+                &[TagEdit::set(
+                    TagField::Title,
+                    "A Much Longer Replacement Title"
+                )]
+            ),
+            Err(PropertiesError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn classic_quicktime_mov_without_ftyp() {
+        let udta = bx(
+            b"udta",
+            &[
+                bx(&[0xA9, b'n', b'a', b'm'], b"Classic Title"),
+                meta_with_ilst(&[text_atom(&[0xA9, b'a', b'l', b'b'], "Classic Album")]),
+            ]
+            .concat(),
+        );
+        let mut data = Vec::new();
+        data.extend_from_slice(&bx(b"wide", &[]));
+        data.extend_from_slice(&bx(b"mdat", b"DATA"));
+        data.extend_from_slice(&bx(b"moov", &udta));
+        assert!(is_mp4(&data));
+        let tags = read_mp4_tags(&data).unwrap();
+        assert_eq!(tags.get(TagField::Title), Some("Classic Title"));
+        assert_eq!(tags.get(TagField::Album), Some("Classic Album"));
+        assert!(mp4_tag_fields(&data)
+            .iter()
+            .any(|(f, v)| *f == TagField::Title && v == "Classic Title"));
+        let edited = edit_mp4(&data, &[TagEdit::set(TagField::Title, "Edited")]).unwrap();
+        assert_eq!(
+            read_mp4_tags(&edited).unwrap().get(TagField::Title),
+            Some("Edited")
+        );
+        let mut removed = Vec::new();
+        let out = strip_mp4(
+            &data,
+            StripOptions {
+                exif: false,
+                comments: false,
+                all_tags: true,
+            },
+            &mut removed,
+        )
+        .unwrap();
+        assert!(read_mp4_tags(&out).unwrap().fields.is_empty());
+
+        // No moov, no claim.
+        let mut no_moov = bx(b"wide", &[]);
+        no_moov.extend_from_slice(&bx(b"mdat", b"DATA"));
+        assert!(!is_mp4(&no_moov));
+    }
+
+    #[test]
+    fn kind_labels_are_printable_and_bounded() {
+        assert_eq!(kind_label(&[0xA9, b'n', b'a', b'm']), "\u{00A9}nam");
+        assert_eq!(kind_label(b"stco"), "stco");
+        let hostile = kind_label(&[0x1B, b'[', b'3', b'1']);
+        assert!(!hostile.contains('\u{1B}'), "ESC must not echo: {hostile}");
     }
 }

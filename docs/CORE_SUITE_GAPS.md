@@ -26,12 +26,15 @@ nothing here claims real-Windows/Mac proof.
   atoms/boxes byte-exact, and shift `stco`/`co64` chunk
   offsets past the old `moov` so faststart files stay
   playable. VM tests only.
-- Still open: fragmented MP4 (`moof`/`mfra`/`sidx`),
-  `iloc`-carrying `meta`, and chunk offsets inside `moov`
+- Still open: fragmented MP4 (`moof`/`mfra`/`sidx`), any
+  `iloc`, chunk offsets inside `moov`, chunk-offset boxes
+  outside the `moov/.../stbl` shape, over-deep box nesting,
+  and files carrying more than one candidate metadata copy
   refuse rewrites by name (reads work); AVIF/HEIC image
   brands not claimed; cover art (`covr`) preserved but not
-  editable; no real encoder corpus (ffmpeg/iTunes/QuickTime
-  files), Windows Explorer/Finder, or live-UI proof yet
+  editable; track-level `trak/udta` entries not claimed;
+  no real encoder corpus (ffmpeg/iTunes/QuickTime files),
+  Windows Explorer/Finder, or live-UI proof yet
   (TESTING_BACKLOG).
 
 ## Office/Sheets text + information functions (2026-12-23, chief lane 4)

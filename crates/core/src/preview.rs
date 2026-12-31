@@ -1918,20 +1918,29 @@ pub fn wav_metadata(data: &[u8]) -> Option<Metadata> {
 }
 
 /// MP4/MOV (ISO-BMFF) brand, duration, track dimensions, and
-/// iTunes-style tag fields from boxes. Tag fields appear only
-/// when the `moov` box is inside the bytes the preview holds
+/// iTunes-style tag fields from boxes. Tag fields appear when
+/// a complete `moov` box is inside the bytes the preview
+/// holds, however large the `mdat` after it declares itself
 /// (faststart files); a moov-at-end file shows none here,
 /// while Properties reads the whole file.
 pub fn mp4_metadata(data: &[u8]) -> Option<Metadata> {
-    if data.len() < 12 || &data[4..8] != b"ftyp" {
+    if !crate::mp4_tags::is_mp4(data) {
         return None;
     }
-    let kind = match &data[8..12] {
-        b"M4A " | b"M4B " | b"M4P " | b"F4A " => "Audio",
-        _ => "Video",
+    // Classic QuickTime MOV files carry no ftyp brand.
+    let (kind, brand) = if data.len() >= 12 && &data[4..8] == b"ftyp" {
+        let kind = match &data[8..12] {
+            b"M4A " | b"M4B " | b"M4P " | b"F4A " => "Audio",
+            _ => "Video",
+        };
+        (
+            kind,
+            String::from_utf8_lossy(&data[8..12]).trim().to_string(),
+        )
+    } else {
+        ("Video", "QuickTime".to_string())
     };
     let mut meta = Metadata::new(kind);
-    let brand = String::from_utf8_lossy(&data[8..12]).trim().to_string();
     meta.push("Brand", brand);
     for (field, value) in crate::mp4_tags::mp4_tag_fields(data) {
         meta.push(field.label(), value);

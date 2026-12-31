@@ -18,9 +18,17 @@ AI-assisted. No new dependencies.
   and QuickTime user-data read fallbacks), unknown atoms
   and cover art preserved, and chunk offsets shifted with
   the rebuilt `moov` so faststart files keep playing.
-  Fragmented MP4 files refuse rewrites by name instead of
-  risking their absolute offsets. Preview shows the tag
-  fields, and M4A files report as audio. VM tests only;
+  Fragmented MP4 files, files with more than one metadata
+  copy, and files whose chunk-offset boxes sit outside the
+  expected shape refuse rewrites by name instead of risking
+  stale copies or absolute offsets. All-tags strip also
+  drops non-structural user-data entries (including GPS
+  location), removes the XMP packet wherever it sits, and
+  zeroes free/skip padding so an old metadata copy left in
+  padding is not recoverable. Classic QuickTime MOV files
+  without an `ftyp` box are recognised too. Preview shows
+  the tag fields for faststart files of any size, and M4A
+  files report as audio. VM tests only;
   real-producer and Windows/macOS proof owed
   (docs/TESTING_BACKLOG.md).
 
