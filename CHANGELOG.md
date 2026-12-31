@@ -15,11 +15,15 @@ AI-assisted. No new dependencies.
   (INAM/IART/IPRD/ICRD/ITRK/IGNR/IMUS/ICMT, IPRT and
   ICMP/ICOM read as Track/Composer aliases) read, edited,
   batch-edited and stripped, with preview surfacing the same
-  fields. Unknown INFO entries, all other chunks and trailing
-  bytes are preserved byte-exact; INFO is created before the
-  audio data when absent; an embedded `id3 ` chunk is read as
-  fallback and kept in sync on edit; RIFX round-trips; RF64/
-  BW64 and truncated/streaming chunks refuse rewrites by name.
+  fields. Unknown INFO entries and all other chunks are
+  preserved byte-exact, and bytes past the declared RIFF end
+  (an ID3v1 trailer, appended junk) are carried verbatim
+  outside the RIFF container instead of being walked or
+  swallowed; INFO is created before the audio data when
+  absent; embedded `id3 ` chunks (every copy) are read as
+  fallback and kept in sync on edit; RIFX round-trips and
+  previews; INFO entry floods are capped; RF64/BW64 and
+  truncated/streaming chunks refuse rewrites by name.
 
 ### Calendar: resource booking cancellation
 

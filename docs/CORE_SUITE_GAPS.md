@@ -19,14 +19,15 @@ nothing here claims real-Windows/Mac proof.
   on edit) through the existing dispatch (Properties dialog +
   agent `files.properties`, no catalog change), and preview
   `wav_metadata` surfaces Title/Artist/Album/Year/Track/Genre/
-  Composer/Comment. An embedded `id3 ` chunk is read as
+  Composer/Comment. Every embedded `id3 ` chunk is read as
   fallback for fields INFO lacks and kept in sync on edit
-  (never created when absent); unknown INFO entries, every
-  other chunk and trailing bytes are preserved byte-exact,
-  INFO is created before `data` when absent, multiple INFO
-  lists consolidate, RIFX big-endian sizes round-trip, and
-  INFO text reads as UTF-8 with a Windows-1252 fallback.
-  VM tests only.
+  (never created when absent); unknown INFO entries and
+  every other chunk are preserved byte-exact, bytes past a
+  sane declared RIFF end are carried verbatim outside the
+  container, INFO is created before `data` when absent,
+  multiple INFO lists consolidate, RIFX big-endian sizes
+  round-trip and preview, and INFO text reads as UTF-8 with
+  a Windows-1252 fallback. VM tests only.
 - Still open: RF64/BW64 rewrites refuse by name, a `CSET`
   codepage chunk is preserved but not honoured, streaming
   WAVs with a `data` size past the file refuse rewrites

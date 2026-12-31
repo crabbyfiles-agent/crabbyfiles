@@ -183,8 +183,14 @@ is not lost while they wait.
 ## Explorer WAV RIFF INFO tag editing owed (2026-12-31, chief lane)
 - [ ] Real producer corpus: recorder/DAW WAVs (ffmpeg, Audacity,
       Reaper/Pro Tools exports) incl. `bext`/`cue `/`LIST adtl`,
-      embedded `id3 ` chunks, RF64 files (must refuse rewrites
-      untouched), and CP1252 INFO text; edit/strip
+      embedded `id3 ` chunks (incl. multiple copies), RF64
+      files (must refuse rewrites untouched), CP1252 INFO
+      text, a trailing-tag corpus file (ID3v1 `TAG` trailer
+      and chunk-shaped trailer past the RIFF end, preserved
+      verbatim and never surfaced), and INFO appended after a
+      large `data` chunk (preview's 4 MiB head cannot reach
+      it, so preview and `read_tags` disagree there by
+      design); edit/strip
       Title/Artist/Composer/Comment, verify playback/seeking
       and tag round-trip in ffprobe/VLC/Windows Explorer/
       macOS Finder, audio bytes unchanged.
