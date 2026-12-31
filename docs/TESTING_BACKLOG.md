@@ -4,6 +4,27 @@ Testing is deferred behind implementation, so it must be recorded
 or it will be forgotten. This file is that record: per app, the
 testing still owed before the app can be called done.
 
+## Explorer Send-to (2026-12-31)
+
+Offline unit tests cover the core planner/executor (copy,
+shortcut parse-back, ZIP roundtrip, `.eml` draft, custom
+destination store), the agent verb policy/undo/redo, and
+headless dialog renders in Light/Dark/Glass. Still owed on
+real hosts:
+
+- [ ] Windows: Send to → Desktop creates a working `.lnk`
+      (file and folder targets) that Explorer opens; Documents
+      copy lands in the real Documents folder.
+- [ ] Removable drive: a real USB/SD volume appears in the
+      dialog on Windows, Linux, and macOS, and a copy to it
+      completes and ejects cleanly.
+- [ ] Mail recipient: the generated `.eml` draft opens as a
+      compose window with attachments in the default mail
+      client (Windows Mail/Outlook, Apple Mail, Thunderbird),
+      including a non-ASCII file name.
+- [ ] Linux/macOS: Desktop `.desktop` shortcut launches its
+      target from the desktop environment.
+
 ## Proof owed for work merged 2026-12-27 to 2026-12-29
 
 Audit on 2026-12-29 against `main` through PR #2601: hundreds of

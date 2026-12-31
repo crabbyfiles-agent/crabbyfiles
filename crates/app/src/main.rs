@@ -149,6 +149,7 @@ mod organize;
 mod plugins;
 mod properties;
 mod saved_search_ui;
+mod send_to_ui;
 mod settings;
 mod shell_integration;
 mod speedtest;
@@ -177,6 +178,7 @@ use ops_ui::OpsUi;
 use organize::{DragState, GitBadge, TagDlg};
 use properties::PropertiesDlg;
 use saved_search_ui::SavedSearchDlg;
+use send_to_ui::SendToDlg;
 use settings::{AppSettings, SettingsDlg};
 use speedtest::SpeedDlg;
 use terminal::TerminalPane;
@@ -966,6 +968,10 @@ struct App {
     /// Open-with chooser (core association service) plus the
     /// user's association store sidecar.
     open_with_dlg: Option<OpenWithDlg>,
+    /// Send-to chooser plus the user's custom destinations.
+    send_to_dlg: Option<SendToDlg>,
+    send_to_custom: crabby_core::CustomDestinations,
+    send_to_custom_path: PathBuf,
     trash_dlg: Option<TrashDlg>,
     volumes_dlg: Option<VolumesDlg>,
     cleanup_dlg: Option<CleanupDlg>,
@@ -1200,6 +1206,11 @@ impl App {
             filter_error: None,
             tag_dlg: None,
             open_with_dlg: None,
+            send_to_dlg: None,
+            send_to_custom: crabby_core::CustomDestinations::load_from(
+                &send_to_ui::send_to_store_path(),
+            ),
+            send_to_custom_path: send_to_ui::send_to_store_path(),
             trash_dlg: None,
             volumes_dlg: None,
             cleanup_dlg: None,
@@ -4293,7 +4304,7 @@ pub(crate) fn menu_icon_for(id: &str) -> Option<MenuIcon> {
         "rename" => MenuIcon::Rename,
         "batch-rename" => MenuIcon::BatchRename,
         "trash" => MenuIcon::Trash,
-        "nearby" => MenuIcon::Share,
+        "nearby" | "send-to" => MenuIcon::Share,
         "tags" => MenuIcon::Tag,
         "file-tools" => MenuIcon::Organize,
         "pin" => MenuIcon::Pin,
@@ -4522,6 +4533,7 @@ impl App {
                 item("pin", i18n::t("main.menu_pin_sidebar"), ""),
                 item("add-shelf", i18n::t("menu.add_shelf"), ""),
                 header(i18n::t("main.menu_share_tools")),
+                item("send-to", i18n::t("menu.send_to"), ""),
                 item("nearby", i18n::t("menu.nearby"), ""),
                 item("compare", i18n::t("main.menu_compare"), ""),
                 item("organize", i18n::t("main.menu_auto_organize"), ""),
@@ -4709,6 +4721,7 @@ impl App {
         match id {
             "open" => self.open_selected(),
             "open-with" => self.open_with_selected(),
+            "send-to" => self.open_send_to(),
             "copy" => self.set_clipboard_files(window, false),
             "cut" => self.set_clipboard_files(window, true),
             "copy-path" => {

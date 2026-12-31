@@ -6,6 +6,31 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Explorer: Send to (Desktop shortcut, Documents, compressed, mail, drives, custom)
+
+AI-assisted. No new dependencies.
+
+- Right-click → *Send to…* (also in the command palette)
+  sends the selection to a Desktop shortcut (`.lnk` on
+  Windows, `.desktop` elsewhere), a copy in Documents, a
+  compressed ZIP folder, a mail recipient (`.eml` draft with
+  attachments, opened in the mail client; files only, 25 MiB
+  cap), a removable drive, or a user-managed custom folder
+  (add the current folder with `A`, remove with Delete;
+  persisted in `send-to-destinations.txt`).
+- Core service `crates/core/src/send_to.rs`: planner with
+  typed refusals (empty selection, missing source/destination,
+  destination inside a source folder, mail folder/oversize),
+  collision-unique outputs that never overwrite, per-item
+  execution report.
+- Agent verb `files.send_to` (sources + destination folder +
+  kind), policy-validated like copy (granted roots,
+  credential-name denial, copy caps), undo trashes created
+  outputs, redo re-executes. Catalog pin 1305 → 1306.
+- Owed real-host proof (Windows `.lnk`/Desktop, removable
+  drive, mail client opening the draft) is recorded in
+  `docs/TESTING_BACKLOG.md`.
+
 ### Browser: modern-site matrix + subresource time budget
 
 AI-assisted. No new dependencies.
