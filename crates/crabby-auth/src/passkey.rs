@@ -3589,10 +3589,7 @@ mod tests {
     }
 
     fn hex(s: &str) -> Vec<u8> {
-        (0..s.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-            .collect()
+        foundation::text::unhex(s)
     }
 
     /// COSE EC2 key for the OpenSSL-generated P-256 test vector.
@@ -4346,10 +4343,7 @@ mod auth2_binding_tests {
     use super::*;
 
     fn hex(s: &str) -> Vec<u8> {
-        (0..s.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-            .collect()
+        foundation::text::unhex(s)
     }
     // OpenSSL Ed25519 vector: authData rpIdHash=SHA256(example.com),
     // flags UP|UV|BE|BS, signCount 41; clientDataJSON is the
@@ -4640,10 +4634,7 @@ mod auth3_tests {
     use super::*;
 
     fn hex(s: &str) -> Vec<u8> {
-        (0..s.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-            .collect()
+        foundation::text::unhex(s)
     }
     fn cose_okp() -> Vec<u8> {
         hex("a401010327200621582060b9e7406189aff35b017111a9e75e0153d93c85674d3ebc710de204ed446f00")

@@ -1967,7 +1967,7 @@ mod tests {
     use super::*;
 
     fn close(a: f64, b: f64) {
-        assert!((a - b).abs() < 1e-9, "{a} != {b}");
+        foundation::geometry::assert_close_e9(a, b);
     }
 
     #[test]
