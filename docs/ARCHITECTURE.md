@@ -140,18 +140,22 @@ acceleration, never a requirement.
 
 ## Budgets
 
-| Budget | Target | Measured (Linux VM, 2026-12-13) |
+| Budget | Target | Measured (Linux VM/Xvfb, 2026-12-31) |
 |---|---|---|
-| Idle memory | ≤ 30 MiB | ~14 MiB RSS small folder; 36.5 MiB with 100k folder open |
-| Cold start | ≤ 300 ms | window ~6 ms, settle ~27 ms (small folder, Xvfb VM) |
-| Binary size | single file, small | ~3.7 MiB release with full feature set |
-| 100k-file folder | no freeze, 60 fps scroll target | virtualized lists; startup ~351 ms, scroll CPU halved in perf pass |
+| Idle memory | ≤ 30 MiB | 53.5 MiB RSS small folder (over target); 79.6 MiB with 100k folder open, stable by 2 s |
+| Cold start | ≤ 300 ms | `--version` process proxy 7-9 ms; window settle not re-measured headless (2026-12-13: window ~6 ms, settle ~27 ms) |
+| Binary size | single file, small | 11.8 MiB release explorer binary (12,342,232 B); Linux zip 5.3 MiB |
+| 100k-file folder | no freeze, 60 fps scroll target | virtualized lists; RSS stable by 2 s under Xvfb CPU presentation; scroll fps not re-measured headless (owed) |
 | External crates | few, pinned, pure Rust | 15 direct (197 with transitive in `Cargo.lock`; 62 default shipped), crypto + optional Boa/html5ever |
 
-VM numbers are indicative, not real-hardware guarantees, and the
-binary-size row is the explorer binary as measured 2026-12-13
-(before the suite/shell crates landed; each suite app is its own
-binary on the shared engine). Details: `docs/PERFORMANCE.md`.
+VM numbers are indicative, not real-hardware guarantees. The
+2026-12-31 re-measure (clean checkout of main `5cc9669b1`, Xvfb,
+CPU presentation after Vulkan unavailable) supersedes the
+2026-12-13 rows (~14 MiB idle, ~3.7 MiB binary, before the
+suite/shell crates landed; each suite app is its own binary on
+the shared engine): idle RSS and binary size are now over the
+stated targets and recorded as measured, not rounded down.
+Details: `docs/PERFORMANCE.md`.
 
 ## Current status (honest)
 
