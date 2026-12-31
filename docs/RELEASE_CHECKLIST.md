@@ -522,6 +522,25 @@ and does not imply that every planned asset shipped.
       two-file folder, alive at 8s, RSS 29,724 kB, `--version`
       0.2.0. Hands-on smoke in a real desktop session still owed,
       so this box stays unchecked.)
+      (2026-12-31 real-binary keyboard-smoke partial, main
+      `51ba81bf8`: offline release `crabbyfiles` under Xvfb
+      1280x800, fresh HOME, wizard suppressed, index disabled,
+      three-file fixture, synthetic X11 key/button events via
+      libX11 `XSendEvent`, filesystem assertions plus
+      screenshot-hash frame changes, run twice with identical
+      frame hashes: 9/9 actions passed both runs — launch
+      alive (RSS 28,856 / 29,332 kB), Down navigation frame
+      change, Ctrl+C/Ctrl+V created `alpha (1).txt` with
+      identical content, F2 rename `alpha.txt` to
+      `renamed.txt`, Delete moved it to
+      `~/.local/share/Trash/files`, typing `beta` raised the
+      Find chip and selected `beta.txt` (typeahead, not the
+      search-box filter), Ctrl+T opened a second tab, and
+      the Dual button turned dual pane on with both panes
+      listing the fixture; alive at end. Dark mode and the
+      nearby-share dialog were not exercised in this run,
+      and hands-on smoke in a real desktop session is still
+      owed, so this box stays unchecked.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
