@@ -402,6 +402,15 @@ and does not imply that every planned asset shipped.
 - [ ] Install / upgrade / uninstall on clean Windows 10 and 11 VMs.
 - [ ] Exe + installer code-signed; SmartScreen behavior checked.
 - [ ] `.ico` embedded (exe resources + `SetupIconFile`).
+      (2026-12-31 partial, main `04331fa82`: `assets/icons/
+      crabbyfiles.ico` is a valid 7-entry 32bpp PNG ICO
+      (16/24/32/48/64/128/256, entries byte-identical to the
+      ladder PNGs per `assets/check-icons.py` OK) and
+      `crabbyfiles.iss` `SetupIconFile` points at it
+      (`validate-iss.py` OK, ISCC compile not proven). Gap
+      found: no `build.rs`/resource embedding exists in
+      `crates/`, so the exe-resource half is not implemented
+      yet and stays owed, so this box stays unchecked.)
 
 ## macOS
 - [ ] `packaging/macos/package-zip.sh` from the release commit's
@@ -411,9 +420,22 @@ and does not imply that every planned asset shipped.
 - [ ] Architecture stated honestly (arm64-only until a universal
       build exists); minimum macOS version matches `Info.plist`
       and the binary's `LC_BUILD_VERSION`.
+      (2026-12-31 partial, main `04331fa82`: `INSTALL-MACOS.md`
+      states arm64-only / macOS 11 or newer and `Info.plist`
+      `LSMinimumSystemVersion` is 11.0, matching
+      (`packaging/macos/check-macos.py` OK, incl. suite plist
+      agreement and arm64/x86_64-only package-zip gate).
+      `LC_BUILD_VERSION` on a native binary still owed, so
+      this box stays unchecked.)
 - [ ] Developer ID signed + notarized, Gatekeeper checked on a
       clean Mac; until then release notes + `INSTALL-MACOS.md`
       state unsigned/unnotarized and the right-click-Open steps.
+      (2026-12-31 partial, main `04331fa82`: `INSTALL-MACOS.md`
+      and the v0.2.0 draft notes state unsigned/unnotarized
+      with Gatekeeper right-click-Open steps, pinned by
+      `check-macos.py` OK. Not tested on a real Mac;
+      signing/notarization/Gatekeeper on a clean Mac still
+      owed, so this box stays unchecked.)
 - [ ] Smoke test on a real Mac (still outstanding as of v0.1.3:
       CI runs tests + GUI smoke on Apple Silicon, but the app has
       never launched on a real Mac).
