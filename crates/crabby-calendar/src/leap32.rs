@@ -393,7 +393,7 @@ impl ResourceBook {
     /// transition; unknown, already-cancelled and declined
     /// ids return false so callers can tell a real cancel
     /// from a no-op. The row is kept as history and stops
-    /// blocking conflicts/availability immediately.
+    /// blocking conflicts immediately.
     pub fn cancel_booking(&mut self, booking_id: &str) -> bool {
         if let Some(b) = self.bookings.iter_mut().find(|b| b.id == booking_id) {
             if matches!(

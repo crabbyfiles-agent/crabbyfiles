@@ -15,8 +15,12 @@ pub(crate) struct Leap32State {
     pub(crate) notice: String,
     pub(crate) confirm: bool,
     /// Two-step arm for cancelling the selected
-    /// resource's earliest active booking.
-    pub(crate) cancel_confirm: bool,
+    /// resource's earliest active booking, bound to the
+    /// exact (resource id, booking id) the arm notice
+    /// named. Row selection and every other dialog action
+    /// clear it, so a confirm click can never cancel a
+    /// booking that was not named in the arm notice.
+    pub(crate) cancel_armed: Option<(String, String)>,
 }
 
 pub(crate) enum Leap32Dialog {
@@ -85,7 +89,7 @@ impl App {
             selected: 0,
             notice,
             confirm: false,
-            cancel_confirm: false,
+            cancel_armed: None,
         })));
     }
 
@@ -130,7 +134,7 @@ impl App {
             selected: 0,
             notice,
             confirm: false,
-            cancel_confirm: false,
+            cancel_armed: None,
         })));
     }
 
@@ -183,7 +187,7 @@ impl App {
             selected: (self.focus.month.saturating_sub(1)) as usize,
             notice,
             confirm: false,
-            cancel_confirm: false,
+            cancel_armed: None,
         })));
     }
 
@@ -198,6 +202,19 @@ impl App {
     }
 
     pub(crate) fn leap32_activate(&mut self, id: &str) {
+        // Any action other than the cancel button itself
+        // (row selection, Book, Availability, sharing/year
+        // actions, close) disarms a pending booking cancel,
+        // so the arm can never outlive the notice that
+        // named its booking.
+        if id != "leap32:cancel-booking" {
+            match &mut self.leap32 {
+                Some(Leap32Dialog::Resources(s))
+                | Some(Leap32Dialog::Sharing(s))
+                | Some(Leap32Dialog::Year(s)) => s.cancel_armed = None,
+                None => {}
+            }
+        }
         match id {
             "resources-open" if self.dialog.is_none() && self.leap32.is_none() => {
                 self.open_resources()
@@ -264,8 +281,8 @@ impl App {
             }
             "leap32:cancel-booking" => {
                 let (selected, armed) = match &self.leap32 {
-                    Some(Leap32Dialog::Resources(s)) => (s.selected, s.cancel_confirm),
-                    _ => (0, false),
+                    Some(Leap32Dialog::Resources(s)) => (s.selected, s.cancel_armed.clone()),
+                    _ => (0, None),
                 };
                 let resource = self.resources.resources.get(selected).cloned();
                 let target = resource.as_ref().and_then(|r| {
@@ -274,22 +291,17 @@ impl App {
                         .first()
                         .map(|b| (*b).clone())
                 });
-                let notice = match (resource, target) {
-                    (Some(resource), Some(booking)) if !armed => {
-                        if let Some(Leap32Dialog::Resources(state)) = &mut self.leap32 {
-                            state.cancel_confirm = true;
-                        }
-                        format!(
-                            "Cancel {} booking {:?} on {} ({}-{})? Confirm to free the slot; nothing is sent anywhere.",
-                            resource.name,
-                            booking.title,
-                            booking.start.date.iso(),
-                            booking.start.time.pretty12(),
-                            booking.end.time.pretty12()
-                        )
-                    }
-                    (Some(resource), Some(booking)) => {
-                        if self.resources.cancel_booking(&booking.id) {
+                // Confirm only when the arm is bound to the
+                // exact resource + booking still targeted.
+                // An unarmed click, or an arm left over for a
+                // different booking, (re-)arms with a fresh
+                // notice naming the current earliest booking
+                // instead of cancelling anything.
+                let (notice, next_arm) = match (resource, target) {
+                    (Some(resource), Some(booking))
+                        if armed.as_ref() == Some(&(resource.id.clone(), booking.id.clone())) =>
+                    {
+                        let notice = if self.resources.cancel_booking(&booking.id) {
                             self.persist();
                             format!(
                                 "Cancelled {} booking {:?}; the slot is free again. Local record only, nothing was sent.",
@@ -297,17 +309,28 @@ impl App {
                             )
                         } else {
                             format!("Booking {} was already cancelled.", booking.id)
-                        }
+                        };
+                        (notice, None)
                     }
-                    (Some(resource), None) => {
-                        format!("{} has no active booking to cancel.", resource.name)
+                    (Some(resource), Some(booking)) => {
+                        let notice = format!(
+                            "Cancel {} earliest booking {:?} on {} ({}-{})? Confirm to free the slot; nothing is sent anywhere.",
+                            resource.name,
+                            booking.title,
+                            booking.start.date.iso(),
+                            booking.start.time.pretty12(),
+                            booking.end.time.pretty12()
+                        );
+                        (notice, Some((resource.id.clone(), booking.id.clone())))
                     }
-                    _ => "No resource selected.".into(),
+                    (Some(resource), None) => (
+                        format!("{} has no active booking to cancel.", resource.name),
+                        None,
+                    ),
+                    _ => ("No resource selected.".into(), None),
                 };
                 if let Some(Leap32Dialog::Resources(state)) = &mut self.leap32 {
-                    if armed {
-                        state.cancel_confirm = false;
-                    }
+                    state.cancel_armed = next_arm;
                     state.notice = notice;
                 }
             }
@@ -420,6 +443,7 @@ impl App {
                             | Some(Leap32Dialog::Year(s)) => {
                                 s.selected = index;
                                 s.confirm = false;
+                                s.cancel_armed = None;
                             }
                             None => {}
                         }
@@ -612,10 +636,13 @@ pub(crate) fn draw_leap32_dialog(app: &mut App, text: &Text, p: &mut Painter, w:
     match &app.leap32 {
         None => {}
         Some(Leap32Dialog::Resources(_)) => {
-            let (selected, notice_text, confirm, cancel_confirm) = match &app.leap32 {
-                Some(Leap32Dialog::Resources(s)) => {
-                    (s.selected, s.notice.clone(), s.confirm, s.cancel_confirm)
-                }
+            let (selected, notice_text, confirm, cancel_armed) = match &app.leap32 {
+                Some(Leap32Dialog::Resources(s)) => (
+                    s.selected,
+                    s.notice.clone(),
+                    s.confirm,
+                    s.cancel_armed.is_some(),
+                ),
                 _ => unreachable!(),
             };
             let book = app.resources.clone();
@@ -677,7 +704,7 @@ pub(crate) fn draw_leap32_dialog(app: &mut App, text: &Text, p: &mut Painter, w:
                     ),
                     (
                         "leap32:cancel-booking",
-                        if cancel_confirm {
+                        if cancel_armed {
                             leap32_str(app.locale.tag, "resource_confirm_cancel").into()
                         } else {
                             leap32_str(app.locale.tag, "resource_cancel_booking").into()
@@ -928,5 +955,137 @@ pub(crate) fn draw_leap32_dialog(app: &mut App, text: &Text, p: &mut Painter, w:
                 ],
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod cancel_arm_tests {
+    use super::*;
+
+    fn demo_app() -> App {
+        let args = Args {
+            theme: Some(ThemeChoice::Light),
+            view: Some(ViewKind::Month),
+            date: parse_date("2026-12-17"),
+            ics: None,
+            store: None,
+            demo: true,
+            week_start: None,
+            render: None,
+            export_ics: None,
+            jscalendar: None,
+            export_jscalendar: None,
+            once: false,
+            help: false,
+            version: false,
+            locale: None,
+            dialog: None,
+            search: None,
+        };
+        build_app(&args).expect("demo app")
+    }
+
+    fn notice_and_arm(app: &App) -> (String, Option<(String, String)>) {
+        match &app.leap32 {
+            Some(Leap32Dialog::Resources(s)) => (s.notice.clone(), s.cancel_armed.clone()),
+            _ => panic!("resources dialog open"),
+        }
+    }
+
+    #[test]
+    fn cancel_arm_binds_to_named_booking_across_row_change() {
+        let mut app = demo_app();
+        app.resources = ResourceBook::demo();
+        let day = Date::new(2026, 12, 21).unwrap();
+        let alpha = app
+            .resources
+            .book(
+                "room-board",
+                "ev-alpha",
+                "Alpha",
+                DateTime::at(day, 10, 0),
+                DateTime::at(day, 11, 0),
+                false,
+            )
+            .unwrap();
+        let beta = app
+            .resources
+            .book(
+                "room-focus",
+                "ev-beta",
+                "Beta",
+                DateTime::at(day, 10, 0),
+                DateTime::at(day, 11, 0),
+                false,
+            )
+            .unwrap();
+        app.open_resources();
+
+        // Arm on resource A (row 0): notice names Alpha and
+        // the arm is bound to that exact booking.
+        app.leap32_activate("leap32:cancel-booking");
+        let (notice, arm) = notice_and_arm(&app);
+        assert!(notice.contains("Alpha"), "{notice}");
+        assert_eq!(arm, Some(("room-board".to_string(), alpha.clone())));
+        assert_eq!(
+            app.resources.booking(&alpha).unwrap().status,
+            BookingStatus::ConfirmedLocal
+        );
+
+        // Selecting resource B disarms; the next cancel
+        // click must not cancel B's booking unseen. It
+        // re-arms naming Beta instead.
+        app.leap32_activate("leap32:row-1");
+        let (_, arm) = notice_and_arm(&app);
+        assert_eq!(arm, None, "row selection clears the arm");
+        app.leap32_activate("leap32:cancel-booking");
+        let (notice, arm) = notice_and_arm(&app);
+        assert!(notice.contains("Beta"), "{notice}");
+        assert_eq!(arm, Some(("room-focus".to_string(), beta.clone())));
+        assert_eq!(
+            app.resources.booking(&beta).unwrap().status,
+            BookingStatus::ConfirmedLocal,
+            "B must not be cancelled by A's arm"
+        );
+        assert_eq!(
+            app.resources.booking(&alpha).unwrap().status,
+            BookingStatus::ConfirmedLocal
+        );
+
+        // Confirming the now-named Beta booking cancels
+        // exactly Beta; Alpha stays active.
+        app.leap32_activate("leap32:cancel-booking");
+        assert_eq!(
+            app.resources.booking(&beta).unwrap().status,
+            BookingStatus::Cancelled
+        );
+        assert_eq!(
+            app.resources.booking(&alpha).unwrap().status,
+            BookingStatus::ConfirmedLocal
+        );
+        let (_, arm) = notice_and_arm(&app);
+        assert_eq!(arm, None);
+
+        // Any other dialog action also disarms: arm Alpha,
+        // click Availability, then Cancel re-arms instead
+        // of cancelling.
+        app.leap32_activate("leap32:row-0");
+        app.leap32_activate("leap32:cancel-booking");
+        let (_, arm) = notice_and_arm(&app);
+        assert_eq!(arm, Some(("room-board".to_string(), alpha.clone())));
+        app.leap32_activate("leap32:availability");
+        let (_, arm) = notice_and_arm(&app);
+        assert_eq!(arm, None, "Availability clears the arm");
+        app.leap32_activate("leap32:cancel-booking");
+        assert_eq!(
+            app.resources.booking(&alpha).unwrap().status,
+            BookingStatus::ConfirmedLocal,
+            "re-arm click must not cancel"
+        );
+        app.leap32_activate("leap32:cancel-booking");
+        assert_eq!(
+            app.resources.booking(&alpha).unwrap().status,
+            BookingStatus::Cancelled
+        );
     }
 }

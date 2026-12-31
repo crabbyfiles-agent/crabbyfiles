@@ -2625,8 +2625,8 @@ pub fn leap32_str(tag: &str, key: &'static str) -> &'static str {
         ),
         "resource_book" => ("Book resource", "Reservar recurso", "Réserver", "Ressource buchen"),
         "resource_availability" => ("Availability", "Disponibilidad", "Disponibilité", "Verfügbarkeit"),
-        "resource_cancel_booking" => ("Cancel booking", "Cancelar reserva", "Annuler la réservation", "Buchung stornieren"),
-        "resource_confirm_cancel" => ("Confirm cancel", "Confirmar cancelación", "Confirmer l'annulation", "Storno bestätigen"),
+        "resource_cancel_booking" => ("Cancel earliest booking", "Cancelar la reserva más temprana", "Annuler la 1re réservation", "Früheste Buchung stornieren"),
+        "resource_confirm_cancel" => ("Confirm earliest cancel", "Confirmar la más temprana", "Confirmer la 1re annulation", "Früheste Stornierung bestätigen"),
         "sharing32" => ("Sharing", "Compartir", "Partage", "Freigabe"),
         "sharing32_title" => ("Shared calendar permissions", "Permisos de calendario compartido", "Permissions du calendrier partagé", "Freigabe-Berechtigungen"),
         "sharing32_hint" => (
@@ -2688,6 +2688,11 @@ mod leap32_i18n_tests {
             }
         }
         assert_eq!(leap32_str("en", "missing_key"), "missing_key");
+        // The dialog cancel targets the selected resource's
+        // earliest active booking only; the footer label
+        // must say so before the arm notice names it.
+        assert!(leap32_str("en", "resource_cancel_booking").contains("earliest"));
+        assert!(leap32_str("en", "resource_confirm_cancel").contains("earliest"));
     }
 }
 

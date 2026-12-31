@@ -15,16 +15,20 @@ AI-assisted. No new dependencies.
   booking") but nothing could cancel one:
   `ResourceBook::cancel_booking` had no callers. Now the
   Rooms and resources dialog has a two-step Cancel
-  booking footer action (arms with the booking named,
-  confirms, persists, frees the slot), and the agent
-  facade gains `resource_booking_list` (active bookings,
-  titles behind the details grant) and
-  `resource_book_cancel` (always-confirm, audited,
-  already-cancelled/unknown ids error without state
-  change). Cancelled rows stay as history and stop
-  blocking conflicts/availability immediately. Chrome
-  strings in en/es/fr/de. Local records only; nothing is
-  sent to any resource server.
+  earliest booking footer action (arms with the selected
+  resource's earliest active booking named, confirms,
+  persists, frees the slot; the arm is bound to that
+  booking and row selection or any other dialog action
+  disarms it), and the agent facade gains
+  `resource_booking_list` (active bookings, titles behind
+  the details grant) and `resource_book_cancel`
+  (always-confirm, audited including unknown/already-
+  cancelled refusals, returned title likewise behind the
+  details grant, caller-supplied ids echoed bounded and
+  escaped). Cancelled rows stay as history and stop
+  blocking conflicts immediately. Chrome strings in
+  en/es/fr/de. Local records only; nothing is sent to any
+  resource server.
 
 
 ### Browser: modern-site matrix + subresource time budget
