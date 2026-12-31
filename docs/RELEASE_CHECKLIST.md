@@ -64,7 +64,27 @@ and does not imply that every planned asset shipped.
       Green ISO/QEMU persistence/LUKS/install/power-loss
       runs, `execute_real`, guest journal writing, real-USB
       proof and `cargo audit` still owed, so this box stays
-      unchecked.)
+      unchecked.
+      2026-12-31 distro stage-suite real-binary proof, main
+      `fc6ae39cf`, workflows disabled, offline/no ISO build
+      or boot: offline release build of all workspace bins
+      on current main, live-build `includes.chroot` profile
+      copied to a throwaway tree (as `build-iso.sh` does),
+      then `packaging/distro/stage-suite.sh` staged the real
+      binaries (validate-distro stages stubs only).
+      Measured staged tree 246M: 40/40 catalog binaries
+      byte-identical to the built ones in
+      `usr/local/bin` (48 execs staged incl. helpers),
+      41 desktop entries, suite-manifest 92 lines
+      (48 exec + 43 file + header) for `crabby-boot-smoke`,
+      skel `mimeapps.list` mirrored byte-identical to
+      `usr/share/applications`, shared icon plus 31 suite
+      SVGs in the hicolor tree. Staged `crabbyfiles`
+      launched from the staged tree under Xvfb 1280x800
+      with a fresh HOME, alive at 4s, RSS 28,204 kB. No
+      ISO build/boot claimed (no xorriso/qemu on this VM);
+      green ISO/QEMU/LUKS/USB runs still owed, so this box
+      stays unchecked.)
 - [ ] ISCC compile + silent-install smoke, clean Windows 10/11
       install/upgrade/uninstall, real-Mac smoke (see sections
       below; none claimed from headless/CI evidence).
