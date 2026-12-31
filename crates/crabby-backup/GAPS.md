@@ -403,8 +403,16 @@ Honest limits / not yet:
   <rel-path>...]` prints warnings plus a verdict and trace
   per path (trailing `/` means directory; absolute/`.`/`..`/
   backslash specs refused), exits 1 when a path is excluded
-  or a warning fires, and touches no disk; surfacing in the
-  GUI editor is still owed.
+  or a warning fires, and touches no disk. GUI editor
+  surfacing landed: the job editor shows a live pattern /
+  warning summary (patterns as typed, duplicates kept so the
+  duplicate diagnostic fires; saving still dedups) and a
+  Check patterns dialog with the same diagnostics plus a
+  live verdict and trace for one test path (trailing `/` =
+  directory, refused specs named), en/es/de/fr chrome,
+  modal in the semantic registry, Esc closes only the
+  sub-dialog. Core report wording stays English, as with
+  the timeline report; real screen-reader proof still owed.
 - **GUI limits.** No folder picker (paths typed or AT SetText);
   editor caret is end-of-field only, no selection model;
   cancellation is checked between files, so one huge file

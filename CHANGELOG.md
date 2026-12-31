@@ -6,6 +6,21 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Backup: exclude-pattern check in the job editor
+
+AI-assisted. No new dependencies.
+
+- The job editor now shows a live exclude pattern / warning
+  summary and a Check patterns dialog: `diagnose()` warnings
+  for the patterns as typed (duplicates kept, so the duplicate
+  diagnostic fires; saving still dedups) plus a live verdict
+  and trace for one test path, the same report
+  `--exclude-check` prints. Read-only, en/es/de/fr chrome,
+  modal semantic registration, Esc closes only the
+  sub-dialog, Enter in the test field never saves the job.
+  New render state `editor-exclude-check`.
+
+
 ### Browser: modern-site matrix + subresource time budget
 
 AI-assisted. No new dependencies.

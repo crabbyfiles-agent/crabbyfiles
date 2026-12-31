@@ -22,6 +22,7 @@
 //!     CRABBY_BACKUP_RENDER_STATE=health|restore-plan|
 //!     restore-empty|verified|restored|restore-conflict|
 //!     jobs-error|editor-new|editor-edit|editor-error|
+//!     editor-exclude-check|
 //!     backup-progress|bundle|manage-keys|manage-shared|
 //!     manage-orch|rotate|timeline|shared|orchestration|
 //!     service|verify-schedule picks the rendered state,
@@ -388,6 +389,10 @@ struct EditorState {
     /// empty = no auto-sign). Saving never drops either field
     /// silently: both round-trip through the draft.
     signing_key_file: String,
+    /// Exclude-pattern check sub-dialog (diagnostics + test
+    /// path verdict/trace over the patterns as typed).
+    exclude_check_open: bool,
+    exclude_test_path: String,
 }
 
 impl EditorState {
@@ -406,6 +411,8 @@ impl EditorState {
             confirm_delete: false,
             orchestration: String::new(),
             signing_key_file: String::new(),
+            exclude_check_open: false,
+            exclude_test_path: String::new(),
         }
     }
     fn from_job(job: &BackupJob) -> Self {
@@ -432,6 +439,8 @@ impl EditorState {
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
+            exclude_check_open: false,
+            exclude_test_path: String::new(),
         }
     }
     fn field_mut(&mut self, id: &str) -> Option<&mut String> {
@@ -444,6 +453,7 @@ impl EditorState {
             "editor-field:retention" => Some(&mut self.retention),
             "editor-field:orchestration" => Some(&mut self.orchestration),
             "editor-field:signing-key" => Some(&mut self.signing_key_file),
+            "editor-field:exclude-test-path" => Some(&mut self.exclude_test_path),
             _ => None,
         }
     }
@@ -468,6 +478,73 @@ impl EditorState {
                 }
             },
         })
+    }
+}
+
+/// Live view of the editor's exclude patterns as typed:
+/// pattern/warning counts for the editor strip plus the full
+/// report lines for the check dialog. Patterns are split
+/// exactly like the field grammar (comma/newline) but
+/// duplicates are kept, so the duplicate diagnostic can fire
+/// on what the author typed (saving dedups silently). The
+/// verdict/trace/diagnostic wording is the core report's, the
+/// same lines `--exclude-check` prints; chrome is localized.
+struct ExcludeCheckView {
+    patterns: usize,
+    warnings: usize,
+    parse_error: Option<String>,
+    lines: Vec<String>,
+}
+
+fn exclude_check_view(excludes_text: &str, test_path: &str) -> ExcludeCheckView {
+    let patterns: Vec<String> = excludes_text
+        .split([',', '\n'])
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(str::to_string)
+        .collect();
+    let count = patterns.len();
+    let set = match ExcludeSet::parse_all(&patterns) {
+        Ok(set) => set,
+        Err(e) => {
+            return ExcludeCheckView {
+                patterns: count,
+                warnings: 0,
+                parse_error: Some(e.to_string()),
+                lines: vec![format!("error: {e}")],
+            };
+        }
+    };
+    let test_path = test_path.trim();
+    if test_path.is_empty() {
+        let diagnostics = set.diagnose();
+        let mut lines: Vec<String> = diagnostics
+            .iter()
+            .map(|d| format!("warning: {}", d.message))
+            .collect();
+        if lines.is_empty() {
+            lines.push("no pattern warnings".to_string());
+        }
+        return ExcludeCheckView {
+            patterns: count,
+            warnings: diagnostics.len(),
+            parse_error: None,
+            lines,
+        };
+    }
+    match set.check_paths(&[test_path.to_string()]) {
+        Ok(report) => ExcludeCheckView {
+            patterns: count,
+            warnings: report.diagnostics.len(),
+            parse_error: None,
+            lines: report.lines(),
+        },
+        Err(e) => ExcludeCheckView {
+            patterns: count,
+            warnings: set.diagnose().len(),
+            parse_error: None,
+            lines: vec![format!("error: {e}")],
+        },
     }
 }
 
@@ -1365,8 +1442,44 @@ impl App {
     fn register_hits(&mut self, w: f32, h: f32) {
         self.hits.clear();
         if self.editor.is_some() {
-            let d = editor_dialog_rect(w, h);
             let editor = self.editor.as_ref().unwrap();
+            if editor.exclude_check_open {
+                // Modal over the editor: only its own controls.
+                let d = exclude_check_dialog_rect(w, h);
+                self.hits.push_semantic(
+                    d,
+                    "exclude-check-dialog",
+                    HitMeta::button(tr(&self.locale, "a11y.exclude_dialog", &[]))
+                        .role(ui::Role::Dialog)
+                        .disabled(true),
+                );
+                let view = exclude_check_view(&editor.excludes, &editor.exclude_test_path);
+                self.hits.push_semantic(
+                    Rect::new(d.x() + 24.0, d.y() + 150.0, d.width() - 48.0, 300.0),
+                    "exclude-check-report",
+                    HitMeta::button(view.lines.join("; "))
+                        .role(ui::Role::Label)
+                        .disabled(true),
+                );
+                self.hits.push_semantic(
+                    exclude_check_field_rect(d),
+                    "editor-field:exclude-test-path",
+                    HitMeta::button(format!(
+                        "{}: {}",
+                        tr(&self.locale, "editor.exclude_test_label", &[]),
+                        editor.exclude_test_path
+                    ))
+                    .role(ui::Role::TextField),
+                );
+                self.hits.push_semantic(
+                    exclude_check_close_rect(d),
+                    "exclude-check-close",
+                    HitMeta::button(tr(&self.locale, "a11y.close_exclude_check", &[]))
+                        .shortcut("Esc"),
+                );
+                return;
+            }
+            let d = editor_dialog_rect(w, h);
             let title_key = if editor.editing_id.is_some() {
                 "editor.edit_title"
             } else {
@@ -1421,6 +1534,32 @@ impl App {
                     HitMeta::button(tr(&self.locale, "editor.error", &[("error", error)]))
                         .role(ui::Role::Label)
                         .disabled(true),
+                );
+            }
+            if d.height() >= 640.0 {
+                let view = exclude_check_view(&editor.excludes, "");
+                let summary = match &view.parse_error {
+                    Some(_) => tr(&self.locale, "editor.exclude_summary_error", &[]),
+                    None => tr(
+                        &self.locale,
+                        "editor.exclude_summary",
+                        &[
+                            ("patterns", &view.patterns.to_string()),
+                            ("warnings", &view.warnings.to_string()),
+                        ],
+                    ),
+                };
+                self.hits.push_semantic(
+                    Rect::new(d.x() + 24.0, d.bottom() - 122.0, d.width() - 262.0, 32.0),
+                    "editor-exclude-summary",
+                    HitMeta::button(summary)
+                        .role(ui::Role::Label)
+                        .disabled(true),
+                );
+                self.hits.push_semantic(
+                    editor_exclude_check_rect(w, h),
+                    "editor-exclude-check",
+                    HitMeta::button(tr(&self.locale, "editor.exclude_check", &[])),
                 );
             }
             let (delete_btn, cancel_btn, save_btn) = editor_button_rects(w, h);
@@ -2554,6 +2693,18 @@ impl App {
                 self.pending_focus = Some("edit-job".into());
             }
             "editor-delete" => self.delete_editor_job(),
+            "editor-exclude-check" => {
+                if let Some(editor) = &mut self.editor {
+                    editor.exclude_check_open = true;
+                }
+                self.pending_focus = Some("editor-field:exclude-test-path".into());
+            }
+            "exclude-check-close" => {
+                if let Some(editor) = &mut self.editor {
+                    editor.exclude_check_open = false;
+                }
+                self.pending_focus = Some("editor-exclude-check".into());
+            }
             "editor-enabled" => {
                 if let Some(editor) = &mut self.editor {
                     editor.enabled = !editor.enabled;
@@ -2828,7 +2979,17 @@ impl App {
                 .unwrap_or(false);
             match key {
                 Key::Escape => {
-                    self.activate("editor-cancel");
+                    // Esc closes the exclude-check sub-dialog
+                    // first; the editor (and its edits) stay.
+                    if self
+                        .editor
+                        .as_ref()
+                        .is_some_and(|editor| editor.exclude_check_open)
+                    {
+                        self.activate("exclude-check-close");
+                    } else {
+                        self.activate("editor-cancel");
+                    }
                     return true;
                 }
                 Key::Tab => {
@@ -2869,7 +3030,12 @@ impl App {
                     return true;
                 }
                 Key::Enter if in_field => {
-                    self.save_editor();
+                    // Enter in the test-path field must not save
+                    // the job from under the check dialog; the
+                    // verdict is already live.
+                    if focused.as_deref() != Some("editor-field:exclude-test-path") {
+                        self.save_editor();
+                    }
                     return true;
                 }
                 Key::Down | Key::Up => {
@@ -7614,6 +7780,25 @@ fn editor_button_rects(w: f32, h: f32) -> (Rect, Rect, Rect) {
         Rect::new(d.right() - 24.0 - 138.0, d.bottom() - 56.0, 138.0, 36.0),
     )
 }
+fn editor_exclude_check_rect(w: f32, h: f32) -> Rect {
+    let d = editor_dialog_rect(w, h);
+    Rect::new(d.right() - 24.0 - 190.0, d.bottom() - 122.0, 190.0, 32.0)
+}
+
+fn exclude_check_dialog_rect(w: f32, h: f32) -> Rect {
+    let dw = (w - 120.0).min(680.0);
+    let dh = (h - 80.0).min(560.0);
+    Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
+}
+
+fn exclude_check_field_rect(d: Rect) -> Rect {
+    Rect::new(d.x() + 24.0, d.y() + 92.0, d.width() - 48.0, 34.0)
+}
+
+fn exclude_check_close_rect(d: Rect) -> Rect {
+    Rect::new(d.right() - 24.0 - 138.0, d.bottom() - 56.0, 138.0, 36.0)
+}
+
 fn cancel_backup_rect(w: f32, h: f32) -> Rect {
     Rect::new(w - 24.0 - 150.0, h - 44.0, 150.0, 32.0)
 }
@@ -8137,6 +8322,13 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
     if app.editor.is_some() {
         draw_editor(app, text, &mut p, w, h);
+        if app
+            .editor
+            .as_ref()
+            .is_some_and(|editor| editor.exclude_check_open)
+        {
+            draw_exclude_check_dialog(app, text, &mut p, w, h);
+        }
     }
     // One registry for pointer/keyboard/AT: sync, ring, publish.
     app.sync_a11y(w, h);
@@ -10384,6 +10576,41 @@ fn draw_editor(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         13.5,
         pal.text,
     );
+    if d.height() >= 640.0 {
+        // Live exclude summary + check entry point, in the
+        // strip between the last field and the error line.
+        let view = exclude_check_view(&editor.excludes, "");
+        let (summary, color) = match &view.parse_error {
+            Some(_) => (tr(&app.locale, "editor.exclude_summary_error", &[]), CRAB),
+            None => (
+                tr(
+                    &app.locale,
+                    "editor.exclude_summary",
+                    &[
+                        ("patterns", &view.patterns.to_string()),
+                        ("warnings", &view.warnings.to_string()),
+                    ],
+                ),
+                if view.warnings > 0 { CRAB } else { pal.muted },
+            ),
+        };
+        text.draw(
+            p,
+            &text.fit(&summary, 12.5, d.width() - 262.0),
+            d.x() + 24.0,
+            d.bottom() - 100.0,
+            12.5,
+            color,
+        );
+        button(
+            app,
+            text,
+            p,
+            editor_exclude_check_rect(w, h),
+            &tr(&app.locale, "editor.exclude_check", &[]),
+            false,
+        );
+    }
     if editor.confirm_delete {
         text.draw(
             p,
@@ -10431,6 +10658,131 @@ fn draw_editor(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     );
 }
 
+/// Exclude-pattern check over the editor: diagnostics for the
+/// patterns as typed, plus a live verdict + trace for one test
+/// path (trailing `/` = directory), the same report
+/// `--exclude-check` prints. Read-only; nothing is saved.
+fn draw_exclude_check_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let pal = &app.pal;
+    let Some(editor) = &app.editor else { return };
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let d = exclude_check_dialog_rect(w, h);
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    p.rounded_rect(d, 16.0, pal.dialog);
+    p.border(d, 16.0, 1.0, pal.border);
+    text.draw(
+        p,
+        &tr(&app.locale, "editor.exclude_dialog_title", &[]),
+        d.x() + 24.0,
+        d.y() + 42.0,
+        19.0,
+        pal.text,
+    );
+    text.draw_right(
+        p,
+        &tr(&app.locale, "dialog.esc_close", &[]),
+        d.right() - 24.0,
+        d.y() + 42.0,
+        12.0,
+        pal.muted,
+        false,
+    );
+    text.draw(
+        p,
+        &text.fit(
+            &tr(&app.locale, "editor.exclude_test_label", &[]),
+            12.0,
+            d.width() - 48.0,
+        ),
+        d.x() + 24.0,
+        d.y() + 84.0,
+        12.0,
+        pal.muted,
+    );
+    let field = exclude_check_field_rect(d);
+    let focused = app.a11y.focused_id() == Some("editor-field:exclude-test-path");
+    p.rounded_rect(field, 8.0, pal.panel_alt);
+    p.border(
+        field,
+        8.0,
+        if focused { 2.0 } else { 1.0 },
+        if focused { CRAB } else { pal.border },
+    );
+    let shown = if editor.exclude_test_path.is_empty() {
+        tr(&app.locale, "editor.exclude_test_hint", &[])
+    } else {
+        editor.exclude_test_path.clone()
+    };
+    text.draw(
+        p,
+        &text.fit(&shown, 13.5, field.width() - 24.0),
+        field.x() + 12.0,
+        field.center().y + 5.0,
+        13.5,
+        if editor.exclude_test_path.is_empty() {
+            pal.faint
+        } else {
+            pal.text
+        },
+    );
+    if focused {
+        let caret_x = field.x() + 12.0 + text.width(&shown, 13.5) + 2.0;
+        p.fill_rect(
+            Rect::new(caret_x.min(field.right() - 6.0), field.y() + 8.0, 2.0, 20.0),
+            CRAB,
+        );
+    }
+    let view = exclude_check_view(&editor.excludes, &editor.exclude_test_path);
+    let mut ly = d.y() + 162.0;
+    for line in view.lines.iter().take(14) {
+        if ly > d.bottom() - 76.0 {
+            break;
+        }
+        let color = if line.starts_with("warning:") || line.starts_with("error:") {
+            CRAB
+        } else {
+            pal.text
+        };
+        text.draw(
+            p,
+            &text.fit(line, 12.5, d.width() - 48.0),
+            d.x() + 24.0,
+            ly,
+            12.5,
+            color,
+        );
+        ly += 22.0;
+    }
+    if view.lines.len() > 14 {
+        text.draw(
+            p,
+            &tr(
+                &app.locale,
+                "editor.exclude_more",
+                &[("count", &(view.lines.len() - 14).to_string())],
+            ),
+            d.x() + 24.0,
+            ly,
+            12.0,
+            pal.faint,
+        );
+    }
+    button(
+        app,
+        text,
+        p,
+        exclude_check_close_rect(d),
+        &tr(&app.locale, "action.close", &[]),
+        false,
+    );
+}
+
 // ---------- input ----------
 fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     // Registry is rebuilt so clicks work even before first draw
@@ -10448,7 +10800,15 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         None => {
             // Click outside a modal dialog dismisses it (legacy),
             // except the editor: unsaved edits need Cancel/Esc.
-            if app.editor.is_some() {
+            if app
+                .editor
+                .as_ref()
+                .is_some_and(|editor| editor.exclude_check_open)
+            {
+                if !exclude_check_dialog_rect(w, h).contains(pt) {
+                    app.activate("exclude-check-close");
+                }
+            } else if app.editor.is_some() {
             } else if app.timeline_dialog {
                 app.activate("timeline-close");
             } else if app.shared_dialog {
@@ -10526,6 +10886,7 @@ enum RenderState {
     EditorNew,
     EditorEdit,
     EditorError,
+    EditorExcludeCheck,
     BackupProgress,
     Bundle,
     ManageKeys,
@@ -10569,6 +10930,7 @@ fn parse_render_state(v: &str) -> Option<RenderState> {
         "editor-new" => Some(RenderState::EditorNew),
         "editor-edit" => Some(RenderState::EditorEdit),
         "editor-error" => Some(RenderState::EditorError),
+        "editor-exclude-check" => Some(RenderState::EditorExcludeCheck),
         "backup-progress" => Some(RenderState::BackupProgress),
         "bundle" => Some(RenderState::Bundle),
         "manage-keys" => Some(RenderState::ManageKeys),
@@ -10711,6 +11073,22 @@ fn apply_render_state(app: &mut App, state: RenderState) {
             app.jobs_path = Some(App::demo_root().join("editor-error-jobs.txt"));
             app.save_editor();
             app.pending_focus = Some("editor-field:destination".into());
+        }
+        RenderState::EditorExcludeCheck => {
+            // Editor with a duplicate + matches-everything
+            // pattern list and a test path, check dialog open:
+            // warnings, verdict and trace all visible. Nothing
+            // is saved for a shot.
+            let mut editor = EditorState::blank();
+            editor.name = "Documents".into();
+            editor.sources = "~/Documents".into();
+            editor.destination = "/media/backup/crabby".into();
+            editor.excludes = "*.tmp, build/, !build/keep.txt, *.tmp, **".into();
+            editor.exclude_test_path = "build/output.tmp".into();
+            editor.exclude_check_open = true;
+            app.editor = Some(editor);
+            app.jobs_path = Some(App::demo_root().join("editor-exclude-check-jobs.txt"));
+            app.pending_focus = Some("editor-field:exclude-test-path".into());
         }
         RenderState::BackupProgress => {
             // Mid-backup footer: progress bar + cancel. A dummy
@@ -14460,6 +14838,7 @@ mod gui_wiring_tests {
             RenderState::EditorNew,
             RenderState::EditorEdit,
             RenderState::EditorError,
+            RenderState::EditorExcludeCheck,
             RenderState::BackupProgress,
         ] {
             for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
@@ -14878,6 +15257,81 @@ mod gui_wiring_tests {
         assert!(app.handle_key(Key::Escape, Modifiers::NONE));
         assert!(!app.timeline_dialog);
         assert_eq!(parse_render_state("timeline"), Some(RenderState::Timeline));
+    }
+    #[test]
+    fn editor_exclude_check_dialog_wiring() {
+        let mut app = App::with_jobs_path(ThemeKind::Light, None);
+        let mut editor = EditorState::blank();
+        editor.excludes = "*.tmp, build/, !build/keep.txt, *.tmp".into();
+        app.editor = Some(editor);
+        // Live summary counts duplicates as typed.
+        let view = exclude_check_view("*.tmp, build/, !build/keep.txt, *.tmp", "");
+        assert_eq!(view.patterns, 4);
+        assert!(view.warnings >= 1, "duplicate warning: {:?}", view.lines);
+        assert!(view.lines.iter().any(|l| l.starts_with("warning:")));
+        // Parse errors and bad test paths refuse by name.
+        let bad = exclude_check_view("[unclosed", "");
+        assert!(bad.parse_error.is_some(), "{:?}", bad.lines);
+        let bad_path = exclude_check_view("*.tmp", "../escape.txt");
+        assert!(
+            bad_path.lines.iter().any(|l| l.starts_with("error:")),
+            "{:?}",
+            bad_path.lines
+        );
+        // Verdict + trace for a test path, re-include wins.
+        let kept = exclude_check_view("build/, !build/keep.txt", "build/keep.txt");
+        assert!(
+            kept.lines.iter().any(|l| l.contains("backed up")),
+            "{:?}",
+            kept.lines
+        );
+        assert!(
+            kept.lines.iter().any(|l| l.contains("(deciding)")),
+            "{:?}",
+            kept.lines
+        );
+        // Open from the editor; modal registration swaps over.
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"editor-exclude-check"), "{ids:?}");
+        assert!(ids.contains(&"editor-exclude-summary"), "{ids:?}");
+        app.activate("editor-exclude-check");
+        assert!(app.editor.as_ref().unwrap().exclude_check_open);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"editor-field:exclude-test-path"), "{ids:?}");
+        assert!(ids.contains(&"exclude-check-close"), "{ids:?}");
+        assert!(!ids.contains(&"editor-save"), "modal: {ids:?}");
+        // Typing the test path; Enter must not save the job.
+        app.pending_focus = Some("editor-field:exclude-test-path".into());
+        app.sync_a11y(1180.0, 760.0);
+        for c in "build/output.tmp".chars() {
+            assert!(app.handle_key(Key::Char(c), Modifiers::NONE));
+        }
+        assert_eq!(
+            app.editor.as_ref().unwrap().exclude_test_path,
+            "build/output.tmp"
+        );
+        assert!(app.handle_key(Key::Enter, Modifiers::NONE));
+        assert!(app.editor.is_some(), "Enter in test field saved/closed");
+        let view = exclude_check_view(
+            &app.editor.as_ref().unwrap().excludes,
+            &app.editor.as_ref().unwrap().exclude_test_path,
+        );
+        assert!(
+            view.lines.iter().any(|l| l.contains("excluded")),
+            "{:?}",
+            view.lines
+        );
+        // Esc closes only the sub-dialog, edits intact.
+        assert!(app.handle_key(Key::Escape, Modifiers::NONE));
+        let editor = app.editor.as_ref().expect("editor stays open");
+        assert!(!editor.exclude_check_open);
+        assert_eq!(editor.excludes, "*.tmp, build/, !build/keep.txt, *.tmp");
+        assert_eq!(
+            parse_render_state("editor-exclude-check"),
+            Some(RenderState::EditorExcludeCheck)
+        );
     }
     #[test]
     fn shared_store_dialog_plan_confirm_and_gc() {
