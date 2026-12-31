@@ -142,7 +142,7 @@ acceleration, never a requirement.
 
 | Budget | Target | Measured (Linux VM/Xvfb, 2026-12-31) |
 |---|---|---|
-| Idle memory | ≤ 30 MiB | ~34.7 MiB RSS small folder after font mmap (was ~52.5 MiB; still over target); 79.6 MiB with 100k folder open pre-mmap, stable by 2 s |
+| Idle memory | ≤ 30 MiB | ~28.1 MiB RSS small folder after font mmap + framebuffer lever (was ~52.5 MiB; under target 2026-12-31); 79.6 MiB with 100k folder open pre-mmap, stable by 2 s |
 | Cold start | ≤ 300 ms | `--version` process proxy 7-9 ms; window settle not re-measured headless (2026-12-13: window ~6 ms, settle ~27 ms) |
 | Binary size | single file, small | 11.8 MiB release explorer binary (12,342,232 B); Linux zip 5.3 MiB |
 | 100k-file folder | no freeze, 60 fps scroll target | virtualized lists; RSS stable by 2 s under Xvfb CPU presentation; scroll fps not re-measured headless (owed) |
@@ -161,10 +161,12 @@ NotoSansCJK-Regular.ttc heap copy loaded for fallback text;
 font files are now memory-mapped read-only on Unix (heap-read
 fallback elsewhere), cutting small-folder idle RSS from
 53,768 kB to ~35,600 kB (heap 37.2 MB -> 11.0 MB, CJK
-resident ~1.2 MB file-backed). Still over the ≤30 MiB target;
-remaining mass is three 1180x760 framebuffers (app + damage
-previous + X11 present, ~10.3 MiB) and touched binary pages.
-Details: `docs/PERFORMANCE.md`.
+resident ~1.2 MB file-backed). Framebuffer follow-up same
+day: previous-frame damage diff is now 16x16 tile hashes
+(~56 KiB, tile-aligned damage superset) and X11 presents
+directly from the caller's framebuffer, removing two of the
+three 1180x760 framebuffers; idle RSS ~28,800 kB (~28.1 MiB),
+under the ≤30 MiB target. Details: `docs/PERFORMANCE.md`.
 
 ## Current status (honest)
 

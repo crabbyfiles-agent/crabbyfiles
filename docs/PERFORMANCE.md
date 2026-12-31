@@ -34,6 +34,30 @@ heap 11.0 MB, CJK collection resident 1,228 kB file-backed.
 Still over target; the next levers are the triple
 framebuffer and binary size, not fonts.
 
+## Idle RSS 2026-12-31: framebuffer lever (34.7 -> ~28.1 MiB)
+
+Two of the three 1180x760x4 framebuffers are gone. The
+explorer's previous-frame damage diff now retains one 128-bit
+hash per 16x16 tile (~56 KiB) instead of the full previous
+frame; damage is the tile-aligned bounding box of changed
+tiles, a superset of the exact pixel box, so present copies a
+few unchanged pixels and shows identical output (identical
+frames still skip present; a GPU-presented frame invalidates
+the hashes so the next CPU present is a full frame). The X11
+present path no longer keeps its own framebuffer copy:
+`XPutImage` consumes the caller's framebuffer synchronously,
+so the image points at it for the call and is nulled after.
+Wayland shm buffers and the Windows retained WM_PAINT frame
+are unchanged.
+
+After (Xvfb, small folder, fresh HOME,
+`CRABBY_INDEX_DISABLE=1 CRABBY_WIZARD=0 CRABBY_A11Y_DISABLE=1`):
+28,816/28,716/28,900 kB over three runs (~28.1 MiB), under
+the ≤30 MiB idle budget. Same-harness before/after with the
+wizard/index/a11y enabled: 36,708/36,884/36,760 kB ->
+30,008/29,624/29,476 kB. Window settle and 100k scroll fps
+remain owed on a real display.
+
 ## How to measure
 
 `CRABBY_PERF_LOG=1` prints one line on exit:
