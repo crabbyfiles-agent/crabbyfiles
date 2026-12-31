@@ -134,7 +134,10 @@ fn env_accent(raw: Option<std::ffi::OsString>) -> Result<Option<AccentChoice>, S
                 .into_string()
                 .map_err(|_| "CRABBY_NOTIFICATIONS_ACCENT is not valid UTF-8".to_string())?;
             AccentChoice::from_name(&v).map(Some).ok_or_else(|| {
-                format!("unknown CRABBY_NOTIFICATIONS_ACCENT {v:?} (coral|teal|navy)")
+                format!(
+                    "unknown CRABBY_NOTIFICATIONS_ACCENT {} (coral|teal|navy)",
+                    echo_bounded(&v)
+                )
             })
         }
     }
@@ -153,7 +156,8 @@ fn env_ui_state(raw: Option<std::ffi::OsString>) -> Result<Option<UiState>, Stri
                 "loading" => Ok(Some(UiState::Loading)),
                 "dialog" => Ok(Some(UiState::Dialog)),
                 _ => Err(format!(
-                    "unknown CRABBY_NOTIFICATIONS_STATE {v:?} (empty|error|loading|dialog)"
+                    "unknown CRABBY_NOTIFICATIONS_STATE {} (empty|error|loading|dialog)",
+                    echo_bounded(&v)
                 )),
             }
         }
@@ -184,7 +188,10 @@ fn env_render_size(raw: Option<std::ffi::OsString>) -> Result<Option<(u32, u32)>
                 .into_string()
                 .map_err(|_| "CRABBY_NOTIFICATIONS_RENDER_SIZE is not valid UTF-8".to_string())?;
             parse_render_size(&v).map(Some).ok_or_else(|| {
-                format!("invalid CRABBY_NOTIFICATIONS_RENDER_SIZE {v:?} (WxH, 1000x720..3840x2160)")
+                format!(
+                    "invalid CRABBY_NOTIFICATIONS_RENDER_SIZE {} (WxH, 1000x720..3840x2160)",
+                    echo_bounded(&v)
+                )
             })
         }
     }
@@ -304,25 +311,17 @@ fn hit_dec(s: &str) -> String {
 /// Bounded escaped echo for CLI success lines: an app id or
 /// path containing newlines/ANSI must not forge log lines.
 fn echo_bounded(v: &str) -> String {
-    let capped: String = v.chars().take(128).collect();
-    if v.chars().count() > 128 {
-        format!("{capped:?}...")
-    } else {
-        format!("{capped:?}")
-    }
+    // Bounded scan (the old form counted every char of a
+    // hostile megabyte value to decide on the marker),
+    // control/bidi stripped, credential-shaped values
+    // masked, escaped for the terminal.
+    format!("{:?}", crabby_notifications::bounded::echo_bounded(v, 128))
 }
 
 /// Hostile app/action names must not forge status lines or
 /// spoof direction: strip controls/bidi marks, cap length.
 fn status_safe(v: &str) -> String {
-    let cleaned: String = v
-        .chars()
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
-        })
-        .take(64)
-        .collect();
+    let cleaned: String = crabby_notifications::bounded::echo_bounded(v, 64);
     if cleaned.trim().is_empty() {
         "(unnamed)".into()
     } else {

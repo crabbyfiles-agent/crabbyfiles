@@ -873,7 +873,11 @@ impl NotificationServer {
             self.event_log
                 .drain(..self.event_log.len() - (MAX_EVENT_LOG - 1));
         }
-        self.event_log.push(sanitize_text(&line, 240, false));
+        self.event_log.push(sanitize_text(
+            &crate::bounded::redact_secret_shaped(&line),
+            240,
+            false,
+        ));
     }
 
     fn queue_closed(&mut self, id: u64, reason: &CloseReason) {

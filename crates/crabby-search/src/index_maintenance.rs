@@ -1119,7 +1119,10 @@ pub fn plan_index_maintenance(
     for root in roots.iter().take(MAX_ROOTS) {
         let label: String = root.label.chars().take(MAX_LABEL_CHARS).collect();
         if !seen_labels.insert(label.to_ascii_lowercase()) {
-            warnings.push(format!("duplicate root label {label:?} ignored"));
+            warnings.push(format!(
+                "duplicate root label {:?} ignored",
+                crate::bounded::echo_bounded(&label, 128)
+            ));
             continue;
         }
         let age = root

@@ -1209,20 +1209,19 @@ pub fn discover_local_clock(
         return Err("--offset-min and --tz are mutually exclusive".into());
     }
     if let Some(name) = explicit_zone_name {
+        // Bounded length label: counting a hostile
+        // megabyte name whole just to refuse it is the
+        // scan the refusal exists to avoid.
+        let name_len = match name.chars().take(65).count() {
+            n @ 0..=64 => format!("{n} chars"),
+            _ => "over 64 chars".to_string(),
+        };
         if !valid_zone_name(name) {
-            return Err(format!(
-                "invalid timezone name ({} chars)",
-                name.chars().count()
-            ));
+            return Err(format!("invalid timezone name ({name_len})"));
         }
         return load_zone_named(name, &zoneinfo_roots())
             .map(LocalClock::Zone)
-            .ok_or_else(|| {
-                format!(
-                    "timezone ({} chars) not found in zoneinfo",
-                    name.chars().count()
-                )
-            });
+            .ok_or_else(|| format!("timezone ({name_len}) not found in zoneinfo"));
     }
     if let Some(min) = explicit_offset_min {
         // Clamp extreme caller values to the same range the

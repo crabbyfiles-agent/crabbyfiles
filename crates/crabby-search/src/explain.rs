@@ -174,7 +174,10 @@ impl QueryExplanation {
             out.push_str("conversion: ");
             out.push_str(answer);
         }
-        out
+        // The summary quotes query terms back into rendered /
+        // announced text and agent views: a credential-shaped
+        // term (`token=...`) is masked, not echoed.
+        crate::bounded::redact_secret_shaped(&out)
     }
 }
 
