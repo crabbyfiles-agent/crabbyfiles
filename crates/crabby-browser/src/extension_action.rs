@@ -1398,10 +1398,7 @@ impl ExtensionActionUi {
     /// registry/storage state format.
     pub fn save_state(&self) -> String {
         fn field(out: &mut String, value: &str) {
-            out.push_str(&value.len().to_string());
-            out.push('\n');
-            out.push_str(value);
-            out.push('\n');
+            foundation::field::write_len_field(out, value)
         }
         let mut out = String::from("CRABBY-EXTENSION-ACTION-UI 1\n");
         field(&mut out, &self.pinned.len().to_string());
