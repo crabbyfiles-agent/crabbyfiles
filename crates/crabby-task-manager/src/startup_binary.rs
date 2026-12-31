@@ -185,7 +185,9 @@ impl BplistReader<'_> {
                 self.charge_payload(info.checked_mul(2)?)?;
                 let bytes = self.payload(pos, info.checked_mul(2)?)?;
                 let units: Vec<u16> = bytes
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|c| u16::from_be_bytes([c[0], c[1]]))
                     .collect();
                 // Strict: unpaired surrogates refuse the file
@@ -759,7 +761,7 @@ fn env_block_text(block: &[u8]) -> Result<Option<String>, String> {
         .ok_or_else(|| "truncated environment block".to_string())?;
     let mut units = Vec::new();
     let mut terminated_at = None;
-    for (i, pair) in uni_raw.chunks_exact(2).enumerate() {
+    for (i, pair) in uni_raw.as_chunks::<2>().0.iter().enumerate() {
         let unit = u16::from_le_bytes([pair[0], pair[1]]);
         if unit == 0 {
             terminated_at = Some(i);
@@ -1009,7 +1011,9 @@ pub fn parse_windows_shortcut(bytes: &[u8]) -> Result<ParsedWindowsShortcut, Str
         *pos = start + byte_len;
         let text = if unicode {
             let units: Vec<u16> = raw
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .collect();
             String::from_utf16(&units).map_err(|_| "StringData is not valid UTF-16".to_string())?
