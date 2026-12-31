@@ -2073,7 +2073,10 @@ impl TimeLanguageSettings {
         }
         for id in &self.keyboard.layouts {
             if keyboard_layout(id).is_none() {
-                err("keyboard.layouts", format!("unknown layout {id:?}"));
+                err(
+                    "keyboard.layouts",
+                    format!("unknown layout {id:?}", id = crate::core::bounded_echo(id)),
+                );
             }
         }
         let mut layouts = self.keyboard.layouts.clone();
@@ -2370,7 +2373,10 @@ impl TimeLanguageSettings {
         let mut bad = |field: &'static str, value: &str| {
             errs.push(ValidationError::new(
                 field,
-                format!("invalid value {value:?}, using default"),
+                format!(
+                    "invalid value {value:?}, using default",
+                    value = crate::core::bounded_echo(value)
+                ),
             ));
         };
         // Duplicate keys: first value wins (proof30), so an

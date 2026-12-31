@@ -5169,7 +5169,8 @@ impl PolicySurface {
             PolicyAction::Set { scope, id, state } => {
                 let Some(def) = policy_def(id) else {
                     return SurfaceOutcome::refused(format!(
-                        "unknown policy {id:?}: only policies Crabby honours are listed"
+                        "unknown policy {id:?}: only policies Crabby honours are listed",
+                        id = crate::core::bounded_echo(id)
                     ));
                 };
                 if !allow_loosen
@@ -5572,7 +5573,8 @@ impl SearchSurface {
                     SEARCH_BOOL_PREFS.iter().find(|(k, _, _)| k == key)
                 else {
                     return SurfaceOutcome::refused(format!(
-                        "unknown search pref {key:?} (allowlisted scalar prefs only)"
+                        "unknown search pref {key:?} (allowlisted scalar prefs only)",
+                        key = crate::core::bounded_echo(key)
                     ));
                 };
                 if !allow_loosen && *on != *tightening && self.bool_value(key) == *tightening {
@@ -5590,7 +5592,10 @@ impl SearchSurface {
                 let Some((_, label, min, max)) =
                     SEARCH_NUMBER_PREFS.iter().find(|(k, _, _, _)| k == key)
                 else {
-                    return SurfaceOutcome::refused(format!("unknown search number pref {key:?}"));
+                    return SurfaceOutcome::refused(format!(
+                        "unknown search number pref {key:?}",
+                        key = crate::core::bounded_echo(key)
+                    ));
                 };
                 if value < min || value > max {
                     return SurfaceOutcome::refused(format!(
@@ -5662,11 +5667,7 @@ impl SearchSurface {
                 // rule); only a missing file starts empty.
                 let Some(disk_text) =
                     crate::read_text_capped(path, crate::settings::MAX_SETTINGS_BYTES)
-                        .or_else(|| {
-                            std::fs::symlink_metadata(path)
-                                .is_err()
-                                .then(String::new)
-                        })
+                        .or_else(|| std::fs::symlink_metadata(path).is_err().then(String::new))
                 else {
                     return SurfaceOutcome::refused(
                         "search write refused: settings document unreadable or oversize; \
@@ -5826,7 +5827,8 @@ impl PlansSurface {
             } => {
                 let Some(media) = plans::MemberMedia::from_slug(media) else {
                     out.push(format!(
-                        "refused:unknown media {media:?} (hdd, ssd, nvme, unknown)"
+                        "refused:unknown media {media:?} (hdd, ssd, nvme, unknown)",
+                        media = crate::core::bounded_echo(media)
                     ));
                     return out;
                 };
@@ -5863,7 +5865,8 @@ impl PlansSurface {
             } => {
                 let Some(resiliency) = plans::PoolResiliency::from_slug(resiliency) else {
                     out.push(format!(
-                        "refused:unknown resiliency {resiliency:?} (simple, mirror, parity)"
+                        "refused:unknown resiliency {resiliency:?} (simple, mirror, parity)",
+                        resiliency = crate::core::bounded_echo(resiliency)
                     ));
                     return out;
                 };
@@ -5887,7 +5890,8 @@ impl PlansSurface {
                         Some(m) => parsed.push(m),
                         None => {
                             out.push(format!(
-                                "refused:member spec {spec:?} must be id:size_bytes:media:flags"
+                                "refused:member spec {spec:?} must be id:size_bytes:media:flags",
+                                spec = crate::core::bounded_echo(spec)
                             ));
                             return out;
                         }
@@ -5944,8 +5948,7 @@ impl PlansSurface {
                             "key+password" => probes::OfferedAuth::PasswordAndKey,
                             other => {
                                 out.push(format!(
-                                    "refused:offered auth must be key, password or key+password, not {other:?}"
-                                ));
+                                    "refused:offered auth must be key, password or key+password, not {other:?}", other = crate::core::bounded_echo(other)));
                                 return out;
                             }
                         };
@@ -5983,8 +5986,7 @@ impl PlansSurface {
                     .unwrap_or(0);
                 out.push(format!("stored_modems:{modems}"));
                 out.push(format!(
-                    "dial_refused:no modem readiness is known for {number:?}; nothing dials from a preview"
-                ));
+                    "dial_refused:no modem readiness is known for {number:?}; nothing dials from a preview", number = crate::core::bounded_echo(number)));
             }
             PlanRequest::SpeechCalibration {
                 voice_id,
@@ -6228,7 +6230,8 @@ impl SoundSurface {
                 if let Some(id) = id {
                     if !valid_token(id, 128) {
                         return Err(SurfaceOutcome::refused(format!(
-                            "device id {id:?} refused: not a plain device token"
+                            "device id {id:?} refused: not a plain device token",
+                            id = crate::core::bounded_echo(id)
                         )));
                     }
                 }
@@ -6598,8 +6601,7 @@ impl PowerSurface {
                     .get(field)
                     .ok_or_else(|| {
                         SurfaceOutcome::refused(format!(
-                            "timeout field {field:?} refused: use dim, screen, lock, sleep or hibernate"
-                        ))
+                            "timeout field {field:?} refused: use dim, screen, lock, sleep or hibernate", field = crate::core::bounded_echo(field)))
                     })?;
                 // Longer (or never) is a loosening for lock/screen.
                 let loosens = match (current, minutes) {
@@ -6627,7 +6629,8 @@ impl PowerSurface {
                     "sleep" => next.buttons.sleep_button = *action,
                     other => {
                         return Err(SurfaceOutcome::refused(format!(
-                            "button {other:?} refused: use lid-ac, lid-battery, power or sleep"
+                            "button {other:?} refused: use lid-ac, lid-battery, power or sleep",
+                            other = crate::core::bounded_echo(other)
                         )))
                     }
                 }
@@ -6721,7 +6724,8 @@ impl PowerSurface {
             PowerAction::SetAppPolicy { app_id, policy } => {
                 if !valid_token(app_id, 128) {
                     return Err(SurfaceOutcome::refused(format!(
-                        "app id {app_id:?} refused: not a plain app token"
+                        "app id {app_id:?} refused: not a plain app token",
+                        app_id = crate::core::bounded_echo(app_id)
                     )));
                 }
                 if *policy == BackgroundPolicy::Unrestricted && !allow_loosen {
@@ -7015,7 +7019,8 @@ impl FocusSurface {
                 let id = app_id.trim().to_ascii_lowercase();
                 if !valid_token(&id, 128) {
                     return Err(SurfaceOutcome::refused(format!(
-                        "app id {app_id:?} refused: not a plain app token"
+                        "app id {app_id:?} refused: not a plain app token",
+                        app_id = crate::core::bounded_echo(app_id)
                     )));
                 }
                 if next.app(&id).is_none() {
@@ -7152,7 +7157,8 @@ impl FocusSurface {
                 let id = id.trim().to_ascii_lowercase();
                 if !valid_token(&id, 64) {
                     return Err(SurfaceOutcome::refused(format!(
-                        "focus profile id {id:?} refused: not a plain token"
+                        "focus profile id {id:?} refused: not a plain token",
+                        id = crate::core::bounded_echo(id)
                     )));
                 }
                 if next.focus.profile(&id).is_some() {
@@ -7181,7 +7187,8 @@ impl FocusSurface {
                 let app = app_id.trim().to_ascii_lowercase();
                 if !valid_token(&app, 128) {
                     return Err(SurfaceOutcome::refused(format!(
-                        "app id {app_id:?} refused: not a plain app token"
+                        "app id {app_id:?} refused: not a plain app token",
+                        app_id = crate::core::bounded_echo(app_id)
                     )));
                 }
                 let profile = next
@@ -7404,7 +7411,10 @@ impl DevicesSurface {
         };
         if !matches!(what, "pair" | "test-page" | "scan") {
             return vec![
-                format!("plan_refused:unknown plan {what:?}; use pair, test-page or scan"),
+                format!(
+                    "plan_refused:unknown plan {what:?}; use pair, test-page or scan",
+                    what = crate::core::bounded_echo(what)
+                ),
                 "execution:preview only; nothing paired, printed or scanned".into(),
             ];
         }
@@ -7416,7 +7426,10 @@ impl DevicesSurface {
         }
         if !known {
             return vec![
-                format!("plan_refused:{what} target {id:?} is not in the device inventory"),
+                format!(
+                    "plan_refused:{what} target {id:?} is not in the device inventory",
+                    id = crate::core::bounded_echo(id)
+                ),
                 "execution:preview only; nothing paired, printed or scanned".into(),
             ];
         }
@@ -7547,7 +7560,8 @@ impl DevicesSurface {
                 if let Some(id) = id {
                     if !valid_device_id(id) {
                         return Err(SurfaceOutcome::refused(format!(
-                            "device id {id:?} refused: not a plain device id"
+                            "device id {id:?} refused: not a plain device id",
+                            id = crate::core::bounded_echo(id)
                         )));
                     }
                 }
@@ -7559,8 +7573,7 @@ impl DevicesSurface {
                     "bluetooth-audio" => next.default_bluetooth_audio_id = id.clone(),
                     other => {
                         return Err(SurfaceOutcome::refused(format!(
-                            "default kind {other:?} refused: use printer, scanner, camera, pen or bluetooth-audio"
-                        )))
+                            "default kind {other:?} refused: use printer, scanner, camera, pen or bluetooth-audio", other = crate::core::bounded_echo(other))))
                     }
                 }
                 Ok(format!(
@@ -7980,7 +7993,8 @@ impl UpdateState {
                         let id = clean18("update", "optional id", &unesc18(f[0])?, 128)?;
                         if state.optional.iter().any(|o| o.id == id) {
                             return Err(format!(
-                                "update state refused: duplicate optional update {id:?}"
+                                "update state refused: duplicate optional update {id:?}",
+                                id = crate::core::bounded_echo(id)
                             ));
                         }
                         state.optional.push(OptionalUpdate {
@@ -8304,8 +8318,7 @@ impl UpdateSurface {
                 );
             }
             other => out.push(format!(
-                "plan_refused:unknown recovery plan {other:?}; use check, reset-keep-files, reset-remove-everything, reset-settings, advanced-startup, restore-points, create-restore-point or go-back"
-            )),
+                "plan_refused:unknown recovery plan {other:?}; use check, reset-keep-files, reset-remove-everything, reset-settings, advanced-startup, restore-points, create-restore-point or go-back", other = crate::core::bounded_echo(other))),
         }
         out
     }
@@ -8517,7 +8530,8 @@ impl UpdateSurface {
                 }
                 if !matches!(kind.as_str(), "driver" | "optional") {
                     return Err(SurfaceOutcome::refused(format!(
-                        "optional kind {kind:?} refused: use driver or optional"
+                        "optional kind {kind:?} refused: use driver or optional",
+                        kind = crate::core::bounded_echo(kind)
                     )));
                 }
                 let id =
@@ -8526,7 +8540,8 @@ impl UpdateSurface {
                     .map_err(SurfaceOutcome::refused)?;
                 if next.optional.iter().any(|o| o.id == id) {
                     return Err(SurfaceOutcome::refused(format!(
-                        "optional update {id:?} refused: already listed"
+                        "optional update {id:?} refused: already listed",
+                        id = crate::core::bounded_echo(id)
                     )));
                 }
                 if next.optional.len() >= 128 {
@@ -8550,8 +8565,7 @@ impl UpdateSurface {
                 }
                 let Some(entry) = next.optional.iter_mut().find(|o| o.id == *id) else {
                     return Err(SurfaceOutcome::refused(format!(
-                        "optional update {id:?} refused: not in the stored list (no backend inventory)"
-                    )));
+                        "optional update {id:?} refused: not in the stored list (no backend inventory)", id = crate::core::bounded_echo(id))));
                 };
                 entry.selected = *on;
                 Ok(format!(
@@ -8925,7 +8939,12 @@ impl AppsState {
                     .settings
                     .defaults
                     .set_for_mime(&state.inventory, &key, &app_id),
-                _ => return Err(format!("apps state refused: unknown default kind {kind:?}")),
+                _ => {
+                    return Err(format!(
+                        "apps state refused: unknown default kind {kind:?}",
+                        kind = crate::core::bounded_echo(kind)
+                    ))
+                }
             };
             set.map_err(|e| format!("apps state refused: default {kind} {key}: {e}"))?;
         }
@@ -9277,8 +9296,7 @@ impl AppsSurface {
                 }
             }
             other => out.push(format!(
-                "plan_refused:unknown apps plan {other:?}; use uninstall, modify, reset-recommended or capable"
-            )),
+                "plan_refused:unknown apps plan {other:?}; use uninstall, modify, reset-recommended or capable", other = crate::core::bounded_echo(other))),
         }
         out
     }
@@ -9332,7 +9350,8 @@ impl AppsSurface {
                         .set_for_mime(&next.inventory, key, app_id),
                     _ => {
                         return Err(SurfaceOutcome::refused(format!(
-                            "default kind {kind:?} refused: use ext, protocol or mime"
+                            "default kind {kind:?} refused: use ext, protocol or mime",
+                            kind = crate::core::bounded_echo(kind)
                         )))
                     }
                 }
@@ -9355,7 +9374,8 @@ impl AppsSurface {
                     "mime" => normalize_mime(key),
                     _ => {
                         return Err(SurfaceOutcome::refused(format!(
-                            "default kind {kind:?} refused: use ext, protocol or mime"
+                            "default kind {kind:?} refused: use ext, protocol or mime",
+                            kind = crate::core::bounded_echo(kind)
                         )))
                     }
                 }
@@ -9463,7 +9483,10 @@ impl AppsSurface {
                     .get(id)
                     .map(|e| e.delay_secs)
                     .ok_or_else(|| {
-                        SurfaceOutcome::refused(format!("startup refused: unknown entry {id:?}"))
+                        SurfaceOutcome::refused(format!(
+                            "startup refused: unknown entry {id:?}",
+                            id = crate::core::bounded_echo(id)
+                        ))
                     })?;
                 if *delay_secs < current && !allow_loosen {
                     return Err(refuse_loosen("apps", "startup delay shorten"));
@@ -10001,7 +10024,8 @@ impl DisplaySurface {
                 out.push("execution:preview only; HDR needs the compositor/EDID host leg".into());
             }
             other => out.push(format!(
-                "plan_refused:unknown display plan {other:?}; use arrangement or hdr"
+                "plan_refused:unknown display plan {other:?}; use arrangement or hdr",
+                other = crate::core::bounded_echo(other)
             )),
         }
         out
@@ -10021,7 +10045,8 @@ impl DisplaySurface {
                 .find(|m| m.id.0 == id)
                 .ok_or_else(|| {
                     SurfaceOutcome::refused(format!(
-                        "display refused: unknown display {id:?} (register it first)"
+                        "display refused: unknown display {id:?} (register it first)",
+                        id = crate::core::bounded_echo(id)
                     ))
                 })
         }
@@ -10051,12 +10076,14 @@ impl DisplaySurface {
                 let monitor_id = MonitorId::new(id);
                 if monitor_id.0.is_empty() || monitor_id.0 != *id {
                     return Err(SurfaceOutcome::refused(format!(
-                        "display id {id:?} refused: must be a plain connector token"
+                        "display id {id:?} refused: must be a plain connector token",
+                        id = crate::core::bounded_echo(id)
                     )));
                 }
                 if next.settings.monitors.iter().any(|m| m.id == monitor_id) {
                     return Err(SurfaceOutcome::refused(format!(
-                        "display {id:?} refused: already registered"
+                        "display {id:?} refused: already registered",
+                        id = crate::core::bounded_echo(id)
                     )));
                 }
                 if next.settings.monitors.len() >= 8 {
@@ -10091,7 +10118,8 @@ impl DisplaySurface {
                 next.settings.monitors.retain(|m| m.id.0 != *id);
                 if next.settings.monitors.len() == before {
                     return Err(SurfaceOutcome::refused(format!(
-                        "display {id:?} refused: not registered"
+                        "display {id:?} refused: not registered",
+                        id = crate::core::bounded_echo(id)
                     )));
                 }
                 if !next.settings.monitors.is_empty()
@@ -10158,7 +10186,8 @@ impl DisplaySurface {
             DisplayAction::SetPrimary { id } => {
                 if !next.settings.monitors.iter().any(|m| m.id.0 == *id) {
                     return Err(SurfaceOutcome::refused(format!(
-                        "display {id:?} refused: not registered"
+                        "display {id:?} refused: not registered",
+                        id = crate::core::bounded_echo(id)
                     )));
                 }
                 for m in &mut next.settings.monitors {
@@ -10204,8 +10233,7 @@ impl DisplaySurface {
             DisplayAction::SetNightLocation { mode } => {
                 if !matches!(mode.as_str(), "off" | "approximate") {
                     return Err(SurfaceOutcome::refused(format!(
-                        "night location {mode:?} refused: use off or approximate (precise location is never stored)"
-                    )));
+                        "night location {mode:?} refused: use off or approximate (precise location is never stored)", mode = crate::core::bounded_echo(mode))));
                 }
                 next.night_location = mode.clone();
                 Ok(format!("night light location mode stored: {mode}"))
@@ -10475,7 +10503,8 @@ impl AccountsState {
                         let method = &k["presence.".len()..];
                         if !SIGNIN_PRESENCE_KEYS.contains(&method) {
                             return Err(format!(
-                                "accounts state refused: unknown sign-in method {method:?}"
+                                "accounts state refused: unknown sign-in method {method:?}",
+                                method = crate::core::bounded_echo(method)
                             ));
                         }
                         state
@@ -10495,7 +10524,8 @@ impl AccountsState {
                         let label = clean18("accounts", "work/school label", &unesc18(f[0])?, 64)?;
                         if state.work_school.iter().any(|(l, _, _)| *l == label) {
                             return Err(format!(
-                                "accounts state refused: duplicate work/school account {label:?}"
+                                "accounts state refused: duplicate work/school account {label:?}",
+                                label = crate::core::bounded_echo(label)
                             ));
                         }
                         state.work_school.push((
@@ -10763,8 +10793,7 @@ impl AccountsSurface {
                 out.push("execution:preview only; open the family card to manage limits".into());
             }
             other => out.push(format!(
-                "plan_refused:unknown accounts plan {other:?}; use add-user, remove-user, change-role, picture or family"
-            )),
+                "plan_refused:unknown accounts plan {other:?}; use add-user, remove-user, change-role, picture or family", other = crate::core::bounded_echo(other))),
         }
         out
     }
@@ -10807,7 +10836,8 @@ impl AccountsSurface {
                 };
                 if !matches!(policy.as_str(), "always" | "if-away" | "never") {
                     return Err(SurfaceOutcome::refused(format!(
-                        "require sign-in {policy:?} refused: use always, if-away or never"
+                        "require sign-in {policy:?} refused: use always, if-away or never",
+                        policy = crate::core::bounded_echo(policy)
                     )));
                 }
                 if rank(policy) < rank(&next.require_signin) && !allow_loosen {
@@ -10893,7 +10923,8 @@ impl AccountsSurface {
                 if !SIGNIN_PRESENCE_KEYS.contains(&method.as_str()) {
                     return Err(SurfaceOutcome::refused(format!(
                         "sign-in method {method:?} refused: use {}",
-                        SIGNIN_PRESENCE_KEYS.join(", ")
+                        SIGNIN_PRESENCE_KEYS.join(", "),
+                        method = crate::core::bounded_echo(method)
                     )));
                 }
                 if *present && !allow_loosen {
@@ -10916,7 +10947,8 @@ impl AccountsSurface {
                     .map_err(SurfaceOutcome::refused)?;
                 if next.work_school.iter().any(|(l, _, _)| *l == label) {
                     return Err(SurfaceOutcome::refused(format!(
-                        "work/school account {label:?} refused: already listed"
+                        "work/school account {label:?} refused: already listed",
+                        label = crate::core::bounded_echo(label)
                     )));
                 }
                 if next.work_school.len() >= 8 {
@@ -10935,7 +10967,8 @@ impl AccountsSurface {
                 next.work_school.retain(|(l, _, _)| l != label);
                 if next.work_school.len() == before {
                     return Err(SurfaceOutcome::refused(format!(
-                        "work/school account {label:?} refused: not listed"
+                        "work/school account {label:?} refused: not listed",
+                        label = crate::core::bounded_echo(label)
                     )));
                 }
                 Ok(format!("work/school account removed stored: {label}"))
@@ -10964,7 +10997,8 @@ impl AccountsSurface {
                     .retain(|a| !a.address.eq_ignore_ascii_case(address));
                 if next.settings.email_accounts.len() == before {
                     return Err(SurfaceOutcome::refused(format!(
-                        "email account {address:?} refused: not listed"
+                        "email account {address:?} refused: not listed",
+                        address = crate::core::bounded_echo(address)
                     )));
                 }
                 Ok(format!(
@@ -11167,7 +11201,7 @@ fn wallpaper_grammar19(source: &WallpaperSource) -> String {
 fn parse_wallpaper19(text: &str) -> Result<WallpaperSource, String> {
     let (kind, rest) = text
         .split_once(':')
-        .ok_or_else(|| format!("wallpaper {text:?} refused: use builtin:name, solid:#rrggbb, picture:path or slideshow:folder"))?;
+        .ok_or_else(|| format!("wallpaper {text:?} refused: use builtin:name, solid:#rrggbb, picture:path or slideshow:folder", text = crate::core::bounded_echo(text)))?;
     Ok(match kind {
         "builtin" => {
             if !BUILTIN_WALLPAPERS.contains(&rest) {
@@ -11190,7 +11224,8 @@ fn parse_wallpaper19(text: &str) -> Result<WallpaperSource, String> {
         },
         other => {
             return Err(format!(
-                "wallpaper kind {other:?} refused: use builtin, solid, picture or slideshow"
+                "wallpaper kind {other:?} refused: use builtin, solid, picture or slideshow",
+                other = crate::core::bounded_echo(other)
             ))
         }
     })
@@ -11302,7 +11337,8 @@ impl PersonalizationState {
                     let name = clean18("personalization", "saved theme name", &unesc18(f[0])?, 64)?;
                     if state.saved_themes.iter().any(|t| t.name == name) {
                         return Err(format!(
-                            "personalization state refused: duplicate saved theme {name:?}"
+                            "personalization state refused: duplicate saved theme {name:?}",
+                            name = crate::core::bounded_echo(name)
                         ));
                     }
                     state.saved_themes.push(SavedTheme19 {
@@ -11334,8 +11370,7 @@ impl PersonalizationState {
                         .any(|(m, _)| *m == monitor)
                     {
                         return Err(format!(
-                            "personalization state refused: duplicate monitor wallpaper {monitor:?}"
-                        ));
+                            "personalization state refused: duplicate monitor wallpaper {monitor:?}", monitor = crate::core::bounded_echo(monitor)));
                     }
                     state.per_monitor_wallpaper.push((monitor, source));
                 }
@@ -11605,8 +11640,7 @@ impl PersonalizationSurface {
                 out.push("execution:preview only; nothing was repainted".into());
             }
             other => out.push(format!(
-                "plan_refused:unknown personalization plan {other:?}; use export-theme, import-theme or apply-host"
-            )),
+                "plan_refused:unknown personalization plan {other:?}; use export-theme, import-theme or apply-host", other = crate::core::bounded_echo(other))),
         }
         out
     }
@@ -11717,7 +11751,8 @@ impl PersonalizationSurface {
                     "notifications" => next.settings.lock_screen.show_notifications = *on,
                     other => {
                         return Err(SurfaceOutcome::refused(format!(
-                            "lock toggle {other:?} refused: use clock, date or notifications"
+                            "lock toggle {other:?} refused: use clock, date or notifications",
+                            other = crate::core::bounded_echo(other)
                         )))
                     }
                 }
@@ -11780,7 +11815,8 @@ impl PersonalizationSurface {
                     "recommended" => next.settings.start.show_recommended_files = *on,
                     other => {
                         return Err(SurfaceOutcome::refused(format!(
-                            "Start toggle {other:?} refused: use pinned, recent or recommended"
+                            "Start toggle {other:?} refused: use pinned, recent or recommended",
+                            other = crate::core::bounded_echo(other)
                         )))
                     }
                 }
@@ -11815,8 +11851,7 @@ impl PersonalizationSurface {
                     "weather" => next.taskbar_weather = *on,
                     other => {
                         return Err(SurfaceOutcome::refused(format!(
-                            "taskbar toggle {other:?} refused: use auto-hide, labels, combine, clock, badges, widgets or weather"
-                        )))
+                            "taskbar toggle {other:?} refused: use auto-hide, labels, combine, clock, badges, widgets or weather", other = crate::core::bounded_echo(other))))
                     }
                 }
                 Ok(format!("taskbar {which} stored: {on}"))
@@ -11840,7 +11875,8 @@ impl PersonalizationSurface {
                         .any(|p| p.app_id == *app_id)
                     {
                         return Err(SurfaceOutcome::refused(format!(
-                            "taskbar pin {app_id:?} refused: already pinned"
+                            "taskbar pin {app_id:?} refused: already pinned",
+                            app_id = crate::core::bounded_echo(app_id)
                         )));
                     }
                     if next.settings.taskbar.pins.len() >= 32 {
@@ -11860,7 +11896,8 @@ impl PersonalizationSurface {
                     next.settings.taskbar.pins.retain(|p| p.app_id != *app_id);
                     if next.settings.taskbar.pins.len() == before {
                         return Err(SurfaceOutcome::refused(format!(
-                            "taskbar pin {app_id:?} refused: not pinned"
+                            "taskbar pin {app_id:?} refused: not pinned",
+                            app_id = crate::core::bounded_echo(app_id)
                         )));
                     }
                     Ok(format!("taskbar pin removed stored: {app_id}"))
@@ -11978,7 +12015,8 @@ impl PersonalizationSurface {
                 let Some(saved) = next.saved_themes.iter().find(|t| t.name == *name).cloned()
                 else {
                     return Err(SurfaceOutcome::refused(format!(
-                        "saved theme {name:?} refused: not saved"
+                        "saved theme {name:?} refused: not saved",
+                        name = crate::core::bounded_echo(name)
                     )));
                 };
                 next.settings.theme = saved.theme;
@@ -11990,7 +12028,8 @@ impl PersonalizationSurface {
                 next.saved_themes.retain(|t| t.name != *name);
                 if next.saved_themes.len() == before {
                     return Err(SurfaceOutcome::refused(format!(
-                        "saved theme {name:?} refused: not saved"
+                        "saved theme {name:?} refused: not saved",
+                        name = crate::core::bounded_echo(name)
                     )));
                 }
                 Ok(format!("saved theme removed stored: {name}"))
@@ -12022,7 +12061,8 @@ impl PersonalizationSurface {
             PersonalizationAction::RemoveAppOverride { app_id } => {
                 if !next.settings.remove_app_override(app_id) {
                     return Err(SurfaceOutcome::refused(format!(
-                        "app override {app_id:?} refused: none stored"
+                        "app override {app_id:?} refused: none stored",
+                        app_id = crate::core::bounded_echo(app_id)
                     )));
                 }
                 Ok(format!("app theme override removed stored: {app_id}"))
@@ -12459,8 +12499,7 @@ impl NetworkSurface {
                 out.push("execution:preview only".into());
             }
             other => out.push(format!(
-                "plan_refused:unknown network plan {other:?}; use scan-wifi, connect-wifi, disconnect, vpn-connect, hotspot-start or adapter"
-            )),
+                "plan_refused:unknown network plan {other:?}; use scan-wifi, connect-wifi, disconnect, vpn-connect, hotspot-start or adapter", other = crate::core::bounded_echo(other))),
         }
         out
     }
@@ -12544,12 +12583,14 @@ impl NetworkSurface {
                 }
                 if !valid_ssid(ssid) {
                     return Err(SurfaceOutcome::refused(format!(
-                        "SSID {ssid:?} refused: not a valid network name"
+                        "SSID {ssid:?} refused: not a valid network name",
+                        ssid = crate::core::bounded_echo(ssid)
                     )));
                 }
                 if next.settings.saved_wifi.iter().any(|w| w.ssid == *ssid) {
                     return Err(SurfaceOutcome::refused(format!(
-                        "known network {ssid:?} refused: already stored"
+                        "known network {ssid:?} refused: already stored",
+                        ssid = crate::core::bounded_echo(ssid)
                     )));
                 }
                 if next.settings.saved_wifi.len() >= 64 {
@@ -12574,7 +12615,8 @@ impl NetworkSurface {
                 next.settings.saved_wifi.retain(|w| w.ssid != *ssid);
                 if next.settings.saved_wifi.len() == before {
                     return Err(SurfaceOutcome::refused(format!(
-                        "known network {ssid:?} refused: not stored"
+                        "known network {ssid:?} refused: not stored",
+                        ssid = crate::core::bounded_echo(ssid)
                     )));
                 }
                 Ok(format!(
@@ -12595,7 +12637,8 @@ impl NetworkSurface {
                     .find(|w| w.ssid == *ssid)
                 else {
                     return Err(SurfaceOutcome::refused(format!(
-                        "known network {ssid:?} refused: not stored"
+                        "known network {ssid:?} refused: not stored",
+                        ssid = crate::core::bounded_echo(ssid)
                     )));
                 };
                 match which.as_str() {
@@ -12604,8 +12647,7 @@ impl NetworkSurface {
                     "hidden" => w.hidden = *on,
                     other => {
                         return Err(SurfaceOutcome::refused(format!(
-                            "known network toggle {other:?} refused: use auto-connect, metered or hidden"
-                        )))
+                            "known network toggle {other:?} refused: use auto-connect, metered or hidden", other = crate::core::bounded_echo(other))))
                     }
                 }
                 Ok(format!("known network {ssid} {which} stored: {on}"))
@@ -12621,7 +12663,8 @@ impl NetworkSurface {
                 }
                 if !valid_token(id, 64) {
                     return Err(SurfaceOutcome::refused(format!(
-                        "VPN id {id:?} refused: not a plain profile id"
+                        "VPN id {id:?} refused: not a plain profile id",
+                        id = crate::core::bounded_echo(id)
                     )));
                 }
                 if !valid_host_port(endpoint) && !valid_hostname(endpoint) {
@@ -12631,7 +12674,8 @@ impl NetworkSurface {
                 }
                 if next.settings.vpn_profiles.iter().any(|v| v.id == *id) {
                     return Err(SurfaceOutcome::refused(format!(
-                        "VPN profile {id:?} refused: already stored"
+                        "VPN profile {id:?} refused: already stored",
+                        id = crate::core::bounded_echo(id)
                     )));
                 }
                 if next.settings.vpn_profiles.len() >= 32 {
@@ -12659,7 +12703,8 @@ impl NetworkSurface {
                 next.settings.vpn_profiles.retain(|v| v.id != *id);
                 if next.settings.vpn_profiles.len() == before {
                     return Err(SurfaceOutcome::refused(format!(
-                        "VPN profile {id:?} refused: not stored"
+                        "VPN profile {id:?} refused: not stored",
+                        id = crate::core::bounded_echo(id)
                     )));
                 }
                 if next.settings.desired_vpn.as_deref() == Some(id.as_str()) {
@@ -12674,7 +12719,8 @@ impl NetworkSurface {
                     }
                     if !next.settings.vpn_profiles.iter().any(|v| v.id == *id) {
                         return Err(SurfaceOutcome::refused(format!(
-                            "desired VPN {id:?} refused: not a stored profile"
+                            "desired VPN {id:?} refused: not a stored profile",
+                            id = crate::core::bounded_echo(id)
                         )));
                     }
                 }
@@ -12695,7 +12741,8 @@ impl NetworkSurface {
                 }
                 let Some(v) = next.settings.vpn_profiles.iter_mut().find(|v| v.id == *id) else {
                     return Err(SurfaceOutcome::refused(format!(
-                        "VPN profile {id:?} refused: not stored"
+                        "VPN profile {id:?} refused: not stored",
+                        id = crate::core::bounded_echo(id)
                     )));
                 };
                 match which.as_str() {
@@ -12704,8 +12751,7 @@ impl NetworkSurface {
                     "split-tunnel" => v.split_tunnel = *on,
                     other => {
                         return Err(SurfaceOutcome::refused(format!(
-                            "VPN toggle {other:?} refused: use auto-connect, kill-switch or split-tunnel"
-                        )))
+                            "VPN toggle {other:?} refused: use auto-connect, kill-switch or split-tunnel", other = crate::core::bounded_echo(other))))
                     }
                 }
                 Ok(format!("VPN {id} {which} stored: {on}"))
@@ -12731,15 +12777,15 @@ impl NetworkSurface {
                     if let Some(value) = value {
                         if !valid_host_port(value) {
                             return Err(SurfaceOutcome::refused(format!(
-                                "proxy {label} {value:?} refused: use host:port with no credentials"
-                            )));
+                                "proxy {label} {value:?} refused: use host:port with no credentials", value = crate::core::bounded_echo(value))));
                         }
                     }
                 }
                 if let Some(url) = pac_url {
                     if !valid_http_url(url) {
                         return Err(SurfaceOutcome::refused(format!(
-                            "proxy script {url:?} refused: use an http(s) URL with no credentials"
+                            "proxy script {url:?} refused: use an http(s) URL with no credentials",
+                            url = crate::core::bounded_echo(url)
                         )));
                     }
                 }
@@ -12795,7 +12841,8 @@ impl NetworkSurface {
                 if let Some(url) = encrypted_url {
                     if !valid_http_url(url) || !url.starts_with("https://") {
                         return Err(SurfaceOutcome::refused(format!(
-                            "encrypted DNS {url:?} refused: use an https URL with no credentials"
+                            "encrypted DNS {url:?} refused: use an https URL with no credentials",
+                            url = crate::core::bounded_echo(url)
                         )));
                     }
                 }
@@ -12879,7 +12926,8 @@ impl NetworkSurface {
                 }
                 if !valid_ssid(ssid) {
                     return Err(SurfaceOutcome::refused(format!(
-                        "hotspot name {ssid:?} refused: not a valid network name"
+                        "hotspot name {ssid:?} refused: not a valid network name",
+                        ssid = crate::core::bounded_echo(ssid)
                     )));
                 }
                 if !(1..=32).contains(max_clients) {
@@ -13096,7 +13144,8 @@ impl TimeLanguageState {
                     let label = clean18("time-language", "clock label", &unesc18(f[0])?, 48)?;
                     if state.additional_clocks.iter().any(|(l, _)| *l == label) {
                         return Err(format!(
-                            "time-language state refused: duplicate additional clock {label:?}"
+                            "time-language state refused: duplicate additional clock {label:?}",
+                            label = crate::core::bounded_echo(label)
                         ));
                     }
                     state.additional_clocks.push((label, f[1].to_string()));
@@ -13383,8 +13432,7 @@ impl TimeLanguageSurface {
                 out.push("execution:preview only".into());
             }
             other => out.push(format!(
-                "plan_refused:unknown time-language plan {other:?}; use sync-now, set-time, install-language or download-voice"
-            )),
+                "plan_refused:unknown time-language plan {other:?}; use sync-now, set-time, install-language or download-voice", other = crate::core::bounded_echo(other))),
         }
         out
     }
@@ -13458,7 +13506,8 @@ impl TimeLanguageSurface {
                 next.settings.time.manual_datetime = match text {
                     Some(text) => Some(ManualDateTime::from_text(text).ok_or_else(|| {
                         SurfaceOutcome::refused(format!(
-                            "manual date/time {text:?} refused: use YYYY-MM-DDTHH:MM:SS"
+                            "manual date/time {text:?} refused: use YYYY-MM-DDTHH:MM:SS",
+                            text = crate::core::bounded_echo(text)
                         ))
                     })?),
                     None => None,
@@ -13490,7 +13539,8 @@ impl TimeLanguageSurface {
                     "weekday" => next.settings.time.show_weekday = *on,
                     other => {
                         return Err(SurfaceOutcome::refused(format!(
-                            "time toggle {other:?} refused: use seconds or weekday"
+                            "time toggle {other:?} refused: use seconds or weekday",
+                            other = crate::core::bounded_echo(other)
                         )))
                     }
                 }
@@ -13575,12 +13625,14 @@ impl TimeLanguageSurface {
             TimeLanguageAction::AddKeyboardLayout { id } => {
                 if keyboard_layout(id).is_none() {
                     return Err(SurfaceOutcome::refused(format!(
-                        "keyboard layout {id:?} refused: not a known layout"
+                        "keyboard layout {id:?} refused: not a known layout",
+                        id = crate::core::bounded_echo(id)
                     )));
                 }
                 if next.settings.keyboard.layouts.iter().any(|l| l == id) {
                     return Err(SurfaceOutcome::refused(format!(
-                        "keyboard layout {id:?} refused: already listed"
+                        "keyboard layout {id:?} refused: already listed",
+                        id = crate::core::bounded_echo(id)
                     )));
                 }
                 if next.settings.keyboard.layouts.len() >= 8 {
@@ -13601,7 +13653,8 @@ impl TimeLanguageSurface {
                 next.settings.keyboard.layouts.retain(|l| l != id);
                 if next.settings.keyboard.layouts.len() == before {
                     return Err(SurfaceOutcome::refused(format!(
-                        "keyboard layout {id:?} refused: not listed"
+                        "keyboard layout {id:?} refused: not listed",
+                        id = crate::core::bounded_echo(id)
                     )));
                 }
                 if next.settings.keyboard.active_layout >= next.settings.keyboard.layouts.len() {
@@ -13612,7 +13665,8 @@ impl TimeLanguageSurface {
             TimeLanguageAction::SetActiveLayout { id } => {
                 let Some(pos) = next.settings.keyboard.layouts.iter().position(|l| l == id) else {
                     return Err(SurfaceOutcome::refused(format!(
-                        "active layout {id:?} refused: add it first"
+                        "active layout {id:?} refused: add it first",
+                        id = crate::core::bounded_echo(id)
                     )));
                 };
                 next.settings.keyboard.active_layout = pos;
@@ -13629,8 +13683,7 @@ impl TimeLanguageSurface {
                     "numlock" => next.settings.keyboard.numlock_on_startup = *on,
                     other => {
                         return Err(SurfaceOutcome::refused(format!(
-                            "keyboard toggle {other:?} refused: use per-window, autocorrect, spellcheck, ime-prediction or numlock"
-                        )))
+                            "keyboard toggle {other:?} refused: use per-window, autocorrect, spellcheck, ime-prediction or numlock", other = crate::core::bounded_echo(other))))
                     }
                 }
                 Ok(format!("keyboard {which} stored: {on}"))
@@ -13686,8 +13739,7 @@ impl TimeLanguageSurface {
                     "retain" => next.settings.speech.retain_recordings = false,
                     other => {
                         return Err(SurfaceOutcome::refused(format!(
-                            "speech toggle {other:?} refused: use tts, dictation, offline-only or retain"
-                        )))
+                            "speech toggle {other:?} refused: use tts, dictation, offline-only or retain", other = crate::core::bounded_echo(other))))
                     }
                 }
                 Ok(format!("speech {which} stored: {on}"))
@@ -13736,7 +13788,8 @@ impl TimeLanguageSurface {
                     .map_err(SurfaceOutcome::refused)?;
                 if next.additional_clocks.iter().any(|(l, _)| *l == label) {
                     return Err(SurfaceOutcome::refused(format!(
-                        "additional clock {label:?} refused: already listed"
+                        "additional clock {label:?} refused: already listed",
+                        label = crate::core::bounded_echo(label)
                     )));
                 }
                 if next.additional_clocks.len() >= 4 {
@@ -13752,7 +13805,8 @@ impl TimeLanguageSurface {
                 next.additional_clocks.retain(|(l, _)| l != label);
                 if next.additional_clocks.len() == before {
                     return Err(SurfaceOutcome::refused(format!(
-                        "additional clock {label:?} refused: not listed"
+                        "additional clock {label:?} refused: not listed",
+                        label = crate::core::bounded_echo(label)
                     )));
                 }
                 Ok(format!("additional clock removed stored: {label}"))
@@ -13931,7 +13985,10 @@ impl PrivacyState {
                     }
                     let app = unesc18(f[0])?;
                     if !valid_privacy_app_id(&app) {
-                        return Err(format!("privacy state refused: bad app id {app:?}"));
+                        return Err(format!(
+                            "privacy state refused: bad app id {app:?}",
+                            app = crate::core::bounded_echo(app)
+                        ));
                     }
                     // Setting replaces the (app, kind) row and
                     // the preview reads the first match, so two
@@ -13943,7 +14000,8 @@ impl PrivacyState {
                     {
                         return Err(format!(
                             "privacy state refused: duplicate {} decision for {app:?}",
-                            f[1]
+                            f[1],
+                            app = crate::core::bounded_echo(app)
                         ));
                     }
                     state.extra_decisions.push((app, f[1].into(), f[2].into()));
@@ -13987,8 +14045,7 @@ impl PrivacyState {
                 )
             }
             None => format!(
-                "decide_refused:kind {kind:?} refused: use camera, microphone, location, files, contacts or calendar"
-            ),
+                "decide_refused:kind {kind:?} refused: use camera, microphone, location, files, contacts or calendar", kind = crate::core::bounded_echo(kind)),
         }
     }
 }
@@ -14251,8 +14308,7 @@ impl PrivacySurface {
                 );
             }
             other => out.push(format!(
-                "plan_refused:unknown privacy plan {other:?}; use decide, find-my-device, encryption, antivirus-scan, search-permissions or reset-all"
-            )),
+                "plan_refused:unknown privacy plan {other:?}; use decide, find-my-device, encryption, antivirus-scan, search-permissions or reset-all", other = crate::core::bounded_echo(other))),
         }
         out
     }
@@ -14272,8 +14328,7 @@ impl PrivacySurface {
                     None if kind == "calendar" => next.calendar = *on,
                     None => {
                         return Err(SurfaceOutcome::refused(format!(
-                            "permission kind {kind:?} refused: use camera, microphone, location, files, contacts or calendar"
-                        )))
+                            "permission kind {kind:?} refused: use camera, microphone, location, files, contacts or calendar", kind = crate::core::bounded_echo(kind))))
                     }
                 }
                 Ok(format!(
@@ -14283,8 +14338,7 @@ impl PrivacySurface {
             PrivacyAction::SetDefaultPolicy { kind, policy } => {
                 let parsed = DefaultPolicy::from_key(policy).ok_or_else(|| {
                     SurfaceOutcome::refused(format!(
-                        "default policy {policy:?} refused: use ask or deny (allow is never a default)"
-                    ))
+                        "default policy {policy:?} refused: use ask or deny (allow is never a default)", policy = crate::core::bounded_echo(policy)))
                 })?;
                 if parsed == DefaultPolicy::Ask && !allow_loosen {
                     // Ask loosens a deny default; tightening to
@@ -14305,7 +14359,8 @@ impl PrivacySurface {
                     None if kind == "calendar" => next.calendar_default = parsed.key().into(),
                     None => {
                         return Err(SurfaceOutcome::refused(format!(
-                            "permission kind {kind:?} refused"
+                            "permission kind {kind:?} refused",
+                            kind = crate::core::bounded_echo(kind)
                         )))
                     }
                 }
@@ -14362,14 +14417,18 @@ impl PrivacySurface {
                 }
                 if !valid_privacy_app_id(app_id) {
                     return Err(SurfaceOutcome::refused(format!(
-                        "app id {app_id:?} refused: not a plain app id"
+                        "app id {app_id:?} refused: not a plain app id",
+                        app_id = crate::core::bounded_echo(app_id)
                     )));
                 }
                 match PermissionKind::from_key(kind) {
                     Some(k) => {
                         let scope = match scope {
                             Some(scope) => Some(FileScope::from_key(scope).ok_or_else(|| {
-                                SurfaceOutcome::refused(format!("file scope {scope:?} refused"))
+                                SurfaceOutcome::refused(format!(
+                                    "file scope {scope:?} refused",
+                                    scope = crate::core::bounded_echo(scope)
+                                ))
                             })?),
                             None => None,
                         };
@@ -14395,7 +14454,8 @@ impl PrivacySurface {
                     }
                     None => {
                         return Err(SurfaceOutcome::refused(format!(
-                            "permission kind {kind:?} refused"
+                            "permission kind {kind:?} refused",
+                            kind = crate::core::bounded_echo(kind)
                         )))
                     }
                 }
@@ -14426,7 +14486,8 @@ impl PrivacySurface {
                     }
                     None => {
                         return Err(SurfaceOutcome::refused(format!(
-                            "permission kind {kind:?} refused"
+                            "permission kind {kind:?} refused",
+                            kind = crate::core::bounded_echo(kind)
                         )))
                     }
                 };
@@ -14466,7 +14527,8 @@ impl PrivacySurface {
                 };
                 if !matches!(level.as_str(), "off" | "basic" | "full") {
                     return Err(SurfaceOutcome::refused(format!(
-                        "diagnostics level {level:?} refused: use off, basic or full"
+                        "diagnostics level {level:?} refused: use off, basic or full",
+                        level = crate::core::bounded_echo(level)
                     )));
                 }
                 if (*local_reports && !next.settings.diagnostics.local_reports
@@ -14588,8 +14650,7 @@ impl PrivacySurface {
                 }
                 let Some(k) = PermissionKind::from_key(kind) else {
                     return Err(SurfaceOutcome::refused(format!(
-                        "temporary grant kind {kind:?} refused: use camera, microphone, location or files"
-                    )));
+                        "temporary grant kind {kind:?} refused: use camera, microphone, location or files", kind = crate::core::bounded_echo(kind))));
                 };
                 next.settings
                     .grant_temporary_minutes(app_id, k, None, *minutes, *now_unix)
@@ -14603,7 +14664,8 @@ impl PrivacySurface {
             PrivacyAction::RevokeTemporary { app_id, kind } => {
                 let Some(k) = PermissionKind::from_key(kind) else {
                     return Err(SurfaceOutcome::refused(format!(
-                        "temporary grant kind {kind:?} refused"
+                        "temporary grant kind {kind:?} refused",
+                        kind = crate::core::bounded_echo(kind)
                     )));
                 };
                 if !next.settings.revoke_temporary(app_id, k) {
@@ -14741,7 +14803,8 @@ fn extra_validate20(
     };
     let bad = |want: &str| {
         Err(format!(
-            "{surface} {key} refused: {value:?} is not {want} (never clamped)"
+            "{surface} {key} refused: {value:?} is not {want} (never clamped)",
+            value = crate::core::bounded_echo(value)
         ))
     };
     Ok(match kind {
@@ -15261,8 +15324,7 @@ impl GamingSurface {
                 out.push("execution:preview only; nothing was launched or recorded".into());
             }
             other => out.push(format!(
-                "plan_refused:unknown gaming plan {other:?}; use launch-plan, capture-plan, overlay-preview or apply-host"
-            )),
+                "plan_refused:unknown gaming plan {other:?}; use launch-plan, capture-plan, overlay-preview or apply-host", other = crate::core::bounded_echo(other))),
         }
         out
     }
@@ -15288,7 +15350,10 @@ impl GamingSurface {
                     return Ok(format!("gaming {extra_key} stored: {canonical}"));
                 }
                 let old = key_value20(&next.settings.to_text(), key).ok_or_else(|| {
-                    SurfaceOutcome::refused(format!("gaming key {key:?} refused: unknown key"))
+                    SurfaceOutcome::refused(format!(
+                        "gaming key {key:?} refused: unknown key",
+                        key = crate::core::bounded_echo(key)
+                    ))
                 })?;
                 tighten20("gaming", key, &old, value, allow_loosen)?;
                 let candidate =
@@ -15343,7 +15408,8 @@ impl GamingSurface {
                 next.settings.games.retain(|g| &g.id != id);
                 if next.settings.games.len() == before {
                     return Err(SurfaceOutcome::refused(format!(
-                        "game profile {id:?} refused: no such profile"
+                        "game profile {id:?} refused: no such profile",
+                        id = crate::core::bounded_echo(id)
                     )));
                 }
                 Ok(format!("game profile removed stored: {id}"))
@@ -15920,7 +15986,8 @@ fn a11y_parse20(text: &str) -> Result<AccessibilitySettings, String> {
             "agent.audit.max_entries" => num!(s.agent.audit.max_entries),
             other => {
                 return Err(format!(
-                    "accessibility state refused: unknown key {other:?}"
+                    "accessibility state refused: unknown key {other:?}",
+                    other = crate::core::bounded_echo(other)
                 ))
             }
         }
@@ -16123,8 +16190,7 @@ impl AccessibilitySurface {
                 out.push("execution:preview only; nothing was magnified, filtered or spoken".into());
             }
             other => out.push(format!(
-                "plan_refused:unknown accessibility plan {other:?}; use contrast-preview, narrator-plan, magnifier-plan, eye-control-plan, voice-access-plan or apply-host"
-            )),
+                "plan_refused:unknown accessibility plan {other:?}; use contrast-preview, narrator-plan, magnifier-plan, eye-control-plan, voice-access-plan or apply-host", other = crate::core::bounded_echo(other))),
         }
         out
     }
@@ -16152,7 +16218,8 @@ impl AccessibilitySurface {
                 }
                 let old = key_value20(&a11y_to_text20(&next.settings), key).ok_or_else(|| {
                     SurfaceOutcome::refused(format!(
-                        "accessibility key {key:?} refused: unknown key"
+                        "accessibility key {key:?} refused: unknown key",
+                        key = crate::core::bounded_echo(key)
                     ))
                 })?;
                 tighten20("accessibility", key, &old, value, allow_loosen)?;
@@ -16172,8 +16239,7 @@ impl AccessibilitySurface {
                     "mobility" => AccessibilitySettings::mobility_preset(),
                     other => {
                         return Err(SurfaceOutcome::refused(format!(
-                            "accessibility preset {other:?} refused: use low-vision, hearing or mobility"
-                        )))
+                            "accessibility preset {other:?} refused: use low-vision, hearing or mobility", other = crate::core::bounded_echo(other))))
                     }
                 };
                 Ok(format!("accessibility preset stored: {which}"))
@@ -16352,8 +16418,7 @@ impl MultitaskingSurface {
                     }
                     None => out.push(format!(
                         "plan_refused:unknown snap layout {id:?}; layouts are {}",
-                        SNAP_LAYOUTS.iter().map(|l| l.id).collect::<Vec<_>>().join(", ")
-                    )),
+                        SNAP_LAYOUTS.iter().map(|l| l.id).collect::<Vec<_>>().join(", "), id = crate::core::bounded_echo(id))),
                 }
             }
             "desktop-plan" => {
@@ -16392,8 +16457,7 @@ impl MultitaskingSurface {
                 out.push("execution:preview only; no window was moved".into());
             }
             other => out.push(format!(
-                "plan_refused:unknown multitasking plan {other:?}; use snap-plan, desktop-plan, alt-tab-plan, resume-plan or apply-host"
-            )),
+                "plan_refused:unknown multitasking plan {other:?}; use snap-plan, desktop-plan, alt-tab-plan, resume-plan or apply-host", other = crate::core::bounded_echo(other))),
         }
         out
     }
@@ -16420,7 +16484,8 @@ impl MultitaskingSurface {
                 }
                 let old = key_value20(&next.settings.to_text(), key).ok_or_else(|| {
                     SurfaceOutcome::refused(format!(
-                        "multitasking key {key:?} refused: unknown key"
+                        "multitasking key {key:?} refused: unknown key",
+                        key = crate::core::bounded_echo(key)
                     ))
                 })?;
                 tighten20("multitasking", key, &old, value, allow_loosen)?;
@@ -16679,8 +16744,7 @@ impl InputSurface {
                 out.push("execution:preview only; no device was reconfigured".into());
             }
             other => out.push(format!(
-                "plan_refused:unknown input plan {other:?}; use shortcut-conflicts, pressure-preview, repeat-preview or apply-host"
-            )),
+                "plan_refused:unknown input plan {other:?}; use shortcut-conflicts, pressure-preview, repeat-preview or apply-host", other = crate::core::bounded_echo(other))),
         }
         out
     }
@@ -16706,7 +16770,10 @@ impl InputSurface {
                     return Ok(format!("input {extra_key} stored: {canonical}"));
                 }
                 let old = key_value20(&next.settings.to_config_text(), key).ok_or_else(|| {
-                    SurfaceOutcome::refused(format!("input key {key:?} refused: unknown key"))
+                    SurfaceOutcome::refused(format!(
+                        "input key {key:?} refused: unknown key",
+                        key = crate::core::bounded_echo(key)
+                    ))
                 })?;
                 tighten20("input", key, &old, value, allow_loosen)?;
                 let (candidate, errors) = InputSettings::from_config_text(&set_key20(
@@ -16777,7 +16844,8 @@ impl InputSurface {
                 next.settings.keyboard.shortcuts.retain(|s| &s.id != id);
                 if next.settings.keyboard.shortcuts.len() == before {
                     return Err(SurfaceOutcome::refused(format!(
-                        "shortcut {id:?} refused: no such shortcut"
+                        "shortcut {id:?} refused: no such shortcut",
+                        id = crate::core::bounded_echo(id)
                     )));
                 }
                 Ok(format!("shortcut removed stored: {id}"))
@@ -16883,8 +16951,7 @@ fn extra_validate21(
     };
     let bad = |want: String| {
         Err(format!(
-            "{surface} {key} refused: {value:?} is out of bounds or not valid (want {want}; never clamped)"
-        ))
+            "{surface} {key} refused: {value:?} is out of bounds or not valid (want {want}; never clamped)", value = crate::core::bounded_echo(value)))
     };
     Ok(match kind {
         ExtraKind21::Bool => match value {
@@ -17098,8 +17165,7 @@ fn env_canon21(text: &str) -> Result<String, String> {
         {
             if credential_shaped21(name) {
                 return Err(format!(
-                    "advanced state refused: credential-shaped variable {name:?} is never stored here; use the secret store"
-                ));
+                    "advanced state refused: credential-shaped variable {name:?} is never stored here; use the secret store", name = crate::core::bounded_echo(name)));
             }
         }
     }
@@ -18218,7 +18284,11 @@ fn group_plan_rows21(group: &Group21, state: &GroupState21, what: &str, arg: &st
             out.push(format!("plan_apply:{}", group.owed));
             preview(&mut out, "nothing was applied live");
         }
-        _ => out.push(format!("plan_refused:unknown {} plan {what:?}", group.name)),
+        _ => out.push(format!(
+            "plan_refused:unknown {} plan {what:?}",
+            group.name,
+            what = crate::core::bounded_echo(what)
+        )),
     }
     out
 }
@@ -18255,13 +18325,15 @@ fn group_apply21(
             let Some((slug, model_key)) = key.split_once(':') else {
                 return Err(SurfaceOutcome::refused(format!(
                     "{} key {key:?} refused: use <module>:<canonical-key> or surface.<extra>",
-                    group.name
+                    group.name,
+                    key = crate::core::bounded_echo(key)
                 )));
             };
             let Some(m) = group.modules.iter().find(|m| m.slug == slug) else {
                 return Err(SurfaceOutcome::refused(format!(
                     "{} key {key:?} refused: unknown module {slug:?}",
-                    group.name
+                    group.name,
+                    key = crate::core::bounded_echo(key)
                 )));
             };
             if !m.persisted {
@@ -18278,7 +18350,8 @@ fn group_apply21(
             let old = next.value_of(slug, model_key).ok_or_else(|| {
                 SurfaceOutcome::refused(format!(
                     "{} key {key:?} refused: unknown key (list entries use add-lines)",
-                    group.name
+                    group.name,
+                    key = crate::core::bounded_echo(key)
                 ))
             })?;
             tighten21(group, slug, model_key, &old, value, allow_loosen)?;
@@ -18300,7 +18373,8 @@ fn group_apply21(
             let Some(m) = group.modules.iter().find(|m| m.slug == module) else {
                 return Err(SurfaceOutcome::refused(format!(
                     "{} module {module:?} refused: unknown module",
-                    group.name
+                    group.name,
+                    module = crate::core::bounded_echo(module)
                 )));
             };
             if !m.persisted {
@@ -18336,7 +18410,8 @@ fn group_apply21(
             let Some(m) = group.modules.iter().find(|m| m.slug == module) else {
                 return Err(SurfaceOutcome::refused(format!(
                     "{} module {module:?} refused: unknown module",
-                    group.name
+                    group.name,
+                    module = crate::core::bounded_echo(module)
                 )));
             };
             if !m.persisted {

@@ -331,8 +331,7 @@ impl SessionServicesStatus {
             if found_key != key {
                 return Err(format!(
                     "session-services status line {} key is {found_key:?}, expected {key:?}; refusing",
-                    index + 1
-                ));
+                    index + 1, key = crate::core::bounded_echo(key)));
             }
             if found_value.contains('\t') {
                 return Err(format!(
@@ -373,7 +372,10 @@ impl SessionServicesStatus {
             match value(index, key)? {
                 "0" => Ok(false),
                 "1" => Ok(true),
-                other => Err(format!("{key}: invalid boolean {other:?} (0 or 1)")),
+                other => Err(format!(
+                    "{key}: invalid boolean {other:?} (0 or 1)",
+                    other = crate::core::bounded_echo(other)
+                )),
             }
         };
         // Version 2 only (17 lines): canonical decimal, a

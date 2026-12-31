@@ -490,7 +490,8 @@ fn validate_app(app: &str) -> Result<(), String> {
     });
     if app.is_empty() || app.len() > 96 || spoof {
         return Err(format!(
-            "invalid app: {app:?} (non-empty, at most 96 bytes, no control or spoof characters)"
+            "invalid app: {app:?} (non-empty, at most 96 bytes, no control or spoof characters)",
+            app = crate::core::bounded_echo(app)
         ));
     }
     // Padded/case variants of the reserved marker are
@@ -1297,11 +1298,17 @@ fn parse_canonical_u64(what: &str, value: &str) -> Result<u64, String> {
         || !value.bytes().all(|b| b.is_ascii_digit())
         || (value.len() > 1 && value.starts_with('0'))
     {
-        return Err(format!("invalid {what}: {value:?} (canonical decimal)"));
+        return Err(format!(
+            "invalid {what}: {value:?} (canonical decimal)",
+            value = crate::core::bounded_echo(value)
+        ));
     }
-    value
-        .parse::<u64>()
-        .map_err(|_| format!("invalid {what}: {value:?} (canonical decimal)"))
+    value.parse::<u64>().map_err(|_| {
+        format!(
+            "invalid {what}: {value:?} (canonical decimal)",
+            value = crate::core::bounded_echo(value)
+        )
+    })
 }
 
 /// Strict parse: exact header, exact key order, exactly the
@@ -1392,7 +1399,10 @@ mod tests {
         let temp = TempDir::new("lock-raw");
         let lock = temp.base.join("lock");
         std::fs::write(&lock, "owner record\n").unwrap();
-        assert_eq!(read_alias_lock_raw(&lock).as_deref(), Some("owner record\n"));
+        assert_eq!(
+            read_alias_lock_raw(&lock).as_deref(),
+            Some("owner record\n")
+        );
         assert!(read_alias_lock_raw(&temp.base).is_none());
         #[cfg(unix)]
         {

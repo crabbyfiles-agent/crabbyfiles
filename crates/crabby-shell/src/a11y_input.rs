@@ -1156,7 +1156,8 @@ pub fn parse_voice_command(
     };
     if intent.destructive() && !vc.allow_destructive_commands {
         return Err(format!(
-            "voice command {text:?} refused: destructive voice commands are off"
+            "voice command {text:?} refused: destructive voice commands are off",
+            text = crate::core::bounded_echo(text)
         ));
     }
     Ok(Some(intent))

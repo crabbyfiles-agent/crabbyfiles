@@ -527,7 +527,10 @@ pub fn validate_key(key: &str) -> Result<(), String> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
     {
-        return Err(format!("invalid settings key {key:?}"));
+        return Err(format!(
+            "invalid settings key {key:?}",
+            key = crate::core::bounded_echo(key)
+        ));
     }
     Ok(())
 }
@@ -1053,13 +1056,19 @@ pub fn parse_bundle(text: &str) -> Result<ParsedBundle, String> {
                 }
             }
             ["meta", other, ..] => {
-                warnings.push(format!("unknown bundle meta field {other:?} ignored"));
+                warnings.push(format!(
+                    "unknown bundle meta field {other:?} ignored",
+                    other = crate::core::bounded_echo(other)
+                ));
             }
             ["page", id] => match SettingsPage::from_id(id) {
                 Some(page) => {
                     pages.insert(page);
                 }
-                None => warnings.push(format!("unknown page {id:?} ignored")),
+                None => warnings.push(format!(
+                    "unknown page {id:?} ignored",
+                    id = crate::core::bounded_echo(id)
+                )),
             },
             ["entry", page_id, raw_key, raw_value] => {
                 let Some(key) = unesc(raw_key) else {
@@ -1251,7 +1260,10 @@ pub fn parse_bundle(text: &str) -> Result<ParsedBundle, String> {
                 }
             }
             [kind, ..] => {
-                warnings.push(format!("unknown bundle line kind {kind:?} ignored"));
+                warnings.push(format!(
+                    "unknown bundle line kind {kind:?} ignored",
+                    kind = crate::core::bounded_echo(kind)
+                ));
             }
             [] => {}
         }

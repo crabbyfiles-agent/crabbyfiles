@@ -136,7 +136,10 @@ pub fn validate_entry(key: &str, value: &str) -> Result<(), String> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
     {
-        return Err(format!("invalid settings key {key:?}"));
+        return Err(format!(
+            "invalid settings key {key:?}",
+            key = crate::core::bounded_echo(key)
+        ));
     }
     if value.chars().count() > 4096
         || value
@@ -557,18 +560,33 @@ pub fn merged_config_for_plan(
             Some(ConfigValue::Bool(_)) => match value.as_str() {
                 "true" => ConfigValue::Bool(true),
                 "false" => ConfigValue::Bool(false),
-                _ => return Err(format!("invalid boolean for {key}: {value:?}")),
+                _ => {
+                    return Err(format!(
+                        "invalid boolean for {key}: {value:?}",
+                        value = crate::core::bounded_echo(value)
+                    ))
+                }
             },
             Some(ConfigValue::Integer(_)) => value
                 .parse::<i64>()
                 .map(ConfigValue::Integer)
-                .map_err(|_| format!("invalid integer for {key}: {value:?}"))?,
+                .map_err(|_| {
+                    format!(
+                        "invalid integer for {key}: {value:?}",
+                        value = crate::core::bounded_echo(value)
+                    )
+                })?,
             Some(ConfigValue::Float(_)) => value
                 .parse::<f64>()
                 .ok()
                 .filter(|f| f.is_finite())
                 .map(ConfigValue::Float)
-                .ok_or_else(|| format!("invalid number for {key}: {value:?}"))?,
+                .ok_or_else(|| {
+                    format!(
+                        "invalid number for {key}: {value:?}",
+                        value = crate::core::bounded_echo(value)
+                    )
+                })?,
             Some(ConfigValue::String(_)) => ConfigValue::String(value.clone()),
             Some(ConfigValue::Array(_)) | Some(ConfigValue::Table(_)) => {
                 return Err(format!("{key} is not a scalar setting"));

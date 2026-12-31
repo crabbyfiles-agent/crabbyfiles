@@ -1820,7 +1820,8 @@ pub fn parse_layouts_text(text: &str) -> Result<Vec<WorkspaceLayout>, Vec<String
         Some((_, header)) if header.trim() == EXPORT_HEADER => {}
         Some((_, other)) => {
             return Err(vec![format!(
-                "line 1: expected header {EXPORT_HEADER:?}, found {other:?}"
+                "line 1: expected header {EXPORT_HEADER:?}, found {other:?}",
+                other = crate::core::bounded_echo(other)
             )]);
         }
         None => return Err(vec!["empty layout file".into()]),
@@ -1944,7 +1945,10 @@ pub fn parse_layouts_text(text: &str) -> Result<Vec<WorkspaceLayout>, Vec<String
                 Some(layout) => layouts.push(layout),
                 None => errors.push(format!("line {lineno}: 'end' without a layout")),
             },
-            other => errors.push(format!("line {lineno}: unknown record {other:?}")),
+            other => errors.push(format!(
+                "line {lineno}: unknown record {other:?}",
+                other = crate::core::bounded_echo(other)
+            )),
         }
     }
     if current.is_some() {

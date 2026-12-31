@@ -1241,7 +1241,10 @@ impl PrivacySecuritySettings {
         if !valid_app_id(app_id) {
             return Err(Issue::error(
                 "invalid-app-id",
-                format!("{app_id:?} is not a valid app id"),
+                format!(
+                    "{app_id:?} is not a valid app id",
+                    app_id = crate::core::bounded_echo(app_id)
+                ),
             ));
         }
         if kind != PermissionKind::Files && scope.is_some() {
@@ -1762,8 +1765,7 @@ impl PrivacySecuritySettings {
             None => Err(Issue::error(
                 "default-policy-allow-forbidden",
                 format!(
-                    "{key:?} is not a default policy; new apps are asked or denied, never allowed by default"
-                ),
+                    "{key:?} is not a default policy; new apps are asked or denied, never allowed by default", key = crate::core::bounded_echo(key)),
             )),
         }
     }
@@ -1792,7 +1794,10 @@ impl PrivacySecuritySettings {
         if !valid_app_id(app_id) {
             return Err(Issue::error(
                 "invalid-app-id",
-                format!("{app_id:?} is not a valid app id"),
+                format!(
+                    "{app_id:?} is not a valid app id",
+                    app_id = crate::core::bounded_echo(app_id)
+                ),
             ));
         }
         if kind != PermissionKind::Files && scope.is_some() {
@@ -2673,7 +2678,10 @@ impl PrivacySecuritySettings {
                 Some(b) => *slot = b,
                 None => issues.push(Issue::warn(
                     "config-invalid-bool",
-                    format!("{key}={value:?} is not a boolean; keeping the default"),
+                    format!(
+                        "{key}={value:?} is not a boolean; keeping the default",
+                        value = crate::core::bounded_echo(value)
+                    ),
                 )),
             };
             match key {
@@ -2691,7 +2699,10 @@ impl PrivacySecuritySettings {
                     Ok(n) => s.diagnostics.retention_days = n.clamp(0, i64::from(u16::MAX)) as u16,
                     Err(_) => issues.push(Issue::warn(
                         "config-invalid-number",
-                        format!("{key}={value:?} is not a number; keeping the default"),
+                        format!(
+                            "{key}={value:?} is not a number; keeping the default",
+                            value = crate::core::bounded_echo(value)
+                        ),
                     )),
                 },
                 "activity.enabled" => bool_field(&mut s.activity.enabled, &mut issues),
@@ -2699,21 +2710,30 @@ impl PrivacySecuritySettings {
                     Ok(n) => s.activity.retention_days = n.clamp(0, i64::from(u16::MAX)) as u16,
                     Err(_) => issues.push(Issue::warn(
                         "config-invalid-number",
-                        format!("{key}={value:?} is not a number; keeping the default"),
+                        format!(
+                            "{key}={value:?} is not a number; keeping the default",
+                            value = crate::core::bounded_echo(value)
+                        ),
                     )),
                 },
                 "activity.max_entries" => match value.parse::<i64>() {
                     Ok(n) => s.activity.max_entries = n.clamp(0, 1_000_000) as usize,
                     Err(_) => issues.push(Issue::warn(
                         "config-invalid-number",
-                        format!("{key}={value:?} is not a number; keeping the default"),
+                        format!(
+                            "{key}={value:?} is not a number; keeping the default",
+                            value = crate::core::bounded_echo(value)
+                        ),
                     )),
                 },
                 "security.auto_lock_minutes" => match value.parse::<i64>() {
                     Ok(n) => s.auto_lock_minutes = n.clamp(0, i64::from(u16::MAX)) as u16,
                     Err(_) => issues.push(Issue::warn(
                         "config-invalid-number",
-                        format!("{key}={value:?} is not a number; keeping the default"),
+                        format!(
+                            "{key}={value:?} is not a number; keeping the default",
+                            value = crate::core::bounded_echo(value)
+                        ),
                     )),
                 },
                 "security.require_password_on_wake" => {
@@ -2738,7 +2758,10 @@ impl PrivacySecuritySettings {
                     Ok(n) => s.access_log_retention_days = n.clamp(0, i64::from(u16::MAX)) as u16,
                     Err(_) => issues.push(Issue::warn(
                         "config-invalid-number",
-                        format!("{key}={value:?} is not a number; keeping the default"),
+                        format!(
+                            "{key}={value:?} is not a number; keeping the default",
+                            value = crate::core::bounded_echo(value)
+                        ),
                     )),
                 },
                 "app_permission" => {
@@ -2804,7 +2827,10 @@ impl PrivacySecuritySettings {
                 }
                 _ => issues.push(Issue::warn(
                     "config-unknown-key",
-                    format!("unknown key {key:?} was ignored"),
+                    format!(
+                        "unknown key {key:?} was ignored",
+                        key = crate::core::bounded_echo(key)
+                    ),
                 )),
             }
         }

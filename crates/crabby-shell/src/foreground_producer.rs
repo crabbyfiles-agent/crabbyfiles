@@ -166,7 +166,10 @@ pub fn producer_plan(
             || display.len() > 128
             || display.chars().any(|c| c.is_control() || c.is_whitespace())
         {
-            return Err(format!("invalid --display {display:?}"));
+            return Err(format!(
+                "invalid --display {display:?}",
+                display = crate::core::bounded_echo(display)
+            ));
         }
     }
     let mut argv = vec![

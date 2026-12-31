@@ -487,7 +487,9 @@ pub fn dbus_encode_signal(
 ) -> Result<Vec<u8>, String> {
     if !DBUS_SIGNAL_ALLOWLIST.contains(&(interface, member)) {
         return Err(format!(
-            "signal refused: {interface}.{member} not in emission allowlist"
+            "signal refused: {interface:?}.{member:?} not in emission allowlist",
+            interface = crate::core::bounded_echo(interface),
+            member = crate::core::bounded_echo(member)
         ));
     }
     if !crate::host_next4::dbus_valid_object_path(path) {
@@ -2781,7 +2783,8 @@ pub fn hyperlink_model(uri: &str, anchors: usize) -> Result<HyperlinkModel, Stri
         .ok_or("hyperlink refused: no scheme")?;
     if !HYPERLINK_SCHEMES.contains(&scheme.as_str()) {
         return Err(format!(
-            "hyperlink refused: scheme {scheme:?} not allowlisted"
+            "hyperlink refused: scheme {scheme:?} not allowlisted",
+            scheme = crate::core::bounded_echo(scheme)
         ));
     }
     if anchors == 0 || anchors > 64 || uri.len() > 2048 {
@@ -2863,7 +2866,12 @@ pub fn document_attrs_model(attrs: &[(&str, &str)]) -> Result<Vec<(&'static str,
         let canonical = DOCUMENT_ATTR_ALLOWLIST
             .iter()
             .find(|a| *a == name)
-            .ok_or_else(|| format!("document attr refused: {name:?} not allowlisted"))?;
+            .ok_or_else(|| {
+                format!(
+                    "document attr refused: {name:?} not allowlisted",
+                    name = crate::core::bounded_echo(name)
+                )
+            })?;
         if value.len() > 4096 {
             return Err("document attr refused: value oversize".into());
         }
@@ -3078,7 +3086,8 @@ impl MultiAppPolicy {
         for app in apps {
             if !KIOSK_APP_ALLOWLIST.contains(app) {
                 return Err(format!(
-                    "kiosk multi-app refused: app {app:?} not allowlisted"
+                    "kiosk multi-app refused: app {app:?} not allowlisted",
+                    app = crate::core::bounded_echo(app)
                 ));
             }
         }
@@ -3093,7 +3102,8 @@ impl MultiAppPolicy {
         if !self.allowed.iter().any(|a| a == app) {
             self.denied += 1;
             return Err(format!(
-                "kiosk launch denied: {app:?} not in session policy"
+                "kiosk launch denied: {app:?} not in session policy",
+                app = crate::core::bounded_echo(app)
             ));
         }
         if self.running.iter().any(|a| a == app) {
@@ -3136,7 +3146,10 @@ impl ImeLanguages {
         }
         for lang in languages {
             if !IME_LANGUAGE_ALLOWLIST.contains(lang) {
-                return Err(format!("ime languages refused: {lang:?} not allowlisted"));
+                return Err(format!(
+                    "ime languages refused: {lang:?} not allowlisted",
+                    lang = crate::core::bounded_echo(lang)
+                ));
             }
         }
         Ok(ImeLanguages {
@@ -3705,5 +3718,21 @@ mod proof12_tests {
         };
         assert_eq!(lease.expires_at(), i64::MAX, "lease expiry overflowed");
         assert_eq!(lease.state(0), "active");
+    }
+}
+
+#[cfg(test)]
+mod hostile_echo_pin_tests {
+    #[test]
+    fn hyperlink_refusal_bounds_hostile_scheme() {
+        let hostile = format!("{}:x", "x".repeat(100_000));
+        let err = super::hyperlink_model(&hostile, 1).err().unwrap();
+        assert!(err.len() < 300, "row grew to {}", err.len());
+        assert!(err.contains('…'));
+        let benign = super::hyperlink_model("bogus:x", 1).err().unwrap();
+        assert_eq!(
+            benign,
+            "hyperlink refused: scheme \"bogus\" not allowlisted"
+        );
     }
 }

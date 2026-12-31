@@ -1411,7 +1411,13 @@ impl InputSettings {
             .chain(self.agent.blocked_apps.iter())
         {
             if !valid_id(app) {
-                err("agent.apps", format!("app id {app:?} is invalid"));
+                err(
+                    "agent.apps",
+                    format!(
+                        "app id {app:?} is invalid",
+                        app = crate::core::bounded_echo(app)
+                    ),
+                );
             }
         }
         for app in &self.agent.allowed_apps {

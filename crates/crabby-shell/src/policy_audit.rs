@@ -148,7 +148,10 @@ fn validate_field(name: &str, value: &str, max: usize) -> io::Result<()> {
     if ok {
         Ok(())
     } else {
-        Err(invalid_input(format!("invalid audit {name}: {value:?}")))
+        Err(invalid_input(format!(
+            "invalid audit {name}: {value:?}",
+            value = crate::core::bounded_echo(value)
+        )))
     }
 }
 

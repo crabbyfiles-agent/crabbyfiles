@@ -30,13 +30,21 @@ use std::path::{Path, PathBuf};
 /// explicit `…` marker so a truncated value never looks
 /// complete. Callers keep `{:?}` formatting on the result so
 /// control characters stay escaped.
-pub(crate) fn bounded_echo(s: &str) -> String {
+pub fn bounded_echo(s: impl AsRef<str>) -> String {
+    let s = s.as_ref();
     const MAX_ECHO_CHARS: usize = 128;
-    if s.chars().count() <= MAX_ECHO_CHARS {
-        return s.to_string();
+    // Decide from a bounded prefix only: take at most
+    // MAX_ECHO_CHARS + 1 chars, so the work is constant no
+    // matter how large the hostile input is. A 129th char
+    // means truncation; without one the input stands verbatim.
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i == MAX_ECHO_CHARS {
+            out.push('…');
+            return out;
+        }
+        out.push(c);
     }
-    let mut out: String = s.chars().take(MAX_ECHO_CHARS).collect();
-    out.push('…');
     out
 }
 

@@ -1190,7 +1190,10 @@ impl NotificationsSettings {
                 if !is_valid_id(app_id) {
                     errors.push(ConfigError::new(
                         format!("{base}.allowed_apps"),
-                        format!("invalid allowed app id {app_id:?}"),
+                        format!(
+                            "invalid allowed app id {app_id:?}",
+                            app_id = crate::core::bounded_echo(app_id)
+                        ),
                     ));
                 }
             }
@@ -1326,7 +1329,10 @@ impl NotificationsSettings {
                 if !known_profile(id) {
                     errors.push(ConfigError::new(
                         "focus.manual_profile",
-                        format!("manual do not disturb references unknown profile {id:?}"),
+                        format!(
+                            "manual do not disturb references unknown profile {id:?}",
+                            id = crate::core::bounded_echo(id)
+                        ),
                     ));
                 }
             }
@@ -2068,7 +2074,10 @@ impl NotificationsSettings {
             Some("1") => {}
             Some(other) => errors.push(ConfigError::new(
                 "version",
-                format!("unsupported config version {other:?} (expected 1)"),
+                format!(
+                    "unsupported config version {other:?} (expected 1)",
+                    other = crate::core::bounded_echo(other)
+                ),
             )),
         }
 

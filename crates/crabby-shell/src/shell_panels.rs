@@ -2393,19 +2393,26 @@ fn validate_pref(kind: PanelKind, key: &str, value: &str) -> Result<String, Stri
         ));
     }
     let Some(spec) = prefs(kind).iter().find(|p| p.key == key) else {
-        return Err(format!("{name} key {key:?} refused: unknown preference"));
+        return Err(format!(
+            "{name} key {key:?} refused: unknown preference",
+            key = crate::core::bounded_echo(key)
+        ));
     };
     match spec.kind {
         PrefKind::Bool => match value {
             "true" | "false" => Ok(value.to_string()),
             _ => Err(format!(
-                "{name} {key} refused: expected true or false, got {value:?}"
+                "{name} {key} refused: expected true or false, got {value:?}",
+                value = crate::core::bounded_echo(value)
             )),
         },
         PrefKind::Num(lo, hi) => {
-            let n: i64 = value
-                .parse()
-                .map_err(|_| format!("{name} {key} refused: {value:?} is not a whole number"))?;
+            let n: i64 = value.parse().map_err(|_| {
+                format!(
+                    "{name} {key} refused: {value:?} is not a whole number",
+                    value = crate::core::bounded_echo(value)
+                )
+            })?;
             if n < lo || n > hi {
                 return Err(format!(
                     "{name} {key}={n} is out of bounds ({lo}..={hi}); refusing, not clamping"
@@ -2419,7 +2426,8 @@ fn validate_pref(kind: PanelKind, key: &str, value: &str) -> Result<String, Stri
             } else {
                 Err(format!(
                     "{name} {key} refused: {value:?} is not one of {}",
-                    choices.join("|")
+                    choices.join("|"),
+                    value = crate::core::bounded_echo(value)
                 ))
             }
         }
@@ -2502,15 +2510,22 @@ fn validate_item(kind: PanelKind, item: &str) -> Result<String, String> {
             let parts: Vec<&str> = item.split(':').collect();
             if parts.len() != 3 || !WIDGET_CATALOGUE.iter().any(|(id, ..)| *id == parts[0]) {
                 return Err(format!(
-                    "{name} widget refused: {item:?} is not a catalogue widget"
+                    "{name} widget refused: {item:?} is not a catalogue widget",
+                    item = crate::core::bounded_echo(item)
                 ));
             }
             if !matches!(parts[1], "small" | "medium" | "large") {
-                return Err(format!("{name} widget size refused: {:?}", parts[1]));
+                return Err(format!(
+                    "{name} widget size refused: {:?}",
+                    crate::core::bounded_echo(parts[1])
+                ));
             }
-            let refresh: i64 = parts[2]
-                .parse()
-                .map_err(|_| format!("{name} widget refresh refused: {:?}", parts[2]))?;
+            let refresh: i64 = parts[2].parse().map_err(|_| {
+                format!(
+                    "{name} widget refresh refused: {:?}",
+                    crate::core::bounded_echo(parts[2])
+                )
+            })?;
             if !(0..=1440).contains(&refresh) {
                 return Err(format!(
                     "{name} widget refresh={refresh} is out of bounds (0..=1440); refusing, not clamping"
@@ -5277,7 +5292,8 @@ impl PanelSurface {
             _ => {
                 out.push(format!(
                     "execution:refused: unknown {} plan {what:?}",
-                    self.kind.name()
+                    self.kind.name(),
+                    what = crate::core::bounded_echo(what)
                 ));
             }
         }
@@ -5522,7 +5538,10 @@ fn apply_set(
                     .iter_mut()
                     .find(|i| i.split(':').next() == Some(target))
                     .ok_or_else(|| {
-                        format!("{name} {scope} refused: no widget {target:?} on the board")
+                        format!(
+                            "{name} {scope} refused: no widget {target:?} on the board",
+                            target = crate::core::bounded_echo(target)
+                        )
                     })?;
                 let p: Vec<&str> = item.split(':').collect();
                 let candidate = if scope == "size" {
@@ -5541,7 +5560,12 @@ fn apply_set(
                     .items
                     .iter_mut()
                     .find(|i| i.split(':').next() == Some(target))
-                    .ok_or_else(|| format!("{name} pin refused: no entry {target:?}"))?;
+                    .ok_or_else(|| {
+                        format!(
+                            "{name} pin refused: no entry {target:?}",
+                            target = crate::core::bounded_echo(target)
+                        )
+                    })?;
                 let p: Vec<&str> = item.splitn(7, ':').collect();
                 *item = format!(
                     "{}:{}:{}:{}:{}:{}:{}",
@@ -5566,7 +5590,12 @@ fn apply_set(
                     .items
                     .iter_mut()
                     .find(|i| i.split(':').next() == Some(target))
-                    .ok_or_else(|| format!("{name} {scope} refused: no desktop {target:?}"))?;
+                    .ok_or_else(|| {
+                        format!(
+                            "{name} {scope} refused: no desktop {target:?}",
+                            target = crate::core::bounded_echo(target)
+                        )
+                    })?;
                 let p: Vec<&str> = item.split(':').collect();
                 let candidate = if scope == "rename" {
                     if value.contains(':') {
@@ -5597,7 +5626,10 @@ fn apply_set(
                     .iter_mut()
                     .find(|i| i.split(':').next() == Some(target))
                     .ok_or_else(|| {
-                        format!("{name} state refused: no tile {target:?} on the grid")
+                        format!(
+                            "{name} state refused: no tile {target:?} on the grid",
+                            target = crate::core::bounded_echo(target)
+                        )
                     })?;
                 *item = validate_item(kind, &format!("{target}:{value}"))?;
                 if target == "airplane" && value == "on" {
@@ -5618,7 +5650,12 @@ fn apply_set(
                     .items
                     .iter_mut()
                     .find(|i| i.split(':').next() == Some(target))
-                    .ok_or_else(|| format!("{name} target refused: no share target {target:?}"))?;
+                    .ok_or_else(|| {
+                        format!(
+                            "{name} target refused: no share target {target:?}",
+                            target = crate::core::bounded_echo(target)
+                        )
+                    })?;
                 let p: Vec<&str> = item.split(':').collect();
                 *item = validate_item(kind, &format!("{}:{}:{}", p[0], p[1], value))?;
                 return Ok(format!("{name} target {target} stored: {value}"));
@@ -5636,7 +5673,12 @@ fn apply_set(
                     .items
                     .iter_mut()
                     .find(|i| i.split(':').next() == Some(target))
-                    .ok_or_else(|| format!("{name} role refused: no user {target:?}"))?;
+                    .ok_or_else(|| {
+                        format!(
+                            "{name} role refused: no user {target:?}",
+                            target = crate::core::bounded_echo(target)
+                        )
+                    })?;
                 let p: Vec<&str> = item.split(':').collect();
                 if p[2] == "admin" && value != "admin" && admins <= 1 {
                     return Err(format!(
@@ -5662,7 +5704,10 @@ fn apply_set(
                     .iter_mut()
                     .find(|i| i.split(':').next() == Some(target))
                     .ok_or_else(|| {
-                        format!("{name} {scope} refused: no job {target:?} in the queue")
+                        format!(
+                            "{name} {scope} refused: no job {target:?} in the queue",
+                            target = crate::core::bounded_echo(target)
+                        )
                     })?;
                 let p: Vec<&str> = item.split(':').collect();
                 if !allow_loosen && scope == "copies" {
@@ -5704,7 +5749,10 @@ fn apply_set(
                     .iter_mut()
                     .find(|i| i.split(':').next() == Some(target))
                     .ok_or_else(|| {
-                        format!("{name} {scope} refused: no flyout device {target:?}")
+                        format!(
+                            "{name} {scope} refused: no flyout device {target:?}",
+                            target = crate::core::bounded_echo(target)
+                        )
                     })?;
                 let p: Vec<&str> = item.split(':').collect();
                 if !allow_loosen && scope == "level" {
@@ -5736,7 +5784,12 @@ fn apply_set(
                     .items
                     .iter_mut()
                     .find(|i| i.split(':').next() == Some(target))
-                    .ok_or_else(|| format!("{name} state refused: no menu entry {target:?}"))?;
+                    .ok_or_else(|| {
+                        format!(
+                            "{name} state refused: no menu entry {target:?}",
+                            target = crate::core::bounded_echo(target)
+                        )
+                    })?;
                 let p: Vec<&str> = item.split(':').collect();
                 *item = validate_item(kind, &format!("{}:{}:{}:{}", p[0], p[1], p[2], value))?;
                 return Ok(format!("{name} entry {target} stored: {value}"));
@@ -5751,7 +5804,10 @@ fn apply_set(
                     .iter_mut()
                     .find(|i| i.split(':').next() == Some(target))
                     .ok_or_else(|| {
-                        format!("{name} reason refused: no recommendation {target:?}")
+                        format!(
+                            "{name} reason refused: no recommendation {target:?}",
+                            target = crate::core::bounded_echo(target)
+                        )
                     })?;
                 let p: Vec<&str> = item.split(':').collect();
                 *item = validate_item(
@@ -5767,7 +5823,12 @@ fn apply_set(
                     .items
                     .iter_mut()
                     .find(|i| i.split(':').next() == Some(target))
-                    .ok_or_else(|| format!("{name} {scope} refused: no tray icon {target:?}"))?;
+                    .ok_or_else(|| {
+                        format!(
+                            "{name} {scope} refused: no tray icon {target:?}",
+                            target = crate::core::bounded_echo(target)
+                        )
+                    })?;
                 let p: Vec<&str> = item.split(':').collect();
                 if !allow_loosen && scope == "visibility" {
                     // Exposure rank (proof33): agents may only
@@ -5816,7 +5877,10 @@ fn apply_set(
                     .iter_mut()
                     .find(|i| i.split(':').next() == Some(target))
                     .ok_or_else(|| {
-                        format!("{name} {scope} refused: no notification group {target:?}")
+                        format!(
+                            "{name} {scope} refused: no notification group {target:?}",
+                            target = crate::core::bounded_echo(target)
+                        )
                     })?;
                 let p: Vec<&str> = item.split(':').collect();
                 let candidate = match scope {
@@ -5842,7 +5906,10 @@ fn apply_set(
                     .iter_mut()
                     .find(|i| i.split(':').next() == Some(target))
                     .ok_or_else(|| {
-                        format!("{name} {scope} refused: no search provider {target:?}")
+                        format!(
+                            "{name} {scope} refused: no search provider {target:?}",
+                            target = crate::core::bounded_echo(target)
+                        )
                     })?;
                 let p: Vec<&str> = item.split(':').collect();
                 if !allow_loosen && scope == "enabled" && value == "true" && p[1] == "web" {
@@ -5874,7 +5941,10 @@ fn apply_set(
                     .iter_mut()
                     .find(|i| i.split(':').next() == Some(target))
                     .ok_or_else(|| {
-                        format!("{name} {scope} refused: no session entry {target:?}")
+                        format!(
+                            "{name} {scope} refused: no session entry {target:?}",
+                            target = crate::core::bounded_echo(target)
+                        )
                     })?;
                 if !allow_loosen
                     && scope == "visibility"
@@ -5929,7 +5999,12 @@ fn apply_set(
                     .items
                     .iter_mut()
                     .find(|i| i.split(':').next() == Some(target))
-                    .ok_or_else(|| format!("{name} {scope} refused: no window rule {target:?}"))?;
+                    .ok_or_else(|| {
+                        format!(
+                            "{name} {scope} refused: no window rule {target:?}",
+                            target = crate::core::bounded_echo(target)
+                        )
+                    })?;
                 if !allow_loosen && scope == "opacity" {
                     let new: i64 = value.parse().unwrap_or(i64::MAX);
                     let old: i64 = item.split(':').nth(4).unwrap_or("0").parse().unwrap_or(0);
@@ -5962,7 +6037,12 @@ fn apply_set(
                     .items
                     .iter_mut()
                     .find(|i| i.split(':').next() == Some(target))
-                    .ok_or_else(|| format!("{name} {scope} refused: no input method {target:?}"))?;
+                    .ok_or_else(|| {
+                        format!(
+                            "{name} {scope} refused: no input method {target:?}",
+                            target = crate::core::bounded_echo(target)
+                        )
+                    })?;
                 let mut p: Vec<String> = item.split(':').map(str::to_string).collect();
                 p[idx] = value.to_string();
                 *item = validate_item(kind, &p.join(":"))?;
@@ -5978,7 +6058,12 @@ fn apply_set(
                     .items
                     .iter_mut()
                     .find(|i| i.split(':').next() == Some(target))
-                    .ok_or_else(|| format!("{name} verified refused: no snapshot {target:?}"))?;
+                    .ok_or_else(|| {
+                        format!(
+                            "{name} verified refused: no snapshot {target:?}",
+                            target = crate::core::bounded_echo(target)
+                        )
+                    })?;
                 let mut p: Vec<String> = item.split(':').map(str::to_string).collect();
                 p[5] = value.to_string();
                 *item = validate_item(kind, &p.join(":"))?;
@@ -6009,7 +6094,12 @@ fn apply_set(
                     .items
                     .iter_mut()
                     .find(|i| i.split(':').next() == Some(target))
-                    .ok_or_else(|| format!("{name} allowed refused: no kiosk app {target:?}"))?;
+                    .ok_or_else(|| {
+                        format!(
+                            "{name} allowed refused: no kiosk app {target:?}",
+                            target = crate::core::bounded_echo(target)
+                        )
+                    })?;
                 let mut p: Vec<String> = item.split(':').map(str::to_string).collect();
                 p[2] = value.to_string();
                 *item = validate_item(kind, &p.join(":"))?;
@@ -6029,7 +6119,12 @@ fn apply_set(
                     .items
                     .iter_mut()
                     .find(|i| i.split(':').next() == Some(target))
-                    .ok_or_else(|| format!("{name} {scope} refused: no component {target:?}"))?;
+                    .ok_or_else(|| {
+                        format!(
+                            "{name} {scope} refused: no component {target:?}",
+                            target = crate::core::bounded_echo(target)
+                        )
+                    })?;
                 let mut p: Vec<String> = item.split(':').map(str::to_string).collect();
                 p[idx] = value.to_string();
                 *item = validate_item(kind, &p.join(":"))?;
@@ -6049,7 +6144,12 @@ fn apply_set(
                     .items
                     .iter_mut()
                     .find(|i| i.split(':').next() == Some(target))
-                    .ok_or_else(|| format!("{name} {scope} refused: no shortcut {target:?}"))?;
+                    .ok_or_else(|| {
+                        format!(
+                            "{name} {scope} refused: no shortcut {target:?}",
+                            target = crate::core::bounded_echo(target)
+                        )
+                    })?;
                 let mut p: Vec<String> = item.split(':').map(str::to_string).collect();
                 p[idx] = value.to_string();
                 *item = validate_item(kind, &p.join(":"))?;
@@ -6076,7 +6176,12 @@ fn apply_set(
                     .items
                     .iter_mut()
                     .find(|i| i.split(':').next() == Some(target))
-                    .ok_or_else(|| format!("{name} {scope} refused: no extension {target:?}"))?;
+                    .ok_or_else(|| {
+                        format!(
+                            "{name} {scope} refused: no extension {target:?}",
+                            target = crate::core::bounded_echo(target)
+                        )
+                    })?;
                 let mut p: Vec<String> = item.split(':').map(str::to_string).collect();
                 match scope {
                     "enabled" => {
@@ -6128,7 +6233,12 @@ fn apply_set(
                     .items
                     .iter_mut()
                     .find(|i| i.split(':').next() == Some(target))
-                    .ok_or_else(|| format!("{name} {scope} refused: no host leg {target:?}"))?;
+                    .ok_or_else(|| {
+                        format!(
+                            "{name} {scope} refused: no host leg {target:?}",
+                            target = crate::core::bounded_echo(target)
+                        )
+                    })?;
                 if !allow_loosen && scope == "fallback" {
                     let old = item.split(':').nth(3).unwrap_or("degrade");
                     if rank(value) < rank(old) {
@@ -6159,7 +6269,12 @@ fn apply_set(
                     .items
                     .iter_mut()
                     .find(|i| i.split(':').next() == Some(target))
-                    .ok_or_else(|| format!("{name} {scope} refused: no state file {target:?}"))?;
+                    .ok_or_else(|| {
+                        format!(
+                            "{name} {scope} refused: no state file {target:?}",
+                            target = crate::core::bounded_echo(target)
+                        )
+                    })?;
                 let mut p: Vec<String> = item.split(':').map(str::to_string).collect();
                 p[idx] = value.to_string();
                 *item = validate_item(kind, &p.join(":"))?;
@@ -6179,7 +6294,12 @@ fn apply_set(
                     .items
                     .iter_mut()
                     .find(|i| i.split(':').next() == Some(target))
-                    .ok_or_else(|| format!("{name} {scope} refused: no surface {target:?}"))?;
+                    .ok_or_else(|| {
+                        format!(
+                            "{name} {scope} refused: no surface {target:?}",
+                            target = crate::core::bounded_echo(target)
+                        )
+                    })?;
                 let mut p: Vec<String> = item.split(':').map(str::to_string).collect();
                 p[idx] = value.to_string();
                 *item = validate_item(kind, &p.join(":"))?;
@@ -6207,7 +6327,12 @@ fn apply_set(
                     .items
                     .iter_mut()
                     .find(|i| i.split(':').next() == Some(target))
-                    .ok_or_else(|| format!("{name} {scope} refused: no budget {target:?}"))?;
+                    .ok_or_else(|| {
+                        format!(
+                            "{name} {scope} refused: no budget {target:?}",
+                            target = crate::core::bounded_echo(target)
+                        )
+                    })?;
                 let mut p: Vec<String> = item.split(':').map(str::to_string).collect();
                 p[idx] = value.to_string();
                 *item = validate_item(kind, &p.join(":"))?;
@@ -6221,7 +6346,12 @@ fn apply_set(
                     .items
                     .iter_mut()
                     .find(|i| i.split(':').next() == Some(target))
-                    .ok_or_else(|| format!("{name} {scope} refused: no account {target:?}"))?;
+                    .ok_or_else(|| {
+                        format!(
+                            "{name} {scope} refused: no account {target:?}",
+                            target = crate::core::bounded_echo(target)
+                        )
+                    })?;
                 if !allow_loosen {
                     let is_guest = item.split(':').nth(2) == Some("guest");
                     if (scope == "state" && value != "disabled" && is_guest)
@@ -6266,7 +6396,12 @@ fn apply_set(
                     .items
                     .iter_mut()
                     .find(|i| i.split(':').next() == Some(target))
-                    .ok_or_else(|| format!("{name} state refused: no first-run step {target:?}"))?;
+                    .ok_or_else(|| {
+                        format!(
+                            "{name} state refused: no first-run step {target:?}",
+                            target = crate::core::bounded_echo(target)
+                        )
+                    })?;
                 let p: Vec<&str> = item.split(':').collect();
                 if value == "skipped" && p[3] != "yes" {
                     return Err(format!(
@@ -6283,7 +6418,8 @@ fn apply_set(
             }
             _ => {
                 return Err(format!(
-                    "{name} key {key:?} refused: unknown scoped key for this panel"
+                    "{name} key {key:?} refused: unknown scoped key for this panel",
+                    key = crate::core::bounded_echo(key)
                 ))
             }
         }
@@ -6914,7 +7050,8 @@ fn apply_add(kind: PanelKind, state: &mut PanelState, value: &str) -> Result<Str
             let Some((_, _, _, refresh)) = WIDGET_CATALOGUE.iter().find(|(id, ..)| *id == value)
             else {
                 return Err(format!(
-                    "{name} add refused: {value:?} is not a catalogue widget"
+                    "{name} add refused: {value:?} is not a catalogue widget",
+                    value = crate::core::bounded_echo(value)
                 ));
             };
             if state
@@ -6948,21 +7085,27 @@ fn apply_add(kind: PanelKind, state: &mut PanelState, value: &str) -> Result<Str
             if parts[3] != "normal" {
                 return Err(format!(
                     "{name} add refused: unknown source flag {:?}",
-                    parts[3]
+                    crate::core::bounded_echo(parts[3])
                 ));
             }
-            let bytes: u64 = parts[1]
-                .parse()
-                .map_err(|_| format!("{name} add refused: bytes {:?} is not a number", parts[1]))?;
+            let bytes: u64 = parts[1].parse().map_err(|_| {
+                format!(
+                    "{name} add refused: bytes {:?} is not a number",
+                    crate::core::bounded_echo(parts[1])
+                )
+            })?;
             let max_kb: u64 = state.pref("max_entry_kb").parse().unwrap_or(256);
             if bytes > max_kb * 1024 {
                 return Err(format!(
                     "{name} add refused: entry of {bytes} bytes is out of bounds (max {max_kb} KB); refusing, not truncating"
                 ));
             }
-            let age: u32 = parts[2]
-                .parse()
-                .map_err(|_| format!("{name} add refused: age {:?} is not a number", parts[2]))?;
+            let age: u32 = parts[2].parse().map_err(|_| {
+                format!(
+                    "{name} add refused: age {:?} is not a number",
+                    crate::core::bounded_echo(parts[2])
+                )
+            })?;
             let preview = parts[4];
             if preview.chars().count() > 256 {
                 return Err(format!("{name} add refused: preview over 256 characters"));
@@ -7035,7 +7178,7 @@ fn apply_add(kind: PanelKind, state: &mut PanelState, value: &str) -> Result<Str
             let Some((w, h)) = parts[1].split_once('x') else {
                 return Err(format!(
                     "{name} add refused: dimensions {:?} are not <width>x<height>",
-                    parts[1]
+                    crate::core::bounded_echo(parts[1])
                 ));
             };
             let next_id = state
@@ -7078,7 +7221,8 @@ fn apply_add(kind: PanelKind, state: &mut PanelState, value: &str) -> Result<Str
         PanelKind::QuickEdit => {
             if !TILE_CATALOGUE.iter().any(|(id, ..)| *id == value) {
                 return Err(format!(
-                    "{name} add refused: {value:?} is not a catalogue tile"
+                    "{name} add refused: {value:?} is not a catalogue tile",
+                    value = crate::core::bounded_echo(value)
                 ));
             }
             if state
@@ -7906,7 +8050,10 @@ fn apply_remove(kind: PanelKind, state: &mut PanelState, value: &str) -> Result<
         }
     }
     if state.items.len() == before {
-        return Err(format!("{name} remove refused: no such entry {value:?}"));
+        return Err(format!(
+            "{name} remove refused: no such entry {value:?}",
+            value = crate::core::bounded_echo(value)
+        ));
     }
     Ok(format!("{name} entry {value} removed stored{migration}"))
 }
@@ -7930,7 +8077,12 @@ fn apply_move(
             i.split(':').next() == Some(value)
                 || (kind == PanelKind::Emoji && i == &format!("recent:{value}"))
         })
-        .ok_or_else(|| format!("{name} move refused: no such entry {value:?}"))?;
+        .ok_or_else(|| {
+            format!(
+                "{name} move refused: no such entry {value:?}",
+                value = crate::core::bounded_echo(value)
+            )
+        })?;
     let target = pos as i64 + delta;
     if target < 0 || target >= state.items.len() as i64 {
         return Err(format!(
@@ -7991,8 +8143,7 @@ pub fn parse_panel_action(
         }),
         "reset" => Ok(PanelAction::Reset),
         other => Err(format!(
-            "unknown panel op {other:?}: use set|add|remove|move|clear|reset (no capture, paste, insert, share-send, unlock, credential, PIN, print-execute, cancel-execute, launch, open-file, search-execute, power, sign-out, switch-user, kiosk-exit, layout-import-execute, extension-execute, probe-execute, repair-execute, reset-execute or delete op exists)"
-        )),
+            "unknown panel op {other:?}: use set|add|remove|move|clear|reset (no capture, paste, insert, share-send, unlock, credential, PIN, print-execute, cancel-execute, launch, open-file, search-execute, power, sign-out, switch-user, kiosk-exit, layout-import-execute, extension-execute, probe-execute, repair-execute, reset-execute or delete op exists)", other = crate::core::bounded_echo(other))),
     }
 }
 

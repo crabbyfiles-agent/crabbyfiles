@@ -420,8 +420,7 @@ pub fn dbus_encode_get(
         *d == destination && *p == path && *i == interface && *prop == property
     }) {
         return Err(format!(
-            "dbus Get refused: {interface}.{property} on {destination} is not in the read-only allowlist"
-        ));
+            "dbus Get refused: {interface:?}.{property:?} on {destination:?} is not in the read-only allowlist", interface = crate::core::bounded_echo(interface), property = crate::core::bounded_echo(property), destination = crate::core::bounded_echo(destination)));
     }
     // Body: two strings, alignment relative to message start;
     // header is padded to 8 so body offsets stay aligned.
@@ -480,8 +479,7 @@ pub fn dbus_encode_getall(
         .any(|(d, p, i, _)| *d == destination && *p == path && *i == interface)
     {
         return Err(format!(
-            "dbus GetAll refused: {interface} on {destination} is not in the read-only allowlist"
-        ));
+            "dbus GetAll refused: {interface:?} on {destination:?} is not in the read-only allowlist", interface = crate::core::bounded_echo(interface), destination = crate::core::bounded_echo(destination)));
     }
     Ok(dbus_wire::encode_call(
         serial,
@@ -741,7 +739,9 @@ pub fn dbus_signal_rule(interface: &str, member: &str) -> Result<String, String>
             "type='signal',interface='{interface}',member='{member}'"
         )),
         _ => Err(format!(
-            "dbus signal subscription refused: {interface}.{member} is not allowlisted"
+            "dbus signal subscription refused: {interface:?}.{member:?} is not allowlisted",
+            interface = crate::core::bounded_echo(interface),
+            member = crate::core::bounded_echo(member)
         )),
     }
 }
@@ -1053,7 +1053,8 @@ pub fn handshake_advance(state: HandshakeState, event: &str) -> Result<Handshake
         (Ready, "ping") => Ok(Ready),
         (_, "error") => Ok(Failed),
         _ => Err(format!(
-            "handshake transition refused: {event} is not legal from {state:?}"
+            "handshake transition refused: {event:?} is not legal from {state:?}",
+            event = crate::core::bounded_echo(event)
         )),
     }
 }
@@ -1440,7 +1441,9 @@ pub fn wasm_validate_deep(bytes: &[u8]) -> Result<WasmDeepInfo, String> {
             .any(|(m, n)| m == module && n == name)
         {
             return Err(format!(
-                "wasm refused: import {module}.{name} is not in the capability allowlist"
+                "wasm refused: import {module:?}.{name:?} is not in the capability allowlist",
+                module = crate::core::bounded_echo(module),
+                name = crate::core::bounded_echo(name)
             ));
         }
     }
@@ -1953,10 +1956,16 @@ pub struct InhibitorModel {
 impl InhibitorModel {
     pub fn acquire(&mut self, what: &str, mode: &str, who: &str) -> Result<(), String> {
         if !INHIBITOR_WHAT_ALLOWLIST.contains(&what) {
-            return Err(format!("inhibitor refused: what={what} is not allowlisted"));
+            return Err(format!(
+                "inhibitor refused: what={what:?} is not allowlisted",
+                what = crate::core::bounded_echo(what)
+            ));
         }
         if !INHIBITOR_MODE_ALLOWLIST.contains(&mode) {
-            return Err(format!("inhibitor refused: mode={mode} is not allowlisted"));
+            return Err(format!(
+                "inhibitor refused: mode={mode:?} is not allowlisted",
+                mode = crate::core::bounded_echo(mode)
+            ));
         }
         if self.locks.len() >= 64 {
             return Err("inhibitor refused: lock count over cap".into());
@@ -2856,5 +2865,25 @@ mod proof25_tests {
         );
         assert_eq!(p.sessions, 2, "garbage duplicate zeroed sessions");
         assert!(p.idle_hint, "garbage duplicate cleared idle hint");
+    }
+}
+
+#[cfg(test)]
+mod hostile_echo_pin_tests {
+    #[test]
+    fn inhibitor_refusal_bounds_hostile_what() {
+        let hostile = "x".repeat(100_000);
+        let err = super::InhibitorModel::default()
+            .acquire(&hostile, "block", "pin")
+            .unwrap_err();
+        assert!(err.len() < 300, "row grew to {}", err.len());
+        assert!(err.contains('…'));
+        let benign = super::InhibitorModel::default()
+            .acquire("bogus", "block", "pin")
+            .unwrap_err();
+        assert_eq!(
+            benign,
+            "inhibitor refused: what=\"bogus\" is not allowlisted"
+        );
     }
 }

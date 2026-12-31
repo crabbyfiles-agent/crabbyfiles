@@ -690,7 +690,10 @@ fn canonical_text(module: &str, text: &str) -> Result<(String, usize), String> {
                 // the canonical key set whenever they parse.
                 let (key, value) = (key.trim(), value.trim());
                 if !known.contains(key) {
-                    return Err(format!("power state refused: unknown key {key:?}"));
+                    return Err(format!(
+                        "power state refused: unknown key {key:?}",
+                        key = crate::core::bounded_echo(key)
+                    ));
                 }
                 if matches!(key, "wake_timer" | "app_policy") {
                     let row = format!("{key}={value}");
@@ -700,18 +703,23 @@ fn canonical_text(module: &str, text: &str) -> Result<(String, usize), String> {
                         }
                         None => {
                             return Err(format!(
-                                "power state refused: unrecognised {key} row {value:?}"
+                                "power state refused: unrecognised {key} row {value:?}",
+                                value = crate::core::bounded_echo(value)
                             ));
                         }
                     }
                     continue;
                 }
                 if !seen_scalars.insert(key) {
-                    return Err(format!("power state refused: duplicate key {key:?}"));
+                    return Err(format!(
+                        "power state refused: duplicate key {key:?}",
+                        key = crate::core::bounded_echo(key)
+                    ));
                 }
                 if bool_keys.contains(key) && !matches!(value, "true" | "false") {
                     return Err(format!(
-                        "power state refused: {key} is not a boolean: {value:?}"
+                        "power state refused: {key} is not a boolean: {value:?}",
+                        value = crate::core::bounded_echo(value)
                     ));
                 }
                 // Every scalar must survive verbatim (proof28):
@@ -723,7 +731,8 @@ fn canonical_text(module: &str, text: &str) -> Result<(String, usize), String> {
                 // backend refuses instead of laundering it.
                 if canonical_scalars.get(key) != Some(&value) {
                     return Err(format!(
-                        "power state refused: {key}={value:?} does not survive canonicalisation"
+                        "power state refused: {key}={value:?} does not survive canonicalisation",
+                        value = crate::core::bounded_echo(value)
                     ));
                 }
             }

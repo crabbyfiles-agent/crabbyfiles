@@ -406,7 +406,10 @@ fn check_app_id(errors: &mut Vec<ValidationError>, field: &'static str, id: &str
             errors,
             field,
             "invalid_app_id",
-            format!("{id:?} is not an app id like \"org.example.App\""),
+            format!(
+                "{id:?} is not an app id like \"org.example.App\"",
+                id = crate::core::bounded_echo(id)
+            ),
         );
     }
 }
@@ -873,7 +876,8 @@ impl WallpaperSettings {
                         "unknown_builtin_wallpaper",
                         format!(
                             "{name:?} is not a built-in wallpaper ({})",
-                            BUILTIN_WALLPAPERS.join(", ")
+                            BUILTIN_WALLPAPERS.join(", "),
+                            name = crate::core::bounded_echo(name)
                         ),
                     );
                 }
@@ -989,7 +993,10 @@ impl LockScreenSettings {
                         errors,
                         "personalization.lock_screen.background",
                         "unknown_builtin_wallpaper",
-                        format!("{name:?} is not a built-in wallpaper"),
+                        format!(
+                            "{name:?} is not a built-in wallpaper",
+                            name = crate::core::bounded_echo(name)
+                        ),
                     );
                 }
             }

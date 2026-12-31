@@ -95,7 +95,8 @@ fn validate_name(what: &str, name: &str) -> Result<(), String> {
         })
     {
         return Err(format!(
-            "invalid {what}: {name:?} (non-empty, at most 64 bytes, no control characters)"
+            "invalid {what}: {name:?} (non-empty, at most 64 bytes, no control characters)",
+            name = crate::core::bounded_echo(name)
         ));
     }
     Ok(())
@@ -114,7 +115,8 @@ fn validate_app(app: Option<&str>) -> Result<(), String> {
             })
         {
             return Err(format!(
-                "invalid app: {app:?} (non-empty, at most 96 bytes, no control characters)"
+                "invalid app: {app:?} (non-empty, at most 96 bytes, no control characters)",
+                app = crate::core::bounded_echo(app)
             ));
         }
         if app.trim().eq_ignore_ascii_case("none") {

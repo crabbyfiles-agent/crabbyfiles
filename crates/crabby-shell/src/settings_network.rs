@@ -676,7 +676,10 @@ impl NetworkSettings {
             if !valid_interface_name(name) {
                 err(
                     "network.metered_interfaces",
-                    &format!("invalid interface name {name:?}"),
+                    &format!(
+                        "invalid interface name {name:?}",
+                        name = crate::core::bounded_echo(name)
+                    ),
                 );
             }
         }
@@ -4418,7 +4421,8 @@ fn proxy_apply(
                 return BackendOutcome::new(
                     BackendStatus::Failed,
                     format!(
-                        "proxy mode read back as {got:?}, expected {mode:?}; not claiming success"
+                        "proxy mode read back as {got:?}, expected {mode:?}; not claiming success",
+                        mode = crate::core::bounded_echo(mode)
                     ),
                     attempted.clone(),
                 );

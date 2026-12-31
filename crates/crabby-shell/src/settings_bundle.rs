@@ -1038,7 +1038,10 @@ fn validate_import(text: &str) -> Result<Config, String> {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
         {
-            return Err(format!("invalid key in import: {key:?}"));
+            return Err(format!(
+                "invalid key in import: {key:?}",
+                key = crate::core::bounded_echo(key)
+            ));
         }
         validate_value(key, value, 0)?;
         if !is_sensitive_key(key) {

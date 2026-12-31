@@ -20581,7 +20581,8 @@ fn applet_plan_report(
     if !known {
         return Err(format!(
             "unknown applet module {module:?} (one of: {}, graphics_diag)",
-            backends::APPLET_BACKEND_MODULES.join(", ")
+            backends::APPLET_BACKEND_MODULES.join(", "),
+            module = crabby_shell::core::bounded_echo(module)
         ));
     }
     let state_text = backends::load_state_text(roots, module);
@@ -22081,9 +22082,12 @@ fn session_services_value(args: &[String], i: &mut usize, flag: &str) -> Result<
 }
 
 fn session_services_number<T: std::str::FromStr>(flag: &str, value: &str) -> Result<T, String> {
-    value
-        .parse::<T>()
-        .map_err(|_| format!("{flag}: {value:?} is not a valid number"))
+    value.parse::<T>().map_err(|_| {
+        format!(
+            "{flag}: {value:?} is not a valid number",
+            value = crabby_shell::core::bounded_echo(value)
+        )
+    })
 }
 
 /// Canonical `u64` decimal for `--max-age-secs`: digits
@@ -22096,11 +22100,17 @@ fn session_services_canonical_u64(flag: &str, value: &str) -> Result<u64, String
         || !value.bytes().all(|b| b.is_ascii_digit())
         || (value.len() > 1 && value.starts_with('0'))
     {
-        return Err(format!("{flag}: {value:?} is not a canonical u64 decimal"));
+        return Err(format!(
+            "{flag}: {value:?} is not a canonical u64 decimal",
+            value = crabby_shell::core::bounded_echo(value)
+        ));
     }
-    value
-        .parse::<u64>()
-        .map_err(|_| format!("{flag}: {value:?} is not a canonical u64 decimal"))
+    value.parse::<u64>().map_err(|_| {
+        format!(
+            "{flag}: {value:?} is not a canonical u64 decimal",
+            value = crabby_shell::core::bounded_echo(value)
+        )
+    })
 }
 
 /// Strict parse: every argument is optional, but unknown,
@@ -22315,7 +22325,8 @@ fn parse_session_services_args(args: &[String]) -> Result<SessionServicesArgs, S
                     _ => {
                         return Err(format!(
                             "--session-kind must be x11|wayland|unknown, \
-                             got {value:?}"
+                             got {value:?}",
+                            value = crabby_shell::core::bounded_echo(value)
                         ))
                     }
                 });

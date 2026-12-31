@@ -1186,7 +1186,10 @@ impl SavedSession {
                     }
                 }
                 "end" if f.len() == 1 => saw_end = true,
-                other => errors.push(format!("line {n}: unknown row {other:?}")),
+                other => errors.push(format!(
+                    "line {n}: unknown row {other:?}",
+                    other = crate::core::bounded_echo(other)
+                )),
             }
         }
         if !saw_end {
@@ -1378,7 +1381,10 @@ impl SessionRestorePolicy {
                     "0" => policy.restore_focus = false,
                     _ => bad(&mut errors),
                 },
-                other => errors.push(format!("line {n}: unknown key {other:?}")),
+                other => errors.push(format!(
+                    "line {n}: unknown key {other:?}",
+                    other = crate::core::bounded_echo(other)
+                )),
             }
         }
         if !saw_end {

@@ -100,7 +100,10 @@ fn validate_identity(child: &str, category: Option<&str>, app: Option<&str>) -> 
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("invalid {what} identity: {value:?}"),
+                format!(
+                    "invalid {what} identity: {value:?}",
+                    value = crate::core::bounded_echo(value)
+                ),
             ));
         }
         Ok(())
