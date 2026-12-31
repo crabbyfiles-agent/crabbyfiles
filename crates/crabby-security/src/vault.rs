@@ -1278,7 +1278,7 @@ impl<'a> Reader<'a> {
         if self
             .pos
             .checked_add(n)
-            .map_or(true, |end| end > self.bytes.len())
+            .is_none_or(|end| end > self.bytes.len())
         {
             return Err(VaultError::Malformed("truncated vault payload".into()));
         }
@@ -4767,7 +4767,7 @@ mod tests {
         // Repeated-character and leet-common passwords score 0.
         assert_eq!(estimate_strength("aaaaaaaaaaaaaaaaaaaa").score, 0);
         assert_eq!(estimate_strength("P@ssw0rd123").score, 0);
-        assert_eq!(estimate_strength("zyxwvutsrqponmlk").score <= 2, true);
+        assert!(estimate_strength("zyxwvutsrqponmlk").score <= 2);
         // CSV: password whitespace preserved, BOM handled,
         // duplicate header refused, malformed quote skipped.
         let csv = "\u{feff}name,username,password,url\nBank,u,\"  spaced pw  \",https://example.com\nBad,u,\"unterminated,https://x.example\n";
