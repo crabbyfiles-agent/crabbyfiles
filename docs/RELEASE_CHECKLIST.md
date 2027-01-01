@@ -648,6 +648,27 @@ and does not imply that every planned asset shipped.
       31,404 kB). Hands-on smoke in a real desktop
       session is still owed, so this box stays
       unchecked.)
+      (2026-12-31 first-run wizard partial, main
+      `e0ef240e2`: offline release `crabbyfiles`
+      (cargo-fresh) under Xvfb 1280x800, fresh HOME with
+      the wizard NOT suppressed, index/nearby disabled,
+      seeded GTK bookmark (`~/.config/gtk-3.0/bookmarks`)
+      pointing at a fixture folder, synthetic X11
+      `XSendEvent` keys, filesystem assertions plus
+      screenshot-hash frame changes. Finish path run
+      twice, 6/6 checks both runs: wizard frame shown on
+      first launch, Enter through all 4 steps finished
+      and changed the frame, `wizard_done = true`
+      persisted in `~/.config/crabbyfiles/settings.toml`,
+      the bookmarked folder was imported into
+      `~/.local/share/crabbyfiles/library.toml` pinned
+      favorites, and relaunch came up alive with no
+      wizard frame (RSS 30,664 / 30,528 kB). Skip path
+      once: Escape closed the wizard, `wizard_done =
+      true` persisted, nothing was pinned, relaunch
+      showed no wizard (RSS 28,960 kB). Hands-on smoke
+      in a real desktop session is still owed, so this
+      box stays unchecked.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
