@@ -17144,9 +17144,17 @@ struct RequestContext {
     /// schemeful same-site cookie decisions.
     top_level_scheme: Option<String>,
     top_level_navigation: bool,
-    /// Agent downloads: every hop must stay on a public host
-    /// (literal and, when resolvable without a proxy, DNS).
+    /// Agent downloads / local meta-search: every hop must
+    /// stay on a public host (literal and, when resolvable
+    /// without a proxy, DNS).
     require_public: bool,
+    /// Test seam only: the one host exempt from
+    /// `require_public`, so local-server tests can stand in
+    /// for a public engine while every other hop keeps the
+    /// production policy. Production constructors leave
+    /// this `None`; only the `#[cfg(test)]` local-search
+    /// helper sets it.
+    require_public_exempt_host: Option<String>,
     /// Client (page) URL issuing the request, for service
     /// worker control checks. None for top-level navigations.
     client_url: Option<String>,
@@ -17172,6 +17180,7 @@ impl RequestContext {
             top_level_scheme: None,
             top_level_navigation: true,
             require_public: false,
+            require_public_exempt_host: None,
             client_url: None,
             bypass_service_worker: false,
             referrer_policy: ReferrerPolicy::default(),
@@ -17191,6 +17200,7 @@ impl RequestContext {
             top_level_scheme: top_parsed.map(|u| u.scheme),
             top_level_navigation: false,
             require_public: false,
+            require_public_exempt_host: None,
             client_url: top_level_url.map(|u| u.to_string()),
             bypass_service_worker: false,
             referrer_policy,
@@ -17405,16 +17415,41 @@ pub fn fetch(url: &str) -> FetchResult<Fetched> {
 /// cookies, and neither reads nor writes the HTTP cache
 /// (so the query URL is never persisted in the profile
 /// cache). No referrer is sent and service workers do not
-/// intercept. Redirect, scheme and body-cap guards are
+/// intercept. The targets are built-in public engine URLs
+/// and the body is read back as result rows, so every hop
+/// must stay on a public host (`require_public`, as for
+/// agent downloads): a redirect to a private/loopback
+/// literal, or a public-looking name resolving private
+/// (rebinding), is refused instead of reaching LAN
+/// services. Redirect, scheme and body-cap guards are
 /// the shared fetch ones.
 pub fn fetch_local_search(url: &str) -> FetchResult<Fetched> {
+    fetch_local_search_inner(url, None)
+}
+
+fn fetch_local_search_inner(
+    url: &str,
+    require_public_exempt_host: Option<String>,
+) -> FetchResult<Fetched> {
     let mut request = HttpRequest::get();
     request.credentials = CredentialsMode::Omit;
     request.cache = crate::netstate::CacheMode::NoStore;
     request.referrer_url = Some(String::new());
     let mut ctx = RequestContext::navigation();
     ctx.bypass_service_worker = true;
+    ctx.require_public = true;
+    ctx.require_public_exempt_host = require_public_exempt_host;
     fetch_kind(url, FetchKind::Document, &request, &ctx)
+}
+
+/// Local-server stand-in for a public engine: identical
+/// policy, with the test server's own host exempt from
+/// `require_public` so cookie/cache and redirect behaviour
+/// can be pinned offline. Test code only.
+#[cfg(test)]
+fn fetch_local_search_test_server(url: &str) -> FetchResult<Fetched> {
+    let host = parse_absolute(url).map(|u| u.host);
+    fetch_local_search_inner(url, host)
 }
 
 /// Fetch an agent-requested download: public http/https only
@@ -17454,6 +17489,7 @@ pub fn fetch_from_with_policy(
         top_level_scheme: initiator.map(|u| u.scheme),
         top_level_navigation: true,
         require_public: false,
+        require_public_exempt_host: None,
         client_url: None,
         bypass_service_worker: false,
         referrer_policy,
@@ -17492,6 +17528,7 @@ pub fn fetch_request_from(
         top_level_scheme: initiator.map(|u| u.scheme),
         top_level_navigation: true,
         require_public: false,
+        require_public_exempt_host: None,
         client_url: None,
         bypass_service_worker: false,
         referrer_policy,
@@ -18664,7 +18701,8 @@ fn fetch_http_via_ctx(
     let secure = parsed.scheme == "https";
     let port = parsed.port.unwrap_or(if secure { 443 } else { 80 });
     let now = crate::netstate::now_unix();
-    if ctx.require_public {
+    if ctx.require_public && ctx.require_public_exempt_host.as_deref() != Some(parsed.host.as_str())
+    {
         // Every hop, not just the first: a redirect target
         // was already literal-checked by redirect_refusal,
         // this catches a public name resolving private
@@ -18675,7 +18713,7 @@ fn fetch_http_via_ctx(
         // applies on https hops.
         if host_address_space(&parsed.host) != AddressSpace::Public {
             return Err(FetchError::Unsupported(format!(
-                "download refused: {} is not a public host",
+                "fetch refused: {} is not a public host",
                 parsed.host
             )));
         }
@@ -18684,7 +18722,7 @@ fn fetch_http_via_ctx(
                 for addr in addrs {
                     if ip_space(addr.ip()) != AddressSpace::Public {
                         return Err(FetchError::Unsupported(format!(
-                            "download refused: {} resolves to a non-public address",
+                            "fetch refused: {} resolves to a non-public address",
                             parsed.host
                         )));
                     }
@@ -23035,10 +23073,12 @@ mod tests {
         // cookie is not sent, the search response's cookie
         // is not stored), no Referer.
         let first =
-            fetch_local_search(&format!("http://127.0.0.1:{port}/search?q=secret")).unwrap();
+            fetch_local_search_test_server(&format!("http://127.0.0.1:{port}/search?q=secret"))
+                .unwrap();
         assert!(!first.from_cache);
         let second =
-            fetch_local_search(&format!("http://127.0.0.1:{port}/search?q=secret")).unwrap();
+            fetch_local_search_test_server(&format!("http://127.0.0.1:{port}/search?q=secret"))
+                .unwrap();
         assert!(!second.from_cache, "search response must not be cached");
         // A later navigation carries the planted cookie but
         // never the one the search response tried to set.
@@ -23052,6 +23092,73 @@ mod tests {
         }
         assert!(requests[3].contains("ls_planted=1"), "{}", requests[3]);
         assert!(!requests[3].contains("ls_from_search"), "{}", requests[3]);
+    }
+
+    #[test]
+    fn local_search_fetch_requires_public_host_every_hop() {
+        // Production entry: private/loopback literals and
+        // loopback names are refused before any connect.
+        for url in [
+            "http://127.0.0.1/search?q=x",
+            "http://192.168.1.1/search?q=x",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::1]/search?q=x",
+            "http://localhost/search?q=x",
+            "https://2130706433/search?q=x",
+        ] {
+            let err = fetch_local_search(url).unwrap_err();
+            assert!(
+                format!("{err:?}").contains("not a public host"),
+                "{url}: {err:?}"
+            );
+        }
+        // Redirect hops: the test server stands in for a
+        // public engine (its own host exempt, production
+        // policy otherwise). A redirect to a private literal
+        // or a loopback name -- neither refused by the
+        // shared redirect guard from a loopback hop -- is
+        // refused by the per-hop public check, while a
+        // redirect staying on the engine host succeeds
+        // (benign twin).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let req = read_request(&mut stream);
+                let response = if req.starts_with("GET /to-private ") {
+                    "HTTP/1.1 302 Found\r\nLocation: http://192.168.1.1/admin\r\nContent-Length: 0\r\n\r\n"
+                        .to_string()
+                } else if req.starts_with("GET /to-loopback-name ") {
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://localhost:{port}/admin\r\nContent-Length: 0\r\n\r\n"
+                    )
+                } else if req.starts_with("GET /to-self ") {
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/ok\r\nContent-Length: 0\r\n\r\n"
+                    )
+                } else {
+                    let body = "<html><body>ok</body></html>";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        for path in ["/to-private", "/to-loopback-name"] {
+            let err = fetch_local_search_test_server(&format!("http://127.0.0.1:{port}{path}"))
+                .unwrap_err();
+            assert!(
+                format!("{err:?}").contains("not a public host"),
+                "{path}: {err:?}"
+            );
+        }
+        let ok =
+            fetch_local_search_test_server(&format!("http://127.0.0.1:{port}/to-self")).unwrap();
+        assert!(ok.body.contains("ok"));
+        server.join().unwrap();
     }
 
     #[test]

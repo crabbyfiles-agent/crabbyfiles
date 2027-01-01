@@ -4232,11 +4232,34 @@ impl AgentApi {
     /// the configured hosts are browsing-adjacent, so this
     /// needs `can_read_history` in the API itself (matching
     /// the facade's sensitive marking), not just read.
-    pub fn list_local_search_engines(&self) -> Result<LocalSearchView, String> {
+    /// Audited on both paths like `plan_local_search`, as
+    /// the actions list claims; the detail carries counts
+    /// only, never the configured host names.
+    pub fn list_local_search_engines(&mut self, now: i64) -> Result<LocalSearchView, String> {
         if !self.permissions.can_read_history {
+            self.log(
+                now,
+                "list_local_search_engines",
+                "refused: no history permission".into(),
+                false,
+                "no state changed",
+            );
             return Err("permission denied: agent may not read local-search settings".into());
         }
-        Ok(self.local_search_view())
+        let view = self.local_search_view();
+        self.log(
+            now,
+            "list_local_search_engines",
+            format!(
+                "listed local-search settings ({} engine(s) enabled, {} blocked, {} boosted)",
+                view.engines.iter().filter(|e| e.enabled).count(),
+                view.blocked_hosts.len(),
+                view.boosted_hosts.len()
+            ),
+            true,
+            "read only; no state changed",
+        );
+        Ok(view)
     }
 
     /// Dry-run a local search: the exact (engine, URL)
@@ -4410,7 +4433,11 @@ mod tests {
             require_confirmation: true,
         };
         let mut api = demo_api(read_only);
-        assert!(api.list_local_search_engines().is_err());
+        assert!(api.list_local_search_engines(1_700_000_200).is_err());
+        // The refused sensitive read is audited, host-free.
+        assert_eq!(api.audit().len(), 1);
+        assert_eq!(api.audit()[0].action, "list_local_search_engines");
+        assert!(!api.audit()[0].ok);
         assert!(api.plan_local_search("rust", 1_700_000_200).is_err());
         let perms = AgentPermissions {
             can_read: true,
@@ -4420,8 +4447,17 @@ mod tests {
         };
         let mut api = demo_api(perms);
         let now = 1_700_000_200;
-        let view = api.list_local_search_engines().unwrap();
+        // A configured host must not leak into audit detail.
+        api.local_search
+            .set_rule("secret-host.example", Some(true))
+            .unwrap();
+        let view = api.list_local_search_engines(now).unwrap();
         assert_eq!(view.engines.len(), 4);
+        // The successful sensitive read is audited too.
+        let entry = api.audit().last().unwrap();
+        assert_eq!(entry.action, "list_local_search_engines");
+        assert!(entry.ok);
+        assert!(!entry.detail.contains("secret-host"), "{}", entry.detail);
         assert!(view.engines.iter().any(|e| e.name == "Mojeek" && e.enabled));
         // Plan returns URLs only; query text stays out of audit.
         let plan = api.plan_local_search("secret query terms", now).unwrap();
@@ -4451,7 +4487,13 @@ mod tests {
         let view = api
             .set_local_search_rule("Spam.Example.", "block", true, now)
             .unwrap();
-        assert_eq!(view.blocked_hosts, vec!["spam.example".to_string()]);
+        assert_eq!(
+            view.blocked_hosts,
+            vec![
+                "secret-host.example".to_string(),
+                "spam.example".to_string()
+            ]
+        );
         assert!(api
             .set_local_search_rule("x.example", "hide", true, now)
             .is_err());

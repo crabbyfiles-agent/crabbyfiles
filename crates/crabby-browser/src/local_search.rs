@@ -301,6 +301,54 @@ fn rules_match_host(rules: &[String], host: &str) -> bool {
     }
 }
 
+/// A result URL fit to display and click: within the
+/// shared URL byte cap, no control or bidi/format
+/// characters (the visual-spoof class titles are cleaned
+/// of -- a row sub-line must not be reorderable by its
+/// source page), and a non-empty host (an empty-host row
+/// names nothing and cannot navigate). Judged on the
+/// normalized spelling, which is what is displayed.
+fn result_url_ok(normalized: &str) -> bool {
+    normalized.len() <= crate::library::MAX_URL_BYTES
+        && !normalized.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{ad}'
+                        | '\u{61c}'
+                        | '\u{180e}'
+                        | '\u{200b}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2060}'..='\u{2064}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{feff}'
+                )
+        })
+        && authority_host_present(normalized)
+}
+
+/// The authority of a normalized http(s) URL names a host:
+/// non-empty once userinfo and port are stripped (a
+/// bracketed literal counts whole). Checked directly on
+/// the authority segment -- `host_of` on `https:///path`
+/// can report the first path segment, which is exactly
+/// the empty-host row this refuses.
+fn authority_host_present(normalized: &str) -> bool {
+    let Some((_, rest)) = normalized.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(stripped) = host_port.strip_prefix('[') {
+        stripped.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    !host.is_empty()
+}
+
 /// Merge results from multiple engines: dedupe by normalized URL
 /// (keeping best rank, noting all sources), drop blocked hosts,
 /// score by reciprocal rank across engines, boost user hosts.
@@ -319,6 +367,9 @@ pub fn merge_results(
         for r in results {
             let norm = normalize_url(&r.url);
             if !norm.starts_with("http://") && !norm.starts_with("https://") {
+                continue;
+            }
+            if !result_url_ok(&norm) {
                 continue;
             }
             let host = host_of(&norm);
@@ -499,6 +550,14 @@ pub fn extract_results(html: &str, engine_name: &str, engine_host: &str) -> Vec<
         };
         let href = decode_entities(&tag[href_start..href_start + href_end_rel]);
         if !href.starts_with("http://") && !href.starts_with("https://") {
+            continue;
+        }
+        // Bound the href before it is stored: an over-long,
+        // control/bidi-bearing or empty-host URL is dropped
+        // here, not carried into the outcome (merge judges
+        // the same normalized spelling again, so a result
+        // built by any other path is held to it too).
+        if !result_url_ok(&normalize_url(&href)) {
             continue;
         }
         if host_of(&href) == engine_host {
@@ -822,7 +881,15 @@ impl LocalSearchSettings {
             match key.trim() {
                 "engine" => {
                     saw_engine = true;
-                    let _ = settings.set_engine(value.trim(), true);
+                    if value.trim() == "none" {
+                        // All-disabled is a privacy choice:
+                        // it clears any engine lines before
+                        // it, so the choice holds regardless
+                        // of line order (fail-closed).
+                        settings.enabled_engines.clear();
+                    } else {
+                        let _ = settings.set_engine(value.trim(), true);
+                    }
                 }
                 "blocked" | "boosted" => {
                     rule_lines += 1;
@@ -1303,6 +1370,56 @@ mod tests {
         );
         assert_eq!(merged.len(), 1, "{merged:?}");
         assert_eq!(merged[0].url, "https://evil.example/x");
+    }
+
+    #[test]
+    fn fix3048_result_urls_capped_cleaned_and_hosted() {
+        // Bidi/control in the URL (title spoof class),
+        // over-long href, and empty host are all dropped,
+        // at extraction and at merge alike.
+        let html =
+            "<a href=\"https://evil.example/\u{202e}moc.elpmaxe\u{1b}[31m\">Spoof Row Title</a>\
+                    <a href=\"https://bank.example@/path\">Empty Host Title</a>\
+                    <a href=\"https://good.example/page\">Good Result Title</a>";
+        let got = extract_results(html, "E", "engine.example");
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].url, "https://good.example/page");
+        let long = format!("https://evil.example/{}", "a".repeat(100_000));
+        let html = format!("<a href=\"{long}\">Long Href Title</a>");
+        assert!(extract_results(&html, "E", "engine.example").is_empty());
+        for hostile in [
+            "https://evil.example/\u{202e}moc.elpmaxe\u{1b}[31m".to_string(),
+            "https://bank.example@/path".to_string(),
+            "https:///path".to_string(),
+            long.clone(),
+        ] {
+            let merged = merge_results(&[vec![r(&hostile, 0, "E")]], &UserRules::default(), 10);
+            assert!(merged.is_empty(), "{hostile:.60} -> {merged:?}");
+        }
+        // Benign twins: a long-but-legal URL at exactly the
+        // cap survives byte-exact; one byte past it drops.
+        let base = "https://good.example/";
+        let at_cap = format!(
+            "{base}{}",
+            "a".repeat(crate::library::MAX_URL_BYTES - base.len())
+        );
+        assert_eq!(at_cap.len(), crate::library::MAX_URL_BYTES);
+        let merged = merge_results(&[vec![r(&at_cap, 0, "E")]], &UserRules::default(), 10);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].url, at_cap);
+        let past_cap = format!("{at_cap}a");
+        assert!(
+            merge_results(&[vec![r(&past_cap, 0, "E")]], &UserRules::default(), 10,).is_empty()
+        );
+    }
+
+    #[test]
+    fn fix3048_engine_none_clears_prior_engine_lines() {
+        let s = LocalSearchSettings::from_config_string("engine=Brave\nengine=none\n");
+        assert!(s.enabled_engines.is_empty(), "{s:?}");
+        // Later explicit engine lines still win after none.
+        let s = LocalSearchSettings::from_config_string("engine=none\nengine=Brave\n");
+        assert_eq!(s.enabled_engines, vec!["Brave".to_string()]);
     }
 
     #[test]

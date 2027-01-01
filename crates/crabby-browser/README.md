@@ -1273,7 +1273,12 @@ transport layer.
   cookies and neither reads nor writes the HTTP cache, so
   no logged-in engine identity rides along and the query
   URL is never persisted in the profile. Engines still
-  see the query and the user's address. Per-engine
+  see the query and the user's address. Every fetch hop
+  must stay on a public host, so an engine redirect to a
+  private/loopback address (or a name resolving to one)
+  is refused. Result URLs are capped, cleaned of
+  control/bidi characters and must name a host before a
+  row is shown. Per-engine
   failures are named, not hidden. Results page 8 at a
   time (all reachable); the rules summary is windowed
   with an honest remainder count.
@@ -1282,7 +1287,8 @@ transport layer.
   stay built-in constants; host rules are validated bare
   hosts (subdomains match automatically).
 - Agent verbs: `browser.list_local_search_engines` and
-  `browser.plan_local_search` (sensitive reads; planning
+  `browser.plan_local_search` (sensitive, audited reads
+  with counts only in the audit detail; planning
   returns URLs and fetches nothing, query text never
   enters the audit trail), `browser.set_local_search_engine`
   and `browser.set_local_search_rule` (confirmed control).

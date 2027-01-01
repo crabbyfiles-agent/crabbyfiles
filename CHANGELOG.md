@@ -6,6 +6,20 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Browser: local meta-search hardening
+
+AI-assisted. No new dependencies.
+
+- Local meta-search engine fetches must stay on public
+  hosts on every hop (redirects to private/loopback
+  literals or names resolving private are refused),
+  result URLs are capped at the shared URL limit and
+  dropped when they carry control/bidi characters or no
+  host, `engine=none` clears earlier engine lines, and
+  the agent `list_local_search_engines` read is audited
+  (counts only) on success and refusal alike.
+
+
 ### Browser: appearance settings (accent palette + rail density)
 
 AI-assisted. No new dependencies.

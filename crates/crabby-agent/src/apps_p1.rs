@@ -2931,7 +2931,7 @@ impl SemanticApp for BrowserApp {
                 "never delegable: removing a protection is user-only",
             )),
             "list_local_search_engines" => {
-                let v = self.api.list_local_search_engines().map_err(classify)?;
+                let v = self.api.list_local_search_engines(now).map_err(classify)?;
                 ok_read(local_search_json(&v))
             }
             "plan_local_search" => {
