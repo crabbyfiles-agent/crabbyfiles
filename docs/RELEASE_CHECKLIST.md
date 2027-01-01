@@ -1791,6 +1791,48 @@ and does not imply that every planned asset shipped.
       stays unchecked; the icon-cache
       `index.theme` gap named earlier
       also remains.)
+      (2026-12-31 real-binary copy-
+      preview-text-depth partial, main
+      `3e6d0a4c2`: offline release
+      `crabbyfiles` (cargo-fresh) under
+      Xvfb 1280x800, fresh HOME, wizard
+      suppressed, index/nearby/watch
+      disabled, `alpha.txt`/`beta.txt`
+      text fixture with distinct marker
+      lines, synthetic X11 `XSendEvent`
+      keys, external X CLIPBOARD
+      selection reads, raw-frame
+      SHA-256 hashes (ffmpeg x11grab,
+      grayscale) and on-disk
+      assertions, run twice with
+      identical outcomes, 11/11 checks
+      both runs — baseline frame stable
+      across two captures, typeahead-
+      selected `alpha.txt`, preview
+      allowed to load, command palette
+      "Copy Preview Text" put the
+      preview text on the X CLIPBOARD
+      selection read back externally
+      (`Handler: Text`, both alpha
+      marker lines, then Type/Size/
+      Extension/Format/Encoding/
+      Modified/Path fields, no beta
+      marker), typeahead-selected
+      `beta.txt` and copying again
+      replaced the selection with the
+      beta handler/marker lines/fields
+      and no alpha marker, fixture
+      files byte-identical, alive at
+      end (RSS 28,908 / 29,272 kB).
+      Frame hashes differ between runs
+      because the scratch path shown in
+      the window differs; outcomes are
+      the identical part. Hands-on
+      smoke in a real desktop session
+      is still owed, so this box stays
+      unchecked; the icon-cache
+      `index.theme` gap named earlier
+      also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
