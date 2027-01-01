@@ -2175,6 +2175,36 @@ and does not imply that every planned asset shipped.
       unchecked; the icon-cache
       `index.theme` gap named earlier also
       remains.)
+      (2027-01-01 group-by-depth proof,
+      main `b7181ffc`: offline release
+      `crabbyfiles` (cargo-fresh) under
+      Xvfb 1280x800, fresh HOME, wizard
+      suppressed, index/nearby/watch
+      disabled, `alpha.txt`/`beta.md`/`sub`
+      mixed-type fixture, synthetic X11
+      `XSendEvent` right-click and keys,
+      raw-frame SHA-256 hashes (ffmpeg
+      x11grab, grayscale) and on-disk
+      assertions, run twice with identical
+      outcomes, 9/9 checks both runs —
+      baseline frame stable across two
+      captures, context-menu Group by Type
+      changed the frame, Collapse all
+      groups changed it again, Expand all
+      groups restored the exact grouped
+      frame hash, Group by None restored
+      the exact baseline frame hash,
+      fixture byte-identical, alive at end
+      (RSS 29,244 / 29,452 kB). Frame
+      hashes differ between runs because
+      the scratch path shown in the window
+      differs; outcomes are the identical
+      part. Other group keys were not
+      exercised. Hands-on smoke in a real
+      desktop session is still owed, so
+      this box stays unchecked; the
+      icon-cache `index.theme` gap named
+      earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
