@@ -4417,6 +4417,47 @@ and does not imply that every planned asset shipped.
       this box stays unchecked; the icon-cache
       `index.theme` gap named earlier also
       remains.)
+      (2027-01-01 narrow-overflow-menu-pointer-depth
+      partial, main `afb479e91`: offline release
+      `crabbyfiles` cargo-fresh under Xvfb
+      1280x800 (window 1180x760), fresh HOME,
+      wizard suppressed, index/nearby/watch
+      disabled, scratch fixture alpha.txt
+      104,000 B / beta.txt 84,000 B +
+      sub/inner.txt 97,500 B, synthetic X11
+      `XResizeWindow` to 500x760 (below the
+      520px overflow threshold) plus
+      `XSendEvent` button-1 clicks with pointer
+      warp/motion and an Escape key event,
+      raw-frame SHA-256 hashes (ffmpeg x11grab
+      grayscale), external settings.toml
+      readback, and on-disk assertions, run
+      twice with identical outcomes: 13/13
+      checks both runs — baseline stable, narrow
+      resize frame distinct, overflow (More)
+      button click opened the menu (frame
+      distinct), Escape dismissed it (frame
+      distinct), reopening showed the menu
+      again, clicking the Dual pane item closed
+      the menu with `dual_pane = true`
+      persisted, reopening and clicking the
+      Preview pane item closed it with
+      `preview_pane = false` persisted,
+      reopening and clicking outside dismissed
+      the menu (frame distinct), settled
+      stable, fixture byte-identical, alive at
+      end (RSS 29,012 / 29,012 kB). Frame
+      hashes differ between runs because the
+      scratch path shown differs; outcomes are
+      the identical part. This closes the
+      narrow-window overflow-menu pointer gap
+      (the hidden top-button actions were
+      measured earlier only as visible buttons
+      at full width). Hands-on smoke in a real
+      desktop session is still owed, so this box
+      stays unchecked; the icon-cache
+      `index.theme` gap named earlier also
+      remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
