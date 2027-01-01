@@ -3130,6 +3130,49 @@ and does not imply that every planned asset shipped.
       stays unchecked; the icon-cache
       `index.theme` gap named earlier also
       remains.)
+      (2027-01-01 broken-link-repair-depth
+      proof, main `56449d4ef`: offline release
+      `crabbyfiles` (cargo-fresh) under Xvfb
+      1280x800, fresh HOME, wizard suppressed,
+      index/nearby/watch disabled, scratch
+      fixture with keeper `alpha.txt` (84,000
+      B), real `moved/target.txt` (104,000 B),
+      and `link.txt` symlink to the missing
+      `gone/target.txt`, synthetic X11
+      `XSendEvent` keys and button clicks,
+      raw-frame SHA-256 hashes (ffmpeg x11grab,
+      grayscale) and on-disk assertions, run
+      twice with identical outcomes, 14/14
+      checks both runs — baseline frame stable,
+      command palette "Links and shortcuts"
+      opened the dialog on the Scan tab (a Scan
+      segment click changed nothing, as
+      measured), Enter ran the folder scan
+      (frame changed) with the broken link
+      still pointing at `gone/target.txt`
+      externally asserted, a layout-derived
+      click on Find repair candidates listed
+      the `moved/target.txt` candidate (frame
+      changed), a Repoint to candidate click
+      armed the confirmation (frame changed)
+      with the link still pointing at the
+      missing target, a second Repoint click
+      repointed it (frame changed) so the
+      stored target is the relative
+      `moved/target.txt` and the content read
+      through the link is byte-identical to
+      `moved/target.txt`, keeper byte-identical,
+      Escape closed the dialog, alive at end
+      (RSS 29,372 / 29,308 kB). This closes
+      the repair/repoint gap named in the
+      links-depth proof (#3129). Frame hashes
+      differ between runs because the scratch
+      path shown in the window differs;
+      outcomes are the identical part. Hands-on
+      smoke in a real desktop session is still
+      owed, so this box stays unchecked; the
+      icon-cache `index.theme` gap named
+      earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
