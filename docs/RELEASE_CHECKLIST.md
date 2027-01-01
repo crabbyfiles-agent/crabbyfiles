@@ -713,6 +713,183 @@ and does not imply that every planned asset shipped.
       the pane, alive at end (RSS 29,860 / 29,804 kB).
       Hands-on smoke in a real desktop session is
       still owed, so this box stays unchecked.)
+      (2026-12-31 navigation-depth partial, main
+      `bf52bb623`: offline release `crabbyfiles`
+      (cargo-fresh) under Xvfb 1280x800, fresh HOME,
+      wizard suppressed, index/nearby disabled,
+      alpha/beta/sub fixture, synthetic X11
+      `XSendEvent` keys, raw-frame SHA-256 hashes
+      (whole frame plus an address-field crop) and
+      on-disk assertions, run twice with identical
+      hashes: 10/10 checks both runs — Ctrl+L focused
+      the address field and Escape restored the exact
+      root frame, Ctrl+L plus a typed subdir path and
+      Enter navigated (frame changed) with the subdir
+      persisted in `address-history.txt`, Alt+Left
+      landed back on the root (address-field crop
+      hash matched the initial root address; the
+      whole frame differs only by the now-enabled
+      forward affordance), Alt+Right returned the
+      exact subdir frame, Alt+Up returned the exact
+      root frame, a typed nonexistent path was
+      refused (alive, no history entry) and Escape
+      restored the root address, alive at end (RSS
+      28,864 / 28,920 kB). Hands-on smoke in a real
+      desktop session is still owed, so this box
+      stays unchecked; the icon-cache `index.theme`
+      gap named earlier also remains.)
+      (2026-12-31 properties-depth partial, main
+      `8fe765629`: offline release `crabbyfiles`
+      (cargo-fresh) under Xvfb 1280x800, fresh HOME,
+      wizard suppressed, index/nearby disabled,
+      alpha/beta fixture (`alpha.txt` mode 0644),
+      synthetic X11 `XSendEvent` keys and button
+      events, raw-frame SHA-256 hashes and on-disk
+      assertions, run twice: 8/8 checks both runs —
+      Alt+Enter opened the Properties dialog (frame
+      changed), Ctrl+2..Ctrl+6 rendered the
+      Permissions/Hashes/Details/Metadata/Customize
+      tabs as five distinct frames, Ctrl+1 returned
+      to General, Ctrl+A plus a typed name and Enter
+      renamed `alpha.txt` to `renamed.txt` on disk,
+      clicking the others-write permission checkbox
+      and pressing Enter applied mode 0644 -> 0646
+      (verified via stat), and reopening, toggling
+      the same checkbox, then Escape discarded the
+      pending edit (mode stayed 0646), alive at end
+      (RSS 29,880 / 29,752 kB). Hands-on smoke in a
+      real desktop session is still owed, so this
+      box stays unchecked; the icon-cache
+      `index.theme` gap named earlier also remains.)
+      (2026-12-31 real-binary pins/favorites-depth
+      partial, main `0949c9662`: offline release
+      `crabbyfiles` (cargo-fresh) under Xvfb
+      1280x800, fresh HOME, wizard suppressed,
+      index/nearby disabled, alpha/beta/sub fixture,
+      synthetic X11 `XSendEvent` keys, raw-frame
+      SHA-256 hashes and on-disk assertions, run
+      twice with identical outcomes, 7/7 checks
+      both runs — typeahead-selected `sub`, command
+      palette "Pin / Unpin Folder in Sidebar"
+      persisted a `[[favorite]]` entry for the
+      subdir in `~/.local/share/crabbyfiles/
+      library.toml` and changed the frame (pinned
+      sidebar row), WM_DELETE close exited cleanly
+      (rc 0, no restore prompt on relaunch),
+      relaunch with `--select` retained the favorite
+      on disk, repeating the palette command
+      removed the `[[favorite]]` entry, alive at
+      end (RSS 28,884 / 28,856 kB pinned,
+      28,740 / 28,808 kB after relaunch). Hands-on
+      smoke in a real desktop session is still
+      owed, so this box stays unchecked; the
+      icon-cache `index.theme` gap named earlier
+      also remains.)
+      (2026-12-31 real-binary session-restore-depth
+      partial, main `5dfaa174c`: offline release
+      `crabbyfiles` (cargo-fresh) under Xvfb
+      1280x800, fresh HOME, wizard suppressed,
+      index/nearby disabled, alpha/beta/sub fixture,
+      synthetic X11 `XSendEvent` keys, raw-frame
+      SHA-256 hashes and on-disk assertions, run
+      twice with identical outcomes, 8/8 checks
+      both runs — typeahead into `sub` plus Ctrl+T
+      second tab persisted the subdir path in
+      `~/.local/share/crabbyfiles/session.toml`,
+      kill -9 left the `session.running` marker,
+      relaunch raised the crash-restore prompt
+      (frame distinct from pre-kill), Enter
+      restored the session and cleared the prompt
+      (RSS 28,820 / 28,880 kB), a second kill -9
+      reproduced the identical prompt frame hash
+      within each run, and Escape started fresh
+      with the prompt gone, alive at end. Hands-on
+      smoke in a real desktop session is still
+      owed, so this box stays unchecked; the
+      icon-cache `index.theme` gap named earlier
+      also remains.)
+      (2026-12-31 real-binary batch-rename-depth
+      partial, main `02223b911`: offline release
+      `crabbyfiles` (cargo-fresh) under Xvfb
+      1280x800, fresh HOME, wizard suppressed,
+      index/nearby disabled, alpha/beta/gamma
+      fixture with distinct contents, synthetic
+      X11 `XSendEvent` keys, raw-frame SHA-256
+      hashes and on-disk assertions, run twice
+      with identical outcomes, 8/8 checks both
+      runs — Ctrl+A select-all changed the frame,
+      command palette "Batch Rename Selected"
+      opened the dialog, typing the pattern
+      `item-{n}.{ext}` changed the preview frame,
+      Enter renamed the three files to
+      `item-1.txt`/`item-2.txt`/`item-3.txt` on
+      disk with contents preserved in order,
+      Ctrl+Z undid the batch as one step restoring
+      the original names, reopening the dialog and
+      pressing Escape left every name unchanged,
+      alive at end (RSS 27,344 / 29,300 kB).
+      Hands-on smoke in a real desktop session is
+      still owed, so this box stays unchecked; the
+      icon-cache `index.theme` gap named earlier
+      also remains.)
+      (2026-12-31 real-binary duplicates-depth
+      partial, main `9fdea9be9`: offline release
+      `crabbyfiles` (cargo-fresh) under Xvfb
+      1280x800, fresh HOME, wizard suppressed,
+      index/nearby disabled, fixture with two
+      byte-identical 100,000-byte files (older
+      `alpha.txt`, newer `alpha-copy.txt`) plus a
+      different `beta.txt`, synthetic X11
+      `XSendEvent` keys, raw-frame SHA-256 hashes
+      and on-disk assertions, run twice with
+      identical outcomes, 11/11 checks both runs
+      — command palette "Find Duplicates in
+      Folder" scanned and showed the results
+      frame with nothing trashed, first Enter
+      armed the cleanup confirmation (frame
+      changed, still nothing trashed), Escape
+      disarmed back to the exact scan frame,
+      Enter twice executed: the older copy moved
+      to `~/.local/share/Trash/files` with
+      contents byte-identical, the newer keeper
+      and `beta.txt` stayed in place with keeper
+      contents byte-identical, alive at end
+      (RSS 27,908 / 28,564 kB). Hands-on smoke
+      in a real desktop session is still owed,
+      so this box stays unchecked; the icon-cache
+      `index.theme` gap named earlier also
+      remains.)
+      (2026-12-31 real-binary auto-organize-depth
+      partial, main `b7e2de453`: offline release
+      `crabbyfiles` (cargo-fresh) under Xvfb
+      1280x800, fresh HOME, wizard suppressed,
+      index/nearby disabled, fixture with
+      `photo.png`, `notes.txt`, and `song.mp3`
+      (mtime set to 2024-06-01) plus an unmatched
+      `keep.xyz`, synthetic X11 `XSendEvent`
+      keys, raw-frame SHA-256 hashes and on-disk
+      assertions, run twice with identical
+      outcomes, 12/12 checks both runs
+      — command palette "Auto-Organize Folder"
+      opened the dialog (frame changed), Enter
+      previewed the plan (frame changed, nothing
+      moved), Enter armed the execute
+      confirmation (frame changed, still nothing
+      moved), Escape disarmed (frame changed,
+      nothing moved), Enter re-armed and Enter
+      executed: `photo.png` moved to
+      `Pictures/2024/`, `notes.txt` to
+      `Documents/`, and `song.mp3` to `Music/`,
+      all byte-identical with originals gone,
+      while unmatched `keep.xyz` stayed in place
+      byte-identical; Escape closed the dialog
+      and Ctrl+Z undid the organize, restoring
+      every original in place byte-identical,
+      alive at end (RSS 29,676 / 29,900 kB).
+      Hands-on smoke in a real desktop session
+      is still owed, so this box stays
+      unchecked; the icon-cache `index.theme`
+      gap named earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
