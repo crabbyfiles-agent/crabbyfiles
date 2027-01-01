@@ -1051,6 +1051,47 @@ and does not imply that every planned asset shipped.
       owed, so this box stays unchecked; the
       icon-cache `index.theme` gap named
       earlier also remains.)
+      (2026-12-31 real-binary
+      global-search/saved-collection-depth
+      partial, main `e88e48110`: offline
+      release `crabbyfiles` (cargo-fresh)
+      under Xvfb 1280x800, fresh HOME, wizard
+      suppressed, nearby/watch disabled,
+      `CRABBY_INDEX_ROOT` at a fixture folder
+      (`alpha.txt`, `alpha-notes.txt`,
+      `beta.txt`, `sub/gamma.txt`), index
+      build allowed to finish, synthetic X11
+      `XSendEvent` keys, raw-frame SHA-256
+      hashes and on-disk assertions, run
+      twice with identical outcomes, 11/11
+      checks both runs — Ctrl+Shift+F opened
+      global search (frame changed), typing
+      `alpha` showed the results surface
+      (frame changed), Ctrl+A plus `zzzz`
+      showed a distinct no-match frame,
+      Ctrl+A plus `alpha` restored the exact
+      results frame hash, Ctrl+S plus typing
+      `AlphaDocs` plus Enter persisted a
+      `[[collection]]` named `AlphaDocs` with
+      query `alpha` and the fixture root in
+      `~/.local/share/crabbyfiles/library.toml`
+      (alongside the three seeded preset
+      collections), Escape closed search,
+      command palette "Saved Searches /
+      Collections" opened the manager, Down
+      three times to `AlphaDocs` plus Enter
+      reopened its results (frame changed),
+      Escape, reopening the manager and
+      Delete armed the confirmation with the
+      collection still on disk, Delete again
+      removed `AlphaDocs` from `library.toml`
+      while the seeded presets remained,
+      alive at end (RSS 29,100 / 29,420 kB).
+      Hands-on smoke in a real desktop
+      session is still owed, so this box
+      stays unchecked; the icon-cache
+      `index.theme` gap named earlier also
+      remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
