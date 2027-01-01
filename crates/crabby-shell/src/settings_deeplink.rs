@@ -19,6 +19,21 @@
 //! the module under. A row id is carried through for the
 //! settings UI to focus; it is validated as an identifier and
 //! never executed or used as a path.
+//!
+//! Hardening: only exact ASCII spellings grant (ASCII case is
+//! the one documented fold for scheme/page heads). Padded,
+//! invisible-padded, folded (fullwidth/circled/confusable/
+//! accented/combining/separator-respelled), decorated, and
+//! credential-shaped identities refuse rather than resolve to
+//! the page or row they imitate, and are never sanitized into
+//! another identity. Length is judged before any scan or
+//! clone, errors/`Debug` echo only bounded redacted renders
+//! (head + true length + tail hash), and the serializer
+//! (`to_uri`/`Display`) mints only URIs that re-parse to the
+//! same category and row, dropping a forged row instead.
+//! Benign spellings in circulation round-trip byte-exactly.
+
+use std::fmt;
 
 use crate::settings::Category;
 use crate::{settings_core, settings_registry};
@@ -28,13 +43,740 @@ pub const MAX_DEEPLINK_CHARS: usize = 256;
 /// Longest accepted row id.
 pub const MAX_ROW_ID_CHARS: usize = 96;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Owed verification, named in every bundle report: real-hardware
+/// deep-link smoke on Windows/macOS/Linux (shell launch via
+/// `--open-settings` / `--settings-page`, search-catalog and
+/// registry spellings landing on the named page/row, hostile
+/// links refused). Owner: chief/hardware. Not claimed done.
+pub const TESTING_BACKLOG_OWED: &str =
+    "real-hardware deep-link smoke on Windows/macOS/Linux; owner chief/hardware";
+
+/// Unicode general category Cf (format) characters, by range.
+/// Note: these invisible/combining tables are pinned to the
+/// Unicode version current when written; on a Unicode bump,
+/// re-check the Cf/default-ignorable and combining-mark ranges
+/// for newly assigned code points. Key folding below also drops
+/// every unmapped character, so a newly assigned mark still
+/// cannot respell a restrictive key past the fold.
+pub fn is_format_char(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}'
+        | '\u{0600}'..='\u{0605}'
+        | '\u{061c}'
+        | '\u{06dd}'
+        | '\u{070f}'
+        | '\u{0890}'..='\u{0891}'
+        | '\u{08e2}'
+        | '\u{180e}'
+        | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{206f}'
+        | '\u{feff}'
+        | '\u{fff9}'..='\u{fffb}'
+        | '\u{110bd}'
+        | '\u{110cd}'
+        | '\u{13430}'..='\u{1343f}'
+        | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d182}'
+        | '\u{e0001}'
+        | '\u{e0020}'..='\u{e007f}'
+    )
+}
+
+/// Whole invisible/default-ignorable class: Cf, variation
+/// selectors, tags (whole U+E0000..=U+E0FFF block), alphanumeric
+/// fillers (U+115F/U+1160/U+3164/U+FFA0), Braille blank U+2800,
+/// Khmer inherent, grapheme joiner, unassigned Specials, and
+/// Zl/Zp separators.
+pub fn is_invisible_char(c: char) -> bool {
+    is_format_char(c)
+        || matches!(c,
+            '\u{034f}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180d}'
+            | '\u{2028}'..='\u{2029}'
+            | '\u{2065}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fff8}'
+            | '\u{e0000}'..='\u{e0fff}'
+        )
+}
+
+fn has_forbidden_text_char(text: &str) -> bool {
+    text.chars().any(|c| c.is_control() || is_invisible_char(c))
+}
+
+/// Identity judgement: at least one visible alphanumeric.
+/// Invisible-only or punctuation-only identities are refused,
+/// never sanitized into a different identity.
+fn has_visible_alphanumeric(text: &str) -> bool {
+    text.chars()
+        .take(512)
+        .any(|c| c.is_alphanumeric() && !is_invisible_char(c))
+}
+
+fn sanitize(s: &str, max_chars: usize) -> String {
+    s.chars()
+        .take(max_chars.saturating_mul(4).saturating_add(64))
+        .filter(|c| !c.is_control() && !is_invisible_char(*c))
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn tail_hash(text: &str) -> u64 {
+    let bytes = text.as_bytes();
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in bytes
+        .iter()
+        .take(256)
+        .chain(bytes[bytes.len().saturating_sub(256)..].iter())
+    {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// Render at most `max_chars` clean chars; overflow keeps head,
+/// true byte length, and a tail hash. Benign in-cap text with no
+/// control/invisible or credential-shaped material is exact;
+/// credential-shaped values are redacted (see below).
+fn bounded_render(text: &str, max_chars: usize) -> String {
+    if text.len() <= max_chars.saturating_mul(4).saturating_add(128)
+        && text.chars().take(max_chars.saturating_add(1)).count() <= max_chars
+        && !has_forbidden_text_char(text)
+    {
+        return redact_credentials(text);
+    }
+    let head = redact_credentials(&sanitize(text, max_chars));
+    format!("{head}...({} bytes, {:016x})", text.len(), tail_hash(text))
+}
+
+/// Bound a hostile string before echoing it in a message/Debug.
+pub fn bounded_echo(text: &str) -> String {
+    bounded_render(text, 32)
+}
+
+/// Credential-shaped values never echo through a render: a
+/// marker word (`password`, `token`, `api-key`, `bearer`, ...)
+/// followed by an assignment or a space-separated value, and
+/// URL userinfo passwords, redact the value. The marker itself
+/// and benign text (`guest helper`, `tokenizer`, a lone
+/// `password`) are exact. Callers pass only bounded text (a
+/// short string or a sanitized head), so the scan is linear in
+/// a bounded input; a secret extending past the head is cut
+/// with the head and its in-head part redacts.
+fn redact_credentials(text: &str) -> String {
+    // URL userinfo: scheme://user:password@host.
+    let mut text = text.to_string();
+    if let Some(scheme_end) = text.find("://") {
+        let rest = &text[scheme_end + 3..];
+        let seg_len = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#'))
+            .unwrap_or(rest.len());
+        let segment = &rest[..seg_len];
+        if let Some(at) = segment.rfind('@') {
+            if let Some(colon) = segment[..at].find(':') {
+                let start = scheme_end + 3 + colon + 1;
+                let end = scheme_end + 3 + at;
+                text.replace_range(start..end, "[redacted]");
+            }
+        }
+    }
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let byte_at = |i: usize| chars.get(i).map(|(b, _)| *b).unwrap_or(text.len());
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i].1;
+        if !c.is_alphanumeric() || is_invisible_char(c) {
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        // One word, with internal `-`/`_`/`.` between letters
+        // (`api-key`, `user_password`) and encoded letters or
+        // separators inside it (`pass%77ord`, `pass&#119;ord`
+        // judge as `password`; an encoded assignment separator
+        // ends the word and is judged in the lookahead below).
+        let word_start = i;
+        let mut j = i;
+        while j < chars.len() {
+            let wc = chars[j].1;
+            if wc.is_alphanumeric() && !is_invisible_char(wc) {
+                j += 1;
+            } else if matches!(wc, '-' | '_' | '.')
+                && j + 1 < chars.len()
+                && chars[j + 1].1.is_alphanumeric()
+            {
+                j += 1;
+            } else if matches!(wc, '%' | '&') {
+                match crate::settings_change_history::credential_escape_at(&text[byte_at(j)..]) {
+                    Some((len, decoded))
+                        if (decoded.is_alphanumeric()
+                            || matches!(decoded, '-' | '_' | '.' | '%' | '&'))
+                            && j + len < chars.len()
+                            && (chars[j + len].1.is_alphanumeric()
+                                || matches!(chars[j + len].1, '%' | '&')) =>
+                    {
+                        j += len;
+                    }
+                    // Escape-shaped shield inside or after
+                    // the name (`pass&#` plus multibyte
+                    // symbols plus `=value`): part of the
+                    // marker spelling, no name letters, so
+                    // the assignment/value after it judges
+                    // against the name as spelled and the
+                    // benign twin stays exact.
+                    _ => match crate::settings_change_history::credential_escape_shield_len(
+                        &text[byte_at(j)..],
+                    ) {
+                        Some((_, char_len)) => j += char_len,
+                        None => break,
+                    },
+                }
+            } else {
+                break;
+            }
+        }
+        let word = &text[byte_at(word_start)..byte_at(j)];
+        let decoded_word = crate::settings_change_history::decode_credential_escapes(word);
+        let components: Vec<String> = decoded_word
+            .split(['-', '_', '.'])
+            .map(|part| {
+                part.chars()
+                    .filter_map(|pc| {
+                        fold_key_char(pc).or_else(|| {
+                            pc.is_alphanumeric()
+                                .then(|| pc.to_lowercase().next().unwrap_or(pc))
+                        })
+                    })
+                    .collect()
+            })
+            .collect();
+        let marker_name = crate::settings_change_history::credential_name_judgement(&components);
+        // Look ahead for `=value`, `: value`, `%3Dvalue`, or a
+        // space-separated value.
+        let mut k = j;
+        while k < chars.len() && chars[k].1 == ' ' {
+            k += 1;
+        }
+        let mut had_space = k > j;
+        let mut assignment = false;
+        let mut value_at = k;
+        if k < chars.len() && matches!(chars[k].1, '=' | ':' | '\u{ff1d}' | '\u{ff1a}') {
+            assignment = true;
+            value_at = k + 1;
+        } else if k < chars.len() {
+            // Encoded assignment/space separator (`%3D`, `%3A`,
+            // `&#61;`, `%20`) judges as its decoded twin.
+            if let Some((len, decoded)) =
+                crate::settings_change_history::credential_escape_at(&text[byte_at(k)..])
+            {
+                if matches!(decoded, '=' | ':') {
+                    assignment = true;
+                    value_at = k + len;
+                } else if decoded == ' ' {
+                    had_space = true;
+                    value_at = k + len;
+                }
+            }
+        }
+        if assignment {
+            while value_at < chars.len() && chars[value_at].1 == ' ' {
+                value_at += 1;
+            }
+        }
+        // The value word, folded, for the benign exemption:
+        // boolean/policy values (`password=true`) and policy
+        // nouns (`password manager`, `password on wake`) are
+        // not credential material and stay exact.
+        let value_word: String = {
+            let mut v = String::new();
+            let mut vi = value_at;
+            if vi < chars.len() && matches!(chars[vi].1, '"' | '\'') {
+                vi += 1;
+            }
+            while vi < chars.len() && chars[vi].1.is_alphanumeric() && v.len() < 24 {
+                if let Some(m) = fold_key_char(chars[vi].1) {
+                    v.push(m);
+                }
+                vi += 1;
+            }
+            v
+        };
+        let marker = marker_name
+            && (assignment || had_space)
+            && !crate::settings_change_history::credential_benign_value(&value_word, assignment);
+        let value_present = value_at < chars.len()
+            && !matches!(
+                chars[value_at].1,
+                ' ' | ',' | ';' | ')' | ']' | '}' | '>' | '&'
+            );
+        if !marker || !value_present {
+            out.push_str(word);
+            i = j;
+            continue;
+        }
+        // Keep the marker and separator exact; redact the value.
+        out.push_str(&text[byte_at(word_start)..byte_at(value_at)]);
+        let quote = matches!(chars[value_at].1, '"' | '\'').then(|| chars[value_at].1);
+        if let Some(q) = quote {
+            out.push(q);
+            value_at += 1;
+        }
+        out.push_str("[redacted]");
+        // The value is the whole phrase to the next delimiter,
+        // not one token: a multi-word passphrase, a header
+        // scheme plus blob (`authorization: Bearer <blob>`),
+        // and a nested marker (`session cookie <blob>`) must
+        // not leak past the first word.
+        let mut end = value_at;
+        while end < chars.len() {
+            let vc = chars[end].1;
+            let stop = match quote {
+                Some(q) => vc == q,
+                None => matches!(vc, ',' | ';' | ')' | ']' | '}' | '>' | '&' | '"' | '\''),
+            };
+            if stop {
+                break;
+            }
+            end += 1;
+        }
+        if let Some(q) = quote {
+            if end < chars.len() {
+                out.push(q);
+                end += 1;
+            }
+        }
+        i = end;
+    }
+    out
+}
+
+/// Combining-mark ranges (the same table the color/fonts key
+/// fold uses). Marks outside these ranges are still dropped by
+/// `fold_key_char`, which maps only known letter spellings and
+/// drops everything else, so the category is covered
+/// generatively rather than by this list alone.
+fn is_combining_mark(c: char) -> bool {
+    matches!(c,
+        '\u{0300}'..='\u{036f}' | '\u{0483}'..='\u{0489}'
+        | '\u{0591}'..='\u{05bd}' | '\u{05bf}'
+        | '\u{05c1}'..='\u{05c2}' | '\u{05c4}'..='\u{05c7}'
+        | '\u{0610}'..='\u{061a}' | '\u{064b}'..='\u{065f}'
+        | '\u{0670}' | '\u{06d6}'..='\u{06dc}'
+        | '\u{06df}'..='\u{06e4}' | '\u{06e7}'..='\u{06e8}'
+        | '\u{06ea}'..='\u{06ed}' | '\u{0711}'
+        | '\u{0730}'..='\u{074a}' | '\u{07a6}'..='\u{07b0}'
+        | '\u{07eb}'..='\u{07f3}' | '\u{0816}'..='\u{082d}'
+        | '\u{0859}'..='\u{085b}' | '\u{08d3}'..='\u{0902}'
+        | '\u{0e31}' | '\u{0e34}'..='\u{0e3a}'
+        | '\u{0e47}'..='\u{0e4e}' | '\u{1ab0}'..='\u{1aff}'
+        | '\u{1dc0}'..='\u{1dff}' | '\u{20d0}'..='\u{20ff}'
+        | '\u{2cef}'..='\u{2cf1}' | '\u{2de0}'..='\u{2dff}'
+        | '\u{302a}'..='\u{302f}' | '\u{3099}'..='\u{309a}'
+        | '\u{a66f}'..='\u{a672}' | '\u{a674}'..='\u{a67d}'
+        | '\u{a69e}'..='\u{a69f}' | '\u{a6f0}'..='\u{a6f1}'
+        | '\u{a8e0}'..='\u{a8f1}' | '\u{a926}'..='\u{a92d}'
+        | '\u{a947}'..='\u{a951}' | '\u{fb1e}'
+        | '\u{fe20}'..='\u{fe2f}' | '\u{101fd}'
+        | '\u{102e0}' | '\u{10376}'..='\u{1037a}'
+        | '\u{10a01}'..='\u{10a0f}' | '\u{1d165}'..='\u{1d169}'
+        | '\u{1d16d}'..='\u{1d172}' | '\u{1d17b}'..='\u{1d182}'
+        | '\u{1d185}'..='\u{1d18b}' | '\u{1d1aa}'..='\u{1d1ad}'
+        | '\u{1d242}'..='\u{1d244}' | '\u{1da00}'..='\u{1daaf}'
+        | '\u{1e000}'..='\u{1e02a}' | '\u{1e130}'..='\u{1e136}'
+        | '\u{e0100}'..='\u{e01ef}')
+}
+
+/// Fold one character of a config key (or a profile identity
+/// being judged against a grant) to its ASCII identity letter,
+/// or `None` for material that is dropped: control/invisible
+/// padding, combining marks, separators, punctuation, and any
+/// other unmapped character. Mapped spellings are the same
+/// classes the color/fonts fold uses — case, fullwidth, circled,
+/// Cyrillic/Greek confusables, accented Latin to its base —
+/// extended generatively over the regular Unicode blocks
+/// (parenthesized/regional/squared letters, mathematical
+/// alphanumeric styles, Latin Extended) so a respelling is
+/// judged as the key it imitates. Dropping unmapped material
+/// means padding and marks never count toward any length bound
+/// and can never shield a restrictive key. This fold judges
+/// identity only; it never grants (callers require the exact
+/// spelling for a grant).
+fn fold_key_char(c: char) -> Option<char> {
+    if c.is_control() || is_invisible_char(c) || is_combining_mark(c) {
+        return None;
+    }
+    let n = c as u32;
+    // Regular letter blocks, by formula: fullwidth, circled and
+    // parenthesized letters, regional indicators, squared and
+    // negative circled/squared letters.
+    let block_letter = match n {
+        0xff21..=0xff3a => Some(n - 0xff21),
+        0xff41..=0xff5a => Some(n - 0xff41),
+        0x24b6..=0x24cf => Some(n - 0x24b6),
+        0x24d0..=0x24e9 => Some(n - 0x24d0),
+        0x249c..=0x24b5 => Some(n - 0x249c),
+        0x1f1e6..=0x1f1ff => Some(n - 0x1f1e6),
+        0x1f130..=0x1f149 => Some(n - 0x1f130),
+        0x1f150..=0x1f169 => Some(n - 0x1f150),
+        0x1f170..=0x1f189 => Some(n - 0x1f170),
+        // Mathematical alphanumeric styles: thirteen blocks of
+        // capital A-Z followed by small a-z (a few holes are
+        // reserved code points; folding them is restrictive
+        // only, never a grant).
+        0x1d400..=0x1d6a3 => {
+            let offset = (n - 0x1d400) % 52;
+            Some(if offset < 26 { offset } else { offset - 26 })
+        }
+        _ => None,
+    };
+    if let Some(offset) = block_letter {
+        return char::from_u32(u32::from(b'a') + offset);
+    }
+    if c.is_ascii_alphanumeric() {
+        return Some(c.to_ascii_lowercase());
+    }
+    // Fullwidth digits/punctuation fold like their ASCII twins;
+    // punctuation then drops below.
+    let c = match c {
+        '\u{ff01}'..='\u{ff5e}' => char::from_u32(n - 0xfee0).unwrap_or(c),
+        _ => c,
+    };
+    if c.is_ascii_alphanumeric() {
+        return Some(c.to_ascii_lowercase());
+    }
+    let mapped = match c {
+        // Cyrillic lookalikes of Latin letters (small + capital),
+        // the color/fonts table plus its capital twins.
+        '\u{0430}' | '\u{0410}' => 'a',
+        '\u{0435}' | '\u{0415}' | '\u{0451}' | '\u{0401}' | '\u{044d}' | '\u{042d}'
+        | '\u{0454}' | '\u{0404}' => 'e',
+        '\u{043e}' | '\u{041e}' | '\u{0444}' | '\u{0424}' | '\u{044e}' | '\u{042e}' => 'o',
+        '\u{0440}' | '\u{0420}' => 'p',
+        '\u{0441}' | '\u{0421}' => 'c',
+        '\u{0445}' | '\u{0425}' => 'x',
+        '\u{0443}' | '\u{0423}' => 'y',
+        '\u{0456}' | '\u{0406}' | '\u{0458}' | '\u{0408}' | '\u{0457}' | '\u{0407}' => 'i',
+        '\u{0455}' | '\u{0405}' => 's',
+        '\u{04bb}' | '\u{04ba}' | '\u{043d}' | '\u{041d}' => 'h',
+        '\u{043a}' | '\u{041a}' => 'k',
+        '\u{043c}' | '\u{041c}' => 'm',
+        '\u{0442}' | '\u{0422}' => 't',
+        '\u{0432}' | '\u{0412}' | '\u{044a}' | '\u{042a}' | '\u{044b}' | '\u{042b}'
+        | '\u{044c}' | '\u{042c}' => 'b',
+        '\u{0433}' | '\u{0413}' | '\u{044f}' | '\u{042f}' | '\u{0491}' | '\u{0490}' => 'r',
+        '\u{0434}' | '\u{0414}' => 'd',
+        '\u{0437}' | '\u{0417}' => '3',
+        '\u{043b}' | '\u{041b}' | '\u{043f}' | '\u{041f}' => 'n',
+        '\u{0446}' | '\u{0426}' => 'u',
+        '\u{0447}' | '\u{0427}' => '4',
+        '\u{0448}' | '\u{0428}' | '\u{0449}' | '\u{0429}' => 'w',
+        '\u{0431}' | '\u{0411}' => '6',
+        '\u{0436}' | '\u{0416}' => 'x',
+        '\u{0438}' | '\u{0418}' | '\u{0439}' | '\u{0419}' => 'n',
+        '\u{0452}' | '\u{0402}' => 'b',
+        '\u{0453}' | '\u{0403}' => 'r',
+        '\u{045a}' | '\u{040a}' => 'h',
+        '\u{045b}' | '\u{040b}' => 'h',
+        '\u{045c}' | '\u{040c}' => 'k',
+        '\u{045e}' | '\u{040e}' => 'y',
+        '\u{045f}' | '\u{040f}' => 'u',
+        // Greek lookalikes of Latin letters (small + capital).
+        '\u{03b1}' | '\u{0391}' => 'a',
+        '\u{03b2}' | '\u{0392}' => 'b',
+        '\u{03b3}' | '\u{0393}' => 'r',
+        '\u{03b4}' | '\u{0394}' => 'd',
+        '\u{03b5}' | '\u{0395}' => 'e',
+        '\u{03b6}' | '\u{0396}' => 'z',
+        '\u{03b7}' | '\u{0397}' => 'n',
+        '\u{03b8}' | '\u{0398}' => 'o',
+        '\u{03b9}' | '\u{0399}' | '\u{03ca}' | '\u{03aa}' => 'i',
+        '\u{03ba}' | '\u{039a}' => 'k',
+        '\u{03bb}' | '\u{039b}' => 'l',
+        '\u{03bc}' | '\u{039c}' => 'm',
+        '\u{03bd}' | '\u{039d}' => 'v',
+        '\u{03be}' | '\u{039e}' => 'x',
+        '\u{03bf}' | '\u{039f}' => 'o',
+        '\u{03c0}' | '\u{03a0}' => 'n',
+        '\u{03c1}' | '\u{03a1}' => 'p',
+        '\u{03c2}' | '\u{03c3}' | '\u{03a3}' | '\u{03f2}' | '\u{03f9}' => 'c',
+        '\u{03c4}' | '\u{03a4}' => 't',
+        '\u{03c5}' | '\u{03a5}' | '\u{03cb}' | '\u{03ab}' => 'u',
+        '\u{03c6}' | '\u{03a6}' => 'o',
+        '\u{03c7}' | '\u{03a7}' => 'x',
+        '\u{03c8}' | '\u{03a8}' => 'y',
+        '\u{03c9}' | '\u{03a9}' => 'w',
+        // Accented Latin folds to its base letter: Latin-1,
+        // Latin Extended-A/B letter groups, and the Latin
+        // Extended Additional base-letter ranges.
+        '\u{00e0}'..='\u{00e6}'
+        | '\u{00c0}'..='\u{00c6}'
+        | '\u{0100}'..='\u{0105}'
+        | '\u{01ce}'
+        | '\u{01cd}'
+        | '\u{01df}'
+        | '\u{01de}'
+        | '\u{01e1}'
+        | '\u{01e0}'
+        | '\u{01fb}'
+        | '\u{01fa}'
+        | '\u{0201}'
+        | '\u{0200}'
+        | '\u{0203}'
+        | '\u{0202}'
+        | '\u{0227}'
+        | '\u{0226}'
+        | '\u{1e00}'..='\u{1e01}'
+        | '\u{1ea0}'..='\u{1eb7}' => 'a',
+        '\u{1e02}'..='\u{1e07}' => 'b',
+        '\u{00e7}' | '\u{00c7}' | '\u{0106}'..='\u{010d}' | '\u{1e08}'..='\u{1e09}' => 'c',
+        '\u{00f0}' | '\u{00d0}' | '\u{010e}'..='\u{0111}' | '\u{1e0a}'..='\u{1e13}' => 'd',
+        '\u{00e8}'..='\u{00eb}'
+        | '\u{00c8}'..='\u{00cb}'
+        | '\u{0112}'..='\u{011b}'
+        | '\u{0205}'
+        | '\u{0204}'
+        | '\u{0207}'
+        | '\u{0206}'
+        | '\u{0229}'
+        | '\u{0228}'
+        | '\u{1e14}'..='\u{1e1d}'
+        | '\u{1eb8}'..='\u{1ec7}' => 'e',
+        '\u{1e1e}'..='\u{1e1f}' => 'f',
+        '\u{011c}'..='\u{0123}'
+        | '\u{01e7}'
+        | '\u{01e6}'
+        | '\u{01f5}'
+        | '\u{01f4}'
+        | '\u{1e20}'..='\u{1e21}' => 'g',
+        '\u{0124}'..='\u{0127}'
+        | '\u{021f}'
+        | '\u{021e}'
+        | '\u{1e22}'..='\u{1e2b}'
+        | '\u{1e96}' => 'h',
+        '\u{00ec}'..='\u{00ef}'
+        | '\u{00cc}'..='\u{00cf}'
+        | '\u{0128}'..='\u{0131}'
+        | '\u{01d0}'
+        | '\u{01cf}'
+        | '\u{0209}'
+        | '\u{0208}'
+        | '\u{020b}'
+        | '\u{020a}'
+        | '\u{1e2c}'..='\u{1e2f}'
+        | '\u{1ec8}'..='\u{1ecb}' => 'i',
+        '\u{0134}'..='\u{0135}' | '\u{01f0}' => 'j',
+        '\u{0136}'..='\u{0138}' | '\u{01e9}' | '\u{01e8}' | '\u{1e30}'..='\u{1e35}' => 'k',
+        '\u{0139}'..='\u{0142}' | '\u{1e36}'..='\u{1e3b}' => 'l',
+        '\u{1e3c}'..='\u{1e43}' => 'm',
+        '\u{00f1}'
+        | '\u{00d1}'
+        | '\u{0143}'..='\u{014b}'
+        | '\u{01f9}'
+        | '\u{01f8}'
+        | '\u{0215}'
+        | '\u{0214}'
+        | '\u{1e44}'..='\u{1e4b}' => 'n',
+        '\u{00f2}'..='\u{00f6}'
+        | '\u{00d2}'..='\u{00d6}'
+        | '\u{00f8}'
+        | '\u{00d8}'
+        | '\u{014c}'..='\u{0153}'
+        | '\u{01d2}'
+        | '\u{01d1}'
+        | '\u{01eb}'
+        | '\u{01ea}'
+        | '\u{01ed}'
+        | '\u{01ec}'
+        | '\u{01ff}'
+        | '\u{01fe}'
+        | '\u{020d}'
+        | '\u{020c}'
+        | '\u{020f}'
+        | '\u{020e}'
+        | '\u{022b}'
+        | '\u{022a}'
+        | '\u{022d}'
+        | '\u{022c}'
+        | '\u{022f}'
+        | '\u{022e}'
+        | '\u{0231}'
+        | '\u{0230}'
+        | '\u{1e4c}'..='\u{1e53}'
+        | '\u{1ecc}'..='\u{1ee3}' => 'o',
+        '\u{1e54}'..='\u{1e57}' => 'p',
+        '\u{0154}'..='\u{0159}'
+        | '\u{0211}'
+        | '\u{0210}'
+        | '\u{0213}'
+        | '\u{0212}'
+        | '\u{1e58}'..='\u{1e5f}' => 'r',
+        '\u{00df}'
+        | '\u{015a}'..='\u{0161}'
+        | '\u{0219}'
+        | '\u{0218}'
+        | '\u{1e60}'..='\u{1e69}'
+        | '\u{1e9b}' => 's',
+        '\u{00fe}'
+        | '\u{00de}'
+        | '\u{0162}'..='\u{0167}'
+        | '\u{021b}'
+        | '\u{021a}'
+        | '\u{1e6a}'..='\u{1e71}'
+        | '\u{1e97}' => 't',
+        '\u{00f9}'..='\u{00fc}'
+        | '\u{00d9}'..='\u{00dc}'
+        | '\u{0168}'..='\u{0173}'
+        | '\u{01d4}'
+        | '\u{01d3}'
+        | '\u{01d6}'
+        | '\u{01d5}'
+        | '\u{01d8}'
+        | '\u{01d7}'
+        | '\u{01da}'
+        | '\u{01d9}'
+        | '\u{01dc}'
+        | '\u{01db}'
+        | '\u{0217}'
+        | '\u{0216}'
+        | '\u{1e72}'..='\u{1e7b}'
+        | '\u{1ee4}'..='\u{1ef1}' => 'u',
+        '\u{1e7c}'..='\u{1e7f}' => 'v',
+        '\u{0174}'..='\u{0175}' | '\u{1e80}'..='\u{1e89}' | '\u{1e98}' => 'w',
+        '\u{1e8a}'..='\u{1e8d}' => 'x',
+        '\u{00fd}'
+        | '\u{00ff}'
+        | '\u{00dd}'
+        | '\u{0176}'..='\u{0178}'
+        | '\u{0233}'
+        | '\u{0232}'
+        | '\u{1e8e}'..='\u{1e8f}'
+        | '\u{1e99}'
+        | '\u{1ef2}'..='\u{1ef9}' => 'y',
+        '\u{0179}'..='\u{017e}' | '\u{1e90}'..='\u{1e95}' => 'z',
+        '\u{017f}' => 's',
+        // Latin Extended-B and IPA letter spellings of the
+        // same base letters (horn/stroke/hook forms included).
+        '\u{0250}'..='\u{0252}' | '\u{023a}' | '\u{028c}' => 'a',
+        '\u{0180}'..='\u{0185}' | '\u{0253}' => 'b',
+        '\u{0187}'..='\u{0188}' | '\u{0255}' | '\u{023b}'..='\u{023c}' => 'c',
+        '\u{0189}'..='\u{018c}' | '\u{0256}'..='\u{0257}' => 'd',
+        '\u{018e}'..='\u{0190}'
+        | '\u{0258}'..='\u{025e}'
+        | '\u{0246}'..='\u{0247}'
+        | '\u{029a}' => 'e',
+        '\u{0191}'..='\u{0192}' => 'f',
+        '\u{0193}' | '\u{0260}'..='\u{0261}' | '\u{029b}' => 'g',
+        '\u{0265}'..='\u{0267}' => 'h',
+        '\u{0196}'..='\u{0197}' | '\u{0268}'..='\u{0269}' => 'i',
+        '\u{025f}' | '\u{0248}'..='\u{0249}' => 'j',
+        '\u{0198}'..='\u{0199}' => 'k',
+        '\u{019a}' | '\u{026b}'..='\u{026e}' | '\u{023d}' => 'l',
+        '\u{019c}' | '\u{026f}'..='\u{0271}' => 'm',
+        '\u{019d}'..='\u{019e}' | '\u{0272}'..='\u{0273}' => 'n',
+        '\u{019f}'..='\u{01a1}' | '\u{0275}'..='\u{0278}' | '\u{0254}' => 'o',
+        '\u{01a4}'..='\u{01a5}' => 'p',
+        '\u{024a}'..='\u{024b}' | '\u{02a0}' => 'q',
+        '\u{01a6}' | '\u{0279}'..='\u{027d}' | '\u{0281}' | '\u{024c}'..='\u{024d}' => 'r',
+        '\u{01a9}'..='\u{01aa}' | '\u{0282}'..='\u{0283}' | '\u{0286}' | '\u{023f}' => 's',
+        '\u{01ab}'..='\u{01ae}' | '\u{0287}'..='\u{0288}' | '\u{023e}' => 't',
+        '\u{01af}'..='\u{01b1}' | '\u{0289}'..='\u{028a}' => 'u',
+        '\u{01b2}' | '\u{028b}' => 'v',
+        '\u{01b3}'..='\u{01b4}' | '\u{028e}' | '\u{024e}'..='\u{024f}' => 'y',
+        '\u{01b5}'..='\u{01b7}' | '\u{0290}'..='\u{0293}' | '\u{0240}' => 'z',
+        // Small-capital and modifier spellings of Latin letters.
+        '\u{1d00}' => 'a',
+        '\u{0299}' => 'b',
+        '\u{1d04}' => 'c',
+        '\u{1d05}' => 'd',
+        '\u{1d07}' => 'e',
+        '\u{a730}' => 'f',
+        '\u{0262}' => 'g',
+        '\u{029c}' => 'h',
+        '\u{026a}' => 'i',
+        '\u{1d0a}' => 'j',
+        '\u{1d0b}' => 'k',
+        '\u{029f}' => 'l',
+        '\u{1d0d}' => 'm',
+        '\u{0274}' => 'n',
+        '\u{1d0f}' => 'o',
+        '\u{1d18}' => 'p',
+        '\u{0280}' => 'r',
+        '\u{a731}' => 's',
+        '\u{1d1b}' => 't',
+        '\u{1d1c}' => 'u',
+        '\u{1d20}' => 'v',
+        '\u{1d21}' => 'w',
+        '\u{028f}' => 'y',
+        '\u{1d22}' => 'z',
+        _ => return None,
+    };
+    Some(mapped)
+}
+
+/// Fold a key/identity to at most `max_folded` identity
+/// characters; dropped padding/marks/separators do not count
+/// toward the bound. `None` once the folded identity exceeds
+/// the bound (it can then match no known key or stored
+/// profile). The scan is linear in the input, which callers
+/// have already bounded in total.
+fn fold_identity_key(text: &str, max_folded: usize) -> Option<String> {
+    let mut folded = String::new();
+    for c in text.chars() {
+        if let Some(mapped) = fold_key_char(c) {
+            folded.push(mapped);
+            if folded.len() > max_folded {
+                return None;
+            }
+        }
+    }
+    Some(folded)
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct SettingsDeepLink {
     pub category: Category,
     /// Canonical slug (round-trips through [`Self::to_uri`]).
     pub slug: &'static str,
     /// Optional settings row to focus on open.
     pub row: Option<String>,
+}
+
+/// Manual bounded `Debug`: pub fields let a forged link carry a
+/// flood or credential-shaped slug/row, and derived `Debug`
+/// would echo both unbounded. Benign links render exactly as
+/// the derived form did; hostile text is head + true length +
+/// tail hash, credential values redacted.
+impl fmt::Debug for SettingsDeepLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SettingsDeepLink")
+            .field("category", &self.category)
+            .field("slug", &bounded_render(self.slug, 32))
+            .field(
+                "row",
+                &self.row.as_deref().map(|row| bounded_render(row, 64)),
+            )
+            .finish()
+    }
+}
+
+/// `Display` is the canonical serializer ([`SettingsDeepLink::to_uri`]):
+/// bounded, injection-proof, and re-parsing to this link's
+/// category (and row, when the row is a valid exact row for it).
+impl fmt::Display for SettingsDeepLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_uri())
+    }
 }
 
 /// Canonical slug per category (stable public contract).
@@ -107,39 +849,117 @@ const PAGE_ALIASES: &[(&str, Category)] = &[
     ("about", Category::Update),
 ];
 
+/// Legacy exact spellings `Category::from_name` used to grant
+/// by stripping every non-alphanumeric character. They stay
+/// benign-exact aliases; the stripping itself is gone, so a
+/// decorated or folded respelling (`d.i.s.p.l.a.y`,
+/// `disp\u{200b}lay`, fullwidth/circled/confusable/accented
+/// letters, separator variants such as `default_apps`) refuses
+/// rather than grants. ASCII case remains the one documented
+/// fold (URI heads are case-insensitive); padding refuses.
+const LEGACY_PAGE_ALIASES: &[(&str, Category)] = &[
+    ("user", Category::Users),
+    ("defaultapp", Category::DefaultApps),
+    ("defaultapps", Category::DefaultApps),
+    ("defaults", Category::DefaultApps),
+    ("timelanguage", Category::TimeLanguage),
+    ("datetime", Category::TimeLanguage),
+    ("region", Category::TimeLanguage),
+    ("windowsupdate", Category::Update),
+    ("systemupdate", Category::Update),
+    ("loginitems", Category::Startup),
+    ("disks", Category::Storage),
+];
+
 /// Resolve a bare page slug/alias (search catalog form).
+/// Judged by byte length before any scan or clone: the longest
+/// accepted spelling is well under the bound, so a flood slug
+/// refuses without being walked. Exact ASCII spelling only
+/// (case-insensitive); padded, decorated, invisible-padded, or
+/// folded spellings never resolve to the page they imitate.
 pub fn category_for_slug(slug: &str) -> Option<Category> {
-    let key = slug.trim().to_ascii_lowercase();
+    if slug.is_empty() || slug.len() > 32 || !has_visible_alphanumeric(slug) {
+        return None;
+    }
+    if !slug.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return None;
+    }
     PAGE_ALIASES
         .iter()
-        .find(|(name, _)| *name == key)
+        .chain(LEGACY_PAGE_ALIASES.iter())
+        .find(|(name, _)| name.eq_ignore_ascii_case(slug))
         .map(|(_, cat)| *cat)
-        .or_else(|| Category::from_name(&key))
+}
+
+/// A row id that is credential-shaped (`password:<value>`,
+/// `api-key:<value>`, `session-id:<value>`, any judged
+/// credential name before the colon) is refused, never
+/// carried, echoed, or serialized: a row id is an identifier,
+/// and `marker:value` in an identifier slot is a secret
+/// looking for a log. The name judgement is the shared one.
+/// Benign twins stay exact: `password` alone,
+/// `accounts.signin.password`,
+/// `accounts.require_password_on_wake`, `tokenizer`,
+/// `session.timeout`, and the colon form
+/// `startup.entry:foo.desktop` (no judged name before the
+/// colon) all remain valid rows.
+fn credential_shaped_row(row: &str) -> bool {
+    let Some((before, value)) = row.split_once(':') else {
+        return false;
+    };
+    if value.is_empty() {
+        return false;
+    }
+    let decoded = crate::settings_change_history::decode_credential_escapes(before);
+    let components: Vec<String> = decoded
+        .split(['-', '_', '.'])
+        .map(|part| part.to_ascii_lowercase())
+        .collect();
+    crate::settings_change_history::credential_name_judgement(&components)
 }
 
 fn valid_row_id(row: &str) -> bool {
+    // Byte length judged first: a valid row is pure ASCII, so
+    // a flood row refuses without being scanned or cloned.
     !row.is_empty()
-        && row.chars().count() <= MAX_ROW_ID_CHARS
+        && row.len() <= MAX_ROW_ID_CHARS
+        && has_visible_alphanumeric(row)
         && row
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
         && !row.starts_with(['.', ':'])
         && !row.ends_with(['.', ':'])
         && !row.contains("..")
         && !row.contains("::")
+        && !credential_shaped_row(row)
 }
 
 impl SettingsDeepLink {
+    /// Canonical serializer: bounded, injection-proof, and
+    /// re-parsing. The slug is re-derived from the category
+    /// (proof21: pub fields let a forged link mint a URI with
+    /// extra segments/lines), and a row is carried only when
+    /// the minted URI re-parses to exactly this category and
+    /// row — a forged cross-category, case-variant,
+    /// credential-shaped, or normalization-shifting row
+    /// (`ext.display`, which would re-parse as its header) is
+    /// dropped to the category URI rather than minted into a
+    /// link that lands somewhere else. Benign links round-trip
+    /// byte-exactly.
     pub fn to_uri(&self) -> String {
-        // Re-derive the slug from the category and carry only
-        // a valid row (proof21): pub fields let a forged link
-        // mint a URI with extra segments/lines that re-parses
-        // to a different page.
         let slug = category_slug(self.category);
-        match &self.row {
-            Some(row) if valid_row_id(row) => format!("crabby-settings://{slug}/{row}"),
-            _ => format!("crabby-settings://{slug}"),
+        if let Some(row) = &self.row {
+            if valid_row_id(row) {
+                let uri = format!("crabby-settings://{slug}/{row}");
+                let exact = parse_settings_deeplink(&uri).is_ok_and(|back| {
+                    back.category == self.category && back.row.as_deref() == Some(row.as_str())
+                });
+                if exact {
+                    return uri;
+                }
+            }
         }
+        format!("crabby-settings://{slug}")
     }
 }
 
@@ -162,6 +982,28 @@ fn resolve_module_or_core_page(head: &str) -> Option<(Category, Option<String>)>
     None
 }
 
+/// Whether a non-ASCII/decorated head folds (case, separator,
+/// fullwidth, circled, combining, invisible, confusable, or
+/// accented spelling) to a known page/module/core identity.
+/// Judgement only: a folded imitation is refused by name, it
+/// never grants the page it imitates. The head is already
+/// bounded by the link cap; the tables are static.
+fn folded_known_page(page_raw: &str) -> bool {
+    let Some(folded) = fold_identity_key(page_raw, 32) else {
+        return false;
+    };
+    if folded.is_empty() {
+        return false;
+    }
+    PAGE_ALIASES
+        .iter()
+        .map(|(name, _)| *name)
+        .chain(LEGACY_PAGE_ALIASES.iter().map(|(name, _)| *name))
+        .chain(settings_registry::PAGES.iter().map(|p| p.module))
+        .chain(settings_core::CORE_PAGES.iter().map(|p| p.id))
+        .any(|known| fold_identity_key(known, 32).as_deref() == Some(folded.as_str()))
+}
+
 /// Parse a settings deep link in any spelling the shell,
 /// registry, or agent search emits:
 ///
@@ -175,64 +1017,130 @@ fn resolve_module_or_core_page(head: &str) -> Option<(Category, Option<String>)>
 ///   `settings://system.display`)
 /// - row ids containing `:` (`startup.entry:foo.desktop`)
 pub fn parse_settings_deeplink(raw: &str) -> Result<SettingsDeepLink, String> {
-    let text = raw.trim();
-    if text.is_empty() {
+    // Judge before scan/clone: a valid link is at most
+    // MAX_DEEPLINK_CHARS chars (4 bytes each at most), so a
+    // longer byte string refuses by length alone and a flood
+    // is never walked, trimmed, or lower-cased into a clone.
+    if raw.is_empty() {
         return Err("empty settings link".into());
     }
-    if text.chars().count() > MAX_DEEPLINK_CHARS {
+    if raw.len() > MAX_DEEPLINK_CHARS.saturating_mul(4)
+        || raw.chars().take(MAX_DEEPLINK_CHARS + 1).count() > MAX_DEEPLINK_CHARS
+    {
         return Err(format!(
             "settings link longer than {MAX_DEEPLINK_CHARS} chars"
         ));
     }
-    if text.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    // No trimming grant: padded, whitespace/control-bearing, or
+    // invisible-padded links refuse rather than resolve to the
+    // page they imitate. The whole Cf/default-ignorable class
+    // (incl. U+115F/U+1160/U+3164/U+FFA0, Braille blank, and
+    // the whole Tags block) is judged here, in either position,
+    // so invisible padding cannot shield a folded spelling.
+    if raw
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || is_invisible_char(c))
+    {
         return Err("settings link contains whitespace or control characters".into());
     }
+    let text = raw;
     // Scheme is case-insensitive (URI rule) and both spellings
     // in circulation resolve: `crabby-settings://` (search
     // catalog / CLI) and `settings://` (the registry's
     // `deep_link` form the shell status line and agent verbs
     // emit), plus the bare `settings:<slug>` item id. Without
     // this a link the shell itself printed was rejected by
-    // `--open-settings`.
-    let lower = text.to_ascii_lowercase();
+    // `--open-settings`. The match is exact ASCII (folded,
+    // fullwidth, circled, confusable, or combining-mark scheme
+    // spellings refuse below as unknown pages) and clone-free.
     let rest = ["crabby-settings://", "settings://", "settings:"]
         .iter()
-        .find(|scheme| lower.starts_with(**scheme))
+        .find(|scheme| {
+            text.get(..scheme.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(scheme))
+        })
         .map(|scheme| &text[scheme.len()..])
         .unwrap_or(text);
-    if rest.contains(['?', '#', '\\', '@']) {
+    // Query/fragment/userinfo/percent-encoding/assignment
+    // material is never part of a deep link; refusing it here
+    // also keeps credential-shaped values out of every error.
+    if rest.contains(['?', '#', '\\', '@', '%', '=', '&', ';']) {
         return Err("settings link must be crabby-settings://<page>[/<row>]".into());
     }
     let mut parts = rest.split('/');
-    // Page heads are identifiers, not display text: module slugs
-    // and core page ids are lower-case, so `SETTINGS://Display`,
-    // `Multitasking` and `System.Display` must land where their
-    // lower-case spellings do instead of resolving the category
-    // (via the alias table) but losing the module-header focus,
-    // or failing outright for module/core heads. Row ids keep
-    // their case: they can carry file names.
-    let page_owned = parts.next().unwrap_or("").to_ascii_lowercase();
-    let page = page_owned.as_str();
+    let page_raw = parts.next().unwrap_or("");
     let row = parts.next();
     if parts.next().is_some() {
         return Err("settings link has too many path segments".into());
     }
-    if page.is_empty() {
+    if page_raw.is_empty() {
         return Err("settings link names no page".into());
     }
+    // Page heads are identifiers, not display text, and only
+    // exact ASCII spellings grant: a folded/decorated head
+    // (fullwidth, circled, confusable, accented, combining-mark,
+    // or separator-respelled) refuses rather than resolving to
+    // the page it imitates, even when its folded identity is a
+    // known page. The refusal echoes only a bounded, redacted
+    // render, never the raw head.
+    if !has_visible_alphanumeric(page_raw)
+        || !page_raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    {
+        if folded_known_page(page_raw) {
+            return Err(format!(
+                "folded settings page spelling refused '{}'",
+                bounded_echo(page_raw)
+            ));
+        }
+        return Err(format!(
+            "unknown settings page '{}'",
+            bounded_echo(page_raw)
+        ));
+    }
+    // Module slugs and core page ids are lower-case, so
+    // `SETTINGS://Display`, `Multitasking` and `System.Display`
+    // must land where their lower-case spellings do instead of
+    // resolving the category (via the alias table) but losing
+    // the module-header focus, or failing outright for
+    // module/core heads. ASCII case is the one documented fold
+    // for heads. Row ids keep their case: they can carry file
+    // names. The clone is of an already-bounded ASCII head.
+    let page_owned = page_raw.to_ascii_lowercase();
+    let page = page_owned.as_str();
     // A bare extension row id (`ext.<module>.<row>`, the form
-    // search hits carry) resolves through its module.
-    if row.is_none() {
+    // search hits carry) resolves through its module. The
+    // prefix and module segment must be exact lower-case and
+    // the row remainder keeps its exact case: a case variant
+    // (`EXT.notifications.dnd`, `ext.notifications.DND`) is
+    // not that row and refuses, exactly as the row-segment
+    // form does, instead of being lower-cased into a grant.
+    if row.is_none() && page.starts_with("ext.") {
         if let Some(category) = settings_registry::category_for_ext_id(page) {
-            if !valid_row_id(page) {
+            let module_exact = page_raw.strip_prefix("ext.").is_some_and(|rest| {
+                rest.split('.').next().is_some_and(|module| {
+                    !module.is_empty()
+                        && module
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                })
+            });
+            if !module_exact
+                || !valid_row_id(page_raw)
+                || case_variant_known_row(page_raw, category)
+            {
                 return Err("invalid settings row id in link".into());
             }
             // `ext.<module>` alone means the module header.
-            let row_id = if page.matches('.').count() == 1 {
-                format!("{page}.__header")
+            let row_id = if page_raw.matches('.').count() == 1 {
+                format!("{page_raw}.__header")
             } else {
-                page.to_string()
+                page_raw.to_string()
             };
+            if !valid_row_id(&row_id) {
+                return Err("invalid settings row id in link".into());
+            }
             return Ok(SettingsDeepLink {
                 category,
                 slug: category_slug(category),
@@ -257,10 +1165,14 @@ pub fn parse_settings_deeplink(raw: &str) -> Result<SettingsDeepLink, String> {
             (category, default_row)
         }
         None => resolve_module_or_core_page(page).ok_or_else(|| {
-            format!(
-                "unknown settings page '{page:?}'",
-                page = crate::core::bounded_echo(&page)
-            )
+            if folded_known_page(page_raw) {
+                format!(
+                    "folded settings page spelling refused '{}'",
+                    bounded_echo(page_raw)
+                )
+            } else {
+                format!("unknown settings page '{}'", bounded_echo(page_raw))
+            }
         })?,
     };
     let row = match row {
@@ -754,5 +1666,504 @@ mod proof25_tests {
             parse_settings_deeplink("settings://sound/notifications.dnd").is_ok()
                 || parse_settings_deeplink("settings://notifications/notifications.dnd").is_ok()
         );
+    }
+}
+
+#[cfg(test)]
+mod hardened_tests {
+    use super::*;
+
+    #[test]
+    fn invisible_class_is_complete() {
+        // Whole Cf class, default-ignorables, alphanumeric
+        // fillers, Braille blank, and the whole Tags block.
+        for c in [
+            '\u{00ad}',
+            '\u{0600}',
+            '\u{0605}',
+            '\u{061c}',
+            '\u{06dd}',
+            '\u{070f}',
+            '\u{0890}',
+            '\u{0891}',
+            '\u{08e2}',
+            '\u{180e}',
+            '\u{200b}',
+            '\u{200f}',
+            '\u{202a}',
+            '\u{202e}',
+            '\u{2060}',
+            '\u{2064}',
+            '\u{2066}',
+            '\u{206f}',
+            '\u{feff}',
+            '\u{fff9}',
+            '\u{fffb}',
+            '\u{110bd}',
+            '\u{110cd}',
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{1bca0}',
+            '\u{1bca3}',
+            '\u{1d173}',
+            '\u{1d182}',
+            '\u{e0001}',
+            '\u{e0020}',
+            '\u{e007f}',
+            '\u{034f}',
+            '\u{115f}',
+            '\u{1160}',
+            '\u{17b4}',
+            '\u{17b5}',
+            '\u{180b}',
+            '\u{180d}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{2065}',
+            '\u{2800}',
+            '\u{3164}',
+            '\u{fe00}',
+            '\u{fe0f}',
+            '\u{ffa0}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{e0000}',
+            '\u{e0100}',
+            '\u{e01ef}',
+            '\u{e0fff}',
+        ] {
+            assert!(is_invisible_char(c), "U+{:04X} must be invisible", c as u32);
+        }
+        assert!(!is_invisible_char('a'));
+        assert!(!is_invisible_char('-'));
+        // Identity judgement: invisible-only and
+        // punctuation-only are not identities.
+        assert!(!has_visible_alphanumeric("\u{200b}\u{115f}\u{2800}"));
+        assert!(!has_visible_alphanumeric("---___..."));
+        assert!(has_visible_alphanumeric("---a"));
+    }
+
+    #[test]
+    fn padded_invisible_and_folded_heads_refuse_both_orders() {
+        // Padding in either position, around slug or scheme.
+        for bad in [
+            " display",
+            "display ",
+            "\tdisplay",
+            "display\n",
+            " settings://display",
+            "settings://display ",
+            "settings:// display",
+            "settings://display/ night-light",
+            "settings://display/night-light ",
+        ] {
+            assert!(parse_settings_deeplink(bad).is_err(), "{bad:?} granted");
+            assert_eq!(category_for_slug(bad), None, "{bad:?}");
+        }
+        // Invisible padding at head, tail, and middle, for a
+        // sample of every invisible subclass: it cannot shield
+        // or respell the page it decorates.
+        for c in [
+            '\u{200b}',
+            '\u{115f}',
+            '\u{1160}',
+            '\u{3164}',
+            '\u{ffa0}',
+            '\u{2800}',
+            '\u{e0041}',
+            '\u{fe0f}',
+            '\u{00ad}',
+            '\u{2060}',
+            '\u{180e}',
+        ] {
+            for bad in [
+                format!("{c}display"),
+                format!("display{c}"),
+                format!("disp{c}lay"),
+                format!("settings://{c}display"),
+                format!("settings{c}://display"),
+                format!("settings://display/night{c}-light"),
+            ] {
+                assert!(parse_settings_deeplink(&bad).is_err(), "{bad:?} granted");
+            }
+            assert_eq!(category_for_slug(&format!("{c}display")), None);
+            assert_eq!(category_for_slug(&format!("display{c}")), None);
+        }
+        // Folded spellings of known pages refuse rather than
+        // grant: fullwidth, circled, confusable, accented,
+        // combining-mark, separator-respelled, decorated.
+        for bad in [
+            "\u{ff44}\u{ff49}\u{ff53}\u{ff50}\u{ff4c}\u{ff41}\u{ff59}",
+            "\u{24b9}\u{24be}\u{24c8}\u{24c5}\u{24c1}\u{24b6}\u{24ce}",
+            "displ\u{0430}y",
+            "d\u{00ed}splay",
+            "di\u{0301}splay",
+            "default_apps",
+            "wi_fi",
+            "config-editor",
+            "d.i.s.p.l.a.y",
+            "display!",
+            "display.",
+            "-display",
+            "display-",
+            "settings://default_apps",
+            "\u{ff53}ettings://display",
+            "settings\u{ff1a}//display",
+        ] {
+            assert!(parse_settings_deeplink(bad).is_err(), "{bad:?} granted");
+        }
+        // Benign exact twins: documented ASCII case fold, exact
+        // aliases (incl. legacy exact spellings), module slug
+        // with its exact underscore, core page id.
+        assert_eq!(category_for_slug("Display"), Some(Category::Display));
+        assert_eq!(category_for_slug("DISPLAY"), Some(Category::Display));
+        assert_eq!(category_for_slug("wi-fi"), Some(Category::Network));
+        assert_eq!(category_for_slug("windowsupdate"), Some(Category::Update));
+        assert_eq!(
+            parse_settings_deeplink("config_editor").unwrap().category,
+            Category::Update
+        );
+        assert_eq!(
+            parse_settings_deeplink("system.display").unwrap().category,
+            Category::Display
+        );
+        assert_eq!(
+            parse_settings_deeplink("time_language").unwrap().category,
+            Category::TimeLanguage
+        );
+    }
+
+    #[test]
+    fn credential_shaped_rows_and_errors_never_echo() {
+        for bad in [
+            "settings://display/password:hunter2",
+            "settings://display/token:abc123",
+            "settings://display/api-key:abc123",
+            "settings://display/api_key:abc123",
+            "settings://users/accounts.password:hunter2",
+            "settings://display/Password:Hunter2",
+            "password:hunter2",
+            "settings://display/password=hunter2",
+            "settings://display/password%3Dhunter2",
+            "settings://display?password=hunter2",
+            "settings://user:hunter2@display",
+            "password=hunter2",
+            "settings://display/pin:hunter2",
+            "settings://display/pass:hunter2",
+            "settings://display/pwd:hunter2",
+            "settings://display/auth:hunter2",
+            "settings://display/session:hunter2",
+            "settings://display/session-id:hunter2",
+            "settings://display/sessionid:hunter2",
+            "settings://display/cookie:hunter2",
+            "settings://display/passwords:hunter2",
+            "settings://display/pass2:hunter2",
+            "settings://display/verification-code:hunter2",
+            "settings://display/seed-phrase:hunter2",
+            "settings://display/mnemonic:hunter2",
+            "settings://display/2fa:hunter2",
+            "settings://display/ssh-key:hunter2",
+            "settings://display/key-store:hunter2",
+            "settings://display/userpwd:hunter2",
+            "settings://display/basic:hunter2",
+        ] {
+            let err = parse_settings_deeplink(bad).unwrap_err();
+            assert!(!err.contains("hunter2"), "{bad:?} leaked: {err}");
+            assert!(!err.contains("abc123"), "{bad:?} leaked: {err}");
+        }
+        // The bare credential head is refused with the value
+        // redacted in the bounded echo, not dropped silently.
+        let err = parse_settings_deeplink("password:hunter2").unwrap_err();
+        assert!(err.contains("[redacted]"), "{err}");
+        // Benign twins stay exact.
+        for (link, row) in [
+            ("settings://users/password", "password"),
+            (
+                "settings://users/accounts.signin.password",
+                "accounts.signin.password",
+            ),
+            (
+                "settings://users/accounts.require_password_on_wake",
+                "accounts.require_password_on_wake",
+            ),
+            ("settings://display/tokenizer", "tokenizer"),
+            ("settings://display/secretary", "secretary"),
+            (
+                "settings://startup/startup.entry:foo.desktop",
+                "startup.entry:foo.desktop",
+            ),
+            ("settings://display/keyboard.layout", "keyboard.layout"),
+            ("settings://display/author.name", "author.name"),
+            ("settings://display/session.timeout", "session.timeout"),
+            ("settings://display/cookie.banner", "cookie.banner"),
+            ("settings://display/auth.settings", "auth.settings"),
+            ("settings://display/key.feature", "key.feature"),
+            ("settings://display/pass.through", "pass.through"),
+            ("settings://display/pin.drop", "pin.drop"),
+        ] {
+            let parsed = parse_settings_deeplink(link).unwrap();
+            assert_eq!(parsed.row.as_deref(), Some(row), "{link}");
+            assert_eq!(parse_settings_deeplink(&parsed.to_uri()).unwrap(), parsed);
+        }
+    }
+
+    #[test]
+    fn bounded_render_debug_display_and_flood_errors() {
+        // Benign bounded text is exact; credential values redact
+        // in every spelling, invisible-shielded in both orders.
+        assert_eq!(bounded_echo("guest helper"), "guest helper");
+        assert_eq!(bounded_echo("tokenizer"), "tokenizer");
+        assert_eq!(bounded_echo("password"), "password");
+        assert_eq!(bounded_echo("password=hunter2"), "password=[redacted]");
+        assert_eq!(bounded_echo("token abc123"), "token [redacted]");
+        for name in [
+            "pin",
+            "pass",
+            "pwd",
+            "auth",
+            "session",
+            "session-id",
+            "cookie",
+        ] {
+            for echo in [format!("{name}=hunter2"), format!("{name} hunter2")] {
+                let rendered = bounded_echo(&echo);
+                assert!(
+                    !rendered.contains("hunter2") && rendered.contains("[redacted]"),
+                    "{echo:?} echoed: {rendered}"
+                );
+            }
+        }
+        for benign in [
+            "keyboard.layout",
+            "author.name",
+            "secretary",
+            "session timeout",
+            "cookie banner",
+            "auth settings",
+            "key feature",
+            "pass through",
+            "pin drop",
+            "require-password true",
+        ] {
+            assert_eq!(bounded_echo(benign), benign);
+        }
+        assert_eq!(
+            bounded_render("https://alice:hunter2@example.invalid", 64),
+            "https://alice:[redacted]@example.invalid"
+        );
+        for echo in [
+            "authorization: Bearer hunter2secret",
+            "authorization: Basic hunter2secret",
+            "cookie: session hunter2secret",
+            "session cookie hunter2secret",
+            "password correct horse hunter2secret",
+            "basic hunter2secret",
+            "basic settings",
+        ] {
+            let rendered = bounded_echo(echo);
+            if echo == "basic settings" {
+                assert_eq!(rendered, echo);
+            } else {
+                assert!(
+                    !rendered.contains("hunter2secret") && rendered.contains("[redacted]"),
+                    "{echo:?} echoed: {rendered}"
+                );
+            }
+        }
+        for echo in [
+            "pass%77ord=hunter2secret",
+            "pass%2577ord=hunter2secret",
+            "pass&#119;ord=hunter2secret",
+            "password%20hunter2secret",
+            "password&#61;hunter2secret",
+            "pin%3Dhunter2secret",
+            "session%2Did=hunter2secret",
+        ] {
+            let rendered = bounded_echo(echo);
+            assert!(
+                !rendered.contains("hunter2secret") && rendered.contains("[redacted]"),
+                "{echo:?} echoed: {rendered}"
+            );
+        }
+        assert_eq!(bounded_echo("passage=west"), "passage=west");
+        assert_eq!(bounded_echo("cookie recipe"), "cookie recipe");
+        assert_eq!(bounded_echo("session count=3"), "session count=3");
+        // Malformed multibyte entity shield in rows and echo:
+        // char-boundary judgement, never a panic; the row
+        // refuses without echoing the value and the benign
+        // shield twin echoes exact.
+        for bad in [
+            "settings://display/pass&#\u{20ac}\u{20ac}\u{20ac}\u{20ac}:hunter2secret",
+            "pass&#\u{20ac}\u{20ac}\u{20ac}\u{20ac}:hunter2secret",
+            "settings://display/pa&#\u{20ac}\u{20ac}\u{20ac}\u{20ac}ss:hunter2secret",
+        ] {
+            let err = parse_settings_deeplink(bad).unwrap_err();
+            assert!(!err.contains("hunter2secret"), "{bad:?} leaked: {err}");
+        }
+        for echo in [
+            "pass&#\u{20ac}\u{20ac}\u{20ac}\u{20ac}=hunter2secret",
+            "pa&#\u{20ac}\u{20ac}\u{20ac}\u{20ac}ss hunter2secret",
+        ] {
+            let rendered = bounded_echo(echo);
+            assert!(
+                !rendered.contains("hunter2secret") && rendered.contains("[redacted]"),
+                "{echo:?} echoed: {rendered}"
+            );
+        }
+        assert_eq!(
+            bounded_echo("passage&#\u{20ac}\u{20ac}\u{20ac}\u{20ac}=west"),
+            "passage&#\u{20ac}\u{20ac}\u{20ac}\u{20ac}=west"
+        );
+        for shielded in [
+            "pass\u{200b}word=hunter2",
+            "password\u{200b}=hunter2",
+            "\u{200b}password=hunter2",
+            "password=hunter2\u{200b}",
+            "\u{ff50}\u{ff41}\u{ff53}\u{ff53}\u{ff57}\u{ff4f}\u{ff52}\u{ff44}\u{ff1d}hunter2",
+        ] {
+            let rendered = bounded_echo(shielded);
+            assert!(!rendered.contains("hunter2"), "{shielded:?}: {rendered}");
+        }
+        // Flood renders head + true length + tail hash, bounded.
+        let flood = "a".repeat(100_000);
+        let rendered = bounded_echo(&flood);
+        assert!(rendered.len() < 80, "{rendered}");
+        assert!(rendered.contains("100000 bytes"), "{rendered}");
+        // Flood link refuses by length; the error is bounded
+        // and echoes none of the flood. An in-cap unknown page
+        // echoes only its bounded render.
+        let err = parse_settings_deeplink(&flood).unwrap_err();
+        assert!(err.len() < 80 && !err.contains("aaaa"), "{err}");
+        let err = parse_settings_deeplink(&"b".repeat(200)).unwrap_err();
+        assert!(err.len() < 110, "{err}");
+        assert!(err.contains("200 bytes"), "{err}");
+        // Forged flood/credential state: Debug bounded and
+        // redacted, Display/to_uri drop to the category URI.
+        let forged = SettingsDeepLink {
+            category: Category::Display,
+            slug: Box::leak(format!("password=hunter2{}", "x".repeat(10_000)).into_boxed_str()),
+            row: Some(format!("password:hunter2{}", "y".repeat(10_000))),
+        };
+        let debug = format!("{forged:?}");
+        assert!(debug.len() < 260, "{debug}");
+        assert!(!debug.contains("hunter2"), "{debug}");
+        assert_eq!(forged.to_uri(), "crabby-settings://display");
+        assert_eq!(forged.to_string(), "crabby-settings://display");
+        // Benign Debug keeps the derived shape exactly.
+        let benign = parse_settings_deeplink("settings://display/display.brightness").unwrap();
+        assert_eq!(
+            format!("{benign:?}"),
+            "SettingsDeepLink { category: Display, slug: \"display\", \
+             row: Some(\"display.brightness\") }"
+        );
+        assert_eq!(
+            benign.to_string(),
+            "crabby-settings://display/display.brightness"
+        );
+    }
+
+    #[test]
+    fn serializer_reparses_exactly_or_drops_the_row() {
+        // Benign links round-trip byte-exactly, both spellings.
+        for raw in [
+            "crabby-settings://display",
+            "crabby-settings://display/night-light",
+            "settings://sound/ext.notifications.__header",
+            "settings://startup/startup.entry:foo.desktop",
+            "settings://users/accounts.signin.password",
+        ] {
+            let link = parse_settings_deeplink(raw).unwrap();
+            let uri = link.to_uri();
+            assert_eq!(parse_settings_deeplink(&uri).unwrap(), link, "{raw}");
+        }
+        // Forged rows that would re-parse elsewhere, to a
+        // different row, or not at all are dropped, never
+        // minted: cross-category in both orders, case variant,
+        // normalization-shifting, credential-shaped, injected.
+        for row in [
+            "ext.notifications.dnd",
+            "notifications.dnd",
+            "EXT.display.brightness",
+            "ext.display",
+            "password:hunter2",
+            "x\nsettings://privacy",
+            "a/b",
+            "---",
+            "",
+        ] {
+            let forged = SettingsDeepLink {
+                category: Category::Display,
+                slug: "privacy",
+                row: Some(row.to_string()),
+            };
+            assert_eq!(
+                forged.to_uri(),
+                "crabby-settings://display",
+                "row {row:?} minted"
+            );
+        }
+        let forged = SettingsDeepLink {
+            category: Category::Sound,
+            slug: "display",
+            row: Some("ext.display.brightness".into()),
+        };
+        assert_eq!(forged.to_uri(), "crabby-settings://sound");
+    }
+
+    #[test]
+    fn bare_ext_case_variants_and_duplicate_segments_refuse() {
+        // Exact bare ext forms grant; case variants in any
+        // segment refuse instead of lower-casing into a grant.
+        let ok = parse_settings_deeplink("ext.notifications.dnd").unwrap();
+        assert_eq!(ok.category, Category::Sound);
+        assert_eq!(ok.row.as_deref(), Some("ext.notifications.dnd"));
+        let ok = parse_settings_deeplink("ext.notifications").unwrap();
+        assert_eq!(ok.row.as_deref(), Some("ext.notifications.__header"));
+        for bad in [
+            "EXT.notifications.dnd",
+            "ext.Notifications.dnd",
+            "ext.notifications.DND",
+            "Ext.notifications.__header",
+        ] {
+            assert!(parse_settings_deeplink(bad).is_err(), "{bad} granted");
+        }
+        // Row case is preserved for benign file-name rows.
+        let ok = parse_settings_deeplink("settings://startup/startup.entry:Foo.desktop").unwrap();
+        assert_eq!(ok.row.as_deref(), Some("startup.entry:Foo.desktop"));
+        // Duplicate/conflicting structure in both orders.
+        for bad in [
+            "settings://display/night-light/extra",
+            "settings://settings://display",
+            "crabby-settings://settings:display",
+            "settings:settings:display",
+            "settings://display//night-light",
+            "settings:///display",
+            "settings://display/",
+        ] {
+            assert!(parse_settings_deeplink(bad).is_err(), "{bad} granted");
+        }
+        // Punctuation-only identities refuse in page and row.
+        for bad in [
+            "---",
+            "settings://---",
+            "settings://display/---",
+            "settings://display/___",
+            "settings://display/...",
+        ] {
+            assert!(parse_settings_deeplink(bad).is_err(), "{bad} granted");
+        }
+    }
+
+    #[test]
+    fn numeric_extremes_and_backlog_are_pinned() {
+        assert_eq!(bounded_render("abc", usize::MAX), "abc");
+        let rendered = bounded_render("abcdef", 0);
+        assert!(rendered.contains("6 bytes"), "{rendered}");
+        assert_eq!(MAX_DEEPLINK_CHARS, 256);
+        assert_eq!(MAX_ROW_ID_CHARS, 96);
+        assert!(parse_settings_deeplink(&"a".repeat(MAX_DEEPLINK_CHARS + 1)).is_err());
+        assert!(TESTING_BACKLOG_OWED.contains("real-hardware deep-link smoke"));
+        assert!(TESTING_BACKLOG_OWED.contains("Windows/macOS/Linux"));
+        assert!(TESTING_BACKLOG_OWED.contains("chief/hardware"));
     }
 }

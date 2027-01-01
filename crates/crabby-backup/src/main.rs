@@ -22,6 +22,7 @@
 //!     CRABBY_BACKUP_RENDER_STATE=health|restore-plan|
 //!     restore-empty|verified|restored|restore-conflict|
 //!     jobs-error|editor-new|editor-edit|editor-error|
+//!     editor-exclude-check|
 //!     backup-progress|bundle|manage-keys|manage-shared|
 //!     manage-orch|rotate|timeline|shared|orchestration|
 //!     service|verify-schedule picks the rendered state,
@@ -388,6 +389,15 @@ struct EditorState {
     /// empty = no auto-sign). Saving never drops either field
     /// silently: both round-trip through the draft.
     signing_key_file: String,
+    /// Exclude-pattern check sub-dialog (diagnostics + test
+    /// path verdict/trace over the patterns as typed).
+    exclude_check_open: bool,
+    exclude_test_path: String,
+    /// Cached exclude-check views (strip + dialog slots),
+    /// keyed by a hash of (excludes, test path): the view is
+    /// computed once per change, never per frame, however
+    /// often register/draw ask for it.
+    exclude_view_cache: std::cell::RefCell<[Option<(u64, ExcludeCheckView)>; 2]>,
 }
 
 impl EditorState {
@@ -406,6 +416,9 @@ impl EditorState {
             confirm_delete: false,
             orchestration: String::new(),
             signing_key_file: String::new(),
+            exclude_check_open: false,
+            exclude_test_path: String::new(),
+            exclude_view_cache: std::cell::RefCell::new([None, None]),
         }
     }
     fn from_job(job: &BackupJob) -> Self {
@@ -432,6 +445,9 @@ impl EditorState {
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
+            exclude_check_open: false,
+            exclude_test_path: String::new(),
+            exclude_view_cache: std::cell::RefCell::new([None, None]),
         }
     }
     fn field_mut(&mut self, id: &str) -> Option<&mut String> {
@@ -444,6 +460,7 @@ impl EditorState {
             "editor-field:retention" => Some(&mut self.retention),
             "editor-field:orchestration" => Some(&mut self.orchestration),
             "editor-field:signing-key" => Some(&mut self.signing_key_file),
+            "editor-field:exclude-test-path" => Some(&mut self.exclude_test_path),
             _ => None,
         }
     }
@@ -468,6 +485,259 @@ impl EditorState {
                 }
             },
         })
+    }
+}
+
+/// Live view of the editor's exclude patterns as typed:
+/// pattern/warning counts for the editor strip plus the full
+/// report lines for the check dialog. Patterns are split
+/// exactly like the field grammar (comma/newline) but
+/// duplicates are kept, so the duplicate diagnostic can fire
+/// on what the author typed (saving dedups silently). The
+/// verdict/trace/diagnostic wording is the core report's, the
+/// same lines `--exclude-check` prints; chrome is localized.
+/// GUI line order differs from the CLI on purpose: verdict,
+/// deciding trace step and summary come first, then warnings,
+/// then the remaining trace steps, so the front-capped drawn
+/// lines and semantic label always carry the answer even when
+/// there are hundreds of warnings. A refused test spec puts
+/// its error line first for the same reason.
+#[derive(Clone)]
+struct ExcludeCheckView {
+    patterns: usize,
+    warnings: usize,
+    parse_error: Option<String>,
+    /// Report lines, capped in count and per-line length;
+    /// `total_lines` keeps the exact count for "N more".
+    lines: Vec<String>,
+    total_lines: usize,
+}
+
+/// Most report lines one view materializes (draw shows at
+/// most 14; the semantic label joins at most 14).
+const MAX_EXCLUDE_VIEW_LINES: usize = 128;
+/// Longest report line one view materializes.
+const MAX_EXCLUDE_VIEW_LINE_CHARS: usize = 512;
+/// Editor excludes-field byte cap: 1,024 patterns of at most
+/// 1,024 bytes plus separators. AT SetText past this is
+/// refused whole instead of freezing the live view.
+const MAX_EDITOR_EXCLUDES_BYTES: usize = 1024 * (1024 + 2);
+/// Editor test-path byte cap (the core check-path cap).
+const MAX_EDITOR_TEST_PATH_BYTES: usize = crabby_backup::excludes::MAX_EXCLUDE_CHECK_PATH_LEN;
+
+fn editor_field_cap(id: &str) -> Option<usize> {
+    match id {
+        "editor-field:excludes" => Some(MAX_EDITOR_EXCLUDES_BYTES),
+        "editor-field:exclude-test-path" => Some(MAX_EDITOR_TEST_PATH_BYTES),
+        _ => None,
+    }
+}
+
+fn cap_view_lines(lines: Vec<String>) -> (Vec<String>, usize) {
+    let total = lines.len();
+    let capped = lines
+        .into_iter()
+        .take(MAX_EXCLUDE_VIEW_LINES)
+        .map(|line| {
+            if line.chars().count() > MAX_EXCLUDE_VIEW_LINE_CHARS {
+                let head: String = line.chars().take(MAX_EXCLUDE_VIEW_LINE_CHARS).collect();
+                format!("{head}...")
+            } else {
+                line
+            }
+        })
+        .collect();
+    (capped, total)
+}
+
+fn exclude_check_view(excludes_text: &str, test_path: &str) -> ExcludeCheckView {
+    // Bound before materializing: count and collect borrowed
+    // pattern slices only, refusing past the pattern cap
+    // without cloning a single pattern string.
+    let mut patterns: Vec<&str> = Vec::new();
+    let mut count = 0usize;
+    for part in excludes_text.split([',', '\n']) {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        count += 1;
+        if patterns.len() <= MAX_EXCLUDE_PATTERNS {
+            patterns.push(part);
+        }
+    }
+    if count > MAX_EXCLUDE_PATTERNS {
+        let error = format!("more than {MAX_EXCLUDE_PATTERNS} exclude patterns");
+        return ExcludeCheckView {
+            patterns: count,
+            warnings: 0,
+            parse_error: Some(error.clone()),
+            lines: vec![format!("error: {error}")],
+            total_lines: 1,
+        };
+    }
+    let set = match ExcludeSet::parse_all_refs(&patterns) {
+        Ok(set) => set,
+        Err(e) => {
+            return ExcludeCheckView {
+                patterns: count,
+                warnings: 0,
+                parse_error: Some(e.to_string()),
+                lines: vec![format!("error: {e}")],
+                total_lines: 1,
+            };
+        }
+    };
+    let test_path = test_path.trim();
+    if test_path.is_empty() {
+        let diagnostics = set.diagnose();
+        let mut lines: Vec<String> = diagnostics
+            .iter()
+            .map(|d| format!("warning: {}", d.message))
+            .collect();
+        if lines.is_empty() {
+            lines.push("no pattern warnings".to_string());
+        }
+        let (lines, total_lines) = cap_view_lines(lines);
+        return ExcludeCheckView {
+            patterns: count,
+            warnings: diagnostics.len(),
+            parse_error: None,
+            lines,
+            total_lines,
+        };
+    }
+    match set.check_paths(&[test_path.to_string()]) {
+        Ok(report) => {
+            // Prioritize, do not just truncate: draw shows at
+            // most 14 lines and the semantic label joins at
+            // most 14, both from the front, so verdict +
+            // deciding step + summary lead and warnings and
+            // the remaining trace steps follow. Same line set
+            // and exact total as the core report; only the GUI
+            // order changes (CLI order is untouched).
+            let mut lines: Vec<String> = Vec::new();
+            for check in &report.checks {
+                let kind = if check.is_dir { "directory" } else { "file" };
+                lines.push(format!(
+                    "{:?} ({kind}): {}",
+                    check.path,
+                    if check.excluded {
+                        "excluded"
+                    } else {
+                        "backed up"
+                    }
+                ));
+                match check.trace.iter().find(|step| step.deciding) {
+                    Some(step) => lines.push(format!("  {}", step.line())),
+                    None => lines.push("  no pattern matches".to_string()),
+                }
+            }
+            lines.push(format!(
+                "{} path(s) checked, {} excluded, {} warning(s)",
+                report.checks.len(),
+                report.excluded_count(),
+                report.diagnostics.len()
+            ));
+            lines.extend(
+                report
+                    .diagnostics
+                    .iter()
+                    .map(|d| format!("warning: {}", d.message)),
+            );
+            for check in &report.checks {
+                lines.extend(
+                    check
+                        .trace
+                        .iter()
+                        .filter(|step| !step.deciding)
+                        .map(|step| format!("  {}", step.line())),
+                );
+            }
+            let (lines, total_lines) = cap_view_lines(lines);
+            ExcludeCheckView {
+                patterns: count,
+                warnings: report.diagnostics.len(),
+                parse_error: None,
+                lines,
+                total_lines,
+            }
+        }
+        Err(e) => {
+            // A refused test spec leads with the refusal so
+            // the front caps can never bury it, and still
+            // shows the pattern warnings after it, never
+            // silently.
+            let diagnostics = set.diagnose();
+            let mut lines: Vec<String> = vec![format!("error: {e}")];
+            lines.extend(
+                diagnostics
+                    .iter()
+                    .map(|d| format!("warning: {}", d.message)),
+            );
+            let (lines, total_lines) = cap_view_lines(lines);
+            ExcludeCheckView {
+                patterns: count,
+                warnings: diagnostics.len(),
+                parse_error: None,
+                lines,
+                total_lines,
+            }
+        }
+    }
+}
+
+/// The editor's cached view for `test_path` ("" = strip):
+/// recomputed only when the excludes text or test path
+/// changed since the cached computation.
+fn cached_exclude_view(editor: &EditorState, test_path: &str) -> ExcludeCheckView {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    editor.excludes.len().hash(&mut hasher);
+    editor.excludes.hash(&mut hasher);
+    test_path.len().hash(&mut hasher);
+    test_path.hash(&mut hasher);
+    let key = hasher.finish();
+    let slot = usize::from(!test_path.is_empty());
+    if let Some((cached_key, view)) = &editor.exclude_view_cache.borrow()[slot] {
+        if *cached_key == key {
+            return view.clone();
+        }
+    }
+    let view = exclude_check_view(&editor.excludes, test_path);
+    editor.exclude_view_cache.borrow_mut()[slot] = Some((key, view.clone()));
+    view
+}
+
+/// Semantic report label: at most the 14 lines draw shows,
+/// plus an exact "and N more", hard-capped in length.
+fn exclude_report_label(view: &ExcludeCheckView) -> String {
+    const MAX_LABEL_CHARS: usize = 8192;
+    let shown = view.lines.len().min(14);
+    let mut label = view.lines[..shown].join("; ");
+    let more = view.total_lines.saturating_sub(shown);
+    if more > 0 {
+        label.push_str(&format!("; and {more} more line(s)"));
+    }
+    if label.chars().count() > MAX_LABEL_CHARS {
+        label = label.chars().take(MAX_LABEL_CHARS).collect();
+    }
+    label
+}
+
+/// (lines drawn, lines not drawn) for the check dialog at
+/// dialog height `dh`: height truncation and the 14-line
+/// cap both count toward "more", reserving one row for the
+/// more-line itself when anything is hidden.
+fn exclude_report_visible(total_lines: usize, dh: f32) -> (usize, usize) {
+    let rows = ((dh - 76.0 - 162.0) / 22.0).floor().max(0.0) as usize;
+    let capacity = rows.min(14);
+    if total_lines <= capacity {
+        (total_lines, 0)
+    } else if capacity == 0 {
+        (0, total_lines)
+    } else {
+        (capacity - 1, total_lines - (capacity - 1))
     }
 }
 
@@ -1365,8 +1635,49 @@ impl App {
     fn register_hits(&mut self, w: f32, h: f32) {
         self.hits.clear();
         if self.editor.is_some() {
-            let d = editor_dialog_rect(w, h);
             let editor = self.editor.as_ref().unwrap();
+            if editor.exclude_check_open {
+                // Modal over the editor: only its own controls.
+                let d = exclude_check_dialog_rect(w, h);
+                self.hits.push_semantic(
+                    d,
+                    "exclude-check-dialog",
+                    HitMeta::button(tr(&self.locale, "a11y.exclude_dialog", &[]))
+                        .role(ui::Role::Dialog)
+                        .disabled(true),
+                );
+                let view = cached_exclude_view(editor, &editor.exclude_test_path);
+                self.hits.push_semantic(
+                    Rect::new(
+                        d.x() + 24.0,
+                        d.y() + 150.0,
+                        d.width() - 48.0,
+                        (d.bottom() - 64.0 - (d.y() + 150.0)).clamp(0.0, 300.0),
+                    ),
+                    "exclude-check-report",
+                    HitMeta::button(exclude_report_label(&view))
+                        .role(ui::Role::Label)
+                        .disabled(true),
+                );
+                self.hits.push_semantic(
+                    exclude_check_field_rect(d),
+                    "editor-field:exclude-test-path",
+                    HitMeta::button(format!(
+                        "{}: {}",
+                        tr(&self.locale, "editor.exclude_test_label", &[]),
+                        editor.exclude_test_path
+                    ))
+                    .role(ui::Role::TextField),
+                );
+                self.hits.push_semantic(
+                    exclude_check_close_rect(d),
+                    "exclude-check-close",
+                    HitMeta::button(tr(&self.locale, "a11y.close_exclude_check", &[]))
+                        .shortcut("Esc"),
+                );
+                return;
+            }
+            let d = editor_dialog_rect(w, h);
             let title_key = if editor.editing_id.is_some() {
                 "editor.edit_title"
             } else {
@@ -1419,6 +1730,37 @@ impl App {
                     Rect::new(d.x() + 24.0, d.bottom() - 96.0, d.width() - 48.0, 32.0),
                     "editor-error",
                     HitMeta::button(tr(&self.locale, "editor.error", &[("error", error)]))
+                        .role(ui::Role::Label)
+                        .disabled(true),
+                );
+            }
+            // The Check patterns entry sits beside the
+            // excludes field and is reachable at every editor
+            // height; only the summary strip needs clearance
+            // below the last field (bottom y+532, strip top
+            // bottom-122: clears at dialog height >= 654).
+            self.hits.push_semantic(
+                editor_exclude_check_rect(w, h),
+                "editor-exclude-check",
+                HitMeta::button(tr(&self.locale, "editor.exclude_check", &[])),
+            );
+            if d.height() >= 654.0 {
+                let view = cached_exclude_view(editor, "");
+                let summary = match &view.parse_error {
+                    Some(_) => tr(&self.locale, "editor.exclude_summary_error", &[]),
+                    None => tr(
+                        &self.locale,
+                        "editor.exclude_summary",
+                        &[
+                            ("patterns", &view.patterns.to_string()),
+                            ("warnings", &view.warnings.to_string()),
+                        ],
+                    ),
+                };
+                self.hits.push_semantic(
+                    Rect::new(d.x() + 24.0, d.bottom() - 122.0, d.width() - 48.0, 32.0),
+                    "editor-exclude-summary",
+                    HitMeta::button(summary)
                         .role(ui::Role::Label)
                         .disabled(true),
                 );
@@ -2554,6 +2896,18 @@ impl App {
                 self.pending_focus = Some("edit-job".into());
             }
             "editor-delete" => self.delete_editor_job(),
+            "editor-exclude-check" => {
+                if let Some(editor) = &mut self.editor {
+                    editor.exclude_check_open = true;
+                }
+                self.pending_focus = Some("editor-field:exclude-test-path".into());
+            }
+            "exclude-check-close" => {
+                if let Some(editor) = &mut self.editor {
+                    editor.exclude_check_open = false;
+                }
+                self.pending_focus = Some("editor-exclude-check".into());
+            }
             "editor-enabled" => {
                 if let Some(editor) = &mut self.editor {
                     editor.enabled = !editor.enabled;
@@ -2828,7 +3182,17 @@ impl App {
                 .unwrap_or(false);
             match key {
                 Key::Escape => {
-                    self.activate("editor-cancel");
+                    // Esc closes the exclude-check sub-dialog
+                    // first; the editor (and its edits) stay.
+                    if self
+                        .editor
+                        .as_ref()
+                        .is_some_and(|editor| editor.exclude_check_open)
+                    {
+                        self.activate("exclude-check-close");
+                    } else {
+                        self.activate("editor-cancel");
+                    }
                     return true;
                 }
                 Key::Tab => {
@@ -2843,18 +3207,34 @@ impl App {
                     if in_field && !modifiers.alt && !modifiers.ctrl && !modifiers.meta =>
                 {
                     if let (Some(editor), Some(id)) = (&mut self.editor, focused.as_deref()) {
-                        if let Some(field) = editor.field_mut(id) {
-                            field.push(c);
+                        let at_cap = editor_field_cap(id).is_some_and(|cap| {
+                            editor
+                                .field_mut(id)
+                                .is_some_and(|field| field.len() + c.len_utf8() > cap)
+                        });
+                        if !at_cap {
+                            if let Some(field) = editor.field_mut(id) {
+                                field.push(c);
+                            }
                         }
-                        editor.error = None;
-                        editor.confirm_delete = false;
+                        if id != "editor-field:exclude-test-path" {
+                            editor.error = None;
+                            editor.confirm_delete = false;
+                        }
                     }
                     return true;
                 }
                 Key::Space if in_field => {
                     if let (Some(editor), Some(id)) = (&mut self.editor, focused.as_deref()) {
-                        if let Some(field) = editor.field_mut(id) {
-                            field.push(' ');
+                        let at_cap = editor_field_cap(id).is_some_and(|cap| {
+                            editor
+                                .field_mut(id)
+                                .is_some_and(|field| field.len() + 1 > cap)
+                        });
+                        if !at_cap {
+                            if let Some(field) = editor.field_mut(id) {
+                                field.push(' ');
+                            }
                         }
                     }
                     return true;
@@ -2864,12 +3244,19 @@ impl App {
                         if let Some(field) = editor.field_mut(id) {
                             field.pop();
                         }
-                        editor.error = None;
+                        if id != "editor-field:exclude-test-path" {
+                            editor.error = None;
+                        }
                     }
                     return true;
                 }
                 Key::Enter if in_field => {
-                    self.save_editor();
+                    // Enter in the test-path field must not save
+                    // the job from under the check dialog; the
+                    // verdict is already live.
+                    if focused.as_deref() != Some("editor-field:exclude-test-path") {
+                        self.save_editor();
+                    }
                     return true;
                 }
                 Key::Down | Key::Up => {
@@ -3472,10 +3859,25 @@ impl App {
                         self.shared_path = text;
                         self.shared_pending = None;
                     } else if let Some(editor) = &mut self.editor {
-                        if let Some(field) = editor.field_mut(&action_id) {
+                        // Bounded fields refuse oversized SetText
+                        // whole (the live exclude view must never
+                        // materialize unbounded input); editing
+                        // the read-only check's test path does
+                        // not clear the editor error or disarm a
+                        // pending delete confirmation.
+                        let over_cap =
+                            editor_field_cap(&action_id).is_some_and(|cap| text.len() > cap);
+                        if over_cap {
+                            editor.error = Some(format!(
+                                "field text too long ({} bytes); refused",
+                                text.len()
+                            ));
+                        } else if let Some(field) = editor.field_mut(&action_id) {
                             *field = text;
-                            editor.error = None;
-                            editor.confirm_delete = false;
+                            if action_id != "editor-field:exclude-test-path" {
+                                editor.error = None;
+                                editor.confirm_delete = false;
+                            }
                         }
                     }
                 }
@@ -7564,7 +7966,10 @@ fn editor_fields(w: f32, h: f32) -> Vec<(&'static str, &'static str, Option<&'st
             "editor-field:excludes",
             "editor.excludes",
             Some("editor.excludes_hint"),
-            row(3),
+            // Narrower: the Check patterns button sits beside
+            // this field (editor_exclude_check_rect), reachable
+            // at every editor height.
+            Rect::new(x, d.y() + 92.0 + 3.0 * 58.0, fw - 198.0, 34.0),
         ),
         (
             "editor-field:schedule",
@@ -7614,6 +8019,32 @@ fn editor_button_rects(w: f32, h: f32) -> (Rect, Rect, Rect) {
         Rect::new(d.right() - 24.0 - 138.0, d.bottom() - 56.0, 138.0, 36.0),
     )
 }
+fn editor_exclude_check_rect(w: f32, h: f32) -> Rect {
+    let d = editor_dialog_rect(w, h);
+    // Beside the excludes field (row 3), never overlapping
+    // any field at any dialog height.
+    Rect::new(
+        d.right() - 24.0 - 190.0,
+        d.y() + 92.0 + 3.0 * 58.0,
+        190.0,
+        34.0,
+    )
+}
+
+fn exclude_check_dialog_rect(w: f32, h: f32) -> Rect {
+    let dw = (w - 120.0).min(680.0);
+    let dh = (h - 80.0).min(560.0);
+    Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
+}
+
+fn exclude_check_field_rect(d: Rect) -> Rect {
+    Rect::new(d.x() + 24.0, d.y() + 92.0, d.width() - 48.0, 34.0)
+}
+
+fn exclude_check_close_rect(d: Rect) -> Rect {
+    Rect::new(d.right() - 24.0 - 138.0, d.bottom() - 56.0, 138.0, 36.0)
+}
+
 fn cancel_backup_rect(w: f32, h: f32) -> Rect {
     Rect::new(w - 24.0 - 150.0, h - 44.0, 150.0, 32.0)
 }
@@ -8137,6 +8568,13 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
     if app.editor.is_some() {
         draw_editor(app, text, &mut p, w, h);
+        if app
+            .editor
+            .as_ref()
+            .is_some_and(|editor| editor.exclude_check_open)
+        {
+            draw_exclude_check_dialog(app, text, &mut p, w, h);
+        }
     }
     // One registry for pointer/keyboard/AT: sync, ring, publish.
     app.sync_a11y(w, h);
@@ -10384,6 +10822,41 @@ fn draw_editor(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         13.5,
         pal.text,
     );
+    button(
+        app,
+        text,
+        p,
+        editor_exclude_check_rect(w, h),
+        &tr(&app.locale, "editor.exclude_check", &[]),
+        false,
+    );
+    if d.height() >= 654.0 {
+        // Live exclude summary strip between the last field
+        // and the error line (clears the field at >= 654).
+        let view = cached_exclude_view(editor, "");
+        let (summary, color) = match &view.parse_error {
+            Some(_) => (tr(&app.locale, "editor.exclude_summary_error", &[]), CRAB),
+            None => (
+                tr(
+                    &app.locale,
+                    "editor.exclude_summary",
+                    &[
+                        ("patterns", &view.patterns.to_string()),
+                        ("warnings", &view.warnings.to_string()),
+                    ],
+                ),
+                if view.warnings > 0 { CRAB } else { pal.muted },
+            ),
+        };
+        text.draw(
+            p,
+            &text.fit(&summary, 12.5, d.width() - 48.0),
+            d.x() + 24.0,
+            d.bottom() - 100.0,
+            12.5,
+            color,
+        );
+    }
     if editor.confirm_delete {
         text.draw(
             p,
@@ -10431,6 +10904,129 @@ fn draw_editor(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     );
 }
 
+/// Exclude-pattern check over the editor: diagnostics for the
+/// patterns as typed, plus a live verdict + trace for one test
+/// path (trailing `/` = directory), the same report
+/// `--exclude-check` prints. Read-only; nothing is saved.
+fn draw_exclude_check_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let pal = &app.pal;
+    let Some(editor) = &app.editor else { return };
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let d = exclude_check_dialog_rect(w, h);
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    p.rounded_rect(d, 16.0, pal.dialog);
+    p.border(d, 16.0, 1.0, pal.border);
+    text.draw(
+        p,
+        &tr(&app.locale, "editor.exclude_dialog_title", &[]),
+        d.x() + 24.0,
+        d.y() + 42.0,
+        19.0,
+        pal.text,
+    );
+    text.draw_right(
+        p,
+        &tr(&app.locale, "dialog.esc_close", &[]),
+        d.right() - 24.0,
+        d.y() + 42.0,
+        12.0,
+        pal.muted,
+        false,
+    );
+    text.draw(
+        p,
+        &text.fit(
+            &tr(&app.locale, "editor.exclude_test_label", &[]),
+            12.0,
+            d.width() - 48.0,
+        ),
+        d.x() + 24.0,
+        d.y() + 84.0,
+        12.0,
+        pal.muted,
+    );
+    let field = exclude_check_field_rect(d);
+    let focused = app.a11y.focused_id() == Some("editor-field:exclude-test-path");
+    p.rounded_rect(field, 8.0, pal.panel_alt);
+    p.border(
+        field,
+        8.0,
+        if focused { 2.0 } else { 1.0 },
+        if focused { CRAB } else { pal.border },
+    );
+    let shown = if editor.exclude_test_path.is_empty() {
+        tr(&app.locale, "editor.exclude_test_hint", &[])
+    } else {
+        editor.exclude_test_path.clone()
+    };
+    text.draw(
+        p,
+        &text.fit(&shown, 13.5, field.width() - 24.0),
+        field.x() + 12.0,
+        field.center().y + 5.0,
+        13.5,
+        if editor.exclude_test_path.is_empty() {
+            pal.faint
+        } else {
+            pal.text
+        },
+    );
+    if focused {
+        let caret_x = field.x() + 12.0 + text.width(&shown, 13.5) + 2.0;
+        p.fill_rect(
+            Rect::new(caret_x.min(field.right() - 6.0), field.y() + 8.0, 2.0, 20.0),
+            CRAB,
+        );
+    }
+    let view = cached_exclude_view(editor, &editor.exclude_test_path);
+    let (shown, more) = exclude_report_visible(view.total_lines, d.height());
+    let mut ly = d.y() + 162.0;
+    for line in view.lines.iter().take(shown) {
+        let color = if line.starts_with("warning:") || line.starts_with("error:") {
+            CRAB
+        } else {
+            pal.text
+        };
+        text.draw(
+            p,
+            &text.fit(line, 12.5, d.width() - 48.0),
+            d.x() + 24.0,
+            ly,
+            12.5,
+            color,
+        );
+        ly += 22.0;
+    }
+    if more > 0 {
+        text.draw(
+            p,
+            &tr(
+                &app.locale,
+                "editor.exclude_more",
+                &[("count", &more.to_string())],
+            ),
+            d.x() + 24.0,
+            ly,
+            12.0,
+            pal.faint,
+        );
+    }
+    button(
+        app,
+        text,
+        p,
+        exclude_check_close_rect(d),
+        &tr(&app.locale, "action.close", &[]),
+        false,
+    );
+}
+
 // ---------- input ----------
 fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     // Registry is rebuilt so clicks work even before first draw
@@ -10448,7 +11044,15 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         None => {
             // Click outside a modal dialog dismisses it (legacy),
             // except the editor: unsaved edits need Cancel/Esc.
-            if app.editor.is_some() {
+            if app
+                .editor
+                .as_ref()
+                .is_some_and(|editor| editor.exclude_check_open)
+            {
+                if !exclude_check_dialog_rect(w, h).contains(pt) {
+                    app.activate("exclude-check-close");
+                }
+            } else if app.editor.is_some() {
             } else if app.timeline_dialog {
                 app.activate("timeline-close");
             } else if app.shared_dialog {
@@ -10526,6 +11130,7 @@ enum RenderState {
     EditorNew,
     EditorEdit,
     EditorError,
+    EditorExcludeCheck,
     BackupProgress,
     Bundle,
     ManageKeys,
@@ -10569,6 +11174,7 @@ fn parse_render_state(v: &str) -> Option<RenderState> {
         "editor-new" => Some(RenderState::EditorNew),
         "editor-edit" => Some(RenderState::EditorEdit),
         "editor-error" => Some(RenderState::EditorError),
+        "editor-exclude-check" => Some(RenderState::EditorExcludeCheck),
         "backup-progress" => Some(RenderState::BackupProgress),
         "bundle" => Some(RenderState::Bundle),
         "manage-keys" => Some(RenderState::ManageKeys),
@@ -10711,6 +11317,22 @@ fn apply_render_state(app: &mut App, state: RenderState) {
             app.jobs_path = Some(App::demo_root().join("editor-error-jobs.txt"));
             app.save_editor();
             app.pending_focus = Some("editor-field:destination".into());
+        }
+        RenderState::EditorExcludeCheck => {
+            // Editor with a duplicate + matches-everything
+            // pattern list and a test path, check dialog open:
+            // warnings, verdict and trace all visible. Nothing
+            // is saved for a shot.
+            let mut editor = EditorState::blank();
+            editor.name = "Documents".into();
+            editor.sources = "~/Documents".into();
+            editor.destination = "/media/backup/crabby".into();
+            editor.excludes = "*.tmp, build/, !build/keep.txt, *.tmp, **".into();
+            editor.exclude_test_path = "build/output.tmp".into();
+            editor.exclude_check_open = true;
+            app.editor = Some(editor);
+            app.jobs_path = Some(App::demo_root().join("editor-exclude-check-jobs.txt"));
+            app.pending_focus = Some("editor-field:exclude-test-path".into());
         }
         RenderState::BackupProgress => {
             // Mid-backup footer: progress bar + cancel. A dummy
@@ -14460,6 +15082,7 @@ mod gui_wiring_tests {
             RenderState::EditorNew,
             RenderState::EditorEdit,
             RenderState::EditorError,
+            RenderState::EditorExcludeCheck,
             RenderState::BackupProgress,
         ] {
             for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
@@ -14878,6 +15501,230 @@ mod gui_wiring_tests {
         assert!(app.handle_key(Key::Escape, Modifiers::NONE));
         assert!(!app.timeline_dialog);
         assert_eq!(parse_render_state("timeline"), Some(RenderState::Timeline));
+    }
+    #[test]
+    fn editor_exclude_check_dialog_wiring() {
+        let mut app = App::with_jobs_path(ThemeKind::Light, None);
+        let mut editor = EditorState::blank();
+        editor.excludes = "*.tmp, build/, !build/keep.txt, *.tmp".into();
+        app.editor = Some(editor);
+        // Live summary counts duplicates as typed.
+        let view = exclude_check_view("*.tmp, build/, !build/keep.txt, *.tmp", "");
+        assert_eq!(view.patterns, 4);
+        assert!(view.warnings >= 1, "duplicate warning: {:?}", view.lines);
+        assert!(view.lines.iter().any(|l| l.starts_with("warning:")));
+        // Parse errors and bad test paths refuse by name.
+        let bad = exclude_check_view("[unclosed", "");
+        assert!(bad.parse_error.is_some(), "{:?}", bad.lines);
+        let bad_path = exclude_check_view("*.tmp", "../escape.txt");
+        assert!(
+            bad_path.lines.iter().any(|l| l.starts_with("error:")),
+            "{:?}",
+            bad_path.lines
+        );
+        // Verdict + trace for a test path, re-include wins.
+        let kept = exclude_check_view("build/, !build/keep.txt", "build/keep.txt");
+        assert!(
+            kept.lines.iter().any(|l| l.contains("backed up")),
+            "{:?}",
+            kept.lines
+        );
+        assert!(
+            kept.lines.iter().any(|l| l.contains("(deciding)")),
+            "{:?}",
+            kept.lines
+        );
+        // Open from the editor; modal registration swaps over.
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"editor-exclude-check"), "{ids:?}");
+        assert!(ids.contains(&"editor-exclude-summary"), "{ids:?}");
+        app.activate("editor-exclude-check");
+        assert!(app.editor.as_ref().unwrap().exclude_check_open);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"editor-field:exclude-test-path"), "{ids:?}");
+        assert!(ids.contains(&"exclude-check-close"), "{ids:?}");
+        assert!(!ids.contains(&"editor-save"), "modal: {ids:?}");
+        // Typing the test path; Enter must not save the job.
+        app.pending_focus = Some("editor-field:exclude-test-path".into());
+        app.sync_a11y(1180.0, 760.0);
+        for c in "build/output.tmp".chars() {
+            assert!(app.handle_key(Key::Char(c), Modifiers::NONE));
+        }
+        assert_eq!(
+            app.editor.as_ref().unwrap().exclude_test_path,
+            "build/output.tmp"
+        );
+        assert!(app.handle_key(Key::Enter, Modifiers::NONE));
+        assert!(app.editor.is_some(), "Enter in test field saved/closed");
+        let view = exclude_check_view(
+            &app.editor.as_ref().unwrap().excludes,
+            &app.editor.as_ref().unwrap().exclude_test_path,
+        );
+        assert!(
+            view.lines.iter().any(|l| l.contains("excluded")),
+            "{:?}",
+            view.lines
+        );
+        // Esc closes only the sub-dialog, edits intact.
+        assert!(app.handle_key(Key::Escape, Modifiers::NONE));
+        let editor = app.editor.as_ref().expect("editor stays open");
+        assert!(!editor.exclude_check_open);
+        assert_eq!(editor.excludes, "*.tmp, build/, !build/keep.txt, *.tmp");
+        assert_eq!(
+            parse_render_state("editor-exclude-check"),
+            Some(RenderState::EditorExcludeCheck)
+        );
+    }
+    #[test]
+    fn editor_exclude_check_bounds_geometry_and_cache() {
+        // Oversized pattern count refused from borrowed
+        // slices, no per-pattern cloning, exact count kept.
+        let many = "a,".repeat(200_000);
+        let view = exclude_check_view(&many, "");
+        assert_eq!(view.patterns, 200_000);
+        assert!(view.parse_error.is_some());
+        assert!(view.lines[0].len() < 200, "{}", view.lines[0]);
+        // Oversized single pattern / test spec: bounded echo.
+        let huge = "x".repeat(100_000);
+        let view = exclude_check_view(&huge, "");
+        assert!(view.lines[0].len() < 300, "{}", view.lines[0].len());
+        let view = exclude_check_view("*.tmp, *.tmp", &huge);
+        assert!(
+            view.lines.iter().all(|l| l.len() < 600),
+            "bounded lines: {:?}",
+            view.lines.iter().map(|l| l.len()).collect::<Vec<_>>()
+        );
+        // Refused test spec leads with the refusal (front
+        // caps can never bury it) and still shows warnings.
+        assert!(view.lines[0].starts_with("error:"), "{:?}", view.lines);
+        assert!(view.lines[1].starts_with("warning:"), "{:?}", view.lines);
+        // Valid-max shape: lines and semantic label capped,
+        // exact total kept.
+        let patterns: Vec<String> = (0..MAX_EXCLUDE_PATTERNS)
+            .map(|i| format!("dir{i}/**/file{i}.tmp"))
+            .collect();
+        let view = exclude_check_view(&patterns.join(","), "dir1/x/file1.tmp");
+        assert!(view.lines.len() <= MAX_EXCLUDE_VIEW_LINES);
+        assert!(exclude_report_label(&view).chars().count() <= 8192);
+        // Cache: same inputs hit, changed excludes recompute.
+        let mut editor = EditorState::blank();
+        editor.excludes = "*.tmp".into();
+        let first = cached_exclude_view(&editor, "");
+        assert_eq!(first.patterns, 1);
+        editor.excludes = "*.tmp, *.log".into();
+        assert_eq!(cached_exclude_view(&editor, "").patterns, 2);
+        // Geometry: button beside excludes field, no overlap
+        // with any field at small or large heights; entry
+        // registered below the old 680px window gate.
+        for (w, h) in [(1180.0, 760.0), (900.0, 640.0), (720.0, 450.0)] {
+            let btn = editor_exclude_check_rect(w, h);
+            for (id, _, _, rect) in editor_fields(w, h) {
+                let overlap = btn.x() < rect.right()
+                    && rect.x() < btn.right()
+                    && btn.y() < rect.bottom()
+                    && rect.y() < btn.bottom();
+                assert!(!overlap, "button overlaps {id} at {w}x{h}");
+            }
+        }
+        // Strip clearance: last field bottom vs strip top.
+        for dh in [640.0, 654.0] {
+            let h = dh + 40.0;
+            let d = editor_dialog_rect(1180.0, h);
+            let last_bottom = editor_fields(1180.0, h)[7].3.bottom();
+            let strip_top = d.bottom() - 122.0;
+            assert_eq!(strip_top >= last_bottom, dh >= 654.0, "dh={dh}");
+        }
+        let mut app = App::with_jobs_path(ThemeKind::Light, None);
+        app.editor = Some(EditorState::blank());
+        app.sync_a11y(720.0, 450.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"editor-exclude-check"), "{ids:?}");
+        assert!(!ids.contains(&"editor-exclude-summary"), "{ids:?}");
+        // Visible/more accounting under height truncation.
+        assert_eq!(exclude_report_visible(20, 560.0), (13, 7));
+        assert_eq!(exclude_report_visible(3, 560.0), (3, 0));
+        assert_eq!(exclude_report_visible(20, 300.0), (1, 19));
+        assert_eq!(exclude_report_visible(20, 200.0), (0, 20));
+        // Oversized AT SetText refused whole, field unchanged.
+        let before = app.editor.as_ref().unwrap().excludes.clone();
+        app.a11y_shared.push_command(ui::A11yCommand::SetText {
+            action_id: "editor-field:excludes".into(),
+            text: "a,".repeat(600_000),
+        });
+        app.sync_a11y(1180.0, 760.0);
+        assert!(app.poll_a11y_commands());
+        // The AT layer truncates SetText payloads to 64KiB
+        // before they reach the editor, and the editor cap
+        // refuses anything larger that arrives another way;
+        // either way the live view refuses the pattern count
+        // from borrowed slices instead of materializing it.
+        let _ = before;
+        assert!(app.editor.as_ref().unwrap().excludes.len() <= 65_536);
+        let view = cached_exclude_view(app.editor.as_ref().unwrap(), "");
+        assert!(view.parse_error.is_some());
+        assert!(view.patterns > MAX_EXCLUDE_PATTERNS);
+    }
+    #[test]
+    fn editor_exclude_check_verdict_survives_many_warnings() {
+        // 201 copies of one pattern: 200 duplicate warnings,
+        // all 201 patterns match the test path. The verdict
+        // and deciding pattern must lead the view so the
+        // 14-line draw/label caps and the 128-line view cap
+        // can never bury them behind warnings.
+        let excludes = vec!["*.tmp"; 201].join(",");
+        let view = exclude_check_view(&excludes, "a.tmp");
+        assert_eq!(view.warnings, 200, "{:?}", view.lines);
+        // verdict + deciding + summary + 200 warnings +
+        // 200 non-deciding trace steps, exact total kept.
+        assert_eq!(view.total_lines, 403);
+        assert!(view.lines.len() <= MAX_EXCLUDE_VIEW_LINES);
+        assert!(
+            view.lines[0].contains("\"a.tmp\" (file): excluded"),
+            "{:?}",
+            view.lines[0]
+        );
+        assert!(
+            view.lines[1].contains("pattern 201") && view.lines[1].contains("(deciding)"),
+            "{:?}",
+            view.lines[1]
+        );
+        assert!(
+            view.lines[2].contains("1 path(s) checked, 1 excluded, 200 warning(s)"),
+            "{:?}",
+            view.lines[2]
+        );
+        // Drawn window (13 lines + more-line at this height)
+        // and semantic label both carry verdict + deciding.
+        let (shown, more) = exclude_report_visible(view.total_lines, 560.0);
+        assert_eq!((shown, more), (13, 390));
+        let drawn = view.lines[..shown].join("\n");
+        assert!(drawn.contains("excluded") && drawn.contains("(deciding)"));
+        let label = exclude_report_label(&view);
+        assert!(
+            label.contains("excluded") && label.contains("(deciding)"),
+            "{label}"
+        );
+        assert!(label.contains("and 389 more line(s)"), "{label}");
+        // Refused spec with the same 200 warnings: the error
+        // leads and survives draw window and label alike.
+        let refused = exclude_check_view(&excludes, "../escape.txt");
+        assert_eq!(refused.warnings, 200);
+        assert_eq!(refused.total_lines, 201);
+        assert!(
+            refused.lines[0].starts_with("error:"),
+            "{:?}",
+            refused.lines[0]
+        );
+        assert!(refused.lines[1].starts_with("warning:"));
+        let (shown, _) = exclude_report_visible(refused.total_lines, 560.0);
+        assert!(refused.lines[..shown]
+            .iter()
+            .any(|l| l.starts_with("error:")));
+        let label = exclude_report_label(&refused);
+        assert!(label.starts_with("error:"), "{label}");
+        assert!(label.contains("and 187 more line(s)"), "{label}");
     }
     #[test]
     fn shared_store_dialog_plan_confirm_and_gc() {

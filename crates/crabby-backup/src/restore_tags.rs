@@ -41,6 +41,11 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
             ));
         }
     }
+    if crate::credential_shaped(text) {
+        return Err(format!(
+            "{what} carries credential-shaped material; refusing to store secrets"
+        ));
+    }
     Ok(())
 }
 fn num(text: &str, what: &str) -> Result<u64, String> {
@@ -97,6 +102,12 @@ impl RestorePoint {
     /// Spec: `point|day|size-mb|tag,tag|pinned|note`
     /// (tags `-` for none, pinned 0|1, note may be `-`).
     pub fn parse_spec(spec: &str) -> Result<RestorePoint, String> {
+        if spec.len() > crate::MAX_SPEC_BYTES {
+            return Err(format!(
+                "spec over {} bytes; refusing, not truncating",
+                crate::MAX_SPEC_BYTES
+            ));
+        }
         let p: Vec<&str> = spec.split('|').collect();
         if p.len() != 6 {
             return Err(format!(

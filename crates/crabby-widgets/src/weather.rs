@@ -2677,3 +2677,234 @@ mod proof1711_tests {
         assert_eq!(sanitize_weather_text("  New   York  ", 80), "New York");
     }
 }
+
+// ---------- comfort digest + trend (scope) ----------
+
+/// Derived comfort projection of a reading. Every number
+/// here is computed from the reading's own fields and
+/// labelled an estimate; a field the provider did not
+/// report stays absent (no dew point without humidity, no
+/// wind chill without wind) rather than being invented.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ComfortDigest {
+    /// Wind-chill / heat-index adjusted temperature when
+    /// the inputs for either exist, else the air temperature.
+    pub feels_like_c: f32,
+    pub dew_point_c: Option<f32>,
+    pub comfort: &'static str,
+    pub advisories: Vec<&'static str>,
+    pub stale: bool,
+    pub summary: String,
+}
+
+impl WeatherReading {
+    /// `None` when the reading itself does not validate —
+    /// a forged/implausible reading gets no digest.
+    pub fn comfort_digest(&self, now_unix: i64, celsius: bool) -> Option<ComfortDigest> {
+        self.validate().ok()?;
+        let t = self.temp_c;
+        let mut feels_like_c = t;
+        if let Some(wind) = self.wind_kmh {
+            if t <= 10.0 && wind >= 4.8 {
+                // Environment Canada wind-chill model.
+                let v = wind.powf(0.16);
+                feels_like_c = 13.12 + 0.6215 * t - 11.37 * v + 0.3965 * t * v;
+            }
+        }
+        if t >= 27.0 {
+            if let Some(h) = self.humidity_percent.filter(|h| *h >= 40) {
+                // Rothfusz heat-index regression (computed in
+                // Fahrenheit, reported back in Celsius).
+                let f = t * 9.0 / 5.0 + 32.0;
+                let r = h as f32;
+                let hi = -42.379 + 2.049_015_2 * f + 10.143_331_3 * r
+                    - 0.224_755_4 * f * r
+                    - 0.006_837_8 * f * f
+                    - 0.054_817_2 * r * r
+                    + 0.001_228_7 * f * f * r
+                    + 0.000_852_8 * f * r * r
+                    - 0.000_001_99 * f * f * r * r;
+                feels_like_c = ((hi - 32.0) * 5.0 / 9.0).max(t);
+            }
+        }
+        let dew_point_c = self.humidity_percent.filter(|h| *h > 0).map(|h| {
+            // Magnus approximation.
+            let a = 17.27f32;
+            let b = 237.7f32;
+            let alpha = (h as f32 / 100.0).ln() + a * t / (b + t);
+            b * alpha / (a - alpha)
+        });
+        let comfort = match feels_like_c {
+            x if x < -10.0 => "bitterly cold",
+            x if x < 0.0 => "cold",
+            x if x < 10.0 => "chilly",
+            x if x < 18.0 => "mild",
+            x if x < 24.0 => "comfortable",
+            x if x < 30.0 => "warm",
+            x if x < 35.0 => "hot",
+            _ => "dangerously hot",
+        };
+        let mut advisories = Vec::new();
+        match self.weather_code {
+            Some(95 | 96 | 99) => advisories.push("thunderstorm — stay indoors"),
+            Some(71 | 73 | 75 | 77 | 85 | 86) => advisories.push("snow — allow extra travel time"),
+            Some(56 | 57 | 66 | 67) => advisories.push("freezing precipitation — icy surfaces"),
+            _ => {}
+        }
+        if t >= 35.0 {
+            advisories.push("extreme heat — hydrate and limit exertion");
+        }
+        if feels_like_c <= -15.0 {
+            advisories.push("frostbite risk in exposed skin");
+        }
+        if let Some(wind) = self.wind_kmh {
+            if wind >= 75.0 {
+                advisories.push("damaging wind — secure loose objects");
+            } else if wind >= 50.0 {
+                advisories.push("strong wind");
+            }
+        }
+        if t >= 27.0 && self.humidity_percent.is_some_and(|h| h >= 90) {
+            advisories.push("oppressive humidity");
+        }
+        let stale = self.is_stale(now_unix);
+        if stale {
+            advisories.push("stale reading — refresh before relying on it");
+        }
+        let mut summary = format!(
+            "Feels like {} · {comfort}",
+            format_temp(feels_like_c, celsius)
+        );
+        if let Some(dew) = dew_point_c {
+            summary.push_str(&format!(" · dew point {}", format_temp(dew, celsius)));
+        }
+        Some(ComfortDigest {
+            feels_like_c,
+            dew_point_c,
+            comfort,
+            advisories,
+            stale,
+            summary,
+        })
+    }
+
+    /// Change since an earlier reading for the same place.
+    /// `None` for a different place, an invalid reading, or
+    /// a non-increasing timestamp — a trend across places or
+    /// backwards in time would be a fabricated story.
+    pub fn trend_since(&self, earlier: &WeatherReading) -> Option<WeatherTrend> {
+        self.validate().ok()?;
+        earlier.validate().ok()?;
+        let place =
+            |r: &WeatherReading| sanitize_weather_text(&r.location, MAX_PLACE_CHARS).to_lowercase();
+        if place(self) != place(earlier) {
+            return None;
+        }
+        let elapsed_secs = self.fetched_unix.checked_sub(earlier.fetched_unix)?;
+        if elapsed_secs <= 0 {
+            return None;
+        }
+        let temp_delta_c = self.temp_c - earlier.temp_c;
+        // A per-hour rate from a sub-minute gap amplifies
+        // rounding into a headline; withhold it.
+        let per_hour_c = (elapsed_secs >= 60).then(|| temp_delta_c * 3600.0 / elapsed_secs as f32);
+        let direction = if temp_delta_c >= 0.5 {
+            "warming"
+        } else if temp_delta_c <= -0.5 {
+            "cooling"
+        } else {
+            "steady"
+        };
+        Some(WeatherTrend {
+            elapsed_secs,
+            temp_delta_c,
+            per_hour_c,
+            condition_changed: self.condition != earlier.condition,
+            summary: format!(
+                "{direction} · {:+.1}°C over {}",
+                temp_delta_c,
+                if elapsed_secs < 3600 {
+                    format!("{}m", elapsed_secs / 60)
+                } else {
+                    format!("{}h", elapsed_secs / 3600)
+                }
+            ),
+        })
+    }
+}
+
+/// Temperature movement between two readings of one place.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WeatherTrend {
+    pub elapsed_secs: i64,
+    pub temp_delta_c: f32,
+    pub per_hour_c: Option<f32>,
+    pub condition_changed: bool,
+    pub summary: String,
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    fn reading(temp_c: f32, fetched_unix: i64) -> WeatherReading {
+        WeatherReading {
+            location: "Oslo".into(),
+            temp_c,
+            condition: "Clear sky".into(),
+            weather_code: Some(0),
+            humidity_percent: Some(50),
+            wind_kmh: Some(10.0),
+            source: WEATHER_SOURCE.into(),
+            fetched_unix,
+        }
+    }
+
+    #[test]
+    fn comfort_digest_derives_only_from_reported_fields() {
+        let cold = reading(-5.0, 1_000);
+        let d = cold.comfort_digest(1_060, true).unwrap();
+        assert!(d.feels_like_c < -5.0, "wind chill: {}", d.feels_like_c);
+        assert!(d.dew_point_c.is_some());
+        assert!(!d.stale);
+        // No humidity/wind reported: absent stays absent.
+        let mut bare = reading(20.0, 1_000);
+        bare.humidity_percent = None;
+        bare.wind_kmh = None;
+        let d = bare.comfort_digest(1_060, true).unwrap();
+        assert_eq!(d.feels_like_c, 20.0);
+        assert_eq!(d.dew_point_c, None);
+        assert_eq!(d.comfort, "comfortable");
+        // Implausible reading gets no digest.
+        assert!(reading(500.0, 1_000).comfort_digest(1_060, true).is_none());
+    }
+
+    #[test]
+    fn advisories_name_storm_heat_and_staleness() {
+        let mut storm = reading(36.0, 1_000);
+        storm.weather_code = Some(95);
+        storm.humidity_percent = Some(95);
+        let d = storm.comfort_digest(1_000 + 7_200, true).unwrap();
+        assert!(d.stale);
+        assert!(d.advisories.iter().any(|a| a.contains("thunderstorm")));
+        assert!(d.advisories.iter().any(|a| a.contains("extreme heat")));
+        assert!(d.advisories.iter().any(|a| a.contains("stale")));
+    }
+
+    #[test]
+    fn trend_requires_same_place_and_forward_time() {
+        let earlier = reading(10.0, 1_000);
+        let later = reading(13.0, 1_000 + 3_600);
+        let trend = later.trend_since(&earlier).unwrap();
+        assert_eq!(trend.temp_delta_c, 3.0);
+        assert_eq!(trend.per_hour_c, Some(3.0));
+        assert!(trend.summary.contains("warming"), "{}", trend.summary);
+        let mut elsewhere = later.clone();
+        elsewhere.location = "Bergen".into();
+        assert!(elsewhere.trend_since(&earlier).is_none());
+        assert!(earlier.trend_since(&later).is_none());
+        // Sub-minute gap: delta yes, hourly rate withheld.
+        let quick = reading(11.0, 1_030);
+        assert_eq!(quick.trend_since(&earlier).unwrap().per_hour_c, None);
+    }
+}

@@ -1699,3 +1699,237 @@ mod proof24_tests {
         }
     }
 }
+
+// ---------- board diff + store inspection (scope) ----------
+
+/// Examined-entry cap per board for diffing a forged board.
+const MAX_DIFF_EXAMINED: usize = 256;
+
+/// One widget whose kind, size or config fields changed.
+/// Field names only — never values — so a diff summary can
+/// go to a status line or audit log without carrying note
+/// text, to-dos or locations with it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WidgetChange {
+    pub id: u64,
+    pub fields: Vec<&'static str>,
+}
+
+/// What changed between two boards, by widget id: the
+/// undo/status projection of an edit, an agent patch, or a
+/// store reload. First id wins on a forged board (the
+/// serializer's rule); `truncated` says an over-cap board
+/// was not scanned whole.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoardDiff {
+    pub added: Vec<u64>,
+    pub removed: Vec<u64>,
+    pub changed: Vec<WidgetChange>,
+    pub next_id_changed: bool,
+    pub truncated: bool,
+}
+
+impl BoardDiff {
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty() && self.changed.is_empty()
+    }
+
+    pub fn summary(&self) -> String {
+        if self.is_empty() {
+            return "No widget changes".to_string();
+        }
+        let mut parts = Vec::new();
+        if !self.added.is_empty() {
+            parts.push(format!("{} added", self.added.len()));
+        }
+        if !self.removed.is_empty() {
+            parts.push(format!("{} removed", self.removed.len()));
+        }
+        if !self.changed.is_empty() {
+            parts.push(format!("{} changed", self.changed.len()));
+        }
+        parts.join(" · ")
+    }
+}
+
+fn diff_snapshot(board: &Board) -> (Vec<&WidgetInstance>, bool) {
+    let mut out: Vec<&WidgetInstance> = Vec::new();
+    let mut truncated = board.widgets.len() > MAX_DIFF_EXAMINED;
+    for w in board.widgets.iter().take(MAX_DIFF_EXAMINED) {
+        if out.len() >= MAX_WIDGETS {
+            truncated = true;
+            break;
+        }
+        if !out.iter().any(|seen| seen.id == w.id) {
+            out.push(w);
+        }
+    }
+    (out, truncated)
+}
+
+pub fn diff_boards(before: &Board, after: &Board) -> BoardDiff {
+    let (old, old_truncated) = diff_snapshot(before);
+    let (new, new_truncated) = diff_snapshot(after);
+    let mut added = Vec::new();
+    let mut changed = Vec::new();
+    for w in &new {
+        match old.iter().find(|o| o.id == w.id) {
+            None => added.push(w.id),
+            Some(o) => {
+                let mut fields = Vec::new();
+                if o.kind != w.kind {
+                    fields.push("kind");
+                }
+                if o.size != w.size {
+                    fields.push("size");
+                }
+                let (a, b) = (&o.config, &w.config);
+                if a.title != b.title {
+                    fields.push("title");
+                }
+                if a.hour12 != b.hour12 {
+                    fields.push("hour12");
+                }
+                if a.show_seconds != b.show_seconds {
+                    fields.push("show_seconds");
+                }
+                if a.location != b.location {
+                    fields.push("location");
+                }
+                if a.units_celsius != b.units_celsius {
+                    fields.push("units_celsius");
+                }
+                if a.note != b.note {
+                    fields.push("note");
+                }
+                // Compare to-dos under the same cap the store
+                // applies, so a forged tail cannot make the
+                // comparison walk an unbounded list.
+                let cap = crate::model::MAX_TODOS;
+                if a.todos.iter().take(cap).collect::<Vec<_>>()
+                    != b.todos.iter().take(cap).collect::<Vec<_>>()
+                    || (a.todos.len() > cap) != (b.todos.len() > cap)
+                {
+                    fields.push("todos");
+                }
+                if !fields.is_empty() {
+                    changed.push(WidgetChange { id: w.id, fields });
+                }
+            }
+        }
+    }
+    let removed = old
+        .iter()
+        .filter(|o| !new.iter().any(|w| w.id == o.id))
+        .map(|o| o.id)
+        .collect();
+    BoardDiff {
+        added,
+        removed,
+        changed,
+        next_id_changed: before.next_id != after.next_id,
+        truncated: old_truncated || new_truncated,
+    }
+}
+
+/// Read-only inspection of store text (a backup, an import
+/// candidate, a quarantined file): does it parse, what
+/// board does it hold, and is it already in the canonical
+/// form `serialize_board` would write — or would loading
+/// and re-saving silently rewrite it (hand edits, unknown
+/// fields, unsanitised text)?
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoreReport {
+    pub bytes: usize,
+    pub widget_count: usize,
+    pub next_id: u64,
+    pub canonical: bool,
+    pub summary: String,
+}
+
+pub fn inspect_store_text(text: &str) -> Result<StoreReport, String> {
+    let board = deserialize_board(text)?;
+    let canonical = serialize_board(&board) == text;
+    let summary = format!(
+        "{} widget{} · next id {} · {}",
+        board.widgets.len(),
+        if board.widgets.len() == 1 { "" } else { "s" },
+        board.next_id,
+        if canonical {
+            "canonical store form"
+        } else {
+            "loads, but re-saving would rewrite it"
+        }
+    );
+    Ok(StoreReport {
+        bytes: text.len(),
+        widget_count: board.widgets.len(),
+        next_id: board.next_id,
+        canonical,
+        summary,
+    })
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+    use crate::model::WidgetKind;
+
+    #[test]
+    fn diff_names_added_removed_and_changed_fields_without_values() {
+        let before = Board::starter();
+        let mut after = before.clone();
+        let notes = after
+            .widgets
+            .iter()
+            .find(|w| w.kind == WidgetKind::Notes)
+            .unwrap()
+            .id;
+        after.add_todo(notes, "secret-ish errand").unwrap();
+        let clock = after
+            .widgets
+            .iter()
+            .find(|w| w.kind == WidgetKind::Clock)
+            .unwrap()
+            .id;
+        after.remove(clock).unwrap();
+        let added = after.add(WidgetKind::Battery).unwrap();
+        let diff = diff_boards(&before, &after);
+        assert_eq!(diff.added, vec![added]);
+        assert_eq!(diff.removed, vec![clock]);
+        assert_eq!(diff.changed.len(), 1);
+        assert_eq!(diff.changed[0].id, notes);
+        assert_eq!(diff.changed[0].fields, vec!["todos"]);
+        assert!(!diff.summary().contains("errand"));
+        assert!(diff_boards(&before, &before).is_empty());
+    }
+
+    #[test]
+    fn inspect_distinguishes_canonical_from_rewritten_stores() {
+        let board = Board::starter();
+        let text = serialize_board(&board);
+        let report = inspect_store_text(&text).unwrap();
+        assert!(report.canonical);
+        assert_eq!(report.widget_count, 8);
+        // Hand-edited whitespace/unknown field: loads, but a
+        // re-save would not reproduce these bytes.
+        let edited = text.replacen("\"version\": 1", "\"version\": 1, \"extra\": true", 1);
+        let report = inspect_store_text(&edited).unwrap();
+        assert!(!report.canonical);
+        assert!(inspect_store_text("{nope").is_err());
+        assert!(inspect_store_text(&"x".repeat(MAX_STORE_BYTES as usize + 1)).is_err());
+    }
+
+    #[test]
+    fn diff_bounds_forged_boards() {
+        let mut forged = Board::new();
+        for id in 1..=5_000u64 {
+            forged
+                .widgets
+                .push(WidgetInstance::new(id, WidgetKind::Clock));
+        }
+        let diff = diff_boards(&Board::new(), &forged);
+        assert_eq!(diff.added.len(), MAX_WIDGETS);
+        assert!(diff.truncated);
+    }
+}

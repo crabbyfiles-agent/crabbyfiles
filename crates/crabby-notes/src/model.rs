@@ -774,6 +774,8 @@ pub struct LibraryStats {
     /// Live notes with a pending / done reminder.
     pub reminders_pending: usize,
     pub reminders_done: usize,
+    /// Saved searches (smart folders) in the library.
+    pub saved_searches: usize,
 }
 
 /// `title` + `suffix`, truncated (char-boundary safe) to the
@@ -797,6 +799,8 @@ pub struct Store {
     pub notebooks: Vec<Notebook>,
     pub notes: Vec<Note>,
     pub revisions: Vec<NoteRevision>,
+    /// Saved searches in user display order (see `saved`).
+    pub saved_searches: Vec<crate::saved::SavedSearch>,
     pub next_id: Id,
 }
 
@@ -806,6 +810,7 @@ impl Store {
             notebooks: Vec::new(),
             notes: Vec::new(),
             revisions: Vec::new(),
+            saved_searches: Vec::new(),
             next_id: 1,
         }
     }
@@ -1836,6 +1841,7 @@ impl Store {
             notebooks: self.notebooks.len(),
             tags: self.tag_counts().len(),
             revisions: self.revisions.len(),
+            saved_searches: self.saved_searches.len(),
             ..LibraryStats::default()
         };
         for note in &self.notes {
@@ -2024,6 +2030,11 @@ pub fn demo_store(now: i64) -> Store {
     );
     s.add_tag(trashed, "demo", now - 2_678_400);
     s.trash(trashed, now - 2_678_400);
+
+    // Demo saved searches (smart folders): live queries, so
+    // the sidebar counts follow the demo notes above.
+    let _ = s.create_saved_search("Pinned demo notes", "is:pinned #demo", now - 3_600);
+    let _ = s.create_saved_search("Open checklists", "has:incomplete-checklist", now - 3_600);
     s
 }
 

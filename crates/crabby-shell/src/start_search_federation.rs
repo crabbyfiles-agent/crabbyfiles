@@ -2094,3 +2094,390 @@ mod chief2141_lane3_tests {
         assert_eq!(p.duplicates_removed, 0);
     }
 }
+
+// ------------------------------------------------------------ query-session refinement
+
+/// How a successive query relates to the previous one in the
+/// same Start/search session. The panel uses this to decide
+/// whether to keep the current selection (narrowing), reset
+/// it (replacement), or restore the unfiltered view
+/// (cleared) without re-deriving token logic in the UI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefinementDirection {
+    Initial,
+    Same,
+    Narrowing,
+    Widening,
+    Replacement,
+    Cleared,
+}
+
+/// Counts-only digest of one source in the previous plan.
+/// Titles, subtitles, and ids never appear here, so a
+/// suppressed or private source contributes exactly the
+/// counts the plan already exposes and nothing more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceDigest {
+    pub source: Source,
+    pub shown: usize,
+    pub total_matched: usize,
+    pub over_cap: usize,
+    pub suppressed: bool,
+}
+
+/// A zero-result recovery step the panel may offer. Every
+/// suggested query is derived only from tokens the user
+/// themselves typed (already sanitised), never from a
+/// candidate title, so a suggestion cannot surface a
+/// private or opted-out item.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecoveryStep {
+    DropLastToken { suggested_query: String },
+    ShortenToken { suggested_query: String },
+    CheckSuppressedSources { suppressed_sources: usize },
+    BrowseBySource,
+}
+
+/// Read-only projection of one query edit inside a search
+/// session. This planner runs no search and mutates no
+/// history; the caller still runs [`plan_federation`] for
+/// the new query and owns selection/history state. It is
+/// not wired into the live panel path yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueryRefinementPlan {
+    pub direction: RefinementDirection,
+    pub next: SanitizedQuery,
+    pub added_tokens: Vec<String>,
+    pub removed_token_count: usize,
+    pub common_prefix_chars: usize,
+    pub previous_digest: Vec<SourceDigest>,
+    pub suppressed_private: usize,
+    pub suppressed_by_policy: usize,
+    pub previous_zero_result: bool,
+    pub recovery: Vec<RecoveryStep>,
+    pub keep_selection: bool,
+    pub previous_truncated: bool,
+}
+
+/// Scan bound for a hand-built previous plan: a real plan
+/// has five groups and at most [`MAX_FED_TOKENS`] tokens,
+/// so anything past this is hostile or corrupt and must
+/// not turn the digest into unbounded work.
+const MAX_DIGEST_SCAN: usize = 64;
+
+fn token_present(tokens: &[String], needle: &str) -> bool {
+    // Length pre-check inside `==` keeps a hostile
+    // megabyte token from being walked for every needle.
+    tokens.iter().take(MAX_DIGEST_SCAN).any(|t| t == needle)
+}
+
+/// Plan one query edit. `previous` is the last plan shown
+/// in this session (if any), `next_raw` the raw text now
+/// in the query box, and `policy` the current privacy
+/// gates (a source suppressed now is reported suppressed
+/// even if the previous plan predates the change).
+pub fn plan_query_refinement(
+    previous: Option<&FederationPlan>,
+    next_raw: &str,
+    policy: &PrivacyPolicy,
+) -> QueryRefinementPlan {
+    let next = sanitize_query(next_raw);
+    let Some(prev) = previous else {
+        return QueryRefinementPlan {
+            direction: RefinementDirection::Initial,
+            added_tokens: next.tokens.clone(),
+            removed_token_count: 0,
+            common_prefix_chars: 0,
+            previous_digest: Vec::new(),
+            suppressed_private: 0,
+            suppressed_by_policy: 0,
+            previous_zero_result: false,
+            recovery: Vec::new(),
+            keep_selection: false,
+            previous_truncated: false,
+            next,
+        };
+    };
+
+    let prev_tokens: &[String] = &prev.query.tokens;
+    let mut truncated = prev_tokens.len() > MAX_DIGEST_SCAN || prev.groups.len() > MAX_DIGEST_SCAN;
+    // A previous query longer than the sanitiser could ever
+    // emit is hand-built; do not walk it for prefix checks.
+    let prev_text_bounded = prev.query.text.len() <= MAX_FED_QUERY_CHARS * 4;
+
+    let added_tokens: Vec<String> = next
+        .tokens
+        .iter()
+        .filter(|t| !token_present(prev_tokens, t))
+        .cloned()
+        .collect();
+    let removed_token_count = prev_tokens
+        .iter()
+        .take(MAX_DIGEST_SCAN)
+        .filter(|t| !token_present(&next.tokens, t))
+        .count();
+
+    let common_prefix_chars = if prev_text_bounded {
+        prev.query
+            .text
+            .chars()
+            .zip(next.text.chars())
+            .take(MAX_FED_QUERY_CHARS)
+            .take_while(|(a, b)| a == b)
+            .count()
+    } else {
+        truncated = true;
+        0
+    };
+
+    let direction = if next.tokens.is_empty() && !prev_tokens.is_empty() {
+        RefinementDirection::Cleared
+    } else if added_tokens.is_empty()
+        && removed_token_count == 0
+        && prev_tokens.len() <= MAX_DIGEST_SCAN
+    {
+        RefinementDirection::Same
+    } else if prev_text_bounded
+        && !prev.query.text.is_empty()
+        && next.text.len() > prev.query.text.len()
+        && next.text.starts_with(prev.query.text.as_str())
+    {
+        RefinementDirection::Narrowing
+    } else if prev_text_bounded
+        && !next.text.is_empty()
+        && prev.query.text.len() > next.text.len()
+        && prev.query.text.starts_with(next.text.as_str())
+    {
+        RefinementDirection::Widening
+    } else if removed_token_count == 0 && !added_tokens.is_empty() {
+        RefinementDirection::Narrowing
+    } else if added_tokens.is_empty() && removed_token_count > 0 {
+        RefinementDirection::Widening
+    } else {
+        RefinementDirection::Replacement
+    };
+
+    // One bounded pass over the previous groups; the first
+    // group per source wins and later duplicates are
+    // ignored rather than summed, so a flood of duplicate
+    // groups cannot inflate the counts.
+    let mut digest: Vec<SourceDigest> = Source::ALL
+        .into_iter()
+        .map(|source| SourceDigest {
+            source,
+            shown: 0,
+            total_matched: 0,
+            over_cap: 0,
+            suppressed: policy.suppression(source).is_some(),
+        })
+        .collect();
+    let mut seen = [false; 5];
+    for group in prev.groups.iter().take(MAX_DIGEST_SCAN) {
+        let idx = group.source.index();
+        if seen[idx] {
+            continue;
+        }
+        seen[idx] = true;
+        let shown = group.results.len();
+        digest[idx].shown = shown;
+        digest[idx].total_matched = group.total_matched;
+        digest[idx].over_cap = group.total_matched.saturating_sub(shown);
+        digest[idx].suppressed = digest[idx].suppressed || group.suppressed.is_some();
+    }
+
+    let previous_zero_result = prev.flat.is_empty() && !prev_tokens.is_empty();
+    let mut recovery = Vec::new();
+    if previous_zero_result {
+        if prev_tokens.len() > 1 {
+            let keep = prev_tokens.len().min(MAX_FED_TOKENS) - 1;
+            recovery.push(RecoveryStep::DropLastToken {
+                suggested_query: prev_tokens[..keep].join(" "),
+            });
+        }
+        if let Some(longest) = prev_tokens
+            .iter()
+            .take(MAX_FED_TOKENS)
+            .filter(|t| t.chars().count() > 4)
+            .max_by_key(|t| t.chars().count())
+        {
+            let shortened: String = longest.chars().take(3).collect();
+            if !shortened.is_empty() {
+                recovery.push(RecoveryStep::ShortenToken {
+                    suggested_query: shortened,
+                });
+            }
+        }
+        let suppressed_sources = digest.iter().filter(|d| d.suppressed).count();
+        if suppressed_sources > 0 {
+            recovery.push(RecoveryStep::CheckSuppressedSources { suppressed_sources });
+        } else if recovery.is_empty() {
+            recovery.push(RecoveryStep::BrowseBySource);
+        }
+    }
+
+    QueryRefinementPlan {
+        keep_selection: matches!(
+            direction,
+            RefinementDirection::Same | RefinementDirection::Narrowing
+        ) && !prev.flat.is_empty(),
+        direction,
+        next,
+        added_tokens,
+        removed_token_count,
+        common_prefix_chars,
+        previous_digest: digest,
+        suppressed_private: prev.suppressed_private,
+        suppressed_by_policy: prev.suppressed_by_policy,
+        previous_zero_result,
+        recovery,
+        previous_truncated: truncated,
+    }
+}
+
+impl QueryRefinementPlan {
+    pub fn summary_lines(&self) -> Vec<String> {
+        let mut lines = Vec::with_capacity(7);
+        lines.push(format!(
+            "refinement: {:?}, {} token(s) added, {} removed",
+            self.direction,
+            self.added_tokens.len(),
+            self.removed_token_count
+        ));
+        for d in self.previous_digest.iter().take(Source::ALL.len()) {
+            lines.push(format!(
+                "{}: {} shown, {} matched{}",
+                d.source.label(),
+                d.shown,
+                d.total_matched,
+                if d.suppressed { ", suppressed" } else { "" }
+            ));
+        }
+        if self.previous_zero_result {
+            lines.push(format!(
+                "no results; {} recovery step(s) available",
+                self.recovery.len()
+            ));
+        }
+        lines
+    }
+}
+
+#[cfg(test)]
+mod refinement_tests {
+    use super::*;
+
+    fn plan_with(query: &str, titles: &[&str]) -> FederationPlan {
+        let candidates: Vec<Candidate> = titles
+            .iter()
+            .enumerate()
+            .map(|(i, t)| Candidate::new(Source::Apps, format!("app{i}"), (*t).to_string()))
+            .collect();
+        plan_federation(
+            query,
+            &candidates,
+            &PrivacyPolicy::default(),
+            Caps::default(),
+            0,
+        )
+    }
+
+    #[test]
+    fn typing_more_narrows_and_keeps_selection() {
+        let prev = plan_with("cal", &["Calculator"]);
+        let plan = plan_query_refinement(Some(&prev), "calc", &PrivacyPolicy::default());
+        assert_eq!(plan.direction, RefinementDirection::Narrowing);
+        assert_eq!(plan.common_prefix_chars, 3);
+        assert!(plan.keep_selection);
+        assert!(plan.recovery.is_empty());
+        let apps = plan
+            .previous_digest
+            .iter()
+            .find(|d| d.source == Source::Apps)
+            .unwrap();
+        assert_eq!(apps.shown, 1);
+        assert_eq!(apps.total_matched, 1);
+        assert_eq!(apps.over_cap, 0);
+    }
+
+    #[test]
+    fn deleting_widens_replacing_and_clearing_are_distinct() {
+        let prev = plan_with("calculator", &["Calculator"]);
+        let policy = PrivacyPolicy::default();
+        assert_eq!(
+            plan_query_refinement(Some(&prev), "calc", &policy).direction,
+            RefinementDirection::Widening
+        );
+        assert_eq!(
+            plan_query_refinement(Some(&prev), "notes", &policy).direction,
+            RefinementDirection::Replacement
+        );
+        assert_eq!(
+            plan_query_refinement(Some(&prev), "", &policy).direction,
+            RefinementDirection::Cleared
+        );
+        assert_eq!(
+            plan_query_refinement(Some(&prev), "calculator", &policy).direction,
+            RefinementDirection::Same
+        );
+        assert_eq!(
+            plan_query_refinement(None, "calc", &policy).direction,
+            RefinementDirection::Initial
+        );
+    }
+
+    #[test]
+    fn added_token_narrows_even_without_text_prefix() {
+        let prev = plan_with("budget", &["Budget"]);
+        let plan = plan_query_refinement(Some(&prev), "2026 budget", &PrivacyPolicy::default());
+        assert_eq!(plan.direction, RefinementDirection::Narrowing);
+        assert_eq!(plan.added_tokens, ["2026"]);
+        assert_eq!(plan.removed_token_count, 0);
+    }
+
+    #[test]
+    fn zero_result_recovery_uses_only_typed_tokens_and_counts() {
+        let mut prev = plan_with("secretproject zzzqqq", &[]);
+        prev.suppressed_private = 3;
+        let policy = PrivacyPolicy::default().disable(Source::Files);
+        let plan = plan_query_refinement(Some(&prev), "secretproject", &policy);
+        assert!(plan.previous_zero_result);
+        assert_eq!(plan.suppressed_private, 3);
+        assert!(plan.recovery.iter().any(|r| matches!(
+            r,
+            RecoveryStep::DropLastToken { suggested_query }
+                if suggested_query == "secretproject"
+        )));
+        assert!(plan.recovery.iter().any(|r| matches!(
+            r,
+            RecoveryStep::CheckSuppressedSources {
+                suppressed_sources: 1
+            }
+        )));
+        // No candidate title can appear: the digest and the
+        // summary are counts and source labels only.
+        let summary = plan.summary_lines().join("\n");
+        assert!(!summary.contains("secretproject"));
+        assert!(summary.contains("Files: 0 shown, 0 matched, suppressed"));
+    }
+
+    #[test]
+    fn hostile_previous_plan_is_bounded_not_walked() {
+        let mut prev = plan_with("cal", &["Calculator"]);
+        // Flood of duplicate groups and tokens, plus a
+        // megabyte query text: the digest must cap its
+        // scan, ignore duplicates, and flag truncation.
+        let group = prev.groups[0].clone();
+        prev.groups = vec![group; 100_000];
+        prev.query.tokens = vec!["x".to_string(); 100_000];
+        prev.query.text = "y".repeat(1_000_000);
+        let plan = plan_query_refinement(Some(&prev), "cal\u{202e}c", &PrivacyPolicy::default());
+        assert!(plan.previous_truncated);
+        assert_eq!(plan.previous_digest.len(), Source::ALL.len());
+        assert_eq!(plan.common_prefix_chars, 0);
+        assert!(plan.summary_lines().len() <= 7);
+        // The hostile character in the new query is stripped
+        // by the same sanitiser the live path uses.
+        assert_eq!(plan.next.text, "calc");
+        assert_eq!(plan.next.stripped, 1);
+    }
+}

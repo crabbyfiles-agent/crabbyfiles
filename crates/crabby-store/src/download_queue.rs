@@ -152,8 +152,16 @@ pub struct DownloadQueue {
 
 /// Credential-shaped free text must never persist in a
 /// failure reason (echoed in labels, saved to disk). One
-/// shared check for `fail`, decode, and therefore save.
-fn credential_shaped(text: &str) -> bool {
+/// shared check for `fail`, decode, and therefore save:
+/// the shared generative judgement every recorded-text
+/// guard uses, layered with this sink's stricter local
+/// rules (signed-URL parameters, bare scheme/access-token
+/// markers, and any query string in a URL, since signed
+/// URLs carry their credential there).
+fn reason_carries_credential(text: &str) -> bool {
+    if crate::credential_shaped(text) {
+        return true;
+    }
     let lower = text.to_ascii_lowercase();
     if [
         "password=",
@@ -443,7 +451,7 @@ impl DownloadQueue {
         }
         // Persisted and echoed back: never store credential-
         // shaped failure text.
-        if credential_shaped(reason) {
+        if reason_carries_credential(reason) {
             return Err("failure reason carries credential-shaped material; refusing".into());
         }
         let entry = self.entry_mut(app_id)?;
@@ -714,7 +722,7 @@ impl DownloadQueue {
                     .last_error
                     .chars()
                     .any(|c| c.is_control() || crate::is_format_char(c))
-                || credential_shaped(&entry.last_error)
+                || reason_carries_credential(&entry.last_error)
                 || !combo_ok
             {
                 return Err(format!("queue record {line:?} is invalid"));
@@ -833,6 +841,29 @@ pub fn save_queue(home: &Path, queue: &DownloadQueue) -> Result<PathBuf, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failure_reason_shares_the_credential_judgement() {
+        // The shared generative judgement plus this sink's
+        // stricter signed-URL rules.
+        for bad in [
+            "api key = x",
+            "cookie: x",
+            "token%3Dx",
+            "secretkey=x",
+            "bearer abc",
+            "https://example.com/dl?sig=abc",
+            "https://example.com/dl?version=2",
+        ] {
+            assert!(reason_carries_credential(bad), "{bad}");
+        }
+        // (This sink stays stricter than the shared
+        // judgement on bare scheme markers: "basic ..."
+        // and "bearer ..." refuse here by local rule.)
+        for ok in ["network timeout", "token count", "disk full"] {
+            assert!(!reason_carries_credential(ok), "{ok}");
+        }
+    }
 
     #[test]
     fn queue_lifecycle_pause_resume_retry_and_integrity() {

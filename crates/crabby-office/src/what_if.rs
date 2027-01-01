@@ -48,6 +48,11 @@ fn valid_name(text: &str, what: &str) -> Result<(), String> {
             "what-if {what} {text:?} is not a valid name (letters, digits, space, _ and -, max {MAX_NAME_CHARS})"
         ));
     }
+    if crate::credential_shaped(text) {
+        return Err(format!(
+            "what-if {what} carries credential-shaped material; refusing to store secrets"
+        ));
+    }
     Ok(())
 }
 

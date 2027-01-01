@@ -14,12 +14,143 @@
 //! read it instead of re-deriving page lists, so a page can never
 //! be advertised in one surface and missing in another, and its
 //! backend status can never be upgraded in copy without changing
-//! the classification here (tests pin coverage: 42 pages, every
+//! the classification here (tests pin coverage: 59 pages, every
 //! category and every extension module referenced, no dup ids).
+//!
+//! Hardening invariants (multitasking / File Explorer options /
+//! About bundle): page identity is exact-match only — folded,
+//! padded, or invisible-decorated spellings never grant a page,
+//! a nav entry, or a deep link (folding is search discovery
+//! only, never identity). Search, typo search, edit distance,
+//! and nav parsing judge length/shape before capping, scanning,
+//! or cloning, so floods refuse whole instead of truncating
+//! into a grant; benign in-cap inputs keep their exact prior
+//! results. Debug and audit echoes are bounded
+//! (head + length + tail hash). Real-hardware smoke is owed,
+//! not claimed: see [`TESTING_BACKLOG_OWED`].
 
 use crate::settings::Category;
 use crate::settings_bundle::Lang;
 use crate::settings_registry;
+use std::fmt;
+
+/// Owed verification, named in every bundle report: real-hardware
+/// multitasking (snap / alt-tab / workspaces), File Explorer
+/// options, and About / device-specification smoke on
+/// Windows/macOS/Linux. Owner: chief/hardware. Not claimed done;
+/// offline model tests only here.
+pub const TESTING_BACKLOG_OWED: &str = "owner chief/hardware: real-hardware multitasking, File Explorer options, and About smoke on Windows/macOS/Linux; not claimed done";
+
+/// Search query cap in chars; longer queries refuse whole
+/// (never truncated into a partial-token grant).
+pub const MAX_SEARCH_QUERY_CHARS: usize = 512;
+/// Distinct-token cap for [`search_pages`].
+pub const MAX_SEARCH_TOKENS: usize = 16;
+/// Total-token cap for [`search_pages_typo`].
+pub const MAX_TYPO_TOKENS: usize = 8;
+/// Per-token cap in chars; no catalog word/id segment is close.
+pub const MAX_SEARCH_TOKEN_CHARS: usize = 64;
+/// Page-id cap in bytes; the longest catalog id is 32 bytes.
+pub const MAX_PAGE_ID_BYTES: usize = 64;
+/// Per-side cap in chars for [`edit_distance`]; longer inputs
+/// refuse instead of truncating into a false small distance.
+pub const MAX_EDIT_DISTANCE_CHARS: usize = 64;
+/// Persisted nav-history cap in bytes; a full legitimate file
+/// (header + cursor + 50 ids) is under 1.8 KiB.
+pub const MAX_SETTINGS_NAV_TEXT_BYTES: usize = 4096;
+
+/// Unicode general category Cf (format) characters, by range.
+pub fn is_format_char(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}'
+        | '\u{0600}'..='\u{0605}'
+        | '\u{061c}'
+        | '\u{06dd}'
+        | '\u{070f}'
+        | '\u{0890}'..='\u{0891}'
+        | '\u{08e2}'
+        | '\u{180e}'
+        | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{206f}'
+        | '\u{feff}'
+        | '\u{fff9}'..='\u{fffb}'
+        | '\u{110bd}'
+        | '\u{110cd}'
+        | '\u{13430}'..='\u{1343f}'
+        | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d182}'
+        | '\u{e0001}'
+        | '\u{e0020}'..='\u{e007f}'
+    )
+}
+
+/// Whole invisible/default-ignorable class: Cf, variation
+/// selectors, tags (whole U+E0000..=U+E0FFF block), alphanumeric
+/// fillers (U+115F/U+1160/U+3164/U+FFA0), Braille blank
+/// (U+2800), Khmer inherent, grapheme joiner, unassigned
+/// Specials, and Zl/Zp separators.
+pub fn is_invisible_char(c: char) -> bool {
+    is_format_char(c)
+        || matches!(c,
+            '\u{034f}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180d}'
+            | '\u{2028}'..='\u{2029}'
+            | '\u{2065}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fff8}'
+            | '\u{e0000}'..='\u{e0fff}'
+        )
+}
+
+/// Bound a hostile string before echoing it (Debug, audit):
+/// at most 32 chars verbatim with control/invisible chars
+/// escaped, plus true byte length and a tail hash over bounded
+/// head/tail material, so distinct floods stay distinct without
+/// unbounded output or an unbounded scan. Benign short clean
+/// text is exact.
+pub fn bounded_echo(text: &str) -> String {
+    let mut chars = text.chars();
+    let mut head = String::new();
+    for c in chars.by_ref().take(32) {
+        if c.is_control() || is_invisible_char(c) {
+            head.push_str(&format!("\\u{{{:04x}}}", c as u32));
+        } else {
+            head.push(c);
+        }
+    }
+    if chars.next().is_none() {
+        return head;
+    }
+    // Hash only bounded head/tail bytes plus length; the middle
+    // of a flood is never scanned.
+    let bytes = text.as_bytes();
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in bytes
+        .iter()
+        .take(256)
+        .chain(bytes[bytes.len().saturating_sub(256)..].iter())
+    {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{head}...({} bytes, {hash:016x})", text.len())
+}
+
+/// True when `text` carries at least one visible alphanumeric:
+/// identity/search tokens made only of punctuation, spaces, or
+/// invisible fillers refuse instead of matching punctuation
+/// inside catalog haystacks.
+fn has_visible_alphanumeric(text: &str) -> bool {
+    text.chars()
+        .any(|c| c.is_alphanumeric() && !is_invisible_char(c))
+}
 
 /// The eleven top-level bundles, in sidebar order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -184,7 +315,7 @@ impl BackendStatus {
 }
 
 /// One of the 59 core pages.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct CorePage {
     /// Stable dotted id, e.g. `system.display`.
     pub id: &'static str,
@@ -199,6 +330,23 @@ pub struct CorePage {
     pub sibling: Option<&'static str>,
     pub status: BackendStatus,
     pub keywords: &'static str,
+}
+
+// Manual bounded Debug: forged pub fields pointing at huge
+// strings must not produce unbounded log output.
+impl fmt::Debug for CorePage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CorePage")
+            .field("id", &bounded_echo(self.id))
+            .field("bundle", &self.bundle)
+            .field("title", &bounded_echo(self.title))
+            .field("category", &self.category)
+            .field("ext_module", &self.ext_module.map(bounded_echo))
+            .field("sibling", &self.sibling.map(bounded_echo))
+            .field("status", &self.status)
+            .field("keywords", &bounded_echo(self.keywords))
+            .finish()
+    }
 }
 
 use BackendStatus::{Live, Locked, Mixed, Sibling, Stored};
@@ -788,7 +936,22 @@ pub const CORE_PAGES: &[CorePage] = &[
     ),
 ];
 
+/// Exact identity lookup. Judged before the catalog scan:
+/// over-long, padded, folded-case, invisible/control-decorated,
+/// or punctuation-only spellings refuse without scanning, and
+/// folding never grants identity (it is search discovery only).
+/// Benign catalog ids match exactly as before.
 pub fn page_by_id(id: &str) -> Option<&'static CorePage> {
+    if id.is_empty()
+        || id.len() > MAX_PAGE_ID_BYTES
+        || !has_visible_alphanumeric(id)
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'))
+        || !id.as_bytes()[0].is_ascii_alphanumeric()
+    {
+        return None;
+    }
     CORE_PAGES.iter().find(|p| p.id == id)
 }
 
@@ -801,12 +964,62 @@ pub fn pages_for_category(cat: Category) -> Vec<&'static CorePage> {
 }
 
 /// Deep-link that lands on this page's host category (and its
-/// extension section when it has one).
+/// extension section when it has one). Only the canonical
+/// catalog entry's fields are rendered: a forged page reusing a
+/// real id cannot inject a category/module, and an unknown id
+/// renders a bounded `unknown` row instead of echoing hostile
+/// text into the link. Catalog pages render exactly as before.
 pub fn deep_link(p: &CorePage) -> String {
-    match p.ext_module {
-        Some(module) => settings_registry::deep_link(p.category, &format!("ext.{module}.__header")),
-        None => settings_registry::deep_link(p.category, p.id),
+    let Some(canonical) = page_by_id(p.id) else {
+        return settings_registry::deep_link(p.category, "unknown");
+    };
+    match canonical.ext_module {
+        Some(module) => {
+            settings_registry::deep_link(canonical.category, &format!("ext.{module}.__header"))
+        }
+        None => settings_registry::deep_link(canonical.category, canonical.id),
     }
+}
+
+/// Judge a search query before capping, folding, or cloning:
+/// over-long queries, control/invisible decoration, over-long
+/// tokens, punctuation-only tokens, and token floods refuse
+/// whole (`None`) instead of truncating into a partial grant.
+/// Scanning stops at the first refusal past the caps, so a
+/// flood costs bounded work. Returns folded tokens; with
+/// `dedupe`, duplicates do not crowd a real token past the cap
+/// (proof18). Benign in-cap queries tokenize exactly as before.
+fn validated_query_tokens(query: &str, max_tokens: usize, dedupe: bool) -> Option<Vec<String>> {
+    use crate::settings_bundle::fold;
+    let mut count = 0usize;
+    for c in query.chars() {
+        count += 1;
+        if count > MAX_SEARCH_QUERY_CHARS {
+            return None;
+        }
+        if is_invisible_char(c)
+            || (c.is_control() && !matches!(c, '\t' | '\n' | '\r' | '\u{b}' | '\u{c}'))
+        {
+            return None;
+        }
+    }
+    let mut tokens: Vec<String> = Vec::new();
+    for tok in query.split_whitespace() {
+        if tok.chars().take(MAX_SEARCH_TOKEN_CHARS + 1).count() > MAX_SEARCH_TOKEN_CHARS
+            || !has_visible_alphanumeric(tok)
+        {
+            return None;
+        }
+        let folded = fold(tok);
+        if dedupe && tokens.iter().any(|t| t == &folded) {
+            continue;
+        }
+        if tokens.len() >= max_tokens {
+            return None;
+        }
+        tokens.push(folded);
+    }
+    Some(tokens)
 }
 
 /// Ranked page search for the sidebar/CLI/agent: every token must
@@ -814,21 +1027,18 @@ pub fn deep_link(p: &CorePage) -> String {
 /// or id. Returns pages in catalog order within equal score.
 pub fn search_pages(query: &str) -> Vec<&'static CorePage> {
     use crate::settings_bundle::fold;
-    let mut tokens: Vec<String> = Vec::new();
     // Dedupe before capping (proof18): duplicate tokens
     // must not crowd a real token past the cap, silently
     // dropping it from the every-token-must-match rule.
-    for tok in fold(&query.chars().take(512).collect::<String>()).split_whitespace() {
-        if !tokens.iter().any(|t| t == tok) {
-            tokens.push(tok.to_string());
-        }
-    }
-    if tokens.len() > 16 {
+    // Floods/invisible/punctuation-only tokens refuse whole
+    // in `validated_query_tokens`, before any clone or scan.
+    let Some(tokens) = validated_query_tokens(query, MAX_SEARCH_TOKENS, true) else {
         return Vec::new();
-    }
+    };
     if tokens.is_empty() {
         return Vec::new();
     }
+    let whole = tokens.join(" ");
     let mut scored: Vec<(u32, usize, &CorePage)> = CORE_PAGES
         .iter()
         .enumerate()
@@ -847,7 +1057,6 @@ pub fn search_pages(query: &str) -> Vec<&'static CorePage> {
             );
             // Whole-query exact id/title wins outright (deep-link
             // style queries: "system.display", "Display").
-            let whole = tokens.join(" ");
             let mut score = if p.id == whole {
                 10_000
             } else if title == whole {
@@ -901,6 +1110,54 @@ pub fn audit_catalog() -> Vec<String> {
         }
         if p.title.is_empty() || p.keywords.is_empty() {
             problems.push(format!("page {} missing title/keywords", p.id));
+        }
+        // Shape/invisible audit: catalog copy itself must stay
+        // visible, bounded, and identity-shaped, so search/nav
+        // hardening can never be undermined from inside the
+        // catalog. Offending values echo bounded/redacted only.
+        if page_by_id(p.id).is_none()
+            || !p.id.contains('.')
+            || p.id.contains("..")
+            || p.id.ends_with(['.', '-'])
+        {
+            problems.push(format!(
+                "page id {} is not identity-shaped",
+                bounded_echo(p.id)
+            ));
+        }
+        for (field, value, cap) in [
+            ("title", p.title, 128usize),
+            ("keywords", p.keywords, 512usize),
+        ] {
+            if value.chars().take(cap + 1).count() > cap
+                || !has_visible_alphanumeric(value)
+                || value
+                    .chars()
+                    .any(|c| c.is_control() || is_invisible_char(c))
+            {
+                problems.push(format!(
+                    "page {} {field} is not visible bounded text: {}",
+                    bounded_echo(p.id),
+                    bounded_echo(value)
+                ));
+            }
+        }
+        for (field, value) in [("ext_module", p.ext_module), ("sibling", p.sibling)] {
+            if let Some(value) = value {
+                if value.is_empty()
+                    || value.len() > MAX_PAGE_ID_BYTES
+                    || !has_visible_alphanumeric(value)
+                    || !value.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-')
+                    })
+                {
+                    problems.push(format!(
+                        "page {} {field} is not identity-shaped: {}",
+                        bounded_echo(p.id),
+                        bounded_echo(value)
+                    ));
+                }
+            }
         }
         match (p.status, p.ext_module, p.sibling) {
             (BackendStatus::Sibling, _, None) => {
@@ -971,6 +1228,33 @@ pub fn audit_catalog() -> Vec<String> {
         if pages_in_bundle(bundle).is_empty() {
             problems.push(format!("bundle {} has no pages", bundle.id()));
         }
+        for lang in Lang::ALL {
+            let label = bundle.label_lang(lang);
+            if !has_visible_alphanumeric(label)
+                || label
+                    .chars()
+                    .any(|c| c.is_control() || is_invisible_char(c))
+            {
+                problems.push(format!(
+                    "bundle {} label is not visible text: {}",
+                    bundle.id(),
+                    bounded_echo(label)
+                ));
+            }
+        }
+    }
+    for status in [Live, Mixed, Stored, Sibling, Locked] {
+        let label = status.label();
+        if !has_visible_alphanumeric(label)
+            || label
+                .chars()
+                .any(|c| c.is_control() || is_invisible_char(c))
+        {
+            problems.push(format!(
+                "status {status:?} label is not visible text: {}",
+                bounded_echo(label)
+            ));
+        }
     }
     problems
 }
@@ -986,11 +1270,31 @@ pub fn audit_catalog() -> Vec<String> {
 pub const MAX_SETTINGS_NAV: usize = 50;
 pub const SETTINGS_NAV_HEADER: &str = "crabby-settings-nav\t1";
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct SettingsNavHistory {
     entries: Vec<String>,
-    /// Index of the current entry; `entries.len()` when empty.
+    /// Index of the current entry; 0 when empty.
     cursor: usize,
+}
+
+// Manual bounded Debug: length plus a bounded head of bounded
+// echoes, never the whole (potentially forged) vec verbatim.
+impl fmt::Debug for SettingsNavHistory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SettingsNavHistory")
+            .field("entries_len", &self.entries.len())
+            .field(
+                "entries_head",
+                &self
+                    .entries
+                    .iter()
+                    .take(8)
+                    .map(|id| bounded_echo(id))
+                    .collect::<Vec<_>>(),
+            )
+            .field("cursor", &self.cursor)
+            .finish()
+    }
 }
 
 impl SettingsNavHistory {
@@ -1001,7 +1305,7 @@ impl SettingsNavHistory {
         self.entries.get(self.cursor).and_then(|id| page_by_id(id))
     }
     pub fn can_back(&self) -> bool {
-        self.cursor > 0 && !self.entries.is_empty()
+        self.cursor > 0 && self.cursor < self.entries.len()
     }
     pub fn can_forward(&self) -> bool {
         self.cursor + 1 < self.entries.len()
@@ -1013,26 +1317,30 @@ impl SettingsNavHistory {
         self.cursor
     }
 
-    /// Record opening `page_id`. Unknown ids and re-opening the
-    /// current page change nothing (returns false).
+    /// Record opening `page_id`. Unknown, folded, padded, or
+    /// invisible-decorated ids and re-opening the current page
+    /// change nothing (returns false); identity is judged
+    /// before any truncation or clone, and the canonical
+    /// catalog id is what gets stored.
     pub fn visit(&mut self, page_id: &str) -> bool {
-        if page_by_id(page_id).is_none() {
+        let Some(page) = page_by_id(page_id) else {
             return false;
-        }
+        };
         if self
             .entries
             .get(self.cursor)
-            .is_some_and(|id| id == page_id)
+            .is_some_and(|id| id == page.id)
         {
             return false;
         }
+        self.cursor = self.cursor.min(self.entries.len().saturating_sub(1));
         self.entries.truncate(self.cursor + 1);
         if self.entries.is_empty() {
             self.cursor = 0;
         } else {
             self.cursor += 1;
         }
-        self.entries.push(page_id.to_string());
+        self.entries.push(page.id.to_string());
         if self.entries.len() > MAX_SETTINGS_NAV {
             let excess = self.entries.len() - MAX_SETTINGS_NAV;
             self.entries.drain(..excess);
@@ -1065,43 +1373,115 @@ impl SettingsNavHistory {
         Some(format!("{} > {}", page.bundle.label(), page.title))
     }
 
+    /// Bounded serializer: only canonical catalog ids are
+    /// emitted (at most [`MAX_SETTINGS_NAV`]), with the cursor
+    /// clamped into the emitted range, so even a forged history
+    /// cannot inject extra lines/keys into the file or produce
+    /// unbounded output. Legitimate histories serialize exactly
+    /// as before and reparse to themselves.
     pub fn serialize(&self) -> String {
+        let ids: Vec<&'static str> = self
+            .entries
+            .iter()
+            .filter_map(|id| page_by_id(id).map(|p| p.id))
+            .take(MAX_SETTINGS_NAV)
+            .collect();
+        let cursor = if ids.is_empty() {
+            0
+        } else {
+            self.cursor.min(ids.len() - 1)
+        };
         let mut out = String::from(SETTINGS_NAV_HEADER);
         out.push('\n');
-        out.push_str(&format!("cursor\t{}\n", self.cursor));
-        for id in &self.entries {
+        out.push_str(&format!("cursor\t{cursor}\n"));
+        for id in ids {
             out.push_str(id);
             out.push('\n');
         }
         out
     }
 
-    /// Tolerant bounded parse: header required, unknown page ids
-    /// dropped, cursor clamped into range. A corrupt file yields
-    /// an empty history, never a panic or a phantom page.
+    /// Bounded parse, judged before scanning or cloning:
+    /// oversized text refuses whole by length alone; exact
+    /// header required; control/invisible decoration anywhere
+    /// refuses whole; at most one exact canonical `cursor` key
+    /// (folded/padded/malformed/duplicate cursor keys refuse
+    /// whole — a folded config key restricts, never grants);
+    /// entry lines must be exact catalog ids (unknown or
+    /// padded/folded lines are dropped, never trimmed into a
+    /// grant); more than [`MAX_SETTINGS_NAV`] valid entries
+    /// refuses whole instead of clamping. A numeric cursor
+    /// past the end still clamps into range, and a missing
+    /// cursor still defaults to the last entry, as before.
+    /// A corrupt file yields an empty history, never a panic
+    /// or a phantom page.
     pub fn deserialize(text: &str) -> SettingsNavHistory {
-        let mut nav = SettingsNavHistory::new();
+        let empty = SettingsNavHistory::new();
+        if text.len() > MAX_SETTINGS_NAV_TEXT_BYTES {
+            return empty;
+        }
+        if text
+            .chars()
+            .any(|c| is_invisible_char(c) || (c.is_control() && !matches!(c, '\t' | '\n' | '\r')))
+        {
+            return empty;
+        }
         let mut lines = text.lines();
         match lines.next() {
             Some(h) if h == SETTINGS_NAV_HEADER => {}
-            _ => return nav,
+            _ => return empty,
         }
         let mut cursor: Option<usize> = None;
-        for line in lines.take(MAX_SETTINGS_NAV * 4) {
-            if let Some(rest) = line.strip_prefix("cursor\t") {
-                cursor = rest.trim().parse::<usize>().ok();
+        // Canonical ids only, cloned to owned strings after the
+        // whole file has been judged.
+        let mut ids: Vec<&'static str> = Vec::new();
+        for line in lines {
+            if line.is_empty() {
                 continue;
             }
-            let id = line.trim();
-            if page_by_id(id).is_some() && nav.entries.len() < MAX_SETTINGS_NAV {
-                nav.entries.push(id.to_string());
+            if line
+                .trim_start()
+                .get(..6)
+                .is_some_and(|head| head.eq_ignore_ascii_case("cursor"))
+            {
+                let Some(rest) = line.strip_prefix("cursor\t") else {
+                    return empty;
+                };
+                if cursor.is_some()
+                    || rest.is_empty()
+                    || !rest.bytes().all(|b| b.is_ascii_digit())
+                    || (rest.len() > 1 && rest.starts_with('0'))
+                {
+                    return empty;
+                }
+                // Saturating accumulation: a huge canonical
+                // cursor clamps below, never overflows.
+                let mut value = 0usize;
+                for b in rest.bytes() {
+                    value = value
+                        .saturating_mul(10)
+                        .saturating_add(usize::from(b - b'0'))
+                        .min(MAX_SETTINGS_NAV);
+                }
+                cursor = Some(value);
+                continue;
             }
+            if let Some(page) = page_by_id(line) {
+                if ids.len() >= MAX_SETTINGS_NAV {
+                    return empty;
+                }
+                ids.push(page.id);
+            }
+            // Unknown/padded/folded lines drop; they never
+            // trim or fold into a granted entry.
         }
-        nav.cursor = match (cursor, nav.entries.len()) {
+        let mut nav = SettingsNavHistory::new();
+        nav.cursor = match (cursor, ids.len()) {
             (_, 0) => 0,
             (Some(c), len) => c.min(len - 1),
             (None, len) => len - 1,
         };
+        nav.entries = ids.iter().map(|id| id.to_string()).collect();
         nav
     }
 
@@ -1114,20 +1494,27 @@ impl SettingsNavHistory {
 
     /// Load a persisted history; missing/oversized/corrupt
     /// files yield an empty history (bounded read: a planted
-    /// huge file is never slurped whole).
+    /// huge file is never slurped whole, and an oversized file
+    /// refuses whole instead of granting its bounded prefix).
     pub fn load_from(path: &std::path::Path) -> SettingsNavHistory {
         use std::io::Read;
-        // Non-blocking regular-only open, prefix read kept:
-        // a FIFO at the nav path refuses promptly instead
-        // of hanging startup; an oversized file still
-        // yields its bounded head rows.
+        // Non-blocking regular-only open: a FIFO at the nav
+        // path refuses promptly instead of hanging startup.
         let Ok(file) = crate::core::open_regular_nonblocking(path, true) else {
             return SettingsNavHistory::new();
         };
-        let mut text = String::new();
-        if file.take(64 * 1024).read_to_string(&mut text).is_err() {
+        let mut bytes = Vec::new();
+        if file
+            .take(MAX_SETTINGS_NAV_TEXT_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.len() > MAX_SETTINGS_NAV_TEXT_BYTES
+        {
             return SettingsNavHistory::new();
         }
+        let Ok(text) = String::from_utf8(bytes) else {
+            return SettingsNavHistory::new();
+        };
         SettingsNavHistory::deserialize(&text)
     }
 }
@@ -1141,12 +1528,28 @@ pub fn settings_nav_path(data_dir: &std::path::Path) -> std::path::PathBuf {
 /// Bounded Damerau-Levenshtein distance: returns `None` as soon as the
 /// distance provably exceeds `max`, so typo search over the
 /// catalog stays trivially cheap and long inputs cannot blow up.
+/// Both sides are judged before cloning: over-long
+/// (> [`MAX_EDIT_DISTANCE_CHARS`] chars) or control/invisible-
+/// decorated inputs refuse instead of truncating into a false
+/// small distance; scanning stops just past the cap. Benign
+/// in-cap inputs keep their exact distance.
 pub fn edit_distance(a: &str, b: &str, max: usize) -> Option<usize> {
-    let a: Vec<char> = a.chars().take(64).collect();
-    let b: Vec<char> = b.chars().take(64).collect();
-    if a.len().abs_diff(b.len()) > max {
+    fn judged_len(s: &str) -> Option<usize> {
+        let mut count = 0usize;
+        for c in s.chars() {
+            count += 1;
+            if count > MAX_EDIT_DISTANCE_CHARS || c.is_control() || is_invisible_char(c) {
+                return None;
+            }
+        }
+        Some(count)
+    }
+    let (a_len, b_len) = (judged_len(a)?, judged_len(b)?);
+    if a_len.abs_diff(b_len) > max {
         return None;
     }
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
     let mut prev2: Vec<usize> = vec![0; b.len() + 1];
     let mut prev: Vec<usize> = (0..=b.len()).collect();
     let mut cur: Vec<usize> = vec![0; b.len() + 1];
@@ -1181,11 +1584,12 @@ pub fn edit_distance(a: &str, b: &str, max: usize) -> Option<usize> {
 /// Ranked by total distance, then catalog order.
 pub fn search_pages_typo(query: &str) -> Vec<&'static CorePage> {
     use crate::settings_bundle::fold;
-    let tokens: Vec<String> = fold(&query.chars().take(512).collect::<String>())
-        .split_whitespace()
-        .take(8)
-        .map(str::to_string)
-        .collect();
+    // Judged before capping/cloning like `search_pages`: a
+    // ninth token, an over-long query/token, or invisible
+    // decoration refuses whole instead of being dropped.
+    let Some(tokens) = validated_query_tokens(query, MAX_TYPO_TOKENS, false) else {
+        return Vec::new();
+    };
     if tokens.is_empty() || tokens.iter().any(|t| t.chars().count() < 4) {
         return Vec::new();
     }
@@ -1202,11 +1606,17 @@ pub fn search_pages_typo(query: &str) -> Vec<&'static CorePage> {
             for tok in &tokens {
                 let budget = if tok.chars().count() >= 8 { 2 } else { 1 };
                 // A word the token prefixes (or vice versa) is a
-                // near miss worth 1, e.g. "bluetoot" -> bluetooth.
+                // near miss worth 1, e.g. "bluetoot" -> bluetooth,
+                // but only within a small length difference: a
+                // long suffix/prefix flood sharing a short word
+                // is not a near miss.
+                let tok_len = tok.chars().count();
                 let best = words
                     .iter()
                     .filter_map(|w| {
-                        if w.starts_with(tok.as_str()) || tok.starts_with(w) {
+                        if (w.starts_with(tok.as_str()) || tok.starts_with(w))
+                            && tok_len.abs_diff(w.chars().count()) <= 2
+                        {
                             Some(1)
                         } else {
                             edit_distance(tok, w, budget)
@@ -1453,5 +1863,451 @@ mod proof18_tests {
             "17th token silently ignored"
         );
         assert!(!search_pages("display display").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    const INVISIBLE: &[char] = &[
+        '\u{00ad}',
+        '\u{0600}',
+        '\u{061c}',
+        '\u{06dd}',
+        '\u{070f}',
+        '\u{0890}',
+        '\u{08e2}',
+        '\u{180e}',
+        '\u{200b}',
+        '\u{200f}',
+        '\u{202a}',
+        '\u{202e}',
+        '\u{2060}',
+        '\u{2064}',
+        '\u{2066}',
+        '\u{206f}',
+        '\u{feff}',
+        '\u{fff9}',
+        '\u{110bd}',
+        '\u{13430}',
+        '\u{1bca0}',
+        '\u{1d173}',
+        '\u{e0001}',
+        '\u{e0020}',
+        '\u{e007f}',
+        '\u{034f}',
+        '\u{115f}',
+        '\u{1160}',
+        '\u{17b4}',
+        '\u{180b}',
+        '\u{2028}',
+        '\u{2029}',
+        '\u{2065}',
+        '\u{2800}',
+        '\u{3164}',
+        '\u{fe0f}',
+        '\u{ffa0}',
+        '\u{fff0}',
+        '\u{e0000}',
+        '\u{e0fff}',
+    ];
+
+    #[test]
+    fn hardening_focus_pages_honest_and_exact() {
+        // Multitasking / Explorer options / About: Mixed, never
+        // upgraded to Live, exact host category + ext module.
+        let multi = page_by_id("system.multitasking").unwrap();
+        assert_eq!(
+            (multi.bundle, multi.category, multi.ext_module, multi.status),
+            (
+                Bundle::System,
+                Category::Personalization,
+                Some("multitasking"),
+                Mixed
+            )
+        );
+        let explorer = page_by_id("personalization.explorer-options").unwrap();
+        assert_eq!(
+            (
+                explorer.bundle,
+                explorer.category,
+                explorer.ext_module,
+                explorer.status
+            ),
+            (
+                Bundle::Personalization,
+                Category::Personalization,
+                Some("explorer_options"),
+                Mixed
+            )
+        );
+        let about = page_by_id("system.about").unwrap();
+        assert_eq!(
+            (about.bundle, about.category, about.ext_module, about.status),
+            (
+                Bundle::System,
+                Category::Update,
+                Some("system_update"),
+                Mixed
+            )
+        );
+        assert_eq!(audit_catalog(), Vec::<String>::new());
+        assert_eq!(search_pages("multitasking")[0].id, "system.multitasking");
+        assert_eq!(
+            search_pages("explorer")[0].id,
+            "personalization.explorer-options"
+        );
+        assert_eq!(
+            search_pages("hidden files")[0].id,
+            "personalization.explorer-options"
+        );
+        assert_eq!(search_pages("about")[0].id, "system.about");
+        assert_eq!(
+            search_pages_typo("multitaskng")[0].id,
+            "system.multitasking"
+        );
+        assert_eq!(
+            search_pages_typo("explorerr")[0].id,
+            "personalization.explorer-options"
+        );
+        assert_eq!(search_pages_typo("abotu")[0].id, "system.about");
+        for p in [multi, explorer, about] {
+            let (cat, _row) = settings_registry::parse_deep_link(&deep_link(p)).unwrap();
+            assert_eq!(cat, Some(p.category));
+        }
+        assert!(TESTING_BACKLOG_OWED.contains("owner chief/hardware"));
+        assert!(TESTING_BACKLOG_OWED.contains("real-hardware"));
+        assert!(TESTING_BACKLOG_OWED.contains("not claimed done"));
+    }
+
+    #[test]
+    fn hardening_invisible_class_refuses_identity_and_search() {
+        for &c in INVISIBLE {
+            assert!(is_invisible_char(c), "U+{:04X}", c as u32);
+            assert!(
+                page_by_id(&format!("system{c}.display")).is_none(),
+                "U+{:04X}",
+                c as u32
+            );
+            assert!(
+                search_pages(&format!("dis{c}play")).is_empty(),
+                "U+{:04X}",
+                c as u32
+            );
+            assert!(
+                search_pages(&format!("display{c}")).is_empty(),
+                "U+{:04X}",
+                c as u32
+            );
+            assert!(
+                search_pages_typo(&format!("bluet{c}oth")).is_empty(),
+                "U+{:04X}",
+                c as u32
+            );
+            assert_eq!(edit_distance(&format!("display{c}"), "display", 2), None);
+            let mut nav = SettingsNavHistory::new();
+            assert!(!nav.visit(&format!("system.display{c}")));
+            assert!(nav.entries().is_empty());
+        }
+        // Benign twins stay exact.
+        assert_eq!(page_by_id("system.display").unwrap().title, "Display");
+        assert_eq!(search_pages("display")[0].id, "system.display");
+        assert_eq!(edit_distance("display", "display", 0), Some(0));
+    }
+
+    #[test]
+    fn hardening_identity_folded_padded_punctuation_refused() {
+        for id in [
+            "System.Display",
+            "SYSTEM.DISPLAY",
+            " system.display",
+            "system.display ",
+            "system.display\n",
+            "system..display",
+            ".system.display",
+            "system.display.",
+            "system/display",
+            "system_display",
+            "systém.display",
+            ".",
+            "-",
+            "&",
+            "",
+        ] {
+            assert!(page_by_id(id).is_none(), "{id:?}");
+        }
+        assert!(page_by_id(&"a".repeat(10_000)).is_none());
+        // Search discovery still folds case (not identity).
+        assert_eq!(search_pages("DISPLAY")[0].id, "system.display");
+        // Punctuation-only tokens never match haystack punctuation.
+        for q in [".", "-", "&", "---", "...", "display .", "display -"] {
+            assert!(search_pages(q).is_empty(), "{q:?}");
+        }
+    }
+
+    #[test]
+    fn hardening_search_floods_refuse_whole_benign_exact() {
+        // Boundary twin: 512 chars exact, 513 refuses whole
+        // instead of truncating the excess away.
+        let at_cap = format!("display{}", " ".repeat(MAX_SEARCH_QUERY_CHARS - 7));
+        assert_eq!(at_cap.chars().count(), MAX_SEARCH_QUERY_CHARS);
+        assert_eq!(search_pages(&at_cap)[0].id, "system.display");
+        assert!(search_pages(&format!("{at_cap} ")).is_empty());
+        assert!(search_pages(&format!("display {}", "x ".repeat(10_000))).is_empty());
+        assert!(search_pages(&"display ".repeat(10_000)).is_empty());
+        // 17 distinct tokens refuse; duplicates still dedupe.
+        assert!(search_pages("display a b c d e f g h i j k l m n o p").is_empty());
+        assert_eq!(
+            search_pages("display display display")[0].id,
+            "system.display"
+        );
+        // Over-long token refuses.
+        assert!(search_pages(&"a".repeat(MAX_SEARCH_TOKEN_CHARS + 1)).is_empty());
+        // Benign ranking twins exact.
+        assert_eq!(search_pages("system.display")[0].id, "system.display");
+        assert_eq!(search_pages("print")[0].id, "devices.printers");
+        assert!(search_pages("wifi\tdns")
+            .iter()
+            .any(|p| p.id == "network.wifi-ethernet"));
+        assert!(search_pages("sistema")
+            .iter()
+            .any(|p| p.bundle == Bundle::System));
+    }
+
+    #[test]
+    fn hardening_typo_and_edit_distance_floods_bounded() {
+        // Ninth token refuses whole, never dropped.
+        assert!(search_pages_typo(&"bluetoth ".repeat(MAX_TYPO_TOKENS + 1)).is_empty());
+        assert!(search_pages_typo(&"bluetoth ".repeat(MAX_TYPO_TOKENS))
+            .iter()
+            .any(|p| p.id == "devices.bluetooth"));
+        assert!(search_pages_typo(&format!("bluetoth{}", " ".repeat(600))).is_empty());
+        // Prefix flood sharing a word is not a near miss.
+        assert!(!search_pages_typo("bluetoothxxxxxx")
+            .iter()
+            .any(|p| p.id == "devices.bluetooth"));
+        assert!(search_pages_typo("bluetoo")
+            .iter()
+            .any(|p| p.id == "devices.bluetooth"));
+        // Edit distance: judged before clone/cap.
+        let at_cap = "a".repeat(MAX_EDIT_DISTANCE_CHARS);
+        assert_eq!(edit_distance(&at_cap, &at_cap, 0), Some(0));
+        let over = "a".repeat(MAX_EDIT_DISTANCE_CHARS + 1);
+        assert_eq!(edit_distance(&over, &over, 0), None);
+        assert_eq!(edit_distance(&"a".repeat(100_000), "a", usize::MAX), None);
+        assert_eq!(edit_distance("dispaly", "display", 1), Some(1));
+        assert_eq!(edit_distance("", "", 0), Some(0));
+        assert_eq!(edit_distance("", "a", 1), Some(1));
+        assert_eq!(edit_distance("abc", "xyz", usize::MAX), Some(3));
+        assert_eq!(edit_distance("a\u{7}b", "ab", 2), None);
+    }
+
+    #[test]
+    fn hardening_bounded_echo_and_debug() {
+        assert_eq!(bounded_echo("Display"), "Display");
+        assert_eq!(bounded_echo("a\u{200b}b"), "a\\u{200b}b");
+        let flood = format!("{}tail-marker", "a".repeat(10_000));
+        let echo = bounded_echo(&flood);
+        assert!(echo.len() < 90, "{echo}");
+        assert!(echo.contains("(10011 bytes,"), "{echo}");
+        // Distinct tails hash distinctly at the same length.
+        let other = format!("{}tail-markeR", "a".repeat(10_000));
+        assert_ne!(echo, bounded_echo(&other));
+
+        let mut forged = *page_by_id("system.display").unwrap();
+        forged.title = Box::leak("t".repeat(5_000).into_boxed_str());
+        forged.keywords = Box::leak("k".repeat(5_000).into_boxed_str());
+        forged.ext_module = Some(Box::leak("m".repeat(5_000).into_boxed_str()));
+        let debug = format!("{forged:?}");
+        assert!(debug.len() < 700, "{}", debug.len());
+        assert!(debug.contains("5000 bytes"), "{debug}");
+
+        let nav = SettingsNavHistory {
+            entries: vec!["x".repeat(5_000); 10_000],
+            cursor: 9_999,
+        };
+        let debug = format!("{nav:?}");
+        assert!(debug.len() < 700, "{}", debug.len());
+        assert!(debug.contains("entries_len: 10000"), "{debug}");
+    }
+
+    #[test]
+    fn hardening_deep_link_forged_fields_never_inject() {
+        let canonical = page_by_id("system.multitasking").unwrap();
+        let mut forged = *canonical;
+        forged.category = Category::Display;
+        forged.ext_module = Some(Box::leak(
+            "evil/../../x\ncursor\t0".repeat(100).into_boxed_str(),
+        ));
+        assert_eq!(deep_link(&forged), deep_link(canonical));
+
+        let mut unknown = *canonical;
+        unknown.id = Box::leak(format!("evil\n{}", "x".repeat(5_000)).into_boxed_str());
+        let link = deep_link(&unknown);
+        assert!(link.len() < 64, "{link}");
+        assert!(!link.contains('\n'));
+        assert!(link.ends_with("/unknown"), "{link}");
+    }
+
+    #[test]
+    fn hardening_nav_serialize_reparse_no_injection() {
+        // Benign exact round-trip.
+        let mut nav = SettingsNavHistory::new();
+        assert!(nav.visit("system.multitasking"));
+        assert!(nav.visit("personalization.explorer-options"));
+        assert!(nav.visit("system.about"));
+        assert_eq!(nav.back().unwrap().id, "personalization.explorer-options");
+        let text = nav.serialize();
+        assert_eq!(
+            text,
+            "crabby-settings-nav\t1\ncursor\t1\nsystem.multitasking\npersonalization.explorer-options\nsystem.about\n"
+        );
+        let back = SettingsNavHistory::deserialize(&text);
+        assert_eq!(back.entries(), nav.entries());
+        assert_eq!(back.cursor(), nav.cursor());
+        assert_eq!(
+            back.breadcrumb().unwrap(),
+            "Personalization > File Explorer Options"
+        );
+        // CRLF twin parses the same.
+        let crlf = SettingsNavHistory::deserialize(&text.replace('\n', "\r\n"));
+        assert_eq!(crlf.entries(), nav.entries());
+
+        // Forged entries cannot inject lines/keys; output is
+        // bounded canonical ids only and reparses to itself.
+        let forged = SettingsNavHistory {
+            entries: vec![
+                "system.display".to_string(),
+                "evil\ncursor\t0".to_string(),
+                "x".repeat(100_000),
+                "system.about".to_string(),
+            ],
+            cursor: 99,
+        };
+        let text = forged.serialize();
+        assert_eq!(
+            text,
+            "crabby-settings-nav\t1\ncursor\t1\nsystem.display\nsystem.about\n"
+        );
+        let back = SettingsNavHistory::deserialize(&text);
+        assert_eq!(back.entries(), ["system.display", "system.about"]);
+        assert_eq!(back.cursor(), 1);
+    }
+
+    #[test]
+    fn hardening_nav_deserialize_judges_before_cap() {
+        let header = "crabby-settings-nav\t1\n";
+        // Benign tolerance twins: bogus dropped, cursor clamps,
+        // missing cursor defaults to last.
+        let nav = SettingsNavHistory::deserialize(&format!(
+            "{header}cursor\t99\nsystem.display\nbogus.page\n"
+        ));
+        assert_eq!(nav.current().unwrap().id, "system.display");
+        let nav =
+            SettingsNavHistory::deserialize(&format!("{header}system.display\nsystem.about\n"));
+        assert_eq!(nav.current().unwrap().id, "system.about");
+        // Padded/folded entry lines drop, never trim into a grant.
+        let nav = SettingsNavHistory::deserialize(&format!(
+            "{header} system.display\nSystem.About\nsystem.about\n"
+        ));
+        assert_eq!(nav.entries(), ["system.about"]);
+        // Folded/padded/malformed/duplicate cursor keys refuse
+        // whole: a folded config key restricts, never grants.
+        for bad in [
+            "Cursor\t0\nsystem.display\n",
+            " cursor\t0\nsystem.display\n",
+            "cursor 0\nsystem.display\n",
+            "cursor\t01\nsystem.display\n",
+            "cursor\t+1\nsystem.display\n",
+            "cursor\t1 \nsystem.display\n",
+            "cursor\tabc\nsystem.display\n",
+            "cursor\t0\ncursor\t0\nsystem.display\n",
+            "cursorfoo\nsystem.display\n",
+        ] {
+            assert!(
+                SettingsNavHistory::deserialize(&format!("{header}{bad}"))
+                    .entries()
+                    .is_empty(),
+                "{bad:?}"
+            );
+        }
+        // Invisible decoration anywhere refuses whole.
+        assert!(
+            SettingsNavHistory::deserialize(&format!("{header}system.display\u{200b}\n"))
+                .entries()
+                .is_empty()
+        );
+        // More than the cap of valid entries refuses whole
+        // instead of clamping to the first 50.
+        let mut text = format!("{header}cursor\t0\n");
+        for i in 0..=MAX_SETTINGS_NAV {
+            text.push_str(if i % 2 == 0 {
+                "system.display\n"
+            } else {
+                "system.about\n"
+            });
+        }
+        assert!(SettingsNavHistory::deserialize(&text).entries().is_empty());
+        let mut text = format!("{header}cursor\t0\n");
+        for i in 0..MAX_SETTINGS_NAV {
+            text.push_str(if i % 2 == 0 {
+                "system.display\n"
+            } else {
+                "system.about\n"
+            });
+        }
+        assert_eq!(
+            SettingsNavHistory::deserialize(&text).entries().len(),
+            MAX_SETTINGS_NAV
+        );
+        // Oversized text refuses by length alone; exactly at
+        // cap with blank padding still parses.
+        let valid = format!("{header}cursor\t0\nsystem.display\n");
+        let padded = format!(
+            "{valid}{}",
+            "\n".repeat(MAX_SETTINGS_NAV_TEXT_BYTES - valid.len())
+        );
+        assert_eq!(padded.len(), MAX_SETTINGS_NAV_TEXT_BYTES);
+        assert_eq!(
+            SettingsNavHistory::deserialize(&padded).entries(),
+            ["system.display"]
+        );
+        assert!(SettingsNavHistory::deserialize(&format!("{padded}\n"))
+            .entries()
+            .is_empty());
+        assert!(
+            SettingsNavHistory::deserialize(&format!("{valid}{}", "x".repeat(100_000)))
+                .entries()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn hardening_nav_load_oversized_refuses_whole() {
+        let dir = std::env::temp_dir().join(format!("crabby-nav-hardening-{}", std::process::id()));
+        let path = settings_nav_path(&dir);
+        let mut nav = SettingsNavHistory::new();
+        assert!(nav.visit("system.about"));
+        nav.save_to(&path).unwrap();
+        assert_eq!(
+            SettingsNavHistory::load_from(&path).entries(),
+            nav.entries()
+        );
+        // Valid head plus flood tail: empty, not a prefix grant.
+        std::fs::write(
+            &path,
+            format!(
+                "{}{}",
+                nav.serialize(),
+                "x".repeat(MAX_SETTINGS_NAV_TEXT_BYTES)
+            ),
+        )
+        .unwrap();
+        assert!(SettingsNavHistory::load_from(&path).entries().is_empty());
+        // Invalid UTF-8 refuses.
+        std::fs::write(&path, [0xff, 0xfe, 0xfd]).unwrap();
+        assert!(SettingsNavHistory::load_from(&path).entries().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

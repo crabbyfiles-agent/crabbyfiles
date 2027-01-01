@@ -111,6 +111,11 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
             ));
         }
     }
+    if crate::credential_shaped(text) {
+        return Err(format!(
+            "readability {what} carries credential-shaped material; refusing to store secrets"
+        ));
+    }
     // URL credentials, with or without a scheme: an authority
     // carrying '@' (or an encoded separator) before the path.
     for marker in ["://", "//"] {
@@ -165,6 +170,12 @@ impl Snapshot {
     }
     /// Spec: `label:words:sentences:grade_x10`.
     pub fn parse_spec(spec: &str) -> Result<Snapshot, String> {
+        if spec.len() > crate::MAX_SPEC_BYTES {
+            return Err(format!(
+                "spec over {} bytes; refusing, not truncating",
+                crate::MAX_SPEC_BYTES
+            ));
+        }
         let parts: Vec<&str> = spec.split(':').collect();
         if parts.len() != 4 {
             return Err(format!(
@@ -257,6 +268,12 @@ pub fn analyse(text: &str) -> Result<Analysis, String> {
                 "readability text carries {marker} material; refusing to analyse secrets"
             ));
         }
+    }
+    if crate::credential_shaped(text) {
+        return Err(
+            "readability text carries credential-shaped material; refusing to analyse secrets"
+                .to_string(),
+        );
     }
     let words: Vec<&str> = text.split_whitespace().collect();
     if words.is_empty() {

@@ -2133,3 +2133,346 @@ mod lane3_1511_tests {
         );
     }
 }
+
+// ---------- named presets (planning only) ----------
+
+/// A named bundle of quick-settings targets picked in one
+/// gesture. A preset is only a plan: [`QuickState::preset_plan`]
+/// computes the [`Change`] list and every system change in it
+/// still goes through plan + confirm + backend. Nothing here
+/// applies anything by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum QuickPreset {
+    /// Do Not Disturb on, output muted.
+    Focus,
+    /// Full brightness, audible output, banners silenced,
+    /// radios up, performance profile.
+    Presentation,
+    /// Airplane mode (radios remembered), dimmer, power saver.
+    Travel,
+    /// Night light and dark mode on, dim and quiet.
+    Evening,
+    /// Factory defaults for every preset-managed field
+    /// (schedules and battery are not preset fields).
+    Defaults,
+}
+
+impl QuickPreset {
+    pub const ALL: [QuickPreset; 5] = [
+        QuickPreset::Focus,
+        QuickPreset::Presentation,
+        QuickPreset::Travel,
+        QuickPreset::Evening,
+        QuickPreset::Defaults,
+    ];
+    pub fn id(self) -> &'static str {
+        match self {
+            QuickPreset::Focus => "focus",
+            QuickPreset::Presentation => "presentation",
+            QuickPreset::Travel => "travel",
+            QuickPreset::Evening => "evening",
+            QuickPreset::Defaults => "defaults",
+        }
+    }
+    /// Exact id lookup; oversized/non-ASCII input is refused
+    /// before comparison, so a forged megabyte id costs a
+    /// length check and never partially matches a preset.
+    pub fn from_id(s: &str) -> Option<QuickPreset> {
+        if s.len() > 32 || !s.is_ascii() {
+            return None;
+        }
+        QuickPreset::ALL.into_iter().find(|p| p.id() == s)
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            QuickPreset::Focus => "Focus",
+            QuickPreset::Presentation => "Presentation",
+            QuickPreset::Travel => "Travel",
+            QuickPreset::Evening => "Evening",
+            QuickPreset::Defaults => "Defaults",
+        }
+    }
+    pub fn detail(self) -> &'static str {
+        match self {
+            QuickPreset::Focus => "Do Not Disturb on, output muted",
+            QuickPreset::Presentation => {
+                "Full brightness, audible output, banners silenced, radios on"
+            }
+            QuickPreset::Travel => "Airplane mode, dimmer panel, power saver",
+            QuickPreset::Evening => "Night light and dark mode, dim and quiet",
+            QuickPreset::Defaults => "Restore the default quick settings",
+        }
+    }
+}
+
+/// The computed plan for one preset against one state.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PresetPlan {
+    pub preset: QuickPreset,
+    /// Changes still needed, in safe apply order (airplane
+    /// released before radios come up; volume before mute so
+    /// a volume step cannot undo a planned mute). Empty when
+    /// the state already matches the preset.
+    pub changes: Vec<Change>,
+    /// How many changes are system changes needing confirm;
+    /// the rest are Crabby-local preferences.
+    pub system_changes: usize,
+    pub requires_confirmation: bool,
+    /// One human-readable line per change (names/targets only).
+    pub lines: Vec<String>,
+    /// Advisory cautions to show before confirming.
+    pub warnings: Vec<String>,
+}
+
+impl PresetPlan {
+    pub fn is_noop(&self) -> bool {
+        self.changes.is_empty()
+    }
+    pub fn summary(&self) -> String {
+        if self.is_noop() {
+            format!("{} is already active", self.preset.label())
+        } else {
+            format!(
+                "{}: {} change{} ({} need{} confirmation)",
+                self.preset.label(),
+                self.changes.len(),
+                if self.changes.len() == 1 { "" } else { "s" },
+                self.system_changes,
+                if self.system_changes == 1 { "s" } else { "" }
+            )
+        }
+    }
+}
+
+impl QuickState {
+    fn preset_targets(preset: QuickPreset) -> Vec<Change> {
+        use Change::{Muted, PowerProfile as Profile, Slider as Sl, Toggle as Tg};
+        match preset {
+            QuickPreset::Focus => vec![Tg(Toggle::DoNotDisturb, true), Muted(true)],
+            QuickPreset::Presentation => vec![
+                Tg(Toggle::Airplane, false),
+                Tg(Toggle::Wifi, true),
+                Tg(Toggle::DoNotDisturb, true),
+                Tg(Toggle::NightLight, false),
+                Sl(Slider::Brightness, 100),
+                Sl(Slider::Volume, 70),
+                Muted(false),
+                Profile(PowerProfile::Performance),
+            ],
+            QuickPreset::Travel => vec![
+                Tg(Toggle::Airplane, true),
+                Tg(Toggle::DoNotDisturb, true),
+                Sl(Slider::Brightness, 40),
+                Profile(PowerProfile::PowerSaver),
+            ],
+            QuickPreset::Evening => vec![
+                Tg(Toggle::NightLight, true),
+                Tg(Toggle::DarkMode, true),
+                Sl(Slider::Brightness, 35),
+                Sl(Slider::Volume, 25),
+            ],
+            QuickPreset::Defaults => {
+                let d = QuickState::default();
+                vec![
+                    Tg(Toggle::Airplane, d.airplane),
+                    Tg(Toggle::Wifi, d.wifi),
+                    Tg(Toggle::Bluetooth, d.bluetooth),
+                    Tg(Toggle::DoNotDisturb, d.dnd),
+                    Tg(Toggle::NightLight, d.night_light),
+                    Tg(Toggle::DarkMode, d.dark_mode),
+                    Sl(Slider::Brightness, d.brightness),
+                    Sl(Slider::Volume, d.volume),
+                    Muted(d.muted),
+                    Profile(d.power_profile),
+                ]
+            }
+        }
+    }
+
+    /// Plan that takes this state to `preset`. The diff is
+    /// simulated on a clone in apply order and a target is
+    /// kept only when it moves the clone, so side effects are
+    /// exact: leaving airplane restores saved radios (a later
+    /// Wi-Fi-on target is then dropped) and a volume step
+    /// unmutes (a later explicit unmute is dropped). Applying
+    /// the changes and re-planning is a no-op for coherent
+    /// state. A forged out-of-range slider counts as not
+    /// matching even when clamped to the target, so the plan
+    /// repairs it instead of claiming the preset is active.
+    pub fn preset_plan(&self, preset: QuickPreset) -> PresetPlan {
+        let mut sim = self.clone();
+        let mut changes = Vec::new();
+        for target in Self::preset_targets(preset) {
+            let forged = match &target {
+                Change::Slider(Slider::Brightness, _) => {
+                    !(Slider::Brightness.floor()..=100).contains(&sim.brightness)
+                }
+                Change::Slider(Slider::Volume, _) => sim.volume > 100,
+                _ => false,
+            };
+            let before = sim.clone();
+            sim.apply(&target);
+            if forged || sim != before {
+                changes.push(target);
+            }
+        }
+        let system_changes = changes
+            .iter()
+            .filter(|c| match c {
+                Change::Toggle(t, _) => t.is_system(),
+                _ => true,
+            })
+            .count();
+        let mut warnings = Vec::new();
+        if preset == QuickPreset::Presentation
+            && self.battery.as_ref().map(|b| b.is_low()).unwrap_or(false)
+        {
+            warnings.push(
+                "Battery is low and unplugged; full brightness and the \
+                 Performance profile will drain it faster"
+                    .into(),
+            );
+        }
+        if preset == QuickPreset::Travel && !self.airplane && (self.wifi || self.bluetooth) {
+            warnings.push(
+                "Airplane mode turns Wi-Fi and Bluetooth off; their state \
+                 is remembered and restored when it turns off"
+                    .into(),
+            );
+        }
+        if preset == QuickPreset::Focus && !self.muted {
+            warnings.push("Output will be muted; volume level is kept".into());
+        }
+        PresetPlan {
+            preset,
+            lines: changes.iter().map(|c| c.describe()).collect(),
+            requires_confirmation: system_changes > 0,
+            changes,
+            system_changes,
+            warnings,
+        }
+    }
+
+    /// The preset this state already matches, if any (first
+    /// match in [`QuickPreset::ALL`] order, deterministically).
+    pub fn active_preset(&self) -> Option<QuickPreset> {
+        QuickPreset::ALL
+            .into_iter()
+            .find(|p| self.preset_plan(*p).is_noop())
+    }
+}
+
+#[cfg(test)]
+mod scope_preset_tests {
+    use super::*;
+
+    #[test]
+    fn scope_preset_focus_plan_and_idempotence() {
+        let mut s = QuickState::default();
+        let plan = s.preset_plan(QuickPreset::Focus);
+        assert_eq!(
+            plan.changes,
+            vec![
+                Change::Toggle(Toggle::DoNotDisturb, true),
+                Change::Muted(true)
+            ]
+        );
+        assert_eq!(plan.system_changes, 1); // mute is system, DND local
+        assert!(plan.requires_confirmation);
+        assert!(plan.summary().contains("Focus: 2 changes"));
+        for change in &plan.changes {
+            s.apply(change);
+        }
+        assert!(s.preset_plan(QuickPreset::Focus).is_noop());
+        assert_eq!(s.active_preset(), Some(QuickPreset::Focus));
+    }
+
+    #[test]
+    fn scope_preset_presentation_restores_radios_without_redundant_changes() {
+        let mut s = QuickState {
+            bluetooth: true,
+            muted: true,
+            ..Default::default()
+        };
+        s.apply(&Change::Toggle(Toggle::Airplane, true));
+        let plan = s.preset_plan(QuickPreset::Presentation);
+        // Airplane-off restores Wi-Fi; the volume step unmutes.
+        assert!(!plan.changes.contains(&Change::Toggle(Toggle::Wifi, true)));
+        assert!(!plan.changes.contains(&Change::Muted(false)));
+        assert_eq!(
+            plan.changes.first(),
+            Some(&Change::Toggle(Toggle::Airplane, false))
+        );
+        for change in &plan.changes {
+            s.apply(change);
+        }
+        assert!(s.wifi && s.bluetooth && !s.airplane && !s.muted);
+        assert_eq!((s.brightness, s.volume), (100, 70));
+        assert!(s.preset_plan(QuickPreset::Presentation).is_noop());
+    }
+
+    #[test]
+    fn scope_preset_travel_then_defaults_round_trip() {
+        let mut s = QuickState::default();
+        let plan = s.preset_plan(QuickPreset::Travel);
+        assert!(plan.warnings.iter().any(|w| w.contains("remembered")));
+        for change in &plan.changes {
+            s.apply(change);
+        }
+        assert!(s.airplane && !s.wifi && s.dnd);
+        assert!(s.preset_plan(QuickPreset::Travel).is_noop());
+        for change in &s.preset_plan(QuickPreset::Defaults).changes.clone() {
+            s.apply(change);
+        }
+        let d = QuickState::default();
+        assert_eq!(
+            (s.wifi, s.brightness, s.volume),
+            (d.wifi, d.brightness, d.volume)
+        );
+        assert!(s.preset_plan(QuickPreset::Defaults).is_noop());
+        assert_eq!(d.active_preset(), Some(QuickPreset::Defaults));
+    }
+
+    #[test]
+    fn scope_preset_ids_bounded_and_forged_state_not_active() {
+        for preset in QuickPreset::ALL {
+            assert_eq!(QuickPreset::from_id(preset.id()), Some(preset));
+            assert!(!preset.label().is_empty() && !preset.detail().is_empty());
+        }
+        for bad in ["", "Focus", "focus ", "focus\0"] {
+            assert_eq!(QuickPreset::from_id(bad), None, "{bad:?}");
+        }
+        assert_eq!(QuickPreset::from_id(&"x".repeat(1_000_000)), None);
+        assert_eq!(QuickPreset::from_id(&"é".repeat(10_000)), None);
+        // Forged percent clamps to the target but is not active.
+        let mut s = QuickState::default();
+        s.brightness = 255;
+        let plan = s.preset_plan(QuickPreset::Presentation);
+        assert!(plan
+            .changes
+            .contains(&Change::Slider(Slider::Brightness, 100)));
+        assert!(plan.lines.iter().all(|l| !l.contains("255")));
+        let evening = QuickState::default().preset_plan(QuickPreset::Evening);
+        assert_eq!((evening.changes.len(), evening.system_changes), (4, 2));
+    }
+
+    #[test]
+    fn scope_preset_presentation_low_battery_warning() {
+        let mut s = QuickState::default();
+        s.battery = Some(Battery {
+            percent: 10,
+            charging: false,
+            plugged: false,
+            minutes_left: Some(30),
+            source: "test".into(),
+        });
+        let plan = s.preset_plan(QuickPreset::Presentation);
+        assert!(plan.warnings.iter().any(|w| w.contains("Battery is low")));
+        s.battery.as_mut().unwrap().plugged = true;
+        assert!(s.preset_plan(QuickPreset::Presentation).warnings.is_empty());
+        // Forged percent mints no warning.
+        s.battery.as_mut().unwrap().plugged = false;
+        s.battery.as_mut().unwrap().percent = 250;
+        assert!(s.preset_plan(QuickPreset::Presentation).warnings.is_empty());
+    }
+}

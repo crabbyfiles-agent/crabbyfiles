@@ -556,6 +556,16 @@ const STRINGS: &[(&str, [&str; 5])] = &[
     ("do_not_track_desc", ["Ask sites not to track you (sites may ignore it)", "Pide a los sitios que no te rastreen (pueden ignorarlo)", "Demander aux sites de ne pas vous pister (ils peuvent l'ignorer)", "Websites bitten, Sie nicht zu verfolgen (sie können es ignorieren)", "اطلب من المواقع عدم تتبعك (قد تتجاهل ذلك)"]),
     ("https_only_desc", ["Upgrade http addresses to https, except localhost", "Actualiza direcciones http a https, excepto localhost", "Mettre à niveau les adresses http vers https, sauf localhost", "http-Adressen auf https aktualisieren, außer localhost", "ترقية عناوين http إلى https، باستثناء localhost"]),
     ("clear_on_exit_desc", ["History, cookies, cache and site storage are cleared when the browser closes", "El historial, las cookies, la caché y el almacenamiento del sitio se borran al cerrar el navegador", "L'historique, les cookies, le cache et le stockage des sites sont effacés à la fermeture du navigateur", "Verlauf, Cookies, Cache und Website-Speicher werden beim Schließen des Browsers gelöscht", "يُمسح السجل وملفات تعريف الارتباط وذاكرة التخزين المؤقت وتخزين المواقع عند إغلاق المتصفح"]),
+    ("local_search", ["Local search", "Búsqueda local", "Recherche locale", "Lokale Suche", "البحث المحلي"]),
+    ("local_search_note", ["Your browser asks each enabled engine directly and merges the results here. No Crabby server sees the query and no cookies or cache are used; engines see the query and your address.", "Tu navegador pregunta directamente a cada motor activado y combina los resultados aquí. Ningún servidor de Crabby ve la consulta y no se usan cookies ni caché; los motores ven la consulta y tu dirección.", "Votre navigateur interroge directement chaque moteur activé et fusionne les résultats ici. Aucun serveur Crabby ne voit la requête et aucun cookie ni cache n'est utilisé ; les moteurs voient la requête et votre adresse.", "Ihr Browser fragt jede aktivierte Suchmaschine direkt und führt die Ergebnisse hier zusammen. Kein Crabby-Server sieht die Anfrage und es werden keine Cookies oder kein Cache verwendet; die Suchmaschinen sehen die Anfrage und Ihre Adresse.", "يسأل متصفحك كل محرك مفعّل مباشرة ويدمج النتائج هنا. لا يرى أي خادم Crabby الاستعلام ولا تُستخدم ملفات تعريف الارتباط أو ذاكرة التخزين المؤقت؛ ترى المحركات الاستعلام وعنوانك."]),
+    ("local_search_hint", ["Search the enabled engines", "Buscar en los motores activados", "Rechercher dans les moteurs activés", "Aktivierte Suchmaschinen durchsuchen", "ابحث في المحركات المفعّلة"]),
+    ("local_search_run", ["Search", "Buscar", "Rechercher", "Suchen", "بحث"]),
+    ("local_search_engines", ["Engines", "Motores", "Moteurs", "Suchmaschinen", "المحركات"]),
+    ("local_search_rules", ["Blocked and boosted sites", "Sitios bloqueados y destacados", "Sites bloqués et mis en avant", "Blockierte und bevorzugte Websites", "المواقع المحظورة والمفضّلة"]),
+    ("local_search_prev", ["Previous results", "Resultados anteriores", "Résultats précédents", "Vorherige Ergebnisse", "النتائج السابقة"]),
+    ("local_search_next", ["More results", "Más resultados", "Plus de résultats", "Weitere Ergebnisse", "المزيد من النتائج"]),
+    ("local_search_more_rules", ["more rules not shown", "reglas más no mostradas", "règles supplémentaires non affichées", "weitere Regeln nicht gezeigt", "قواعد إضافية غير معروضة"]),
+    ("local_search_no_rules", ["No blocked or boosted sites yet. Rules are managed through the agent API and saved in your profile.", "Aún no hay sitios bloqueados ni destacados. Las reglas se gestionan con la API de agente y se guardan en tu perfil.", "Aucun site bloqué ou mis en avant pour l'instant. Les règles se gèrent via l'API agent et sont enregistrées dans votre profil.", "Noch keine blockierten oder bevorzugten Websites. Regeln werden über die Agent-API verwaltet und im Profil gespeichert.", "لا توجد مواقع محظورة أو مفضّلة بعد. تُدار القواعد عبر واجهة الوكيل وتُحفظ في ملفك."]),
     ("search_engine_desc", ["Used when the address bar gets words instead of a site", "Se usa cuando la barra de direcciones recibe palabras en vez de un sitio", "Utilisé quand la barre d'adresse reçoit des mots plutôt qu'un site", "Wird verwendet, wenn die Adressleiste Wörter statt einer Website erhält", "يُستخدم عندما يحصل شريط العنوان على كلمات بدلاً من موقع"]),
     ("privacy", ["Privacy", "Privacidad", "Confidentialité", "Datenschutz", "الخصوصية"]),
     ("privacy_settings", ["Privacy settings", "Configuración de privacidad", "Paramètres de confidentialité", "Datenschutzeinstellungen", "إعدادات الخصوصية"]),
@@ -654,6 +664,23 @@ const STRINGS: &[(&str, [&str; 5])] = &[
     ("move_to_new_window", ["Move to new window", "Mover a una ventana nueva", "Déplacer vers une nouvelle fenêtre", "In neues Fenster verschieben", "النقل إلى نافذة جديدة"]),
     ("close_selected", ["Close selected tabs", "Cerrar pestañas seleccionadas", "Fermer les onglets sélectionnés", "Ausgewählte Tabs schließen", "إغلاق علامات التبويب المحددة"]),
     ("select_tabs_hint", ["Ctrl+click selects more tabs; Shift+click selects a range", "Ctrl+clic selecciona más pestañas; Mayús+clic selecciona un rango", "Ctrl+clic sélectionne plus d'onglets ; Maj+clic sélectionne une plage", "Strg+Klick wählt weitere Tabs; Umschalt+Klick wählt einen Bereich", "Ctrl+نقر يحدد المزيد؛ Shift+نقر يحدد نطاقًا"]),
+    // Appearance: accent palette + rail density (Settings).
+    ("appearance", ["Appearance", "Apariencia", "Apparence", "Darstellung", "المظهر"]),
+    ("accent", ["Accent color", "Color de acento", "Couleur d'accent", "Akzentfarbe", "لون التمييز"]),
+    ("accent_desc", ["Used for highlights across the browser chrome", "Se usa en los resaltados del navegador", "Utilisée pour les surbrillances du navigateur", "Für Hervorhebungen in der Browser-Oberfläche", "يُستخدم للإبراز في واجهة المتصفح"]),
+    ("accent_custom", ["Custom", "Personalizado", "Personnalisée", "Benutzerdefiniert", "مخصص"]),
+    ("accent_coral", ["Coral", "Coral", "Corail", "Koralle", "مرجاني"]),
+    ("accent_teal", ["Teal", "Verde azulado", "Sarcelle", "Petrol", "أخضر مزرق"]),
+    ("accent_blue", ["Blue", "Azul", "Bleu", "Blau", "أزرق"]),
+    ("accent_violet", ["Violet", "Violeta", "Violet", "Violett", "بنفسجي"]),
+    ("accent_pink", ["Pink", "Rosa", "Rose", "Rosa", "وردي"]),
+    ("accent_green", ["Green", "Verde", "Vert", "Grün", "أخضر"]),
+    ("accent_amber", ["Amber", "Ámbar", "Ambre", "Bernstein", "كهرماني"]),
+    ("accent_slate", ["Slate", "Pizarra", "Ardoise", "Schiefer", "أردوازي"]),
+    ("rail_density", ["Tab rail density", "Densidad de pestañas", "Densité des onglets", "Tab-Leisten-Dichte", "كثافة شريط علامات التبويب"]),
+    ("density_compact", ["Compact", "Compacta", "Compacte", "Kompakt", "مدمج"]),
+    ("density_comfortable", ["Comfortable", "Cómoda", "Confortable", "Komfortabel", "مريح"]),
+    ("density_spacious", ["Spacious", "Espaciosa", "Spacieuse", "Geräumig", "واسع"]),
 ];
 
 /// The chrome catalog, built once. `tr` runs per label per
@@ -979,5 +1006,28 @@ mod tests {
         }
         assert_eq!(tabs_label(&Locale::english(), 1), "1 tab");
         assert_eq!(tabs_label(&Locale::english(), 3), "3 tabs");
+    }
+
+    #[test]
+    fn appearance_keys_translate() {
+        assert_eq!(tr(&Locale::parse("es"), "appearance"), "Apariencia");
+        assert_eq!(tr(&Locale::parse("de"), "density_compact"), "Kompakt");
+        assert_eq!(tr(&Locale::english(), "rail_density"), "Tab rail density");
+        for key in [
+            "appearance",
+            "accent",
+            "accent_desc",
+            "rail_density",
+            "density_spacious",
+        ] {
+            for loc in ["es", "fr", "de", "ar"] {
+                assert_ne!(
+                    tr(&Locale::parse(loc), key),
+                    tr(&Locale::english(), key),
+                    "{key} {loc}"
+                );
+            }
+        }
+        assert_eq!(tr(&Locale::parse("pt"), "accent"), "Accent color");
     }
 }

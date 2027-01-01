@@ -51,6 +51,11 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
             ));
         }
     }
+    if crate::credential_shaped(text) {
+        return Err(format!(
+            "{what} carries credential-shaped material; refusing to store secrets"
+        ));
+    }
     if let Some(pos) = lower.find("://") {
         let rest = &lower[pos + 3..];
         let authority = rest.split('/').next().unwrap_or("");
@@ -169,6 +174,12 @@ impl NotificationRule {
     }
     /// Spec: `name|event|severity|channel|quiet-start-min|quiet-end-min|throttle-min|enabled yes/no`.
     pub fn parse_spec(spec: &str) -> Result<NotificationRule, String> {
+        if spec.len() > crate::MAX_SPEC_BYTES {
+            return Err(format!(
+                "spec over {} bytes; refusing, not truncating",
+                crate::MAX_SPEC_BYTES
+            ));
+        }
         let parts: Vec<&str> = spec.split('|').collect();
         if parts.len() != 8 {
             return Err(format!("notification_rules spec {spec:?} wants name|event|severity|channel|quiet-start-min|quiet-end-min|throttle-min|enabled yes/no"));

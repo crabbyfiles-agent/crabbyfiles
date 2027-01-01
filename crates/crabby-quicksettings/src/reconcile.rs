@@ -655,3 +655,251 @@ mod proof22_tests {
         );
     }
 }
+
+// ---------- drift digest + resolution plan (scope) ----------
+
+/// Counts-by-kind digest of a [`DriftReport`] for a panel badge /
+/// agent snapshot. Suggestion text is counted, never quoted, so a
+/// forged suggestion cannot inject copy into the digest.
+/// Cap on report entries the digest/plan scan: a real report
+/// has a handful of entries, so a forged report with millions
+/// is counted as omitted past the cap, never scanned whole.
+pub const MAX_DIGEST_ENTRIES: usize = 64;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DriftDigest {
+    pub toggles: usize,
+    pub brightness: usize,
+    pub power_profiles: usize,
+    pub schedules: usize,
+    pub unprobed: usize,
+    pub suggestions: usize,
+    pub actionable: usize,
+    /// Entries past [`MAX_DIGEST_ENTRIES`], not scanned.
+    pub omitted: usize,
+    pub summary: String,
+}
+
+impl DriftReport {
+    pub fn digest(&self) -> DriftDigest {
+        let mut d = DriftDigest::default();
+        d.omitted = self.entries.len().saturating_sub(MAX_DIGEST_ENTRIES);
+        for entry in self.entries.iter().take(MAX_DIGEST_ENTRIES) {
+            match entry {
+                DriftKind::Toggle { .. } => d.toggles += 1,
+                DriftKind::Brightness { .. } => d.brightness += 1,
+                DriftKind::PowerProfile { .. } => d.power_profiles += 1,
+                DriftKind::Schedule { .. } => d.schedules += 1,
+                DriftKind::Unprobed { .. } => d.unprobed += 1,
+                DriftKind::Suggestion { .. } => d.suggestions += 1,
+            }
+        }
+        d.actionable = d.toggles + d.brightness + d.power_profiles + d.schedules;
+        d.summary = if d.actionable == 0 {
+            format!(
+                "In sync in probed fields ({} unprobed, {} suggestion{})",
+                d.unprobed,
+                d.suggestions,
+                if d.suggestions == 1 { "" } else { "s" }
+            )
+        } else {
+            format!(
+                "{} actionable drift: {} toggle{}, {} brightness, {} schedule{}",
+                d.actionable,
+                d.toggles,
+                if d.toggles == 1 { "" } else { "s" },
+                d.brightness,
+                d.schedules,
+                if d.schedules == 1 { "" } else { "s" }
+            )
+        };
+        d
+    }
+
+    /// What [`reconcile`] would do under `policy`, planned
+    /// without mutating anything: model updates it would adopt,
+    /// changes it would return for confirmation, schedule changes
+    /// it would apply locally, and advice it would leave alone.
+    /// Mirrors `reconcile`'s routing, including the below-floor
+    /// brightness guard, so a confirmation UI can preview the
+    /// exact outcome before anyone commits to it.
+    pub fn resolution_plan(&self, state: &QuickState, policy: ReconcilePolicy) -> ResolutionPlan {
+        let mut plan = ResolutionPlan {
+            policy,
+            omitted: self.entries.len().saturating_sub(MAX_DIGEST_ENTRIES),
+            ..ResolutionPlan::default()
+        };
+        for entry in self.entries.iter().take(MAX_DIGEST_ENTRIES) {
+            match entry {
+                DriftKind::Toggle { toggle, actual, .. } => match policy {
+                    ReconcilePolicy::AdoptActual => {
+                        plan.adopt.push(Change::Toggle(*toggle, *actual))
+                    }
+                    ReconcilePolicy::EnforceModel => plan
+                        .confirm
+                        .push(Change::Toggle(*toggle, state.get(*toggle))),
+                },
+                DriftKind::Brightness { actual, .. } => match policy {
+                    ReconcilePolicy::AdoptActual => plan
+                        .adopt
+                        .push(Change::Slider(Slider::Brightness, (*actual).min(100))),
+                    ReconcilePolicy::EnforceModel => {
+                        if state.brightness >= Slider::Brightness.floor() {
+                            plan.confirm.push(Change::Slider(
+                                Slider::Brightness,
+                                state.slider(Slider::Brightness),
+                            ));
+                        } else {
+                            plan.skipped += 1;
+                        }
+                    }
+                },
+                DriftKind::PowerProfile { actual, .. } => match policy {
+                    ReconcilePolicy::AdoptActual => plan.adopt.push(Change::PowerProfile(*actual)),
+                    ReconcilePolicy::EnforceModel => {
+                        plan.confirm.push(Change::PowerProfile(state.power_profile))
+                    }
+                },
+                DriftKind::Schedule { toggle, should_be } => {
+                    plan.apply_local.push(Change::Toggle(*toggle, *should_be));
+                }
+                DriftKind::Unprobed { .. } => plan.unprobed += 1,
+                DriftKind::Suggestion { .. } => plan.suggestions += 1,
+            }
+        }
+        plan
+    }
+}
+
+/// Preview of a reconcile outcome; see
+/// [`DriftReport::resolution_plan`]. Planning only — nothing here
+/// has been applied or confirmed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolutionPlan {
+    pub policy: ReconcilePolicy,
+    /// Model updates AdoptActual would fold in.
+    pub adopt: Vec<Change>,
+    /// Changes EnforceModel would return to plan + confirm.
+    pub confirm: Vec<Change>,
+    /// Schedule changes applied locally under either policy.
+    pub apply_local: Vec<Change>,
+    /// Actionable entries with no confirmable change (e.g. a
+    /// below-floor model brightness under EnforceModel).
+    pub skipped: usize,
+    pub unprobed: usize,
+    pub suggestions: usize,
+    /// Entries past [`MAX_DIGEST_ENTRIES`], not planned.
+    pub omitted: usize,
+}
+
+impl Default for ResolutionPlan {
+    fn default() -> Self {
+        Self {
+            policy: ReconcilePolicy::AdoptActual,
+            adopt: Vec::new(),
+            confirm: Vec::new(),
+            apply_local: Vec::new(),
+            skipped: 0,
+            unprobed: 0,
+            suggestions: 0,
+            omitted: 0,
+        }
+    }
+}
+
+impl ResolutionPlan {
+    pub fn is_noop(&self) -> bool {
+        self.adopt.is_empty() && self.confirm.is_empty() && self.apply_local.is_empty()
+    }
+    pub fn summary(&self) -> String {
+        format!(
+            "{:?}: {} adopt, {} to confirm, {} local, {} skipped",
+            self.policy,
+            self.adopt.len(),
+            self.confirm.len(),
+            self.apply_local.len(),
+            self.skipped
+        )
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+    use crate::model::DaySchedule;
+
+    fn drifted() -> (QuickState, Probe) {
+        let mut state = QuickState::default();
+        state.airplane = false;
+        state.brightness = 70;
+        state.night_schedule = Some(DaySchedule::new(19 * 60, 7 * 60));
+        let probe = Probe {
+            rfkill_blocked: Some(true),
+            brightness_pct: Some(40),
+            ..Default::default()
+        };
+        (state, probe)
+    }
+
+    #[test]
+    fn scope_digest_counts_without_quoting_suggestions() {
+        let (state, probe) = drifted();
+        let report = detect_drift(&state, &probe, Some(20 * 60));
+        let d = report.digest();
+        assert_eq!(d.toggles, 1);
+        assert_eq!(d.brightness, 1);
+        assert_eq!(d.schedules, 1);
+        assert_eq!(d.unprobed, 1);
+        assert_eq!(d.actionable, 3);
+        let forged = DriftReport {
+            entries: vec![DriftKind::Suggestion {
+                text: "inject copy here".into(),
+            }],
+        };
+        assert!(!forged.digest().summary.contains("inject"));
+        // Forged flood is capped and counted as omitted.
+        let flood = DriftReport {
+            entries: (0..10_000)
+                .map(|_| DriftKind::Suggestion {
+                    text: "x".repeat(1000),
+                })
+                .collect(),
+        };
+        let d = flood.digest();
+        assert_eq!(d.suggestions, MAX_DIGEST_ENTRIES);
+        assert_eq!(d.omitted, 10_000 - MAX_DIGEST_ENTRIES);
+        let plan = flood.resolution_plan(&state, ReconcilePolicy::AdoptActual);
+        assert_eq!(plan.suggestions, MAX_DIGEST_ENTRIES);
+        assert_eq!(plan.omitted, d.omitted);
+    }
+
+    #[test]
+    fn scope_resolution_plan_previews_both_policies_without_mutating() {
+        let (state, probe) = drifted();
+        let report = detect_drift(&state, &probe, Some(20 * 60));
+        let adopt = report.resolution_plan(&state, ReconcilePolicy::AdoptActual);
+        assert_eq!(adopt.adopt.len(), 2);
+        assert_eq!(adopt.apply_local.len(), 1);
+        assert!(adopt.confirm.is_empty() && !adopt.is_noop());
+        let enforce = report.resolution_plan(&state, ReconcilePolicy::EnforceModel);
+        assert_eq!(
+            enforce.confirm,
+            vec![
+                Change::Toggle(Toggle::Airplane, false),
+                Change::Slider(Slider::Brightness, 70),
+            ]
+        );
+        assert_eq!(enforce.apply_local.len(), 1);
+        // Planning mutated nothing.
+        assert!(!state.airplane && state.brightness == 70 && !state.night_light);
+        // Below-floor model brightness is skipped, not confirmable.
+        let mut low = state.clone();
+        low.brightness = 0;
+        let plan = report.resolution_plan(&low, ReconcilePolicy::EnforceModel);
+        assert_eq!(plan.skipped, 1);
+        assert!(!plan
+            .confirm
+            .iter()
+            .any(|c| matches!(c, Change::Slider(Slider::Brightness, _))));
+    }
+}

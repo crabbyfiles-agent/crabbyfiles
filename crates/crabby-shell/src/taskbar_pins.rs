@@ -1313,3 +1313,223 @@ mod chief1011_tests {
         assert_eq!(g.primary_click(), ClickAction::Minimize(5));
     }
 }
+
+// ---------------------------------------------------------------- scope: taskbar keyboard nav
+
+/// Cap on nav entries: merged taskbar order is pins (at most
+/// [`MAX_PINS`]) plus running apps, so a longer forged list is
+/// truncated rather than walked without bound.
+pub const MAX_NAV_ITEMS: usize = 256;
+
+/// Keyboard navigation over the merged taskbar (Super+arrow /
+/// Alt+Tab-style focus): cursor wraps, Home/End jump, type-ahead
+/// cycles label-prefix matches, and one key jumps to the next
+/// urgent button. Activation delegates to the window group's
+/// click decision when the app is running, else launches —
+/// exactly the mouse semantics, so keyboard and pointer can
+/// never disagree about what Enter does.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TaskbarNav {
+    items: Vec<TaskbarItem>,
+    cursor: Option<usize>,
+}
+
+impl TaskbarNav {
+    /// Snapshot merged items (see `core::merge_taskbar`). The
+    /// cursor starts on the focused button when one is marked,
+    /// else the first urgent, else the first item.
+    pub fn new(items: &[TaskbarItem]) -> TaskbarNav {
+        let items: Vec<TaskbarItem> = items.iter().take(MAX_NAV_ITEMS).cloned().collect();
+        let cursor = items
+            .iter()
+            .position(|i| i.focused)
+            .or_else(|| items.iter().position(|i| i.urgent))
+            .or(if items.is_empty() { None } else { Some(0) });
+        TaskbarNav { items, cursor }
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+    pub fn current(&self) -> Option<&TaskbarItem> {
+        self.cursor.and_then(|c| self.items.get(c))
+    }
+    pub fn cursor(&self) -> Option<usize> {
+        self.cursor
+    }
+
+    pub fn move_next(&mut self) -> Option<&TaskbarItem> {
+        if self.items.is_empty() {
+            self.cursor = None;
+            return None;
+        }
+        self.cursor = Some(match self.cursor {
+            Some(c) => (c + 1) % self.items.len(),
+            None => 0,
+        });
+        self.current()
+    }
+    pub fn move_prev(&mut self) -> Option<&TaskbarItem> {
+        if self.items.is_empty() {
+            self.cursor = None;
+            return None;
+        }
+        self.cursor = Some(match self.cursor {
+            Some(0) | None => self.items.len() - 1,
+            Some(c) => c - 1,
+        });
+        self.current()
+    }
+    pub fn move_home(&mut self) -> Option<&TaskbarItem> {
+        self.cursor = if self.items.is_empty() { None } else { Some(0) };
+        self.current()
+    }
+    pub fn move_end(&mut self) -> Option<&TaskbarItem> {
+        self.cursor = self.items.len().checked_sub(1);
+        self.current()
+    }
+
+    /// Super+digit: move the cursor to the same target
+    /// `PinStore::super_number_target` would activate.
+    pub fn jump_digit(&mut self, digit: u8) -> Option<&TaskbarItem> {
+        // No such button: cursor stays where it is.
+        if let Some(target) = PinStore::super_number_target(&self.items, digit) {
+            let id = target.id.clone();
+            self.cursor = self.items.iter().position(|i| i.id == id);
+        }
+        self.current()
+    }
+
+    /// Type-ahead over button labels, case-insensitive, cycling
+    /// through matches starting after the cursor.
+    pub fn type_ahead(&mut self, prefix: &str) -> Option<&TaskbarItem> {
+        let prefix = prefix.trim().to_lowercase();
+        if prefix.is_empty() || self.items.is_empty() {
+            return self.current();
+        }
+        let start = self.cursor.map(|c| c + 1).unwrap_or(0);
+        for step in 0..self.items.len() {
+            let idx = (start + step) % self.items.len();
+            if self.items[idx].label.to_lowercase().starts_with(&prefix) {
+                self.cursor = Some(idx);
+                return self.current();
+            }
+        }
+        self.current()
+    }
+
+    /// Jump to the next urgent button after the cursor
+    /// (wrapping). Returns false, cursor unmoved, when nothing
+    /// is urgent.
+    pub fn jump_urgent(&mut self) -> bool {
+        if self.items.is_empty() {
+            return false;
+        }
+        let start = self.cursor.map(|c| c + 1).unwrap_or(0);
+        for step in 0..self.items.len() {
+            let idx = (start + step) % self.items.len();
+            if self.items[idx].urgent {
+                self.cursor = Some(idx);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Enter on the cursor: the running group's primary-click
+    /// decision when a group for the app is supplied, else
+    /// launch. `groups` is the `group_windows` output for the
+    /// same snapshot; a group whose app id does not match the
+    /// cursor is ignored, never activated by position.
+    pub fn activate(&self, groups: &[TaskbarGroup]) -> ClickAction {
+        let Some(item) = self.current() else {
+            return ClickAction::Launch;
+        };
+        match groups.iter().find(|g| g.app_id == item.id) {
+            Some(group) if !group.windows.is_empty() => group.primary_click(),
+            _ => ClickAction::Launch,
+        }
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    fn items() -> Vec<TaskbarItem> {
+        let mut files = TaskbarItem::new("files", "Files");
+        files.pinned = true;
+        files.running = true;
+        files.focused = true;
+        let mut mail = TaskbarItem::new("mail", "Mail");
+        mail.running = true;
+        mail.urgent = true;
+        mail.badge = 3;
+        let music = TaskbarItem::new("music", "Music");
+        vec![files, mail, music]
+    }
+
+    #[test]
+    fn nav_starts_focused_wraps_and_jumps() {
+        let mut nav = TaskbarNav::new(&items());
+        assert_eq!(nav.current().unwrap().id, "files");
+        assert_eq!(nav.move_next().unwrap().id, "mail");
+        assert_eq!(nav.move_next().unwrap().id, "music");
+        assert_eq!(nav.move_next().unwrap().id, "files"); // wraps
+        assert_eq!(nav.move_prev().unwrap().id, "music");
+        assert_eq!(nav.move_home().unwrap().id, "files");
+        assert_eq!(nav.move_end().unwrap().id, "music");
+        assert_eq!(nav.jump_digit(2).unwrap().id, "mail");
+        assert_eq!(nav.jump_digit(9).unwrap().id, "mail"); // no 9th: stays
+        nav.move_home();
+        assert!(nav.jump_urgent());
+        assert_eq!(nav.current().unwrap().id, "mail");
+        assert_eq!(nav.type_ahead("mu").unwrap().id, "music");
+        assert_eq!(nav.type_ahead("zzz").unwrap().id, "music");
+    }
+
+    #[test]
+    fn nav_activate_matches_mouse_semantics() {
+        let groups = group_windows(&[
+            WindowRef {
+                window_id: 10,
+                app_id: "files".into(),
+                title: "Home".into(),
+                focused: true,
+                minimized: false,
+                urgent: false,
+            },
+            WindowRef {
+                window_id: 11,
+                app_id: "mail".into(),
+                title: "Inbox".into(),
+                focused: false,
+                minimized: false,
+                urgent: true,
+            },
+        ]);
+        let mut nav = TaskbarNav::new(&items());
+        // Focused single window: Enter minimizes, like a click.
+        assert_eq!(nav.activate(&groups), ClickAction::Minimize(10));
+        nav.move_next();
+        assert_eq!(nav.activate(&groups), ClickAction::Focus(11));
+        nav.move_next();
+        // Not running: launch. A mismatched group list is ignored.
+        assert_eq!(nav.activate(&groups), ClickAction::Launch);
+        assert_eq!(nav.activate(&[]), ClickAction::Launch);
+        let empty = TaskbarNav::new(&[]);
+        assert!(empty.is_empty());
+        assert_eq!(empty.activate(&groups), ClickAction::Launch);
+    }
+
+    #[test]
+    fn nav_caps_forged_item_lists() {
+        let many: Vec<TaskbarItem> = (0..1000)
+            .map(|i| TaskbarItem::new(&format!("app{i}"), "App"))
+            .collect();
+        assert_eq!(TaskbarNav::new(&many).len(), MAX_NAV_ITEMS);
+    }
+}

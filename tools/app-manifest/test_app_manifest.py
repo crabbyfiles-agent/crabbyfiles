@@ -151,7 +151,8 @@ class CopyMasking(unittest.TestCase):
 
 class ReadmeMasking(unittest.TestCase):
     ROW = next(line for line in README.splitlines(keepends=True)
-               if "/apps/archive)" in line)
+               if line.startswith("| <img")
+               and "/apps/archive?" in line)
 
     def test_row_hidden_in_html_comment(self):
         masked = README.replace(self.ROW, "<!--\n" + self.ROW + "-->\n")
@@ -183,6 +184,52 @@ class ReadmeMasking(unittest.TestCase):
             with self.subTest(expected=expected):
                 errors = am.check_readme_table(REAL, readme)
                 self.assertTrue(any(expected in error for error in errors),
+                                errors)
+
+    def test_table_link_must_carry_pinned_campaign_tags(self):
+        # The generated row form is the campaign-tagged link; an
+        # untagged, mistagged, or extra-parameter row is malformed,
+        # so a regeneration cannot silently drop the tags.
+        tagged = am.readme_app_url("archive")
+        self.assertIn(tagged, self.ROW)
+        cases = (
+            self.ROW.replace(tagged,
+                             "https://crabbyfiles.com/apps/archive"),
+            self.ROW.replace("utm_content=archive", "utm_content=pdf"),
+            self.ROW.replace("utm_campaign=app-spotlight",
+                             "utm_campaign=launch"),
+            self.ROW.replace(tagged, tagged + "&utm_term=x"),
+        )
+        for row in cases:
+            with self.subTest(row=row[-80:]):
+                self.assertNotEqual(row, self.ROW)
+                errors = am.check_readme_table(
+                    REAL, README.replace(self.ROW, row, 1))
+                self.assertTrue(
+                    any("malformed app-table row" in e for e in errors),
+                    errors)
+        # Generated rows reproduce the committed table byte for byte.
+        generated = [am.readme_table_row(slug, REAL[slug][1])
+                     for slug in am.README_APP_ORDER]
+        table = [line for line in README.splitlines()
+                 if line.startswith("| <img")]
+        self.assertEqual(table, generated)
+
+    def test_per_tool_full_page_link_must_be_pinned_tagged_form(self):
+        tagged = "[Full page](%s)" % am.readme_app_url("archive")
+        self.assertIn(tagged, README)
+        cases = (
+            ("[Full page](https://crabbyfiles.com/apps/archive)",
+             "not the pinned campaign-tagged"),
+            ("[Full page](%s)" % am.readme_app_url("pdf"),
+             "duplicate per-tool Full page link for pdf"),
+            ("", "no per-tool Full page link for apps/archive"),
+        )
+        for replacement, expected in cases:
+            with self.subTest(expected=expected):
+                errors = am.check_readme_table(
+                    REAL, README.replace(tagged, replacement, 1))
+                self.assertTrue(any(expected in e for e in errors),
                                 errors)
 
 

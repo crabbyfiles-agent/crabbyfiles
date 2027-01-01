@@ -101,6 +101,12 @@ impl WriterSection {
     }
     /// Spec: `name|start-page|end-page|orientation|paper|header|footer|numbering|columns`.
     pub fn parse_spec(spec: &str) -> Result<WriterSection, String> {
+        if spec.len() > crate::MAX_SPEC_BYTES {
+            return Err(format!(
+                "spec over {} bytes; refusing, not truncating",
+                crate::MAX_SPEC_BYTES
+            ));
+        }
         let parts: Vec<&str> = spec.split('|').collect();
         if parts.len() != 9 {
             return Err(format!(

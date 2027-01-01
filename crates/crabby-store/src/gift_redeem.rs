@@ -214,6 +214,14 @@ fn valid_label(text: &str, what: &str) -> Result<(), String> {
             "gift plan {what} carries credential-shaped material; refusing to store secrets"
         ));
     }
+    // Shared generative judgement layered over the finite
+    // list above, so this sink judges the same spellings
+    // as every other recorded-text guard.
+    if crate::credential_shaped(text) {
+        return Err(format!(
+            "gift plan {what} carries credential-shaped material; refusing to store secrets"
+        ));
+    }
     Ok(())
 }
 
@@ -520,6 +528,16 @@ pub fn save_gift_plans(home: &Path, plans: &GiftPlans) -> Result<PathBuf, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn valid_label_shares_the_credential_judgement() {
+        for bad in ["api key = x", "cookie: x", "token%3Dx", "secretkey=x"] {
+            assert!(valid_label(bad, "label").is_err(), "{bad}");
+        }
+        for ok in ["plain label", "token count", "basic training"] {
+            assert!(valid_label(ok, "label").is_ok(), "{ok}");
+        }
+    }
 
     #[test]
     fn format_checksum_and_masking() {

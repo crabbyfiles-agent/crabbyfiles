@@ -11,10 +11,10 @@
 //! OS, the filesystem, or the clock — callers pass `now_unix` in.
 //!
 //! Honesty rule, mirroring `settings.rs`: a field existing here does
-//! not claim a backend applies it yet. Integration (wiring into
-//! `lib.rs`, persistence keys, rendering rows) is deliberately left to
-//! the integrator; this file compiles and tests standalone with
-//! `rustc --test settings_accessibility.rs`.
+//! not claim a backend applies it yet. Rows carry a [`Capability`]
+//! saying whether a value is host-applied, shell-applied, or stored
+//! only, and transitions report the backend still owed instead of
+//! claiming the system changed.
 //!
 //! Security invariants for agent access (an AI/agent acting through
 //! accessibility APIs on the user's behalf):
@@ -27,6 +27,12 @@
 //!   always denied to agents and a grant for it is a config error.
 //! * Screen text / dictation content is redacted from audit entries
 //!   by default, and allowing an agent to read it requires redaction.
+//!
+//! Testing backlog owed: real-hardware / real-OS accessibility
+//! smoke (screen reader, magnifier, captions, sticky/filter/mouse
+//! keys, voice control) on Windows/macOS/Linux, owner
+//! chief/hardware; see [`TESTING_BACKLOG_OWED`]. Offline model
+//! tests only here; no host claim is made.
 
 use std::fmt;
 
@@ -57,7 +63,13 @@ impl Rgb {
 
     /// Parse `#rgb`, `rgb`, `#rrggbb`, or `rrggbb` (case-insensitive).
     pub fn parse_hex(text: &str) -> Option<Rgb> {
-        let hex = text.trim().strip_prefix('#').unwrap_or(text.trim());
+        // Length judged before trimming so a padding flood is
+        // refused from the byte length, not scanned.
+        if text.len() > 7 + 128 {
+            return None;
+        }
+        let t = text.trim();
+        let hex = t.strip_prefix('#').unwrap_or(t);
         let digit = |c: u8| -> Option<u8> {
             match c {
                 b'0'..=b'9' => Some(c - b'0'),
@@ -171,7 +183,7 @@ pub fn contrast_rating(foreground: Rgb, background: Rgb, usage: TextUsage) -> Op
 
 /// One configuration problem. `field` is the dotted config path the
 /// integrator should highlight; `code` is stable for tests/i18n keys.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ValidationError {
     pub field: &'static str,
     pub code: &'static str,
@@ -190,12 +202,240 @@ impl std::error::Error for ValidationError {}
 /// (feedback loops, double inversion, ...). Warnings never block save.
 pub type ValidationWarning = ValidationError;
 
+/// Hostile-input caps. Config text, grant lists, and echoed strings
+/// are attacker-controlled on import paths, so every collection and
+/// every error report is bounded before it is built.
+pub const MAX_CONFIG_BYTES: usize = 64 * 1024;
+pub const MAX_CONFIG_LINES: usize = 1024;
+pub const MAX_CONFIG_LINE_BYTES: usize = 1024;
+pub const MAX_VALIDATION_ERRORS: usize = 64;
+/// One grant per agent action at most; duplicates are invalid anyway.
+pub const MAX_GRANTS: usize = AgentAction::ALL.len();
+pub const MAX_VOICE_ID_CHARS: usize = 64;
+pub const MAX_WAKE_PHRASE_CHARS: usize = 64;
+pub const MAX_LANGUAGE_TAG_BYTES: usize = 35;
+pub const MAX_AUDIT_DETAIL_CHARS: usize = 160;
+
+/// Owed verification, named in every bundle report: real-hardware
+/// accessibility smoke on Windows/macOS/Linux (screen reader,
+/// magnifier, captions, sticky/filter/mouse keys, voice control,
+/// visual/flash alerts). Owner: chief/hardware. Not claimed done.
+pub const TESTING_BACKLOG_OWED: &str =
+    "real-hardware accessibility smoke on Windows/macOS/Linux; owner chief/hardware";
+
+/// Bound a hostile string before echoing it in an error, summary, or
+/// audit detail: at most 32 chars verbatim, plus its true length so
+/// distinct inputs stay distinguishable without unbounded output.
+pub fn bounded_echo(text: &str) -> String {
+    // Judged from a bounded prefix only: whether a 33rd char
+    // exists, never a whole-flood char count. The byte length
+    // is O(1) and keeps distinct floods distinguishable.
+    let mut chars = text.chars();
+    let mut head = String::new();
+    for c in chars.by_ref().take(32) {
+        if c.is_control() || is_invisible_char(c) {
+            head.push_str(&format!("\\u{{{:04x}}}", c as u32));
+        } else {
+            head.push(c);
+        }
+    }
+    if chars.next().is_none() {
+        head
+    } else {
+        format!("{head}...(>32 chars, {} bytes)", text.len())
+    }
+}
+
+/// Char count for a label, judged only to `cap + 1` so a flood
+/// string is never scanned to its end for a summary/debug line.
+fn bounded_char_count(text: &str, cap: usize) -> String {
+    let n = text.chars().take(cap + 1).count();
+    if n > cap {
+        format!(">{cap}")
+    } else {
+        n.to_string()
+    }
+}
+
+/// Unicode general category Cf (format) characters, by range: bidi
+/// controls/isolates, zero-width joiners/spaces, word joiner, soft
+/// hyphen, tag characters, and the script-specific format marks.
+/// These are invisible or reorder surrounding text, so they have no
+/// place in a voice id or wake phrase that is stored, displayed, and
+/// audited. Category ranges, not a spelling list.
+pub fn is_format_char(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}'
+        | '\u{0600}'..='\u{0605}'
+        | '\u{061c}'
+        | '\u{06dd}'
+        | '\u{070f}'
+        | '\u{0890}'..='\u{0891}'
+        | '\u{08e2}'
+        | '\u{180e}'
+        | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{206f}'
+        | '\u{feff}'
+        | '\u{fff9}'..='\u{fffb}'
+        | '\u{110bd}'
+        | '\u{110cd}'
+        | '\u{13430}'..='\u{1343f}'
+        | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d182}'
+        | '\u{e0001}'
+        | '\u{e0020}'..='\u{e007f}'
+    )
+}
+
+/// The whole invisible / default-ignorable class, judged alike
+/// wherever it sits: Cf format/bidi characters, variation
+/// selectors, tag characters, Hangul and other alphanumeric
+/// fillers (U+115F, U+1160, U+3164, U+FFA0), Braille blank,
+/// Khmer inherent aq/aa, combining grapheme joiner, the
+/// unassigned Specials U+FFF0..=U+FFF8, the whole
+/// U+E0000..=U+E0FFF tag/variation block including unassigned
+/// ranges, and the Zl/Zp separators. Several of these are
+/// alphanumeric, so an alphanumeric check alone would treat an
+/// invisible-only voice id or wake phrase as a real identity.
+pub fn is_invisible_char(c: char) -> bool {
+    is_format_char(c)
+        || matches!(c,
+            '\u{034f}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180d}'
+            | '\u{2028}'..='\u{2029}'
+            | '\u{2065}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fff8}'
+            | '\u{e0000}'..='\u{e0fff}'
+        )
+}
+
+/// Characters that must never appear in stored single-line text
+/// fields (voice id, wake phrase): Cc controls and the whole
+/// invisible/default-ignorable class above.
+fn has_forbidden_text_char(text: &str) -> bool {
+    text.chars().any(|c| c.is_control() || is_invisible_char(c))
+}
+
+/// A stored identity/phrase is real only if some visible
+/// alphanumeric material remains: punctuation-only,
+/// whitespace-only, combining-only, and invisible-only spellings
+/// are not a voice or a spoken wake phrase. Benign combining
+/// accents on a base letter stand exact.
+fn has_visible_alphanumeric(text: &str) -> bool {
+    text.chars()
+        .any(|c| c.is_alphanumeric() && !is_invisible_char(c))
+}
+
+/// Char count judged only up to `cap + 1`: validity never needs
+/// to scan a hostile flood to its end.
+fn char_count_over(text: &str, cap: usize) -> bool {
+    text.chars().take(cap + 1).count() > cap
+}
+
+/// Bounded ASCII-lowercase for enum parsing: the trimmed length
+/// is judged before any allocation, so a flood value is refused
+/// without being copied.
+fn bounded_lower(text: &str, max_len: usize) -> Option<String> {
+    // Total length judged before trimming: a whitespace flood
+    // either side of a valid spelling is refused from the O(1)
+    // byte length, never scanned end to end. Ordinary padding
+    // (up to 64 bytes a side) still parses exact.
+    if text.len() > max_len + 128 {
+        return None;
+    }
+    let t = text.trim();
+    if t.len() > max_len {
+        return None;
+    }
+    Some(t.to_ascii_lowercase())
+}
+
+/// Bound a string for `Debug` output the same way summaries bound
+/// it, so a forged struct cannot produce unbounded log output.
+fn debug_bounded(text: &str) -> String {
+    bounded_echo(text)
+}
+
+/// Whether a stored identity/phrase is invalid, judged from a
+/// bounded prefix: over-cap is refused before any forbidden /
+/// padding / visible-material scan, so a flood identity costs
+/// cap+1 chars of work however long it is.
+fn identity_invalid(text: &str, cap: usize) -> bool {
+    if char_count_over(text, cap) {
+        return true;
+    }
+    // At most `cap` chars remain; scanning them is bounded.
+    has_forbidden_text_char(text)
+        || (!text.is_empty() && (text.trim() != text || !has_visible_alphanumeric(text)))
+}
+
+/// Whether a required identity is missing, without trimming a
+/// flood: an over-cap spelling is invalid (reported as such),
+/// not additionally scanned for whitespace-only material.
+fn identity_missing(text: &str, cap: usize) -> bool {
+    text.is_empty() || (!char_count_over(text, cap) && text.trim().is_empty())
+}
+
+/// Repair a stored identity/phrase from a bounded raw prefix:
+/// control/invisible material is dropped, at most `cap` chars
+/// are kept, and a result with no visible alphanumeric
+/// material (punctuation/combining/invisible-only, or material
+/// buried past the bounded prefix behind a flood) repairs to
+/// empty rather than surviving as a spelling validate()
+/// refuses. Benign combining-accent and internal-space twins
+/// stand exact.
+fn repair_identity(text: &str, cap: usize) -> String {
+    let mut out = String::new();
+    let mut kept = 0usize;
+    for c in text.chars().take(cap * 4) {
+        if c.is_control() || is_invisible_char(c) {
+            continue;
+        }
+        out.push(c);
+        kept += 1;
+        if kept >= cap {
+            break;
+        }
+    }
+    let out = out.trim().to_string();
+    if has_visible_alphanumeric(&out) {
+        out
+    } else {
+        String::new()
+    }
+}
+
+/// Repair a language tag without trimming/cloning a flood:
+/// total length judged first, ordinary padding still repairs.
+fn repair_language(text: &str) -> String {
+    if text.len() > MAX_LANGUAGE_TAG_BYTES + 128 {
+        return "en".into();
+    }
+    let t = text.trim();
+    if is_language_tag(t) {
+        t.to_string()
+    } else {
+        "en".into()
+    }
+}
+
 fn err(
     errors: &mut Vec<ValidationError>,
     field: &'static str,
     code: &'static str,
     message: String,
 ) {
+    if errors.len() >= MAX_VALIDATION_ERRORS {
+        return;
+    }
     errors.push(ValidationError {
         field,
         code,
@@ -220,10 +460,41 @@ fn check_range(
     }
 }
 
+/// Validate a raw numeric field against its validated type: range
+/// AND step grid, exactly as config parse enforces. Without this,
+/// `validate()` accepted off-step values that `serialize()` then
+/// wrote and strict `parse()` refused, so the model's own config
+/// was not always reparseable.
+fn check_validated(
+    errors: &mut Vec<ValidationError>,
+    field: &'static str,
+    value: i64,
+    valid: bool,
+    min: i64,
+    max: i64,
+    step: i64,
+) {
+    if !valid {
+        err(
+            errors,
+            field,
+            if value < min || value > max {
+                "out_of_range"
+            } else {
+                "invalid_step"
+            },
+            format!("must be between {min} and {max} in steps of {step}, got {value}"),
+        );
+    }
+}
+
 /// Loose BCP-47 shape check: 2-3 letter primary subtag, then optional
 /// `-` separated alphanumeric subtags of 2-8 chars (`en`, `en-US`,
 /// `zh-Hant-TW`). Full registry validation is out of scope for std.
 fn is_language_tag(tag: &str) -> bool {
+    if tag.len() > MAX_LANGUAGE_TAG_BYTES {
+        return false;
+    }
     let mut parts = tag.split('-');
     let Some(primary) = parts.next() else {
         return false;
@@ -241,8 +512,8 @@ fn check_language(errors: &mut Vec<ValidationError>, field: &'static str, tag: &
             field,
             "invalid_language",
             format!(
-                "{tag:?} is not a language tag like \"en\" or \"en-US\"",
-                tag = crate::core::bounded_echo(&tag)
+                "language tag ({} bytes) is not a tag like \"en\" or \"en-US\"",
+                tag.len()
             ),
         );
     }
@@ -292,10 +563,10 @@ impl ContrastMode {
         }
     }
     pub fn parse(text: &str) -> Option<Self> {
-        match text.trim().to_ascii_lowercase().as_str() {
-            "off" => Some(Self::Off),
-            "high" => Some(Self::High),
-            "custom" => Some(Self::Custom),
+        match bounded_lower(text, 6).as_deref() {
+            Some("off") => Some(Self::Off),
+            Some("high") => Some(Self::High),
+            Some("custom") => Some(Self::Custom),
             _ => None,
         }
     }
@@ -318,10 +589,10 @@ impl MagnifierMode {
         }
     }
     pub fn parse(text: &str) -> Option<Self> {
-        match text.trim().to_ascii_lowercase().as_str() {
-            "full_screen" | "fullscreen" => Some(Self::FullScreen),
-            "lens" => Some(Self::Lens),
-            "docked" => Some(Self::Docked),
+        match bounded_lower(text, 11).as_deref() {
+            Some("full_screen" | "fullscreen") => Some(Self::FullScreen),
+            Some("lens") => Some(Self::Lens),
+            Some("docked") => Some(Self::Docked),
             _ => None,
         }
     }
@@ -382,10 +653,10 @@ impl NarratorVerbosity {
         }
     }
     pub fn parse(text: &str) -> Option<Self> {
-        match text.trim().to_ascii_lowercase().as_str() {
-            "low" => Some(Self::Low),
-            "normal" => Some(Self::Normal),
-            "high" => Some(Self::High),
+        match bounded_lower(text, 6).as_deref() {
+            Some("low") => Some(Self::Low),
+            Some("normal") => Some(Self::Normal),
+            Some("high") => Some(Self::High),
             _ => None,
         }
     }
@@ -393,7 +664,7 @@ impl NarratorVerbosity {
 
 /// Screen-reader ("narrator") preferences. The speech engine and the
 /// AT-SPI/UIA bridges live elsewhere; this is only the user config.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct NarratorSettings {
     pub enabled: bool,
     pub start_at_sign_in: bool,
@@ -448,13 +719,13 @@ impl ColorFilterKind {
         }
     }
     pub fn parse(text: &str) -> Option<Self> {
-        match text.trim().to_ascii_lowercase().as_str() {
-            "grayscale" | "greyscale" => Some(Self::Grayscale),
-            "inverted" | "invert" => Some(Self::Inverted),
-            "protanopia" => Some(Self::Protanopia),
-            "deuteranopia" => Some(Self::Deuteranopia),
-            "tritanopia" => Some(Self::Tritanopia),
-            "achromatopsia" => Some(Self::Achromatopsia),
+        match bounded_lower(text, 14).as_deref() {
+            Some("grayscale" | "greyscale") => Some(Self::Grayscale),
+            Some("inverted" | "invert") => Some(Self::Inverted),
+            Some("protanopia") => Some(Self::Protanopia),
+            Some("deuteranopia") => Some(Self::Deuteranopia),
+            Some("tritanopia") => Some(Self::Tritanopia),
+            Some("achromatopsia") => Some(Self::Achromatopsia),
             _ => None,
         }
     }
@@ -478,7 +749,7 @@ impl Default for ColorFilterSettings {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct VisionSettings {
     pub contrast_mode: ContrastMode,
     pub custom_foreground: Rgb,
@@ -540,15 +811,15 @@ impl CaptionPosition {
         }
     }
     pub fn parse(text: &str) -> Option<Self> {
-        match text.trim().to_ascii_lowercase().as_str() {
-            "top" => Some(Self::Top),
-            "bottom" => Some(Self::Bottom),
+        match bounded_lower(text, 6).as_deref() {
+            Some("top") => Some(Self::Top),
+            Some("bottom") => Some(Self::Bottom),
             _ => None,
         }
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CaptionSettings {
     pub enabled: bool,
     /// Generate captions for audio that ships without them.
@@ -580,7 +851,7 @@ impl Default for CaptionSettings {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct HearingSettings {
     pub captions: CaptionSettings,
     /// Down-mix stereo to mono so nothing is lost on one side.
@@ -664,7 +935,7 @@ impl Default for MouseKeysSettings {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct VoiceControlSettings {
     pub enabled: bool,
     pub language: String,
@@ -675,6 +946,17 @@ pub struct VoiceControlSettings {
     /// ...and require a spoken/visual confirmation for each one.
     pub confirm_destructive_commands: bool,
     pub show_command_overlay: bool,
+}
+
+impl VoiceControlSettings {
+    /// Destructive commands are live only while voice control is
+    /// on. A pre-armed `allow_destructive_commands` flag with the
+    /// feature off is inert; switching the feature on is the
+    /// transition that arms them, so gates judge this combined
+    /// state, not the flag alone.
+    fn destructive_commands_live(&self) -> bool {
+        self.enabled && self.allow_destructive_commands
+    }
 }
 
 impl Default for VoiceControlSettings {
@@ -710,7 +992,7 @@ impl Default for DwellClickSettings {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct MobilitySettings {
     pub sticky_keys: StickyKeysSettings,
     pub filter_keys: FilterKeysSettings,
@@ -784,7 +1066,7 @@ impl AgentAction {
     }
 
     pub fn parse(text: &str) -> Option<Self> {
-        let text = text.trim().to_ascii_lowercase();
+        let text = bounded_lower(text, 32)?;
         Self::ALL.iter().copied().find(|a| a.as_str() == text)
     }
 
@@ -828,10 +1110,10 @@ impl Permission {
         }
     }
     pub fn parse(text: &str) -> Option<Self> {
-        match text.trim().to_ascii_lowercase().as_str() {
-            "deny" => Some(Self::Deny),
-            "ask" => Some(Self::Ask),
-            "allow" => Some(Self::Allow),
+        match bounded_lower(text, 5).as_deref() {
+            Some("deny") => Some(Self::Deny),
+            Some("ask") => Some(Self::Ask),
+            Some("allow") => Some(Self::Allow),
             _ => None,
         }
     }
@@ -934,7 +1216,7 @@ impl AuditConfig {
 /// One audit record. `detail` is caller-supplied context (e.g. the
 /// setting name); use [`AuditEntry::redacted_detail`] before writing
 /// it anywhere persistent.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AuditEntry {
     pub timestamp_unix: u64,
     pub action: AgentAction,
@@ -952,7 +1234,7 @@ impl AuditEntry {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AgentAccessSettings {
     pub enabled: bool,
     /// Applied to actions with no explicit grant (still capped).
@@ -1006,6 +1288,22 @@ impl AgentAccessSettings {
         {
             return Permission::Deny;
         }
+        // A forged grant list past one-per-action, or a session
+        // timeout outside the validated grid, is a config
+        // validate() refuses; enforcement denies rather than
+        // scanning an unbounded list for a permissive entry.
+        if self.grants.len() > MAX_GRANTS
+            || !SessionTimeoutMin::is_valid_value(self.session_timeout_minutes as i64)
+        {
+            return Permission::Deny;
+        }
+        // The background/timeout combination validate() refuses
+        // (background sessions capped at 120 minutes) denies at
+        // enforcement too: a forged struct must not allow what
+        // validation rejects, whatever grant it carries.
+        if self.allow_background_actions && self.session_timeout_minutes > 120 {
+            return Permission::Deny;
+        }
         let requested = self
             .grants
             .iter()
@@ -1042,7 +1340,7 @@ impl AgentAccessSettings {
 // Whole-configuration model
 // ---------------------------------------------------------------------
 
-#[derive(Clone, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct AccessibilitySettings {
     pub vision: VisionSettings,
     pub hearing: HearingSettings,
@@ -1200,59 +1498,53 @@ impl AccessibilitySettings {
             }
             ContrastMode::Off => {}
         }
-        check_range(
+        check_validated(
             errors,
             "accessibility.vision.text_scale_pct",
             v.text_scale_pct as i64,
-            80,
-            225,
+            TextScalePct::is_valid_value(v.text_scale_pct as i64),
+            TextScalePct::MIN,
+            TextScalePct::MAX,
+            TextScalePct::STEP,
         );
-        if v.text_scale_pct % 5 != 0 {
-            err(
-                errors,
-                "accessibility.vision.text_scale_pct",
-                "invalid_step",
-                format!("must be a multiple of 5, got {}", v.text_scale_pct),
-            );
-        }
-        check_range(
+        check_validated(
             errors,
             "accessibility.vision.text_spacing_pct",
             v.text_spacing_pct as i64,
-            100,
-            200,
+            TextSpacingPct::is_valid_value(v.text_spacing_pct as i64),
+            TextSpacingPct::MIN,
+            TextSpacingPct::MAX,
+            TextSpacingPct::STEP,
         );
-        check_range(
+        check_validated(
             errors,
             "accessibility.vision.cursor_size_px",
             v.cursor_size_px as i64,
-            16,
-            128,
+            CursorSizePx::is_valid_value(v.cursor_size_px as i64),
+            CursorSizePx::MIN,
+            CursorSizePx::MAX,
+            CursorSizePx::STEP,
         );
-        check_range(
+        check_validated(
             errors,
             "accessibility.vision.focus_indicator_px",
             v.focus_indicator_px as i64,
-            1,
-            8,
+            FocusIndicatorPx::is_valid_value(v.focus_indicator_px as i64),
+            FocusIndicatorPx::MIN,
+            FocusIndicatorPx::MAX,
+            FocusIndicatorPx::STEP,
         );
 
         let mag = &v.magnifier;
-        check_range(
+        check_validated(
             errors,
             "accessibility.vision.magnifier.zoom_pct",
             mag.zoom_pct as i64,
-            100,
-            1600,
+            MagnifierZoomPct::is_valid_value(mag.zoom_pct as i64),
+            MagnifierZoomPct::MIN,
+            MagnifierZoomPct::MAX,
+            MagnifierZoomPct::STEP,
         );
-        if mag.zoom_pct % 25 != 0 {
-            err(
-                errors,
-                "accessibility.vision.magnifier.zoom_pct",
-                "invalid_step",
-                format!("must be a multiple of 25, got {}", mag.zoom_pct),
-            );
-        }
         if mag.enabled && mag.zoom_pct <= 100 {
             err(
                 errors,
@@ -1261,25 +1553,30 @@ impl AccessibilitySettings {
                 "magnifier is enabled but zoom is 100% (no magnification)".into(),
             );
         }
-        if mag.mode != MagnifierMode::FullScreen {
-            check_range(
-                errors,
-                "accessibility.vision.magnifier.lens_width_pct",
-                mag.lens_width_pct as i64,
-                10,
-                90,
-            );
-            check_range(
-                errors,
-                "accessibility.vision.magnifier.lens_height_pct",
-                mag.lens_height_pct as i64,
-                10,
-                90,
-            );
-        }
+        // Lens size is serialized in every mode, so it is
+        // validated in every mode; otherwise a fullscreen config
+        // could carry an off-step lens that reparse refuses.
+        check_validated(
+            errors,
+            "accessibility.vision.magnifier.lens_width_pct",
+            mag.lens_width_pct as i64,
+            LensPct::is_valid_value(mag.lens_width_pct as i64),
+            LensPct::MIN,
+            LensPct::MAX,
+            LensPct::STEP,
+        );
+        check_validated(
+            errors,
+            "accessibility.vision.magnifier.lens_height_pct",
+            mag.lens_height_pct as i64,
+            LensPct::is_valid_value(mag.lens_height_pct as i64),
+            LensPct::MIN,
+            LensPct::MAX,
+            LensPct::STEP,
+        );
 
         let n = &v.narrator;
-        if n.enabled && n.voice_id.trim().is_empty() {
+        if n.enabled && identity_missing(&n.voice_id, MAX_VOICE_ID_CHARS) {
             err(
                 errors,
                 "accessibility.vision.narrator.voice_id",
@@ -1287,34 +1584,41 @@ impl AccessibilitySettings {
                 "narrator is enabled but no voice is selected".into(),
             );
         }
-        if n.voice_id.len() > 64 || n.voice_id.chars().any(|c| c.is_control()) {
+        if identity_invalid(&n.voice_id, MAX_VOICE_ID_CHARS) {
             err(
                 errors,
                 "accessibility.vision.narrator.voice_id",
                 "invalid_voice",
-                "voice id must be at most 64 characters with no control characters".into(),
+                "voice id must be at most 64 characters, unpadded, with visible alphanumeric material and no control or invisible/format characters"
+                    .into(),
             );
         }
-        check_range(
+        check_validated(
             errors,
             "accessibility.vision.narrator.rate_wpm",
             n.rate_wpm as i64,
-            80,
-            450,
+            NarratorRateWpm::is_valid_value(n.rate_wpm as i64),
+            NarratorRateWpm::MIN,
+            NarratorRateWpm::MAX,
+            NarratorRateWpm::STEP,
         );
-        check_range(
+        check_validated(
             errors,
             "accessibility.vision.narrator.pitch_pct",
             n.pitch_pct as i64,
-            50,
-            200,
+            NarratorPitchPct::is_valid_value(n.pitch_pct as i64),
+            NarratorPitchPct::MIN,
+            NarratorPitchPct::MAX,
+            NarratorPitchPct::STEP,
         );
-        check_range(
+        check_validated(
             errors,
             "accessibility.vision.narrator.volume_pct",
             n.volume_pct as i64,
-            0,
-            100,
+            VolumePct::is_valid_value(n.volume_pct as i64),
+            VolumePct::MIN,
+            VolumePct::MAX,
+            VolumePct::STEP,
         );
         if n.enabled && n.volume_pct == 0 {
             err(
@@ -1326,12 +1630,14 @@ impl AccessibilitySettings {
         }
 
         let filter = &v.color_filter;
-        check_range(
+        check_validated(
             errors,
             "accessibility.vision.color_filter.intensity_pct",
             filter.intensity_pct as i64,
-            0,
-            100,
+            ColorFilterIntensityPct::is_valid_value(filter.intensity_pct as i64),
+            ColorFilterIntensityPct::MIN,
+            ColorFilterIntensityPct::MAX,
+            ColorFilterIntensityPct::STEP,
         );
         if filter.enabled && filter.intensity_pct == 0 {
             err(
@@ -1346,12 +1652,15 @@ impl AccessibilitySettings {
     fn validate_hearing(&self, errors: &mut Vec<ValidationError>) {
         let h = &self.hearing;
         let c = &h.captions;
+        // Language is serialized whether captions are on or off,
+        // so it is validated unconditionally; an invalid tag stored
+        // while off would make the model's own config unreparseable.
+        check_language(
+            errors,
+            "accessibility.hearing.captions.language",
+            &c.language,
+        );
         if c.enabled || c.live_captions {
-            check_language(
-                errors,
-                "accessibility.hearing.captions.language",
-                &c.language,
-            );
             check_contrast(
                 errors,
                 "accessibility.hearing.captions.foreground",
@@ -1369,26 +1678,32 @@ impl AccessibilitySettings {
                 "live captions require captions to be enabled".into(),
             );
         }
-        check_range(
+        check_validated(
             errors,
             "accessibility.hearing.captions.font_scale_pct",
             c.font_scale_pct as i64,
-            75,
-            300,
+            CaptionFontScalePct::is_valid_value(c.font_scale_pct as i64),
+            CaptionFontScalePct::MIN,
+            CaptionFontScalePct::MAX,
+            CaptionFontScalePct::STEP,
         );
-        check_range(
+        check_validated(
             errors,
             "accessibility.hearing.captions.background_opacity_pct",
             c.background_opacity_pct as i64,
-            0,
-            100,
+            CaptionOpacityPct::is_valid_value(c.background_opacity_pct as i64),
+            CaptionOpacityPct::MIN,
+            CaptionOpacityPct::MAX,
+            CaptionOpacityPct::STEP,
         );
-        check_range(
+        check_validated(
             errors,
             "accessibility.hearing.audio_balance_pct",
             h.audio_balance_pct as i64,
-            -100,
-            100,
+            AudioBalancePct::is_valid_value(h.audio_balance_pct as i64),
+            AudioBalancePct::MIN,
+            AudioBalancePct::MAX,
+            AudioBalancePct::STEP,
         );
         if h.mono_audio && h.audio_balance_pct != 0 {
             err(
@@ -1412,33 +1727,41 @@ impl AccessibilitySettings {
         let m = &self.mobility;
 
         let f = &m.filter_keys;
-        check_range(
+        check_validated(
             errors,
             "accessibility.mobility.filter_keys.slow_keys_delay_ms",
             f.slow_keys_delay_ms as i64,
-            0,
-            2000,
+            FilterDelayMs::is_valid_value(f.slow_keys_delay_ms as i64),
+            FilterDelayMs::MIN,
+            FilterDelayMs::MAX,
+            FilterDelayMs::STEP,
         );
-        check_range(
+        check_validated(
             errors,
             "accessibility.mobility.filter_keys.bounce_keys_delay_ms",
             f.bounce_keys_delay_ms as i64,
-            0,
-            2000,
+            FilterDelayMs::is_valid_value(f.bounce_keys_delay_ms as i64),
+            FilterDelayMs::MIN,
+            FilterDelayMs::MAX,
+            FilterDelayMs::STEP,
         );
-        check_range(
+        check_validated(
             errors,
             "accessibility.mobility.filter_keys.repeat_delay_ms",
             f.repeat_delay_ms as i64,
-            0,
-            2000,
+            FilterDelayMs::is_valid_value(f.repeat_delay_ms as i64),
+            FilterDelayMs::MIN,
+            FilterDelayMs::MAX,
+            FilterDelayMs::STEP,
         );
-        check_range(
+        check_validated(
             errors,
             "accessibility.mobility.filter_keys.repeat_rate_per_sec",
             f.repeat_rate_per_sec as i64,
-            0,
-            30,
+            RepeatRatePerSec::is_valid_value(f.repeat_rate_per_sec as i64),
+            RepeatRatePerSec::MIN,
+            RepeatRatePerSec::MAX,
+            RepeatRatePerSec::STEP,
         );
         if f.enabled
             && f.slow_keys_delay_ms == 0
@@ -1455,68 +1778,82 @@ impl AccessibilitySettings {
         }
 
         let mouse = &m.mouse_keys;
-        check_range(
+        check_validated(
             errors,
             "accessibility.mobility.mouse_keys.max_speed_px_per_sec",
             mouse.max_speed_px_per_sec as i64,
-            10,
-            5000,
+            MouseKeysSpeedPxPerSec::is_valid_value(mouse.max_speed_px_per_sec as i64),
+            MouseKeysSpeedPxPerSec::MIN,
+            MouseKeysSpeedPxPerSec::MAX,
+            MouseKeysSpeedPxPerSec::STEP,
         );
-        check_range(
+        check_validated(
             errors,
             "accessibility.mobility.mouse_keys.acceleration_ms",
             mouse.acceleration_ms as i64,
-            0,
-            5000,
+            MouseKeysAccelMs::is_valid_value(mouse.acceleration_ms as i64),
+            MouseKeysAccelMs::MIN,
+            MouseKeysAccelMs::MAX,
+            MouseKeysAccelMs::STEP,
         );
 
         let voice = &m.voice_control;
-        if voice.enabled {
-            check_language(
+        // Language and the destructive-confirmation invariant hold
+        // whether voice control is on or off: both are serialized
+        // unconditionally, and a stored allow-without-confirm must
+        // not become live by toggling the feature on later.
+        check_language(
+            errors,
+            "accessibility.mobility.voice_control.language",
+            &voice.language,
+        );
+        if voice.enabled
+            && voice.require_wake_phrase
+            && identity_missing(&voice.wake_phrase, MAX_WAKE_PHRASE_CHARS)
+        {
+            err(
                 errors,
-                "accessibility.mobility.voice_control.language",
-                &voice.language,
+                "accessibility.mobility.voice_control.wake_phrase",
+                "required",
+                "a wake phrase is required but none is set".into(),
             );
-            if voice.require_wake_phrase && voice.wake_phrase.trim().is_empty() {
-                err(
-                    errors,
-                    "accessibility.mobility.voice_control.wake_phrase",
-                    "required",
-                    "a wake phrase is required but none is set".into(),
-                );
-            }
-            if voice.allow_destructive_commands && !voice.confirm_destructive_commands {
-                err(
-                    errors,
-                    "accessibility.mobility.voice_control.confirm_destructive_commands",
-                    "confirmation_required",
-                    "destructive voice commands must require confirmation".into(),
-                );
-            }
         }
-        if voice.wake_phrase.len() > 64 || voice.wake_phrase.chars().any(|c| c.is_control()) {
+        if voice.allow_destructive_commands && !voice.confirm_destructive_commands {
+            err(
+                errors,
+                "accessibility.mobility.voice_control.confirm_destructive_commands",
+                "confirmation_required",
+                "destructive voice commands must require confirmation".into(),
+            );
+        }
+        if identity_invalid(&voice.wake_phrase, MAX_WAKE_PHRASE_CHARS) {
             err(
                 errors,
                 "accessibility.mobility.voice_control.wake_phrase",
                 "invalid_wake_phrase",
-                "wake phrase must be at most 64 characters with no control characters".into(),
+                "wake phrase must be at most 64 characters, unpadded, with visible alphanumeric material and no control or invisible/format characters"
+                    .into(),
             );
         }
 
         let dwell = &m.dwell_click;
-        check_range(
+        check_validated(
             errors,
             "accessibility.mobility.dwell_click.dwell_time_ms",
             dwell.dwell_time_ms as i64,
-            200,
-            5000,
+            DwellTimeMs::is_valid_value(dwell.dwell_time_ms as i64),
+            DwellTimeMs::MIN,
+            DwellTimeMs::MAX,
+            DwellTimeMs::STEP,
         );
-        check_range(
+        check_validated(
             errors,
             "accessibility.mobility.dwell_click.movement_tolerance_px",
             dwell.movement_tolerance_px as i64,
-            0,
-            64,
+            DwellTolerancePx::is_valid_value(dwell.movement_tolerance_px as i64),
+            DwellTolerancePx::MIN,
+            DwellTolerancePx::MAX,
+            DwellTolerancePx::STEP,
         );
     }
 
@@ -1524,29 +1861,33 @@ impl AccessibilitySettings {
         let agent = &self.agent;
         let audit = &agent.audit;
 
-        check_range(
+        check_validated(
             errors,
             "accessibility.agent.session_timeout_minutes",
             agent.session_timeout_minutes as i64,
-            1,
-            480,
+            SessionTimeoutMin::is_valid_value(agent.session_timeout_minutes as i64),
+            SessionTimeoutMin::MIN,
+            SessionTimeoutMin::MAX,
+            SessionTimeoutMin::STEP,
         );
-        if audit.enabled {
-            check_range(
-                errors,
-                "accessibility.agent.audit.retention_days",
-                audit.retention_days as i64,
-                1,
-                365,
-            );
-            check_range(
-                errors,
-                "accessibility.agent.audit.max_entries",
-                audit.max_entries as i64,
-                100,
-                1_000_000,
-            );
-        }
+        // Retention/max-entries are serialized whether the audit
+        // log is on or off, so they validate unconditionally.
+        check_validated(
+            errors,
+            "accessibility.agent.audit.retention_days",
+            audit.retention_days as i64,
+            AuditRetentionDays::is_valid_value(audit.retention_days as i64),
+            AuditRetentionDays::MIN,
+            AuditRetentionDays::MAX,
+            AuditRetentionDays::STEP,
+        );
+        check_range(
+            errors,
+            "accessibility.agent.audit.max_entries",
+            audit.max_entries as i64,
+            100,
+            1_000_000,
+        );
         if agent.enabled && !audit.enabled {
             err(
                 errors,
@@ -1573,17 +1914,39 @@ impl AccessibilitySettings {
             );
         }
 
+        if agent.grants.len() > MAX_GRANTS {
+            err(
+                errors,
+                "accessibility.agent.grants",
+                "too_many_grants",
+                format!("at most {MAX_GRANTS} grants (one per agent action)"),
+            );
+        }
         let mut seen: Vec<AgentAction> = Vec::new();
-        for grant in &agent.grants {
+        // An over-cap list already fails validation above; the
+        // per-grant loop never scans a forged flood to add
+        // duplicate/cap errors validation cannot use.
+        let grants_to_check: &[AgentGrant] = if agent.grants.len() > MAX_GRANTS {
+            &[]
+        } else {
+            &agent.grants
+        };
+        for grant in grants_to_check {
             if seen.contains(&grant.action) {
-                err(
-                    errors,
-                    "accessibility.agent.grants",
-                    "duplicate_grant",
-                    format!("duplicate grant for {}", grant.action.as_str()),
-                );
+                if errors.len() < MAX_VALIDATION_ERRORS {
+                    err(
+                        errors,
+                        "accessibility.agent.grants",
+                        "duplicate_grant",
+                        format!("duplicate grant for {}", grant.action.as_str()),
+                    );
+                }
+            } else {
+                // Only distinct actions are recorded (at most
+                // MAX_GRANTS), so duplicate judgement stays
+                // bounded however long a forged grant list is.
+                seen.push(grant.action);
             }
-            seen.push(grant.action);
 
             if grant.action == AgentAction::ChangeAgentPermissions {
                 err(
@@ -1697,26 +2060,44 @@ impl AccessibilitySettings {
     /// the audit log on. The result still should be `validate()`d;
     /// e.g. a custom colour pair cannot be repaired by clamping.
     pub fn normalized(mut self) -> Self {
+        // Snap to the validated step grid (nearest, endpoints
+        // kept), not just into range: a clamped-but-off-step value
+        // would fail validate() and strict config reparse.
+        fn snap(value: i64, min: i64, max: i64, step: i64) -> i64 {
+            let clamped = value.clamp(min, max);
+            if clamped == min || clamped == max {
+                return clamped;
+            }
+            let snapped = ((clamped + step / 2).div_euclid(step)) * step;
+            snapped.clamp(min, max)
+        }
         let v = &mut self.vision;
-        v.text_scale_pct = ((v.text_scale_pct.clamp(80, 225) + 2) / 5 * 5).clamp(80, 225);
-        v.text_spacing_pct = v.text_spacing_pct.clamp(100, 200);
-        v.cursor_size_px = v.cursor_size_px.clamp(16, 128);
+        v.text_scale_pct = snap(v.text_scale_pct as i64, 80, 225, 5) as u16;
+        v.text_spacing_pct = snap(v.text_spacing_pct as i64, 100, 200, 5) as u16;
+        v.cursor_size_px = snap(v.cursor_size_px as i64, 16, 128, 4) as u16;
         v.focus_indicator_px = v.focus_indicator_px.clamp(1, 8);
-        v.magnifier.zoom_pct =
-            ((v.magnifier.zoom_pct.clamp(100, 1600) + 12) / 25 * 25).clamp(100, 1600);
-        v.magnifier.lens_width_pct = v.magnifier.lens_width_pct.clamp(10, 90);
-        v.magnifier.lens_height_pct = v.magnifier.lens_height_pct.clamp(10, 90);
-        v.narrator.voice_id = v.narrator.voice_id.trim().chars().take(64).collect();
-        v.narrator.rate_wpm = v.narrator.rate_wpm.clamp(80, 450);
-        v.narrator.pitch_pct = v.narrator.pitch_pct.clamp(50, 200);
-        v.narrator.volume_pct = v.narrator.volume_pct.min(100);
-        v.color_filter.intensity_pct = v.color_filter.intensity_pct.min(100);
+        v.magnifier.zoom_pct = snap(v.magnifier.zoom_pct as i64, 100, 1600, 25) as u16;
+        v.magnifier.lens_width_pct = snap(v.magnifier.lens_width_pct as i64, 10, 90, 5) as u8;
+        v.magnifier.lens_height_pct = snap(v.magnifier.lens_height_pct as i64, 10, 90, 5) as u8;
+        v.narrator.voice_id = repair_identity(&v.narrator.voice_id, MAX_VOICE_ID_CHARS);
+        if v.narrator.voice_id.is_empty() {
+            // Documented default: a refused-identity spelling
+            // (punctuation/combining/invisible-only) repairs to
+            // the default voice, so normalized output validates
+            // and round-trips for every such spelling.
+            v.narrator.voice_id = "default".into();
+        }
+        v.narrator.rate_wpm = snap(v.narrator.rate_wpm as i64, 80, 450, 10) as u16;
+        v.narrator.pitch_pct = snap(v.narrator.pitch_pct as i64, 50, 200, 5) as u16;
+        v.narrator.volume_pct = snap(v.narrator.volume_pct as i64, 0, 100, 5) as u8;
+        v.color_filter.intensity_pct = snap(v.color_filter.intensity_pct as i64, 0, 100, 5) as u8;
 
         let h = &mut self.hearing;
-        h.captions.language = h.captions.language.trim().to_string();
-        h.captions.font_scale_pct = h.captions.font_scale_pct.clamp(75, 300);
-        h.captions.background_opacity_pct = h.captions.background_opacity_pct.min(100);
-        h.audio_balance_pct = h.audio_balance_pct.clamp(-100, 100);
+        h.captions.language = repair_language(&h.captions.language);
+        h.captions.font_scale_pct = snap(h.captions.font_scale_pct as i64, 75, 300, 25) as u16;
+        h.captions.background_opacity_pct =
+            snap(h.captions.background_opacity_pct as i64, 0, 100, 5) as u8;
+        h.audio_balance_pct = snap(h.audio_balance_pct as i64, -100, 100, 5) as i16;
         if h.mono_audio {
             h.audio_balance_pct = 0;
         }
@@ -1728,34 +2109,59 @@ impl AccessibilitySettings {
         }
 
         let m = &mut self.mobility;
-        m.filter_keys.slow_keys_delay_ms = m.filter_keys.slow_keys_delay_ms.min(2000);
-        m.filter_keys.bounce_keys_delay_ms = m.filter_keys.bounce_keys_delay_ms.min(2000);
-        m.filter_keys.repeat_delay_ms = m.filter_keys.repeat_delay_ms.min(2000);
+        m.filter_keys.slow_keys_delay_ms =
+            snap(m.filter_keys.slow_keys_delay_ms as i64, 0, 2000, 50) as u32;
+        m.filter_keys.bounce_keys_delay_ms =
+            snap(m.filter_keys.bounce_keys_delay_ms as i64, 0, 2000, 50) as u32;
+        m.filter_keys.repeat_delay_ms =
+            snap(m.filter_keys.repeat_delay_ms as i64, 0, 2000, 50) as u32;
         m.filter_keys.repeat_rate_per_sec = m.filter_keys.repeat_rate_per_sec.min(30);
-        m.mouse_keys.max_speed_px_per_sec = m.mouse_keys.max_speed_px_per_sec.clamp(10, 5000);
-        m.mouse_keys.acceleration_ms = m.mouse_keys.acceleration_ms.min(5000);
-        m.voice_control.language = m.voice_control.language.trim().to_string();
-        m.voice_control.wake_phrase = m
-            .voice_control
-            .wake_phrase
-            .trim()
-            .chars()
-            .take(64)
-            .collect();
+        m.mouse_keys.max_speed_px_per_sec =
+            snap(m.mouse_keys.max_speed_px_per_sec as i64, 10, 5000, 50) as u32;
+        m.mouse_keys.acceleration_ms =
+            snap(m.mouse_keys.acceleration_ms as i64, 0, 5000, 100) as u32;
+        m.voice_control.language = repair_language(&m.voice_control.language);
+        m.voice_control.wake_phrase =
+            repair_identity(&m.voice_control.wake_phrase, MAX_WAKE_PHRASE_CHARS);
+        if m.voice_control.enabled
+            && m.voice_control.require_wake_phrase
+            && m.voice_control.wake_phrase.is_empty()
+        {
+            // Keep the requirement live with a documented
+            // default phrase rather than clearing it (which
+            // would make voice commands easier to trigger) or
+            // leaving a required-but-empty phrase validate()
+            // refuses.
+            m.voice_control.wake_phrase = "hey crabby".into();
+        }
         if m.voice_control.allow_destructive_commands {
             m.voice_control.confirm_destructive_commands = true;
         }
-        m.dwell_click.dwell_time_ms = m.dwell_click.dwell_time_ms.clamp(200, 5000);
+        m.dwell_click.dwell_time_ms =
+            snap(m.dwell_click.dwell_time_ms as i64, 200, 5000, 100) as u32;
         m.dwell_click.movement_tolerance_px = m.dwell_click.movement_tolerance_px.min(64);
 
         let agent = &mut self.agent;
-        agent.session_timeout_minutes = agent.session_timeout_minutes.clamp(1, 480);
+        agent.session_timeout_minutes =
+            snap(agent.session_timeout_minutes as i64, 1, 480, 5) as u16;
+        if agent.allow_background_actions && agent.session_timeout_minutes > 120 {
+            // Repair the combination validate() refuses in the
+            // restrictive direction: background sessions cap
+            // at 120 minutes.
+            agent.session_timeout_minutes = 120;
+        }
         if agent.enabled {
             agent.audit.enabled = true;
         }
-        agent.audit.retention_days = agent.audit.retention_days.clamp(1, 365);
+        agent.audit.retention_days = snap(agent.audit.retention_days as i64, 1, 365, 5) as u16;
         agent.audit.max_entries = agent.audit.max_entries.clamp(100, 1_000_000);
         let mut grants: Vec<AgentGrant> = Vec::new();
+        // An over-cap forged list repairs by dropping grants
+        // whole, never by scanning a flood for a permissive
+        // entry or collapsing duplicates end to end.
+        if agent.grants.len() > MAX_GRANTS {
+            agent.grants.clear();
+        }
         for mut grant in agent.grants.drain(..) {
             if grant.action == AgentAction::ChangeAgentPermissions {
                 continue;
@@ -1776,8 +2182,2717 @@ impl AccessibilitySettings {
                 None => grants.push(grant),
             }
         }
+        grants.truncate(MAX_GRANTS);
         agent.grants = grants;
         self
+    }
+}
+
+// ---------------------------------------------------------------------
+// Bounded/redacted Debug for string-bearing types
+// ---------------------------------------------------------------------
+//
+// Derived Debug was unbounded and leaked the wake phrase: a forged
+// struct with a 100k-char wake phrase Debug-formatted to 100k+
+// chars including the phrase, despite `summary()` never including
+// it. These impls bound every string and redact the wake phrase
+// to its length, like the audit summary does.
+
+impl fmt::Debug for ValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ValidationError")
+            .field("field", &self.field)
+            .field("code", &self.code)
+            .field("message", &debug_bounded(&self.message))
+            .finish()
+    }
+}
+
+impl fmt::Debug for NarratorSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NarratorSettings")
+            .field("enabled", &self.enabled)
+            .field("start_at_sign_in", &self.start_at_sign_in)
+            .field("voice_id", &debug_bounded(&self.voice_id))
+            .field("rate_wpm", &self.rate_wpm)
+            .field("pitch_pct", &self.pitch_pct)
+            .field("volume_pct", &self.volume_pct)
+            .field("verbosity", &self.verbosity)
+            .field("announce_punctuation", &self.announce_punctuation)
+            .field("read_hovered_text", &self.read_hovered_text)
+            .field("highlight_caret", &self.highlight_caret)
+            .finish()
+    }
+}
+
+impl fmt::Debug for VisionSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VisionSettings")
+            .field("contrast_mode", &self.contrast_mode)
+            .field("custom_foreground", &self.custom_foreground)
+            .field("custom_background", &self.custom_background)
+            .field("custom_link", &self.custom_link)
+            .field("text_scale_pct", &self.text_scale_pct)
+            .field("bold_text", &self.bold_text)
+            .field("text_spacing_pct", &self.text_spacing_pct)
+            .field("cursor_size_px", &self.cursor_size_px)
+            .field("focus_indicator_px", &self.focus_indicator_px)
+            .field("reduce_motion", &self.reduce_motion)
+            .field("reduce_transparency", &self.reduce_transparency)
+            .field("magnifier", &self.magnifier)
+            .field("narrator", &self.narrator)
+            .field("color_filter", &self.color_filter)
+            .finish()
+    }
+}
+
+impl fmt::Debug for CaptionSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CaptionSettings")
+            .field("enabled", &self.enabled)
+            .field("live_captions", &self.live_captions)
+            .field("language", &debug_bounded(&self.language))
+            .field("font_scale_pct", &self.font_scale_pct)
+            .field("foreground", &self.foreground)
+            .field("background", &self.background)
+            .field("background_opacity_pct", &self.background_opacity_pct)
+            .field("position", &self.position)
+            .field("show_speaker_labels", &self.show_speaker_labels)
+            .field("filter_profanity", &self.filter_profanity)
+            .finish()
+    }
+}
+
+impl fmt::Debug for HearingSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HearingSettings")
+            .field("captions", &self.captions)
+            .field("mono_audio", &self.mono_audio)
+            .field("audio_balance_pct", &self.audio_balance_pct)
+            .field("visual_alerts", &self.visual_alerts)
+            .field("flash_for_alerts", &self.flash_for_alerts)
+            .finish()
+    }
+}
+
+impl fmt::Debug for VoiceControlSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VoiceControlSettings")
+            .field("enabled", &self.enabled)
+            .field("language", &debug_bounded(&self.language))
+            .field("require_wake_phrase", &self.require_wake_phrase)
+            .field(
+                "wake_phrase",
+                &format!(
+                    "<redacted: {} chars>",
+                    bounded_char_count(&self.wake_phrase, MAX_WAKE_PHRASE_CHARS)
+                ),
+            )
+            .field(
+                "allow_destructive_commands",
+                &self.allow_destructive_commands,
+            )
+            .field(
+                "confirm_destructive_commands",
+                &self.confirm_destructive_commands,
+            )
+            .field("show_command_overlay", &self.show_command_overlay)
+            .finish()
+    }
+}
+
+impl fmt::Debug for MobilitySettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MobilitySettings")
+            .field("sticky_keys", &self.sticky_keys)
+            .field("filter_keys", &self.filter_keys)
+            .field("mouse_keys", &self.mouse_keys)
+            .field("voice_control", &self.voice_control)
+            .field("on_screen_keyboard", &self.on_screen_keyboard)
+            .field("dwell_click", &self.dwell_click)
+            .finish()
+    }
+}
+
+impl fmt::Debug for AuditEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuditEntry")
+            .field("timestamp_unix", &self.timestamp_unix)
+            .field("action", &self.action)
+            .field("decision", &self.decision)
+            .field("detail", &debug_bounded(&self.detail))
+            .finish()
+    }
+}
+
+impl fmt::Debug for AgentAccessSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Grant count, not the list: a forged struct may carry an
+        // unbounded grants vec, and Debug must stay bounded.
+        f.debug_struct("AgentAccessSettings")
+            .field("enabled", &self.enabled)
+            .field("default_permission", &self.default_permission)
+            .field("grants_len", &self.grants.len())
+            .field("allow_background_actions", &self.allow_background_actions)
+            .field("session_timeout_minutes", &self.session_timeout_minutes)
+            .field("audit", &self.audit)
+            .finish()
+    }
+}
+
+impl fmt::Debug for AccessibilitySettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AccessibilitySettings")
+            .field("vision", &self.vision)
+            .field("hearing", &self.hearing)
+            .field("mobility", &self.mobility)
+            .field("agent", &self.agent)
+            .finish()
+    }
+}
+
+// ---------------------------------------------------------------------
+// Validated numeric values
+// ---------------------------------------------------------------------
+//
+// Raw numeric fields stay for compatibility with existing consumers,
+// but every write path (GUI stepper, config import, agent verb) goes
+// through these types: construction refuses out-of-range or off-step
+// values instead of clamping them into a different setting than the
+// one requested, and text parsing refuses floats, exponents, signs
+// where unsigned, non-ASCII digits, and overflowing literals.
+
+macro_rules! validated_number {
+    ($name:ident, $min:expr, $max:expr, $step:expr, $signed:expr) => {
+        #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, PartialOrd, Ord)]
+        pub struct $name(i64);
+        impl $name {
+            pub const MIN: i64 = $min;
+            pub const MAX: i64 = $max;
+            pub const STEP: i64 = $step;
+            pub fn try_new(value: i64) -> Option<Self> {
+                // On the step grid (multiples of STEP), or exactly
+                // an endpoint: some ranges start off-grid (mouse
+                // keys speed 10..=5000 in 50s, session timeout
+                // 1..=480 in 5s) and their endpoints stay valid.
+                if (Self::MIN..=Self::MAX).contains(&value)
+                    && (value % Self::STEP == 0 || value == Self::MIN || value == Self::MAX)
+                {
+                    Some(Self(value))
+                } else {
+                    None
+                }
+            }
+            pub fn is_valid_value(value: i64) -> bool {
+                Self::try_new(value).is_some()
+            }
+            /// Strict decimal parse: optional surrounding whitespace,
+            /// ASCII digits only (a leading `-` only for signed
+            /// types), at most 10 digits, no `+`, `.`, or exponent.
+            pub fn parse(text: &str) -> Option<Self> {
+                // Length judged before trimming: a padding
+                // flood refuses from the byte length.
+                if text.len() > 11 + 128 {
+                    return None;
+                }
+                let t = text.trim();
+                if t.is_empty() || t.len() > 11 {
+                    return None;
+                }
+                let digits = if $signed {
+                    t.strip_prefix('-').unwrap_or(t)
+                } else {
+                    t
+                };
+                if digits.is_empty()
+                    || digits.len() > 10
+                    || !digits.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return None;
+                }
+                Self::try_new(t.parse::<i64>().ok()?)
+            }
+            pub fn get(self) -> i64 {
+                self.0
+            }
+            pub fn step_up(self) -> Self {
+                let next = (self.0.div_euclid(Self::STEP) + 1) * Self::STEP;
+                Self(next.min(Self::MAX))
+            }
+            pub fn step_down(self) -> Self {
+                let next = (self.0 - 1).div_euclid(Self::STEP) * Self::STEP;
+                Self(next.max(Self::MIN))
+            }
+            /// Fraction of the range, for stepper bars.
+            pub fn frac(self) -> f32 {
+                (self.0 - Self::MIN) as f32 / (Self::MAX - Self::MIN) as f32
+            }
+        }
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}", self.0)
+            }
+        }
+    };
+}
+
+validated_number!(TextScalePct, 80, 225, 5, false);
+validated_number!(TextSpacingPct, 100, 200, 5, false);
+validated_number!(CursorSizePx, 16, 128, 4, false);
+validated_number!(FocusIndicatorPx, 1, 8, 1, false);
+validated_number!(MagnifierZoomPct, 100, 1600, 25, false);
+validated_number!(LensPct, 10, 90, 5, false);
+validated_number!(NarratorRateWpm, 80, 450, 10, false);
+validated_number!(NarratorPitchPct, 50, 200, 5, false);
+validated_number!(VolumePct, 0, 100, 5, false);
+validated_number!(ColorFilterIntensityPct, 0, 100, 5, false);
+validated_number!(CaptionFontScalePct, 75, 300, 25, false);
+validated_number!(CaptionOpacityPct, 0, 100, 5, false);
+validated_number!(AudioBalancePct, -100, 100, 5, true);
+validated_number!(FilterDelayMs, 0, 2000, 50, false);
+validated_number!(RepeatRatePerSec, 0, 30, 1, false);
+validated_number!(MouseKeysSpeedPxPerSec, 10, 5000, 50, false);
+validated_number!(MouseKeysAccelMs, 0, 5000, 100, false);
+validated_number!(DwellTimeMs, 200, 5000, 100, false);
+validated_number!(DwellTolerancePx, 0, 64, 1, false);
+validated_number!(SessionTimeoutMin, 1, 480, 5, false);
+validated_number!(AuditRetentionDays, 1, 365, 5, false);
+
+// ---------------------------------------------------------------------
+// Transitions: the only write path
+// ---------------------------------------------------------------------
+
+/// Who is asking for a change. Agent actors can never change agent
+/// permissions, whatever the stored grants say.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Actor {
+    User,
+    Agent,
+    System,
+}
+
+/// One validated change to the whole model. Applying a transition
+/// mutates a candidate, validates the whole candidate, and commits
+/// only if valid: a refused transition never leaves a half-applied
+/// setting behind, and a no-op enable (magnifier at 100%, narrator
+/// at volume 0) is refused by validation rather than stored.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Transition {
+    SetTextScale(TextScalePct),
+    SetTextSpacing(TextSpacingPct),
+    SetCursorSize(CursorSizePx),
+    SetFocusIndicator(FocusIndicatorPx),
+    SetBoldText(bool),
+    SetReduceMotion(bool),
+    SetReduceTransparency(bool),
+    SetContrastMode(ContrastMode),
+    SetCustomColors {
+        foreground: Rgb,
+        background: Rgb,
+        link: Rgb,
+    },
+    SetMagnifierEnabled(bool),
+    SetMagnifierZoom(MagnifierZoomPct),
+    SetMagnifierMode(MagnifierMode),
+    SetMagnifierLens {
+        width: LensPct,
+        height: LensPct,
+    },
+    SetMagnifierFollow {
+        keyboard_focus: bool,
+        text_caret: bool,
+        mouse: bool,
+    },
+    SetMagnifierSmoothEdges(bool),
+    SetNarratorEnabled(bool),
+    SetNarratorVoice(String),
+    SetNarratorRate(NarratorRateWpm),
+    SetNarratorPitch(NarratorPitchPct),
+    SetNarratorVolume(VolumePct),
+    SetNarratorVerbosity(NarratorVerbosity),
+    SetNarratorStartAtSignIn(bool),
+    SetColorFilterEnabled(bool),
+    SetColorFilterKind(ColorFilterKind),
+    SetColorFilterIntensity(ColorFilterIntensityPct),
+    SetCaptionsEnabled(bool),
+    /// Enabling live captions also enables captions (documented
+    /// coupling; validation requires the pair).
+    SetLiveCaptions(bool),
+    SetCaptionLanguage(String),
+    SetCaptionFontScale(CaptionFontScalePct),
+    SetCaptionColors {
+        foreground: Rgb,
+        background: Rgb,
+    },
+    SetCaptionOpacity(CaptionOpacityPct),
+    SetCaptionPosition(CaptionPosition),
+    /// Enabling mono zeroes the balance (documented coupling).
+    SetMonoAudio(bool),
+    SetAudioBalance(AudioBalancePct),
+    SetVisualAlerts(bool),
+    /// Enabling flash also enables visual alerts; confirmation
+    /// required (photosensitivity).
+    SetFlashForAlerts(bool),
+    SetStickyKeysEnabled(bool),
+    SetFilterKeysEnabled(bool),
+    SetSlowKeysDelay(FilterDelayMs),
+    SetBounceKeysDelay(FilterDelayMs),
+    SetRepeatDelay(FilterDelayMs),
+    SetRepeatRate(RepeatRatePerSec),
+    SetMouseKeysEnabled(bool),
+    SetMouseKeysSpeed(MouseKeysSpeedPxPerSec),
+    SetMouseKeysAccel(MouseKeysAccelMs),
+    SetVoiceControlEnabled(bool),
+    SetVoiceLanguage(String),
+    SetWakePhrase(String),
+    /// Confirmation required; confirmation of each destructive
+    /// command stays mandatory while this is on.
+    SetAllowDestructiveVoiceCommands(bool),
+    SetOnScreenKeyboard(bool),
+    SetDwellClickEnabled(bool),
+    SetDwellTime(DwellTimeMs),
+    SetDwellTolerance(DwellTolerancePx),
+    /// Confirmation required. Never available to agent actors.
+    SetAgentAccessEnabled(bool),
+    SetAgentDefaultPermission(Permission),
+    UpsertAgentGrant(AgentGrant),
+    RemoveAgentGrant(AgentAction),
+    SetAgentBackgroundActions(bool),
+    SetAgentSessionTimeout(SessionTimeoutMin),
+    SetAuditRetention(AuditRetentionDays),
+    /// Section presets; never touch agent access.
+    ApplyLowVisionPreset,
+    ApplyHearingPreset,
+    ApplyMobilityPreset,
+}
+
+impl fmt::Debug for Transition {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Bounded and wake-phrase-free, via the audit summary.
+        write!(f, "Transition({})", self.summary())
+    }
+}
+
+impl Transition {
+    pub fn id(&self) -> &'static str {
+        match self {
+            Transition::SetTextScale(_) => "accessibility.vision.text_scale",
+            Transition::SetTextSpacing(_) => "accessibility.vision.text_spacing",
+            Transition::SetCursorSize(_) => "accessibility.vision.cursor_size",
+            Transition::SetFocusIndicator(_) => "accessibility.vision.focus_indicator",
+            Transition::SetBoldText(_) => "accessibility.vision.bold_text",
+            Transition::SetReduceMotion(_) => "accessibility.vision.reduce_motion",
+            Transition::SetReduceTransparency(_) => "accessibility.vision.reduce_transparency",
+            Transition::SetContrastMode(_) => "accessibility.vision.contrast_mode",
+            Transition::SetCustomColors { .. } => "accessibility.vision.custom_colors",
+            Transition::SetMagnifierEnabled(_) => "accessibility.vision.magnifier.enabled",
+            Transition::SetMagnifierZoom(_) => "accessibility.vision.magnifier.zoom",
+            Transition::SetMagnifierMode(_) => "accessibility.vision.magnifier.mode",
+            Transition::SetMagnifierLens { .. } => "accessibility.vision.magnifier.lens",
+            Transition::SetMagnifierFollow { .. } => "accessibility.vision.magnifier.follow",
+            Transition::SetMagnifierSmoothEdges(_) => "accessibility.vision.magnifier.smooth",
+            Transition::SetNarratorEnabled(_) => "accessibility.vision.narrator.enabled",
+            Transition::SetNarratorVoice(_) => "accessibility.vision.narrator.voice",
+            Transition::SetNarratorRate(_) => "accessibility.vision.narrator.rate",
+            Transition::SetNarratorPitch(_) => "accessibility.vision.narrator.pitch",
+            Transition::SetNarratorVolume(_) => "accessibility.vision.narrator.volume",
+            Transition::SetNarratorVerbosity(_) => "accessibility.vision.narrator.verbosity",
+            Transition::SetNarratorStartAtSignIn(_) => "accessibility.vision.narrator.sign_in",
+            Transition::SetColorFilterEnabled(_) => "accessibility.vision.color_filter.enabled",
+            Transition::SetColorFilterKind(_) => "accessibility.vision.color_filter.kind",
+            Transition::SetColorFilterIntensity(_) => "accessibility.vision.color_filter.intensity",
+            Transition::SetCaptionsEnabled(_) => "accessibility.hearing.captions.enabled",
+            Transition::SetLiveCaptions(_) => "accessibility.hearing.captions.live",
+            Transition::SetCaptionLanguage(_) => "accessibility.hearing.captions.language",
+            Transition::SetCaptionFontScale(_) => "accessibility.hearing.captions.font_scale",
+            Transition::SetCaptionColors { .. } => "accessibility.hearing.captions.colors",
+            Transition::SetCaptionOpacity(_) => "accessibility.hearing.captions.opacity",
+            Transition::SetCaptionPosition(_) => "accessibility.hearing.captions.position",
+            Transition::SetMonoAudio(_) => "accessibility.hearing.mono_audio",
+            Transition::SetAudioBalance(_) => "accessibility.hearing.audio_balance",
+            Transition::SetVisualAlerts(_) => "accessibility.hearing.visual_alerts",
+            Transition::SetFlashForAlerts(_) => "accessibility.hearing.flash_for_alerts",
+            Transition::SetStickyKeysEnabled(_) => "accessibility.mobility.sticky_keys",
+            Transition::SetFilterKeysEnabled(_) => "accessibility.mobility.filter_keys.enabled",
+            Transition::SetSlowKeysDelay(_) => "accessibility.mobility.filter_keys.slow_delay",
+            Transition::SetBounceKeysDelay(_) => "accessibility.mobility.filter_keys.bounce_delay",
+            Transition::SetRepeatDelay(_) => "accessibility.mobility.filter_keys.repeat_delay",
+            Transition::SetRepeatRate(_) => "accessibility.mobility.filter_keys.repeat_rate",
+            Transition::SetMouseKeysEnabled(_) => "accessibility.mobility.mouse_keys.enabled",
+            Transition::SetMouseKeysSpeed(_) => "accessibility.mobility.mouse_keys.speed",
+            Transition::SetMouseKeysAccel(_) => "accessibility.mobility.mouse_keys.acceleration",
+            Transition::SetVoiceControlEnabled(_) => "accessibility.mobility.voice.enabled",
+            Transition::SetVoiceLanguage(_) => "accessibility.mobility.voice.language",
+            Transition::SetWakePhrase(_) => "accessibility.mobility.voice.wake_phrase",
+            Transition::SetAllowDestructiveVoiceCommands(_) => {
+                "accessibility.mobility.voice.destructive"
+            }
+            Transition::SetOnScreenKeyboard(_) => "accessibility.mobility.on_screen_keyboard",
+            Transition::SetDwellClickEnabled(_) => "accessibility.mobility.dwell.enabled",
+            Transition::SetDwellTime(_) => "accessibility.mobility.dwell.time",
+            Transition::SetDwellTolerance(_) => "accessibility.mobility.dwell.tolerance",
+            Transition::SetAgentAccessEnabled(_) => "accessibility.agent.enabled",
+            Transition::SetAgentDefaultPermission(_) => "accessibility.agent.default_permission",
+            Transition::UpsertAgentGrant(_) => "accessibility.agent.grant.upsert",
+            Transition::RemoveAgentGrant(_) => "accessibility.agent.grant.remove",
+            Transition::SetAgentBackgroundActions(_) => "accessibility.agent.background",
+            Transition::SetAgentSessionTimeout(_) => "accessibility.agent.session_timeout",
+            Transition::SetAuditRetention(_) => "accessibility.agent.audit.retention",
+            Transition::ApplyLowVisionPreset => "accessibility.preset.low_vision",
+            Transition::ApplyHearingPreset => "accessibility.preset.hearing",
+            Transition::ApplyMobilityPreset => "accessibility.preset.mobility",
+        }
+    }
+
+    /// Sensitive writes need an explicit confirmation even from the
+    /// user: granting agent access, allowing destructive voice
+    /// commands, screen flashing, and pre-allowing an agent action.
+    pub fn requires_confirmation(&self) -> bool {
+        match self {
+            Transition::SetAgentAccessEnabled(true)
+            | Transition::SetAllowDestructiveVoiceCommands(true)
+            | Transition::SetFlashForAlerts(true) => true,
+            Transition::UpsertAgentGrant(g) => g.permission == Permission::Allow,
+            Transition::SetAgentDefaultPermission(Permission::Allow) => true,
+            _ => false,
+        }
+    }
+
+    /// Transitions that change agent permissions themselves.
+    pub fn is_agent_permission_change(&self) -> bool {
+        matches!(
+            self,
+            Transition::SetAgentAccessEnabled(_)
+                | Transition::SetAgentDefaultPermission(_)
+                | Transition::UpsertAgentGrant(_)
+                | Transition::RemoveAgentGrant(_)
+                | Transition::SetAgentBackgroundActions(_)
+                | Transition::SetAgentSessionTimeout(_)
+                | Transition::SetAuditRetention(_)
+        )
+    }
+
+    /// Backend that must still act before the system changes, if
+    /// any. `None` means the shell itself applies the stored value
+    /// where it renders; it never means a host change happened.
+    pub fn backend_needed(&self) -> Option<&'static str> {
+        match self {
+            Transition::SetTextScale(_)
+            | Transition::SetCursorSize(_)
+            | Transition::SetReduceMotion(_)
+            | Transition::SetReduceTransparency(_)
+            | Transition::SetContrastMode(_)
+            | Transition::SetMagnifierEnabled(_)
+            | Transition::SetMagnifierZoom(_)
+            | Transition::SetNarratorEnabled(_)
+            | Transition::SetStickyKeysEnabled(_)
+            | Transition::SetFilterKeysEnabled(_)
+            | Transition::SetMouseKeysEnabled(_)
+            | Transition::SetOnScreenKeyboard(_)
+            | Transition::SetVisualAlerts(_)
+            | Transition::SetFlashForAlerts(_) => {
+                Some("host accessibility settings (apply_accessibility_with)")
+            }
+            Transition::SetMonoAudio(_) | Transition::SetAudioBalance(_) => {
+                Some("sound settings audio routing")
+            }
+            // Presets touch host legs (magnifier/text-scale/cursor,
+            // captions/visual alerts/mono, sticky/mouse keys and
+            // the on-screen keyboard), so they always need a
+            // backend; reporting None would claim the shell alone
+            // applied them.
+            Transition::ApplyLowVisionPreset
+            | Transition::ApplyHearingPreset
+            | Transition::ApplyMobilityPreset => {
+                Some("host accessibility settings (apply_accessibility_with)")
+            }
+            _ => None,
+        }
+    }
+
+    /// Audit-safe summary: bounded, and wake-phrase content is
+    /// never included.
+    pub fn summary(&self) -> String {
+        let s = match self {
+            Transition::SetTextScale(v) => format!("text_scale={v}%"),
+            Transition::SetMagnifierZoom(v) => format!("magnifier_zoom={v}%"),
+            Transition::SetNarratorVoice(v) => format!("narrator_voice={:?}", bounded_echo(v)),
+            Transition::SetWakePhrase(v) => {
+                format!(
+                    "wake_phrase set ({} chars)",
+                    bounded_char_count(v, MAX_WAKE_PHRASE_CHARS)
+                )
+            }
+            Transition::SetCaptionLanguage(v) | Transition::SetVoiceLanguage(v) => {
+                format!("language={:?}", bounded_echo(v))
+            }
+            Transition::UpsertAgentGrant(g) => {
+                format!("grant {}={}", g.action.as_str(), g.permission.as_str())
+            }
+            Transition::RemoveAgentGrant(a) => format!("grant removed {}", a.as_str()),
+            other => other.id().to_string(),
+        };
+        s.chars().take(MAX_AUDIT_DETAIL_CHARS).collect()
+    }
+
+    fn apply_to(&self, s: &mut AccessibilitySettings) {
+        match self {
+            Transition::SetTextScale(v) => s.vision.text_scale_pct = v.get() as u16,
+            Transition::SetTextSpacing(v) => s.vision.text_spacing_pct = v.get() as u16,
+            Transition::SetCursorSize(v) => s.vision.cursor_size_px = v.get() as u16,
+            Transition::SetFocusIndicator(v) => s.vision.focus_indicator_px = v.get() as u8,
+            Transition::SetBoldText(on) => s.vision.bold_text = *on,
+            Transition::SetReduceMotion(on) => s.vision.reduce_motion = *on,
+            Transition::SetReduceTransparency(on) => s.vision.reduce_transparency = *on,
+            Transition::SetContrastMode(m) => s.vision.contrast_mode = *m,
+            Transition::SetCustomColors {
+                foreground,
+                background,
+                link,
+            } => {
+                s.vision.custom_foreground = *foreground;
+                s.vision.custom_background = *background;
+                s.vision.custom_link = *link;
+            }
+            Transition::SetMagnifierEnabled(on) => s.vision.magnifier.enabled = *on,
+            Transition::SetMagnifierZoom(v) => s.vision.magnifier.zoom_pct = v.get() as u16,
+            Transition::SetMagnifierMode(m) => s.vision.magnifier.mode = *m,
+            Transition::SetMagnifierLens { width, height } => {
+                s.vision.magnifier.lens_width_pct = width.get() as u8;
+                s.vision.magnifier.lens_height_pct = height.get() as u8;
+            }
+            Transition::SetMagnifierFollow {
+                keyboard_focus,
+                text_caret,
+                mouse,
+            } => {
+                s.vision.magnifier.follow_keyboard_focus = *keyboard_focus;
+                s.vision.magnifier.follow_text_caret = *text_caret;
+                s.vision.magnifier.follow_mouse = *mouse;
+            }
+            Transition::SetMagnifierSmoothEdges(on) => s.vision.magnifier.smooth_edges = *on,
+            Transition::SetNarratorEnabled(on) => s.vision.narrator.enabled = *on,
+            Transition::SetNarratorVoice(v) => s.vision.narrator.voice_id = v.clone(),
+            Transition::SetNarratorRate(v) => s.vision.narrator.rate_wpm = v.get() as u16,
+            Transition::SetNarratorPitch(v) => s.vision.narrator.pitch_pct = v.get() as u16,
+            Transition::SetNarratorVolume(v) => s.vision.narrator.volume_pct = v.get() as u8,
+            Transition::SetNarratorVerbosity(v) => s.vision.narrator.verbosity = *v,
+            Transition::SetNarratorStartAtSignIn(on) => s.vision.narrator.start_at_sign_in = *on,
+            Transition::SetColorFilterEnabled(on) => s.vision.color_filter.enabled = *on,
+            Transition::SetColorFilterKind(k) => s.vision.color_filter.kind = *k,
+            Transition::SetColorFilterIntensity(v) => {
+                s.vision.color_filter.intensity_pct = v.get() as u8
+            }
+            Transition::SetCaptionsEnabled(on) => {
+                s.hearing.captions.enabled = *on;
+                if !on {
+                    s.hearing.captions.live_captions = false;
+                }
+            }
+            Transition::SetLiveCaptions(on) => {
+                s.hearing.captions.live_captions = *on;
+                if *on {
+                    s.hearing.captions.enabled = true;
+                }
+            }
+            Transition::SetCaptionLanguage(v) => s.hearing.captions.language = v.clone(),
+            Transition::SetCaptionFontScale(v) => {
+                s.hearing.captions.font_scale_pct = v.get() as u16
+            }
+            Transition::SetCaptionColors {
+                foreground,
+                background,
+            } => {
+                s.hearing.captions.foreground = *foreground;
+                s.hearing.captions.background = *background;
+            }
+            Transition::SetCaptionOpacity(v) => {
+                s.hearing.captions.background_opacity_pct = v.get() as u8
+            }
+            Transition::SetCaptionPosition(p) => s.hearing.captions.position = *p,
+            Transition::SetMonoAudio(on) => {
+                s.hearing.mono_audio = *on;
+                if *on {
+                    s.hearing.audio_balance_pct = 0;
+                }
+            }
+            Transition::SetAudioBalance(v) => s.hearing.audio_balance_pct = v.get() as i16,
+            Transition::SetVisualAlerts(on) => {
+                s.hearing.visual_alerts = *on;
+                if !on {
+                    s.hearing.flash_for_alerts = false;
+                }
+            }
+            Transition::SetFlashForAlerts(on) => {
+                s.hearing.flash_for_alerts = *on;
+                if *on {
+                    s.hearing.visual_alerts = true;
+                }
+            }
+            Transition::SetStickyKeysEnabled(on) => s.mobility.sticky_keys.enabled = *on,
+            Transition::SetFilterKeysEnabled(on) => s.mobility.filter_keys.enabled = *on,
+            Transition::SetSlowKeysDelay(v) => {
+                s.mobility.filter_keys.slow_keys_delay_ms = v.get() as u32
+            }
+            Transition::SetBounceKeysDelay(v) => {
+                s.mobility.filter_keys.bounce_keys_delay_ms = v.get() as u32
+            }
+            Transition::SetRepeatDelay(v) => {
+                s.mobility.filter_keys.repeat_delay_ms = v.get() as u32
+            }
+            Transition::SetRepeatRate(v) => {
+                s.mobility.filter_keys.repeat_rate_per_sec = v.get() as u16
+            }
+            Transition::SetMouseKeysEnabled(on) => s.mobility.mouse_keys.enabled = *on,
+            Transition::SetMouseKeysSpeed(v) => {
+                s.mobility.mouse_keys.max_speed_px_per_sec = v.get() as u32
+            }
+            Transition::SetMouseKeysAccel(v) => {
+                s.mobility.mouse_keys.acceleration_ms = v.get() as u32
+            }
+            Transition::SetVoiceControlEnabled(on) => s.mobility.voice_control.enabled = *on,
+            Transition::SetVoiceLanguage(v) => s.mobility.voice_control.language = v.clone(),
+            Transition::SetWakePhrase(v) => s.mobility.voice_control.wake_phrase = v.clone(),
+            Transition::SetAllowDestructiveVoiceCommands(on) => {
+                s.mobility.voice_control.allow_destructive_commands = *on;
+                if *on {
+                    s.mobility.voice_control.confirm_destructive_commands = true;
+                }
+            }
+            Transition::SetOnScreenKeyboard(on) => s.mobility.on_screen_keyboard = *on,
+            Transition::SetDwellClickEnabled(on) => s.mobility.dwell_click.enabled = *on,
+            Transition::SetDwellTime(v) => s.mobility.dwell_click.dwell_time_ms = v.get() as u32,
+            Transition::SetDwellTolerance(v) => {
+                s.mobility.dwell_click.movement_tolerance_px = v.get() as u16
+            }
+            Transition::SetAgentAccessEnabled(on) => {
+                s.agent.enabled = *on;
+                if *on {
+                    // Agent access requires the audit log; enabling
+                    // access turns it on rather than storing an
+                    // invalid pair.
+                    s.agent.audit.enabled = true;
+                }
+            }
+            Transition::SetAgentDefaultPermission(p) => s.agent.default_permission = *p,
+            Transition::UpsertAgentGrant(g) => {
+                s.agent.grants.retain(|x| x.action != g.action);
+                s.agent.grants.push(*g);
+            }
+            Transition::RemoveAgentGrant(a) => s.agent.grants.retain(|x| x.action != *a),
+            Transition::SetAgentBackgroundActions(on) => s.agent.allow_background_actions = *on,
+            Transition::SetAgentSessionTimeout(v) => {
+                s.agent.session_timeout_minutes = v.get() as u16
+            }
+            Transition::SetAuditRetention(v) => s.agent.audit.retention_days = v.get() as u16,
+            Transition::ApplyLowVisionPreset => {
+                let preset = AccessibilitySettings::low_vision_preset();
+                s.vision = preset.vision;
+            }
+            Transition::ApplyHearingPreset => {
+                let preset = AccessibilitySettings::hearing_preset();
+                s.hearing = preset.hearing;
+            }
+            Transition::ApplyMobilityPreset => {
+                let preset = AccessibilitySettings::mobility_preset();
+                s.mobility = preset.mobility;
+            }
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum TransitionOutcome {
+    /// Stored and valid. `backend_needed` names what must still
+    /// act before the host changes; never report that as applied.
+    Applied {
+        backend_needed: Option<&'static str>,
+    },
+    NeedsConfirmation,
+    Denied {
+        reason: &'static str,
+    },
+    Invalid {
+        errors: Vec<ValidationError>,
+    },
+}
+
+impl TransitionOutcome {
+    pub fn mutated(&self) -> bool {
+        matches!(self, TransitionOutcome::Applied { .. })
+    }
+    pub fn label(&self) -> String {
+        match self {
+            TransitionOutcome::Applied { backend_needed } => match backend_needed {
+                Some(b) => format!("stored; needs backend: {b}"),
+                None => "stored; shell applies where it renders".into(),
+            },
+            TransitionOutcome::NeedsConfirmation => "needs confirmation".into(),
+            TransitionOutcome::Denied { reason } => format!("denied: {reason}"),
+            TransitionOutcome::Invalid { errors } => {
+                // Bounded however the outcome was forged: at most
+                // a few errors, each message echo-bounded.
+                let shown: Vec<String> = errors
+                    .iter()
+                    .take(4)
+                    .map(|e| format!("{}: {}", e.field, bounded_echo(&e.message)))
+                    .collect();
+                let mut label = format!("invalid: {}", shown.join("; "));
+                if errors.len() > shown.len() {
+                    label.push_str(&format!("; and {} more", errors.len() - shown.len()));
+                }
+                label.chars().take(512).collect()
+            }
+        }
+    }
+}
+
+impl AccessibilitySettings {
+    // Post-transition scalar state, judged from the transition
+    // and the current scalars alone. The transition entry points
+    // must never clone a forged struct (millions of grants, a
+    // flood-length voice id) just to learn whether a toggle
+    // flips or a gate trips: every gate below is decided before
+    // any candidate exists, and the candidate clone that follows
+    // is bounded by `over_cap_refusal`. Preset arms read the
+    // preset itself, so preset definitions stay the one source.
+    fn magnifier_enabled_after(&self, transition: &Transition) -> bool {
+        match transition {
+            Transition::SetMagnifierEnabled(on) => *on,
+            Transition::ApplyLowVisionPreset => {
+                AccessibilitySettings::low_vision_preset()
+                    .vision
+                    .magnifier
+                    .enabled
+            }
+            _ => self.vision.magnifier.enabled,
+        }
+    }
+
+    fn narrator_enabled_after(&self, transition: &Transition) -> bool {
+        match transition {
+            Transition::SetNarratorEnabled(on) => *on,
+            Transition::ApplyLowVisionPreset => {
+                AccessibilitySettings::low_vision_preset()
+                    .vision
+                    .narrator
+                    .enabled
+            }
+            _ => self.vision.narrator.enabled,
+        }
+    }
+
+    fn flash_after(&self, transition: &Transition) -> bool {
+        match transition {
+            Transition::SetFlashForAlerts(on) => *on,
+            // Turning visual alerts off clears flash (the same
+            // coupling apply_to performs).
+            Transition::SetVisualAlerts(false) => false,
+            Transition::ApplyHearingPreset => {
+                AccessibilitySettings::hearing_preset()
+                    .hearing
+                    .flash_for_alerts
+            }
+            _ => self.hearing.flash_for_alerts,
+        }
+    }
+
+    fn agent_enabled_after(&self, transition: &Transition) -> bool {
+        match transition {
+            Transition::SetAgentAccessEnabled(on) => *on,
+            _ => self.agent.enabled,
+        }
+    }
+
+    fn default_permission_after(&self, transition: &Transition) -> Permission {
+        match transition {
+            Transition::SetAgentDefaultPermission(p) => *p,
+            _ => self.agent.default_permission,
+        }
+    }
+
+    fn voice_enabled_after(&self, transition: &Transition) -> bool {
+        match transition {
+            Transition::SetVoiceControlEnabled(on) => *on,
+            Transition::ApplyMobilityPreset => {
+                AccessibilitySettings::mobility_preset()
+                    .mobility
+                    .voice_control
+                    .enabled
+            }
+            _ => self.mobility.voice_control.enabled,
+        }
+    }
+
+    fn allow_destructive_after(&self, transition: &Transition) -> bool {
+        match transition {
+            Transition::SetAllowDestructiveVoiceCommands(on) => *on,
+            Transition::ApplyMobilityPreset => {
+                AccessibilitySettings::mobility_preset()
+                    .mobility
+                    .voice_control
+                    .allow_destructive_commands
+            }
+            _ => self.mobility.voice_control.allow_destructive_commands,
+        }
+    }
+
+    /// Wake-phrase / destructive-voice changes an agent may never
+    /// make, directly or by composition, judged without a
+    /// candidate: the dedicated transitions, a mobility preset
+    /// clearing a set wake phrase or a set allow flag, and
+    /// enabling voice control over a pre-armed allow flag.
+    fn agent_forbidden(&self, transition: &Transition) -> bool {
+        transition.is_agent_permission_change()
+            || matches!(
+                transition,
+                Transition::SetWakePhrase(_) | Transition::SetAllowDestructiveVoiceCommands(_)
+            )
+            || (matches!(transition, Transition::ApplyMobilityPreset)
+                && !self.mobility.voice_control.wake_phrase.is_empty())
+            || self.allow_destructive_after(transition)
+                != self.mobility.voice_control.allow_destructive_commands
+            || ((self.voice_enabled_after(transition) && self.allow_destructive_after(transition))
+                && !self.mobility.voice_control.destructive_commands_live())
+    }
+
+    /// Over-cap heap material that would survive into the
+    /// candidate, plus over-cap transition payloads, refused
+    /// from lengths/caps before any clone. A flooded field the
+    /// transition itself overwrites (dedicated setter or section
+    /// preset) does not refuse: `bounded_candidate` clones
+    /// around it and the repair still applies. Everything else
+    /// over cap — grants past one-per-action, identity/phrase
+    /// past 64 chars, language past 35 bytes — is exactly what
+    /// candidate validation would refuse, reported with the
+    /// same field/code/message, without copying the flood.
+    fn over_cap_refusal(&self, transition: &Transition) -> Vec<ValidationError> {
+        let mut errors = Vec::new();
+        if self.agent.grants.len() > MAX_GRANTS {
+            err(
+                &mut errors,
+                "accessibility.agent.grants",
+                "too_many_grants",
+                format!("at most {MAX_GRANTS} grants (one per agent action)"),
+            );
+        }
+        let voice_overwritten = matches!(
+            transition,
+            Transition::SetNarratorVoice(_) | Transition::ApplyLowVisionPreset
+        );
+        if !voice_overwritten && char_count_over(&self.vision.narrator.voice_id, MAX_VOICE_ID_CHARS)
+        {
+            err(
+                &mut errors,
+                "accessibility.vision.narrator.voice_id",
+                "invalid_voice",
+                "voice id must be at most 64 characters, unpadded, with visible alphanumeric material and no control or invisible/format characters"
+                    .into(),
+            );
+        }
+        let caption_language_overwritten = matches!(
+            transition,
+            Transition::SetCaptionLanguage(_) | Transition::ApplyHearingPreset
+        );
+        if !caption_language_overwritten
+            && self.hearing.captions.language.len() > MAX_LANGUAGE_TAG_BYTES
+        {
+            check_language(
+                &mut errors,
+                "accessibility.hearing.captions.language",
+                &self.hearing.captions.language,
+            );
+        }
+        let voice_language_overwritten = matches!(
+            transition,
+            Transition::SetVoiceLanguage(_) | Transition::ApplyMobilityPreset
+        );
+        if !voice_language_overwritten
+            && self.mobility.voice_control.language.len() > MAX_LANGUAGE_TAG_BYTES
+        {
+            check_language(
+                &mut errors,
+                "accessibility.mobility.voice_control.language",
+                &self.mobility.voice_control.language,
+            );
+        }
+        let wake_overwritten = matches!(
+            transition,
+            Transition::SetWakePhrase(_) | Transition::ApplyMobilityPreset
+        );
+        if !wake_overwritten
+            && char_count_over(
+                &self.mobility.voice_control.wake_phrase,
+                MAX_WAKE_PHRASE_CHARS,
+            )
+        {
+            err(
+                &mut errors,
+                "accessibility.mobility.voice_control.wake_phrase",
+                "invalid_wake_phrase",
+                "wake phrase must be at most 64 characters, unpadded, with visible alphanumeric material and no control or invisible/format characters"
+                    .into(),
+            );
+        }
+        // Payloads are cloned by apply_to, so an over-cap payload
+        // refuses here too, from its bounded prefix / byte length.
+        match transition {
+            Transition::SetNarratorVoice(v) if char_count_over(v, MAX_VOICE_ID_CHARS) => {
+                err(
+                    &mut errors,
+                    "accessibility.vision.narrator.voice_id",
+                    "invalid_voice",
+                    "voice id must be at most 64 characters, unpadded, with visible alphanumeric material and no control or invisible/format characters"
+                        .into(),
+                );
+            }
+            Transition::SetWakePhrase(v) if char_count_over(v, MAX_WAKE_PHRASE_CHARS) => {
+                err(
+                    &mut errors,
+                    "accessibility.mobility.voice_control.wake_phrase",
+                    "invalid_wake_phrase",
+                    "wake phrase must be at most 64 characters, unpadded, with visible alphanumeric material and no control or invisible/format characters"
+                        .into(),
+                );
+            }
+            Transition::SetCaptionLanguage(v) if v.len() > MAX_LANGUAGE_TAG_BYTES => {
+                check_language(&mut errors, "accessibility.hearing.captions.language", v);
+            }
+            Transition::SetVoiceLanguage(v) if v.len() > MAX_LANGUAGE_TAG_BYTES => {
+                check_language(
+                    &mut errors,
+                    "accessibility.mobility.voice_control.language",
+                    v,
+                );
+            }
+            _ => {}
+        }
+        errors
+    }
+
+    /// Clone a candidate whose heap material is bounded by
+    /// construction. Callers run `over_cap_refusal` first, so
+    /// surviving grants/strings are within cap; a flooded field
+    /// the transition overwrites is taken out before the clone
+    /// and restored after, so the flood is never copied and a
+    /// refused candidate leaves `self` byte-identical.
+    fn bounded_candidate(&mut self, transition: &Transition) -> AccessibilitySettings {
+        let voice = if matches!(
+            transition,
+            Transition::SetNarratorVoice(_) | Transition::ApplyLowVisionPreset
+        ) && char_count_over(&self.vision.narrator.voice_id, MAX_VOICE_ID_CHARS)
+        {
+            Some(std::mem::take(&mut self.vision.narrator.voice_id))
+        } else {
+            None
+        };
+        let caption_language = if matches!(
+            transition,
+            Transition::SetCaptionLanguage(_) | Transition::ApplyHearingPreset
+        ) && self.hearing.captions.language.len() > MAX_LANGUAGE_TAG_BYTES
+        {
+            Some(std::mem::take(&mut self.hearing.captions.language))
+        } else {
+            None
+        };
+        let voice_language = if matches!(
+            transition,
+            Transition::SetVoiceLanguage(_) | Transition::ApplyMobilityPreset
+        ) && self.mobility.voice_control.language.len()
+            > MAX_LANGUAGE_TAG_BYTES
+        {
+            Some(std::mem::take(&mut self.mobility.voice_control.language))
+        } else {
+            None
+        };
+        let wake = if matches!(
+            transition,
+            Transition::SetWakePhrase(_) | Transition::ApplyMobilityPreset
+        ) && char_count_over(
+            &self.mobility.voice_control.wake_phrase,
+            MAX_WAKE_PHRASE_CHARS,
+        ) {
+            Some(std::mem::take(&mut self.mobility.voice_control.wake_phrase))
+        } else {
+            None
+        };
+        let candidate = self.clone();
+        if let Some(v) = voice {
+            self.vision.narrator.voice_id = v;
+        }
+        if let Some(v) = caption_language {
+            self.hearing.captions.language = v;
+        }
+        if let Some(v) = voice_language {
+            self.mobility.voice_control.language = v;
+        }
+        if let Some(v) = wake {
+            self.mobility.voice_control.wake_phrase = v;
+        }
+        candidate
+    }
+
+    /// Apply one transition atomically for `actor`. Denied,
+    /// unconfirmed, and invalid transitions never mutate.
+    pub fn apply_transition(
+        &mut self,
+        transition: &Transition,
+        actor: Actor,
+        confirmed: bool,
+    ) -> TransitionOutcome {
+        if actor == Actor::Agent && transition.is_agent_permission_change() {
+            return TransitionOutcome::Denied {
+                reason: "an agent can never change agent permissions",
+            };
+        }
+        // Wake-phrase and destructive-voice changes are never an
+        // agent's to make, directly or by composition (a preset
+        // replacing the mobility section would otherwise clear or
+        // set them under a generic setting-change grant). Making
+        // destructive commands live counts too: enabling voice
+        // control over a pre-armed allow flag arms them even
+        // though the flag itself does not change. Judged from
+        // scalars, before any candidate clone.
+        if actor == Actor::Agent && self.agent_forbidden(transition) {
+            return TransitionOutcome::Denied {
+                reason: "an agent can never change the wake phrase or destructive voice commands",
+            };
+        }
+        // Confirmation gates apply to the resulting state, not
+        // only to the named transition: a preset or composition
+        // that newly enables flash, agent access, destructive
+        // voice commands, or a default-Allow policy needs the
+        // same confirmation as the dedicated transition.
+        let newly_sensitive = (self.flash_after(transition) && !self.hearing.flash_for_alerts)
+            || (self.agent_enabled_after(transition) && !self.agent.enabled)
+            || (self.allow_destructive_after(transition)
+                && !self.mobility.voice_control.allow_destructive_commands)
+            // Pre-armed while off, live once enabled: switching
+            // voice control on needs the same confirmation as
+            // setting the allow flag itself.
+            || ((self.voice_enabled_after(transition)
+                && self.allow_destructive_after(transition))
+                && !self.mobility.voice_control.destructive_commands_live())
+            || (self.default_permission_after(transition) == Permission::Allow
+                && self.agent.default_permission != Permission::Allow);
+        if (transition.requires_confirmation() || newly_sensitive) && !confirmed {
+            return TransitionOutcome::NeedsConfirmation;
+        }
+        // Refuse over-cap heap material from lengths/caps before
+        // cloning: a forged struct (millions of grants, a
+        // flood-length voice id) or a flood payload is Invalid
+        // without the candidate copy validation would refuse
+        // anyway. The clone that follows is bounded.
+        let refusal = self.over_cap_refusal(transition);
+        if !refusal.is_empty() {
+            return TransitionOutcome::Invalid { errors: refusal };
+        }
+        let mut candidate = self.bounded_candidate(transition);
+        transition.apply_to(&mut candidate);
+        match candidate.validate() {
+            Ok(()) => {
+                *self = candidate;
+                TransitionOutcome::Applied {
+                    backend_needed: transition.backend_needed(),
+                }
+            }
+            Err(errors) => TransitionOutcome::Invalid { errors },
+        }
+    }
+
+    /// Agent verb: deny-by-default through the stored agent-access
+    /// policy. Narrator/magnifier toggles use their dedicated
+    /// actions; every other setting change uses
+    /// `ChangeAccessibilitySetting`. `Ask` needs `confirmed`;
+    /// agent-permission changes are always denied. Every attempt
+    /// the audit config records is appended to `audit`, bounded by
+    /// the configured retention cap.
+    pub fn apply_agent_transition(
+        &mut self,
+        audit: &mut Vec<AuditEntry>,
+        transition: &Transition,
+        confirmed: bool,
+        now_unix: u64,
+    ) -> TransitionOutcome {
+        let action = match transition {
+            _ if transition.is_agent_permission_change() => AgentAction::ChangeAgentPermissions,
+            Transition::SetNarratorEnabled(_) => AgentAction::ToggleNarrator,
+            Transition::SetMagnifierEnabled(_) => AgentAction::ToggleMagnifier,
+            _ => AgentAction::ChangeAccessibilitySetting,
+        };
+        // Gate by every constituent dedicated action, not only the
+        // transition's headline: a preset that enables the
+        // magnifier (or toggles the narrator) must satisfy the
+        // dedicated ToggleMagnifier/ToggleNarrator grant as well
+        // as the generic setting-change grant, so a dedicated
+        // Deny cannot be bypassed by composition. Wake-phrase and
+        // destructive-voice changes are denied to agents outright
+        // (see apply_transition). All judged from scalars: no
+        // candidate clone of a forged struct is built here, and
+        // apply_transition below refuses over-cap material
+        // before its own bounded clone.
+        let mut required = vec![action];
+        if self.magnifier_enabled_after(transition) != self.vision.magnifier.enabled
+            && !required.contains(&AgentAction::ToggleMagnifier)
+        {
+            required.push(AgentAction::ToggleMagnifier);
+        }
+        if self.narrator_enabled_after(transition) != self.vision.narrator.enabled
+            && !required.contains(&AgentAction::ToggleNarrator)
+        {
+            required.push(AgentAction::ToggleNarrator);
+        }
+        let agent_forbidden = self.agent_forbidden(transition);
+        let decision = if agent_forbidden {
+            Permission::Deny
+        } else {
+            required
+                .iter()
+                .map(|a| self.agent.decision(*a, now_unix))
+                .fold(Permission::Allow, Permission::most_restrictive)
+        };
+        let outcome = match decision {
+            Permission::Deny => TransitionOutcome::Denied {
+                reason: "agent access policy denies this change",
+            },
+            Permission::Ask if !confirmed => TransitionOutcome::NeedsConfirmation,
+            _ => self.apply_transition(transition, Actor::Agent, confirmed),
+        };
+        // An unconfirmed sensitive change is an Ask in the audit
+        // trail even when policy said Allow; logging Allow would
+        // claim the change was approved and applied.
+        let logged_decision = if outcome == TransitionOutcome::NeedsConfirmation {
+            Permission::Ask
+        } else {
+            decision
+        };
+        if self.agent.audit.should_log(action, logged_decision) {
+            audit.push(AuditEntry {
+                timestamp_unix: now_unix,
+                action,
+                decision: logged_decision,
+                detail: format!("{} -> {}", transition.summary(), outcome.label())
+                    .chars()
+                    .take(MAX_AUDIT_DETAIL_CHARS)
+                    .collect(),
+            });
+            let max = (self.agent.audit.max_entries as usize).clamp(1, 1_000_000);
+            if audit.len() > max {
+                // Amortised eviction: drain to half the cap so
+                // repeated agent transitions do not shift the
+                // whole log on every call.
+                let keep = (max / 2).max(1);
+                let excess = audit.len() - keep;
+                audit.drain(..excess);
+            }
+        }
+        outcome
+    }
+}
+
+// ---------------------------------------------------------------------
+// Config serialize / parse (key = value, bounded, strict)
+// ---------------------------------------------------------------------
+
+fn escape_config_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() || is_invisible_char(c) => {
+                // Supplementary-plane invisibles have no 4-digit
+                // escape the parser accepts; they are invalid in
+                // stored text anyway, so serialize a replacement
+                // rather than an unreparseable escape.
+                if (c as u32) <= 0xffff {
+                    out.push_str(&format!("\\u{:04x}", c as u32))
+                } else {
+                    out.push('\u{fffd}')
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn unescape_config_string(s: &str) -> Option<String> {
+    let inner = s.strip_prefix('"')?.strip_suffix('"')?;
+    if inner.len() > 256 * 4 {
+        return None;
+    }
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            if c.is_control() || is_invisible_char(c) {
+                return None;
+            }
+            out.push(c);
+            continue;
+        }
+        match chars.next()? {
+            '"' => out.push('"'),
+            '\\' => out.push('\\'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'u' => {
+                let hex: String = chars.by_ref().take(4).collect();
+                if hex.len() != 4 {
+                    return None;
+                }
+                let code = u32::from_str_radix(&hex, 16).ok()?;
+                let decoded = char::from_u32(code)?;
+                if decoded.is_control() || is_invisible_char(decoded) {
+                    return None;
+                }
+                out.push(decoded);
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn is_secret_config_key(key: &str) -> bool {
+    // Judged on the folded key (separators/invisibles dropped,
+    // fullwidth folded) so a secret-looking name cannot hide
+    // behind spelling; values are never echoed either way.
+    let k = canonical_config_key(key);
+    [
+        "password",
+        "passwd",
+        "secret",
+        "psk",
+        "privatekey",
+        "token",
+        "credential",
+    ]
+    .iter()
+    .any(|needle| k.contains(needle))
+}
+
+impl AccessibilitySettings {
+    /// Deterministic serialization of the whole model, grants
+    /// included. No secret field exists, so none is written; the
+    /// wake phrase is a user preference, stored as written.
+    ///
+    /// Callers should `validate()` first. As a bound on forged
+    /// structs, string fields are truncated to their caps and
+    /// grants are deduplicated (most restrictive wins) and capped
+    /// at one per action, so output stays within the config caps
+    /// even when the in-memory model does not. Truncation only
+    /// ever affects values `validate()` would have refused.
+    pub fn serialize(&self) -> String {
+        let v = &self.vision;
+        let h = &self.hearing;
+        let m = &self.mobility;
+        let a = &self.agent;
+        let mut lines: Vec<String> = Vec::new();
+        macro_rules! kv {
+            ($k:expr, $val:expr) => {
+                lines.push(format!("{} = {}", $k, $val))
+            };
+        }
+        kv!("vision.contrast_mode", v.contrast_mode.as_str());
+        kv!("vision.custom_foreground", v.custom_foreground.to_hex());
+        kv!("vision.custom_background", v.custom_background.to_hex());
+        kv!("vision.custom_link", v.custom_link.to_hex());
+        kv!("vision.text_scale_pct", v.text_scale_pct);
+        kv!("vision.bold_text", v.bold_text);
+        kv!("vision.text_spacing_pct", v.text_spacing_pct);
+        kv!("vision.cursor_size_px", v.cursor_size_px);
+        kv!("vision.focus_indicator_px", v.focus_indicator_px);
+        kv!("vision.reduce_motion", v.reduce_motion);
+        kv!("vision.reduce_transparency", v.reduce_transparency);
+        kv!("vision.magnifier.enabled", v.magnifier.enabled);
+        kv!("vision.magnifier.zoom_pct", v.magnifier.zoom_pct);
+        kv!("vision.magnifier.mode", v.magnifier.mode.as_str());
+        kv!(
+            "vision.magnifier.lens_width_pct",
+            v.magnifier.lens_width_pct
+        );
+        kv!(
+            "vision.magnifier.lens_height_pct",
+            v.magnifier.lens_height_pct
+        );
+        kv!(
+            "vision.magnifier.follow_keyboard_focus",
+            v.magnifier.follow_keyboard_focus
+        );
+        kv!(
+            "vision.magnifier.follow_text_caret",
+            v.magnifier.follow_text_caret
+        );
+        kv!("vision.magnifier.follow_mouse", v.magnifier.follow_mouse);
+        kv!("vision.magnifier.smooth_edges", v.magnifier.smooth_edges);
+        kv!("vision.narrator.enabled", v.narrator.enabled);
+        kv!(
+            "vision.narrator.start_at_sign_in",
+            v.narrator.start_at_sign_in
+        );
+        kv!(
+            "vision.narrator.voice_id",
+            escape_config_string(
+                &v.narrator
+                    .voice_id
+                    .chars()
+                    .take(MAX_VOICE_ID_CHARS)
+                    .collect::<String>()
+            )
+        );
+        kv!("vision.narrator.rate_wpm", v.narrator.rate_wpm);
+        kv!("vision.narrator.pitch_pct", v.narrator.pitch_pct);
+        kv!("vision.narrator.volume_pct", v.narrator.volume_pct);
+        kv!("vision.narrator.verbosity", v.narrator.verbosity.as_str());
+        kv!(
+            "vision.narrator.announce_punctuation",
+            v.narrator.announce_punctuation
+        );
+        kv!(
+            "vision.narrator.read_hovered_text",
+            v.narrator.read_hovered_text
+        );
+        kv!(
+            "vision.narrator.highlight_caret",
+            v.narrator.highlight_caret
+        );
+        kv!("vision.color_filter.enabled", v.color_filter.enabled);
+        kv!("vision.color_filter.kind", v.color_filter.kind.as_str());
+        kv!(
+            "vision.color_filter.intensity_pct",
+            v.color_filter.intensity_pct
+        );
+        kv!("hearing.captions.enabled", h.captions.enabled);
+        kv!("hearing.captions.live_captions", h.captions.live_captions);
+        kv!(
+            "hearing.captions.language",
+            escape_config_string(
+                &h.captions
+                    .language
+                    .chars()
+                    .take(MAX_LANGUAGE_TAG_BYTES)
+                    .collect::<String>()
+            )
+        );
+        kv!("hearing.captions.font_scale_pct", h.captions.font_scale_pct);
+        kv!(
+            "hearing.captions.foreground",
+            h.captions.foreground.to_hex()
+        );
+        kv!(
+            "hearing.captions.background",
+            h.captions.background.to_hex()
+        );
+        kv!(
+            "hearing.captions.background_opacity_pct",
+            h.captions.background_opacity_pct
+        );
+        kv!("hearing.captions.position", h.captions.position.as_str());
+        kv!(
+            "hearing.captions.show_speaker_labels",
+            h.captions.show_speaker_labels
+        );
+        kv!(
+            "hearing.captions.filter_profanity",
+            h.captions.filter_profanity
+        );
+        kv!("hearing.mono_audio", h.mono_audio);
+        kv!("hearing.audio_balance_pct", h.audio_balance_pct);
+        kv!("hearing.visual_alerts", h.visual_alerts);
+        kv!("hearing.flash_for_alerts", h.flash_for_alerts);
+        kv!("mobility.sticky_keys.enabled", m.sticky_keys.enabled);
+        kv!(
+            "mobility.sticky_keys.lock_modifier_on_double_press",
+            m.sticky_keys.lock_modifier_on_double_press
+        );
+        kv!(
+            "mobility.sticky_keys.beep_on_modifier",
+            m.sticky_keys.beep_on_modifier
+        );
+        kv!(
+            "mobility.sticky_keys.shortcut_enabled",
+            m.sticky_keys.shortcut_enabled
+        );
+        kv!("mobility.filter_keys.enabled", m.filter_keys.enabled);
+        kv!(
+            "mobility.filter_keys.slow_keys_delay_ms",
+            m.filter_keys.slow_keys_delay_ms
+        );
+        kv!(
+            "mobility.filter_keys.bounce_keys_delay_ms",
+            m.filter_keys.bounce_keys_delay_ms
+        );
+        kv!(
+            "mobility.filter_keys.repeat_delay_ms",
+            m.filter_keys.repeat_delay_ms
+        );
+        kv!(
+            "mobility.filter_keys.repeat_rate_per_sec",
+            m.filter_keys.repeat_rate_per_sec
+        );
+        kv!("mobility.mouse_keys.enabled", m.mouse_keys.enabled);
+        kv!(
+            "mobility.mouse_keys.max_speed_px_per_sec",
+            m.mouse_keys.max_speed_px_per_sec
+        );
+        kv!(
+            "mobility.mouse_keys.acceleration_ms",
+            m.mouse_keys.acceleration_ms
+        );
+        kv!(
+            "mobility.mouse_keys.ctrl_shift_adjusts_speed",
+            m.mouse_keys.ctrl_shift_adjusts_speed
+        );
+        kv!("mobility.voice_control.enabled", m.voice_control.enabled);
+        kv!(
+            "mobility.voice_control.language",
+            escape_config_string(
+                &m.voice_control
+                    .language
+                    .chars()
+                    .take(MAX_LANGUAGE_TAG_BYTES)
+                    .collect::<String>()
+            )
+        );
+        kv!(
+            "mobility.voice_control.require_wake_phrase",
+            m.voice_control.require_wake_phrase
+        );
+        kv!(
+            "mobility.voice_control.wake_phrase",
+            escape_config_string(
+                &m.voice_control
+                    .wake_phrase
+                    .chars()
+                    .take(MAX_WAKE_PHRASE_CHARS)
+                    .collect::<String>()
+            )
+        );
+        kv!(
+            "mobility.voice_control.allow_destructive_commands",
+            m.voice_control.allow_destructive_commands
+        );
+        kv!(
+            "mobility.voice_control.confirm_destructive_commands",
+            m.voice_control.confirm_destructive_commands
+        );
+        kv!(
+            "mobility.voice_control.show_command_overlay",
+            m.voice_control.show_command_overlay
+        );
+        kv!("mobility.on_screen_keyboard", m.on_screen_keyboard);
+        kv!("mobility.dwell_click.enabled", m.dwell_click.enabled);
+        kv!(
+            "mobility.dwell_click.dwell_time_ms",
+            m.dwell_click.dwell_time_ms
+        );
+        kv!(
+            "mobility.dwell_click.movement_tolerance_px",
+            m.dwell_click.movement_tolerance_px
+        );
+        kv!("agent.enabled", a.enabled);
+        kv!("agent.default_permission", a.default_permission.as_str());
+        kv!("agent.allow_background_actions", a.allow_background_actions);
+        kv!("agent.session_timeout_minutes", a.session_timeout_minutes);
+        kv!("agent.audit.enabled", a.audit.enabled);
+        kv!("agent.audit.log_allowed", a.audit.log_allowed);
+        kv!("agent.audit.log_denied", a.audit.log_denied);
+        kv!("agent.audit.log_asks", a.audit.log_asks);
+        kv!(
+            "agent.audit.log_setting_changes",
+            a.audit.log_setting_changes
+        );
+        kv!(
+            "agent.audit.redact_sensitive_content",
+            a.audit.redact_sensitive_content
+        );
+        kv!("agent.audit.retention_days", a.audit.retention_days);
+        kv!("agent.audit.max_entries", a.audit.max_entries);
+        // One line per action, most restrictive duplicate wins,
+        // capped at MAX_GRANTS: a forged grants vec cannot make
+        // serialization unbounded or emit duplicate keys.
+        let mut grants: Vec<AgentGrant> = Vec::new();
+        // An over-cap forged list serializes no grants rather
+        // than scanning a flood to deduplicate it.
+        let grants_to_write: &[AgentGrant] = if a.grants.len() > MAX_GRANTS {
+            &[]
+        } else {
+            &a.grants
+        };
+        for g in grants_to_write {
+            match grants.iter_mut().find(|x| x.action == g.action) {
+                Some(existing) => {
+                    existing.permission = existing.permission.most_restrictive(g.permission);
+                    existing.expires_at_unix = match (existing.expires_at_unix, g.expires_at_unix) {
+                        (Some(x), Some(y)) => Some(x.min(y)),
+                        (Some(x), None) => Some(x),
+                        (None, y) => y,
+                    };
+                }
+                None => grants.push(*g),
+            }
+        }
+        grants.sort_by_key(|g| g.action.as_str());
+        grants.truncate(MAX_GRANTS);
+        for g in &grants {
+            match g.expires_at_unix {
+                Some(expiry) => kv!(
+                    format!("agent.grant.{}", g.action.as_str()),
+                    format!("{}@{expiry}", g.permission.as_str())
+                ),
+                None => kv!(
+                    format!("agent.grant.{}", g.action.as_str()),
+                    g.permission.as_str()
+                ),
+            }
+        }
+        lines.join("\n") + "\n"
+    }
+
+    /// Strict parse: bounded size/lines/line length, unknown and
+    /// secret-looking keys refused, duplicates refused, every value
+    /// validated, whole model validated at the end. Errors are
+    /// collected (bounded) and never echo a value: an unknown or
+    /// malformed line may carry a secret, and no finite list of
+    /// secret-looking key names can tell, so errors name the key
+    /// and lengths only.
+    ///
+    /// Contract: parsing a config file is importing the user's own
+    /// stored preferences, not an agent write. It can therefore
+    /// carry agent-access enable, a default-Allow policy, flash,
+    /// or destructive voice commands that the transition layer
+    /// would gate behind confirmation. Callers importing a config
+    /// from anywhere other than the user's own settings store must
+    /// confirm those enables with the user before applying the
+    /// parsed model.
+    pub fn parse(text: &str) -> Result<Self, Vec<ValidationError>> {
+        let (settings, errors) = Self::parse_lenient(text);
+        if errors.is_empty() {
+            Ok(settings)
+        } else {
+            Err(errors)
+        }
+    }
+
+    /// Lenient parse for import: valid lines apply, invalid lines
+    /// are reported and skipped, never clamped into a guess.
+    /// Callers must check the errors: when any are present the
+    /// returned model is a partial import, and grants that
+    /// validation refused (ungrantable or over-cap) are dropped
+    /// or downgraded in the restrictive direction rather than
+    /// handed back live.
+    pub fn parse_lenient(text: &str) -> (Self, Vec<ValidationError>) {
+        let mut errors: Vec<ValidationError> = Vec::new();
+        let mut s = Self::default();
+        if text.len() > MAX_CONFIG_BYTES {
+            err(
+                &mut errors,
+                "accessibility.config",
+                "config_too_large",
+                format!("config exceeds {MAX_CONFIG_BYTES} bytes"),
+            );
+            return (s, errors);
+        }
+        let mut seen: Vec<String> = Vec::new();
+        for (index, raw) in text.lines().enumerate() {
+            if index >= MAX_CONFIG_LINES {
+                err(
+                    &mut errors,
+                    "accessibility.config",
+                    "too_many_lines",
+                    format!("config exceeds {MAX_CONFIG_LINES} lines"),
+                );
+                break;
+            }
+            if raw.len() > MAX_CONFIG_LINE_BYTES {
+                err(
+                    &mut errors,
+                    "accessibility.config",
+                    "line_too_long",
+                    format!("line {} exceeds {MAX_CONFIG_LINE_BYTES} bytes", index + 1),
+                );
+                continue;
+            }
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                err(
+                    &mut errors,
+                    "accessibility.config",
+                    "malformed_line",
+                    format!(
+                        "line {} is not key = value ({} chars, content not echoed)",
+                        index + 1,
+                        line.chars().count()
+                    ),
+                );
+                continue;
+            };
+            let key = key.trim();
+            let value = value.trim();
+            if is_secret_config_key(key) {
+                err(
+                    &mut errors,
+                    "accessibility.config",
+                    "secret_key_refused",
+                    format!(
+                        "secret-looking key refused: {:?} (value not echoed)",
+                        bounded_echo(key)
+                    ),
+                );
+                continue;
+            }
+            // Duplicate detection on the canonical key: grant keys
+            // canonicalise through AgentAction::parse (which is
+            // case-insensitive), and every other key lowercases, so
+            // `agent.grant.read_screen_text = deny` followed by
+            // `agent.grant.READ_SCREEN_TEXT = allow` is a duplicate,
+            // not an overwrite of a Deny with an Allow.
+            let canonical = canonical_config_key(key);
+            if seen.iter().any(|k| k == &canonical) {
+                err(
+                    &mut errors,
+                    "accessibility.config",
+                    "duplicate_key",
+                    format!("duplicate key: {:?}", bounded_echo(&canonical)),
+                );
+                continue;
+            }
+            seen.push(canonical);
+            if !apply_config_value(&mut s, key, value) {
+                err(
+                    &mut errors,
+                    "accessibility.config",
+                    "invalid_value",
+                    format!(
+                        "invalid or unknown setting {:?} (value of {} chars not echoed)",
+                        bounded_echo(key),
+                        value.chars().count()
+                    ),
+                );
+            }
+        }
+        if let Err(validation) = s.validate() {
+            for e in validation {
+                err(&mut errors, e.field, e.code, e.message);
+            }
+        }
+        if !errors.is_empty() {
+            // A caller that ignores the errors must not hold live
+            // grants validation refused: drop the ungrantable
+            // action and downgrade over-cap Allows to Ask.
+            // Restrictive direction on any error, generatively:
+            // a refused line may have been a non-canonical,
+            // overlong, or equals-less spelling of a deny /
+            // disable line whose permissive exact twin applied,
+            // so no silent Allow, destructive voice command, or
+            // screen flash survives a partial import.
+            s.agent
+                .grants
+                .retain(|g| g.action != AgentAction::ChangeAgentPermissions);
+            for g in &mut s.agent.grants {
+                g.permission = g
+                    .permission
+                    .most_restrictive(permission_cap(g.action))
+                    .most_restrictive(Permission::Ask);
+            }
+            s.agent.grants.truncate(MAX_GRANTS);
+            if s.agent.default_permission == Permission::Allow {
+                s.agent.default_permission = Permission::Ask;
+            }
+            s.mobility.voice_control.allow_destructive_commands = false;
+            s.hearing.flash_for_alerts = false;
+            // The refused background policy must not stay live
+            // for a caller ignoring errors: background actions
+            // clear and the session timeout clamps to the
+            // background cap on any partial import.
+            s.agent.allow_background_actions = false;
+            if s.agent.session_timeout_minutes > 120 {
+                s.agent.session_timeout_minutes = 120;
+            }
+        }
+        (s, errors)
+    }
+}
+
+/// Canonical form of a config key for duplicate detection,
+/// judged generatively over spelling: case, key separators
+/// (`.`, `_`, `-`, `/`, space), combining marks, and the whole
+/// invisible class are dropped, fullwidth ASCII folds to ASCII,
+/// and any other alphanumeric character is a wildcard position.
+/// A restrictive line spelled `agent-grant-read-screen-text`,
+/// with combining/invisible material, or in fullwidth therefore
+/// collides with the exact `agent.grant.read_screen_text` line
+/// instead of being skipped while a permissive twin stands.
+/// Benign keys differing only by separator spelling collide too;
+/// that is the disclosed fail-closed boundary.
+fn canonical_config_key(key: &str) -> String {
+    let mut out = String::with_capacity(key.len().min(128));
+    for c in key.chars() {
+        let c = match c {
+            '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+            _ => c,
+        };
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if c.is_alphanumeric() && !is_invisible_char(c) {
+            out.push('*');
+        }
+        // Separators, combining marks, invisibles, and symbols
+        // are dropped key material.
+    }
+    out
+}
+
+/// Strict unsigned decimal, matching the validated numeric types:
+/// ASCII digits only, no sign, no exponent, bounded length. Rust's
+/// integer parser accepts a leading `+`, which the validated types
+/// refuse, so it is not used directly on config text.
+fn parse_strict_unsigned(value: &str, max_digits: usize) -> Option<u64> {
+    if value.is_empty() || value.len() > max_digits || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse::<u64>().ok()
+}
+
+fn parse_config_bool(value: &str) -> Option<bool> {
+    match value {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+/// Apply one config key. Returns false for unknown keys and for
+/// values the validated types refuse; the caller reports it.
+fn apply_config_value(s: &mut AccessibilitySettings, key: &str, value: &str) -> bool {
+    macro_rules! set_bool {
+        ($slot:expr) => {
+            match parse_config_bool(value) {
+                Some(v) => {
+                    $slot = v;
+                    true
+                }
+                None => false,
+            }
+        };
+    }
+    macro_rules! set_num {
+        ($ty:ty, $slot:expr) => {
+            match <$ty>::parse(value) {
+                Some(v) => {
+                    $slot = v.get() as _;
+                    true
+                }
+                None => false,
+            }
+        };
+    }
+    let v = &mut s.vision;
+    let h = &mut s.hearing;
+    let m = &mut s.mobility;
+    let a = &mut s.agent;
+    match key {
+        "vision.contrast_mode" => match ContrastMode::parse(value) {
+            Some(x) => {
+                v.contrast_mode = x;
+                true
+            }
+            None => false,
+        },
+        "vision.custom_foreground" => match Rgb::parse_hex(value) {
+            Some(x) => {
+                v.custom_foreground = x;
+                true
+            }
+            None => false,
+        },
+        "vision.custom_background" => match Rgb::parse_hex(value) {
+            Some(x) => {
+                v.custom_background = x;
+                true
+            }
+            None => false,
+        },
+        "vision.custom_link" => match Rgb::parse_hex(value) {
+            Some(x) => {
+                v.custom_link = x;
+                true
+            }
+            None => false,
+        },
+        "vision.text_scale_pct" => set_num!(TextScalePct, v.text_scale_pct),
+        "vision.bold_text" => set_bool!(v.bold_text),
+        "vision.text_spacing_pct" => set_num!(TextSpacingPct, v.text_spacing_pct),
+        "vision.cursor_size_px" => set_num!(CursorSizePx, v.cursor_size_px),
+        "vision.focus_indicator_px" => set_num!(FocusIndicatorPx, v.focus_indicator_px),
+        "vision.reduce_motion" => set_bool!(v.reduce_motion),
+        "vision.reduce_transparency" => set_bool!(v.reduce_transparency),
+        "vision.magnifier.enabled" => set_bool!(v.magnifier.enabled),
+        "vision.magnifier.zoom_pct" => set_num!(MagnifierZoomPct, v.magnifier.zoom_pct),
+        "vision.magnifier.mode" => match MagnifierMode::parse(value) {
+            Some(x) => {
+                v.magnifier.mode = x;
+                true
+            }
+            None => false,
+        },
+        "vision.magnifier.lens_width_pct" => set_num!(LensPct, v.magnifier.lens_width_pct),
+        "vision.magnifier.lens_height_pct" => set_num!(LensPct, v.magnifier.lens_height_pct),
+        "vision.magnifier.follow_keyboard_focus" => {
+            set_bool!(v.magnifier.follow_keyboard_focus)
+        }
+        "vision.magnifier.follow_text_caret" => set_bool!(v.magnifier.follow_text_caret),
+        "vision.magnifier.follow_mouse" => set_bool!(v.magnifier.follow_mouse),
+        "vision.magnifier.smooth_edges" => set_bool!(v.magnifier.smooth_edges),
+        "vision.narrator.enabled" => set_bool!(v.narrator.enabled),
+        "vision.narrator.start_at_sign_in" => set_bool!(v.narrator.start_at_sign_in),
+        "vision.narrator.voice_id" => match unescape_config_string(value) {
+            Some(x)
+                if !char_count_over(&x, MAX_VOICE_ID_CHARS)
+                    && !has_forbidden_text_char(&x)
+                    && (x.is_empty() || (x.trim() == x && has_visible_alphanumeric(&x))) =>
+            {
+                v.narrator.voice_id = x;
+                true
+            }
+            _ => false,
+        },
+        "vision.narrator.rate_wpm" => set_num!(NarratorRateWpm, v.narrator.rate_wpm),
+        "vision.narrator.pitch_pct" => set_num!(NarratorPitchPct, v.narrator.pitch_pct),
+        "vision.narrator.volume_pct" => set_num!(VolumePct, v.narrator.volume_pct),
+        "vision.narrator.verbosity" => match NarratorVerbosity::parse(value) {
+            Some(x) => {
+                v.narrator.verbosity = x;
+                true
+            }
+            None => false,
+        },
+        "vision.narrator.announce_punctuation" => set_bool!(v.narrator.announce_punctuation),
+        "vision.narrator.read_hovered_text" => set_bool!(v.narrator.read_hovered_text),
+        "vision.narrator.highlight_caret" => set_bool!(v.narrator.highlight_caret),
+        "vision.color_filter.enabled" => set_bool!(v.color_filter.enabled),
+        "vision.color_filter.kind" => match ColorFilterKind::parse(value) {
+            Some(x) => {
+                v.color_filter.kind = x;
+                true
+            }
+            None => false,
+        },
+        "vision.color_filter.intensity_pct" => {
+            set_num!(ColorFilterIntensityPct, v.color_filter.intensity_pct)
+        }
+        "hearing.captions.enabled" => set_bool!(h.captions.enabled),
+        "hearing.captions.live_captions" => set_bool!(h.captions.live_captions),
+        "hearing.captions.language" => match unescape_config_string(value) {
+            Some(x) if is_language_tag(&x) => {
+                h.captions.language = x;
+                true
+            }
+            _ => false,
+        },
+        "hearing.captions.font_scale_pct" => {
+            set_num!(CaptionFontScalePct, h.captions.font_scale_pct)
+        }
+        "hearing.captions.foreground" => match Rgb::parse_hex(value) {
+            Some(x) => {
+                h.captions.foreground = x;
+                true
+            }
+            None => false,
+        },
+        "hearing.captions.background" => match Rgb::parse_hex(value) {
+            Some(x) => {
+                h.captions.background = x;
+                true
+            }
+            None => false,
+        },
+        "hearing.captions.background_opacity_pct" => {
+            set_num!(CaptionOpacityPct, h.captions.background_opacity_pct)
+        }
+        "hearing.captions.position" => match CaptionPosition::parse(value) {
+            Some(x) => {
+                h.captions.position = x;
+                true
+            }
+            None => false,
+        },
+        "hearing.captions.show_speaker_labels" => set_bool!(h.captions.show_speaker_labels),
+        "hearing.captions.filter_profanity" => set_bool!(h.captions.filter_profanity),
+        "hearing.mono_audio" => set_bool!(h.mono_audio),
+        "hearing.audio_balance_pct" => set_num!(AudioBalancePct, h.audio_balance_pct),
+        "hearing.visual_alerts" => set_bool!(h.visual_alerts),
+        "hearing.flash_for_alerts" => set_bool!(h.flash_for_alerts),
+        "mobility.sticky_keys.enabled" => set_bool!(m.sticky_keys.enabled),
+        "mobility.sticky_keys.lock_modifier_on_double_press" => {
+            set_bool!(m.sticky_keys.lock_modifier_on_double_press)
+        }
+        "mobility.sticky_keys.beep_on_modifier" => set_bool!(m.sticky_keys.beep_on_modifier),
+        "mobility.sticky_keys.shortcut_enabled" => set_bool!(m.sticky_keys.shortcut_enabled),
+        "mobility.filter_keys.enabled" => set_bool!(m.filter_keys.enabled),
+        "mobility.filter_keys.slow_keys_delay_ms" => {
+            set_num!(FilterDelayMs, m.filter_keys.slow_keys_delay_ms)
+        }
+        "mobility.filter_keys.bounce_keys_delay_ms" => {
+            set_num!(FilterDelayMs, m.filter_keys.bounce_keys_delay_ms)
+        }
+        "mobility.filter_keys.repeat_delay_ms" => {
+            set_num!(FilterDelayMs, m.filter_keys.repeat_delay_ms)
+        }
+        "mobility.filter_keys.repeat_rate_per_sec" => {
+            set_num!(RepeatRatePerSec, m.filter_keys.repeat_rate_per_sec)
+        }
+        "mobility.mouse_keys.enabled" => set_bool!(m.mouse_keys.enabled),
+        "mobility.mouse_keys.max_speed_px_per_sec" => {
+            set_num!(MouseKeysSpeedPxPerSec, m.mouse_keys.max_speed_px_per_sec)
+        }
+        "mobility.mouse_keys.acceleration_ms" => {
+            set_num!(MouseKeysAccelMs, m.mouse_keys.acceleration_ms)
+        }
+        "mobility.mouse_keys.ctrl_shift_adjusts_speed" => {
+            set_bool!(m.mouse_keys.ctrl_shift_adjusts_speed)
+        }
+        "mobility.voice_control.enabled" => set_bool!(m.voice_control.enabled),
+        "mobility.voice_control.language" => match unescape_config_string(value) {
+            Some(x) if is_language_tag(&x) => {
+                m.voice_control.language = x;
+                true
+            }
+            _ => false,
+        },
+        "mobility.voice_control.require_wake_phrase" => {
+            set_bool!(m.voice_control.require_wake_phrase)
+        }
+        "mobility.voice_control.wake_phrase" => match unescape_config_string(value) {
+            Some(x)
+                if !char_count_over(&x, MAX_WAKE_PHRASE_CHARS)
+                    && !has_forbidden_text_char(&x)
+                    && (x.is_empty() || (x.trim() == x && has_visible_alphanumeric(&x))) =>
+            {
+                m.voice_control.wake_phrase = x;
+                true
+            }
+            _ => false,
+        },
+        "mobility.voice_control.allow_destructive_commands" => {
+            set_bool!(m.voice_control.allow_destructive_commands)
+        }
+        "mobility.voice_control.confirm_destructive_commands" => {
+            set_bool!(m.voice_control.confirm_destructive_commands)
+        }
+        "mobility.voice_control.show_command_overlay" => {
+            set_bool!(m.voice_control.show_command_overlay)
+        }
+        "mobility.on_screen_keyboard" => set_bool!(m.on_screen_keyboard),
+        "mobility.dwell_click.enabled" => set_bool!(m.dwell_click.enabled),
+        "mobility.dwell_click.dwell_time_ms" => set_num!(DwellTimeMs, m.dwell_click.dwell_time_ms),
+        "mobility.dwell_click.movement_tolerance_px" => {
+            set_num!(DwellTolerancePx, m.dwell_click.movement_tolerance_px)
+        }
+        "agent.enabled" => set_bool!(a.enabled),
+        "agent.default_permission" => match Permission::parse(value) {
+            Some(x) => {
+                a.default_permission = x;
+                true
+            }
+            None => false,
+        },
+        "agent.allow_background_actions" => set_bool!(a.allow_background_actions),
+        "agent.session_timeout_minutes" => {
+            set_num!(SessionTimeoutMin, a.session_timeout_minutes)
+        }
+        "agent.audit.enabled" => set_bool!(a.audit.enabled),
+        "agent.audit.log_allowed" => set_bool!(a.audit.log_allowed),
+        "agent.audit.log_denied" => set_bool!(a.audit.log_denied),
+        "agent.audit.log_asks" => set_bool!(a.audit.log_asks),
+        "agent.audit.log_setting_changes" => set_bool!(a.audit.log_setting_changes),
+        "agent.audit.redact_sensitive_content" => set_bool!(a.audit.redact_sensitive_content),
+        "agent.audit.retention_days" => set_num!(AuditRetentionDays, a.audit.retention_days),
+        "agent.audit.max_entries" => match parse_strict_unsigned(value, 7) {
+            Some(x) if (100..=1_000_000).contains(&x) => {
+                a.audit.max_entries = x as u32;
+                true
+            }
+            _ => false,
+        },
+        _ => {
+            if let Some(action_name) = key.strip_prefix("agent.grant.") {
+                let Some(action) = AgentAction::parse(action_name) else {
+                    return false;
+                };
+                let (perm_text, expiry) = match value.split_once('@') {
+                    Some((p, e)) => match parse_strict_unsigned(e, 20) {
+                        Some(x) => (p, Some(x)),
+                        None => return false,
+                    },
+                    None => (value, None),
+                };
+                let Some(permission) = Permission::parse(perm_text) else {
+                    return false;
+                };
+                if a.grants.len() >= MAX_GRANTS {
+                    return false;
+                }
+                // Never overwrite an existing grant for the same
+                // action: duplicate detection canonicalises keys
+                // before this point, and this is the backstop so a
+                // second grant line can never replace a Deny with
+                // an Allow.
+                if a.grants.iter().any(|g| g.action == action) {
+                    return false;
+                }
+                a.grants.push(AgentGrant {
+                    action,
+                    permission,
+                    expires_at_unix: expiry,
+                });
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Rows: the GUI page model, values from the actual settings
+// ---------------------------------------------------------------------
+
+/// How real a row's effect is today, rendered in its description so
+/// a stored preference is never presented as a live host state.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Capability {
+    /// Applied to the host by `apply_accessibility_with` on confirm.
+    HostBackend,
+    /// Applied by the Crabby shell where it renders.
+    ShellApplied,
+    /// Validated and stored; no consumer applies it yet.
+    StoredOnly,
+}
+
+impl Capability {
+    pub fn label(self) -> &'static str {
+        match self {
+            Capability::HostBackend => "applies to the host on confirm",
+            Capability::ShellApplied => "applied by the Crabby shell",
+            Capability::StoredOnly => "stored preference; not applied yet",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Section {
+    Vision,
+    Hearing,
+    Mobility,
+    AgentAccess,
+}
+
+impl Section {
+    pub const ALL: [Section; 4] = [
+        Section::Vision,
+        Section::Hearing,
+        Section::Mobility,
+        Section::AgentAccess,
+    ];
+    pub fn title(self) -> &'static str {
+        match self {
+            Section::Vision => "Vision",
+            Section::Hearing => "Hearing",
+            Section::Mobility => "Mobility",
+            Section::AgentAccess => "Agent access",
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum RowKind {
+    Info(String),
+    Toggle {
+        on: bool,
+        locked: bool,
+    },
+    Choice {
+        options: Vec<String>,
+        selected: usize,
+    },
+    Stepper {
+        label: String,
+        frac: f32,
+    },
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Row {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub desc: String,
+    pub kind: RowKind,
+    pub capability: Capability,
+}
+
+fn make_row(
+    id: &'static str,
+    label: &'static str,
+    desc: &str,
+    kind: RowKind,
+    capability: Capability,
+) -> Row {
+    Row {
+        id,
+        label,
+        desc: format!("{desc} ({})", capability.label()),
+        kind,
+        capability,
+    }
+}
+
+fn toggle_row(
+    id: &'static str,
+    label: &'static str,
+    desc: &str,
+    on: bool,
+    capability: Capability,
+) -> Row {
+    make_row(
+        id,
+        label,
+        desc,
+        RowKind::Toggle { on, locked: false },
+        capability,
+    )
+}
+
+fn stepper_row(
+    id: &'static str,
+    label: &'static str,
+    desc: &str,
+    value_label: String,
+    frac: f32,
+    capability: Capability,
+) -> Row {
+    make_row(
+        id,
+        label,
+        desc,
+        RowKind::Stepper {
+            label: value_label,
+            frac: frac.clamp(0.0, 1.0),
+        },
+        capability,
+    )
+}
+
+fn choice_row(
+    id: &'static str,
+    label: &'static str,
+    desc: &str,
+    options: &[&str],
+    selected: &str,
+    capability: Capability,
+) -> Row {
+    make_row(
+        id,
+        label,
+        desc,
+        RowKind::Choice {
+            options: options.iter().map(|o| o.to_string()).collect(),
+            selected: options.iter().position(|o| *o == selected).unwrap_or(0),
+        },
+        capability,
+    )
+}
+
+fn frac_of(value: i64, min: i64, max: i64) -> f32 {
+    if max <= min {
+        0.0
+    } else {
+        ((value - min) as f32 / (max - min) as f32).clamp(0.0, 1.0)
+    }
+}
+
+/// Rows for one section, read from `s` (never from defaults), so
+/// the page shows the user's actual stored values.
+pub fn rows(section: Section, s: &AccessibilitySettings) -> Vec<Row> {
+    use Capability::{HostBackend, ShellApplied, StoredOnly};
+    let v = &s.vision;
+    let h = &s.hearing;
+    let m = &s.mobility;
+    match section {
+        Section::Vision => vec![
+            choice_row(
+                "vision.contrast_mode",
+                "Contrast",
+                "Off, built-in high contrast, or custom colours checked against WCAG AA",
+                &["off", "high", "custom"],
+                v.contrast_mode.as_str(),
+                HostBackend,
+            ),
+            stepper_row(
+                "vision.text_scale_pct",
+                "Text scale",
+                "System text size, 80-225% in 5% steps",
+                format!("{}%", v.text_scale_pct),
+                frac_of(
+                    v.text_scale_pct as i64,
+                    TextScalePct::MIN,
+                    TextScalePct::MAX,
+                ),
+                HostBackend,
+            ),
+            toggle_row(
+                "vision.bold_text",
+                "Bold text",
+                "Heavier text weight",
+                v.bold_text,
+                ShellApplied,
+            ),
+            stepper_row(
+                "vision.text_spacing_pct",
+                "Text spacing",
+                "Line and letter spacing scale",
+                format!("{}%", v.text_spacing_pct),
+                frac_of(
+                    v.text_spacing_pct as i64,
+                    TextSpacingPct::MIN,
+                    TextSpacingPct::MAX,
+                ),
+                ShellApplied,
+            ),
+            stepper_row(
+                "vision.cursor_size_px",
+                "Cursor size",
+                "Pointer size in pixels",
+                format!("{} px", v.cursor_size_px),
+                frac_of(
+                    v.cursor_size_px as i64,
+                    CursorSizePx::MIN,
+                    CursorSizePx::MAX,
+                ),
+                HostBackend,
+            ),
+            stepper_row(
+                "vision.focus_indicator_px",
+                "Focus indicator",
+                "Keyboard focus ring thickness",
+                format!("{} px", v.focus_indicator_px),
+                frac_of(
+                    v.focus_indicator_px as i64,
+                    FocusIndicatorPx::MIN,
+                    FocusIndicatorPx::MAX,
+                ),
+                ShellApplied,
+            ),
+            toggle_row(
+                "vision.reduce_motion",
+                "Reduce motion",
+                "Minimise animation",
+                v.reduce_motion,
+                HostBackend,
+            ),
+            toggle_row(
+                "vision.reduce_transparency",
+                "Reduce transparency",
+                "Opaque surfaces instead of glass",
+                v.reduce_transparency,
+                HostBackend,
+            ),
+            toggle_row(
+                "vision.magnifier.enabled",
+                "Magnifier",
+                "Screen magnification; zoom must exceed 100% while on",
+                v.magnifier.enabled,
+                HostBackend,
+            ),
+            stepper_row(
+                "vision.magnifier.zoom_pct",
+                "Magnifier zoom",
+                "100-1600% in 25% steps",
+                format!("{}%", v.magnifier.zoom_pct),
+                frac_of(
+                    v.magnifier.zoom_pct as i64,
+                    MagnifierZoomPct::MIN,
+                    MagnifierZoomPct::MAX,
+                ),
+                HostBackend,
+            ),
+            choice_row(
+                "vision.magnifier.mode",
+                "Magnifier mode",
+                "Full screen, lens, or docked",
+                &["full_screen", "lens", "docked"],
+                v.magnifier.mode.as_str(),
+                StoredOnly,
+            ),
+            toggle_row(
+                "vision.narrator.enabled",
+                "Narrator",
+                "Screen reader; needs a voice and volume above 0 while on",
+                v.narrator.enabled,
+                HostBackend,
+            ),
+            stepper_row(
+                "vision.narrator.rate_wpm",
+                "Narrator rate",
+                "Speaking rate in words per minute",
+                format!("{}", v.narrator.rate_wpm),
+                frac_of(
+                    v.narrator.rate_wpm as i64,
+                    NarratorRateWpm::MIN,
+                    NarratorRateWpm::MAX,
+                ),
+                StoredOnly,
+            ),
+            stepper_row(
+                "vision.narrator.pitch_pct",
+                "Narrator pitch",
+                "Voice pitch scale",
+                format!("{}%", v.narrator.pitch_pct),
+                frac_of(
+                    v.narrator.pitch_pct as i64,
+                    NarratorPitchPct::MIN,
+                    NarratorPitchPct::MAX,
+                ),
+                StoredOnly,
+            ),
+            stepper_row(
+                "vision.narrator.volume_pct",
+                "Narrator volume",
+                "Speech volume",
+                format!("{}%", v.narrator.volume_pct),
+                frac_of(v.narrator.volume_pct as i64, VolumePct::MIN, VolumePct::MAX),
+                StoredOnly,
+            ),
+            choice_row(
+                "vision.narrator.verbosity",
+                "Narrator verbosity",
+                "How much context is announced",
+                &["low", "normal", "high"],
+                v.narrator.verbosity.as_str(),
+                StoredOnly,
+            ),
+            toggle_row(
+                "vision.color_filter.enabled",
+                "Color filter",
+                "Colour-vision filter; intensity must exceed 0% while on",
+                v.color_filter.enabled,
+                ShellApplied,
+            ),
+            choice_row(
+                "vision.color_filter.kind",
+                "Color filter kind",
+                "Filter simulation applied by the shell",
+                &[
+                    "grayscale",
+                    "inverted",
+                    "protanopia",
+                    "deuteranopia",
+                    "tritanopia",
+                    "achromatopsia",
+                ],
+                v.color_filter.kind.as_str(),
+                ShellApplied,
+            ),
+            stepper_row(
+                "vision.color_filter.intensity_pct",
+                "Color filter intensity",
+                "Blend strength",
+                format!("{}%", v.color_filter.intensity_pct),
+                frac_of(
+                    v.color_filter.intensity_pct as i64,
+                    ColorFilterIntensityPct::MIN,
+                    ColorFilterIntensityPct::MAX,
+                ),
+                ShellApplied,
+            ),
+        ],
+        Section::Hearing => vec![
+            toggle_row(
+                "hearing.captions.enabled",
+                "Captions",
+                "Caption text rendered by the shell",
+                h.captions.enabled,
+                ShellApplied,
+            ),
+            toggle_row(
+                "hearing.live_captions",
+                "Live captions",
+                "Generate captions for audio without them; also turns captions on",
+                h.captions.live_captions,
+                StoredOnly,
+            ),
+            stepper_row(
+                "hearing.captions.font_scale_pct",
+                "Caption text size",
+                "Caption font scale",
+                format!("{}%", h.captions.font_scale_pct),
+                frac_of(
+                    h.captions.font_scale_pct as i64,
+                    CaptionFontScalePct::MIN,
+                    CaptionFontScalePct::MAX,
+                ),
+                ShellApplied,
+            ),
+            stepper_row(
+                "hearing.captions.background_opacity_pct",
+                "Caption background",
+                "Caption background opacity",
+                format!("{}%", h.captions.background_opacity_pct),
+                frac_of(
+                    h.captions.background_opacity_pct as i64,
+                    CaptionOpacityPct::MIN,
+                    CaptionOpacityPct::MAX,
+                ),
+                ShellApplied,
+            ),
+            choice_row(
+                "hearing.captions.position",
+                "Caption position",
+                "Top or bottom of the screen",
+                &["top", "bottom"],
+                h.captions.position.as_str(),
+                ShellApplied,
+            ),
+            toggle_row(
+                "hearing.mono_audio",
+                "Mono audio",
+                "Down-mix stereo to mono; zeroes the balance",
+                h.mono_audio,
+                StoredOnly,
+            ),
+            stepper_row(
+                "hearing.audio_balance_pct",
+                "Audio balance",
+                "-100% full left to 100% full right; no effect under mono",
+                format!("{}%", h.audio_balance_pct),
+                frac_of(
+                    h.audio_balance_pct as i64,
+                    AudioBalancePct::MIN,
+                    AudioBalancePct::MAX,
+                ),
+                StoredOnly,
+            ),
+            toggle_row(
+                "hearing.visual_alerts",
+                "Visual alerts",
+                "Banner or icon for sounds",
+                h.visual_alerts,
+                HostBackend,
+            ),
+            toggle_row(
+                "hearing.flash_for_alerts",
+                "Flash for alerts",
+                "Flash the screen border; asks first (photosensitivity)",
+                h.flash_for_alerts,
+                HostBackend,
+            ),
+        ],
+        Section::Mobility => vec![
+            toggle_row(
+                "mobility.sticky_keys",
+                "Sticky keys",
+                "Press modifiers one at a time",
+                m.sticky_keys.enabled,
+                HostBackend,
+            ),
+            toggle_row(
+                "mobility.filter_keys.enabled",
+                "Filter keys",
+                "Ignore brief or repeated key presses; needs a delay or rate above 0",
+                m.filter_keys.enabled,
+                HostBackend,
+            ),
+            stepper_row(
+                "mobility.filter_keys.slow_keys_delay_ms",
+                "Slow keys delay",
+                "Hold a key this long before it registers; 0 is off",
+                format!("{} ms", m.filter_keys.slow_keys_delay_ms),
+                frac_of(
+                    m.filter_keys.slow_keys_delay_ms as i64,
+                    FilterDelayMs::MIN,
+                    FilterDelayMs::MAX,
+                ),
+                StoredOnly,
+            ),
+            stepper_row(
+                "mobility.filter_keys.bounce_keys_delay_ms",
+                "Bounce keys delay",
+                "Ignore a repeat of the same key within this window; 0 is off",
+                format!("{} ms", m.filter_keys.bounce_keys_delay_ms),
+                frac_of(
+                    m.filter_keys.bounce_keys_delay_ms as i64,
+                    FilterDelayMs::MIN,
+                    FilterDelayMs::MAX,
+                ),
+                StoredOnly,
+            ),
+            stepper_row(
+                "mobility.filter_keys.repeat_delay_ms",
+                "Repeat delay",
+                "Delay before a held key repeats; 0 is the system default",
+                format!("{} ms", m.filter_keys.repeat_delay_ms),
+                frac_of(
+                    m.filter_keys.repeat_delay_ms as i64,
+                    FilterDelayMs::MIN,
+                    FilterDelayMs::MAX,
+                ),
+                StoredOnly,
+            ),
+            stepper_row(
+                "mobility.filter_keys.repeat_rate_per_sec",
+                "Repeat rate",
+                "Repeats per second once repeating; 0 is no auto-repeat",
+                format!("{}/s", m.filter_keys.repeat_rate_per_sec),
+                frac_of(
+                    m.filter_keys.repeat_rate_per_sec as i64,
+                    RepeatRatePerSec::MIN,
+                    RepeatRatePerSec::MAX,
+                ),
+                StoredOnly,
+            ),
+            toggle_row(
+                "mobility.mouse_keys.enabled",
+                "Mouse keys",
+                "Move the pointer from the keyboard",
+                m.mouse_keys.enabled,
+                HostBackend,
+            ),
+            stepper_row(
+                "mobility.mouse_keys.max_speed_px_per_sec",
+                "Mouse keys speed",
+                "Maximum pointer speed in pixels per second",
+                format!("{}", m.mouse_keys.max_speed_px_per_sec),
+                frac_of(
+                    m.mouse_keys.max_speed_px_per_sec as i64,
+                    MouseKeysSpeedPxPerSec::MIN,
+                    MouseKeysSpeedPxPerSec::MAX,
+                ),
+                StoredOnly,
+            ),
+            stepper_row(
+                "mobility.mouse_keys.acceleration_ms",
+                "Mouse keys acceleration",
+                "Time to reach maximum speed",
+                format!("{} ms", m.mouse_keys.acceleration_ms),
+                frac_of(
+                    m.mouse_keys.acceleration_ms as i64,
+                    MouseKeysAccelMs::MIN,
+                    MouseKeysAccelMs::MAX,
+                ),
+                StoredOnly,
+            ),
+            toggle_row(
+                "mobility.voice_control.enabled",
+                "Voice control",
+                "Spoken commands; destructive commands always confirm",
+                m.voice_control.enabled,
+                StoredOnly,
+            ),
+            toggle_row(
+                "mobility.on_screen_keyboard",
+                "On-screen keyboard",
+                "Touch keyboard",
+                m.on_screen_keyboard,
+                HostBackend,
+            ),
+            toggle_row(
+                "mobility.dwell_click.enabled",
+                "Dwell click",
+                "Hover to click",
+                m.dwell_click.enabled,
+                ShellApplied,
+            ),
+            stepper_row(
+                "mobility.dwell_click.dwell_time_ms",
+                "Dwell time",
+                "Hover this long over a target to click it",
+                format!("{} ms", m.dwell_click.dwell_time_ms),
+                frac_of(
+                    m.dwell_click.dwell_time_ms as i64,
+                    DwellTimeMs::MIN,
+                    DwellTimeMs::MAX,
+                ),
+                ShellApplied,
+            ),
+            stepper_row(
+                "mobility.dwell_click.movement_tolerance_px",
+                "Dwell tolerance",
+                "Pointer drift allowed during a dwell",
+                format!("{} px", m.dwell_click.movement_tolerance_px),
+                frac_of(
+                    m.dwell_click.movement_tolerance_px as i64,
+                    DwellTolerancePx::MIN,
+                    DwellTolerancePx::MAX,
+                ),
+                ShellApplied,
+            ),
+        ],
+        Section::AgentAccess => vec![
+            toggle_row(
+                "agent.enabled",
+                "Agent access",
+                "Let an agent act through accessibility APIs; asks first, audit log required",
+                s.agent.enabled,
+                ShellApplied,
+            ),
+            choice_row(
+                "agent.default_permission",
+                "Agent default permission",
+                "For actions with no explicit grant; high-risk actions still ask",
+                &["deny", "ask", "allow"],
+                s.agent.default_permission.as_str(),
+                ShellApplied,
+            ),
+            toggle_row(
+                "agent.allow_background_actions",
+                "Background agent actions",
+                "Act while the user is not interacting; session capped at 120 minutes",
+                s.agent.allow_background_actions,
+                ShellApplied,
+            ),
+            stepper_row(
+                "agent.session_timeout_minutes",
+                "Agent session timeout",
+                "An approved session lapses after this long",
+                format!("{} min", s.agent.session_timeout_minutes),
+                frac_of(
+                    s.agent.session_timeout_minutes as i64,
+                    SessionTimeoutMin::MIN,
+                    SessionTimeoutMin::MAX,
+                ),
+                ShellApplied,
+            ),
+            stepper_row(
+                "agent.audit.retention_days",
+                "Audit retention",
+                "How long agent audit entries are kept",
+                format!("{} days", s.agent.audit.retention_days),
+                frac_of(
+                    s.agent.audit.retention_days as i64,
+                    AuditRetentionDays::MIN,
+                    AuditRetentionDays::MAX,
+                ),
+                ShellApplied,
+            ),
+            make_row(
+                "agent.grants",
+                "Agent grants",
+                "Per-action grants; an agent can never change these",
+                RowKind::Info(format!("{} grant(s)", s.agent.grants.len())),
+                ShellApplied,
+            ),
+        ],
     }
 }
 
@@ -2167,19 +5282,22 @@ pub fn apply_accessibility_with(
                 m.on_screen_keyboard,
             );
             let iface = "org.gnome.desktop.interface";
+            // Host legs receive validated-range values even from
+            // a forged struct; validate() refusal is not a
+            // licence to send an unbounded value to the host.
             a.gsettings(
                 runner,
                 "text scaling",
                 iface,
                 "text-scaling-factor",
-                &format!("{:.2}", f64::from(v.text_scale_pct) / 100.0),
+                &format!("{:.2}", f64::from(v.text_scale_pct.clamp(80, 225)) / 100.0),
             );
             a.gsettings(
                 runner,
                 "cursor size",
                 iface,
                 "cursor-size",
-                &v.cursor_size_px.to_string(),
+                &v.cursor_size_px.clamp(16, 128).to_string(),
             );
             a.gsettings_bool(
                 runner,
@@ -2206,7 +5324,10 @@ pub fn apply_accessibility_with(
                 "magnifier zoom",
                 "org.gnome.desktop.a11y.magnifier",
                 "mag-factor",
-                &format!("{:.2}", f64::from(v.magnifier.zoom_pct) / 100.0),
+                &format!(
+                    "{:.2}",
+                    f64::from(v.magnifier.zoom_pct.clamp(100, 1600)) / 100.0
+                ),
             );
             let kb = "org.gnome.desktop.a11y.keyboard";
             a.gsettings_bool(
@@ -2280,14 +5401,14 @@ pub fn apply_accessibility_with(
                 "text scale",
                 r"HKCU\Software\Microsoft\Accessibility",
                 "TextScaleFactor",
-                u32::from(v.text_scale_pct),
+                u32::from(v.text_scale_pct.clamp(80, 225)),
             );
             a.reg_dword(
                 runner,
                 "cursor base size",
                 r"HKCU\Control Panel\Cursors",
                 "CursorBaseSize",
-                u32::from(v.cursor_size_px),
+                u32::from(v.cursor_size_px.clamp(16, 128)),
             );
             a.reg_dword(
                 runner,
@@ -2356,7 +5477,7 @@ pub fn apply_accessibility_with(
                 "-float",
                 &format!(
                     "{:.2}",
-                    (f64::from(v.cursor_size_px) / 32.0).clamp(1.0, 4.0)
+                    (f64::from(v.cursor_size_px.clamp(16, 128)) / 32.0).clamp(1.0, 4.0)
                 ),
             );
             a.defaults_bool(
@@ -2569,5 +5690,1028 @@ mod proof28_tests {
             Permission::Allow,
             "allowed with retention_days=0 audit"
         );
+    }
+}
+
+#[cfg(test)]
+mod transition_tests {
+    use super::*;
+
+    #[test]
+    fn validated_numbers_refuse_hostile_text() {
+        assert_eq!(TextScalePct::parse("150"), TextScalePct::try_new(150));
+        assert_eq!(TextScalePct::parse(" 150 "), TextScalePct::try_new(150));
+        for bad in [
+            "103",
+            "75",
+            "230",
+            "-100",
+            "+100",
+            "100.0",
+            "1e2",
+            "0x64",
+            "",
+            "abc",
+            "99999999999999999999",
+            "١٥٠",
+            "15 0",
+            "150%",
+            "--150",
+        ] {
+            assert_eq!(TextScalePct::parse(bad), None, "{bad:?} must refuse");
+        }
+        assert_eq!(MagnifierZoomPct::parse("210"), None, "off-step zoom");
+        assert_eq!(AudioBalancePct::parse("-40"), AudioBalancePct::try_new(-40));
+        assert_eq!(AudioBalancePct::parse("-105"), None);
+        assert_eq!(TextScalePct::try_new(225).unwrap().step_up().get(), 225);
+        assert_eq!(TextScalePct::try_new(80).unwrap().step_down().get(), 80);
+        assert_eq!(
+            MagnifierZoomPct::try_new(1600).unwrap().step_up().get(),
+            1600
+        );
+    }
+
+    #[test]
+    fn transitions_apply_atomically_and_refuse_no_ops() {
+        let mut s = AccessibilitySettings::default();
+        let out = s.apply_transition(
+            &Transition::SetTextScale(TextScalePct::try_new(150).unwrap()),
+            Actor::User,
+            false,
+        );
+        assert!(out.mutated(), "{}", out.label());
+        assert_eq!(s.vision.text_scale_pct, 150);
+        assert!(out.label().contains("needs backend"), "{}", out.label());
+
+        // Magnifier at 100% is a no-op enable: refused, no mutation.
+        let mut s = AccessibilitySettings::default();
+        s.vision.magnifier.zoom_pct = 100;
+        let before = s.clone();
+        let out = s.apply_transition(&Transition::SetMagnifierEnabled(true), Actor::User, false);
+        assert!(!out.mutated());
+        assert_eq!(s, before);
+
+        // Custom colours below AA are refused as a whole.
+        let mut s = AccessibilitySettings::default();
+        s.vision.contrast_mode = ContrastMode::Custom;
+        let out = s.apply_transition(
+            &Transition::SetCustomColors {
+                foreground: Rgb::parse_hex("#777777").unwrap(),
+                background: Rgb::WHITE,
+                link: Rgb::parse_hex("#0645ad").unwrap(),
+            },
+            Actor::User,
+            false,
+        );
+        assert!(!out.mutated());
+        assert_eq!(s.vision.custom_foreground, Rgb::BLACK);
+    }
+
+    #[test]
+    fn transition_couplings_are_documented_and_consistent() {
+        let mut s = AccessibilitySettings::hearing_preset();
+        s.hearing.mono_audio = false;
+        s.hearing.audio_balance_pct = 40;
+        assert!(s
+            .apply_transition(&Transition::SetMonoAudio(true), Actor::User, false)
+            .mutated());
+        assert_eq!(s.hearing.audio_balance_pct, 0);
+        // Non-zero balance under mono is invalid, not clamped.
+        let out = s.apply_transition(
+            &Transition::SetAudioBalance(AudioBalancePct::try_new(20).unwrap()),
+            Actor::User,
+            false,
+        );
+        assert!(!out.mutated());
+        assert_eq!(s.hearing.audio_balance_pct, 0);
+
+        let mut s = AccessibilitySettings::default();
+        assert!(s
+            .apply_transition(&Transition::SetLiveCaptions(true), Actor::User, false)
+            .mutated());
+        assert!(s.hearing.captions.enabled && s.hearing.captions.live_captions);
+        assert!(s
+            .apply_transition(&Transition::SetCaptionsEnabled(false), Actor::User, false)
+            .mutated());
+        assert!(!s.hearing.captions.live_captions);
+    }
+
+    #[test]
+    fn sensitive_transitions_need_confirmation() {
+        let mut s = AccessibilitySettings::default();
+        for t in [
+            Transition::SetAgentAccessEnabled(true),
+            Transition::SetFlashForAlerts(true),
+            Transition::SetAllowDestructiveVoiceCommands(true),
+            Transition::UpsertAgentGrant(AgentGrant::new(
+                AgentAction::ReadAccessibilityTree,
+                Permission::Allow,
+            )),
+            Transition::SetAgentDefaultPermission(Permission::Allow),
+        ] {
+            let out = s.apply_transition(&t, Actor::User, false);
+            assert_eq!(out, TransitionOutcome::NeedsConfirmation, "{}", t.id());
+        }
+        assert!(!s.agent.enabled && !s.hearing.flash_for_alerts);
+        // Confirmed flash also enables visual alerts.
+        assert!(s
+            .apply_transition(&Transition::SetFlashForAlerts(true), Actor::User, true)
+            .mutated());
+        assert!(s.hearing.visual_alerts && s.hearing.flash_for_alerts);
+        // Confirmed agent enable forces the audit log on.
+        s.agent.audit.enabled = false;
+        assert!(s
+            .apply_transition(&Transition::SetAgentAccessEnabled(true), Actor::User, true)
+            .mutated());
+        assert!(s.agent.enabled && s.agent.audit.enabled);
+    }
+
+    #[test]
+    fn agent_verbs_are_deny_by_default_and_audited() {
+        let mut s = AccessibilitySettings::default();
+        let mut audit = Vec::new();
+        // Agent access off: denied, nothing mutates.
+        let out = s.apply_agent_transition(
+            &mut audit,
+            &Transition::SetTextScale(TextScalePct::try_new(150).unwrap()),
+            true,
+            100,
+        );
+        assert!(!out.mutated());
+        assert_eq!(s.vision.text_scale_pct, 100);
+
+        // Ask policy: unconfirmed needs confirmation, confirmed applies.
+        s.agent.enabled = true;
+        let out = s.apply_agent_transition(
+            &mut audit,
+            &Transition::SetTextScale(TextScalePct::try_new(150).unwrap()),
+            false,
+            101,
+        );
+        assert_eq!(out, TransitionOutcome::NeedsConfirmation);
+        let out = s.apply_agent_transition(
+            &mut audit,
+            &Transition::SetTextScale(TextScalePct::try_new(150).unwrap()),
+            true,
+            102,
+        );
+        assert!(out.mutated(), "{}", out.label());
+        assert_eq!(s.vision.text_scale_pct, 150);
+        assert!(!audit.is_empty(), "attempts are audited");
+        assert!(audit
+            .iter()
+            .all(|e| e.detail.chars().count() <= MAX_AUDIT_DETAIL_CHARS));
+
+        // An agent can never change agent permissions, even confirmed.
+        let out = s.apply_agent_transition(
+            &mut audit,
+            &Transition::UpsertAgentGrant(AgentGrant::new(
+                AgentAction::ControlPointer,
+                Permission::Allow,
+            )),
+            true,
+            103,
+        );
+        assert!(!out.mutated());
+        assert!(s.agent.grants.is_empty());
+        let out = s.apply_transition(
+            &Transition::SetAgentAccessEnabled(false),
+            Actor::Agent,
+            true,
+        );
+        assert!(!out.mutated());
+        assert!(s.agent.enabled);
+    }
+
+    #[test]
+    fn config_round_trips_the_whole_model() {
+        let mut s = AccessibilitySettings::low_vision_preset();
+        s.hearing = AccessibilitySettings::hearing_preset().hearing;
+        s.mobility = AccessibilitySettings::mobility_preset().mobility;
+        s.mobility.voice_control.wake_phrase = "hey \"crabby\" \\ now".into();
+        s.agent.enabled = true;
+        s.agent.grants = vec![
+            AgentGrant::new(AgentAction::ReadAccessibilityTree, Permission::Allow),
+            AgentGrant {
+                action: AgentAction::ToggleMagnifier,
+                permission: Permission::Ask,
+                expires_at_unix: Some(1_900_000_000),
+            },
+        ];
+        let text = s.serialize();
+        let parsed = AccessibilitySettings::parse(&text).expect("round trip");
+        assert_eq!(parsed, s);
+        assert_eq!(parsed.serialize(), text, "serialization is deterministic");
+    }
+
+    #[test]
+    fn config_parse_bounds_hostile_input() {
+        // Oversized, unknown, duplicate, secret-looking, off-step,
+        // and over-long lines are refused with bounded echoes.
+        let huge = "x".repeat(MAX_CONFIG_BYTES + 1);
+        let (_, errors) = AccessibilitySettings::parse_lenient(&huge);
+        assert!(errors.iter().any(|e| e.code == "config_too_large"));
+
+        let long_value = "a".repeat(5000);
+        let text = format!(
+            "vision.text_scale_pct = 103\nvision.text_scale_pct = 150\n\
+             narrator.password = hunter2\nunknown.key = {long_value}\n\
+             vision.cursor_size_px = notanumber\n"
+        );
+        let (s, errors) = AccessibilitySettings::parse_lenient(&text);
+        let codes: Vec<&str> = errors.iter().map(|e| e.code).collect();
+        assert!(codes.contains(&"invalid_value"), "{codes:?}");
+        assert!(codes.contains(&"duplicate_key"), "{codes:?}");
+        assert!(codes.contains(&"secret_key_refused"), "{codes:?}");
+        assert_eq!(
+            s.vision.text_scale_pct, 100,
+            "off-step value not clamped in"
+        );
+        for e in &errors {
+            assert!(e.message.len() < 300, "bounded echo: {}", e.message);
+            assert!(!e.message.contains("hunter2"));
+        }
+        assert!(AccessibilitySettings::parse(&text).is_err());
+
+        // Error collection itself is capped.
+        let many: String = (0..5000).map(|i| format!("bad.key.{i} = x\n")).collect();
+        let (_, errors) = AccessibilitySettings::parse_lenient(&many);
+        assert!(errors.len() <= MAX_VALIDATION_ERRORS);
+    }
+
+    #[test]
+    fn grants_and_strings_are_bounded() {
+        let mut s = AccessibilitySettings::default();
+        s.agent.grants = (0..100)
+            .map(|_| AgentGrant::new(AgentAction::ReadAccessibilityTree, Permission::Ask))
+            .collect();
+        let codes: Vec<&str> = s.validate().unwrap_err().iter().map(|e| e.code).collect();
+        assert!(codes.contains(&"too_many_grants"), "{codes:?}");
+        assert!(s.clone().normalized().agent.grants.len() <= MAX_GRANTS);
+
+        // Char-count bounds, not byte-count: 64 multibyte chars pass,
+        // 65 fail, and the error never echoes the whole string.
+        let mut s = AccessibilitySettings::default();
+        s.vision.narrator.voice_id = "é".repeat(64);
+        assert!(s.validate().is_ok());
+        s.vision.narrator.voice_id = "é".repeat(65);
+        assert!(s.validate().is_err());
+        s.hearing.captions.enabled = true;
+        s.hearing.captions.language = "x".repeat(500);
+        let errors = s.validate().unwrap_err();
+        assert!(errors.iter().all(|e| e.message.len() < 300));
+    }
+
+    #[test]
+    fn rows_show_actual_values_with_honest_capability() {
+        let mut s = AccessibilitySettings::default();
+        s.vision.text_scale_pct = 175;
+        s.vision.magnifier.enabled = true;
+        let vision = rows(Section::Vision, &s);
+        let scale = vision
+            .iter()
+            .find(|r| r.id == "vision.text_scale_pct")
+            .unwrap();
+        assert!(matches!(&scale.kind, RowKind::Stepper { label, .. } if label == "175%"));
+        assert_eq!(scale.capability, Capability::HostBackend);
+        let mono = rows(Section::Hearing, &s)
+            .into_iter()
+            .find(|r| r.id == "hearing.mono_audio")
+            .unwrap();
+        assert_eq!(mono.capability, Capability::StoredOnly);
+        assert!(mono.desc.contains("not applied yet"));
+        // Every section renders, ids are unique across the page.
+        let mut ids: Vec<&str> = Vec::new();
+        for section in Section::ALL {
+            for row in rows(section, &s) {
+                assert!(!ids.contains(&row.id), "duplicate row id {}", row.id);
+                ids.push(row.id);
+            }
+        }
+        assert!(ids.len() >= 40, "whole surface, got {}", ids.len());
+    }
+
+    #[test]
+    fn validate_agrees_with_parse_on_step_grid_and_language() {
+        // Off-step values validate() once accepted, serialized,
+        // and strict parse then refused (cross-review probes).
+        let off_step: Vec<fn(&mut AccessibilitySettings)> = vec![
+            |s| s.vision.text_spacing_pct = 103,
+            |s| s.vision.cursor_size_px = 17,
+            |s| s.vision.magnifier.lens_width_pct = 11,
+            |s| s.vision.magnifier.lens_height_pct = 11,
+            |s| s.vision.narrator.rate_wpm = 81,
+            |s| s.vision.narrator.pitch_pct = 101,
+            |s| s.vision.narrator.volume_pct = 82,
+            |s| s.vision.color_filter.intensity_pct = 82,
+            |s| s.hearing.captions.font_scale_pct = 80,
+            |s| s.hearing.captions.background_opacity_pct = 82,
+            |s| s.hearing.audio_balance_pct = 3,
+            |s| s.mobility.filter_keys.slow_keys_delay_ms = 25,
+            |s| s.mobility.mouse_keys.max_speed_px_per_sec = 625,
+            |s| s.mobility.mouse_keys.acceleration_ms = 150,
+            |s| s.mobility.dwell_click.dwell_time_ms = 250,
+            |s| s.agent.session_timeout_minutes = 31,
+            |s| s.agent.audit.retention_days = 91,
+        ];
+        for mutate in off_step {
+            let mut s = AccessibilitySettings::default();
+            // Fullscreen is the default magnifier mode: lens size
+            // must validate there too, since it is serialized.
+            assert_eq!(s.vision.magnifier.mode, MagnifierMode::FullScreen);
+            mutate(&mut s);
+            assert!(s.validate().is_err(), "off-step value must refuse");
+        }
+        // Language tags validate while the feature is off.
+        let mut s = AccessibilitySettings::default();
+        s.hearing.captions.language = "not a tag!".into();
+        assert!(s.validate().is_err());
+        let mut s = AccessibilitySettings::default();
+        s.mobility.voice_control.language = "x".repeat(5000);
+        assert!(s.validate().is_err());
+
+        // Benign twins: on-step values and valid tags with the
+        // feature off validate and round-trip exactly.
+        let mut s = AccessibilitySettings::default();
+        s.vision.text_spacing_pct = 105;
+        s.vision.cursor_size_px = 20;
+        s.vision.magnifier.lens_width_pct = 15;
+        s.vision.narrator.rate_wpm = 190;
+        s.hearing.captions.font_scale_pct = 125;
+        s.hearing.captions.language = "en-US".into();
+        s.mobility.voice_control.language = "zh-Hant-TW".into();
+        s.agent.session_timeout_minutes = 35;
+        s.agent.audit.retention_days = 95;
+        assert!(s.validate().is_ok(), "{:?}", s.validate().err());
+        let parsed = AccessibilitySettings::parse(&s.serialize()).expect("round trip");
+        assert_eq!(parsed, s);
+
+        // normalized() snaps onto the grid instead of leaving an
+        // off-step value validate() would refuse.
+        let mut s = AccessibilitySettings::default();
+        s.vision.text_spacing_pct = 103;
+        s.agent.audit.retention_days = 91;
+        let s = s.normalized();
+        assert!(s.validate().is_ok(), "{:?}", s.validate().err());
+        assert!(AccessibilitySettings::parse(&s.serialize()).is_ok());
+    }
+
+    #[test]
+    fn duplicate_grants_canonicalise_and_numbers_are_strict() {
+        // Case-variant duplicate must not overwrite a Deny with an
+        // Allow (cross-review probe).
+        let text = "agent.enabled = true\n                    agent.grant.read_screen_text = deny\n                    agent.grant.READ_SCREEN_TEXT = allow\n";
+        let (s, errors) = AccessibilitySettings::parse_lenient(text);
+        assert!(
+            errors.iter().any(|e| e.code == "duplicate_key"),
+            "{errors:?}"
+        );
+        assert_eq!(s.agent.grants.len(), 1);
+        assert_eq!(s.agent.grants[0].permission, Permission::Deny);
+        assert_eq!(
+            s.agent.decision(AgentAction::ReadScreenText, 0),
+            Permission::Deny
+        );
+        assert!(AccessibilitySettings::parse(text).is_err());
+
+        // Benign twin: a single grant parses and decides.
+        let text = "agent.enabled = true\nagent.grant.read_screen_text = allow\n";
+        let s = AccessibilitySettings::parse(text).expect("single grant");
+        assert_eq!(
+            s.agent.decision(AgentAction::ReadScreenText, 0),
+            Permission::Allow
+        );
+
+        // Signed/plus numeric forms the validated types refuse.
+        for bad in [
+            "agent.grant.read_screen_text = allow@+9999999999\n",
+            "agent.audit.max_entries = +0100\n",
+            "agent.audit.max_entries = +100\n",
+        ] {
+            assert!(
+                AccessibilitySettings::parse(bad).is_err(),
+                "{bad:?} must refuse"
+            );
+        }
+        // Benign twins: plain decimal expiry and max_entries.
+        assert!(
+            AccessibilitySettings::parse("agent.grant.read_screen_text = allow@9999999999\n")
+                .is_ok()
+        );
+        assert!(AccessibilitySettings::parse("agent.audit.max_entries = 100\n").is_ok());
+    }
+
+    #[test]
+    fn config_errors_never_echo_values() {
+        let secret = "s3cr3t-value-do-not-echo";
+        let text = format!(
+            "api_key = {secret}\nbearer = {secret}\nprivate = {secret}\n             session_cookie = {secret}\notp_code = {secret}\n             vision.text_scale_pct = {secret}\n{secret}\n"
+        );
+        let (_, errors) = AccessibilitySettings::parse_lenient(&text);
+        assert!(!errors.is_empty());
+        for e in &errors {
+            assert!(
+                !e.message.contains(secret),
+                "error echoes a value: {}",
+                e.message
+            );
+            assert!(e.message.len() < 300, "bounded: {}", e.message);
+        }
+        // Benign twin: the key is still named so the user can fix it.
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.message.contains("vision.text_scale_pct")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn format_and_bidi_characters_are_refused_and_debug_is_bounded() {
+        for bad in [
+            '\u{202e}', '\u{2066}', '\u{200b}', '\u{feff}', '\u{200f}', '\u{2060}', '\u{00ad}',
+            '\u{061c}',
+        ] {
+            let mut s = AccessibilitySettings::default();
+            s.vision.narrator.voice_id = format!("voice{bad}evil");
+            assert!(s.validate().is_err(), "voice id with {bad:?} must refuse");
+            let mut s = AccessibilitySettings::default();
+            s.mobility.voice_control.wake_phrase = format!("hey{bad}crabby");
+            assert!(
+                s.validate().is_err(),
+                "wake phrase with {bad:?} must refuse"
+            );
+        }
+        // Raw bidi in config text refuses too.
+        let text = "mobility.voice_control.wake_phrase = \"hey\u{202e}crabby\"\n";
+        assert!(AccessibilitySettings::parse(text).is_err());
+
+        // Benign twins stand exact and round-trip.
+        let mut s = AccessibilitySettings::default();
+        s.vision.narrator.voice_id = "en-US-voice".into();
+        s.mobility.voice_control.wake_phrase = "hey crabby".into();
+        assert!(s.validate().is_ok());
+        assert_eq!(
+            AccessibilitySettings::parse(&s.serialize()).expect("round trip"),
+            s
+        );
+
+        // Debug is bounded and never carries the wake phrase.
+        let phrase = "x".repeat(10_000);
+        let dbg = format!("{:?}", Transition::SetWakePhrase(phrase.clone()));
+        assert!(dbg.len() < 200, "transition debug: {} chars", dbg.len());
+        assert!(!dbg.contains(&phrase));
+        let mut s = AccessibilitySettings::default();
+        s.mobility.voice_control.wake_phrase = "y".repeat(100_000);
+        let dbg = format!("{s:?}");
+        assert!(dbg.len() < 3000, "settings debug: {} chars", dbg.len());
+        assert!(!dbg.contains(&"y".repeat(100)));
+        assert!(dbg.contains("<redacted: >64 chars>"), "{dbg}");
+    }
+
+    #[test]
+    fn agent_verbs_cannot_bypass_dedicated_denies_by_composition() {
+        let mut s = AccessibilitySettings::default();
+        s.agent.enabled = true;
+        s.agent.grants = vec![
+            AgentGrant::new(AgentAction::ToggleMagnifier, Permission::Deny),
+            AgentGrant::new(AgentAction::ChangeAccessibilitySetting, Permission::Allow),
+        ];
+        let mut audit = Vec::new();
+        // The low-vision preset enables the magnifier: the
+        // dedicated Deny must win over the generic Allow.
+        let out =
+            s.apply_agent_transition(&mut audit, &Transition::ApplyLowVisionPreset, true, 100);
+        assert!(!out.mutated(), "{}", out.label());
+        assert!(!s.vision.magnifier.enabled);
+        assert!(
+            Transition::ApplyLowVisionPreset.backend_needed().is_some(),
+            "preset touches host legs"
+        );
+        assert!(Transition::ApplyHearingPreset.backend_needed().is_some());
+        assert!(Transition::ApplyMobilityPreset.backend_needed().is_some());
+
+        // Destructive voice commands and the wake phrase are not
+        // an agent's to change under a generic Allow.
+        let out = s.apply_agent_transition(
+            &mut audit,
+            &Transition::SetAllowDestructiveVoiceCommands(true),
+            true,
+            101,
+        );
+        assert!(!out.mutated());
+        assert!(!s.mobility.voice_control.allow_destructive_commands);
+        let out = s.apply_agent_transition(
+            &mut audit,
+            &Transition::SetWakePhrase("agent phrase".into()),
+            true,
+            102,
+        );
+        assert!(!out.mutated());
+        assert!(s.mobility.voice_control.wake_phrase.is_empty());
+
+        // Benign twins: with the dedicated grant allowed the
+        // preset applies, and the user can set wake/destructive.
+        s.agent.grants[0].permission = Permission::Allow;
+        let out =
+            s.apply_agent_transition(&mut audit, &Transition::ApplyLowVisionPreset, true, 103);
+        assert!(out.mutated(), "{}", out.label());
+        assert!(s.vision.magnifier.enabled);
+        assert!(s
+            .apply_transition(
+                &Transition::SetWakePhrase("hey crabby".into()),
+                Actor::User,
+                false,
+            )
+            .mutated());
+        assert!(s
+            .apply_transition(
+                &Transition::SetAllowDestructiveVoiceCommands(true),
+                Actor::User,
+                true,
+            )
+            .mutated());
+        // A mobility preset would clear the wake phrase: denied
+        // to the agent by composition, allowed for the user.
+        let out = s.apply_agent_transition(&mut audit, &Transition::ApplyMobilityPreset, true, 104);
+        assert!(!out.mutated());
+        assert_eq!(s.mobility.voice_control.wake_phrase, "hey crabby");
+    }
+
+    #[test]
+    fn prearmed_destructive_voice_goes_live_only_through_the_gate() {
+        // Reachable valid state: voice control off, destructive
+        // commands pre-allowed (confirmed earlier, while off),
+        // confirmation on, wake phrase set. Switching voice
+        // control on is what makes destructive commands live.
+        let prearmed = || {
+            let mut s = AccessibilitySettings::default();
+            s.agent.enabled = true;
+            s.agent.grants = vec![AgentGrant::new(
+                AgentAction::ChangeAccessibilitySetting,
+                Permission::Allow,
+            )];
+            s.mobility.voice_control.allow_destructive_commands = true;
+            s.mobility.voice_control.confirm_destructive_commands = true;
+            s.mobility.voice_control.wake_phrase = "hey crabby".into();
+            assert!(s.validate().is_ok());
+            s
+        };
+
+        // An agent under a generic Allow cannot arm them, even
+        // confirmed, through either entry point.
+        let mut s = prearmed();
+        let mut audit = Vec::new();
+        let out = s.apply_agent_transition(
+            &mut audit,
+            &Transition::SetVoiceControlEnabled(true),
+            true,
+            100,
+        );
+        assert!(!out.mutated(), "{}", out.label());
+        assert!(!s.mobility.voice_control.enabled);
+        let out = s.apply_transition(
+            &Transition::SetVoiceControlEnabled(true),
+            Actor::Agent,
+            true,
+        );
+        assert!(!out.mutated(), "{}", out.label());
+        assert!(!s.mobility.voice_control.enabled);
+
+        // The user needs confirmation to arm them, and the
+        // confirmed transition applies.
+        let out = s.apply_transition(
+            &Transition::SetVoiceControlEnabled(true),
+            Actor::User,
+            false,
+        );
+        assert_eq!(out, TransitionOutcome::NeedsConfirmation);
+        assert!(!s.mobility.voice_control.enabled);
+        let out = s.apply_transition(&Transition::SetVoiceControlEnabled(true), Actor::User, true);
+        assert!(out.mutated(), "{}", out.label());
+        assert!(s.mobility.voice_control.destructive_commands_live());
+
+        // Disabling voice control is never gated, for the user
+        // or for an agent under a generic Allow.
+        let out = s.apply_transition(
+            &Transition::SetVoiceControlEnabled(false),
+            Actor::User,
+            false,
+        );
+        assert!(out.mutated(), "{}", out.label());
+        assert!(s
+            .apply_transition(&Transition::SetVoiceControlEnabled(true), Actor::User, true)
+            .mutated());
+        let out = s.apply_agent_transition(
+            &mut audit,
+            &Transition::SetVoiceControlEnabled(false),
+            false,
+            101,
+        );
+        assert!(out.mutated(), "{}", out.label());
+        assert!(!s.mobility.voice_control.enabled);
+
+        // Benign twin: with destructive commands off, an agent
+        // enabling voice control still applies under a generic
+        // Allow, and the user needs no confirmation.
+        let mut s = prearmed();
+        s.mobility.voice_control.allow_destructive_commands = false;
+        let out = s.apply_agent_transition(
+            &mut audit,
+            &Transition::SetVoiceControlEnabled(true),
+            false,
+            102,
+        );
+        assert!(out.mutated(), "{}", out.label());
+        assert!(s.mobility.voice_control.enabled);
+        assert!(s
+            .apply_transition(
+                &Transition::SetVoiceControlEnabled(false),
+                Actor::User,
+                false,
+            )
+            .mutated());
+        assert!(s
+            .apply_transition(
+                &Transition::SetVoiceControlEnabled(true),
+                Actor::User,
+                false
+            )
+            .mutated());
+    }
+
+    #[test]
+    fn presets_never_touch_agent_access() {
+        let mut s = AccessibilitySettings::default();
+        s.agent.enabled = true;
+        for t in [
+            Transition::ApplyLowVisionPreset,
+            Transition::ApplyHearingPreset,
+            Transition::ApplyMobilityPreset,
+        ] {
+            assert!(s.apply_transition(&t, Actor::User, false).mutated());
+        }
+        assert!(s.agent.enabled);
+        assert!(s.validate().is_ok());
+    }
+
+    #[test]
+    fn settings_accessibility_invisible_identity_folded_keys_bounded_sinks_pins() {
+        // Invisible/default-ignorable class judged alike: fillers
+        // that are alphanumeric, variation selectors, tag block,
+        // unassigned Specials, Braille blank.
+        for bad in [
+            '\u{115f}',
+            '\u{1160}',
+            '\u{3164}',
+            '\u{ffa0}',
+            '\u{2800}',
+            '\u{034f}',
+            '\u{17b4}',
+            '\u{180b}',
+            '\u{2065}',
+            '\u{fe0f}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{e0001}',
+            '\u{e0020}',
+            '\u{e01ef}',
+            '\u{e0fff}',
+        ] {
+            assert!(is_invisible_char(bad), "{bad:?}");
+            let mut s = AccessibilitySettings::default();
+            s.vision.narrator.enabled = true;
+            s.vision.narrator.voice_id = bad.to_string();
+            assert!(s.validate().is_err(), "invisible-only voice {bad:?}");
+            let mut s = AccessibilitySettings::default();
+            s.mobility.voice_control.enabled = true;
+            s.mobility.voice_control.require_wake_phrase = true;
+            s.mobility.voice_control.wake_phrase = format!("hey{bad}crabby");
+            assert!(s.validate().is_err(), "wake with {bad:?}");
+            // Bounded echo never renders the invisible raw.
+            assert!(!bounded_echo(&bad.to_string()).contains(bad));
+        }
+        // Punctuation/combining-only identities refuse; benign
+        // combining accent and internal-space twins stand exact.
+        for bad in ["---", "   ", "\u{0301}\u{0301}", " voice", "voice "] {
+            let mut s = AccessibilitySettings::default();
+            s.vision.narrator.voice_id = bad.into();
+            assert!(s.validate().is_err(), "voice {bad:?}");
+        }
+        let mut s = AccessibilitySettings::default();
+        s.vision.narrator.voice_id = "cafe\u{0301}-voice".into();
+        s.mobility.voice_control.wake_phrase = "hey crabby".into();
+        assert!(s.validate().is_ok());
+        assert_eq!(
+            AccessibilitySettings::parse(&s.serialize()).expect("round trip"),
+            s
+        );
+
+        // Folded config keys: a restrictive line in separator,
+        // case, combining, invisible, or fullwidth spelling
+        // collides with its exact permissive twin, and a partial
+        // import never keeps a silent Allow / destructive /
+        // flash enable.
+        for deny in [
+            "agent-grant-read-screen-text = deny",
+            "AGENT.GRANT.READ_SCREEN_TEXT = deny",
+            "agent.grant.read\u{0301}_screen_text = deny",
+            "agent.grant.read\u{200b}_screen_text = deny",
+            "ａｇｅｎｔ．ｇｒａｎｔ．ｒｅａｄ＿ｓｃｒｅｅｎ＿ｔｅｘｔ = deny",
+            "agent grant read screen text deny",
+        ] {
+            let text =
+                format!("agent.enabled = true\nagent.grant.read_screen_text = allow\n{deny}\n");
+            let (s, errors) = AccessibilitySettings::parse_lenient(&text);
+            assert!(!errors.is_empty(), "{deny}");
+            assert_ne!(
+                s.agent.decision(AgentAction::ReadScreenText, 100),
+                Permission::Allow,
+                "partial import kept Allow past {deny}"
+            );
+        }
+        // Benign exact config still applies and round-trips.
+        let text = "agent.enabled = true\nagent.grant.read_screen_text = allow\n";
+        let s = AccessibilitySettings::parse(text).expect("exact config");
+        assert_eq!(
+            s.agent.decision(AgentAction::ReadScreenText, 100),
+            Permission::Allow
+        );
+
+        // Bounded sinks: forged grant flood denies in decision,
+        // validates with capped errors, enum floods refuse.
+        let mut s = AccessibilitySettings::default();
+        s.agent.enabled = true;
+        s.agent.default_permission = Permission::Allow;
+        s.agent.grants = (0..100_000)
+            .map(|_| AgentGrant::new(AgentAction::ReadScreenText, Permission::Allow))
+            .collect();
+        assert_eq!(
+            s.agent.decision(AgentAction::ReadScreenText, 100),
+            Permission::Deny
+        );
+        assert!(s.validate().unwrap_err().len() <= MAX_VALIDATION_ERRORS);
+        assert!(Permission::parse(&"allow".repeat(100_000)).is_none());
+        assert!(AgentAction::parse(&"x".repeat(100_000)).is_none());
+        assert_eq!(Permission::parse(" Allow "), Some(Permission::Allow));
+
+        // Outcome label bounded for forged errors.
+        let outcome = TransitionOutcome::Invalid {
+            errors: (0..10_000)
+                .map(|_| ValidationError {
+                    field: "x",
+                    code: "y",
+                    message: "z".repeat(10_000),
+                })
+                .collect(),
+        };
+        assert!(outcome.label().len() <= 512);
+
+        // Executor clamps forged numerics to validated ranges.
+        let mut s = AccessibilitySettings::default();
+        s.vision.text_scale_pct = u16::MAX;
+        s.vision.cursor_size_px = u16::MAX;
+        s.vision.magnifier.zoom_pct = u16::MAX;
+        let out = apply_accessibility_with(
+            &crate::settings_backends::MockRunner::new(),
+            crate::settings_personalization::OsKind::Linux,
+            &s,
+        );
+        let flat: Vec<&String> = out.attempted.iter().flatten().collect();
+        assert!(flat.iter().any(|a| *a == "2.25"), "{flat:?}");
+        assert!(flat.iter().any(|a| *a == "128"), "{flat:?}");
+        assert!(flat.iter().any(|a| *a == "16.00"), "{flat:?}");
+        assert!(TESTING_BACKLOG_OWED.contains("chief/hardware"));
+    }
+    #[test]
+    fn settings_accessibility2_enforcement_normalized_floods_benign_pins() {
+        // Enforcement agrees with validate() on the background /
+        // timeout combination, benign background-at-120 exact.
+        let mut s = AccessibilitySettings::default();
+        s.agent.enabled = true;
+        s.agent.allow_background_actions = true;
+        s.agent.session_timeout_minutes = 480;
+        s.agent.grants = vec![AgentGrant::new(
+            AgentAction::ReadScreenText,
+            Permission::Allow,
+        )];
+        assert!(s.validate().is_err());
+        assert_eq!(
+            s.agent.decision(AgentAction::ReadScreenText, 100),
+            Permission::Deny
+        );
+        let repaired = s.clone().normalized();
+        assert_eq!(repaired.agent.session_timeout_minutes, 120);
+        assert_eq!(
+            repaired.agent.decision(AgentAction::ReadScreenText, 100),
+            Permission::Allow
+        );
+        let mut benign = s.clone();
+        benign.agent.session_timeout_minutes = 120;
+        assert!(benign.validate().is_ok());
+        assert_eq!(
+            benign.agent.decision(AgentAction::ReadScreenText, 100),
+            Permission::Allow
+        );
+
+        // Partial import: the refused background policy does not
+        // stay live for a caller ignoring errors.
+        let text = "agent.enabled = true\nagent.allow_background_actions = true\nagent.session_timeout_minutes = 480\nagent.grant.read_screen_text = allow\nunknown.key = 1\n";
+        let (partial, errors) = AccessibilitySettings::parse_lenient(text);
+        assert!(!errors.is_empty());
+        assert!(!partial.agent.allow_background_actions);
+        assert!(partial.agent.session_timeout_minutes <= 120);
+        assert_ne!(
+            partial.agent.decision(AgentAction::ReadScreenText, 100),
+            Permission::Allow
+        );
+
+        // Normalized repairs every refused-identity spelling to
+        // a validating, round-tripping model; benign twins exact.
+        for bad in ["---", "\u{301}\u{301}", "\u{200b}\u{115f}", "   ", "..."] {
+            let mut s = AccessibilitySettings::default();
+            s.vision.narrator.enabled = true;
+            s.vision.narrator.voice_id = bad.into();
+            s.mobility.voice_control.enabled = true;
+            s.mobility.voice_control.require_wake_phrase = true;
+            s.mobility.voice_control.wake_phrase = bad.into();
+            let n = s.normalized();
+            assert_eq!(n.vision.narrator.voice_id, "default", "{bad:?}");
+            assert_eq!(n.mobility.voice_control.wake_phrase, "hey crabby");
+            assert!(n.validate().is_ok(), "{bad:?}: {:?}", n.validate());
+            assert!(AccessibilitySettings::parse(&n.serialize()).is_ok());
+        }
+        let mut s = AccessibilitySettings::default();
+        s.vision.narrator.voice_id = "cafe\u{301}".into();
+        s.mobility.voice_control.wake_phrase = "hey crabby".into();
+        let n = s.normalized();
+        assert_eq!(n.vision.narrator.voice_id, "cafe\u{301}");
+        assert_eq!(n.mobility.voice_control.wake_phrase, "hey crabby");
+
+        // Flood sinks judge from bounded prefixes / byte length:
+        // padding floods refuse, benign padded twins parse exact.
+        let flood = " ".repeat(1_000_000);
+        assert_eq!(Permission::parse(&format!("{flood}allow{flood}")), None);
+        assert_eq!(Permission::parse(" Allow "), Some(Permission::Allow));
+        assert_eq!(Rgb::parse_hex(&format!("{flood}#fff{flood}")), None);
+        assert_eq!(Rgb::parse_hex(" #fff "), Some(Rgb::WHITE));
+        assert_eq!(TextScalePct::parse(&format!("{flood}100{flood}")), None);
+        assert_eq!(TextScalePct::parse(" 100 "), TextScalePct::try_new(100));
+        assert!(bounded_echo(&"z".repeat(1_000_000)).len() < 80);
+        assert_eq!(bounded_echo("voice"), "voice");
+
+        // Flood identities / grants: validate, normalized, and
+        // serialize stay bounded and fail closed / repair safe.
+        let mut s = AccessibilitySettings::default();
+        s.vision.narrator.enabled = true;
+        s.vision.narrator.voice_id = " ".repeat(1_000_000);
+        s.mobility.voice_control.wake_phrase = "\u{200b}".repeat(1_000_000) + "voice";
+        s.agent.grants = (0..100_000)
+            .map(|_| AgentGrant::new(AgentAction::ReadScreenText, Permission::Allow))
+            .collect();
+        let errors = s.validate().unwrap_err();
+        assert!(errors.len() <= MAX_VALIDATION_ERRORS);
+        assert!(errors.iter().any(|e| e.code == "too_many_grants"));
+        assert!(!s.serialize().contains("agent.grant."));
+        let n = s.normalized();
+        assert_eq!(n.vision.narrator.voice_id, "default");
+        assert_eq!(n.mobility.voice_control.wake_phrase, "");
+        assert!(n.agent.grants.is_empty());
+        assert!(n.validate().is_ok(), "{:?}", n.validate());
+        let outcome = TransitionOutcome::Invalid {
+            errors: vec![ValidationError {
+                field: "x",
+                code: "y",
+                message: "z".repeat(1_000_000),
+            }],
+        };
+        assert!(outcome.label().len() <= 512);
+        assert!(TESTING_BACKLOG_OWED.contains("chief/hardware"));
+    }
+
+    #[test]
+    fn settings_accessibility4_refuse_before_clone_benign_pins() {
+        // Forged struct: grant flood plus flood-length strings in
+        // every heap field. Both transition entry points refuse
+        // from lengths/caps before cloning, never mutate, and
+        // stay fast however large the forged material is.
+        let forged = || {
+            let mut s = AccessibilitySettings::default();
+            s.agent.enabled = true;
+            s.agent.grants = (0..1_000_000)
+                .map(|_| {
+                    AgentGrant::new(AgentAction::ChangeAccessibilitySetting, Permission::Allow)
+                })
+                .collect();
+            s.vision.narrator.voice_id = "v".repeat(5_000_000);
+            s.hearing.captions.language = "l".repeat(1_000_000);
+            s.mobility.voice_control.language = "l".repeat(1_000_000);
+            s.mobility.voice_control.wake_phrase = "w".repeat(5_000_000);
+            s
+        };
+        let start = std::time::Instant::now();
+        let mut s = forged();
+        let out = s.apply_transition(&Transition::SetBoldText(true), Actor::User, true);
+        match &out {
+            TransitionOutcome::Invalid { errors } => {
+                let codes: Vec<&str> = errors.iter().map(|e| e.code).collect();
+                assert!(codes.contains(&"too_many_grants"), "{codes:?}");
+                assert!(codes.contains(&"invalid_voice"), "{codes:?}");
+                assert!(codes.contains(&"invalid_language"), "{codes:?}");
+                assert!(codes.contains(&"invalid_wake_phrase"), "{codes:?}");
+            }
+            other => panic!(
+                "forged apply_transition must refuse Invalid: {}",
+                other.label()
+            ),
+        }
+        assert!(!s.vision.bold_text);
+        assert_eq!(s.agent.grants.len(), 1_000_000);
+        assert_eq!(s.vision.narrator.voice_id.len(), 5_000_000);
+
+        // Agent entry point: over-cap grants deny at decision,
+        // no candidate clone, audit detail bounded.
+        let mut audit = Vec::new();
+        let out = s.apply_agent_transition(&mut audit, &Transition::SetBoldText(true), true, 100);
+        assert!(!out.mutated(), "{}", out.label());
+        assert!(!s.vision.bold_text);
+        assert!(audit
+            .iter()
+            .all(|e| e.detail.chars().count() <= MAX_AUDIT_DETAIL_CHARS));
+
+        // Agent wake/destructive composition on the forged
+        // struct still denies (not Invalid), judged from
+        // scalars: mobility preset would clear the wake flood.
+        let out = s.apply_transition(&Transition::ApplyMobilityPreset, Actor::Agent, true);
+        assert!(
+            matches!(out, TransitionOutcome::Denied { .. }),
+            "{}",
+            out.label()
+        );
+        assert_eq!(s.mobility.voice_control.wake_phrase.len(), 5_000_000);
+
+        // Flood payloads refuse Invalid before the payload clone,
+        // on a benign struct, without mutating it.
+        let mut benign = AccessibilitySettings::default();
+        for t in [
+            Transition::SetNarratorVoice("v".repeat(5_000_000)),
+            Transition::SetWakePhrase("w".repeat(5_000_000)),
+            Transition::SetCaptionLanguage("l".repeat(1_000_000)),
+            Transition::SetVoiceLanguage("l".repeat(1_000_000)),
+        ] {
+            let out = benign.apply_transition(&t, Actor::User, true);
+            assert!(
+                matches!(out, TransitionOutcome::Invalid { .. }),
+                "{}",
+                out.label()
+            );
+        }
+        assert_eq!(benign, AccessibilitySettings::default());
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "refuse-before-clone flood pins took {:?}",
+            start.elapsed()
+        );
+
+        // Repair twins: a transition overwriting the flooded
+        // field still applies exact, cloning around the flood;
+        // the surviving fields are byte-identical afterwards.
+        let mut s = AccessibilitySettings::default();
+        s.vision.narrator.voice_id = "v".repeat(5_000_000);
+        let out = s.apply_transition(
+            &Transition::SetNarratorVoice("cafe\u{301}".into()),
+            Actor::User,
+            true,
+        );
+        assert!(out.mutated(), "{}", out.label());
+        assert_eq!(s.vision.narrator.voice_id, "cafe\u{301}");
+        let mut s = AccessibilitySettings::default();
+        s.mobility.voice_control.wake_phrase = "w".repeat(5_000_000);
+        s.mobility.voice_control.language = "l".repeat(1_000_000);
+        let out = s.apply_transition(&Transition::ApplyMobilityPreset, Actor::User, true);
+        assert!(out.mutated(), "{}", out.label());
+        assert!(s.mobility.voice_control.wake_phrase.is_empty());
+        assert_eq!(s.mobility.voice_control.language, "en");
+        assert!(s.validate().is_ok(), "{:?}", s.validate());
+
+        // Benign twins apply exact through both entry points,
+        // dedicated-toggle composition included.
+        let mut s = AccessibilitySettings::default();
+        s.agent.enabled = true;
+        s.agent.grants = vec![
+            AgentGrant::new(AgentAction::ChangeAccessibilitySetting, Permission::Allow),
+            AgentGrant::new(AgentAction::ToggleMagnifier, Permission::Allow),
+            AgentGrant::new(AgentAction::ToggleNarrator, Permission::Allow),
+        ];
+        let mut audit = Vec::new();
+        let out =
+            s.apply_agent_transition(&mut audit, &Transition::ApplyLowVisionPreset, true, 101);
+        assert!(out.mutated(), "{}", out.label());
+        assert!(s.vision.magnifier.enabled);
+        let out = s.apply_transition(&Transition::SetBoldText(true), Actor::User, true);
+        assert!(out.mutated(), "{}", out.label());
+        assert!(s.vision.bold_text);
+        assert!(s.validate().is_ok(), "{:?}", s.validate());
+        assert!(TESTING_BACKLOG_OWED.contains("chief/hardware"));
     }
 }

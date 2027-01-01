@@ -826,6 +826,263 @@ pub fn run_loop<E: ActuatorExecutor, C: LoopClock, P: InputProbe>(
     summary
 }
 
+/// Most entries a [`WakeSchedulePlan`] carries. A preview
+/// surface shows the next handful of wakes; beyond this
+/// the plan reports truncation instead of growing with a
+/// hostile or pathological input slice.
+pub const MAX_WAKE_PLAN_ENTRIES: usize = 64;
+/// Hard ceiling on probe-failure backoff, however large
+/// the wake cap is: a broken probe must not park the loop
+/// so long that a lock deadline sails past unobserved.
+pub const MAX_PROBE_BACKOFF_SECS: i64 = 300;
+
+/// How one reported wake delay was adjusted to become the
+/// sleep the loop would actually take, mirroring
+/// [`run_loop`]'s clamp exactly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WakeClamp {
+    /// Reported delay inside `1..=cap`: slept as reported.
+    AsReported,
+    /// Reported `0` or negative: raised to the 1s floor so
+    /// a stuck deadline cannot busy-spin the loop.
+    RaisedToFloor,
+    /// Reported beyond the wake cap: lowered to the cap.
+    LoweredToCap,
+    /// Nothing reported pending: the cap itself is slept,
+    /// as `run_loop` does when a report has no delay.
+    CapSubstituted,
+}
+
+/// One projected sleep/wake in a [`WakeSchedulePlan`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WakePlanEntry {
+    /// 1-based position in the projected schedule.
+    pub tick: u64,
+    /// Delay the tick reported; `None` = nothing pending.
+    pub requested_delay_secs: Option<i64>,
+    /// Sleep the loop would take: the request clamped to
+    /// `1..=wake_cap_secs` (cap substituted for `None`).
+    pub sleep_secs: i64,
+    /// Seconds from the plan's start until this wake,
+    /// saturating rather than overflowing on absurd caps.
+    pub wake_offset_secs: i64,
+    pub clamp: WakeClamp,
+}
+
+/// A projection of the loop's next sleeps and wakes from a
+/// sequence of reported wake delays, for a status surface
+/// ("wakes in 1m, then every 5m") and for checking a wake
+/// cap before deploying it.
+///
+/// Honest limits: this plans from delays the caller
+/// supplies; it does not run the loop, read the clock, or
+/// probe anything, and real wakes drift with tick work,
+/// suspend/resume, and clock steps. A plan built from
+/// hypothetical reports is only as honest as those
+/// reports — the first real tick can report a different
+/// delay and invalidate every later entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WakeSchedulePlan {
+    /// Effective wake cap after `run_loop`'s at-least-1
+    /// clamp.
+    pub wake_cap_secs: i64,
+    pub entries: Vec<WakePlanEntry>,
+    /// More delays were supplied than
+    /// [`MAX_WAKE_PLAN_ENTRIES`]; the tail was not planned.
+    pub truncated: bool,
+    /// Total projected sleep across the planned entries,
+    /// saturating.
+    pub total_sleep_secs: i64,
+}
+
+impl WakeSchedulePlan {
+    /// One bounded line, e.g. `wakes in 1m · then in 6m ·
+    /// cap 5m`, or `no wakes planned`. At most the first
+    /// three wakes are named however long the plan is.
+    pub fn summary_line(&self) -> String {
+        let Some(first) = self.entries.first() else {
+            return "no wakes planned".to_string();
+        };
+        let mut line = format!(
+            "wakes {}",
+            crate::idle_watcher::format_idle_delay(first.wake_offset_secs)
+        );
+        for entry in self.entries.iter().skip(1).take(2) {
+            line.push_str(&format!(
+                " · then {}",
+                crate::idle_watcher::format_idle_delay(entry.wake_offset_secs)
+            ));
+        }
+        if self.truncated {
+            line.push_str(" · …");
+        }
+        let cap = crate::idle_watcher::format_idle_delay(self.wake_cap_secs);
+        line.push_str(&format!(
+            " · cap {}",
+            cap.strip_prefix("in ").unwrap_or(&cap)
+        ));
+        line
+    }
+}
+
+/// Project sleeps/wakes for `reported` wake delays under
+/// `options`, applying exactly the clamp [`run_loop`]
+/// applies between ticks (`1..=wake_cap_secs`, cap
+/// substituted when a report has no delay). Pure: no
+/// clock, probe, executor, or status file is touched, and
+/// at most [`MAX_WAKE_PLAN_ENTRIES`] delays are planned
+/// however long the slice is.
+pub fn plan_wake_schedule(options: &LoopOptions, reported: &[Option<i64>]) -> WakeSchedulePlan {
+    let wake_cap_secs = options.wake_cap_secs.max(1);
+    let truncated = reported.len() > MAX_WAKE_PLAN_ENTRIES;
+    let mut entries = Vec::with_capacity(reported.len().min(MAX_WAKE_PLAN_ENTRIES));
+    let mut offset: i64 = 0;
+    for (index, requested) in reported.iter().take(MAX_WAKE_PLAN_ENTRIES).enumerate() {
+        let (sleep_secs, clamp) = match requested {
+            None => (wake_cap_secs, WakeClamp::CapSubstituted),
+            Some(delay) if *delay < 1 => (1, WakeClamp::RaisedToFloor),
+            Some(delay) if *delay > wake_cap_secs => (wake_cap_secs, WakeClamp::LoweredToCap),
+            Some(delay) => (*delay, WakeClamp::AsReported),
+        };
+        offset = offset.saturating_add(sleep_secs);
+        entries.push(WakePlanEntry {
+            tick: index as u64 + 1,
+            requested_delay_secs: *requested,
+            sleep_secs,
+            wake_offset_secs: offset,
+            clamp,
+        });
+    }
+    WakeSchedulePlan {
+        wake_cap_secs,
+        truncated,
+        total_sleep_secs: offset,
+        entries,
+    }
+}
+
+/// Bounded exponential backoff after consecutive probe
+/// failures, for a caller whose clock/power/activity probe
+/// can fail and who would otherwise retry every wake:
+/// 1s, 2s, 4s, … doubling per failure, never above the
+/// wake cap and never above [`MAX_PROBE_BACKOFF_SECS`],
+/// so even a permanently broken probe still wakes often
+/// enough for idle lock deadlines to be observed. Zero
+/// failures means no backoff. This is a planner only:
+/// `run_loop`'s own sleep behaviour is unchanged, and
+/// wiring probe failures through it (with live-session
+/// proof) is the caller's owed work.
+pub fn probe_backoff_delay_secs(consecutive_failures: u32, wake_cap_secs: i64) -> i64 {
+    if consecutive_failures == 0 {
+        return 0;
+    }
+    let ceiling = wake_cap_secs.max(1).min(MAX_PROBE_BACKOFF_SECS);
+    // 2^(failures-1), with the exponent capped well before
+    // overflow; the ceiling clamp does the rest.
+    let exponent = (consecutive_failures - 1).min(30);
+    (1i64 << exponent).min(ceiling)
+}
+
+/// The next `count` backoff delays if failures keep
+/// coming, starting from `consecutive_failures + 1` total
+/// failures, for previewing how a broken probe degrades.
+/// At most [`MAX_WAKE_PLAN_ENTRIES`] delays are returned
+/// however large `count` is.
+pub fn probe_backoff_schedule(
+    consecutive_failures: u32,
+    wake_cap_secs: i64,
+    count: usize,
+) -> Vec<i64> {
+    (0..count.min(MAX_WAKE_PLAN_ENTRIES))
+        .map(|step| {
+            probe_backoff_delay_secs(
+                consecutive_failures.saturating_add(step as u32 + 1),
+                wake_cap_secs,
+            )
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod wake_plan_tests {
+    use super::*;
+
+    fn options(wake_cap_secs: i64) -> LoopOptions {
+        LoopOptions {
+            wake_cap_secs,
+            ..LoopOptions::default()
+        }
+    }
+
+    #[test]
+    fn wake_plan_mirrors_run_loop_clamp() {
+        let plan = plan_wake_schedule(
+            &options(300),
+            &[Some(60), Some(0), Some(-5), Some(9_999), None],
+        );
+        let sleeps: Vec<i64> = plan.entries.iter().map(|e| e.sleep_secs).collect();
+        assert_eq!(sleeps, vec![60, 1, 1, 300, 300]);
+        let clamps: Vec<WakeClamp> = plan.entries.iter().map(|e| e.clamp).collect();
+        assert_eq!(
+            clamps,
+            vec![
+                WakeClamp::AsReported,
+                WakeClamp::RaisedToFloor,
+                WakeClamp::RaisedToFloor,
+                WakeClamp::LoweredToCap,
+                WakeClamp::CapSubstituted,
+            ]
+        );
+        assert_eq!(plan.total_sleep_secs, 662);
+        assert_eq!(plan.entries[4].wake_offset_secs, 662);
+        assert!(!plan.truncated);
+        assert!(plan.summary_line().starts_with("wakes in 1m"));
+        assert!(plan.summary_line().contains("cap 5m"));
+    }
+
+    #[test]
+    fn wake_plan_empty_and_degenerate_caps() {
+        let plan = plan_wake_schedule(&options(60), &[]);
+        assert!(plan.entries.is_empty());
+        assert_eq!(plan.summary_line(), "no wakes planned");
+        // A zero/negative cap clamps to 1, as run_loop does.
+        let plan = plan_wake_schedule(&options(-10), &[Some(30), None]);
+        assert_eq!(plan.wake_cap_secs, 1);
+        assert_eq!(plan.total_sleep_secs, 2);
+    }
+
+    #[test]
+    fn wake_plan_hostile_input_stays_bounded() {
+        let reported = vec![Some(i64::MAX); 10_000];
+        let plan = plan_wake_schedule(&options(i64::MAX), &reported);
+        assert_eq!(plan.entries.len(), MAX_WAKE_PLAN_ENTRIES);
+        assert!(plan.truncated);
+        assert_eq!(plan.total_sleep_secs, i64::MAX, "saturates, no overflow");
+        assert!(plan.summary_line().len() < 120);
+    }
+
+    #[test]
+    fn probe_backoff_doubles_to_a_bounded_ceiling() {
+        assert_eq!(probe_backoff_delay_secs(0, 60), 0);
+        assert_eq!(probe_backoff_delay_secs(1, 60), 1);
+        assert_eq!(probe_backoff_delay_secs(2, 60), 2);
+        assert_eq!(probe_backoff_delay_secs(4, 60), 8);
+        assert_eq!(probe_backoff_delay_secs(20, 60), 60, "wake cap wins");
+        assert_eq!(
+            probe_backoff_delay_secs(20, i64::MAX),
+            MAX_PROBE_BACKOFF_SECS,
+            "hard ceiling wins over a huge cap"
+        );
+        assert_eq!(probe_backoff_delay_secs(u32::MAX, 300), 300);
+        assert_eq!(probe_backoff_delay_secs(3, -1), 1, "degenerate cap");
+        assert_eq!(probe_backoff_schedule(0, 60, 5), vec![1, 2, 4, 8, 16]);
+        assert_eq!(
+            probe_backoff_schedule(0, 60, 10_000).len(),
+            MAX_WAKE_PLAN_ENTRIES
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

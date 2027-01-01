@@ -108,6 +108,15 @@ if [ "$ALLOW_STUB" = "1" ]; then
 fi
 
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
+    # Reproducible builds: remap builder home/source prefixes to
+    # canonical paths so panic locations do not embed the
+    # builder's home (measured byte-identical cross-home,
+    # docs/RELEASE_CHECKLIST.md 2026-12-31). Caller RUSTFLAGS
+    # are preserved, remaps appended.
+    if [ -n "${HOME:-}" ]; then
+        RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=$HOME=/build-home --remap-path-prefix=$repo_root=/build-src"
+        export RUSTFLAGS
+    fi
     (cd "$repo_root" && cargo build --release --target "$target" \
         -p crabbyfiles -p crabby-shell-dll)
 fi

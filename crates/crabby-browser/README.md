@@ -777,8 +777,12 @@ Real today:
 - **Chrome UI system** (`src/ui/`: `theme` tokens, `chrome`
   layout, `sidebar`, `command_bar`, `damage`): one token set
   (space/radius/motion, 18px crab mark, navy sidebar in every
-  theme, customizable accent via `CRABBY_BROWSER_ACCENT=#RRGGBB`
-  with a contrast guard) and region damage -- the static
+  theme, accent picked in Settings from a fixed 8-color palette
+  with a contrast guard, persisted in the profile;
+  `CRABBY_BROWSER_ACCENT=#RRGGBB` only seeds the accent until
+  a swatch is picked (seed not persisted; a saved pick wins); tab-rail density
+  Compact/Comfortable/Spacious likewise picked in Settings and
+  persisted, `--page appearance` seed) and region damage -- the static
   background is a cached layer, hover repaints coalesce to
   60 Hz (drags bypass), two framebuffers swap instead of
   reallocating/copying, and only the exact changed-pixel region
@@ -1106,7 +1110,7 @@ transport layer.
   history-search queries, audit ring capped at 1,000 with a
   dropped count, tab/input caps, bookmarks store the resolved
   URL never raw input.
-- **i18n**: 189 chrome keys en/es/fr/de/ar, wiring
+- **i18n**: 205 chrome keys en/es/fr/de/ar, wiring
   print dialog, start page, history/bookmarks/downloads empty
   states and search hints, settings descriptions, common
   status strings, the reading-list page/menu, site
@@ -1256,3 +1260,39 @@ transport layer.
   Applying an import, writing an export and granting a
   permission stay user/GUI acts. Suite catalog wiring in
   `crabby-agent` is the integration step.
+
+## Local meta-search (2026-12-31)
+
+- `src/local_search.rs` previously had no GUI or agent
+  caller. It is now wired end to end: `crabby://search`
+  (menu: Local search) asks each enabled built-in engine
+  (Mojeek, Brave, DuckDuckGo; Marginalia opt-in) directly
+  from the user's machine on an explicit Search action,
+  then dedupes/filters/re-ranks locally. No Crabby server
+  sees the query; the engine fetch sends and stores no
+  cookies and neither reads nor writes the HTTP cache, so
+  no logged-in engine identity rides along and the query
+  URL is never persisted in the profile. Engines still
+  see the query and the user's address. Every fetch hop
+  must stay on a public host, so an engine redirect to a
+  private/loopback address (or a name resolving to one)
+  is refused. Result URLs are capped, cleaned of
+  control/bidi characters and must name a host before a
+  row is shown. Per-engine
+  failures are named, not hidden. Results page 8 at a
+  time (all reachable); the rules summary is windowed
+  with an honest remainder count.
+- Engine enable flags and blocked/boosted host rules
+  persist in the profile (`localsearch` line). Templates
+  stay built-in constants; host rules are validated bare
+  hosts (subdomains match automatically).
+- Agent verbs: `browser.list_local_search_engines` and
+  `browser.plan_local_search` (sensitive, audited reads
+  with counts only in the audit detail; planning
+  returns URLs and fetches nothing, query text never
+  enters the audit trail), `browser.set_local_search_engine`
+  and `browser.set_local_search_rule` (confirmed control).
+- Owed proof: live-engine result extraction against the
+  real Mojeek/Brave/DuckDuckGo/Marginalia pages and a
+  real-host GUI run (see docs/TESTING_BACKLOG.md). Tests
+  use local fixtures only.

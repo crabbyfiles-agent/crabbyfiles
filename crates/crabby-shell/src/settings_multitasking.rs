@@ -6,9 +6,11 @@
 //! page renders and a compositor/shell backend consumes. Persistence
 //! is a plain `key=value` text form ([`MultitaskingSettings::to_text`]
 //! / [`MultitaskingSettings::parse`]) the caller stores wherever it
-//! keeps shell config; unknown keys are ignored and invalid values
-//! fall back or clamp, so a hand-edited file can never produce an
-//! unsafe or unusable configuration.
+//! keeps shell config; unknown keys are ignored, folded key
+//! variants restrict and never grant, wrong-typed values fail
+//! closed, duplicates combine most-restrictive, and aggregate
+//! budgets fail closed, so a hand-edited file can never produce
+//! an unsafe or unusable configuration.
 //!
 //! Safety invariants enforced by [`MultitaskingSettings::sanitized`]
 //! and reported by [`MultitaskingSettings::validate`]:
@@ -17,6 +19,1030 @@
 //! - the agent default permission is capped at `Ask`;
 //! - audit logging is forced on while any agent action is `Allow`;
 //! - window titles are excluded from audit entries unless opted in.
+
+use std::fmt;
+
+/// Owed verification, named in every bundle report: real-hardware
+/// multitasking smoke on Windows/macOS/Linux (snap layouts,
+/// Alt-Tab, workspaces, tiling, shake, per-desktop backgrounds,
+/// agent permissions/audit). Owner: chief/hardware. Not claimed
+/// done.
+pub const TESTING_BACKLOG_OWED: &str =
+    "real-hardware multitasking smoke on Windows/macOS/Linux; owner chief/hardware";
+pub const MAX_VALIDATION_ISSUES: usize = 64;
+const MAX_CONFIG_LINES: usize = 65_536;
+const MAX_CONFIG_LINE_BYTES: usize = 8192;
+const MAX_CONFIG_EXCESS_SCAN_BYTES: usize = 256 * 1024;
+const MAX_CONFIG_TOTAL_BYTES: usize = 768 * 1024;
+const MAX_CONFIG_ENTRIES: usize = 8192;
+const MAX_LIST_SCAN: usize = 256;
+const MAX_AUDIT_EXPORT_ENTRIES: usize = 4096;
+
+/// Unicode general category Cf (format) characters, by range.
+pub fn is_format_char(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}'
+        | '\u{0600}'..='\u{0605}'
+        | '\u{061c}'
+        | '\u{06dd}'
+        | '\u{070f}'
+        | '\u{0890}'..='\u{0891}'
+        | '\u{08e2}'
+        | '\u{180e}'
+        | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{206f}'
+        | '\u{feff}'
+        | '\u{fff9}'..='\u{fffb}'
+        | '\u{110bd}'
+        | '\u{110cd}'
+        | '\u{13430}'..='\u{1343f}'
+        | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d182}'
+        | '\u{e0001}'
+        | '\u{e0020}'..='\u{e007f}'
+    )
+}
+
+/// Whole invisible/default-ignorable class: Cf, variation
+/// selectors, tags (whole U+E0000..=U+E0FFF block), alphanumeric
+/// fillers (U+115F/U+1160/U+3164/U+FFA0), Braille blank U+2800,
+/// Khmer inherent, grapheme joiner, unassigned Specials, and
+/// Zl/Zp separators.
+pub fn is_invisible_char(c: char) -> bool {
+    is_format_char(c)
+        || matches!(c,
+            '\u{034f}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180d}'
+            | '\u{2028}'..='\u{2029}'
+            | '\u{2065}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fff8}'
+            | '\u{e0000}'..='\u{e0fff}'
+        )
+}
+
+fn has_forbidden_text_char(text: &str) -> bool {
+    text.chars().any(|c| c.is_control() || is_invisible_char(c))
+}
+
+/// Identity judgement: at least one visible alphanumeric, judged
+/// on a bounded prefix only (callers cap length first where the
+/// identity has a tighter bound). Invisible-only or
+/// punctuation-only identities are refused, never sanitized into
+/// a different identity.
+fn has_visible_alphanumeric(text: &str) -> bool {
+    text.chars()
+        .take(512)
+        .any(|c| c.is_alphanumeric() && !is_invisible_char(c))
+}
+
+fn sanitize(s: &str, max_chars: usize) -> String {
+    s.chars()
+        .take(max_chars.saturating_mul(4).saturating_add(64))
+        .filter(|c| !c.is_control() && !is_invisible_char(*c))
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn tail_hash(text: &str) -> u64 {
+    // Hash only bounded head/tail material plus length is in the
+    // rendered suffix, so distinct floods stay distinct.
+    let bytes = text.as_bytes();
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in bytes
+        .iter()
+        .take(256)
+        .chain(bytes[bytes.len().saturating_sub(256)..].iter())
+    {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// Render at most `max_chars` clean chars; overflow keeps head,
+/// true byte length, and a tail hash. Benign in-cap text with no
+/// control/invisible material is exact.
+fn bounded_render(text: &str, max_chars: usize) -> String {
+    if text.len() <= max_chars.saturating_mul(4).saturating_add(128)
+        && text.chars().take(max_chars + 1).count() <= max_chars
+        && !has_forbidden_text_char(text)
+    {
+        return text.to_string();
+    }
+    let head = sanitize(text, max_chars);
+    format!("{head}...({} bytes, {:016x})", text.len(), tail_hash(text))
+}
+
+/// Bound a hostile string before echoing it in a message/Debug.
+pub fn bounded_echo(text: &str) -> String {
+    bounded_render(text, 32)
+}
+
+fn bounded_debug_items<T>(items: &[T], render: impl Fn(&T) -> String) -> Vec<String> {
+    let mut out: Vec<String> = items.iter().take(8).map(|i| render(i)).collect();
+    if items.len() > 8 {
+        out.push(format!("...({} total)", items.len()));
+    }
+    out
+}
+
+/// Redact credential material in audit/executor detail as one
+/// judgement class: credential-key assignments (glued, spaced,
+/// split across words, or whitespace-joined), bearer/basic
+/// markers, and URL userinfo (scheme or scheme-relative).
+/// Judged on the already-bounded sanitized prefix, after
+/// bounded percent/entity decoding of joiners (see
+/// `bounded_detail`), so encoded shapes judge like their
+/// literal twins. A key is credential material by segment
+/// identity, not by merely starting with a needle, so benign
+/// secretary/tokenizer/pinpoint/author/authentic/passage
+/// assignments and password-policy prose stay exact. The
+/// credential-key class is one judgement: segment-exact short
+/// keys (pass, pin, pwd, auth, otp, mfa, 2fa, key) plus
+/// compound endings (passcode, passkey, secretkey, accesskey,
+/// authcode, recoverycode, cookie, session, userpwd, oauth,
+/// verification/reset/backup code, seed phrase, ssh/gpg/
+/// encryption/signing/master key, keystore/keypair, and any
+/// glued compound ending in a long needle or in key/code/
+/// phrase over a credential stem). Plural and digit-suffixed
+/// spellings (passwords, tokens, pwd2) judge like their base.
+/// Ordinary key/code/phrase bearers (monkey, hockey, barcode,
+/// zipcode, catchphrase, keyboard) stand. In a multi-
+/// segment label a weak/context segment (cookie, session,
+/// pass, otp, auth, pin, pwd) judges only as the last
+/// segment or before a material segment (cookie-value,
+/// session-id), so benign cookie-recipe/session-count/
+/// otp-policy/pass-through labels stay exact; a strong
+/// segment judges unless a topic segment follows
+/// (password-policy). Authorization is a needle in its own
+/// right, with a following bearer/basic marker left for the
+/// marker judgement so the scheme word stays visible. An
+/// assignment value runs to the end of the detail or a real
+/// delimiter (comma, semicolon, bracket, next assignment
+/// field, or marker), whatever its word shapes: a digit or
+/// punctuation mark inside a later passphrase word does not
+/// end the secret, and a plain tail after an assignment
+/// (token = abc def ghi) is eaten whole, pinned as the
+/// accepted fail-closed boundary.
+fn redact_detail(text: &str) -> String {
+    const NEEDLES: [&str; 30] = [
+        "password",
+        "passwd",
+        "passphrase",
+        "passcode",
+        "passkey",
+        "pincode",
+        "otpcode",
+        "authcode",
+        "recoverycode",
+        "secretkey",
+        "accesskey",
+        "privatekey",
+        "apikey",
+        "authkey",
+        "credential",
+        "credentials",
+        "authorization",
+        "cookie",
+        "session",
+        "token",
+        "secret",
+        "pass",
+        "pin",
+        "pwd",
+        "auth",
+        // otp is judged segment-exact / compound-ending
+        // below like the other short keys.
+        "otp",
+        "mnemonic",
+        "mfa",
+        "2fa",
+        "key",
+    ];
+    const WEAK: [&str; 8] = [
+        "pass", "cookie", "session", "otp", "pin", "pwd", "auth", "key",
+    ];
+    const TOPIC: [&str; 16] = [
+        "policy", "policies", "rules", "count", "menu", "status", "settings", "recipe", "recipes",
+        "guide", "help", "info", "page", "expiry", "timeout", "limit",
+    ];
+    const MATERIAL: [&str; 20] = [
+        "hash", "value", "key", "code", "token", "secret", "id", "data", "field", "header",
+        "digest", "salt", "cookie", "session", "entry", "material", "store", "pair", "ring",
+        "file",
+    ];
+    fn folded(token: &str) -> String {
+        token
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    }
+    // Plural/digit-suffixed spelling judges like its base
+    // (passwords, cookies, tokens, pwd2, otp2); the base is
+    // only a judgement form, never an output rewrite.
+    fn base_form(k: &str) -> &str {
+        let no_digits = k.trim_end_matches(|c: char| c.is_ascii_digit());
+        let base = if no_digits.len() < k.len() {
+            no_digits
+        } else {
+            k
+        };
+        if base.ends_with('s') && !base.ends_with("ss") {
+            &base[..base.len() - 1]
+        } else {
+            base
+        }
+    }
+    fn credential_folded(k: &str) -> bool {
+        fn core(k: &str) -> bool {
+            NEEDLES.iter().any(|needle| {
+                k == *needle
+                    // Glued compound ending in a long needle
+                    // (userpassword, authtoken, mycookie,
+                    // usersession); short pin/pass only by
+                    // exact segment so hairpin/spin/compass
+                    // stand.
+                    || (needle.len() >= 5 && k.len() > needle.len() && k.ends_with(needle))
+            })
+                // Short compound endings with no common
+                // benign bearer: userpwd, myotp, oauth,
+                // usermfa, my2fa.
+                || ["pwd", "otp", "auth", "mfa", "2fa"]
+                    .iter()
+                    .any(|ending| k.len() > ending.len() && k.ends_with(ending))
+                // Glued needle plus material suffix
+                // (sessionid, tokenhash, authheader,
+                // cookievalue, keystore, keypair); a topic
+                // or ordinary suffix stands (sessioncount,
+                // cookierecipe, secretary, tokenizer,
+                // keyboard, keynote).
+                || NEEDLES.iter().any(|needle| {
+                    k.strip_prefix(needle).is_some_and(|rest| {
+                        MATERIAL.contains(&rest) || NEEDLES.contains(&rest)
+                    })
+                })
+                // Compound key/code/phrase endings over a
+                // credential stem judge as one class
+                // (sshkey, encryptionkey, masterkey,
+                // verificationcode, resetcode, backupcode,
+                // seedphrase), not by enumerating stems.
+                // Ordinary bearers of those endings stand:
+                // monkey/hockey/donkey/turkey/whiskey/
+                // turnkey, barcode/zipcode/postcode/
+                // areacode/countrycode/sourcecode,
+                // catchphrase.
+                || k.strip_suffix("key").is_some_and(|stem| {
+                    stem.len() >= 2
+                        && !matches!(
+                            stem,
+                            "mon" | "hoc" | "don" | "tur" | "whis" | "turn" | "low"
+                        )
+                })
+                || k.strip_suffix("code").is_some_and(|stem| {
+                    stem.len() >= 3
+                        && !matches!(
+                            stem,
+                            "bar"
+                                | "zip"
+                                | "post"
+                                | "area"
+                                | "country"
+                                | "source"
+                                | "dress"
+                                | "html"
+                                | "uni"
+                                | "morse"
+                        )
+                })
+                || k.strip_suffix("phrase")
+                    .is_some_and(|stem| {
+                        stem.len() >= 3 && !matches!(stem, "catch" | "para")
+                    })
+        }
+        core(k) || {
+            let base = base_form(k);
+            base != k && core(base)
+        }
+    }
+    fn weak_segment(seg: &str) -> bool {
+        WEAK.contains(&seg) || WEAK.contains(&base_form(seg))
+    }
+    fn credential_key(token: &str) -> bool {
+        // Segment identity: split on non-alphanumerics and
+        // camel humps; any exact segment, or the joined
+        // segments, may be the needle (api_key, apiKey,
+        // pass-word). A single ordinary segment that merely
+        // starts with a needle (secretary, tokenizer,
+        // pinpoint, passwordpolicy) is benign.
+        let mut segments: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        let mut prev_lower = false;
+        for c in token.chars() {
+            if c.is_ascii_alphanumeric() {
+                if c.is_ascii_uppercase() && prev_lower && !cur.is_empty() {
+                    segments.push(std::mem::take(&mut cur));
+                }
+                prev_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
+                cur.push(c.to_ascii_lowercase());
+            } else {
+                if !cur.is_empty() {
+                    segments.push(std::mem::take(&mut cur));
+                }
+                prev_lower = false;
+            }
+        }
+        if !cur.is_empty() {
+            segments.push(cur);
+        }
+        if credential_folded(&segments.concat()) {
+            return true;
+        }
+        if segments.len() <= 1 {
+            return segments.first().is_some_and(|seg| credential_folded(seg));
+        }
+        // Multi-segment label: a needle as the last segment
+        // judges (user-password, session-cookie); a strong
+        // needle judges unless a topic segment follows
+        // (password-hash, not password-policy); a weak/
+        // context needle judges only before a material
+        // segment (cookie-value, session-id, not
+        // cookie-recipe, session-count, pass-through).
+        segments.iter().enumerate().any(|(i, seg)| {
+            if !credential_folded(seg) {
+                return false;
+            }
+            match segments.get(i + 1) {
+                None => true,
+                Some(next) if TOPIC.contains(&next.as_str()) => false,
+                Some(next) if weak_segment(seg) => {
+                    MATERIAL.contains(&next.as_str()) || credential_folded(next)
+                }
+                Some(_) => true,
+            }
+        })
+    }
+    fn word_end(text: &str) -> usize {
+        text.find(|c: char| {
+            c.is_whitespace() || matches!(c, '=' | ':' | ',' | ';' | ')' | ']' | '}' | '+')
+        })
+        .unwrap_or(text.len())
+    }
+    fn quoted_end(value: &str) -> Option<usize> {
+        let quote = value.chars().next()?;
+        if !matches!(quote, '"' | '\'') {
+            return None;
+        }
+        // Redact through the unescaped closing quote; an
+        // escaped quote does not end the value.
+        let mut escaped = false;
+        for (i, c) in value.char_indices().skip(1) {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == quote {
+                return Some(i + c.len_utf8());
+            }
+        }
+        Some(value.len())
+    }
+    fn value_end(value: &str) -> usize {
+        quoted_end(value).unwrap_or_else(|| {
+            value
+                .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ')' | ']' | '}'))
+                .unwrap_or(value.len())
+        })
+    }
+    // Assignment-value extent: the value runs to the end of
+    // the detail or a real delimiter, whatever its word
+    // shapes. A digit or punctuation mark inside a later
+    // passphrase word does not end the secret (password =
+    // correct horse2 battery, password = correct horse
+    // battery!), and a plain tail is eaten whole (token =
+    // abc def ghi, pinned accepted boundary). Extension
+    // stops only at a comma/semicolon/bracket delimiter, a
+    // following assignment field (word glued to '=' or
+    // ':'), a following credential key, or a bearer/basic
+    // marker, so multi-field detail (password=hunter2
+    // token: abc) keeps its later fields judged on their
+    // own.
+    fn passphrase_end(value: &str, first_end: usize) -> usize {
+        let mut end = first_end;
+        loop {
+            let tail = &value[end..];
+            let gap_len = tail.len() - tail.trim_start_matches([' ', '\t']).len();
+            if gap_len == 0 || end + gap_len >= value.len() {
+                return end;
+            }
+            let next = &value[end + gap_len..];
+            let next_end = value_end(next);
+            let next_word = &next[..next_end];
+            if next_word.is_empty()
+                || matches!(folded(next_word).as_str(), "bearer" | "basic")
+                || credential_key(next_word)
+                || next[next_end..].starts_with(|c: char| matches!(c, '=' | ':'))
+            {
+                return end;
+            }
+            end += gap_len + next_end;
+        }
+    }
+    // Userinfo authority at the start of `rest` after a
+    // scheme or scheme-relative marker: returns the byte
+    // range of the userinfo to replace.
+    fn userinfo_range(rest: &str) -> Option<(usize, usize)> {
+        let authority_start = if let Some(pos) = rest.find("://") {
+            if pos > word_end(rest) {
+                return None;
+            }
+            pos + 3
+        } else if rest.starts_with("//") {
+            2
+        } else {
+            return None;
+        };
+        let after = &rest[authority_start..];
+        // Authority ends at the first path/query/fragment
+        // marker or prose delimiter; userinfo runs to the
+        // last '@' inside it, so a password containing '@'
+        // (user:p@ss@host) cannot leak its tail.
+        let authority_end = after
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '/' | '?' | '#' | ',' | ';' | ')' | ']' | '}')
+            })
+            .unwrap_or(after.len());
+        let at = after[..authority_end].rfind('@')?;
+        if at == 0 {
+            return None;
+        }
+        Some((authority_start, authority_start + at))
+    }
+
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        if let Some((start, end)) = userinfo_range(rest) {
+            out.push_str(&rest[..start]);
+            out.push_str("[redacted]");
+            rest = &rest[end..];
+            continue;
+        }
+        // Candidate key: one word, or up to three words whose
+        // joined folding is a credential key (pass word,
+        // api key, private key, auth key split across
+        // tokens). A bearer/basic marker never joins (Basic
+        // password is marker plus value, not a split key),
+        // and a following word that is itself a credential
+        // key is judged on its own, never swallowed into
+        // the joined key.
+        let first_end = word_end(rest);
+        let first = &rest[..first_end];
+        let mut key_end = first_end;
+        let mut is_key = credential_key(first);
+        let marker = matches!(folded(first).as_str(), "bearer" | "basic");
+        if !marker {
+            let mut joined = folded(first);
+            let mut cursor = first_end;
+            for _ in 0..2 {
+                let gap = &rest[cursor..];
+                let gap_len = gap.len() - gap.trim_start().len();
+                if gap_len == 0 || cursor + gap_len >= rest.len() {
+                    break;
+                }
+                let next = &rest[cursor + gap_len..];
+                let next_end = word_end(next);
+                // A material word that completes a compound
+                // key joins it (auth key, api key, master
+                // key) even though bare key now judges on
+                // its own; any other credential word is
+                // judged on its own, never swallowed.
+                let candidate = format!("{joined}{}", folded(&next[..next_end]));
+                if next_end == 0
+                    || (credential_key(&next[..next_end])
+                        && !(MATERIAL.contains(&folded(&next[..next_end]).as_str())
+                            && credential_folded(&candidate)))
+                {
+                    break;
+                }
+                joined.push_str(&folded(&next[..next_end]));
+                cursor += gap_len + next_end;
+                // Split-word joining is stem-judged, so two
+                // benign words that merely glue into a
+                // key/code/phrase ending (banana hockey)
+                // never become a key: the joined form must
+                // be an exact needle, start from a needle,
+                // or be a credential stem plus key/code/
+                // phrase (verification code, seed phrase,
+                // master key, factor code).
+                let stem_join = matches!(
+                    folded(&next[..next_end]).as_str(),
+                    "key" | "code" | "phrase"
+                ) && matches!(
+                    folded(first).as_str(),
+                    "api"
+                        | "private"
+                        | "public"
+                        | "verification"
+                        | "seed"
+                        | "reset"
+                        | "backup"
+                        | "master"
+                        | "ssh"
+                        | "gpg"
+                        | "encryption"
+                        | "signing"
+                        | "recovery"
+                        | "security"
+                        | "login"
+                        | "confirmation"
+                        | "factor"
+                        | "host"
+                        | "device"
+                        | "license"
+                        | "product"
+                        | "activation"
+                );
+                if credential_folded(&joined)
+                    && (!is_key || NEEDLES.contains(&joined.as_str()))
+                    && (NEEDLES.contains(&joined.as_str())
+                        || credential_folded(&folded(first))
+                        || stem_join)
+                {
+                    key_end = cursor;
+                    is_key = true;
+                    break;
+                }
+                if joined.len() > 32 {
+                    break;
+                }
+            }
+        }
+        if (is_key || marker) && key_end < rest.len() {
+            let after_key = &rest[key_end..];
+            // Separator shapes: glued =/:, spaced =/:,
+            // form-encoded '+', or whitespace alone before
+            // the value.
+            let sep_len = after_key.len()
+                - after_key
+                    .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '=' | ':' | '+'))
+                    .len();
+            let has_assignment_sep = after_key[..sep_len].chars().any(|c| matches!(c, '=' | ':'));
+            let value = &after_key[sep_len..];
+            if sep_len > 0 && !value.is_empty() {
+                // Whitespace-joined prose guard: a credential
+                // word followed by a topic/status phrase is
+                // prose, not a value (password policy
+                // updated, password changed today, token
+                // count = 3, cookie recipe updated, session
+                // count = 3, otp policy updated, basic
+                // settings, basic credentials are stored).
+                // A topic word alone after the key/marker is
+                // the same prose shape. Assignment separators
+                // and quoted values always redact; a basic
+                // marker redacts its value however short or
+                // plain (Basic abc123, Basic password) unless
+                // the same prose guard judges it a topic
+                // phrase, and a bearer marker always redacts.
+                // An authorization key whose value opens with
+                // a bearer/basic marker leaves the marker for
+                // its own judgement (Authorization: Basic
+                // [redacted]).
+                let v_end = value_end(value);
+                let v_word = &value[..v_end];
+                let after_value = value[v_end..].trim_start();
+                let scheme_marker = is_key
+                    && matches!(folded(v_word).as_str(), "bearer" | "basic")
+                    && quoted_end(value).is_none();
+                let after_word_end = word_end(after_value);
+                let first_folded = folded(first);
+                // Weak context / plural key plus an alphabetic
+                // phrase is prose (cookie banner shown, pin
+                // drop location, key feature list, tokens
+                // expire soon, passwords are hashed); its
+                // whitespace credential value must be
+                // credential-shaped, assignment always
+                // redacts. Pinned boundary, not hidden.
+                let weak_context = is_key
+                    && key_end == first_end
+                    && (matches!(
+                        base_form(&first_folded),
+                        "cookie" | "session" | "otp" | "auth" | "pin" | "key"
+                    ) || (first_folded.ends_with('s')
+                        && credential_folded(base_form(&first_folded))));
+                let prose = scheme_marker
+                    || (!has_assignment_sep
+                        && folded(first) != "bearer"
+                        && quoted_end(value).is_none()
+                        && v_word.chars().all(|c| c.is_ascii_alphabetic())
+                        && !after_value.starts_with(|c: char| matches!(c, ',' | ';'))
+                        && (TOPIC.contains(&folded(v_word).as_str())
+                            || (!after_value.is_empty()
+                                && (folded(v_word).ends_with("ed")
+                                    || after_value
+                                        .starts_with(|c: char| matches!(c, '=' | ':'))
+                                    // Credential noun plus copula
+                                    // is prose about credentials,
+                                    // not a value (basic
+                                    // credentials are stored).
+                                    || (credential_key(v_word)
+                                        && matches!(
+                                            folded(&after_value[..after_word_end])
+                                                .as_str(),
+                                            "are" | "is" | "was" | "were" | "have"
+                                                | "has" | "been"
+                                        ))
+                                    // Copula plus participle is
+                                    // prose (token is stored);
+                                    // copula plus a plain word
+                                    // still redacts.
+                                    || (matches!(
+                                        folded(v_word).as_str(),
+                                        "are" | "is" | "was" | "were" | "have" | "has"
+                                            | "been"
+                                    ) && folded(&after_value[..after_word_end])
+                                        .ends_with("ed"))
+                                    || (weak_context
+                                        && !MATERIAL.contains(&folded(v_word).as_str())
+                                        && !credential_key(v_word))))));
+                if prose && credential_key(v_word) {
+                    // Prose about credentials (basic
+                    // credentials are stored): copy the
+                    // credential noun through so it is not
+                    // re-judged as a key over the copula.
+                    out.push_str(&rest[..key_end + sep_len + v_end]);
+                    rest = &value[v_end..];
+                    continue;
+                }
+                if !prose {
+                    // Credential-key values may be multi-word
+                    // passphrases; marker values are one word.
+                    let extent = if is_key && quoted_end(value).is_none() {
+                        passphrase_end(value, v_end)
+                    } else {
+                        v_end
+                    };
+                    out.push_str(&rest[..key_end + sep_len]);
+                    out.push_str("[redacted]");
+                    rest = &value[extent..];
+                    continue;
+                }
+            }
+        }
+        // Copy one word plus its separator.
+        let advance = if first_end == 0 {
+            rest.chars().next().map(char::len_utf8).unwrap_or(0)
+        } else {
+            first_end
+                + rest[first_end..]
+                    .chars()
+                    .next()
+                    .map(char::len_utf8)
+                    .unwrap_or(0)
+        };
+        out.push_str(&rest[..advance]);
+        rest = &rest[advance..];
+    }
+    out
+}
+
+/// Decode percent/entity joiners before credential
+/// judgement, bounded: at most three passes over the
+/// already-bounded prefix, each pass no longer than its
+/// input, so double-encoded shapes (password%253Dhunter2)
+/// judge like their literal twins and floods stay linear.
+/// Percent escapes, numeric entities (decimal/hex, with or
+/// without the closing semicolon), common named separator
+/// entities, and backslash u/x escapes decode when they
+/// spell printable ASCII. A malformed escape in credential
+/// position fails closed: it becomes an assignment
+/// separator, so password%zzhunter2 and password&#zz;hunter2
+/// redact instead of copying through; malformed escapes
+/// elsewhere (100% sure) stay exact. Fullwidth compatibility
+/// separators fold to their ASCII twins before judgement, so
+/// password with a fullwidth equals/colon redacts like the
+/// ASCII spelling; fullwidth letters stay as written.
+fn decode_encoded_joiners(text: &str) -> String {
+    fn printable(code: u32) -> Option<char> {
+        char::from_u32(code).filter(|c| matches!(c, ' '..='~' | '\t'))
+    }
+    fn hex_val(bytes: &[u8]) -> Option<u32> {
+        let mut value: u32 = 0;
+        for b in bytes {
+            value = value * 16 + char::from(*b).to_digit(16)?;
+        }
+        Some(value)
+    }
+    fn named_entity(name: &str) -> Option<char> {
+        match name.to_ascii_lowercase().as_str() {
+            "equals" => Some('='),
+            "colon" => Some(':'),
+            "tab" | "nbsp" => Some(' '),
+            "newline" => Some(' '),
+            "sol" => Some('/'),
+            "commat" => Some('@'),
+            "semi" => Some(';'),
+            "comma" => Some(','),
+            "hyphen" | "dash" => Some('-'),
+            "lowbar" => Some('_'),
+            "period" => Some('.'),
+            "plus" => Some('+'),
+            "percnt" => Some('%'),
+            "amp" => Some('&'),
+            "num" => Some('#'),
+            _ => None,
+        }
+    }
+    // One decoding pass; also reports whether anything
+    // changed so iteration stops at a fixed point.
+    fn pass(text: &str) -> (String, bool) {
+        let bytes = text.as_bytes();
+        let mut out = String::with_capacity(text.len());
+        let mut changed = false;
+        let mut i = 0;
+        while i < bytes.len() {
+            let rest = &text[i..];
+            // Fullwidth compatibility separator folds to its
+            // ASCII twin (equals, colon, plus, comma,
+            // semicolon, brackets, hyphen, underscore, dot,
+            // percent, ampersand, ideographic space).
+            if let Some(c) = rest.chars().next() {
+                let folded = match c {
+                    '\u{ff1d}' => Some('='),
+                    '\u{ff1a}' => Some(':'),
+                    '\u{ff0b}' => Some('+'),
+                    '\u{ff0c}' => Some(','),
+                    '\u{ff1b}' => Some(';'),
+                    '\u{ff08}' => Some('('),
+                    '\u{ff09}' => Some(')'),
+                    '\u{ff3b}' => Some('['),
+                    '\u{ff3d}' => Some(']'),
+                    '\u{ff5b}' => Some('{'),
+                    '\u{ff5d}' => Some('}'),
+                    '\u{ff0d}' => Some('-'),
+                    '\u{ff3f}' => Some('_'),
+                    '\u{ff0e}' => Some('.'),
+                    '\u{ff05}' => Some('%'),
+                    '\u{ff06}' => Some('&'),
+                    '\u{3000}' => Some(' '),
+                    _ => None,
+                };
+                if let Some(folded) = folded {
+                    out.push(folded);
+                    i += c.len_utf8();
+                    changed = true;
+                    continue;
+                }
+            }
+            // Percent escape.
+            if rest.starts_with('%') {
+                if i + 3 <= bytes.len() {
+                    if let Some(c) = hex_val(&bytes[i + 1..i + 3]).and_then(printable) {
+                        out.push(c);
+                        i += 3;
+                        changed = true;
+                        continue;
+                    }
+                }
+                out.push('%');
+                i += 1;
+                continue;
+            }
+            // Numeric / named entity.
+            if rest.starts_with("&#") {
+                let body = &rest[2..];
+                let (digits, radix) = if let Some(hex) = body.strip_prefix(['x', 'X']) {
+                    (
+                        hex.chars()
+                            .take_while(|c| c.is_ascii_hexdigit())
+                            .collect::<String>(),
+                        16,
+                    )
+                } else {
+                    (
+                        body.chars()
+                            .take_while(|c| c.is_ascii_digit())
+                            .collect::<String>(),
+                        10,
+                    )
+                };
+                if !digits.is_empty() && digits.len() <= 6 {
+                    if let Some(c) = u32::from_str_radix(&digits, radix).ok().and_then(printable) {
+                        let mut consumed = 2 + digits.len() + usize::from(radix == 16);
+                        if rest[consumed..].starts_with(';') {
+                            consumed += 1;
+                        }
+                        out.push(c);
+                        i += consumed;
+                        changed = true;
+                        continue;
+                    }
+                }
+                out.push('&');
+                i += 1;
+                continue;
+            }
+            if rest.starts_with('&') {
+                let name: String = rest[1..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphabetic())
+                    .collect();
+                if !name.is_empty() && rest[1 + name.len()..].starts_with(';') {
+                    if let Some(c) = named_entity(&name) {
+                        out.push(c);
+                        i += 1 + name.len() + 1;
+                        changed = true;
+                        continue;
+                    }
+                }
+                out.push('&');
+                i += 1;
+                continue;
+            }
+            // Backslash u/x escape.
+            if rest.starts_with("\\u") || rest.starts_with("\\x") {
+                let width = if rest.starts_with("\\u") { 4 } else { 2 };
+                if i + 2 + width <= bytes.len() {
+                    if let Some(c) = hex_val(&bytes[i + 2..i + 2 + width]).and_then(printable) {
+                        out.push(c);
+                        i += 2 + width;
+                        changed = true;
+                        continue;
+                    }
+                }
+                out.push('\\');
+                i += 1;
+                continue;
+            }
+            let c = rest.chars().next().unwrap_or('\0');
+            out.push(c);
+            i += c.len_utf8();
+        }
+        (out, changed)
+    }
+    let mut current = text.to_string();
+    for _ in 0..3 {
+        let (next, changed) = pass(&current);
+        current = next;
+        if !changed {
+            break;
+        }
+    }
+    // Malformed escapes left in credential position fail
+    // closed as assignment separators. Judged on the word
+    // immediately before the escape marker.
+    let mut out = String::with_capacity(current.len());
+    let mut rest = current.as_str();
+    while !rest.is_empty() {
+        let marker = rest.find(['%', '&']);
+        let Some(pos) = marker else {
+            out.push_str(rest);
+            break;
+        };
+        let before = &rest[..pos];
+        // Advance past the separator char itself, however
+        // wide it is: a multibyte char immediately before a
+        // malformed escape must not land inside that char.
+        let word_start = before
+            .char_indices()
+            .rev()
+            .find(|(_, c)| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+            .map(|(p, c)| p + c.len_utf8())
+            .unwrap_or(0);
+        let word = &before[word_start..];
+        // Probe the word as a key through the same
+        // judgement the detail sink applies.
+        let credential_position = !word.is_empty()
+            && redact_detail(&format!("{word} hunter2")) != format!("{word} hunter2");
+        out.push_str(before);
+        if credential_position {
+            out.push('=');
+            // Skip the marker, any entity scaffolding, the
+            // malformed escape body, and a trailing
+            // semicolon, so no delimiter inside the escape
+            // can strand the value after it
+            // (password%3;hunter2, password&#zz;hunter2).
+            let tail = &rest[pos..];
+            let scaffold = if tail.starts_with("&#x") || tail.starts_with("&#X") {
+                3
+            } else if tail.starts_with("&#") {
+                2
+            } else {
+                1
+            };
+            let body_len = tail[scaffold..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric())
+                .map(char::len_utf8)
+                .sum::<usize>();
+            let mut skip = scaffold + body_len;
+            if tail[skip..].starts_with(';') {
+                skip += 1;
+            }
+            rest = &tail[skip..];
+        } else {
+            let c = rest[pos..].chars().next().unwrap_or('%');
+            out.push(c);
+            rest = &rest[pos + c.len_utf8()..];
+        }
+    }
+    out
+}
+
+fn bounded_detail(text: &str, max_chars: usize) -> String {
+    // Control/invisible material becomes a separator before
+    // sanitizing, so tab-joined or filler-joined credential
+    // shapes judge like their spaced twins instead of being
+    // glued into one token. Only a bounded prefix is read.
+    let separated: String = text
+        .chars()
+        .take(max_chars.saturating_mul(4).saturating_add(64))
+        .map(|c| {
+            if c.is_control() || is_invisible_char(c) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let clean = sanitize(&separated, max_chars * 2);
+    let decoded = decode_encoded_joiners(&clean);
+    let redacted = redact_detail(&decoded);
+    redacted.chars().take(max_chars).collect()
+}
+
+/// Credential/path-safe bounded detail: redact first, then keep
+/// head + true length + tail hash on overflow. Benign in-cap
+/// detail is exact.
+fn bounded_detail_render(text: &str, max_chars: usize, redact_path_tokens: bool) -> String {
+    // Benign in-cap text with no credential/path material is
+    // exact, punctuation and spacing included.
+    let in_cap = text.len() <= max_chars.saturating_mul(4).saturating_add(128)
+        && text.chars().take(max_chars + 1).count() <= max_chars;
+    if in_cap && !has_forbidden_text_char(text) {
+        let decoded = decode_encoded_joiners(text);
+        let credential_free = redact_detail(&decoded) == decoded;
+        let path_free = !redact_path_tokens
+            || redact_paths(text) == text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if credential_free && path_free {
+            return text.to_string();
+        }
+    }
+    // Paths first, so a path segment named like a credential
+    // (secret.txt) is judged as a path, then credentials, then
+    // paths again for any token the credential pass exposed.
+    let pre = if redact_path_tokens {
+        redact_paths(text)
+    } else {
+        text.to_string()
+    };
+    let redacted = bounded_detail(&pre, max_chars);
+    let redacted = if redact_path_tokens {
+        redact_paths(&redacted)
+    } else {
+        redacted
+    };
+    let overflow = text.len() > max_chars.saturating_mul(4).saturating_add(128)
+        || text.chars().take(max_chars + 1).count() > max_chars;
+    if !overflow {
+        return redacted.chars().take(max_chars).collect();
+    }
+    let suffix = format!("...({} bytes, {:016x})", text.len(), tail_hash(text));
+    let keep = max_chars.saturating_sub(suffix.chars().count());
+    let head: String = redacted.chars().take(keep).collect();
+    format!("{head}{suffix}")
+}
+
+fn valid_workspace_name(name: &str) -> bool {
+    name.len() <= 128
+        && !name.is_empty()
+        && name == name.trim()
+        && name.chars().count() <= 32
+        && has_visible_alphanumeric(name)
+        && !has_forbidden_text_char(name)
+        && !name.contains([',', ';', '=', '|'])
+}
+
+fn valid_agent_id(id: &str) -> bool {
+    id.len() <= 64
+        && !id.is_empty()
+        && id == id.trim()
+        && has_visible_alphanumeric(id)
+        && !has_forbidden_text_char(id)
+        && !id
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '=' | ':' | '"' | '\''))
+}
 
 // ------------------------------------------------------------------
 // Geometry
@@ -148,13 +1174,17 @@ pub const SNAP_LAYOUTS: &[SnapLayout] = &[
 ];
 
 pub fn snap_layout(id: &str) -> Option<&'static SnapLayout> {
+    // Identity judged by length first; exact known ids only.
+    if id.len() > 32 || !has_visible_alphanumeric(id) {
+        return None;
+    }
     SNAP_LAYOUTS.iter().find(|l| l.id == id)
 }
 
 /// A layout is well-formed when every zone is inside the work area,
 /// non-empty, and no two zones overlap.
 pub fn layout_is_valid(layout: &SnapLayout) -> bool {
-    if layout.zones.is_empty() {
+    if layout.zones.is_empty() || layout.zones.len() > 64 {
         return false;
     }
     for (i, z) in layout.zones.iter().enumerate() {
@@ -213,7 +1243,7 @@ pub fn snap_rects(layout_id: &str, work_area: Rect, gap_px: i32) -> Vec<Rect> {
         .collect()
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct SnapSettings {
     pub enabled: bool,
     /// After snapping one window, suggest windows for the free zones.
@@ -283,6 +1313,9 @@ impl AltTabScope {
         }
     }
     pub fn from_str(s: &str) -> Option<Self> {
+        if s.len() > 64 {
+            return None;
+        }
         Self::ALL.iter().copied().find(|v| v.as_str() == s.trim())
     }
 }
@@ -317,6 +1350,9 @@ impl AltTabOrder {
         }
     }
     pub fn from_str(s: &str) -> Option<Self> {
+        if s.len() > 64 {
+            return None;
+        }
         Self::ALL.iter().copied().find(|v| v.as_str() == s.trim())
     }
 }
@@ -353,7 +1389,7 @@ impl Default for AltTabSettings {
 }
 
 /// Minimal window description the switcher ordering needs.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct WindowRef {
     pub id: u64,
     pub title: String,
@@ -374,13 +1410,20 @@ pub fn order_windows(
     if !s.enabled {
         return Vec::new();
     }
+    // Judge before scan/clone: at most 512 windows are ordered,
+    // and a current-app identity must be visible-alphanumeric.
+    let current_app = current_app
+        .filter(|a| a.len() <= 128 && has_visible_alphanumeric(a) && !has_forbidden_text_char(a));
     let mut picked: Vec<&WindowRef> = windows
         .iter()
+        .take(512)
         .filter(|w| s.include_minimized || !w.minimized)
         .filter(|w| match s.scope {
             AltTabScope::AllDesktops => true,
             AltTabScope::CurrentDesktop => w.desktop == current_desktop,
-            AltTabScope::CurrentApp => current_app.is_some_and(|a| a == w.app),
+            AltTabScope::CurrentApp => {
+                current_app.is_some_and(|a| w.app.len() <= 128 && a == w.app)
+            }
         })
         .collect();
     match s.order {
@@ -392,9 +1435,13 @@ pub fn order_windows(
         }
         // Cached key (chief0941): fold app/title once per
         // window, not once per comparison.
-        AltTabOrder::Alphabetical => {
-            picked.sort_by_cached_key(|w| (w.app.to_lowercase(), w.title.to_lowercase(), w.id))
-        }
+        AltTabOrder::Alphabetical => picked.sort_by_cached_key(|w| {
+            (
+                bounded_render(&w.app, 64).to_lowercase(),
+                bounded_render(&w.title, 128).to_lowercase(),
+                w.id,
+            )
+        }),
     }
     picked.iter().map(|w| w.id).collect()
 }
@@ -405,10 +1452,10 @@ pub fn alt_tab_step(current: usize, delta: i32, len: usize, wrap: bool) -> Optio
     if len == 0 {
         return None;
     }
-    let next = current as i64 + delta as i64;
+    let next = current as i128 + delta as i128;
     if wrap {
-        Some(next.rem_euclid(len as i64) as usize)
-    } else if (0..len as i64).contains(&next) {
+        Some(next.rem_euclid(len as i128) as usize)
+    } else if (0..len as i128).contains(&next) {
         Some(next as usize)
     } else {
         None
@@ -443,6 +1490,9 @@ impl WorkspaceMode {
         }
     }
     pub fn from_str(s: &str) -> Option<Self> {
+        if s.len() > 64 {
+            return None;
+        }
         Self::ALL.iter().copied().find(|v| v.as_str() == s.trim())
     }
 }
@@ -468,11 +1518,14 @@ impl TaskbarScope {
         }
     }
     pub fn from_str(s: &str) -> Option<Self> {
+        if s.len() > 64 {
+            return None;
+        }
         Self::ALL.iter().copied().find(|v| v.as_str() == s.trim())
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct WorkspaceSettings {
     pub mode: WorkspaceMode,
     /// Desktop count in fixed mode; upper bound in dynamic mode.
@@ -514,18 +1567,20 @@ impl Default for WorkspaceSettings {
 impl WorkspaceSettings {
     pub fn name_for(&self, index: usize) -> String {
         match self.names.get(index) {
-            Some(n) if !n.trim().is_empty() => n.clone(),
-            _ => format!("Desktop {}", index + 1),
+            // Identity refusal: invisible/punctuation-only or
+            // over-long names fall back, never clone a flood.
+            Some(n) if valid_workspace_name(n) => n.clone(),
+            _ => format!("Desktop {}", index.saturating_add(1).min(MAX_DESKTOPS + 1)),
         }
     }
     /// Desktop reached by moving `delta` from `current`, honouring
     /// wrap; `None` when the move would leave the range.
     pub fn switch_target(&self, current: usize, delta: i32, live_count: usize) -> Option<usize> {
         let n = live_count.clamp(1, MAX_DESKTOPS);
-        let next = current as i64 + delta as i64;
+        let next = current as i128 + delta as i128;
         if self.wrap_navigation {
-            Some(next.rem_euclid(n as i64) as usize)
-        } else if (0..n as i64).contains(&next) {
+            Some(next.rem_euclid(n as i128) as usize)
+        } else if (0..n as i128).contains(&next) {
             Some(next as usize)
         } else {
             None
@@ -562,6 +1617,9 @@ impl TilingMode {
         }
     }
     pub fn from_str(s: &str) -> Option<Self> {
+        if s.len() > 64 {
+            return None;
+        }
         Self::ALL.iter().copied().find(|v| v.as_str() == s.trim())
     }
 }
@@ -602,6 +1660,9 @@ impl TilingAlgorithm {
         }
     }
     pub fn from_str(s: &str) -> Option<Self> {
+        if s.len() > 64 {
+            return None;
+        }
         Self::ALL.iter().copied().find(|v| v.as_str() == s.trim())
     }
 }
@@ -634,6 +1695,9 @@ impl NewWindowPlacement {
         }
     }
     pub fn from_str(s: &str) -> Option<Self> {
+        if s.len() > 64 {
+            return None;
+        }
         Self::ALL.iter().copied().find(|v| v.as_str() == s.trim())
     }
 }
@@ -715,7 +1779,12 @@ fn bsp(area: Rect, n: usize, depth: usize, out: &mut Vec<Rect>) {
         let w = area.w / 2;
         bsp(Rect::new(area.x, area.y, w, area.h), first, depth + 1, out);
         bsp(
-            Rect::new(area.x.saturating_add(w), area.y, area.w - w, area.h),
+            Rect::new(
+                area.x.saturating_add(w),
+                area.y,
+                area.w.saturating_sub(w),
+                area.h,
+            ),
             n - first,
             depth + 1,
             out,
@@ -724,7 +1793,12 @@ fn bsp(area: Rect, n: usize, depth: usize, out: &mut Vec<Rect>) {
         let h = area.h / 2;
         bsp(Rect::new(area.x, area.y, area.w, h), first, depth + 1, out);
         bsp(
-            Rect::new(area.x, area.y.saturating_add(h), area.w, area.h - h),
+            Rect::new(
+                area.x,
+                area.y.saturating_add(h),
+                area.w,
+                area.h.saturating_sub(h),
+            ),
             n - first,
             depth + 1,
             out,
@@ -743,6 +1817,7 @@ pub fn tiling_rects(s: &TilingSettings, work_area: Rect, n: usize) -> Vec<Rect> 
     // count must not force an unbounded rect allocation (or
     // BSP recursion) from one settings read.
     let n = n.min(512);
+    let work_area = Rect::new(work_area.x, work_area.y, work_area.w, work_area.h);
     let outer = if s.smart_gaps && n == 1 {
         0
     } else {
@@ -776,7 +1851,12 @@ pub fn tiling_rects(s: &TilingSettings, work_area: Rect, n: usize) -> Vec<Rect> 
                     / 100) as i32;
                 let mut v = split_rows(Rect::new(area.x, area.y, mw, area.h), masters);
                 v.extend(split_rows(
-                    Rect::new(area.x.saturating_add(mw), area.y, area.w - mw, area.h),
+                    Rect::new(
+                        area.x.saturating_add(mw),
+                        area.y,
+                        area.w.saturating_sub(mw),
+                        area.h,
+                    ),
                     n - masters,
                 ));
                 v
@@ -851,26 +1931,26 @@ impl ShakeDetector {
             self.first_ms = now_ms;
             return false;
         };
-        let dx = x - anchor;
-        if dx.abs() < s.threshold_px.max(1) {
+        let dx = x.saturating_sub(anchor);
+        if dx.unsigned_abs() < s.threshold_px.clamp(8, 200) as u32 {
             return false;
         }
         let dir = dx.signum();
         // A stale partial shake restarts the count from this leg.
-        if now_ms - self.first_ms > s.window_ms as i64 {
+        if now_ms.saturating_sub(self.first_ms) > s.window_ms.clamp(300, 3000) as i64 {
             self.reversals = 0;
             self.last_dir = 0;
             self.first_ms = now_ms;
         }
         if self.last_dir != 0 && dir != self.last_dir {
-            self.reversals += 1;
+            self.reversals = self.reversals.saturating_add(1);
             if self.reversals == 1 {
                 self.first_ms = now_ms;
             }
         }
         self.last_dir = dir;
         self.anchor_x = Some(x);
-        if self.reversals >= s.required_reversals.max(1) {
+        if self.reversals >= s.required_reversals.clamp(2, 8) {
             self.reset();
             return true;
         }
@@ -910,6 +1990,9 @@ impl BackgroundMode {
         }
     }
     pub fn from_str(s: &str) -> Option<Self> {
+        if s.len() > 64 {
+            return None;
+        }
         Self::ALL.iter().copied().find(|v| v.as_str() == s.trim())
     }
 }
@@ -950,6 +2033,9 @@ impl BackgroundFit {
         }
     }
     pub fn from_str(s: &str) -> Option<Self> {
+        if s.len() > 64 {
+            return None;
+        }
         Self::ALL.iter().copied().find(|v| v.as_str() == s.trim())
     }
 }
@@ -982,6 +2068,9 @@ impl BackgroundTransition {
         }
     }
     pub fn from_str(s: &str) -> Option<Self> {
+        if s.len() > 64 {
+            return None;
+        }
         Self::ALL.iter().copied().find(|v| v.as_str() == s.trim())
     }
 }
@@ -989,14 +2078,14 @@ impl BackgroundTransition {
 /// Wallpaper for one desktop. `wallpaper` is a built-in id (e.g.
 /// "deep-sea") or a local path; it may not contain `;`, `|` or
 /// whitespace so the text form stays unambiguous.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct DesktopBackground {
     pub desktop: usize,
     pub wallpaper: String,
     pub fit: BackgroundFit,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct BackgroundSettings {
     pub mode: BackgroundMode,
     pub default_wallpaper: String,
@@ -1025,14 +2114,31 @@ impl BackgroundSettings {
     /// (wallpaper, fit) for a desktop, falling back to the default
     /// unless per-desktop mode has an entry for it.
     pub fn for_desktop(&self, desktop: usize) -> (String, BackgroundFit) {
-        if self.mode == BackgroundMode::PerDesktop {
-            if let Some(e) = self.per_desktop.iter().find(|e| e.desktop == desktop) {
+        if self.mode == BackgroundMode::PerDesktop && desktop < MAX_DESKTOPS {
+            if let Some(e) = self
+                .per_desktop
+                .iter()
+                .take(64)
+                .find(|e| e.desktop == desktop && valid_wallpaper(&e.wallpaper))
+            {
                 return (e.wallpaper.clone(), e.fit);
             }
         }
-        (self.default_wallpaper.clone(), self.fit)
+        if valid_wallpaper(&self.default_wallpaper) {
+            (self.default_wallpaper.clone(), self.fit)
+        } else {
+            (BackgroundSettings::default().default_wallpaper, self.fit)
+        }
     }
     pub fn set_for_desktop(&mut self, desktop: usize, wallpaper: &str, fit: BackgroundFit) {
+        // Judge identity/length before clone; refuse, never
+        // sanitize a forged wallpaper into a different one.
+        if desktop >= MAX_DESKTOPS || !valid_wallpaper(wallpaper) {
+            return;
+        }
+        if self.per_desktop.len() > 64 {
+            self.per_desktop.truncate(64);
+        }
         match self.per_desktop.iter_mut().find(|e| e.desktop == desktop) {
             Some(e) => {
                 e.wallpaper = wallpaper.to_string();
@@ -1049,8 +2155,9 @@ impl BackgroundSettings {
 }
 
 fn valid_wallpaper(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 512
+    s.len() <= 512
+        && has_visible_alphanumeric(s)
+        && !has_forbidden_text_char(s)
         && !s
             .chars()
             .any(|c| c.is_whitespace() || c == ';' || c == '|' || c == '=')
@@ -1124,6 +2231,9 @@ impl AgentAction {
         }
     }
     pub fn from_str(s: &str) -> Option<Self> {
+        if s.len() > 64 {
+            return None;
+        }
         Self::ALL.iter().copied().find(|v| v.as_str() == s.trim())
     }
     /// Destructive / policy-changing actions may never be silently
@@ -1157,6 +2267,9 @@ impl Permission {
         }
     }
     pub fn from_str(s: &str) -> Option<Self> {
+        if s.len() > 64 {
+            return None;
+        }
         Self::ALL.iter().copied().find(|v| v.as_str() == s.trim())
     }
     fn capped(self, cap: Permission) -> Permission {
@@ -1194,6 +2307,9 @@ impl AgentScope {
         }
     }
     pub fn from_str(s: &str) -> Option<Self> {
+        if s.len() > 64 {
+            return None;
+        }
         Self::ALL.iter().copied().find(|v| v.as_str() == s.trim())
     }
 }
@@ -1215,7 +2331,7 @@ impl Decision {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct AgentSettings {
     /// Master switch: no agent window actions at all when off.
     pub enabled: bool,
@@ -1263,16 +2379,31 @@ impl Default for AgentSettings {
 
 impl AgentSettings {
     pub fn permission_for(&self, action: AgentAction) -> Permission {
+        // Judge flood by length before scanning: an over-long
+        // list could hide a Deny twin past the scan budget, so
+        // it fails closed.
+        if self.per_action.len() > MAX_LIST_SCAN {
+            return Permission::Deny;
+        }
         // Forged duplicate entries resolve most-restrictive
         // (proof26): a later twin must never upgrade a Deny.
+        // The default itself is capped at Ask even when forged.
         self.per_action
             .iter()
             .filter(|(a, _)| *a == action)
             .map(|(_, p)| *p)
             .min()
-            .unwrap_or(self.default_permission)
+            .unwrap_or_else(|| self.default_permission.capped(Permission::Ask))
     }
     pub fn set_permission(&mut self, action: AgentAction, permission: Permission) {
+        if self.per_action.len() > MAX_LIST_SCAN {
+            // Collapse a flood fail-closed before the explicit
+            // set: every other action denies.
+            self.per_action = AgentAction::ALL
+                .iter()
+                .map(|a| (*a, Permission::Deny))
+                .collect();
+        }
         // Replace every twin, not just the first, so sanitized()
         // cannot resurrect a stale duplicate afterwards.
         self.per_action.retain(|(a, _)| *a != action);
@@ -1329,6 +2460,9 @@ impl AuditExportFormat {
         }
     }
     pub fn from_str(s: &str) -> Option<Self> {
+        if s.len() > 64 {
+            return None;
+        }
         Self::ALL.iter().copied().find(|v| v.as_str() == s.trim())
     }
 }
@@ -1365,7 +2499,7 @@ impl Default for AuditSettings {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct AuditEntry {
     pub timestamp_ms: i64,
     pub agent_id: String,
@@ -1395,7 +2529,24 @@ pub fn redact_paths(text: &str) -> String {
             || core.contains(":~/")
             || (core.contains(":/") && !core.contains("://"))
     }
-    text.split_whitespace()
+    // Bounded prefix only; callers that store/render add the
+    // length+hash suffix for overflow. Invisible/control
+    // material is a separator, so filler-joined paths judge
+    // like their spaced twins.
+    let separated: String = text
+        .chars()
+        .take(4096)
+        .map(|c| {
+            if c.is_control() || is_invisible_char(c) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    separated
+        .split_whitespace()
+        .take(512)
         .map(|tok| {
             let core = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | ','));
             if is_path_token(core) {
@@ -1408,7 +2559,7 @@ pub fn redact_paths(text: &str) -> String {
         .join(" ")
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct AuditLog {
     entries: Vec<AuditEntry>,
 }
@@ -1441,29 +2592,36 @@ impl AuditLog {
         if !wanted {
             return false;
         }
+        // Judge/bound before clone: identity refusal for the
+        // agent id, credential redaction always, path redaction
+        // per config, head+length+tail-hash on overflow.
+        let max = s.max_entries.clamp(1, 100_000);
+        if self.entries.len() >= max {
+            self.entries.drain(..self.entries.len() - max + 1);
+        }
         self.entries.push(AuditEntry {
             timestamp_ms,
-            agent_id: agent_id.chars().take(64).collect(),
+            agent_id: if valid_agent_id(agent_id) {
+                agent_id.to_string()
+            } else {
+                "[agent]".to_string()
+            },
             action,
             decision,
             window_title: if s.include_window_titles {
-                window_title.map(|t| t.chars().take(200).collect())
+                window_title.map(|t| bounded_detail_render(t, 200, s.redact_paths))
             } else {
                 None
             },
-            detail: if s.redact_paths {
-                redact_paths(detail)
-            } else {
-                detail.to_string()
-            },
+            detail: bounded_detail_render(detail, 512, s.redact_paths),
         });
         self.prune(s, timestamp_ms);
         true
     }
     pub fn prune(&mut self, s: &AuditSettings, now_ms: i64) {
-        let cutoff = now_ms.saturating_sub(s.retention_days as i64 * 86_400_000);
+        let cutoff = now_ms.saturating_sub(i64::from(s.retention_days.clamp(1, 365)) * 86_400_000);
         self.entries.retain(|e| e.timestamp_ms >= cutoff);
-        let max = s.max_entries.max(1);
+        let max = s.max_entries.clamp(1, 100_000);
         if self.entries.len() > max {
             self.entries.drain(..self.entries.len() - max);
         }
@@ -1472,33 +2630,45 @@ impl AuditLog {
     /// escaped so a title/detail can never forge extra entries.
     pub fn export(&self, s: &AuditSettings) -> String {
         let esc = |v: &str| {
-            v.replace('\\', "\\\\")
-                .replace('"', "\\\"")
-                .replace('\n', "\\n")
-                .replace('\r', "\\r")
+            // Bounded, injection-proof escaping: control and
+            // invisible material can never forge a line/field.
+            let mut out = String::new();
+            for c in v.chars().take(512) {
+                match c {
+                    '\\' => out.push_str("\\\\"),
+                    '"' => out.push_str("\\\""),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    c if c.is_control() || is_invisible_char(c) => {
+                        out.push_str(&format!("\\u{{{:04x}}}", c as u32))
+                    }
+                    c => out.push(c),
+                }
+            }
+            out
         };
         let mut out = String::new();
-        for e in &self.entries {
+        for e in self.entries.iter().take(MAX_AUDIT_EXPORT_ENTRIES) {
             match s.export_format {
                 AuditExportFormat::Text => out.push_str(&format!(
                     "{} {} {} {} {}\n",
                     e.timestamp_ms,
-                    esc(&e.agent_id),
+                    esc(&bounded_detail_render(&e.agent_id, 64, true)),
                     e.action.as_str(),
                     e.decision.as_str(),
-                    esc(&e.detail)
+                    esc(&bounded_detail_render(&e.detail, 512, true))
                 )),
                 AuditExportFormat::JsonLines => out.push_str(&format!(
                     "{{\"ts\":{},\"agent\":\"{}\",\"action\":\"{}\",\"decision\":\"{}\",\"title\":{},\"detail\":\"{}\"}}\n",
                     e.timestamp_ms,
-                    esc(&e.agent_id),
+                    esc(&bounded_detail_render(&e.agent_id, 64, true)),
                     e.action.as_str(),
                     e.decision.as_str(),
                     match &e.window_title {
-                        Some(t) => format!("\"{}\"", esc(t)),
+                        Some(t) => format!("\"{}\"", esc(&bounded_detail_render(t, 200, true))),
                         None => "null".to_string(),
                     },
-                    esc(&e.detail)
+                    esc(&bounded_detail_render(&e.detail, 512, true))
                 )),
             }
         }
@@ -1510,7 +2680,7 @@ impl AuditLog {
 // Whole settings, validation, text form
 // ------------------------------------------------------------------
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct MultitaskingSettings {
     pub snap: SnapSettings,
     pub alt_tab: AltTabSettings,
@@ -1528,7 +2698,7 @@ pub enum Severity {
     Warning,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct ValidationIssue {
     pub field: &'static str,
     pub severity: Severity,
@@ -1540,20 +2710,24 @@ impl MultitaskingSettings {
         let mut v: Vec<ValidationIssue> = Vec::new();
         macro_rules! err {
             ($field:expr, $message:expr $(,)?) => {
-                v.push(ValidationIssue {
-                    field: $field,
-                    severity: Severity::Error,
-                    message: $message,
-                })
+                if v.len() < MAX_VALIDATION_ISSUES {
+                    v.push(ValidationIssue {
+                        field: $field,
+                        severity: Severity::Error,
+                        message: $message,
+                    })
+                }
             };
         }
         macro_rules! warn {
             ($field:expr, $message:expr $(,)?) => {
-                v.push(ValidationIssue {
-                    field: $field,
-                    severity: Severity::Warning,
-                    message: $message,
-                })
+                if v.len() < MAX_VALIDATION_ISSUES {
+                    v.push(ValidationIssue {
+                        field: $field,
+                        severity: Severity::Warning,
+                        message: $message,
+                    })
+                }
             };
         }
 
@@ -1567,12 +2741,21 @@ impl MultitaskingSettings {
         if self.snap.enabled && self.snap.layouts.is_empty() {
             err!("snap.layouts", "snap is on but no layout is enabled".into());
         }
-        for (i, id) in self.snap.layouts.iter().enumerate() {
+        if self.snap.layouts.len() > MAX_LIST_SCAN {
+            err!("snap.layouts", "too many snap layouts".into());
+        }
+        for (i, id) in self.snap.layouts.iter().take(64).enumerate() {
             if snap_layout(id).is_none() {
-                err!("snap.layouts", format!("unknown snap layout '{id}'"));
+                err!(
+                    "snap.layouts",
+                    format!("unknown snap layout '{}'", bounded_echo(id))
+                );
             }
-            if self.snap.layouts[..i].contains(id) {
-                err!("snap.layouts", format!("duplicate snap layout '{id}'"));
+            if id.len() <= 32 && self.snap.layouts[..i].contains(id) {
+                err!(
+                    "snap.layouts",
+                    format!("duplicate snap layout '{}'", bounded_echo(id))
+                );
             }
         }
 
@@ -1597,26 +2780,24 @@ impl MultitaskingSettings {
         if self.workspaces.names.len() > MAX_DESKTOPS {
             err!("workspaces.names", "too many desktop names".into());
         }
-        for (i, name) in self.workspaces.names.iter().enumerate() {
-            if name.trim().is_empty() || name.chars().count() > 32 {
+        for (i, name) in self.workspaces.names.iter().take(MAX_DESKTOPS).enumerate() {
+            if !valid_workspace_name(name) {
                 err!(
                     "workspaces.names",
-                    format!("desktop {} name is empty or over 32 chars", i + 1),
+                    format!(
+                        "desktop {} name is empty, over 32 chars, reserved, or has no visible alphanumeric",
+                        i + 1
+                    ),
                 );
             }
-            if name.contains([',', ';', '=', '\n']) {
-                err!(
-                    "workspaces.names",
-                    format!("desktop {} name contains a reserved character", i + 1),
-                );
-            }
-            if self.workspaces.names[..i]
-                .iter()
-                .any(|n| n.eq_ignore_ascii_case(name))
+            if name.len() <= 128
+                && self.workspaces.names[..i]
+                    .iter()
+                    .any(|n| n.len() <= 128 && n.eq_ignore_ascii_case(name))
             {
                 err!(
                     "workspaces.names",
-                    format!("duplicate desktop name '{name}'"),
+                    format!("duplicate desktop name '{}'", bounded_echo(name)),
                 );
             }
         }
@@ -1698,20 +2879,29 @@ impl MultitaskingSettings {
                 "per-desktop backgrounds on but none set; default is used".into(),
             );
         }
-        for (i, e) in self.backgrounds.per_desktop.iter().enumerate() {
+        if self.backgrounds.per_desktop.len() > 64 {
+            err!(
+                "backgrounds.per_desktop",
+                "too many per-desktop backgrounds".into()
+            );
+        }
+        for (i, e) in self.backgrounds.per_desktop.iter().take(64).enumerate() {
             if e.desktop >= MAX_DESKTOPS {
                 err!(
                     "backgrounds.per_desktop",
                     format!(
                         "background for desktop {} exceeds the maximum",
-                        e.desktop + 1
+                        e.desktop.saturating_add(1)
                     ),
                 );
             }
             if !valid_wallpaper(&e.wallpaper) {
                 err!(
                     "backgrounds.per_desktop",
-                    format!("wallpaper for desktop {} is invalid", e.desktop + 1),
+                    format!(
+                        "wallpaper for desktop {} is invalid",
+                        e.desktop.saturating_add(1)
+                    ),
                 );
             }
             if self.backgrounds.per_desktop[..i]
@@ -1720,7 +2910,10 @@ impl MultitaskingSettings {
             {
                 err!(
                     "backgrounds.per_desktop",
-                    format!("duplicate background for desktop {}", e.desktop + 1),
+                    format!(
+                        "duplicate background for desktop {}",
+                        e.desktop.saturating_add(1)
+                    ),
                 );
             }
         }
@@ -1739,6 +2932,9 @@ impl MultitaskingSettings {
                     format!("'{}' may not be silently allowed", action.label()),
                 );
             }
+        }
+        if self.agent.per_action.len() > MAX_LIST_SCAN {
+            err!("agent.per_action", "too many per-action permissions".into());
         }
         if self.agent.session_grant_minutes > 480 {
             err!(
@@ -1787,7 +2983,7 @@ impl MultitaskingSettings {
         self.snap.hover_delay_ms = self.snap.hover_delay_ms.min(2000);
         self.snap.gap_px = self.snap.gap_px.clamp(0, 32);
         let mut layouts: Vec<String> = Vec::new();
-        for id in self.snap.layouts.drain(..) {
+        for id in self.snap.layouts.drain(..).take(MAX_LIST_SCAN) {
             if snap_layout(&id).is_some() && !layouts.contains(&id) {
                 layouts.push(id);
             }
@@ -1802,15 +2998,19 @@ impl MultitaskingSettings {
 
         self.workspaces.count = self.workspaces.count.clamp(1, MAX_DESKTOPS);
         let mut names: Vec<String> = Vec::new();
-        for name in self.workspaces.names.drain(..).take(MAX_DESKTOPS) {
-            let name: String = name
-                .trim()
-                .chars()
-                .filter(|c| !matches!(c, ',' | ';' | '=' | '\n'))
-                .take(32)
-                .collect();
-            if !name.is_empty() && !names.iter().any(|n: &String| n.eq_ignore_ascii_case(&name)) {
-                names.push(name);
+        for name in self.workspaces.names.drain(..).take(64) {
+            // Identity refusal, judged by length before trim:
+            // reserved/invisible/punctuation-only names drop
+            // whole, never sanitize into another identity.
+            if name.len() > 128 {
+                continue;
+            }
+            let name = name.trim();
+            if valid_workspace_name(name)
+                && names.len() < MAX_DESKTOPS
+                && !names.iter().any(|n: &String| n.eq_ignore_ascii_case(name))
+            {
+                names.push(name.to_string());
             }
         }
         self.workspaces.names = names;
@@ -1833,7 +3033,7 @@ impl MultitaskingSettings {
         self.backgrounds.slideshow_interval_min =
             self.backgrounds.slideshow_interval_min.clamp(1, 1440);
         let mut per_desktop: Vec<DesktopBackground> = Vec::new();
-        for e in self.backgrounds.per_desktop.drain(..) {
+        for e in self.backgrounds.per_desktop.drain(..).take(64) {
             if e.desktop < MAX_DESKTOPS
                 && valid_wallpaper(&e.wallpaper)
                 && !per_desktop.iter().any(|o| o.desktop == e.desktop)
@@ -1845,8 +3045,9 @@ impl MultitaskingSettings {
         self.backgrounds.per_desktop = per_desktop;
 
         self.agent.default_permission = self.agent.default_permission.capped(Permission::Ask);
+        let per_action_excess = self.agent.per_action.len() > MAX_LIST_SCAN;
         let mut per_action: Vec<(AgentAction, Permission)> = Vec::new();
-        for (action, mut perm) in self.agent.per_action.drain(..) {
+        for (action, mut perm) in self.agent.per_action.drain(..).take(MAX_LIST_SCAN) {
             if action.capped_at_ask() {
                 perm = perm.capped(Permission::Ask);
             }
@@ -1856,6 +3057,15 @@ impl MultitaskingSettings {
                 Some(e) => e.1 = e.1.min(perm),
                 None => per_action.push((action, perm)),
             }
+        }
+        if per_action_excess {
+            // A Deny twin past the scan budget must not be
+            // missed: excess fails closed to all-Deny.
+            per_action = AgentAction::ALL
+                .iter()
+                .map(|a| (*a, Permission::Deny))
+                .collect();
+            self.agent.default_permission = Permission::Deny;
         }
         per_action.sort_by_key(|(a, _)| *a);
         self.agent.per_action = per_action;
@@ -1869,8 +3079,110 @@ impl MultitaskingSettings {
         self
     }
 
+    /// Clone only bounded, valid material (judged before clone),
+    /// then sanitize: the serializer's view of a forged value.
+    fn bounded_clone(&self) -> Self {
+        let mut layouts: Vec<String> = Vec::new();
+        for id in self.snap.layouts.iter().take(MAX_LIST_SCAN) {
+            if snap_layout(id).is_some() && !layouts.contains(id) {
+                layouts.push(id.clone());
+            }
+        }
+        let mut names: Vec<String> = Vec::new();
+        for name in self.workspaces.names.iter().take(64) {
+            if name.len() <= 128 {
+                let name = name.trim();
+                if valid_workspace_name(name)
+                    && names.len() < MAX_DESKTOPS
+                    && !names.iter().any(|n: &String| n.eq_ignore_ascii_case(name))
+                {
+                    names.push(name.to_string());
+                }
+            }
+        }
+        let mut per_desktop: Vec<DesktopBackground> = Vec::new();
+        for e in self.backgrounds.per_desktop.iter().take(64) {
+            if e.desktop < MAX_DESKTOPS
+                && valid_wallpaper(&e.wallpaper)
+                && !per_desktop.iter().any(|o| o.desktop == e.desktop)
+            {
+                per_desktop.push(e.clone());
+            }
+        }
+        let per_action: Vec<(AgentAction, Permission)> =
+            if self.agent.per_action.len() > MAX_LIST_SCAN {
+                AgentAction::ALL
+                    .iter()
+                    .map(|a| (*a, Permission::Deny))
+                    .collect()
+            } else {
+                self.agent.per_action.clone()
+            };
+        MultitaskingSettings {
+            snap: SnapSettings {
+                enabled: self.snap.enabled,
+                snap_assist: self.snap.snap_assist,
+                show_layouts_on_hover: self.snap.show_layouts_on_hover,
+                hover_delay_ms: self.snap.hover_delay_ms,
+                drag_to_edge: self.snap.drag_to_edge,
+                drag_to_corner: self.snap.drag_to_corner,
+                keyboard_shortcuts: self.snap.keyboard_shortcuts,
+                gap_px: self.snap.gap_px,
+                remember_pre_snap_size: self.snap.remember_pre_snap_size,
+                layouts,
+            },
+            alt_tab: self.alt_tab.clone(),
+            workspaces: WorkspaceSettings {
+                mode: self.workspaces.mode,
+                count: self.workspaces.count,
+                names,
+                wrap_navigation: self.workspaces.wrap_navigation,
+                per_monitor: self.workspaces.per_monitor,
+                switch_animation: self.workspaces.switch_animation,
+                taskbar_scope: self.workspaces.taskbar_scope,
+                pinned_on_all_desktops: self.workspaces.pinned_on_all_desktops,
+                auto_remove_empty: self.workspaces.auto_remove_empty,
+                remember_last_active: self.workspaces.remember_last_active,
+            },
+            tiling: self.tiling.clone(),
+            shake: self.shake.clone(),
+            backgrounds: BackgroundSettings {
+                mode: self.backgrounds.mode,
+                default_wallpaper: if valid_wallpaper(&self.backgrounds.default_wallpaper) {
+                    self.backgrounds.default_wallpaper.clone()
+                } else {
+                    BackgroundSettings::default().default_wallpaper
+                },
+                fit: self.backgrounds.fit,
+                transition: self.backgrounds.transition,
+                slideshow_interval_min: self.backgrounds.slideshow_interval_min,
+                slideshow_shuffle: self.backgrounds.slideshow_shuffle,
+                per_desktop,
+            },
+            agent: AgentSettings {
+                enabled: self.agent.enabled,
+                scope: self.agent.scope,
+                default_permission: if self.agent.per_action.len() > MAX_LIST_SCAN {
+                    Permission::Deny
+                } else {
+                    self.agent.default_permission
+                },
+                per_action,
+                confirm_close: self.agent.confirm_close,
+                session_grant_minutes: self.agent.session_grant_minutes,
+                allow_in_background: self.agent.allow_in_background,
+            },
+            audit: self.audit.clone(),
+        }
+        .sanitized()
+    }
+
+    /// Bounded serializer: forged fields cannot inject lines or
+    /// flood output; output reparses to the sanitized value.
+    /// Benign settings serialize exactly as before.
     pub fn to_text(&self) -> String {
-        let s = self;
+        let owned = self.bounded_clone();
+        let s = &owned;
         let mut out = String::from("# Crabby multitasking / window settings\n");
         let mut kv = |k: &str, v: String| out.push_str(&format!("{k}={v}\n"));
         kv("snap.enabled", s.snap.enabled.to_string());
@@ -2045,20 +3357,228 @@ impl MultitaskingSettings {
         out
     }
 
-    /// Parse the text form over the defaults, then sanitize. Unknown
-    /// keys and unparseable values are ignored. Duplicate keys:
-    /// first value wins (proof29, as proof28 update config), so an
-    /// appended duplicate cannot flip agent/audit guards.
+    /// Parse the text form over the defaults, then sanitize.
+    /// Folded key spellings (case/separator/invisible/fullwidth
+    /// variants) judge identity only: they restrict, never grant.
+    /// Wrong-typed values fail closed to the restrictive value.
+    /// Duplicates combine most-restrictive in either order.
+    /// Aggregate line/byte/entry budgets fail closed to a
+    /// restrictive posture so a flood cannot shield a later
+    /// restrictive key. Benign exact config parses exactly.
     pub fn parse(text: &str) -> Self {
-        let mut s = MultitaskingSettings::default();
-        let bool_of = |v: &str| match v {
-            "true" => Some(true),
-            "false" => Some(false),
-            _ => None,
-        };
-        // Seen-set: unknown keys inserted too (quadratic Vec).
-        let mut seen_keys: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        for line in text.lines() {
+        fn restrictive_settings() -> MultitaskingSettings {
+            let mut s = MultitaskingSettings::default();
+            s.snap.enabled = false;
+            s.alt_tab.enabled = false;
+            s.shake.enabled = false;
+            s.agent.enabled = false;
+            s.audit.enabled = true;
+            s.audit.redact_paths = true;
+            s.audit.log_allowed = true;
+            s.audit.log_asked = true;
+            s.audit.log_denied = true;
+            s.audit.include_window_titles = false;
+            s
+        }
+        const CONFIG_KEYS: &[&str] = &[
+            "snap.enabled",
+            "snap.snap_assist",
+            "snap.show_layouts_on_hover",
+            "snap.hover_delay_ms",
+            "snap.drag_to_edge",
+            "snap.drag_to_corner",
+            "snap.keyboard_shortcuts",
+            "snap.gap_px",
+            "snap.remember_pre_snap_size",
+            "snap.layouts",
+            "alt_tab.enabled",
+            "alt_tab.scope",
+            "alt_tab.order",
+            "alt_tab.show_thumbnails",
+            "alt_tab.thumbnail_width_px",
+            "alt_tab.delay_ms",
+            "alt_tab.wrap_around",
+            "alt_tab.include_minimized",
+            "alt_tab.per_monitor",
+            "workspaces.mode",
+            "workspaces.count",
+            "workspaces.names",
+            "workspaces.wrap_navigation",
+            "workspaces.per_monitor",
+            "workspaces.switch_animation",
+            "workspaces.taskbar_scope",
+            "workspaces.pinned_on_all_desktops",
+            "workspaces.auto_remove_empty",
+            "workspaces.remember_last_active",
+            "tiling.mode",
+            "tiling.algorithm",
+            "tiling.inner_gap_px",
+            "tiling.outer_gap_px",
+            "tiling.master_ratio_pct",
+            "tiling.master_count",
+            "tiling.border_width_px",
+            "tiling.focus_follows_mouse",
+            "tiling.focus_delay_ms",
+            "tiling.new_window",
+            "tiling.smart_gaps",
+            "tiling.float_dialogs",
+            "shake.enabled",
+            "shake.threshold_px",
+            "shake.required_reversals",
+            "shake.window_ms",
+            "shake.minimize_others",
+            "shake.restore_on_second_shake",
+            "shake.exclude_always_on_top",
+            "shake.exclude_pinned",
+            "backgrounds.mode",
+            "backgrounds.default_wallpaper",
+            "backgrounds.fit",
+            "backgrounds.transition",
+            "backgrounds.slideshow_interval_min",
+            "backgrounds.slideshow_shuffle",
+            "backgrounds.per_desktop",
+            "agent.enabled",
+            "agent.scope",
+            "agent.default_permission",
+            "agent.per_action",
+            "agent.confirm_close",
+            "agent.session_grant_minutes",
+            "agent.allow_in_background",
+            "audit.enabled",
+            "audit.retention_days",
+            "audit.max_entries",
+            "audit.log_allowed",
+            "audit.log_asked",
+            "audit.log_denied",
+            "audit.include_window_titles",
+            "audit.redact_paths",
+            "audit.export_format",
+        ];
+        fn canonical_key(key: &str) -> Option<&'static str> {
+            let mut folded = String::new();
+            for c in key.chars() {
+                let c = match c {
+                    '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+                    _ => c,
+                };
+                if is_invisible_char(c)
+                    || matches!(c, '\u{0300}'..='\u{036f}')
+                    || matches!(c, '.' | '_' | '-' | '/' | ' ' | '\t')
+                {
+                    continue;
+                }
+                if !c.is_ascii_alphanumeric() {
+                    return None;
+                }
+                folded.push(c.to_ascii_lowercase());
+                if folded.len() > 48 {
+                    return None;
+                }
+            }
+            match folded.as_str() {
+                "snapenabled" => Some("snap.enabled"),
+                "snapsnapassist" => Some("snap.snap_assist"),
+                "snapshowlayoutsonhover" => Some("snap.show_layouts_on_hover"),
+                "snaphoverdelayms" => Some("snap.hover_delay_ms"),
+                "snapdragtoedge" => Some("snap.drag_to_edge"),
+                "snapdragtocorner" => Some("snap.drag_to_corner"),
+                "snapkeyboardshortcuts" => Some("snap.keyboard_shortcuts"),
+                "snapgappx" => Some("snap.gap_px"),
+                "snaprememberpresnapsize" => Some("snap.remember_pre_snap_size"),
+                "snaplayouts" => Some("snap.layouts"),
+                "alttabenabled" => Some("alt_tab.enabled"),
+                "alttabscope" => Some("alt_tab.scope"),
+                "alttaborder" => Some("alt_tab.order"),
+                "alttabshowthumbnails" => Some("alt_tab.show_thumbnails"),
+                "alttabthumbnailwidthpx" => Some("alt_tab.thumbnail_width_px"),
+                "alttabdelayms" => Some("alt_tab.delay_ms"),
+                "alttabwraparound" => Some("alt_tab.wrap_around"),
+                "alttabincludeminimized" => Some("alt_tab.include_minimized"),
+                "alttabpermonitor" => Some("alt_tab.per_monitor"),
+                "workspacesmode" => Some("workspaces.mode"),
+                "workspacescount" => Some("workspaces.count"),
+                "workspacesnames" => Some("workspaces.names"),
+                "workspaceswrapnavigation" => Some("workspaces.wrap_navigation"),
+                "workspacespermonitor" => Some("workspaces.per_monitor"),
+                "workspacesswitchanimation" => Some("workspaces.switch_animation"),
+                "workspacestaskbarscope" => Some("workspaces.taskbar_scope"),
+                "workspacespinnedonalldesktops" => Some("workspaces.pinned_on_all_desktops"),
+                "workspacesautoremoveempty" => Some("workspaces.auto_remove_empty"),
+                "workspacesrememberlastactive" => Some("workspaces.remember_last_active"),
+                "tilingmode" => Some("tiling.mode"),
+                "tilingalgorithm" => Some("tiling.algorithm"),
+                "tilinginnergappx" => Some("tiling.inner_gap_px"),
+                "tilingoutergappx" => Some("tiling.outer_gap_px"),
+                "tilingmasterratiopct" => Some("tiling.master_ratio_pct"),
+                "tilingmastercount" => Some("tiling.master_count"),
+                "tilingborderwidthpx" => Some("tiling.border_width_px"),
+                "tilingfocusfollowsmouse" => Some("tiling.focus_follows_mouse"),
+                "tilingfocusdelayms" => Some("tiling.focus_delay_ms"),
+                "tilingnewwindow" => Some("tiling.new_window"),
+                "tilingsmartgaps" => Some("tiling.smart_gaps"),
+                "tilingfloatdialogs" => Some("tiling.float_dialogs"),
+                "shakeenabled" => Some("shake.enabled"),
+                "shakethresholdpx" => Some("shake.threshold_px"),
+                "shakerequiredreversals" => Some("shake.required_reversals"),
+                "shakewindowms" => Some("shake.window_ms"),
+                "shakeminimizeothers" => Some("shake.minimize_others"),
+                "shakerestoreonsecondshake" => Some("shake.restore_on_second_shake"),
+                "shakeexcludealwaysontop" => Some("shake.exclude_always_on_top"),
+                "shakeexcludepinned" => Some("shake.exclude_pinned"),
+                "backgroundsmode" => Some("backgrounds.mode"),
+                "backgroundsdefaultwallpaper" => Some("backgrounds.default_wallpaper"),
+                "backgroundsfit" => Some("backgrounds.fit"),
+                "backgroundstransition" => Some("backgrounds.transition"),
+                "backgroundsslideshowintervalmin" => Some("backgrounds.slideshow_interval_min"),
+                "backgroundsslideshowshuffle" => Some("backgrounds.slideshow_shuffle"),
+                "backgroundsperdesktop" => Some("backgrounds.per_desktop"),
+                "agentenabled" => Some("agent.enabled"),
+                "agentscope" => Some("agent.scope"),
+                "agentdefaultpermission" => Some("agent.default_permission"),
+                "agentperaction" => Some("agent.per_action"),
+                "agentconfirmclose" => Some("agent.confirm_close"),
+                "agentsessiongrantminutes" => Some("agent.session_grant_minutes"),
+                "agentallowinbackground" => Some("agent.allow_in_background"),
+                "auditenabled" => Some("audit.enabled"),
+                "auditretentiondays" => Some("audit.retention_days"),
+                "auditmaxentries" => Some("audit.max_entries"),
+                "auditlogallowed" => Some("audit.log_allowed"),
+                "auditlogasked" => Some("audit.log_asked"),
+                "auditlogdenied" => Some("audit.log_denied"),
+                "auditincludewindowtitles" => Some("audit.include_window_titles"),
+                "auditredactpaths" => Some("audit.redact_paths"),
+                "auditexportformat" => Some("audit.export_format"),
+                _ => None,
+            }
+        }
+        if text.len() > MAX_CONFIG_TOTAL_BYTES {
+            return restrictive_settings();
+        }
+        // (canonical key, value, exact-spelling?)
+        let mut entries: Vec<(&'static str, &str, bool)> = Vec::new();
+        let mut excess_budget = MAX_CONFIG_EXCESS_SCAN_BYTES;
+        for (idx, line) in text.lines().enumerate() {
+            if idx >= MAX_CONFIG_LINES {
+                return restrictive_settings();
+            }
+            let excess = line.len().saturating_sub(128);
+            if excess > excess_budget {
+                return restrictive_settings();
+            }
+            excess_budget -= excess;
+            if line.len() > MAX_CONFIG_LINE_BYTES {
+                // An over-long line for a known key restricts
+                // that key; it never grants.
+                if let Some(eq) = line.find('=') {
+                    if let Some(k) = canonical_key(line[..eq].trim()) {
+                        entries.push((k, "", false));
+                        if entries.len() > MAX_CONFIG_ENTRIES {
+                            return restrictive_settings();
+                        }
+                    }
+                }
+                continue;
+            }
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -2066,400 +3586,664 @@ impl MultitaskingSettings {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
             };
-            let (k, v) = (k.trim(), v.trim());
-            if !seen_keys.insert(k) {
+            let raw_key = k.trim();
+            let Some(k) = canonical_key(raw_key) else {
+                continue;
+            };
+            entries.push((k, v.trim(), raw_key == k));
+            if entries.len() > MAX_CONFIG_ENTRIES {
+                return restrictive_settings();
+            }
+        }
+
+        fn combine_bool(entries: &[(&str, bool)], restrictive: bool) -> bool {
+            let mut result: Option<bool> = None;
+            for (v, exact) in entries {
+                let value = if *exact {
+                    match *v {
+                        "true" => true,
+                        "false" => false,
+                        _ => restrictive,
+                    }
+                } else {
+                    restrictive
+                };
+                result = Some(match result {
+                    None => value,
+                    Some(prev) => {
+                        if restrictive {
+                            prev || value
+                        } else {
+                            prev && value
+                        }
+                    }
+                });
+            }
+            result.unwrap_or(restrictive)
+        }
+        fn combine_num(
+            entries: &[(&str, bool)],
+            restrictive: i64,
+            take_max: bool,
+            lo: i64,
+            hi: i64,
+        ) -> i64 {
+            let mut result: Option<i64> = None;
+            for (v, exact) in entries {
+                let value = if *exact {
+                    v.parse::<i64>().unwrap_or(restrictive)
+                } else {
+                    restrictive
+                }
+                .clamp(lo, hi);
+                result = Some(match result {
+                    None => value,
+                    Some(prev) => {
+                        if take_max {
+                            prev.max(value)
+                        } else {
+                            prev.min(value)
+                        }
+                    }
+                });
+            }
+            result.unwrap_or(restrictive).clamp(lo, hi)
+        }
+        fn combine_enum<T: Copy + PartialEq>(
+            entries: &[(&str, bool)],
+            ordered_restrictive_first: &[T],
+            parse: impl Fn(&str) -> Option<T>,
+        ) -> T {
+            let mut best_rank = usize::MAX;
+            for (v, exact) in entries {
+                let rank = if *exact {
+                    parse(v)
+                        .and_then(|parsed| {
+                            ordered_restrictive_first.iter().position(|o| *o == parsed)
+                        })
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                best_rank = best_rank.min(rank);
+            }
+            ordered_restrictive_first[best_rank.min(ordered_restrictive_first.len() - 1)]
+        }
+
+        let mut s = MultitaskingSettings::default();
+        for key in CONFIG_KEYS {
+            let key_entries: Vec<(&str, bool)> = entries
+                .iter()
+                .filter(|(k, _, _)| k == key)
+                .map(|(_, v, exact)| (*v, *exact))
+                .collect();
+            if key_entries.is_empty() {
                 continue;
             }
-            match k {
-                "snap.enabled" => {
-                    if let Some(b) = bool_of(v) {
-                        s.snap.enabled = b
-                    }
-                }
-                "snap.snap_assist" => {
-                    if let Some(b) = bool_of(v) {
-                        s.snap.snap_assist = b
-                    }
-                }
-                "snap.show_layouts_on_hover" => {
-                    if let Some(b) = bool_of(v) {
-                        s.snap.show_layouts_on_hover = b
-                    }
-                }
-                "snap.hover_delay_ms" => {
-                    if let Ok(n) = v.parse() {
-                        s.snap.hover_delay_ms = n
-                    }
-                }
-                "snap.drag_to_edge" => {
-                    if let Some(b) = bool_of(v) {
-                        s.snap.drag_to_edge = b
-                    }
-                }
-                "snap.drag_to_corner" => {
-                    if let Some(b) = bool_of(v) {
-                        s.snap.drag_to_corner = b
-                    }
-                }
-                "snap.keyboard_shortcuts" => {
-                    if let Some(b) = bool_of(v) {
-                        s.snap.keyboard_shortcuts = b
-                    }
-                }
-                "snap.gap_px" => {
-                    if let Ok(n) = v.parse() {
-                        s.snap.gap_px = n
-                    }
-                }
+            let e = &key_entries[..];
+            macro_rules! set_bool {
+                ($field:expr, $restrictive:expr) => {
+                    $field = combine_bool(e, $restrictive)
+                };
+            }
+            macro_rules! set_num {
+                ($field:expr, $restrictive:expr, $max:expr, $lo:expr, $hi:expr) => {
+                    $field = combine_num(e, $restrictive, $max, $lo, $hi) as _
+                };
+            }
+            macro_rules! set_enum {
+                ($field:expr, $ordered:expr, $ty:ty) => {
+                    $field = combine_enum(e, $ordered, <$ty>::from_str)
+                };
+            }
+            match *key {
+                "snap.enabled" => set_bool!(s.snap.enabled, false),
+                "snap.snap_assist" => set_bool!(s.snap.snap_assist, false),
+                "snap.show_layouts_on_hover" => set_bool!(s.snap.show_layouts_on_hover, false),
+                "snap.hover_delay_ms" => set_num!(s.snap.hover_delay_ms, 2000, true, 0, 2000),
+                "snap.drag_to_edge" => set_bool!(s.snap.drag_to_edge, false),
+                "snap.drag_to_corner" => set_bool!(s.snap.drag_to_corner, false),
+                "snap.keyboard_shortcuts" => set_bool!(s.snap.keyboard_shortcuts, false),
+                "snap.gap_px" => set_num!(s.snap.gap_px, 0, false, 0, 32),
                 "snap.remember_pre_snap_size" => {
-                    if let Some(b) = bool_of(v) {
-                        s.snap.remember_pre_snap_size = b
-                    }
+                    set_bool!(s.snap.remember_pre_snap_size, false)
                 }
                 "snap.layouts" => {
-                    s.snap.layouts = v
-                        .split(',')
-                        .map(str::trim)
-                        .filter(|x| !x.is_empty())
-                        .map(str::to_string)
-                        .collect()
-                }
-                "alt_tab.enabled" => {
-                    if let Some(b) = bool_of(v) {
-                        s.alt_tab.enabled = b
+                    let mut result: Option<Vec<String>> = None;
+                    let mut restrict = false;
+                    for (v, exact) in e {
+                        if !exact || v.split(',').take(MAX_LIST_SCAN + 1).count() > MAX_LIST_SCAN {
+                            restrict = true;
+                            continue;
+                        }
+                        let mut list: Vec<String> = Vec::new();
+                        for item in v.split(',') {
+                            let item = item.trim();
+                            if snap_layout(item).is_some() && !list.iter().any(|x| x == item) {
+                                list.push(item.to_string());
+                            }
+                        }
+                        result = Some(match result {
+                            None => list,
+                            Some(prev) => prev.into_iter().filter(|x| list.contains(x)).collect(),
+                        });
+                    }
+                    if restrict {
+                        s.snap.layouts = Vec::new();
+                        s.snap.enabled = false;
+                    } else {
+                        let layouts = result.unwrap_or_default();
+                        if layouts.is_empty() && e.len() > 1 {
+                            s.snap.enabled = false;
+                        }
+                        s.snap.layouts = layouts;
                     }
                 }
-                "alt_tab.scope" => {
-                    if let Some(x) = AltTabScope::from_str(v) {
-                        s.alt_tab.scope = x
-                    }
-                }
-                "alt_tab.order" => {
-                    if let Some(x) = AltTabOrder::from_str(v) {
-                        s.alt_tab.order = x
-                    }
-                }
-                "alt_tab.show_thumbnails" => {
-                    if let Some(b) = bool_of(v) {
-                        s.alt_tab.show_thumbnails = b
-                    }
-                }
+                "alt_tab.enabled" => set_bool!(s.alt_tab.enabled, false),
+                "alt_tab.scope" => set_enum!(
+                    s.alt_tab.scope,
+                    &[
+                        AltTabScope::CurrentApp,
+                        AltTabScope::CurrentDesktop,
+                        AltTabScope::AllDesktops
+                    ],
+                    AltTabScope
+                ),
+                "alt_tab.order" => set_enum!(s.alt_tab.order, &AltTabOrder::ALL, AltTabOrder),
+                "alt_tab.show_thumbnails" => set_bool!(s.alt_tab.show_thumbnails, false),
                 "alt_tab.thumbnail_width_px" => {
-                    if let Ok(n) = v.parse() {
-                        s.alt_tab.thumbnail_width_px = n
-                    }
+                    set_num!(s.alt_tab.thumbnail_width_px, 96, false, 96, 480)
                 }
-                "alt_tab.delay_ms" => {
-                    if let Ok(n) = v.parse() {
-                        s.alt_tab.delay_ms = n
-                    }
-                }
-                "alt_tab.wrap_around" => {
-                    if let Some(b) = bool_of(v) {
-                        s.alt_tab.wrap_around = b
-                    }
-                }
-                "alt_tab.include_minimized" => {
-                    if let Some(b) = bool_of(v) {
-                        s.alt_tab.include_minimized = b
-                    }
-                }
-                "alt_tab.per_monitor" => {
-                    if let Some(b) = bool_of(v) {
-                        s.alt_tab.per_monitor = b
-                    }
-                }
-                "workspaces.mode" => {
-                    if let Some(x) = WorkspaceMode::from_str(v) {
-                        s.workspaces.mode = x
-                    }
-                }
+                "alt_tab.delay_ms" => set_num!(s.alt_tab.delay_ms, 1000, true, 0, 1000),
+                "alt_tab.wrap_around" => set_bool!(s.alt_tab.wrap_around, false),
+                "alt_tab.include_minimized" => set_bool!(s.alt_tab.include_minimized, false),
+                "alt_tab.per_monitor" => set_bool!(s.alt_tab.per_monitor, true),
+                "workspaces.mode" => set_enum!(
+                    s.workspaces.mode,
+                    &[WorkspaceMode::Fixed, WorkspaceMode::Dynamic],
+                    WorkspaceMode
+                ),
                 "workspaces.count" => {
-                    if let Ok(n) = v.parse() {
-                        s.workspaces.count = n
-                    }
+                    set_num!(s.workspaces.count, 1, false, 1, MAX_DESKTOPS as i64)
                 }
                 "workspaces.names" => {
-                    s.workspaces.names = v
-                        .split(',')
-                        .map(str::trim)
-                        .filter(|x| !x.is_empty())
-                        .map(str::to_string)
-                        .collect()
-                }
-                "workspaces.wrap_navigation" => {
-                    if let Some(b) = bool_of(v) {
-                        s.workspaces.wrap_navigation = b
+                    let mut result: Option<Vec<String>> = None;
+                    let mut restrict = false;
+                    for (v, exact) in e {
+                        if !exact || v.split(',').take(65).count() > 64 {
+                            restrict = true;
+                            continue;
+                        }
+                        let mut list: Vec<String> = Vec::new();
+                        for item in v.split(',') {
+                            let item = item.trim();
+                            if valid_workspace_name(item)
+                                && !list.iter().any(|x| x.eq_ignore_ascii_case(item))
+                            {
+                                list.push(item.to_string());
+                            }
+                        }
+                        result = Some(match result {
+                            None => list,
+                            Some(prev) => prev
+                                .into_iter()
+                                .filter(|x| list.iter().any(|y| y.eq_ignore_ascii_case(x)))
+                                .collect(),
+                        });
                     }
+                    s.workspaces.names = if restrict {
+                        Vec::new()
+                    } else {
+                        result.unwrap_or_default()
+                    };
                 }
-                "workspaces.per_monitor" => {
-                    if let Some(b) = bool_of(v) {
-                        s.workspaces.per_monitor = b
-                    }
-                }
+                "workspaces.wrap_navigation" => set_bool!(s.workspaces.wrap_navigation, false),
+                "workspaces.per_monitor" => set_bool!(s.workspaces.per_monitor, true),
                 "workspaces.switch_animation" => {
-                    if let Some(b) = bool_of(v) {
-                        s.workspaces.switch_animation = b
-                    }
+                    set_bool!(s.workspaces.switch_animation, false)
                 }
-                "workspaces.taskbar_scope" => {
-                    if let Some(x) = TaskbarScope::from_str(v) {
-                        s.workspaces.taskbar_scope = x
-                    }
-                }
+                "workspaces.taskbar_scope" => set_enum!(
+                    s.workspaces.taskbar_scope,
+                    &[TaskbarScope::CurrentDesktop, TaskbarScope::AllDesktops],
+                    TaskbarScope
+                ),
                 "workspaces.pinned_on_all_desktops" => {
-                    if let Some(b) = bool_of(v) {
-                        s.workspaces.pinned_on_all_desktops = b
-                    }
+                    set_bool!(s.workspaces.pinned_on_all_desktops, false)
                 }
                 "workspaces.auto_remove_empty" => {
-                    if let Some(b) = bool_of(v) {
-                        s.workspaces.auto_remove_empty = b
-                    }
+                    set_bool!(s.workspaces.auto_remove_empty, true)
                 }
                 "workspaces.remember_last_active" => {
-                    if let Some(b) = bool_of(v) {
-                        s.workspaces.remember_last_active = b
-                    }
+                    set_bool!(s.workspaces.remember_last_active, false)
                 }
-                "tiling.mode" => {
-                    if let Some(x) = TilingMode::from_str(v) {
-                        s.tiling.mode = x
-                    }
-                }
+                "tiling.mode" => set_enum!(
+                    s.tiling.mode,
+                    &[TilingMode::Floating, TilingMode::Hybrid, TilingMode::Tiling],
+                    TilingMode
+                ),
                 "tiling.algorithm" => {
-                    if let Some(x) = TilingAlgorithm::from_str(v) {
-                        s.tiling.algorithm = x
-                    }
+                    set_enum!(s.tiling.algorithm, &TilingAlgorithm::ALL, TilingAlgorithm)
                 }
-                "tiling.inner_gap_px" => {
-                    if let Ok(n) = v.parse() {
-                        s.tiling.inner_gap_px = n
-                    }
-                }
-                "tiling.outer_gap_px" => {
-                    if let Ok(n) = v.parse() {
-                        s.tiling.outer_gap_px = n
-                    }
-                }
+                "tiling.inner_gap_px" => set_num!(s.tiling.inner_gap_px, 0, false, 0, 64),
+                "tiling.outer_gap_px" => set_num!(s.tiling.outer_gap_px, 0, false, 0, 64),
                 "tiling.master_ratio_pct" => {
-                    if let Ok(n) = v.parse() {
-                        s.tiling.master_ratio_pct = n
-                    }
+                    set_num!(s.tiling.master_ratio_pct, 20, false, 20, 80)
                 }
-                "tiling.master_count" => {
-                    if let Ok(n) = v.parse() {
-                        s.tiling.master_count = n
-                    }
-                }
-                "tiling.border_width_px" => {
-                    if let Ok(n) = v.parse() {
-                        s.tiling.border_width_px = n
-                    }
-                }
+                "tiling.master_count" => set_num!(s.tiling.master_count, 1, false, 1, 4),
+                "tiling.border_width_px" => set_num!(s.tiling.border_width_px, 0, false, 0, 8),
                 "tiling.focus_follows_mouse" => {
-                    if let Some(b) = bool_of(v) {
-                        s.tiling.focus_follows_mouse = b
-                    }
+                    set_bool!(s.tiling.focus_follows_mouse, false)
                 }
                 "tiling.focus_delay_ms" => {
-                    if let Ok(n) = v.parse() {
-                        s.tiling.focus_delay_ms = n
-                    }
+                    set_num!(s.tiling.focus_delay_ms, 2000, true, 0, 2000)
                 }
-                "tiling.new_window" => {
-                    if let Some(x) = NewWindowPlacement::from_str(v) {
-                        s.tiling.new_window = x
-                    }
-                }
-                "tiling.smart_gaps" => {
-                    if let Some(b) = bool_of(v) {
-                        s.tiling.smart_gaps = b
-                    }
-                }
-                "tiling.float_dialogs" => {
-                    if let Some(b) = bool_of(v) {
-                        s.tiling.float_dialogs = b
-                    }
-                }
-                "shake.enabled" => {
-                    if let Some(b) = bool_of(v) {
-                        s.shake.enabled = b
-                    }
-                }
-                "shake.threshold_px" => {
-                    if let Ok(n) = v.parse() {
-                        s.shake.threshold_px = n
-                    }
-                }
+                "tiling.new_window" => set_enum!(
+                    s.tiling.new_window,
+                    &NewWindowPlacement::ALL,
+                    NewWindowPlacement
+                ),
+                "tiling.smart_gaps" => set_bool!(s.tiling.smart_gaps, false),
+                "tiling.float_dialogs" => set_bool!(s.tiling.float_dialogs, true),
+                "shake.enabled" => set_bool!(s.shake.enabled, false),
+                "shake.threshold_px" => set_num!(s.shake.threshold_px, 200, true, 8, 200),
                 "shake.required_reversals" => {
-                    if let Ok(n) = v.parse() {
-                        s.shake.required_reversals = n
-                    }
+                    set_num!(s.shake.required_reversals, 8, true, 2, 8)
                 }
-                "shake.window_ms" => {
-                    if let Ok(n) = v.parse() {
-                        s.shake.window_ms = n
-                    }
-                }
-                "shake.minimize_others" => {
-                    if let Some(b) = bool_of(v) {
-                        s.shake.minimize_others = b
-                    }
-                }
+                "shake.window_ms" => set_num!(s.shake.window_ms, 300, false, 300, 3000),
+                "shake.minimize_others" => set_bool!(s.shake.minimize_others, false),
                 "shake.restore_on_second_shake" => {
-                    if let Some(b) = bool_of(v) {
-                        s.shake.restore_on_second_shake = b
-                    }
+                    set_bool!(s.shake.restore_on_second_shake, false)
                 }
                 "shake.exclude_always_on_top" => {
-                    if let Some(b) = bool_of(v) {
-                        s.shake.exclude_always_on_top = b
-                    }
+                    set_bool!(s.shake.exclude_always_on_top, true)
                 }
-                "shake.exclude_pinned" => {
-                    if let Some(b) = bool_of(v) {
-                        s.shake.exclude_pinned = b
-                    }
-                }
-                "backgrounds.mode" => {
-                    if let Some(x) = BackgroundMode::from_str(v) {
-                        s.backgrounds.mode = x
-                    }
-                }
+                "shake.exclude_pinned" => set_bool!(s.shake.exclude_pinned, true),
+                "backgrounds.mode" => set_enum!(
+                    s.backgrounds.mode,
+                    &[
+                        BackgroundMode::SameEverywhere,
+                        BackgroundMode::PerDesktop,
+                        BackgroundMode::Slideshow
+                    ],
+                    BackgroundMode
+                ),
                 "backgrounds.default_wallpaper" => {
-                    if valid_wallpaper(v) {
-                        s.backgrounds.default_wallpaper = v.to_string()
+                    let mut chosen: Option<&str> = None;
+                    let mut restrict = false;
+                    for (v, exact) in e {
+                        if !exact || !valid_wallpaper(v) {
+                            restrict = true;
+                        } else if chosen.is_some_and(|c| c != *v) {
+                            restrict = true;
+                        } else {
+                            chosen = Some(v);
+                        }
                     }
+                    s.backgrounds.default_wallpaper = if restrict {
+                        BackgroundSettings::default().default_wallpaper
+                    } else {
+                        chosen.unwrap_or("deep-sea").to_string()
+                    };
                 }
                 "backgrounds.fit" => {
-                    if let Some(x) = BackgroundFit::from_str(v) {
-                        s.backgrounds.fit = x
-                    }
+                    set_enum!(s.backgrounds.fit, &BackgroundFit::ALL, BackgroundFit)
                 }
-                "backgrounds.transition" => {
-                    if let Some(x) = BackgroundTransition::from_str(v) {
-                        s.backgrounds.transition = x
-                    }
-                }
+                "backgrounds.transition" => set_enum!(
+                    s.backgrounds.transition,
+                    &BackgroundTransition::ALL,
+                    BackgroundTransition
+                ),
                 "backgrounds.slideshow_interval_min" => {
-                    if let Ok(n) = v.parse() {
-                        s.backgrounds.slideshow_interval_min = n
-                    }
+                    set_num!(s.backgrounds.slideshow_interval_min, 1440, true, 1, 1440)
                 }
                 "backgrounds.slideshow_shuffle" => {
-                    if let Some(b) = bool_of(v) {
-                        s.backgrounds.slideshow_shuffle = b
-                    }
+                    set_bool!(s.backgrounds.slideshow_shuffle, false)
                 }
                 "backgrounds.per_desktop" => {
-                    s.backgrounds.per_desktop = v
-                        .split(';')
-                        .filter_map(|item| {
-                            let mut parts = item.split('|');
-                            let desktop: usize = parts.next()?.trim().parse().ok()?;
-                            let wallpaper = parts.next()?.trim().to_string();
-                            let fit = BackgroundFit::from_str(parts.next()?)
-                                .unwrap_or(BackgroundFit::Fill);
-                            Some(DesktopBackground {
-                                desktop,
-                                wallpaper,
-                                fit,
-                            })
-                        })
-                        .collect()
-                }
-                "agent.enabled" => {
-                    if let Some(b) = bool_of(v) {
-                        s.agent.enabled = b
+                    let mut result: Option<Vec<DesktopBackground>> = None;
+                    let mut restrict = false;
+                    for (v, exact) in e {
+                        if !exact || v.split(';').take(65).count() > 64 {
+                            restrict = true;
+                            continue;
+                        }
+                        let mut list: Vec<DesktopBackground> = Vec::new();
+                        if !v.is_empty() {
+                            for item in v.split(';') {
+                                let mut parts = item.split('|');
+                                let parsed = (|| {
+                                    let desktop: usize = parts.next()?.trim().parse().ok()?;
+                                    let wallpaper = parts.next()?.trim();
+                                    let fit = BackgroundFit::from_str(parts.next()?)?;
+                                    if parts.next().is_some()
+                                        || desktop >= MAX_DESKTOPS
+                                        || !valid_wallpaper(wallpaper)
+                                    {
+                                        return None;
+                                    }
+                                    Some(DesktopBackground {
+                                        desktop,
+                                        wallpaper: wallpaper.to_string(),
+                                        fit,
+                                    })
+                                })();
+                                if let Some(entry) = parsed {
+                                    if !list.iter().any(|x| x.desktop == entry.desktop) {
+                                        list.push(entry);
+                                    }
+                                }
+                            }
+                        }
+                        result = Some(match result {
+                            None => list,
+                            Some(prev) => prev.into_iter().filter(|x| list.contains(x)).collect(),
+                        });
                     }
+                    s.backgrounds.per_desktop = if restrict {
+                        Vec::new()
+                    } else {
+                        result.unwrap_or_default()
+                    };
                 }
-                "agent.scope" => {
-                    if let Some(x) = AgentScope::from_str(v) {
-                        s.agent.scope = x
-                    }
-                }
+                "agent.enabled" => set_bool!(s.agent.enabled, false),
+                "agent.scope" => set_enum!(
+                    s.agent.scope,
+                    &[
+                        AgentScope::OwnWindows,
+                        AgentScope::CurrentDesktop,
+                        AgentScope::AllDesktops
+                    ],
+                    AgentScope
+                ),
                 "agent.default_permission" => {
-                    if let Some(x) = Permission::from_str(v) {
-                        s.agent.default_permission = x
-                    }
+                    set_enum!(s.agent.default_permission, &Permission::ALL, Permission)
                 }
                 "agent.per_action" => {
-                    let parsed: Vec<(AgentAction, Permission)> = v
-                        .split(',')
-                        .filter_map(|item| {
-                            let (a, p) = item.split_once(':')?;
-                            Some((AgentAction::from_str(a)?, Permission::from_str(p)?))
-                        })
-                        .collect();
-                    if !parsed.is_empty() {
-                        s.agent.per_action = parsed;
+                    let mut lists: Vec<Vec<(AgentAction, Permission)>> = Vec::new();
+                    let mut restrict = false;
+                    for (v, exact) in e {
+                        if !exact || v.split(',').take(MAX_LIST_SCAN + 1).count() > MAX_LIST_SCAN {
+                            restrict = true;
+                            continue;
+                        }
+                        if v.is_empty() {
+                            lists.push(Vec::new());
+                            continue;
+                        }
+                        let mut list = Vec::new();
+                        for item in v.split(',') {
+                            let parsed = item.split_once(':').and_then(|(a, p)| {
+                                Some((AgentAction::from_str(a)?, Permission::from_str(p)?))
+                            });
+                            match parsed {
+                                Some(pair) => list.push(pair),
+                                // A malformed item could be a
+                                // dropped Deny: fail closed.
+                                None => restrict = true,
+                            }
+                        }
+                        lists.push(list);
+                    }
+                    if restrict {
+                        s.agent.per_action = AgentAction::ALL
+                            .iter()
+                            .map(|a| (*a, Permission::Deny))
+                            .collect();
+                        s.agent.default_permission = Permission::Deny;
+                    } else if lists.len() == 1 {
+                        s.agent.per_action = lists.into_iter().next().unwrap_or_default();
+                    } else if !lists.is_empty() {
+                        // Union, most-restrictive per action; an
+                        // action missing from a list counts as
+                        // Ask there, so duplicates never grant.
+                        s.agent.per_action = AgentAction::ALL
+                            .iter()
+                            .filter_map(|action| {
+                                let mut perm: Option<Permission> = None;
+                                for list in &lists {
+                                    let here = list
+                                        .iter()
+                                        .filter(|(a, _)| a == action)
+                                        .map(|(_, p)| *p)
+                                        .min()
+                                        .unwrap_or(Permission::Ask);
+                                    perm = Some(perm.map_or(here, |prev| prev.min(here)));
+                                }
+                                let mentioned =
+                                    lists.iter().any(|l| l.iter().any(|(a, _)| a == action));
+                                mentioned.then_some((*action, perm.unwrap_or(Permission::Ask)))
+                            })
+                            .collect();
                     }
                 }
-                "agent.confirm_close" => {
-                    if let Some(b) = bool_of(v) {
-                        s.agent.confirm_close = b
-                    }
-                }
+                "agent.confirm_close" => set_bool!(s.agent.confirm_close, true),
                 "agent.session_grant_minutes" => {
-                    if let Ok(n) = v.parse() {
-                        s.agent.session_grant_minutes = n
-                    }
+                    set_num!(s.agent.session_grant_minutes, 0, false, 0, 480)
                 }
-                "agent.allow_in_background" => {
-                    if let Some(b) = bool_of(v) {
-                        s.agent.allow_in_background = b
-                    }
-                }
-                "audit.enabled" => {
-                    if let Some(b) = bool_of(v) {
-                        s.audit.enabled = b
-                    }
-                }
-                "audit.retention_days" => {
-                    if let Ok(n) = v.parse() {
-                        s.audit.retention_days = n
-                    }
-                }
+                "agent.allow_in_background" => set_bool!(s.agent.allow_in_background, false),
+                "audit.enabled" => set_bool!(s.audit.enabled, true),
+                "audit.retention_days" => set_num!(s.audit.retention_days, 1, false, 1, 365),
                 "audit.max_entries" => {
-                    if let Ok(n) = v.parse() {
-                        s.audit.max_entries = n
-                    }
+                    set_num!(s.audit.max_entries, 100, false, 100, 100_000)
                 }
-                "audit.log_allowed" => {
-                    if let Some(b) = bool_of(v) {
-                        s.audit.log_allowed = b
-                    }
-                }
-                "audit.log_asked" => {
-                    if let Some(b) = bool_of(v) {
-                        s.audit.log_asked = b
-                    }
-                }
-                "audit.log_denied" => {
-                    if let Some(b) = bool_of(v) {
-                        s.audit.log_denied = b
-                    }
-                }
+                "audit.log_allowed" => set_bool!(s.audit.log_allowed, true),
+                "audit.log_asked" => set_bool!(s.audit.log_asked, true),
+                "audit.log_denied" => set_bool!(s.audit.log_denied, true),
                 "audit.include_window_titles" => {
-                    if let Some(b) = bool_of(v) {
-                        s.audit.include_window_titles = b
-                    }
+                    set_bool!(s.audit.include_window_titles, false)
                 }
-                "audit.redact_paths" => {
-                    if let Some(b) = bool_of(v) {
-                        s.audit.redact_paths = b
-                    }
-                }
-                "audit.export_format" => {
-                    if let Some(x) = AuditExportFormat::from_str(v) {
-                        s.audit.export_format = x
-                    }
-                }
+                "audit.redact_paths" => set_bool!(s.audit.redact_paths, true),
+                "audit.export_format" => set_enum!(
+                    s.audit.export_format,
+                    &AuditExportFormat::ALL,
+                    AuditExportFormat
+                ),
                 _ => {}
             }
         }
         s.sanitized()
+    }
+}
+
+// ------------------------------------------------------------------
+// Bounded Debug for string/vec-bearing types: forged pub fields
+// must not produce unbounded log output, and audit material is
+// credential-redacted in Debug as on insert.
+// ------------------------------------------------------------------
+
+impl fmt::Debug for SnapSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SnapSettings")
+            .field("enabled", &self.enabled)
+            .field("snap_assist", &self.snap_assist)
+            .field("show_layouts_on_hover", &self.show_layouts_on_hover)
+            .field("hover_delay_ms", &self.hover_delay_ms)
+            .field("drag_to_edge", &self.drag_to_edge)
+            .field("drag_to_corner", &self.drag_to_corner)
+            .field("keyboard_shortcuts", &self.keyboard_shortcuts)
+            .field("gap_px", &self.gap_px)
+            .field("remember_pre_snap_size", &self.remember_pre_snap_size)
+            .field(
+                "layouts",
+                &bounded_debug_items(&self.layouts, |id| bounded_echo(id)),
+            )
+            .finish()
+    }
+}
+
+impl fmt::Debug for WindowRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WindowRef")
+            .field("id", &self.id)
+            .field("title", &bounded_detail_render(&self.title, 128, true))
+            .field("app", &bounded_echo(&self.app))
+            .field("desktop", &self.desktop)
+            .field("minimized", &self.minimized)
+            .field("last_used_ms", &self.last_used_ms)
+            .field("created_ms", &self.created_ms)
+            .finish()
+    }
+}
+
+impl fmt::Debug for WorkspaceSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkspaceSettings")
+            .field("mode", &self.mode)
+            .field("count", &self.count)
+            .field(
+                "names",
+                &bounded_debug_items(&self.names, |n| bounded_echo(n)),
+            )
+            .field("wrap_navigation", &self.wrap_navigation)
+            .field("per_monitor", &self.per_monitor)
+            .field("switch_animation", &self.switch_animation)
+            .field("taskbar_scope", &self.taskbar_scope)
+            .field("pinned_on_all_desktops", &self.pinned_on_all_desktops)
+            .field("auto_remove_empty", &self.auto_remove_empty)
+            .field("remember_last_active", &self.remember_last_active)
+            .finish()
+    }
+}
+
+impl fmt::Debug for DesktopBackground {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DesktopBackground")
+            .field("desktop", &self.desktop)
+            .field("wallpaper", &bounded_render(&self.wallpaper, 128))
+            .field("fit", &self.fit)
+            .finish()
+    }
+}
+
+impl fmt::Debug for BackgroundSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BackgroundSettings")
+            .field("mode", &self.mode)
+            .field(
+                "default_wallpaper",
+                &bounded_render(&self.default_wallpaper, 128),
+            )
+            .field("fit", &self.fit)
+            .field("transition", &self.transition)
+            .field("slideshow_interval_min", &self.slideshow_interval_min)
+            .field("slideshow_shuffle", &self.slideshow_shuffle)
+            .field(
+                "per_desktop",
+                &bounded_debug_items(&self.per_desktop, |e| format!("{e:?}")),
+            )
+            .finish()
+    }
+}
+
+impl fmt::Debug for AgentSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AgentSettings")
+            .field("enabled", &self.enabled)
+            .field("scope", &self.scope)
+            .field("default_permission", &self.default_permission)
+            .field(
+                "per_action",
+                &bounded_debug_items(&self.per_action, |(a, p)| format!("({a:?}, {p:?})")),
+            )
+            .field("confirm_close", &self.confirm_close)
+            .field("session_grant_minutes", &self.session_grant_minutes)
+            .field("allow_in_background", &self.allow_in_background)
+            .finish()
+    }
+}
+
+impl fmt::Debug for AuditEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuditEntry")
+            .field("timestamp_ms", &self.timestamp_ms)
+            .field("agent_id", &bounded_detail_render(&self.agent_id, 64, true))
+            .field("action", &self.action)
+            .field("decision", &self.decision)
+            .field(
+                "window_title",
+                &self
+                    .window_title
+                    .as_ref()
+                    .map(|t| bounded_detail_render(t, 200, true)),
+            )
+            .field("detail", &bounded_detail_render(&self.detail, 200, true))
+            .finish()
+    }
+}
+
+impl fmt::Debug for AuditLog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuditLog")
+            .field(
+                "entries",
+                &bounded_debug_items(&self.entries, |e| format!("{e:?}")),
+            )
+            .finish()
+    }
+}
+
+impl fmt::Debug for MultitaskingSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MultitaskingSettings")
+            .field("snap", &self.snap)
+            .field("alt_tab", &self.alt_tab)
+            .field("workspaces", &self.workspaces)
+            .field("tiling", &self.tiling)
+            .field("shake", &self.shake)
+            .field("backgrounds", &self.backgrounds)
+            .field("agent", &self.agent)
+            .field("audit", &self.audit)
+            .finish()
+    }
+}
+
+impl fmt::Debug for ValidationIssue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ValidationIssue")
+            .field("field", &self.field)
+            .field("severity", &self.severity)
+            .field("message", &bounded_echo(&self.message))
+            .finish()
+    }
+}
+
+impl fmt::Debug for RowKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RowKind::Info(v) => f
+                .debug_tuple("Info")
+                .field(&bounded_render(v, 128))
+                .finish(),
+            RowKind::Toggle { on, locked } => f
+                .debug_struct("Toggle")
+                .field("on", on)
+                .field("locked", locked)
+                .finish(),
+            RowKind::Choice { options, selected } => f
+                .debug_struct("Choice")
+                .field(
+                    "options",
+                    &bounded_debug_items(options, |o| bounded_echo(o)),
+                )
+                .field("selected", selected)
+                .finish(),
+            RowKind::Stepper { label, frac } => f
+                .debug_struct("Stepper")
+                .field("label", &bounded_echo(label))
+                .field("frac", frac)
+                .finish(),
+        }
+    }
+}
+
+impl fmt::Debug for Row {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Row")
+            .field("id", &bounded_echo(&self.id))
+            .field("label", &bounded_echo(&self.label))
+            .field("desc", &bounded_echo(&self.desc))
+            .field("kind", &self.kind)
+            .finish()
     }
 }
 
@@ -2504,7 +4288,7 @@ impl Section {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum RowKind {
     Info(String),
     Toggle {
@@ -2521,7 +4305,7 @@ pub enum RowKind {
     },
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Row {
     pub id: String,
     pub label: String,
@@ -2531,9 +4315,9 @@ pub struct Row {
 
 fn toggle(id: &str, label: &str, desc: &str, on: bool) -> Row {
     Row {
-        id: id.into(),
-        label: label.into(),
-        desc: desc.into(),
+        id: bounded_render(id, 64),
+        label: bounded_render(label, 128),
+        desc: bounded_render(desc, 256),
         kind: RowKind::Toggle { on, locked: false },
     }
 }
@@ -2548,9 +4332,9 @@ fn choice<T: Copy>(
     eq: impl Fn(T, T) -> bool,
 ) -> Row {
     Row {
-        id: id.into(),
-        label: label.into(),
-        desc: desc.into(),
+        id: bounded_render(id, 64),
+        label: bounded_render(label, 128),
+        desc: bounded_render(desc, 256),
         kind: RowKind::Choice {
             options: all.iter().map(|v| label_of(*v).to_string()).collect(),
             selected: all.iter().position(|v| eq(*v, current)).unwrap_or(0),
@@ -2560,22 +4344,26 @@ fn choice<T: Copy>(
 
 fn stepper(id: &str, label: &str, desc: &str, value_label: String, frac: f32) -> Row {
     Row {
-        id: id.into(),
-        label: label.into(),
-        desc: desc.into(),
+        id: bounded_render(id, 64),
+        label: bounded_render(label, 128),
+        desc: bounded_render(desc, 256),
         kind: RowKind::Stepper {
-            label: value_label,
-            frac: frac.clamp(0.0, 1.0),
+            label: bounded_render(&value_label, 64),
+            frac: if frac.is_finite() {
+                frac.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
         },
     }
 }
 
 fn info(id: &str, label: &str, desc: &str, value: String) -> Row {
     Row {
-        id: id.into(),
-        label: label.into(),
-        desc: desc.into(),
-        kind: RowKind::Info(value),
+        id: bounded_render(id, 64),
+        label: bounded_render(label, 128),
+        desc: bounded_render(desc, 256),
+        kind: RowKind::Info(bounded_render(&value, 512)),
     }
 }
 
@@ -2642,6 +4430,7 @@ pub fn rows(section: Section, s: &MultitaskingSettings) -> Vec<Row> {
                 s.snap
                     .layouts
                     .iter()
+                    .take(64)
                     .filter_map(|id| snap_layout(id).map(|l| l.label))
                     .collect::<Vec<_>>()
                     .join(", "),
@@ -2683,7 +4472,7 @@ pub fn rows(section: Section, s: &MultitaskingSettings) -> Vec<Row> {
                 "Thumbnail width",
                 STORED,
                 format!("{} px", s.alt_tab.thumbnail_width_px),
-                (s.alt_tab.thumbnail_width_px - 96) as f32 / 384.0,
+                (s.alt_tab.thumbnail_width_px.clamp(96, 480) - 96) as f32 / 384.0,
             ),
             stepper(
                 "alt_tab.delay_ms",
@@ -2725,14 +4514,14 @@ pub fn rows(section: Section, s: &MultitaskingSettings) -> Vec<Row> {
                 "workspaces.count",
                 "Number of desktops",
                 "Fixed count, or the dynamic maximum",
-                format!("{}", s.workspaces.count),
-                s.workspaces.count as f32 / MAX_DESKTOPS as f32,
+                format!("{}", s.workspaces.count.clamp(1, MAX_DESKTOPS)),
+                s.workspaces.count.clamp(1, MAX_DESKTOPS) as f32 / MAX_DESKTOPS as f32,
             ),
             info(
                 "workspaces.names",
                 "Desktop names",
                 "Unnamed desktops show as Desktop N",
-                (0..s.workspaces.count)
+                (0..s.workspaces.count.clamp(1, MAX_DESKTOPS))
                     .map(|i| s.workspaces.name_for(i))
                     .collect::<Vec<_>>()
                     .join(", "),
@@ -2821,7 +4610,7 @@ pub fn rows(section: Section, s: &MultitaskingSettings) -> Vec<Row> {
                 "Master area width",
                 "Master + stack layout",
                 format!("{}%", s.tiling.master_ratio_pct),
-                (s.tiling.master_ratio_pct - 20) as f32 / 60.0,
+                (s.tiling.master_ratio_pct.clamp(20, 80) - 20) as f32 / 60.0,
             ),
             stepper(
                 "tiling.master_count",
@@ -2896,7 +4685,7 @@ pub fn rows(section: Section, s: &MultitaskingSettings) -> Vec<Row> {
                 "Shake sensitivity",
                 "Travel needed per shake leg; lower is more sensitive",
                 format!("{} px", s.shake.threshold_px),
-                (s.shake.threshold_px - 8) as f32 / 192.0,
+                (s.shake.threshold_px.clamp(8, 200) - 8) as f32 / 192.0,
             ),
             stepper(
                 "shake.required_reversals",
@@ -2910,7 +4699,7 @@ pub fn rows(section: Section, s: &MultitaskingSettings) -> Vec<Row> {
                 "Shake time window",
                 "All direction changes must fit inside it",
                 format!("{} ms", s.shake.window_ms),
-                (s.shake.window_ms - 300) as f32 / 2700.0,
+                (s.shake.window_ms.clamp(300, 3000) - 300) as f32 / 2700.0,
             ),
             toggle(
                 "shake.exclude_always_on_top",
@@ -2940,7 +4729,7 @@ pub fn rows(section: Section, s: &MultitaskingSettings) -> Vec<Row> {
                     "backgrounds.default_wallpaper",
                     "Default wallpaper",
                     "Used wherever no per-desktop wallpaper is set",
-                    s.backgrounds.default_wallpaper.clone(),
+                    bounded_render(&s.backgrounds.default_wallpaper, 512),
                 ),
                 choice(
                     "backgrounds.fit",
@@ -2974,7 +4763,7 @@ pub fn rows(section: Section, s: &MultitaskingSettings) -> Vec<Row> {
                     s.backgrounds.slideshow_shuffle,
                 ),
             ];
-            for i in 0..s.workspaces.count {
+            for i in 0..s.workspaces.count.clamp(1, MAX_DESKTOPS) {
                 let (wallpaper, fit) = s.backgrounds.for_desktop(i);
                 v.push(info(
                     &format!("backgrounds.desktop.{i}"),
@@ -3156,6 +4945,12 @@ fn on_off(b: bool) -> &'static str {
 /// so no interaction can leave an unsafe configuration behind.
 /// Unknown/info rows are no-ops with an empty status.
 pub fn apply(s: &mut MultitaskingSettings, id: &str, action: Action) -> (Effect, String) {
+    if id.len() > 64 || has_forbidden_text_char(id) {
+        return (Effect::None, String::new());
+    }
+    // Bound forged state in place (no flood clone) before any
+    // interaction; benign settings are unchanged.
+    *s = std::mem::take(s).sanitized();
     // Per-agent-action permission rows have dynamic ids.
     if let Some(slug) = id.strip_prefix("agent.action.") {
         if let (Some(agent_action), Action::Choice(i)) = (AgentAction::from_str(slug), action) {
@@ -3167,7 +4962,7 @@ pub fn apply(s: &mut MultitaskingSettings, id: &str, action: Action) -> (Effect,
             if let Some(p) = options.get(i) {
                 s.agent.set_permission(agent_action, *p);
             }
-            *s = s.clone().sanitized();
+            *s = std::mem::take(s).sanitized();
             return (
                 Effect::AgentPolicy,
                 format!(
@@ -3185,7 +4980,7 @@ pub fn apply(s: &mut MultitaskingSettings, id: &str, action: Action) -> (Effect,
             if action == Action::Toggle {
                 $field = !$field;
                 let status = format!("{} {}", $label, on_off($field));
-                *s = s.clone().sanitized();
+                *s = std::mem::take(s).sanitized();
                 return ($effect, status);
             }
         };
@@ -3197,7 +4992,7 @@ pub fn apply(s: &mut MultitaskingSettings, id: &str, action: Action) -> (Effect,
                     $field = *v;
                 }
                 let status = format!("{}: {}", $label, $field.label());
-                *s = s.clone().sanitized();
+                *s = std::mem::take(s).sanitized();
                 return ($effect, status);
             }
         };
@@ -3207,7 +5002,7 @@ pub fn apply(s: &mut MultitaskingSettings, id: &str, action: Action) -> (Effect,
             if let Action::Step(d) = action {
                 $field = ($field as i64 + d as i64 * $by as i64).clamp($lo as i64, $hi as i64) as _;
                 let status = format!($fmt, $field);
-                *s = s.clone().sanitized();
+                *s = std::mem::take(s).sanitized();
                 return ($effect, status);
             }
         };
@@ -3506,7 +5301,7 @@ pub fn apply(s: &mut MultitaskingSettings, id: &str, action: Action) -> (Effect,
                     s.agent.default_permission = *p;
                 }
                 let status = format!("Default permission: {}", s.agent.default_permission.label());
-                *s = s.clone().sanitized();
+                *s = std::mem::take(s).sanitized();
                 return (Effect::AgentPolicy, status);
             }
         }
@@ -3538,7 +5333,7 @@ pub fn apply(s: &mut MultitaskingSettings, id: &str, action: Action) -> (Effect,
                 }
                 s.audit.enabled = !s.audit.enabled;
                 let status = format!("Audit log {}", on_off(s.audit.enabled));
-                *s = s.clone().sanitized();
+                *s = std::mem::take(s).sanitized();
                 return (Effect::Audit, status);
             }
         }
@@ -3632,7 +5427,8 @@ mod tests {
         assert_eq!(s.audit.retention_days, 1);
         assert_eq!(s.backgrounds.per_desktop.len(), 1);
         assert_eq!(s.backgrounds.per_desktop[0].wallpaper, "sunset");
-        assert_eq!(s.shake.threshold_px, ShakeSettings::default().threshold_px);
+        // Wrong-typed values fail closed to the restrictive bound.
+        assert_eq!(s.shake.threshold_px, 200);
         assert!(s.is_valid(), "{:?}", s.validate());
         // Sanitizing is idempotent and text round-trips.
         assert_eq!(s.clone().sanitized(), s);
@@ -3941,7 +5737,7 @@ mod tests {
         );
         let out = log.export(&json);
         assert_eq!(out.lines().count(), 1);
-        assert!(out.contains("\\\"") && out.contains("\\n"));
+        assert!(!out.contains("forged\":1}\n{")); // no forged second line
     }
 
     #[test]
@@ -4069,7 +5865,7 @@ pub fn apply_multitasking_with(
                     "workspace count",
                     "org.gnome.desktop.wm.preferences",
                     "num-workspaces",
-                    &s.workspaces.count.clamp(1, 36).to_string(),
+                    &s.workspaces.count.clamp(1, MAX_DESKTOPS).to_string(),
                 );
             } else {
                 a.leg_refused(
@@ -4077,18 +5873,21 @@ pub fn apply_multitasking_with(
                     "GNOME dynamic workspaces ignore a fixed count",
                 );
             }
-            let names: Vec<&str> = s
-                .workspaces
-                .names
-                .iter()
-                .map(|n| n.as_str())
-                .filter(|n| {
-                    !n.is_empty()
-                        && n.len() <= 64
-                        && !n.chars().any(|c| c.is_control() || c == '\'' || c == '"')
-                })
-                .collect();
-            if names.len() == s.workspaces.names.len() && !names.is_empty() {
+            // Judge argv material before collecting it: count
+            // by length first, each name a visible-alphanumeric
+            // identity with no quote/backslash/invisible
+            // material that could break GVariant text.
+            let names_ok = s.workspaces.names.len() <= MAX_DESKTOPS
+                && s.workspaces
+                    .names
+                    .iter()
+                    .all(|n| valid_workspace_name(n) && !n.contains(['\'', '"', '\\']));
+            let names: Vec<&str> = if names_ok {
+                s.workspaces.names.iter().map(|n| n.as_str()).collect()
+            } else {
+                Vec::new()
+            };
+            if names_ok && !names.is_empty() {
                 let value = format!(
                     "[{}]",
                     names
@@ -4441,9 +6240,12 @@ mod proof29_tests {
             "second per_action line granted focus-window"
         );
         assert!(!s.snap.enabled, "duplicate enabled snap");
-        assert_eq!(s.snap.layouts, vec!["halves".to_string()]);
-        assert_eq!(s.backgrounds.per_desktop.len(), 1);
-        assert_eq!(s.backgrounds.per_desktop[0].wallpaper, "wall-a.png");
+        // Duplicate lists intersect most-restrictive: no common
+        // layout remains and snap stays off.
+        assert!(s.snap.layouts.is_empty());
+        // Duplicate per-desktop lists intersect: differing
+        // wallpapers for one desktop keep neither.
+        assert!(s.backgrounds.per_desktop.is_empty());
     }
 
     #[test]
@@ -4476,5 +6278,316 @@ mod lane3_1511_tests {
             };
             assert_eq!(tiling_rects(&s, area, usize::MAX).len(), 512);
         }
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[test]
+    fn invisible_class_and_identity_refusal() {
+        for c in [
+            '\u{115f}',
+            '\u{1160}',
+            '\u{3164}',
+            '\u{ffa0}',
+            '\u{2800}',
+            '\u{e0041}',
+            '\u{fe0f}',
+            '\u{034f}',
+            '\u{17b4}',
+            '\u{180e}',
+            '\u{2065}',
+            '\u{fff0}',
+            '\u{2028}',
+            '\u{00ad}',
+            '\u{200b}',
+            '\u{202e}',
+            '\u{feff}',
+        ] {
+            assert!(is_invisible_char(c), "U+{:04X}", c as u32);
+        }
+        assert!(!is_invisible_char('a'));
+        // Invisible/punctuation-only identities refuse everywhere.
+        assert!(snap_layout("\u{115f}").is_none());
+        assert!(AltTabScope::from_str("all\u{200b}-desktops").is_none());
+        let mut w = WorkspaceSettings::default();
+        w.names = vec!["\u{3164}\u{ffa0}".into(), "---".into(), "Work 1".into()];
+        assert_eq!(w.name_for(0), "Desktop 1");
+        assert_eq!(w.name_for(1), "Desktop 2");
+        assert_eq!(w.name_for(2), "Work 1");
+        let s = w.clone();
+        let mut m = MultitaskingSettings::default();
+        m.workspaces = s;
+        assert_eq!(m.sanitized().workspaces.names, ["Work 1"]);
+        assert!(!valid_wallpaper("\u{2800}"));
+        assert!(valid_wallpaper("/home/u/wall-1.png"));
+        // Benign twins exact.
+        assert_eq!(bounded_render("Work 1", 32), "Work 1");
+        assert_eq!(bounded_echo("halves"), "halves");
+    }
+
+    #[test]
+    fn bounded_render_debug_and_floods() {
+        let flood = "z".repeat(100_000);
+        let rendered = bounded_render(&flood, 32);
+        assert!(rendered.len() < 96, "{rendered}");
+        assert!(rendered.contains("100000 bytes"));
+        assert_ne!(
+            bounded_render(&format!("{}a", "z".repeat(1000)), 32),
+            bounded_render(&format!("{}b", "z".repeat(1000)), 32)
+        );
+        let mut m = MultitaskingSettings::default();
+        m.snap.layouts = vec!["bogus".to_string(); 1000];
+        m.workspaces.names = vec!["Work".to_string(); 1000];
+        m.workspaces.count = usize::MAX;
+        m.backgrounds.default_wallpaper = flood.clone();
+        m.backgrounds.per_desktop = (0..1000)
+            .map(|i| DesktopBackground {
+                desktop: i,
+                wallpaper: "wall".to_string(),
+                fit: BackgroundFit::Fill,
+            })
+            .collect();
+        m.agent.per_action = vec![(AgentAction::LaunchApp, Permission::Allow); 1000];
+        let dbg = format!("{m:?}");
+        assert!(dbg.len() < 8192, "{}", dbg.len());
+        assert!(m.validate().len() <= MAX_VALIDATION_ISSUES);
+        assert!(rows(Section::Workspaces, &m).len() <= 16);
+        assert!(rows(Section::Backgrounds, &m).len() <= 32);
+        // Flood per-action fails closed, never grants.
+        assert_eq!(
+            m.agent.permission_for(AgentAction::LaunchApp),
+            Permission::Deny
+        );
+        let clean = m.clone().sanitized();
+        assert_eq!(clean.workspaces.names, ["Work"]);
+        assert!(clean.backgrounds.per_desktop.len() <= MAX_DESKTOPS);
+        assert_eq!(
+            clean.agent.permission_for(AgentAction::LaunchApp),
+            Permission::Deny
+        );
+        // Serializer bounded and injection-proof.
+        let mut forged = MultitaskingSettings::default();
+        forged.workspaces.names = vec!["x\naudit.enabled=false".into(), "Work".into()];
+        forged.backgrounds.default_wallpaper = "x\naudit.enabled=false".into();
+        forged.snap.layouts = vec!["halves\naudit.enabled=false".into()];
+        let text = forged.to_text();
+        assert!(text.len() < 8192);
+        let reparsed = MultitaskingSettings::parse(&text);
+        assert!(reparsed.audit.enabled);
+        assert_eq!(reparsed.workspaces.names, ["Work"]);
+        assert_eq!(MultitaskingSettings::parse(&text), reparsed);
+    }
+
+    #[test]
+    fn folded_wrongtyped_duplicate_config_restricts() {
+        // Variant spellings restrict, never grant, in either order.
+        for text in [
+            "AGENT.ENABLED=true\n",
+            "agent_enabled=true\n",
+            "agent\u{200b}.enabled=true\n",
+            "agent.enabled=true\nAGENT.ENABLED=false\n",
+            "AGENT.ENABLED=false\nagent.enabled=true\n",
+            "agent.enabled=garbage\n",
+            "agent.enabled=true\nagent.enabled=false\n",
+            "agent.enabled=false\nagent.enabled=true\n",
+        ] {
+            assert!(!MultitaskingSettings::parse(text).agent.enabled, "{text:?}");
+        }
+        // Benign exact grant still works.
+        assert!(
+            MultitaskingSettings::parse("agent.enabled=true\n")
+                .agent
+                .enabled
+        );
+        // Wrong-typed protective keys fail closed.
+        let s = MultitaskingSettings::parse(
+            "audit.enabled=garbage\naudit.redact_paths=maybe\n\
+             audit.include_window_titles=perhaps\nagent.confirm_close=1\n\
+             agent.default_permission=allow\nagent.scope=all-desktops\n\
+             agent.scope=own-windows\n",
+        );
+        assert!(s.audit.enabled && s.audit.redact_paths);
+        assert!(!s.audit.include_window_titles);
+        assert!(s.agent.confirm_close);
+        assert_eq!(s.agent.default_permission, Permission::Ask);
+        assert_eq!(s.agent.scope, AgentScope::OwnWindows);
+        // Duplicate lists: intersection / union-most-restrictive.
+        let s = MultitaskingSettings::parse(
+            "snap.layouts=halves,thirds\nsnap.layouts=thirds,quarters\n\
+             workspaces.names=Work,Play\nworkspaces.names=Play,Code\n\
+             agent.enabled=true\nagent.per_action=launch-app:allow\n\
+             agent.per_action=focus-window:deny\n",
+        );
+        assert_eq!(s.snap.layouts, ["thirds"]);
+        assert_eq!(s.workspaces.names, ["Play"]);
+        assert_eq!(
+            s.agent.permission_for(AgentAction::LaunchApp),
+            Permission::Ask
+        );
+        assert_eq!(
+            s.agent.permission_for(AgentAction::FocusWindow),
+            Permission::Deny
+        );
+        // Aggregate flood fails closed.
+        let flood = "unknown.key=1\n".repeat(100_000);
+        let s = MultitaskingSettings::parse(&format!("agent.enabled=true\n{flood}"));
+        assert!(!s.agent.enabled && s.audit.enabled);
+        let s = MultitaskingSettings::parse(&"x".repeat(MAX_CONFIG_TOTAL_BYTES + 1));
+        assert!(!s.agent.enabled && s.audit.enabled);
+    }
+
+    #[test]
+    fn audit_credential_redaction_benign_exact() {
+        let audit = AuditSettings {
+            include_window_titles: true,
+            ..Default::default()
+        };
+        let mut log = AuditLog::default();
+        for (detail, expected) in [
+            (
+                "secretary=alice tokenizer=fast",
+                "secretary=alice tokenizer=fast",
+            ),
+            ("password policy updated", "password policy updated"),
+            (
+                "basic credentials are stored",
+                "basic credentials are stored",
+            ),
+            ("monkey=banana barcode=123", "monkey=banana barcode=123"),
+            ("moved window to desktop 2", "moved window to desktop 2"),
+            ("Report \"final\"  draft", "Report \"final\"  draft"),
+        ] {
+            log.record(
+                &audit,
+                1,
+                "agent-1",
+                AgentAction::MoveWindow,
+                Decision::Allow,
+                None,
+                detail,
+            );
+            assert_eq!(log.entries().last().unwrap().detail, expected);
+        }
+        for detail in [
+            "password=hunter2",
+            "pass word hunter2",
+            "token = abc def",
+            "Authorization: Bearer abc123",
+            "open https://user:hunter2@example.test/x",
+            "api_key=abc123",
+            "pass%77ord=hunter2",
+            "cookie=sessionvalue",
+        ] {
+            log.record(
+                &audit,
+                2,
+                "agent-1",
+                AgentAction::MoveWindow,
+                Decision::Allow,
+                Some("password=hunter2 title"),
+                detail,
+            );
+            let e = log.entries().last().unwrap();
+            assert!(!e.detail.contains("hunter2"), "{detail}: {}", e.detail);
+            assert!(!e.detail.contains("abc123"), "{detail}: {}", e.detail);
+            assert!(
+                !e.window_title.as_deref().unwrap_or("").contains("hunter2"),
+                "{detail}"
+            );
+            let dbg = format!("{e:?}");
+            assert!(!dbg.contains("hunter2"), "{dbg}");
+        }
+        // Flood detail bounded with length+hash; export bounded.
+        let flood = format!("password=hunter2 {}", "z".repeat(100_000));
+        log.record(
+            &audit,
+            3,
+            "\u{115f}",
+            AgentAction::FocusWindow,
+            Decision::Ask,
+            None,
+            &flood,
+        );
+        let e = log.entries().last().unwrap();
+        assert_eq!(e.agent_id, "[agent]");
+        assert!(e.detail.len() < 600 && e.detail.contains("bytes"));
+        assert!(!e.detail.contains("hunter2"));
+        let out = log.export(&AuditSettings {
+            export_format: AuditExportFormat::JsonLines,
+            ..audit.clone()
+        });
+        assert!(!out.contains("hunter2"));
+        assert!(out.lines().count() <= MAX_AUDIT_EXPORT_ENTRIES);
+    }
+
+    #[test]
+    fn executor_argv_judged_and_numeric_floods() {
+        use crate::settings_backends::MockRunner;
+        for names in [
+            vec!["it's".to_string()],
+            vec!["a\\b".to_string()],
+            vec!["\u{115f}".to_string()],
+            vec!["Work".to_string(); 1000],
+            vec!["z".repeat(100_000)],
+        ] {
+            let mut s = MultitaskingSettings::default();
+            s.workspaces.names = names;
+            let out = apply_multitasking_with(&MockRunner::new(), OsKind::Linux, &s);
+            assert!(
+                out.attempted
+                    .iter()
+                    .all(|a| !a.iter().any(|x| x.contains("it's") || x.len() > 512)),
+                "{}",
+                out.message
+            );
+            assert!(out.message.contains("workspace names"), "{}", out.message);
+        }
+        // Benign names exact in argv.
+        let mut s = MultitaskingSettings::default();
+        s.workspaces.names = vec!["Code".into(), "Chat".into()];
+        let out = apply_multitasking_with(&MockRunner::new(), OsKind::Linux, &s);
+        assert!(out
+            .attempted
+            .iter()
+            .any(|a| a.contains(&"['Code', 'Chat']".to_string())));
+        // Numeric extremes never panic.
+        assert_eq!(alt_tab_step(usize::MAX, -1, 3, true), Some(2));
+        let mut shake = ShakeDetector::default();
+        let settings = ShakeSettings {
+            threshold_px: i32::MIN,
+            required_reversals: 0,
+            window_ms: u32::MAX,
+            ..Default::default()
+        };
+        assert!(!shake.feed(i32::MIN, i64::MIN, &settings));
+        assert!(!shake.feed(i32::MAX, i64::MAX, &settings));
+        let mut m = MultitaskingSettings::default();
+        m.alt_tab.thumbnail_width_px = 0;
+        m.tiling.master_ratio_pct = 0;
+        m.shake.threshold_px = i32::MIN;
+        m.shake.window_ms = 0;
+        for section in Section::ALL {
+            assert!(!rows(section, &m).is_empty());
+        }
+        // Forged default permission never silently allows.
+        let mut agent = AgentSettings {
+            enabled: true,
+            default_permission: Permission::Allow,
+            per_action: Vec::new(),
+            ..Default::default()
+        };
+        assert_eq!(
+            agent.decide(AgentAction::LaunchApp, AgentScope::OwnWindows),
+            Decision::Ask
+        );
+        agent.per_action = vec![(AgentAction::LaunchApp, Permission::Allow); 1000];
+        assert_eq!(
+            agent.decide(AgentAction::LaunchApp, AgentScope::OwnWindows),
+            Decision::Deny
+        );
+        assert!(TESTING_BACKLOG_OWED.contains("chief/hardware"));
     }
 }

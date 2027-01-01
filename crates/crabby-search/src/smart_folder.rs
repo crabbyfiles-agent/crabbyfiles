@@ -227,12 +227,10 @@ pub enum Criterion {
 fn bounded_label(v: &str) -> String {
     // Labels are built during validation, before length checks
     // pass: a hostile value must not make the label (or an
-    // error carrying it) unbounded.
-    let mut out: String = v.chars().take(80).collect();
-    if v.chars().take(81).count() > 80 {
-        out.push_str("...");
-    }
-    out
+    // error carrying it) unbounded, carry control/bidi
+    // spoofing, or echo a credential-shaped value into a
+    // validation error / match explanation.
+    crate::bounded::echo_bounded(v, 80)
 }
 
 impl Criterion {
@@ -1171,29 +1169,52 @@ fn unescape(v: &str) -> Option<String> {
 }
 
 /// Bounded line format v1 (tab-separated, escaped values).
+/// A hand-built invalid folder (oversized fields, a million
+/// criteria) must not make the export unbounded either:
+/// each field/list is written at cap+1, so the export stays
+/// bounded and re-import still refuses it as invalid
+/// instead of silently truncating it into a different,
+/// valid folder. Valid folders round-trip unchanged.
 pub fn smart_folder_to_text(folder: &SmartFolder) -> String {
+    fn bounded_escape(v: &str, cap: usize) -> String {
+        let prefix: String = v.chars().take(cap + 1).collect();
+        escape(&prefix)
+    }
     let mut out = format!(
         "{EXPORT_HEADER}\nname\t{}\ndescription\t{}\nmatch\t{}\nsort\t{}\nlimit\t{}\n",
-        escape(folder.name.trim()),
-        escape(folder.description.trim()),
+        bounded_escape(folder.name.trim(), MAX_NAME_CHARS),
+        bounded_escape(folder.description.trim(), MAX_DESCRIPTION_CHARS),
         folder.match_mode.id(),
         folder.sort.id(),
         folder.limit
     );
-    for c in &folder.criteria {
+    for c in folder.criteria.iter().take(MAX_CRITERIA + 1) {
         let value = match c {
             Criterion::NameContains(v)
             | Criterion::NameStartsWith(v)
             | Criterion::PathContains(v)
             | Criterion::PathUnder(v)
             | Criterion::Tag(v)
-            | Criterion::ContentContains(v) => escape(v),
+            | Criterion::ContentContains(v) => bounded_escape(v, MAX_VALUE_CHARS),
             Criterion::ExtensionIn(v) => v
                 .iter()
-                .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
+                .take(MAX_EXTENSIONS + 1)
+                .map(|e| {
+                    e.trim()
+                        .trim_start_matches('.')
+                        .chars()
+                        .take(17)
+                        .collect::<String>()
+                        .to_ascii_lowercase()
+                })
                 .collect::<Vec<_>>()
                 .join(","),
-            Criterion::KindIn(v) => v.iter().map(|k| k.id()).collect::<Vec<_>>().join(","),
+            Criterion::KindIn(v) => v
+                .iter()
+                .take(MAX_KINDS + 1)
+                .map(|k| k.id())
+                .collect::<Vec<_>>()
+                .join(","),
             Criterion::SizeAtLeast(n) | Criterion::SizeAtMost(n) => n.to_string(),
             Criterion::ModifiedWithinDays(d) | Criterion::CreatedWithinDays(d) => d.to_string(),
             Criterion::ModifiedBefore(t) => t.to_string(),
@@ -1233,14 +1254,23 @@ pub fn smart_folder_from_text(text: &str) -> Result<SmartFolder, String> {
     let name = unescape(singleton(1, "name")?).ok_or("bad escape in name")?;
     let description = unescape(singleton(2, "description")?).ok_or("bad escape in description")?;
     let mode_v = singleton(3, "match")?;
-    let mode =
-        MatchMode::from_id(mode_v).ok_or_else(|| format!("unknown match mode {mode_v:?}"))?;
+    let mode = MatchMode::from_id(mode_v).ok_or_else(|| {
+        format!(
+            "unknown match mode {:?}",
+            crate::bounded::echo_bounded(mode_v, 80)
+        )
+    })?;
     let sort_v = singleton(4, "sort")?;
-    let sort = SmartSort::from_id(sort_v).ok_or_else(|| format!("unknown sort {sort_v:?}"))?;
+    let sort = SmartSort::from_id(sort_v).ok_or_else(|| {
+        format!(
+            "unknown sort {:?}",
+            crate::bounded::echo_bounded(sort_v, 80)
+        )
+    })?;
     let limit_v = singleton(5, "limit")?;
     let limit = crate::model::canonical_u64(limit_v)
         .and_then(|n| usize::try_from(n).ok())
-        .ok_or_else(|| format!("bad limit {limit_v:?}"))?;
+        .ok_or_else(|| format!("bad limit {:?}", crate::bounded::echo_bounded(limit_v, 80)))?;
     let mut criteria = Vec::new();
     for line in &lines[6.min(lines.len())..] {
         let parts: Vec<&str> = line.split('\t').collect();
@@ -1258,46 +1288,76 @@ pub fn smart_folder_from_text(text: &str) -> Result<SmartFolder, String> {
                     "tag" => Criterion::Tag(text_val(v)?),
                     "content-contains" => Criterion::ContentContains(text_val(v)?),
                     "extension-in" => {
+                        // Count first, bounded: collecting a
+                        // comma flood into thousands of strings
+                        // just for validation to refuse it is
+                        // the amplification to avoid.
+                        if v.split(',').take(MAX_EXTENSIONS + 1).count() > MAX_EXTENSIONS {
+                            return Err(format!(
+                                "extension-in needs 1..={MAX_EXTENSIONS} extensions"
+                            ));
+                        }
                         Criterion::ExtensionIn(v.split(',').map(|e| e.to_string()).collect())
                     }
                     "kind-in" => {
+                        if v.split(',').take(MAX_KINDS + 1).count() > MAX_KINDS {
+                            return Err(format!("kind-in needs 1..={MAX_KINDS} kinds"));
+                        }
                         let mut kinds = Vec::new();
                         for id in v.split(',') {
-                            kinds.push(
-                                FileKind::from_id(id)
-                                    .ok_or_else(|| format!("unknown kind {id:?}"))?,
-                            );
+                            kinds.push(FileKind::from_id(id).ok_or_else(|| {
+                                format!("unknown kind {:?}", crate::bounded::echo_bounded(id, 80))
+                            })?);
                         }
                         Criterion::KindIn(kinds)
                     }
-                    "size-at-least" => Criterion::SizeAtLeast(
-                        crate::model::canonical_u64(v).ok_or_else(|| format!("bad size {v:?}"))?,
-                    ),
-                    "size-at-most" => Criterion::SizeAtMost(
-                        crate::model::canonical_u64(v).ok_or_else(|| format!("bad size {v:?}"))?,
-                    ),
+                    "size-at-least" => {
+                        Criterion::SizeAtLeast(crate::model::canonical_u64(v).ok_or_else(|| {
+                            format!("bad size {:?}", crate::bounded::echo_bounded(v, 80))
+                        })?)
+                    }
+                    "size-at-most" => {
+                        Criterion::SizeAtMost(crate::model::canonical_u64(v).ok_or_else(|| {
+                            format!("bad size {:?}", crate::bounded::echo_bounded(v, 80))
+                        })?)
+                    }
                     "modified-within-days" => Criterion::ModifiedWithinDays(
                         crate::model::canonical_u64(v)
                             .and_then(|n| u32::try_from(n).ok())
-                            .ok_or_else(|| format!("bad days {v:?}"))?,
+                            .ok_or_else(|| {
+                                format!("bad days {:?}", crate::bounded::echo_bounded(v, 80))
+                            })?,
                     ),
                     "created-within-days" => Criterion::CreatedWithinDays(
                         crate::model::canonical_u64(v)
                             .and_then(|n| u32::try_from(n).ok())
-                            .ok_or_else(|| format!("bad days {v:?}"))?,
+                            .ok_or_else(|| {
+                                format!("bad days {:?}", crate::bounded::echo_bounded(v, 80))
+                            })?,
                     ),
-                    "modified-before" => Criterion::ModifiedBefore(
-                        crate::model::canonical_i64(v)
-                            .ok_or_else(|| format!("bad timestamp {v:?}"))?,
-                    ),
-                    "hidden" => {
-                        Criterion::Hidden(v.parse().map_err(|_| format!("bad boolean {v:?}"))?)
+                    "modified-before" => {
+                        Criterion::ModifiedBefore(crate::model::canonical_i64(v).ok_or_else(
+                            || format!("bad timestamp {:?}", crate::bounded::echo_bounded(v, 80)),
+                        )?)
                     }
-                    other => return Err(format!("unknown criterion {other:?}")),
+                    "hidden" => Criterion::Hidden(v.parse().map_err(|_| {
+                        format!("bad boolean {:?}", crate::bounded::echo_bounded(v, 80))
+                    })?),
+                    other => {
+                        return Err(format!(
+                            "unknown criterion {:?}",
+                            crate::bounded::echo_bounded(other, 80)
+                        ))
+                    }
                 };
                 criteria.push(c);
             }
-            _ => return Err(format!("unrecognised line: {line:?}")),
+            _ => {
+                return Err(format!(
+                    "unrecognised line: {:?}",
+                    crate::bounded::echo_bounded(line, 80)
+                ))
+            }
         }
     }
     let folder = SmartFolder {

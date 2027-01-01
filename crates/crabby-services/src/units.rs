@@ -157,7 +157,12 @@ pub fn validate_instance(instance: &str) -> Result<(), String> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '\\'))
     {
-        return Err(format!("refusing suspicious instance name {instance:?}"));
+        // Redacted echo: a credential-shaped instance
+        // (`password=hunter2`) must not ride into the error.
+        return Err(format!(
+            "refusing suspicious instance name {:?}",
+            redact_display_capped(instance, 128, false)
+        ));
     }
     // The %I form is the \xHH-decoded instance: escapes must not
     // smuggle whitespace, '=', '/', quotes or other metacharacters
@@ -172,7 +177,9 @@ pub fn validate_instance(instance: &str) -> Result<(), String> {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
     {
         return Err(format!(
-            "refusing instance name {instance:?}: decoded form {unescaped:?} is not a plain instance"
+            "refusing instance name {:?}: decoded form {:?} is not a plain instance",
+            redact_display_capped(instance, 128, false),
+            redact_display_capped(&unescaped, 128, false)
         ));
     }
     Ok(())
@@ -341,7 +348,12 @@ pub fn instantiate_template(
     // bare secret on the next line (no credential key there).
     let joined = out.replace("\\\r\n", " ").replace("\\\n", " ");
     let mut redacted: Vec<String> = Vec::new();
-    for line in joined.lines() {
+    // Line cap: every line runs the full redaction pipeline,
+    // so a 512 KiB template of two-byte lines was hundreds of
+    // thousands of pipeline runs. Past the cap the preview
+    // is truncated and says so.
+    let mut lines = joined.lines();
+    for line in lines.by_ref().take(8192) {
         let trimmed = line.trim_start_matches([' ', '\t']);
         let comment_body = trimmed
             .strip_prefix('#')
@@ -377,6 +389,9 @@ pub fn instantiate_template(
         // whole, control/format spoofing included.
         let line = replaced.unwrap_or_else(|| redact_display_capped(line, 8192, false));
         redacted.push(line);
+    }
+    if lines.next().is_some() {
+        redacted.push("\u{2026} (preview truncated: too many lines)".to_string());
     }
     let text = redacted.join("\n");
     Ok(InstantiatedUnit {
@@ -659,6 +674,12 @@ pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
         input_truncated = true;
     }
     let resolve = |dep: &str| -> Option<&str> {
+        // Over-long deps are not unit ids; hashing a megabyte
+        // hand-built dep string in every graph phase is the
+        // amplification the input caps exist to stop.
+        if dep.len() > 255 {
+            return None;
+        }
         present
             .get(dep)
             .copied()
@@ -673,7 +694,24 @@ pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
     // prevent; only the capped, sorted report entries clone.
     let mut missing_pairs: BTreeSet<(&str, &str)> = BTreeSet::new();
     let mut conflict_pairs: BTreeSet<(&str, &str)> = BTreeSet::new();
-    let mut wanted_by: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let mut wanted_pairs: BTreeSet<(&str, &str)> = BTreeSet::new();
+    // Report lists are capped at MAX_GRAPH_REPORT_ENTRIES in
+    // sorted order; retaining every distinct pair (up to the
+    // million-dep budget) before capping was the blow-up.
+    // Prune to the smallest entries periodically: an entry
+    // pruned here already has >4096 smaller entries, so it
+    // can never enter the reported prefix.
+    fn insert_bounded<'a>(set: &mut BTreeSet<(&'a str, &'a str)>, pair: (&'a str, &'a str)) {
+        set.insert(pair);
+        if set.len() > MAX_GRAPH_REPORT_ENTRIES * 2 {
+            let keep = set
+                .iter()
+                .nth(MAX_GRAPH_REPORT_ENTRIES)
+                .copied()
+                .expect("set past cap");
+            set.retain(|p| *p <= keep);
+        }
+    }
     for u in units {
         for dep in u
             .requires
@@ -691,7 +729,7 @@ pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
             if dep.len() > 255 || crate::validate_service_id(dep).is_err() {
                 report.truncated = true;
             } else if resolve(dep.as_str()).is_none() {
-                missing_pairs.insert((u.id, dep.as_str()));
+                insert_bounded(&mut missing_pairs, (u.id, dep.as_str()));
             }
         }
         for dep in u
@@ -702,7 +740,7 @@ pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
             .chain(u.wants.iter())
         {
             if let Some(real) = resolve(dep.as_str()) {
-                wanted_by.entry(real).or_default().insert(u.id);
+                insert_bounded(&mut wanted_pairs, (real, u.id));
             }
         }
         for c in u.conflicts {
@@ -713,7 +751,7 @@ pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
                 // the normalised pair whichever side declares it
                 // (the old u.id <= c guard dropped b->a pairs).
                 let pair = if u.id < c { (u.id, c) } else { (c, u.id) };
-                conflict_pairs.insert(pair);
+                insert_bounded(&mut conflict_pairs, pair);
             }
         }
     }
@@ -731,22 +769,13 @@ pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
         .take(MAX_GRAPH_REPORT_ENTRIES)
         .map(|(a, b)| (a.to_string(), b.to_string()))
         .collect();
-    let wanted_total: usize = wanted_by.values().map(BTreeSet::len).sum();
-    report.wanted_by_truncated = wanted_total > MAX_GRAPH_REPORT_ENTRIES;
-    let mut wanted_room = MAX_GRAPH_REPORT_ENTRIES;
-    for (unit, wanters) in wanted_by {
-        if wanted_room == 0 {
-            break;
-        }
-        let kept: Vec<String> = wanters
-            .into_iter()
-            .take(wanted_room)
-            .map(str::to_string)
-            .collect();
-        wanted_room -= kept.len();
-        if !kept.is_empty() {
-            report.wanted_by_units.insert(unit.to_string(), kept);
-        }
+    report.wanted_by_truncated = wanted_pairs.len() > MAX_GRAPH_REPORT_ENTRIES;
+    for (unit, wanter) in wanted_pairs.into_iter().take(MAX_GRAPH_REPORT_ENTRIES) {
+        report
+            .wanted_by_units
+            .entry(unit.to_string())
+            .or_default()
+            .push(wanter.to_string());
     }
 
     // Cycle detection over ordering edges (unit -> prerequisite):
@@ -1621,14 +1650,16 @@ fn journal_top_level(line: &str) -> Option<Vec<(String, JournalValue)>> {
                     *pos += 1;
                     return Some(JournalValue::Nested);
                 }
-                let mut keys: Vec<String> = Vec::new();
+                // HashSet, not a Vec scan: 256 keys sharing a
+                // long common prefix made duplicate checking
+                // quadratic in key length per line.
+                let mut keys: std::collections::HashSet<String> = std::collections::HashSet::new();
                 loop {
                     skip_ws(s, pos);
                     let key = parse_string(s, pos)?;
-                    if keys.contains(&key) {
+                    if !keys.insert(key) {
                         return None;
                     }
-                    keys.push(key);
                     if keys.len() > 256 {
                         return None;
                     }
@@ -1684,6 +1715,7 @@ fn journal_top_level(line: &str) -> Option<Vec<(String, JournalValue)>> {
     }
     pos += 1;
     let mut fields: Vec<(String, JournalValue)> = Vec::new();
+    let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut first = true;
     loop {
         ws(&mut pos);
@@ -1693,7 +1725,7 @@ fn journal_top_level(line: &str) -> Option<Vec<(String, JournalValue)>> {
         }
         first = false;
         let key = parse_string(line, &mut pos)?;
-        if fields.iter().any(|(k, _)| *k == key) {
+        if !seen_keys.insert(key.clone()) {
             return None; // duplicate top-level key: fail closed
         }
         ws(&mut pos);
@@ -2908,5 +2940,45 @@ mod services_residuals_tests {
             message: supplement_text(),
         };
         assert_no_secrets(&format!("{entry:?}"), "hand-built journal Debug");
+    }
+
+    #[test]
+    fn hostile_instance_graph_and_template_bounds() {
+        // Credential-shaped instance is not echoed in the error.
+        let err = validate_instance("password=hunter2").unwrap_err();
+        assert!(!err.contains("hunter2"), "{err}");
+        // Template preview line cap truncates honestly.
+        let text = "[Unit]\nDescription=x\n".repeat(10_000);
+        let inst = instantiate_template("foo@.service", "bar", &text).unwrap();
+        assert!(inst.text.lines().count() <= 8193);
+        assert!(
+            inst.text.contains("preview truncated"),
+            "{}",
+            &inst.text[inst.text.len().saturating_sub(80)..]
+        );
+        // Graph report lists stay capped (sorted prefix) even
+        // with far more distinct missing pairs than the cap.
+        let mut units = Vec::new();
+        for u in 0..50 {
+            let deps: Vec<String> = (0..200)
+                .map(|d| format!("missing{u:02}-{d:03}.service"))
+                .collect();
+            units.push(crate::unitfiles::parse_unit_file(
+                &format!("unit{u:02}.service"),
+                "/x",
+                &format!("[Unit]\nRequires={}\n", deps.join(" ")),
+            ));
+        }
+        let report = analyse_graph(&units);
+        assert_eq!(report.missing.len(), 4096);
+        assert!(report.missing_truncated);
+        assert_eq!(report.missing[0].1, "missing00-000.service");
+        // Journal duplicate long-common-prefix keys refuse;
+        // distinct ones parse.
+        let k = "k".repeat(400);
+        let dup = format!("{{\"{k}a\":1,\"{k}a\":2,\"MESSAGE\":\"x\"}}");
+        assert!(parse_journal_json(&dup).is_empty());
+        let ok = format!("{{\"{k}a\":1,\"{k}b\":2,\"MESSAGE\":\"x\"}}");
+        assert_eq!(parse_journal_json(&ok).len(), 1);
     }
 }

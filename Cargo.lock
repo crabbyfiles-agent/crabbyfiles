@@ -540,6 +540,7 @@ name = "crabby-devmgr"
 version = "0.2.0"
 dependencies = [
  "crabby-agent-types",
+ "crabby-redact",
  "crabby-suite-ui",
  "crabby-text",
  "foundation",
@@ -701,6 +702,7 @@ dependencies = [
 name = "crabby-notifications"
 version = "0.2.0"
 dependencies = [
+ "crabby-redact",
  "crabby-suite-ui",
  "crabby-text",
  "foundation",
@@ -782,6 +784,7 @@ dependencies = [
  "crabby-agent-types",
  "crabby-clipboard",
  "crabby-core",
+ "crabby-redact",
  "crabby-suite-ui",
  "crabby-text",
  "foundation",

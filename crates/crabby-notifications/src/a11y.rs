@@ -100,6 +100,11 @@ pub fn inbox_tree(center: &Center, now_unix: i64, locale: Locale) -> Vec<A11yNod
             }
             .into_owned(),
         },
+        A11yNode {
+            role: "button",
+            label: locale.t("focus_schedules").into_owned(),
+            state: crate::schedule_gui::status_line(center),
+        },
     ];
     // Identity discipline, however the center was built:
     // invalid/duplicate notification ids are omitted (a second
@@ -328,7 +333,7 @@ mod tests {
             .unwrap();
         let lines = inbox_lines(&center, 1_797_372_330, Locale::En);
         let buttons: Vec<&String> = lines.iter().filter(|l| l.starts_with("button:")).collect();
-        assert_eq!(buttons.len(), 4, "{lines:?}");
+        assert_eq!(buttons.len(), 5, "{lines:?}"); // + focus-schedules button
         let unique: std::collections::HashSet<&&String> = buttons.iter().collect();
         assert_eq!(unique.len(), buttons.len(), "{buttons:?}");
         assert!(
@@ -387,11 +392,18 @@ mod tests {
             lines.iter().any(|l| l.contains("Mail\\: Security: Hi")),
             "{lines:?}"
         );
-        // Only the exact-id action plus built-in Dismiss are
-        // buttons; the spaced id is counted, not misnamed
-        // (the invisible-char id never survives post).
+        // Only the exact-id action plus built-in Dismiss and
+        // the focus-schedules button are buttons; the spaced
+        // id is counted, not misnamed (the invisible-char id
+        // never survives post).
         let buttons: Vec<&String> = lines.iter().filter(|l| l.starts_with("button:")).collect();
-        assert_eq!(buttons.len(), 2, "{lines:?}");
+        assert_eq!(buttons.len(), 3, "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("button: Focus schedules")),
+            "{lines:?}"
+        );
         assert!(
             lines.iter().any(|l| l.contains("1 more action")),
             "{lines:?}"

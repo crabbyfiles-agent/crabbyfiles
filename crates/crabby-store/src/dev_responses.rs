@@ -40,6 +40,11 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
             ));
         }
     }
+    if crate::credential_shaped(text) {
+        return Err(format!(
+            "{what} carries credential-shaped material; refusing to store secrets"
+        ));
+    }
     Ok(())
 }
 fn num(text: &str, what: &str) -> Result<u64, String> {
@@ -124,6 +129,12 @@ impl DevResponse {
     /// Spec: `review-id|app-id|rating|state|template|text`
     /// (text `-` for none).
     pub fn parse_spec(spec: &str) -> Result<DevResponse, String> {
+        if spec.len() > crate::MAX_SPEC_BYTES {
+            return Err(format!(
+                "spec over {} bytes; refusing, not truncating",
+                crate::MAX_SPEC_BYTES
+            ));
+        }
         let p: Vec<&str> = spec.split('|').collect();
         if p.len() != 6 {
             return Err(format!("developer response spec {spec:?} wants review-id|app-id|rating|state|template|text"));

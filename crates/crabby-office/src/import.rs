@@ -138,32 +138,134 @@ impl ImportKind {
     }
 }
 
+/// Attacker-controlled text (part names, sheet names,
+/// attribute values) bounded at construction: at most
+/// [`MAX_ECHO_CHARS`] chars are stored, with the total byte
+/// length stated when the tail is cut. Every `ImportError`
+/// field is this type, so stored fields, derived `Debug`,
+/// and `Clone` can never carry a whole hostile name; the
+/// bound is a property of the value, not of one printing
+/// path. Two texts sharing the bounded prefix and total
+/// length compare equal -- that is the documented cost of
+/// bounded storage, pinned in tests.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct BoundedText(String);
+
+/// Char cap for one bounded echo of attacker-controlled
+/// text in a warning or error.
+const MAX_ECHO_CHARS: usize = 512;
+
+impl BoundedText {
+    pub fn new(text: &str) -> Self {
+        Self(bounded_echo(text))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&str> for BoundedText {
+    fn from(text: &str) -> Self {
+        Self::new(text)
+    }
+}
+
+impl From<String> for BoundedText {
+    fn from(text: String) -> Self {
+        Self::new(&text)
+    }
+}
+
+impl From<&String> for BoundedText {
+    fn from(text: &String) -> Self {
+        Self::new(text)
+    }
+}
+
+impl std::ops::Deref for BoundedText {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for BoundedText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl fmt::Debug for BoundedText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The stored text is already bounded; Debug prints
+        // exactly what is stored, never the original.
+        write!(f, "{:?}", self.0)
+    }
+}
+
+impl PartialEq<str> for BoundedText {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl PartialEq<&str> for BoundedText {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+impl PartialEq<String> for BoundedText {
+    fn eq(&self, other: &String) -> bool {
+        &self.0 == other
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ImportError {
     /// Not a ZIP package at all, or a corrupt one.
-    InvalidPackage(String),
+    InvalidPackage(BoundedText),
     /// A real format/feature this importer does not handle
     /// (legacy OLE binaries, encryption, unknown packages...).
-    Unsupported(String),
+    Unsupported(BoundedText),
     /// The package claims a kind but a required part is absent.
-    MissingPart(String),
+    MissingPart(BoundedText),
     /// A part is not well-formed XML, or uses a refused
     /// construct (external entities, unknown encoding...).
     InvalidXml {
-        part: String,
-        message: String,
+        part: BoundedText,
+        message: BoundedText,
     },
     /// A size/count cap above was exceeded.
-    TooLarge(String),
-    Io(String),
+    TooLarge(BoundedText),
+    Io(BoundedText),
+}
+
+/// Bounded echo for attacker-controlled text (part names,
+/// sheet names, attribute values) embedded in a warning or
+/// error: the count caps bound how many messages exist, not
+/// how long each one is, and one name can fill a whole part.
+/// The total length is stated, the tail is not copied.
+fn bounded_echo(text: &str) -> String {
+    let mut out: String = text.chars().take(MAX_ECHO_CHARS).collect();
+    if text.len() > out.len() {
+        out.push_str(&format!("... [{} bytes total]", text.len()));
+    }
+    out
 }
 
 impl fmt::Display for ImportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidPackage(m) => write!(f, "invalid Office package: {m}"),
+            Self::InvalidPackage(m) => {
+                write!(f, "invalid Office package: {m}")
+            }
             Self::Unsupported(m) => write!(f, "unsupported: {m}"),
-            Self::MissingPart(m) => write!(f, "missing package part: {m}"),
+            Self::MissingPart(m) => {
+                write!(f, "missing package part: {m}")
+            }
             Self::InvalidXml { part, message } => {
                 write!(f, "invalid XML in {part}: {message}")
             }
@@ -186,10 +288,13 @@ fn charge_cell_text(total: &mut usize, bytes: usize) -> Result<()> {
             *total = next;
             Ok(())
         }
-        _ => Err(ImportError::TooLarge(format!(
-            "more than {} MiB of cell text, cell marks and rules in the workbook",
-            MAX_CELL_TEXT_BYTES / (1024 * 1024)
-        ))),
+        _ => Err(ImportError::TooLarge(
+            format!(
+                "more than {} MiB of cell text, cell marks and rules in the workbook",
+                MAX_CELL_TEXT_BYTES / (1024 * 1024)
+            )
+            .into(),
+        )),
     }
 }
 
@@ -209,10 +314,13 @@ fn charge_table_text(total: &mut usize, reserved: usize, bytes: usize) -> Result
             *total += bytes;
             Ok(())
         }
-        _ => Err(ImportError::TooLarge(format!(
-            "more than {} MiB of table cell text in the document",
-            MAX_TABLE_TEXT_BYTES / (1024 * 1024)
-        ))),
+        _ => Err(ImportError::TooLarge(
+            format!(
+                "more than {} MiB of table cell text in the document",
+                MAX_TABLE_TEXT_BYTES / (1024 * 1024)
+            )
+            .into(),
+        )),
     }
 }
 
@@ -410,35 +518,53 @@ impl ImportedOffice {
 #[derive(Default)]
 struct Warnings {
     list: Vec<String>,
-    seen: HashSet<String>,
+    /// De-duplication identities: bounded text, total byte
+    /// length, and a hash of the full text. Distinct
+    /// warnings sharing the bounded prefix and total length
+    /// keep distinct identities and are not collapsed; only
+    /// the bounded text is ever stored.
+    seen: HashSet<(String, usize, u64)>,
     suppressed: usize,
 }
 
 impl Warnings {
-    fn push(&mut self, msg: impl Into<String>) {
-        let msg = msg.into();
-        if self.seen.contains(&msg) {
+    fn push(&mut self, msg: impl AsRef<str>) {
+        // Bound each message before it is stored: warning
+        // text embeds attacker-controlled names, and the
+        // count cap alone would keep MAX_WARNINGS copies of
+        // a part-sized name. Callers embedding a name bound
+        // it before formatting (see `bounded_echo` call
+        // sites), so no full-length string is required here.
+        let msg = msg.as_ref();
+        let bounded = bounded_echo(msg);
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash(msg, &mut hasher);
+        let key = (
+            bounded.clone(),
+            msg.len(),
+            std::hash::Hasher::finish(&hasher),
+        );
+        if self.seen.contains(&key) {
             return;
         }
         // Remember only a bounded number of distinct
-        // messages, and only short ones: warning text can
-        // embed attacker-controlled names, so an unbounded
-        // `seen` would let a package with a million distinct
-        // names grow memory past the warning cap it exists
-        // to enforce. Past the bound, repeats of a
-        // suppressed message may be counted more than once
-        // in the "and N more" tail -- an honest count of
+        // messages: warning text can embed
+        // attacker-controlled names, so an unbounded `seen`
+        // would let a package with a million distinct names
+        // grow memory past the warning cap it exists to
+        // enforce. Past the bound, repeats of a suppressed
+        // message may be counted more than once in the
+        // "and N more" tail -- an honest count of
         // suppressed warnings, if not of distinct ones.
         const MAX_SEEN_WARNINGS: usize = 1_024;
-        const MAX_SEEN_WARNING_BYTES: usize = 1_024;
-        if self.seen.len() < MAX_SEEN_WARNINGS && msg.len() <= MAX_SEEN_WARNING_BYTES {
-            self.seen.insert(msg.clone());
+        if self.seen.len() < MAX_SEEN_WARNINGS {
+            self.seen.insert(key);
         }
         if self.list.len() >= MAX_WARNINGS {
             self.suppressed += 1;
             return;
         }
-        self.list.push(msg);
+        self.list.push(bounded);
     }
     fn finish(mut self) -> Vec<String> {
         if self.suppressed > 0 {
@@ -472,24 +598,24 @@ impl<'a> Package<'a> {
             ));
         }
         let entries = list_zip(data).map_err(|e| match e {
-            ArchiveError::Unsupported(m) => ImportError::Unsupported(format!("ZIP container: {m}")),
-            other => ImportError::InvalidPackage(other.to_string()),
+            ArchiveError::Unsupported(m) => {
+                ImportError::Unsupported(format!("ZIP container: {}", bounded_echo(&m)).into())
+            }
+            other => ImportError::InvalidPackage(other.to_string().into()),
         })?;
         if entries.len() > MAX_ENTRIES {
-            return Err(ImportError::TooLarge(format!(
-                "{} package parts (limit {MAX_ENTRIES})",
-                entries.len()
-            )));
+            return Err(ImportError::TooLarge(
+                format!("{} package parts (limit {MAX_ENTRIES})", entries.len()).into(),
+            ));
         }
         let mut total: u64 = 0;
         let mut by_name = HashMap::new();
         for (i, e) in entries.iter().enumerate() {
             total = total.saturating_add(e.uncompressed_size);
             if total > MAX_TOTAL_BYTES {
-                return Err(ImportError::TooLarge(format!(
-                    "parts expand past {} MiB",
-                    MAX_TOTAL_BYTES / (1024 * 1024)
-                )));
+                return Err(ImportError::TooLarge(
+                    format!("parts expand past {} MiB", MAX_TOTAL_BYTES / (1024 * 1024)).into(),
+                ));
             }
             if e.is_dir {
                 continue;
@@ -497,10 +623,9 @@ impl<'a> Package<'a> {
             // A duplicated part name makes the package ambiguous
             // (which word/document.xml is real?); refuse it.
             if by_name.insert(e.name.clone(), i).is_some() {
-                return Err(ImportError::InvalidPackage(format!(
-                    "duplicate package part {:?}",
-                    e.name
-                )));
+                return Err(ImportError::InvalidPackage(
+                    format!("duplicate package part {:?}", e.name).into(),
+                ));
             }
         }
         Ok(Self {
@@ -524,25 +649,35 @@ impl<'a> Package<'a> {
         };
         let entry = &self.entries[i];
         if entry.uncompressed_size > MAX_PART_BYTES {
-            return Err(ImportError::TooLarge(format!(
-                "part {name} expands to {} MiB (limit {} MiB)",
-                entry.uncompressed_size / (1024 * 1024),
-                MAX_PART_BYTES / (1024 * 1024)
-            )));
+            return Err(ImportError::TooLarge(
+                format!(
+                    "part {name} expands to {} MiB (limit {} MiB)",
+                    entry.uncompressed_size / (1024 * 1024),
+                    MAX_PART_BYTES / (1024 * 1024)
+                )
+                .into(),
+            ));
         }
         let bytes = read_zip_entry(self.data, entry).map_err(|e| match e {
-            ArchiveError::Unsupported(m) => ImportError::Unsupported(format!(
-                "part {name} uses unsupported compression/encryption ({m})"
-            )),
-            ArchiveError::LimitExceeded(m) => ImportError::TooLarge(m),
-            other => ImportError::InvalidPackage(format!("part {name}: {other}")),
+            ArchiveError::Unsupported(m) => ImportError::Unsupported(
+                format!(
+                    "part {} uses unsupported compression/encryption ({})",
+                    bounded_echo(&name),
+                    bounded_echo(&m)
+                )
+                .into(),
+            ),
+            ArchiveError::LimitExceeded(m) => ImportError::TooLarge(m.into()),
+            other => {
+                ImportError::InvalidPackage(format!("part {}: {other}", bounded_echo(&name)).into())
+            }
         })?;
         Ok(Some(bytes))
     }
 
     fn read_required(&self, name: &str) -> Result<Vec<u8>> {
         self.read(name)?
-            .ok_or_else(|| ImportError::MissingPart(name.to_string()))
+            .ok_or_else(|| ImportError::MissingPart(name.to_string().into()))
     }
 
     fn xml(&self, name: &str) -> Result<Option<Xml>> {
@@ -692,8 +827,8 @@ fn is_xml_ws(c: char) -> bool {
 /// must not declare UTF-8 (or vice versa).
 fn validate_xml_decl(text: &str, utf16_source: bool, part: &str) -> Result<()> {
     let err = |m: &str| ImportError::InvalidXml {
-        part: part.to_string(),
-        message: m.to_string(),
+        part: part.into(),
+        message: m.into(),
     };
     let Some(rest) = text.strip_prefix("<?xml") else {
         return Ok(());
@@ -769,9 +904,9 @@ fn validate_xml_decl(text: &str, utf16_source: bool, part: &str) -> Result<()> {
             "version" => {
                 seen_version = true;
                 if value != "1.0" {
-                    return Err(ImportError::Unsupported(format!(
-                        "XML version {value:?} in {part} (only 1.0 is decoded)"
-                    )));
+                    return Err(ImportError::Unsupported(
+                        format!("XML version {value:?} in {part} (only 1.0 is decoded)").into(),
+                    ));
                 }
             }
             "encoding" => {
@@ -798,9 +933,10 @@ fn validate_xml_decl(text: &str, utf16_source: bool, part: &str) -> Result<()> {
                         "XML declaration encoding does not match the UTF-8 bytes",
                     ));
                 } else if enc != "utf-8" && enc != "utf8" {
-                    return Err(ImportError::Unsupported(format!(
-                        "XML encoding {value:?} in {part} (only UTF-8/UTF-16 are decoded)"
-                    )));
+                    return Err(ImportError::Unsupported(
+                        format!("XML encoding {value:?} in {part} (only UTF-8/UTF-16 are decoded)")
+                            .into(),
+                    ));
                 }
             }
             _ => {
@@ -818,8 +954,8 @@ fn validate_xml_decl(text: &str, utf16_source: bool, part: &str) -> Result<()> {
 
 fn decode_xml_bytes(bytes: &[u8], part: &str) -> Result<String> {
     let err = |m: &str| ImportError::InvalidXml {
-        part: part.to_string(),
-        message: m.to_string(),
+        part: part.into(),
+        message: m.into(),
     };
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
         let text = decode_utf16(rest, true).ok_or_else(|| err("truncated UTF-16LE text"))?;
@@ -859,8 +995,8 @@ fn xml_unescape(s: &str, part: &str) -> Result<String> {
         return Ok(s.to_string());
     }
     let err = |m: String| ImportError::InvalidXml {
-        part: part.to_string(),
-        message: m,
+        part: part.into(),
+        message: m.into(),
     };
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
@@ -959,8 +1095,8 @@ fn valid_xml_name(name: &str) -> bool {
 fn parse_xml(bytes: &[u8], part: &str) -> Result<Xml> {
     let text = decode_xml_bytes(bytes, part)?;
     let err = |m: &str| ImportError::InvalidXml {
-        part: part.to_string(),
-        message: m.to_string(),
+        part: part.into(),
+        message: m.into(),
     };
     if text.chars().any(|c| checked_char(c as u32).is_none()) {
         return Err(err("part holds a character that is not valid XML"));
@@ -1066,9 +1202,10 @@ fn parse_xml(bytes: &[u8], part: &str) -> Result<Xml> {
                     q @ (b'"' | b'\'') if quote == 0 => quote = q,
                     q if q == quote => quote = 0,
                     b'[' if quote == 0 => {
-                        return Err(ImportError::Unsupported(format!(
-                            "XML internal subset in {part} is refused (XXE protection)"
-                        )));
+                        return Err(ImportError::Unsupported(
+                            format!("XML internal subset in {part} is refused (XXE protection)")
+                                .into(),
+                        ));
                     }
                     b'>' if quote == 0 => {
                         closed = true;
@@ -1146,14 +1283,14 @@ fn parse_xml(bytes: &[u8], part: &str) -> Result<Xml> {
             // Start tag (possibly self-closing).
             nodes += 1;
             if nodes > MAX_XML_NODES {
-                return Err(ImportError::TooLarge(format!(
-                    "{part} has more than {MAX_XML_NODES} elements"
-                )));
+                return Err(ImportError::TooLarge(
+                    format!("{part} has more than {MAX_XML_NODES} elements").into(),
+                ));
             }
             if stack.len() >= MAX_XML_DEPTH {
-                return Err(ImportError::TooLarge(format!(
-                    "{part} nests deeper than {MAX_XML_DEPTH} elements"
-                )));
+                return Err(ImportError::TooLarge(
+                    format!("{part} nests deeper than {MAX_XML_DEPTH} elements").into(),
+                ));
             }
             let (node, self_closing, next) = parse_start_tag(&text, pos, part)?;
             pos = next;
@@ -1181,8 +1318,8 @@ fn parse_xml(bytes: &[u8], part: &str) -> Result<Xml> {
 /// just past `>`.
 fn parse_start_tag(text: &str, pos: usize, part: &str) -> Result<(Xml, bool, usize)> {
     let err = |m: &str| ImportError::InvalidXml {
-        part: part.to_string(),
-        message: m.to_string(),
+        part: part.into(),
+        message: m.into(),
     };
     let b = text.as_bytes();
     let mut i = pos + 1;
@@ -1473,8 +1610,8 @@ fn read_rels(
             // entry must not redirect the first one's target.
             if !seen_ids.insert(id.to_string()) {
                 return Err(ImportError::InvalidXml {
-                    part: rels_part.to_string(),
-                    message: format!("duplicate relationship id {id:?}"),
+                    part: rels_part.into(),
+                    message: format!("duplicate relationship id {:?}", bounded_echo(&id)).into(),
                 });
             }
             if rel
@@ -1644,7 +1781,7 @@ fn detect_in_package(pkg: &Package, w: &mut Warnings) -> Result<ImportKind> {
             None if mime.starts_with("application/vnd.oasis.opendocument.") => {
                 return Err(ImportError::Unsupported(format!(
                     "OpenDocument type {mime:?} (only text, spreadsheet and presentation are imported)"
-                )));
+                ).into()));
             }
             None if mime == "application/epub+zip" => {
                 return Err(ImportError::Unsupported(
@@ -1652,9 +1789,9 @@ fn detect_in_package(pkg: &Package, w: &mut Warnings) -> Result<ImportKind> {
                 ));
             }
             None => {
-                return Err(ImportError::Unsupported(format!(
-                    "package mimetype {mime:?} is not a recognised Office document"
-                )));
+                return Err(ImportError::Unsupported(
+                    format!("package mimetype {mime:?} is not a recognised Office document").into(),
+                ));
             }
         }
     }
@@ -1675,9 +1812,9 @@ fn detect_in_package(pkg: &Package, w: &mut Warnings) -> Result<ImportKind> {
                 continue;
             };
             if !seen_parts.insert(part_name.to_ascii_lowercase()) {
-                return Err(ImportError::InvalidPackage(format!(
-                    "duplicate [Content_Types] Override for {part_name:?}"
-                )));
+                return Err(ImportError::InvalidPackage(
+                    format!("duplicate [Content_Types] Override for {part_name:?}").into(),
+                ));
             }
             let Some(ct) = el.attr("ContentType") else {
                 continue;
@@ -1686,9 +1823,12 @@ fn detect_in_package(pkg: &Package, w: &mut Warnings) -> Result<ImportKind> {
                 Some((kind, macro_enabled, template)) => {
                     let canonical = canonical_main_part(kind).unwrap();
                     if part_name != format!("/{canonical}") {
-                        return Err(ImportError::InvalidPackage(format!(
-                            "main content type declared for {part_name:?}, not /{canonical}"
-                        )));
+                        return Err(ImportError::InvalidPackage(
+                            format!(
+                                "main content type declared for {part_name:?}, not /{canonical}"
+                            )
+                            .into(),
+                        ));
                     }
                     if declared.is_some_and(|d| d != kind) {
                         return Err(ImportError::InvalidPackage(
@@ -1708,9 +1848,12 @@ fn detect_in_package(pkg: &Package, w: &mut Warnings) -> Result<ImportKind> {
                     // contradicts the part that is actually there.
                     for kind in [ImportKind::Docx, ImportKind::Xlsx, ImportKind::Pptx] {
                         if part_name == format!("/{}", canonical_main_part(kind).unwrap()) {
-                            return Err(ImportError::InvalidPackage(format!(
-                                "main part {part_name:?} declares non-main content type {ct:?}"
-                            )));
+                            return Err(ImportError::InvalidPackage(
+                                format!(
+                                    "main part {part_name:?} declares non-main content type {ct:?}"
+                                )
+                                .into(),
+                            ));
                         }
                     }
                 }
@@ -1797,7 +1940,7 @@ pub(crate) fn read_text_document(path: &Path) -> Result<String> {
 fn read_text_document_capped(path: &Path, cap: u64) -> Result<String> {
     let bytes = read_capped(path, cap, "document")?;
     String::from_utf8(bytes)
-        .map_err(|_| ImportError::Io(format!("{} is not valid UTF-8", path.display())))
+        .map_err(|_| ImportError::Io(format!("{} is not valid UTF-8", path.display()).into()))
 }
 
 fn read_capped(path: &Path, cap: u64, kind: &str) -> Result<Vec<u8>> {
@@ -1817,31 +1960,28 @@ fn read_capped(path: &Path, cap: u64, kind: &str) -> Result<Vec<u8>> {
     }
     let file = options
         .open(path)
-        .map_err(|e| ImportError::Io(format!("{}: {e}", path.display())))?;
+        .map_err(|e| ImportError::Io(format!("{}: {e}", path.display()).into()))?;
     let meta = file
         .metadata()
-        .map_err(|e| ImportError::Io(format!("{}: {e}", path.display())))?;
+        .map_err(|e| ImportError::Io(format!("{}: {e}", path.display()).into()))?;
     if !meta.is_file() {
-        return Err(ImportError::Io(format!(
-            "{} is not a regular file",
-            path.display()
-        )));
+        return Err(ImportError::Io(
+            format!("{} is not a regular file", path.display()).into(),
+        ));
     }
     if meta.len() > cap {
-        return Err(ImportError::Io(format!(
-            "{} exceeds the {cap}-byte {kind} cap",
-            path.display()
-        )));
+        return Err(ImportError::Io(
+            format!("{} exceeds the {cap}-byte {kind} cap", path.display()).into(),
+        ));
     }
     let mut bytes = Vec::new();
     file.take(cap.saturating_add(1))
         .read_to_end(&mut bytes)
-        .map_err(|e| ImportError::Io(format!("{}: {e}", path.display())))?;
+        .map_err(|e| ImportError::Io(format!("{}: {e}", path.display()).into()))?;
     if bytes.len() as u64 > cap {
-        return Err(ImportError::Io(format!(
-            "{} exceeds the {cap}-byte {kind} cap",
-            path.display()
-        )));
+        return Err(ImportError::Io(
+            format!("{} exceeds the {cap}-byte {kind} cap", path.display()).into(),
+        ));
     }
     Ok(bytes)
 }
@@ -1955,11 +2095,9 @@ fn expect_kind(bytes: &[u8], want: ImportKind) -> Result<(Package<'_>, Warnings)
     let mut w = Warnings::default();
     let kind = detect_in_package(&pkg, &mut w)?;
     if kind != want {
-        return Err(ImportError::Unsupported(format!(
-            "package is a {}, not a {}",
-            kind.label(),
-            want.label()
-        )));
+        return Err(ImportError::Unsupported(
+            format!("package is a {}, not a {}", kind.label(), want.label()).into(),
+        ));
     }
     pkg.warn_unimported_parts(&mut w);
     Ok((pkg, w))
@@ -2378,9 +2516,9 @@ fn docx_blocks(
 ) -> Result<()> {
     for child in container.elements() {
         if out.len() > MAX_BLOCKS {
-            return Err(ImportError::TooLarge(format!(
-                "more than {MAX_BLOCKS} document blocks"
-            )));
+            return Err(ImportError::TooLarge(
+                format!("more than {MAX_BLOCKS} document blocks").into(),
+            ));
         }
         match child.local() {
             "p" => out.push(Block::Para(docx_paragraph(child, styles, w))),
@@ -2822,7 +2960,10 @@ fn import_xlsx(pkg: &Package, w: &mut Warnings) -> Result<(Vec<Sheet>, usize)> {
                 continue;
             };
             if name.starts_with("_xlnm.") {
-                w.push(format!("built-in defined name {name:?} not imported"));
+                w.push(format!(
+                    "built-in defined name {:?} not imported",
+                    bounded_echo(&name)
+                ));
                 continue;
             }
             let local = dn
@@ -2867,9 +3008,9 @@ fn import_xlsx(pkg: &Package, w: &mut Warnings) -> Result<(Vec<Sheet>, usize)> {
     let mut seen_sheet_parts: HashSet<String> = HashSet::new();
     for sheet_el in sheets_el.children_named("sheet") {
         if sheets.len() >= MAX_SHEETS {
-            return Err(ImportError::TooLarge(format!(
-                "more than {MAX_SHEETS} sheets"
-            )));
+            return Err(ImportError::TooLarge(
+                format!("more than {MAX_SHEETS} sheets").into(),
+            ));
         }
         // A missing/invalid/duplicate sheet name makes every
         // sheet-qualified reference ambiguous; refuse it
@@ -2878,12 +3019,16 @@ fn import_xlsx(pkg: &Package, w: &mut Warnings) -> Result<(Vec<Sheet>, usize)> {
         if !valid_xlsx_sheet_name(&name) || !seen_sheet_names.insert(name.to_ascii_lowercase()) {
             return Err(ImportError::InvalidXml {
                 part: "xl/workbook.xml".into(),
-                message: format!("invalid or duplicate sheet name {name:?}"),
+                message: format!("invalid or duplicate sheet name {:?}", bounded_echo(&name))
+                    .into(),
             });
         }
         if let Some(state) = sheet_el.attr("state") {
             if state != "visible" {
-                w.push(format!("hidden sheet {name:?} imported as visible"));
+                w.push(format!(
+                    "hidden sheet {:?} imported as visible",
+                    bounded_echo(&name)
+                ));
             }
         }
         // r:id lives in the relationships namespace; the local
@@ -2892,7 +3037,7 @@ fn import_xlsx(pkg: &Package, w: &mut Warnings) -> Result<(Vec<Sheet>, usize)> {
         if !rid.is_empty() && !seen_rids.insert(rid.to_string()) {
             return Err(ImportError::InvalidXml {
                 part: "xl/workbook.xml".into(),
-                message: format!("duplicate sheet relationship id {rid:?}"),
+                message: format!("duplicate sheet relationship id {:?}", bounded_echo(&rid)).into(),
             });
         }
         let part = match rels.get(rid) {
@@ -2904,7 +3049,12 @@ fn import_xlsx(pkg: &Package, w: &mut Warnings) -> Result<(Vec<Sheet>, usize)> {
             None if !rid.is_empty() && !rels.is_empty() => {
                 return Err(ImportError::InvalidXml {
                     part: "xl/workbook.xml".into(),
-                    message: format!("sheet {name:?} references unknown relationship {rid:?}"),
+                    message: format!(
+                        "sheet {:?} references unknown relationship {:?}",
+                        bounded_echo(&name),
+                        bounded_echo(&rid)
+                    )
+                    .into(),
                 });
             }
             None => format!("xl/worksheets/sheet{}.xml", sheets.len() + 1),
@@ -2912,7 +3062,11 @@ fn import_xlsx(pkg: &Package, w: &mut Warnings) -> Result<(Vec<Sheet>, usize)> {
         if !seen_sheet_parts.insert(part.clone()) {
             return Err(ImportError::InvalidXml {
                 part: "xl/workbook.xml".into(),
-                message: format!("two sheets resolve to the same part {part:?}"),
+                message: format!(
+                    "two sheets resolve to the same part {:?}",
+                    bounded_echo(&part)
+                )
+                .into(),
             });
         }
         let root = pkg.xml_required(&part)?;
@@ -2941,11 +3095,16 @@ fn import_xlsx(pkg: &Package, w: &mut Warnings) -> Result<(Vec<Sheet>, usize)> {
                 // the target text names another; trust the scope.
                 let idx = local.filter(|i| *i < sheets.len()).unwrap_or(sheet_idx);
                 if !sheets[idx].add_name(name, lo, hi) {
-                    w.push(format!("defined name {name:?} is not a valid name; skipped"));
+                    w.push(format!(
+                        "defined name {:?} is not a valid name; skipped",
+                        bounded_echo(&name)
+                    ));
                 }
             }
             None => w.push(format!(
-                "defined name {name:?} target {target:?} not imported (only single plain ranges are)"
+                "defined name {:?} target {:?} not imported (only single plain ranges are)",
+                bounded_echo(&name),
+                bounded_echo(&target)
             )),
         }
     }
@@ -3080,10 +3239,10 @@ fn xlsx_sheet(
             &empty_data
         }
     };
-    let part_label = format!("worksheet {:?}", sheet.name);
+    let part_label = format!("worksheet {:?}", bounded_echo(&sheet.name));
     let cell_err = |message: String| ImportError::InvalidXml {
-        part: part_label.clone(),
-        message,
+        part: part_label.clone().into(),
+        message: message.into(),
     };
     // Shared-formula masters: si -> (formula, master address).
     let mut shared_formulas: HashMap<String, (String, CellAddr)> = HashMap::new();
@@ -3097,8 +3256,9 @@ fn xlsx_sheet(
             Some(r) => Some(
                 canonical_usize(r)
                     .filter(|r| (1..=1_048_576).contains(r))
-                    .ok_or_else(|| cell_err(format!("invalid row reference {r:?}")))?
-                    as u32
+                    .ok_or_else(|| {
+                        cell_err(format!("invalid row reference {:?}", bounded_echo(&r)))
+                    })? as u32
                     - 1,
             ),
             None => None,
@@ -3106,10 +3266,9 @@ fn xlsx_sheet(
         let row_idx = explicit_row.unwrap_or(next_row);
         next_row = row_idx + 1;
         if row_idx > 1_048_575 {
-            return Err(ImportError::TooLarge(format!(
-                "row {} is past the spreadsheet grid",
-                row_idx + 1
-            )));
+            return Err(ImportError::TooLarge(
+                format!("row {} is past the spreadsheet grid", row_idx + 1).into(),
+            ));
         }
         if !seen_rows.insert(row_idx) {
             return Err(cell_err(format!("duplicate row {}", row_idx + 1)));
@@ -3120,7 +3279,9 @@ fn xlsx_sheet(
                 Some(r) => {
                     let addr = CellAddr::parse(r)
                         .filter(|_| !r.contains('$') && r.trim() == r)
-                        .ok_or_else(|| cell_err(format!("invalid cell reference {r:?}")))?;
+                        .ok_or_else(|| {
+                            cell_err(format!("invalid cell reference {:?}", bounded_echo(&r)))
+                        })?;
                     addr
                 }
                 None => CellAddr::new(next_col, row_idx),
@@ -3130,16 +3291,15 @@ fn xlsx_sheet(
             }
             next_col = addr.col + 1;
             if addr.col > 16_383 || addr.row > 1_048_575 {
-                return Err(ImportError::TooLarge(format!(
-                    "cell {} is past the spreadsheet grid",
-                    addr.name()
-                )));
+                return Err(ImportError::TooLarge(
+                    format!("cell {} is past the spreadsheet grid", addr.name()).into(),
+                ));
             }
             *total_cells += 1;
             if *total_cells > MAX_CELLS {
-                return Err(ImportError::TooLarge(format!(
-                    "more than {MAX_CELLS} cells in the workbook"
-                )));
+                return Err(ImportError::TooLarge(
+                    format!("more than {MAX_CELLS} cells in the workbook").into(),
+                ));
             }
             let (format, is_date) = attr_i64(c, "s")
                 .and_then(|i| styles.formats.get(i as usize).copied())
@@ -3631,7 +3791,8 @@ fn xlsx_sheet(
                         }),
                     other => {
                         unsupported.push(format!(
-                            "conditional formatting rule type {other:?} not imported"
+                            "conditional formatting rule type {:?} not imported",
+                            bounded_echo(&other)
                         ));
                         None
                     }
@@ -3793,7 +3954,8 @@ fn xlsx_sheet(
                                     Some(rest)
                                 } else {
                                     unsupported.push(format!(
-                                        "data validation list source on sheet {sheet_name:?} not imported (cross-sheet lists are not modelled)"
+                                        "data validation list source on sheet {:?} not imported (cross-sheet lists are not modelled)",
+                                        bounded_echo(&sheet_name)
                                     ));
                                     None
                                 }
@@ -3817,7 +3979,10 @@ fn xlsx_sheet(
                 }
                 "none" => None,
                 other => {
-                    unsupported.push(format!("data validation type {other:?} not imported"));
+                    unsupported.push(format!(
+                        "data validation type {:?} not imported",
+                        bounded_echo(&other)
+                    ));
                     None
                 }
             };
@@ -4132,6 +4297,16 @@ fn normalize_xlsx_formula(formula: &str) -> Option<String> {
                     "NUMBERVALUE",
                     "SHEET",
                     "SHEETS",
+                    // 2013 statistical names (chief
+                    // 2026-12-31): export writes these with
+                    // `_xlfn.`, so import must strip it back
+                    // or the formula imports dead.
+                    "GAMMA",
+                    "GAUSS",
+                    "PHI",
+                    "SKEW.P",
+                    "PERCENTRANK.INC",
+                    "PERCENTRANK.EXC",
                 ]
                 .into_iter()
                 .find(|name| starts_ci(j, name) && chars.get(j + name.len()) == Some(&'('));
@@ -4166,13 +4341,17 @@ fn xlsx_cached_input(
     part: &str,
 ) -> Result<String> {
     let err = |message: String| ImportError::InvalidXml {
-        part: part.to_string(),
-        message,
+        part: part.into(),
+        message: message.into(),
     };
     Ok(match cell_type {
         "s" => {
-            let index = canonical_usize(v)
-                .ok_or_else(|| err(format!("invalid shared-string index {v:?}")))?;
+            let index = canonical_usize(v).ok_or_else(|| {
+                err(format!(
+                    "invalid shared-string index {:?}",
+                    bounded_echo(&v)
+                ))
+            })?;
             let text = shared.get(index).ok_or_else(|| {
                 err(format!(
                     "shared-string index {index} past {} strings",
@@ -4186,7 +4365,12 @@ fn xlsx_cached_input(
         "b" => match v.trim() {
             "1" | "true" | "TRUE" => "TRUE".into(),
             "0" | "false" | "FALSE" => "FALSE".into(),
-            other => return Err(err(format!("invalid boolean cell value {other:?}"))),
+            other => {
+                return Err(err(format!(
+                    "invalid boolean cell value {:?}",
+                    bounded_echo(&other)
+                )))
+            }
         },
         _ => {
             let n: f64 = v
@@ -4194,7 +4378,7 @@ fn xlsx_cached_input(
                 .parse()
                 .ok()
                 .filter(|n: &f64| n.is_finite())
-                .ok_or_else(|| err(format!("invalid numeric cell value {v:?}")))?;
+                .ok_or_else(|| err(format!("invalid numeric cell value {:?}", bounded_echo(&v))))?;
             if is_date {
                 w.push("date/time cells imported as ISO text (no date type in Sheets yet)");
                 text_cell_input(&excel_serial_to_iso(n, date1904))
@@ -4347,9 +4531,9 @@ fn pptx_shapes(
 ) -> Result<()> {
     for child in container.elements() {
         if out.len() > MAX_SHAPES_PER_SLIDE {
-            return Err(ImportError::TooLarge(format!(
-                "more than {MAX_SHAPES_PER_SLIDE} shapes on one slide"
-            )));
+            return Err(ImportError::TooLarge(
+                format!("more than {MAX_SHAPES_PER_SLIDE} shapes on one slide").into(),
+            ));
         }
         match child.local() {
             "sp" | "cxnSp" => {
@@ -4553,9 +4737,9 @@ fn import_pptx(pkg: &Package, title: Option<&str>, w: &mut Warnings) -> Result<D
         ));
     }
     if slide_parts.len() > MAX_SLIDES {
-        return Err(ImportError::TooLarge(format!(
-            "more than {MAX_SLIDES} slides"
-        )));
+        return Err(ImportError::TooLarge(
+            format!("more than {MAX_SLIDES} slides").into(),
+        ));
     }
     // One slide part referenced many times would be
     // re-parsed and cloned per entry (4,000 shapes x 2,000
@@ -4567,7 +4751,11 @@ fn import_pptx(pkg: &Package, title: Option<&str>, w: &mut Warnings) -> Result<D
             if !seen.insert(part.as_str()) {
                 return Err(ImportError::InvalidXml {
                     part: "ppt/presentation.xml".into(),
-                    message: format!("two slides resolve to the same part {part:?}"),
+                    message: format!(
+                        "two slides resolve to the same part {:?}",
+                        bounded_echo(&part)
+                    )
+                    .into(),
                 });
             }
         }
@@ -4608,9 +4796,9 @@ fn import_pptx(pkg: &Package, title: Option<&str>, w: &mut Warnings) -> Result<D
         }
         total_shapes += shapes.len();
         if total_shapes > MAX_TOTAL_SHAPES {
-            return Err(ImportError::TooLarge(format!(
-                "more than {MAX_TOTAL_SHAPES} shapes in one deck"
-            )));
+            return Err(ImportError::TooLarge(
+                format!("more than {MAX_TOTAL_SHAPES} shapes in one deck").into(),
+            ));
         }
         let layout = if shapes.iter().any(|s| s.font_pt >= 32.0 && s.bold) {
             if shapes.len() <= 2 {
@@ -4915,7 +5103,7 @@ fn odf_body<'a>(content: &'a Xml, local: &str) -> Result<&'a Xml> {
         .and_then(|b| b.child(local))
         .ok_or_else(|| ImportError::InvalidXml {
             part: "content.xml".into(),
-            message: format!("no office:{local} body"),
+            message: format!("no office:{local} body").into(),
         })
 }
 
@@ -5202,9 +5390,9 @@ fn odf_blocks(
 ) -> Result<()> {
     for child in container.elements() {
         if out.len() > MAX_BLOCKS {
-            return Err(ImportError::TooLarge(format!(
-                "more than {MAX_BLOCKS} document blocks"
-            )));
+            return Err(ImportError::TooLarge(
+                format!("more than {MAX_BLOCKS} document blocks").into(),
+            ));
         }
         match child.local() {
             "p" => {
@@ -6625,9 +6813,9 @@ fn import_ods(pkg: &Package, w: &mut Warnings) -> Result<Vec<Sheet>> {
     let mut total_cell_text = 0usize;
     for table in body.children_named("table") {
         if sheets.len() >= MAX_SHEETS {
-            return Err(ImportError::TooLarge(format!(
-                "more than {MAX_SHEETS} sheets"
-            )));
+            return Err(ImportError::TooLarge(
+                format!("more than {MAX_SHEETS} sheets").into(),
+            ));
         }
         // Same ambiguity rule as XLSX: a missing or duplicate
         // table name shadows sheet-qualified references.
@@ -6638,7 +6826,8 @@ fn import_ods(pkg: &Package, w: &mut Warnings) -> Result<Vec<Sheet>> {
         {
             return Err(ImportError::InvalidXml {
                 part: "content.xml".into(),
-                message: format!("invalid or duplicate table name {name:?}"),
+                message: format!("invalid or duplicate table name {:?}", bounded_echo(&name))
+                    .into(),
             });
         }
         let mut sheet = Sheet::new(name);
@@ -6860,9 +7049,9 @@ fn import_ods(pkg: &Package, w: &mut Warnings) -> Result<Vec<Sheet>> {
                     }
                     total_cells += 1;
                     if total_cells > MAX_CELLS {
-                        return Err(ImportError::TooLarge(format!(
-                            "more than {MAX_CELLS} cells in the workbook"
-                        )));
+                        return Err(ImportError::TooLarge(
+                            format!("more than {MAX_CELLS} cells in the workbook").into(),
+                        ));
                     }
                     sheet.cells.insert(CellAddr::new(*col, row), cell.clone());
                 }
@@ -7331,9 +7520,9 @@ fn odp_shapes(
 ) -> Result<()> {
     for child in container.elements() {
         if out.len() > MAX_SHAPES_PER_SLIDE {
-            return Err(ImportError::TooLarge(format!(
-                "more than {MAX_SHAPES_PER_SLIDE} shapes on one slide"
-            )));
+            return Err(ImportError::TooLarge(
+                format!("more than {MAX_SHAPES_PER_SLIDE} shapes on one slide").into(),
+            ));
         }
         let local = child.local();
         if local == "notes" {
@@ -7547,9 +7736,9 @@ fn import_odp(pkg: &Package, title: Option<&str>, w: &mut Warnings) -> Result<De
     let mut total_shapes = 0usize;
     for page in body.children_named("page") {
         if slides.len() >= MAX_SLIDES {
-            return Err(ImportError::TooLarge(format!(
-                "more than {MAX_SLIDES} slides"
-            )));
+            return Err(ImportError::TooLarge(
+                format!("more than {MAX_SLIDES} slides").into(),
+            ));
         }
         // Page size via master page -> page layout; default is
         // the common 28 x 15.87 cm 16:9 layout.
@@ -7581,9 +7770,9 @@ fn import_odp(pkg: &Package, title: Option<&str>, w: &mut Warnings) -> Result<De
             .unwrap_or_default();
         total_shapes += shapes.len();
         if total_shapes > MAX_TOTAL_SHAPES {
-            return Err(ImportError::TooLarge(format!(
-                "more than {MAX_TOTAL_SHAPES} shapes in one deck"
-            )));
+            return Err(ImportError::TooLarge(
+                format!("more than {MAX_TOTAL_SHAPES} shapes in one deck").into(),
+            ));
         }
         let layout = if shapes.iter().any(|s| s.font_pt >= 32.0 && s.bold) {
             if shapes.len() <= 2 {
@@ -8013,6 +8202,19 @@ mod tests {
             odf_formula_to_crabby("of:=DEC2HEX([.A1];4)").as_deref(),
             Some("DEC2HEX(A1,4)")
         );
+        // 2013 statistical names (chief 2026-12-31): export
+        // writes each with `_xlfn.`, so each spelling must
+        // strip back to the live bare name on import.
+        for (stored, live) in [
+            ("_xlfn.GAMMA(5)", "GAMMA(5)"),
+            ("_xlfn.GAUSS(2)", "GAUSS(2)"),
+            ("_xlfn.PHI(0)", "PHI(0)"),
+            ("_xlfn.SKEW.P(A1:A3)", "SKEW.P(A1:A3)"),
+            ("_xlfn.PERCENTRANK.INC(A1:A4,2)", "PERCENTRANK.INC(A1:A4,2)"),
+            ("_xlfn.PERCENTRANK.EXC(A1:A4,2)", "PERCENTRANK.EXC(A1:A4,2)"),
+        ] {
+            assert_eq!(normalize_xlsx_formula(stored).as_deref(), Some(live));
+        }
         assert_eq!(normalize_xlsx_formula("_xlfn.XMATCHX(A1)"), None);
         assert_eq!(
             normalize_xlsx_formula("_xlfn._xlws.SORT(A1:A3)").as_deref(),
@@ -8283,6 +8485,53 @@ mod tests {
         let finished = w.finish();
         assert_eq!(finished.len(), MAX_WARNINGS + 1);
         assert!(finished.last().unwrap().contains("more unsupported"));
+    }
+
+    #[test]
+    fn warning_and_error_echoes_are_bounded() {
+        let long = "x".repeat(100_000);
+        let mut w = Warnings::default();
+        w.push(format!("sheet {long} not imported"));
+        assert!(w.list[0].len() < 600, "{}", w.list[0].len());
+        assert!(w.list[0].contains("bytes total"));
+        let err = ImportError::InvalidXml {
+            part: long.clone().into(),
+            message: long.clone().into(),
+        };
+        assert!(err.to_string().len() < 1_200);
+        // Stored fields are bounded at construction, so
+        // Debug and Clone cannot print or copy the whole
+        // attacker string either.
+        assert!(format!("{err:?}").len() < 1_300, "{err:?}");
+        let cloned = err.clone();
+        assert_eq!(cloned, err);
+        assert!(format!("{cloned:?}").len() < 1_300);
+        if let ImportError::InvalidXml { part, message } = &err {
+            assert!(part.len() < 600, "{}", part.len());
+            assert!(message.len() < 600, "{}", message.len());
+            assert!(part.contains("bytes total"));
+        } else {
+            panic!("expected InvalidXml");
+        }
+        // Distinct warnings sharing the bounded prefix and
+        // total length keep distinct de-duplication
+        // identities; exact repeats still de-dupe.
+        let mut w = Warnings::default();
+        let a = format!("{}a", "x".repeat(600));
+        let b = format!("{}b", "x".repeat(600));
+        w.push(&a);
+        w.push(&b);
+        w.push(&a);
+        assert_eq!(w.list.len(), 2, "{:?}", w.list);
+        assert_eq!(w.suppressed, 0);
+        // Benign neighbours stand verbatim.
+        let mut w = Warnings::default();
+        w.push("sheet Data not imported");
+        assert_eq!(w.list[0], "sheet Data not imported");
+        assert_eq!(
+            ImportError::MissingPart("word/document.xml".into()).to_string(),
+            "missing package part: word/document.xml"
+        );
     }
 
     #[test]

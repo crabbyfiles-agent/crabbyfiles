@@ -676,7 +676,11 @@ impl AgentApi {
         self.audit.push(AuditEntry {
             at_unix: Self::wall_now(),
             action: sanitize_text(action, 64, false),
-            detail: sanitize_text(&detail, 240, false),
+            // Credential-shaped tokens in a detail (an
+            // action id like `--token=...`, a URL with
+            // userinfo) are masked before the cap, so the
+            // audit ring cannot become a secret store.
+            detail: sanitize_text(&crate::bounded::redact_secret_shaped(&detail), 240, false),
             ok,
             undo_note: sanitize_text(undo, 128, false),
         });
@@ -1231,6 +1235,73 @@ impl AgentApi {
         Ok(removed)
     }
 
+    /// Schedule status: effective/manual mode, active window
+    /// names, quiet-hours state and the next automatic change
+    /// (read-gated like `list_schedules`: names reveal the
+    /// user's routine). Shares the GUI dialog's status model.
+    pub fn schedule_status(
+        &mut self,
+        now: i64,
+    ) -> Result<crate::schedule_gui::ScheduleStatus, String> {
+        self.gate_read("schedule_status", now)?;
+        Ok(crate::schedule_gui::schedule_status(&self.center))
+    }
+
+    /// Enable/disable one schedule by name without replacing
+    /// it (the GUI toggle's verb). Disabling an enabled
+    /// schedule weakens focus, so it is confirmation-gated
+    /// like `remove_schedule`; enabling only silences future
+    /// banners. Audited either way; unknown names refuse.
+    pub fn set_schedule_enabled(
+        &mut self,
+        name: &str,
+        enabled: bool,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        let weakening = !enabled
+            && name.len() <= 256
+            && self.center.schedules.schedules().iter().any(|s| {
+                s.enabled
+                    && crate::schedule::schedule_name_key(&s.name)
+                        == crate::schedule::schedule_name_key(name)
+            });
+        self.gate(
+            "set_schedule_enabled",
+            self.permissions.can_manage_focus,
+            "change focus mode for",
+            weakening,
+            confirmed,
+            now,
+        )?;
+        match crate::schedule_gui::set_schedule_enabled(&mut self.center, name, enabled) {
+            Some(label) => {
+                self.log(
+                    now,
+                    "set_schedule_enabled",
+                    label.clone(),
+                    true,
+                    if enabled {
+                        "disable the schedule"
+                    } else {
+                        "re-enable the schedule"
+                    },
+                );
+                Ok(label)
+            }
+            None => {
+                self.log(
+                    now,
+                    "set_schedule_enabled",
+                    format!("{}: not found", sanitize_text(name, 60, false)),
+                    false,
+                    "no state changed",
+                );
+                Err("no schedule with that name".into())
+            }
+        }
+    }
+
     /// Change one per-app permission field: `allowed`,
     /// `banners`, `allow_in_focus`, `keep_history`, `digest`,
     /// `sound` (turning `digest` off also drops the app's
@@ -1638,6 +1709,20 @@ impl AgentApi {
                 reason: conditional_reason(p.can_manage_focus, "change focus mode", "removing an enabled schedule"),
             },
             ActionInfo {
+                name: "schedule_status",
+                description: "Effective/manual focus mode, active schedule names, quiet-hours state, next automatic change",
+                allowed: p.can_read,
+                requires_confirmation: false,
+                reason: reason(p.can_read, "read notifications"),
+            },
+            ActionInfo {
+                name: "set_schedule_enabled",
+                description: "Enable/disable a focus schedule by name (disabling an enabled schedule needs confirmation)",
+                allowed: p.can_manage_focus,
+                requires_confirmation: p.require_confirmation,
+                reason: conditional_reason(p.can_manage_focus, "change focus mode", "disabling an enabled schedule"),
+            },
+            ActionInfo {
                 name: "set_app_permission",
                 description: "Toggle per-app allowed/banners/allow_in_focus/keep_history/digest/sound",
                 allowed: p.can_manage_permissions,
@@ -1911,6 +1996,26 @@ mod tests {
         bad.mode = FocusMode::Off;
         assert!(api.upsert_schedule(bad, true, NOW).is_err());
         assert_eq!(api.list_schedules(NOW).unwrap().len(), 1);
+        // Status + enable/disable share the GUI model:
+        // disabling an enabled schedule needs confirmation,
+        // enabling does not, unknown names refuse.
+        let status = api.schedule_status(NOW).unwrap();
+        assert_eq!(status.total, 1);
+        assert_eq!(status.enabled, 1);
+        assert!(api.set_schedule_enabled("work", false, false, NOW).is_err());
+        assert!(api
+            .set_schedule_enabled("work", false, true, NOW)
+            .unwrap()
+            .contains("(off)"));
+        assert_eq!(api.schedule_status(NOW).unwrap().enabled, 0);
+        assert!(api.set_schedule_enabled("work", true, false, NOW).is_ok());
+        assert!(api
+            .set_schedule_enabled("missing", true, true, NOW)
+            .is_err());
+        assert!(api
+            .audit()
+            .iter()
+            .any(|e| e.action == "set_schedule_enabled" && e.ok));
         assert!(api.remove_schedule("work", true, NOW).unwrap());
         assert!(api.list_schedules(NOW).unwrap().is_empty());
         assert!(api
@@ -2924,6 +3029,7 @@ mod notifications7_tests {
             "set_focus",
             "upsert_schedule",
             "remove_schedule",
+            "set_schedule_enabled",
         ] {
             let info = api.actions().into_iter().find(|a| a.name == name).unwrap();
             assert!(info.requires_confirmation, "{name}");

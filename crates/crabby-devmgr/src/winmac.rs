@@ -350,14 +350,16 @@ fn poison_nearest_entry(
     entries: &mut [ProfilerEntry],
     effective_indent: usize,
 ) {
-    for frame in stack.iter().rev() {
-        if frame.indent > effective_indent {
-            continue;
-        }
+    // Stack indents are strictly increasing (every push pops
+    // frames at or below its indent first), so the nearest
+    // frame at or above the row is a binary search, not a
+    // reverse scan: a deep stack plus many shallow status rows
+    // was quadratic within the line cap.
+    let at = stack.partition_point(|f| f.indent <= effective_indent);
+    if let Some(frame) = at.checked_sub(1).and_then(|i| stack.get(i)) {
         if let Some(idx) = frame.entry {
             entries[idx].truncated = true;
         }
-        return;
     }
 }
 
@@ -712,11 +714,14 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
                 // Same-indent, wrong-indent, or lookalike-key
                 // status rows poison the nearest entry instead
                 // of leaving it Working on missing evidence.
+                // Binary search the strictly-increasing stack
+                // (see poison_nearest_entry), not a reverse scan
+                // per status row.
+                let below = stack.partition_point(|f| f.indent < indent);
                 let binds = is_status_key(key)
-                    && stack
-                        .iter()
-                        .rev()
-                        .find(|f| f.indent < indent)
+                    && below
+                        .checked_sub(1)
+                        .and_then(|i| stack.get(i))
                         .is_some_and(|f| f.entry.is_some() && f.indent + 2 == indent);
                 if !binds {
                     poison_nearest_entry(&stack, &mut entries, indent);
@@ -749,26 +754,19 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
 
     // Sensitive values are global to the parse: a parent entry's
     // serial repeated in a child must redact there too.
-    let global_sensitive: Vec<String> = entries
-        .iter()
-        .flat_map(|e| e.props.iter())
-        .filter(|(k, _)| sensitive_key(k))
-        .map(|(_, v)| v.clone())
-        .collect();
-    // One AC redactor for the whole parse: per-candidate x
-    // per-sensitive-value substring scans were quadratic with an
-    // allocation per pair (28k x 28k inside the parse caps).
-    let sensitive_redactor =
-        crate::inventory::FieldRedactor::from_values(global_sensitive.iter().map(|v| v.as_str()));
-    let global_sensitive_folded: Vec<String> = global_sensitive
-        .iter()
-        .map(|v| {
-            v.chars()
-                .filter_map(crate::inventory::fold_alnum)
-                .collect::<String>()
-        })
-        .filter(|v| v.len() >= 4)
-        .collect();
+    // One AC redactor for the whole parse, streamed from the
+    // entries (no cloned sensitive-value list, no folded copy):
+    // per-candidate x per-sensitive-value substring scans were
+    // quadratic with an allocation per pair (28k x 28k inside
+    // the parse caps), and the clones retained every serial a
+    // second and third time.
+    let sensitive_redactor = crate::inventory::FieldRedactor::from_values(
+        entries
+            .iter()
+            .flat_map(|e| e.props.iter())
+            .filter(|(k, _)| sensitive_key(k))
+            .map(|(_, v)| v.as_str()),
+    );
     let sensitive_cache: std::cell::RefCell<std::collections::HashMap<String, bool>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
     let is_sensitive = |k: &str| {
@@ -927,13 +925,8 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
                     // sharing a prefix with its own value).
                     let sensitive = is_sensitive(&k);
                     let key_leaks = leaks(&k)
-                        && (crate::inventory::redact_secret_shapes(&k) != k || {
-                            let folded: String =
-                                k.chars().filter_map(crate::inventory::fold_alnum).collect();
-                            global_sensitive_folded
-                                .iter()
-                                .any(|v| folded.contains(v.as_str()))
-                        });
+                        && (crate::inventory::redact_secret_shapes(&k) != k
+                            || sensitive_redactor.contains_full_needle(&k));
                     let k = if key_leaks {
                         sensitive_redactor.redact(&k)
                     } else {
@@ -1429,10 +1422,12 @@ pub(crate) fn execute_windows(
         .ok_or_else(|| {
             ActionError::NotApplicable(format!(
                 "{} is not a Windows device id",
-                crate::sanitize_untrusted(&device.id, 256)
+                crate::redact_device_field_capped(device, &device.id, 256)
             ))
         })?;
-    let safe_name = crate::sanitize_untrusted(&device.name, 256);
+    // Redact-before-cap: sanitize-capping the name first split
+    // a serial straddling 256 into a leaking prefix.
+    let safe_name = crate::redact_device_field_capped(device, &device.name, 256);
     let set = open_dev_info_set().map_err(ActionError::Failed)?;
     // Re-find the devnode by instance id in a fresh device info set.
     let mut found: Option<ffi::SpDevInfoData> = None;
@@ -1452,7 +1447,9 @@ pub(crate) fn execute_windows(
         if device_instance_id(&set, &mut data).as_deref() == Some(instance) {
             if found.is_some() {
                 return Err(ActionError::NotApplicable(format!(
-                    "ambiguous instance id {instance}: multiple devnodes; refusing to act on an arbitrary one")));
+                    "ambiguous instance id {}: multiple devnodes; refusing to act on an arbitrary one",
+                    crate::redact_device_field_capped(device, &device.id, 256)
+                )));
             }
             found = Some(data);
         }
@@ -1462,7 +1459,9 @@ pub(crate) fn execute_windows(
             "device scan capped before proving the instance id unique; refusing to act".into(),
         ));
     }
-    let mut data = found.ok_or_else(|| ActionError::NotFound(instance.to_string()))?;
+    let mut data = found.ok_or_else(|| {
+        ActionError::NotFound(crate::redact_device_field_capped(device, &device.id, 256))
+    })?;
     // Re-verify identity fields against the confirmed record: a
     // replacement reusing the instance id must not receive it.
     {
@@ -2159,5 +2158,30 @@ mod depth2_tests {
         let text = "USB:\n\n    Keyboard:\n\n\u{feff}Network:\n\n    NIC:\n";
         let devs = parse_system_profiler(text);
         assert!(devs.iter().all(|d| d.status == Status::Unknown), "{devs:?}");
+    }
+}
+
+#[cfg(test)]
+mod devmgr0707_tests {
+    use super::*;
+
+    #[test]
+    fn devmgr0707_deep_stack_shallow_status_poisons_root_only() {
+        let text = "USB:\n    Root:\n      Connected: Yes\n        Child:\n          Connected: Yes\n            Grandchild:\n              Connected: Yes\n    Connected: No\n";
+        let devs = parse_system_profiler(text);
+        let root = devs.iter().find(|d| d.name == "Root").expect("root");
+        let child = devs.iter().find(|d| d.name == "Child").expect("child");
+        assert_eq!(root.status, Status::Unknown);
+        assert_eq!(child.status, Status::Working);
+    }
+
+    #[test]
+    fn devmgr0707_key_quoting_full_serial_redacted_prefix_key_kept() {
+        let text = "USB:\n    Hub:\n      Serial Number: SECRET123456\n      SECRET123456: note\n      Serial: note\n";
+        let devs = parse_system_profiler(text);
+        assert_eq!(devs.len(), 1);
+        let shown = format!("{:?}", devs[0].properties);
+        assert!(!shown.contains("SECRET123456"), "{shown}");
+        assert!(shown.contains("Serial"), "{shown}");
     }
 }

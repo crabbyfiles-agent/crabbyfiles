@@ -44,6 +44,11 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
             ));
         }
     }
+    if crate::credential_shaped(text) {
+        return Err(format!(
+            "update notes diff {what} carries credential-shaped material; refusing to store secrets"
+        ));
+    }
     Ok(())
 }
 
@@ -121,6 +126,12 @@ impl DiffNote {
     }
     /// Spec: `category|text`.
     pub fn parse_spec(spec: &str) -> Result<DiffNote, String> {
+        if spec.len() > crate::MAX_SPEC_BYTES {
+            return Err(format!(
+                "spec over {} bytes; refusing, not truncating",
+                crate::MAX_SPEC_BYTES
+            ));
+        }
         let (category, text) = spec
             .split_once('|')
             .ok_or_else(|| format!("release note spec {spec:?} wants category|text"))?;

@@ -163,6 +163,12 @@ impl AuditEntry {
     }
     /// Spec: `job|algorithm|key_bits|key_age_days|coverage_pct|last_verified_day|enabled(yes|no)`.
     pub fn parse_spec(spec: &str) -> Result<AuditEntry, String> {
+        if spec.len() > crate::MAX_SPEC_BYTES {
+            return Err(format!(
+                "spec over {} bytes; refusing, not truncating",
+                crate::MAX_SPEC_BYTES
+            ));
+        }
         let parts: Vec<&str> = spec.split('|').collect();
         if parts.len() != 7 {
             return Err(format!("encryption audit spec {spec:?} wants job|algorithm|key_bits|key_age_days|coverage_pct|last_verified_day|enabled"));

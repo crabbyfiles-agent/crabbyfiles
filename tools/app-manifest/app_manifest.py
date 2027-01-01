@@ -1251,12 +1251,58 @@ STATUS_LABELS = {
     "released-prerelease-unsigned": "Released pre-release (unsigned)",
     "released-signed": "Released (signed)",
 }
+# README app links (apps table + per-tool "Full page") carry fixed
+# campaign attribution so website visits from the README can be
+# counted by placement. The parameters name the placement only --
+# no user identifier -- and the suite itself sends no telemetry.
+# There is no separate README generator in the repo, so this module
+# is the generator/auditor of record for the generated sections:
+# readme_table_row() emits the canonical table row and
+# check_readme_table() byte-compares the README against it and pins
+# every per-tool link, so regenerating either section by hand or by
+# tool must reproduce the tagged form or the check fails.
+README_APP_UTM = ("?utm_source=github&utm_medium=readme"
+                  "&utm_campaign=app-spotlight&utm_content=")
+
+
+def readme_app_url(slug):
+    """Canonical README link to an app page, campaign-tagged."""
+    return f"https://crabbyfiles.com/apps/{slug}{README_APP_UTM}{slug}"
+
+
+# Table order is editorial (flagships first), not alphabetical;
+# pinning it here makes row order part of the generated form.
+README_APP_ORDER = [
+    "files", "browser", "mail", "pdf", "archive", "terminal",
+    "paint", "notes", "media", "office", "calendar", "viewer",
+    "editor", "tasks", "backup", "store", "calculator", "clock",
+    "clipboard",
+]
+
+
+def readme_table_row(slug, m):
+    """The exact generated apps-table row for one manifest."""
+    app = m["app"]
+    return (f'| <img src="{app["icon_master"]}" width="28" alt=""> '
+            f'| **{app["name"]}** | {app["pitch"]} '
+            f'| {TIER_LABELS[app["tier"]]} '
+            f'| {STATUS_LABELS[m["platforms"]["status"]]} '
+            f'| [crabbyfiles.com/apps/{slug}]'
+            f'({readme_app_url(slug)}) |')
+
+
 README_ROW_RE = re.compile(
     r'^\| <img src="(?P<icon>[^"]+)" width="28" alt=""> '
     r'\| \*\*(?P<name>[^*]+)\*\* '
     r'\| (?P<pitch>[^|]+) \| (?P<tier>[^|]+) \| (?P<status>[^|]+) '
     r'\| \[crabbyfiles\.com/apps/(?P<slug>[a-z-]+)\]'
-    r'\(https://crabbyfiles\.com/apps/(?P=slug)\) \|$')
+    r'\(https://crabbyfiles\.com/apps/(?P=slug)'
+    r'\?utm_source=github&utm_medium=readme'
+    r'&utm_campaign=app-spotlight&utm_content=(?P=slug)\) \|$')
+README_FULL_PAGE_RE = re.compile(
+    r'\[Full page\]\(https://crabbyfiles\.com/apps/(?P<slug>[a-z-]+)'
+    r'\?utm_source=github&utm_medium=readme'
+    r'&utm_campaign=app-spotlight&utm_content=(?P=slug)\)')
 
 
 def check_readme_table(manifests, readme_text=None):
@@ -1265,7 +1311,10 @@ def check_readme_table(manifests, readme_text=None):
     The table is the public face of the 19 standalone apps; name,
     pitch, tier, release status, icon, and page slug are all manifest
     fields, so a manifest edit that skips the README (archive pitch,
-    2026-12-18) is drift, not a copy choice.
+    2026-12-18) is drift, not a copy choice. The generated table rows
+    and the per-tool "Full page" links must carry the pinned
+    campaign-tagged app URL (readme_app_url); untagged or mistagged
+    links are malformed rows / unaudited drift, not a copy choice.
     """
     if readme_text is None:
         try:
@@ -1273,6 +1322,7 @@ def check_readme_table(manifests, readme_text=None):
         except (OSError, ValueError) as exc:
             return [f"README.md: cannot read: {exc}"]
     rows = {}
+    row_lines = []
     errors = []
     # Rows hidden in HTML comments or fenced code blocks are not
     # published rows; the old line scan counted them, so commenting
@@ -1281,6 +1331,7 @@ def check_readme_table(manifests, readme_text=None):
     visible = re.sub(r"<pre\b.*?</pre>", "", visible,
                      flags=re.S | re.I)
     fence = None  # "`" or "~": both fence forms hide rows equally
+    scanned = []  # published lines only, for the per-tool audit
     for line in visible.splitlines():
         stripped = line.lstrip()
         marker = None
@@ -1295,6 +1346,7 @@ def check_readme_table(manifests, readme_text=None):
             continue
         if fence:
             continue
+        scanned.append(line)
         match = README_ROW_RE.match(line)
         if not match and line.startswith("| <img"):
             errors.append(f"README.md: malformed app-table row the "
@@ -1304,6 +1356,7 @@ def check_readme_table(manifests, readme_text=None):
             if slug in rows:
                 errors.append(f"README.md: duplicate app-table row for {slug}")
             rows[slug] = {k: v.strip() for k, v in match.groupdict().items()}
+            row_lines.append(line)
     for slug in sorted(set(manifests) - set(rows)):
         errors.append(f"README.md: no app-table row for apps/{slug}")
     for slug in sorted(set(rows) - set(manifests)):
@@ -1322,6 +1375,47 @@ def check_readme_table(manifests, readme_text=None):
                 errors.append(
                     f"README.md: {slug} {field} is {row[field]!r}, "
                     f"manifest says {want!r}")
+    # The table is generated output: with the full roster present
+    # (the CLI roster pin guarantees it), the rows in order must be
+    # byte-identical to readme_table_row() output, campaign-tagged
+    # link included -- a regeneration that drops or alters the tags
+    # fails here instead of silently reverting them.
+    if set(manifests) == set(README_APP_ORDER) == set(rows):
+        generated = [readme_table_row(slug, manifests[slug][1])
+                     for slug in README_APP_ORDER]
+        if row_lines != generated:
+            errors.append(
+                "README.md: apps table differs from the generated "
+                "rows (readme_table_row in app_manifest.py); "
+                "regenerate it in that form, campaign-tagged "
+                "app links included")
+    # The per-tool sections are generated too: each app gets exactly
+    # one "Full page" link, in the same pinned tagged form. Any
+    # other [Full page](...) target -- untagged, mistagged, or
+    # pointing elsewhere -- is unaudited drift.
+    full_pages = {}
+    for link in re.findall(r"\[Full page\]\([^)]*\)",
+                           "\n".join(scanned)):
+        match = README_FULL_PAGE_RE.fullmatch(link)
+        if not match:
+            errors.append(
+                f"README.md: per-tool Full page link is not the "
+                f"pinned campaign-tagged app link: {link[:100]!r}")
+            continue
+        slug = match.group("slug")
+        if slug in full_pages:
+            errors.append(
+                f"README.md: duplicate per-tool Full page link "
+                f"for {slug}")
+        full_pages[slug] = link
+    for slug in sorted(set(manifests) - set(full_pages)):
+        errors.append(
+            f"README.md: no per-tool Full page link for apps/{slug} "
+            f"(want [Full page]({readme_app_url(slug)}))")
+    for slug in sorted(set(full_pages) - set(manifests)):
+        errors.append(
+            f"README.md: per-tool Full page link {slug} has no "
+            "manifest")
     return errors
 
 
@@ -1332,7 +1426,7 @@ def check_readme_table(manifests, readme_text=None):
 # same commit that adds tests; never lower it to make a deletion
 # pass. packaging/test-packaging.py pins the same floor on the
 # direct `python3 tools/app-manifest/test_app_manifest.py` run.
-MIN_SELF_TESTS = 53
+MIN_SELF_TESTS = 55
 
 
 def run_self_tests():

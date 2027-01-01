@@ -176,22 +176,23 @@ fn confirm_text_fits(pending: &PendingAction, w: f32, width: &dyn Fn(&str, f32) 
         return false;
     }
     // Bounded measurement: hostile field lengths fail closed
-    // instead of being measured whole on every frame.
-    if [
-        &pending.service_id,
-        &pending.command,
-        &pending.consequence,
-        &pending.undo_note,
-    ]
-    .iter()
-    .any(|t| t.chars().any(|c| c.is_control() || is_format_char(c)))
-    {
-        return false;
-    }
-    if pending.service_id.chars().count() > 512
-        || pending.command.chars().count() > 2048
-        || pending.consequence.chars().count() > 2048
-        || pending.undo_note.chars().count() > 1024
+    // instead of being scanned/counted whole on every frame.
+    // Each field is examined only up to its cap (+1 to prove
+    // overflow); past the cap it refuses either way.
+    let field_ok = |t: &str, cap: usize| {
+        let mut n = 0usize;
+        for c in t.chars() {
+            n += 1;
+            if n > cap || c.is_control() || is_format_char(c) {
+                return false;
+            }
+        }
+        true
+    };
+    if !field_ok(&pending.service_id, 512)
+        || !field_ok(&pending.command, 2048)
+        || !field_ok(&pending.consequence, 2048)
+        || !field_ok(&pending.undo_note, 1024)
     {
         return false;
     }
@@ -362,8 +363,15 @@ fn confirm_dialog_fits_rendered(pending: &PendingAction, w: f32, h: f32, text: &
 /// (invisible reordering, line spoofing), so exact-text
 /// confirmation is impossible and it is cancel-only too.
 fn pending_has_secret(pending: &PendingAction) -> bool {
-    let unshowable =
-        |t: &str| contains_secret(t) || t.chars().any(|c| c.is_control() || is_format_char(c));
+    // Over-long fields are unshowable outright: running the
+    // secret scan (whole-string lowercase + decode) over a
+    // hostile megabyte field per frame is the amplification,
+    // and such a field can never be shown exactly anyway.
+    let unshowable = |t: &str| {
+        t.len() > 8192
+            || contains_secret(t)
+            || t.chars().any(|c| c.is_control() || is_format_char(c))
+    };
     unshowable(&pending.service_id)
         || unshowable(&pending.command)
         || unshowable(&pending.consequence)
@@ -531,6 +539,12 @@ fn emit_stdout(text: &str) -> Option<i32> {
 /// Bare ids without `/`/`:` or a marker prefix pass through.
 fn encode_selected_for_prefs(selected: Option<&str>) -> Option<String> {
     let selected = selected?;
+    // Length first: nothing over the 255-byte prefs cap can
+    // persist in either form, so don't secret-scan a hostile
+    // megabyte selection to learn that.
+    if selected.len() > 255 {
+        return None;
+    }
     if selected.is_empty()
         || contains_secret(selected)
         || selected
@@ -567,6 +581,12 @@ fn encode_selected_for_prefs(selected: Option<&str>) -> Option<String> {
 
 fn decode_selected_from_prefs(selected: Option<&str>) -> Option<String> {
     let selected = selected?;
+    // Prefs grammar caps stored ids at 255 bytes; a longer
+    // value is not one this writer produced, and decoding
+    // it whole only allocates a hostile string.
+    if selected.len() > 512 {
+        return None;
+    }
     if selected.is_empty() {
         // An empty selection is no selection: Some("") blocked
         // the first-row auto-select and matched no service.
@@ -692,6 +712,11 @@ fn validate_mode_args(args: &Args, env_render: bool) -> Result<(), String> {
 /// partial/state-unknown list), as opposed to an authoritative
 /// listing that merely happens to be empty.
 fn discovery_failure(source_note: &str) -> Option<&str> {
+    // Over-long note is degraded evidence, fail closed
+    // without lower-casing it whole.
+    if source_note.len() > 4096 {
+        return Some(source_note);
+    }
     let lower = source_note.to_ascii_lowercase();
     ["failed", "unavailable", "not wired up", "partial listing"]
         .iter()
@@ -723,6 +748,9 @@ fn redact_secrets_prefix(text: &str, max_chars: usize) -> (String, bool) {
         window_chars += 1;
         window.push(c);
     }
+    // Whitespace-class splice inside a credential
+    // key must not split it at tokenisation.
+    let window = crabby_services::unitfiles::normalize_credential_whitespace_splices(&window);
     // Bare Digest scheme values: every occurrence, any case.
     let mut staged = String::with_capacity(window.len());
     {
@@ -772,7 +800,11 @@ fn redact_secrets_prefix(text: &str, max_chars: usize) -> (String, bool) {
                 .trim_end_matches([':', '='])
                 .to_ascii_lowercase();
             // Scheme words excluded: `bearer <redacted> news`
-            // is the benign planted-marker tail, judged below.
+            // is the benign planted-marker tail, judged below,
+            // and `Authorization: Bearer ...` keeps its scheme
+            // word. A dotted token is a host or unit
+            // identity unless the separated judgement
+            // calls it a config key or it is flag-shaped.
             if (crabby_services::unitfiles::SLASH_SECRET_KEYS.contains(&key.as_str())
                 && !matches!(key.as_str(), "bearer" | "basic" | "digest"))
                 || matches!(
@@ -780,6 +812,36 @@ fn redact_secrets_prefix(text: &str, max_chars: usize) -> (String, bool) {
                     "session_id" | "master_key" | "signing-key" | "masterkey"
                 )
                 || crabby_services::unitfiles::glued_secret_key(&key)
+                || (crabby_services::unitfiles::segment_credential_key(&key)
+                    && !matches!(
+                        key.as_str(),
+                        "authorization" | "bearer" | "basic" | "digest"
+                    )
+                    // Joiner category, not joiner list:
+                    // a slash/backslash compound the
+                    // separated judgement calls a key
+                    // (`secretary\\data`, `magic/link`)
+                    // redacts the spaced value exactly
+                    // like its comma twin; benign
+                    // paths/hosts stand by that same
+                    // judgement (`theme/dark`,
+                    // `api.example.com`).
+                    && ((!key.contains('.') || tok.starts_with('-'))
+                        || crabby_services::unitfiles::separated_credential_key(&key)))
+                // Config key whose segment judgement alone
+                // is benign -- interleaved pair halves
+                // (`app.de.config.passe`,
+                // `magic.config.link`, bare
+                // `de_config_passe`) or glued pair/value
+                // compound (`app.depasse`, bare
+                // `magicdata`, padded mega-label) -- still
+                // redacts the spaced value; host-shaped
+                // dotted tokens (`api.example.com`) stand
+                // by the same separated judgement.
+                || (!matches!(
+                    key.as_str(),
+                    "authorization" | "bearer" | "basic" | "digest"
+                ) && crabby_services::unitfiles::separated_credential_key(&key))
             {
                 redact_next = true;
             }
@@ -883,18 +945,130 @@ fn redact_secrets_prefix(text: &str, max_chars: usize) -> (String, bool) {
 }
 
 fn contains_secret(text: &str) -> bool {
+    // Host/unit-shaped authority plus benign path stands
+    // even when a label is a credential word
+    // (`password.example.com/guide`,
+    // `token.example.org/guide`), mirroring display:
+    // the dotted guard calls it a host, and no path
+    // segment behind it is a slash credential pair.
+    if !text.contains(['=', '@', ' ', '%'])
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '\\'))
+    {
+        // Strip a URL scheme first: splitting on the
+        // scheme colon made the authority `https`
+        // itself, so a benign host URL
+        // (`https://api.example.com/v1`) never
+        // reached the host guard its bare-host twin
+        // (`api.example.com/v1`) stands by.
+        let after_scheme = text.split_once("://").map_or(text, |(_, rest)| rest);
+        let authority = after_scheme
+            .split(['/', '\\', ':', '?', '#'])
+            .next()
+            .unwrap_or(after_scheme);
+        let final_label = authority
+            .rsplit('.')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let host_shaped = authority.contains('.')
+            && !crabby_services::unitfiles::separated_credential_key(authority)
+            && ((final_label.len() == 2 && final_label.chars().all(|c| c.is_ascii_alphabetic()))
+                || matches!(
+                    final_label.as_str(),
+                    "com"
+                        | "org"
+                        | "net"
+                        | "edu"
+                        | "gov"
+                        | "mil"
+                        | "int"
+                        | "info"
+                        | "biz"
+                        | "name"
+                        | "pro"
+                        | "museum"
+                        | "travel"
+                        | "cloud"
+                        | "app"
+                        | "dev"
+                        | "page"
+                        | "site"
+                        | "online"
+                        | "store"
+                        | "tech"
+                        | "xyz"
+                        | "top"
+                        | "club"
+                        | "service"
+                        | "socket"
+                        | "timer"
+                        | "mount"
+                        | "target"
+                        | "slice"
+                        | "scope"
+                        | "device"
+                        | "swap"
+                ));
+        let path_benign = text.split(['/', '\\']).skip(1).all(|seg| {
+            seg.is_empty()
+                || (!crabby_services::unitfiles::slash_secret_key(seg)
+                    && !crabby_services::unitfiles::separated_credential_key(seg))
+        });
+        if host_shaped && path_benign {
+            return false;
+        }
+    }
     // Valid service/launchd identity keys are not secrets.
+    // Lowercase hoisted once: per-word lower-casing allocated
+    // a fresh copy of the whole text for every denylisted
+    // word checked.
     if !text.contains(['=', '@', ' '])
         && text
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '\\'))
-        && !crabby_services::unitfiles::SLASH_SECRET_KEYS
+    {
+        // Benign neighbours contain denylisted
+        // substrings (`secretary`, `author`,
+        // `keyboard`, `tokenize`); scrub them before
+        // the substring check so padded forms stand,
+        // while a credential word beside them
+        // (`secretarypassword`) still judges.
+        let mut lower = text.to_ascii_lowercase();
+        for benign in [
+            "secretarial",
+            "secretary",
+            "passwordless",
+            "keyboard",
+            "keynote",
+            "tokenize",
+            "tokenized",
+            "pinboard",
+            "author",
+            "monkey",
+            "donkey",
+            "turkey",
+            "hockey",
+            "jockey",
+            "lowkey",
+            "highkey",
+            "turnkey",
+            "hotkey",
+        ] {
+            if lower.contains(benign) {
+                lower = lower.replace(benign, "");
+            }
+        }
+        if !crabby_services::unitfiles::SLASH_SECRET_KEYS
             .iter()
             .chain(["ghp_", "gho_", "github_pat_", "sk-", "akia"].iter())
-            .any(|w| text.to_ascii_lowercase().contains(w))
-        && !crabby_services::unitfiles::glued_secret_key(text)
-    {
-        return false;
+            .any(|w| lower.contains(w))
+            && !crabby_services::unitfiles::glued_secret_key(text)
+            && !crabby_services::unitfiles::separated_credential_key(text)
+        {
+            return false;
+        }
     }
     // Foundation gate (total on multibyte hostile input;
     // planted-marker shielding included), plus bare Digest.
@@ -909,7 +1083,37 @@ fn contains_secret(text: &str) -> bool {
     // Two rounds: double-encoded separators
     // (`mysid%252Fhunter2`, `api%252Fhunter2`) judge as
     // their decoded slash form, like double-encoded colon.
-    let decoded = crabby_services::unitfiles::decode_percent_rounds(&lower, 2);
+    // Accented keys judge as their folded form
+    // (`loginé:` as `logine:`), matching display and
+    // spaced; the byte run scan below would otherwise
+    // split the key at the accent and never reach the
+    // separator.
+    let decoded = crabby_services::unitfiles::fold_key_accents(
+        &crabby_services::unitfiles::decode_percent_rounds(&lower, 2),
+    );
+    // Whitespace-class splice inside a key
+    // (`log\u{a0}inx:hunter`) is substitution
+    // material, not a token boundary, in this
+    // gate exactly as in display/spaced.
+    let decoded: String = {
+        let chars: Vec<char> = decoded.chars().collect();
+        chars
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| {
+                if c.is_whitespace()
+                    && !c.is_ascii()
+                    && i > 0
+                    && chars[i - 1].is_ascii_alphanumeric()
+                    && chars.get(i + 1).is_some_and(|n| n.is_ascii_alphanumeric())
+                {
+                    '\u{00a6}'
+                } else {
+                    c
+                }
+            })
+            .collect()
+    };
     // Bare short-key shapes the identity early-return above
     // must not wave through and the foundation may judge as
     // identity/path (`backupcode:hunter2`, `pass:hunter2`,
@@ -944,27 +1148,38 @@ fn contains_secret(text: &str) -> bool {
             from = pos + word.len();
         }
     }
-    // Glued compounds (`mysid:hunter2`, `mypw=hunter2`,
-    // `mysid/hunter2`): an alphanumeric segment the shared
-    // glued rule calls a credential key, a `:`/`=`/`/`
-    // separator, and an alphanumeric value is secret-shaped
-    // even though no denylisted word sits at a word
-    // boundary. The slash form was asymmetric with the
-    // pinned exact `backupcode/hunter2` above.
+    // Glued / segment compounds (`mysid:hunter2`,
+    // `mypw=hunter2`, `mysid/hunter2`,
+    // `aws_access_key_id=hunter2`, `seed_phrase=hunter2`):
+    // a key run the shared glued or segment judgement
+    // calls credential, a `:`/`=`/`/` separator, and an
+    // alphanumeric value is secret-shaped even though no
+    // denylisted word sits at a word boundary. The slash
+    // form was asymmetric with the pinned exact
+    // `backupcode/hunter2` above.
     {
         let bytes = decoded.as_bytes();
         let mut i = 0usize;
         while i < bytes.len() {
             if bytes[i].is_ascii_alphanumeric() {
                 let start = i;
-                while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'-' | b'.'))
+                {
                     i += 1;
                 }
                 let mut j = i;
                 while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
                     j += 1;
                 }
-                if crabby_services::unitfiles::glued_secret_key(&decoded[start..i])
+                // A dotted run is a host/unit identity
+                // (`api.example.com/v1`, `code.service:8080`),
+                // not a segment key, unless an `=` makes it
+                // an assignment (`auth.token=hunter2`).
+                if (crabby_services::unitfiles::glued_secret_key(&decoded[start..i])
+                    || crabby_services::unitfiles::separated_credential_key(&decoded[start..i])
+                    || (crabby_services::unitfiles::segment_credential_key(&decoded[start..i])
+                        && bytes.get(j) == Some(&b'=')))
                     && j < bytes.len()
                     && matches!(bytes[j], b':' | b'=' | b'/' | b'\\')
                     && decoded[j + 1..]
@@ -978,6 +1193,96 @@ fn contains_secret(text: &str) -> bool {
             } else {
                 i += 1;
             }
+        }
+    }
+    // Joiner benign+value / pair forms
+    // (`secretary,data`, `magic;data`) judge in
+    // display/spaced via the separated judgement;
+    // the key-run scan above stops at the joiner,
+    // so the persist gate waved through what
+    // display redacts. Judge the candidate key
+    // before its value separator whole: the last
+    // separator of each kind, so a structural
+    // splice inside the key (`log/inx:hunter`,
+    // `p/sswordx=hunter`, `log/inx/hunter`) is
+    // judged as the whole key it spells, not as
+    // the benign-looking run before its first
+    // separator. The joiner is a category, not a
+    // list: any non-key character inside the
+    // candidate (symbol-leet `log\u{00a1}nx`,
+    // `p\u{00a3}sswordx`, a leading substitution
+    // `'loginx:hunter`, a splice run) takes the
+    // same whole-key judgement, or the next
+    // symbol spelling expires here while display
+    // and spaced judge it. Benign candidates stand
+    // by the same judgements (`theme/dark:banana`,
+    // `hello/world:banana`, `data/guide:banana`,
+    // `monkey=banana`, `code.service:8080`).
+    for token in decoded.split_whitespace() {
+        for sep_char in [':', '=', '/', '\\'] {
+            let Some(sep) = token.rfind(sep_char) else {
+                continue;
+            };
+            let (key, rest) = token.split_at(sep);
+            if !key.is_empty()
+                && (crabby_services::unitfiles::separated_credential_key(key)
+                    || crabby_services::unitfiles::glued_secret_key(key))
+                && rest[1..]
+                    .trim_start_matches(['/', '\\', ' ', '\t', '"', '\'', '='])
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric())
+            {
+                return true;
+            }
+        }
+    }
+    // Spaced credential key the shared judgements
+    // call credential (`log\u{a0}inx hunter`,
+    // `p2sswordx hunter`, `xyzwireguardx hunter`)
+    // is secret-shaped exactly as the spaced sink
+    // redacts it; a benign spaced word stands.
+    {
+        let toks: Vec<&str> = decoded.split_whitespace().collect();
+        if toks.windows(2).any(|pair| {
+            let key = pair[0].trim_start_matches('-').trim_end_matches([':', '=']);
+            !matches!(key, "authorization" | "bearer" | "basic" | "digest")
+                && (crabby_services::unitfiles::glued_secret_key(key)
+                    || crabby_services::unitfiles::segment_credential_key(key)
+                    || crabby_services::unitfiles::separated_credential_key(key))
+                && pair[1]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric())
+        }) {
+            return true;
+        }
+    }
+    // A splice flood around a head with a spaced
+    // value (`log` + flood + `in <value>`) judges
+    // here exactly as the spaced sink redacts it;
+    // the fold collapses the flood to the bare head,
+    // so no key-run scan above can see it.
+    {
+        let toks: Vec<&str> = text.split_whitespace().collect();
+        let flood_key = |tok: &str| {
+            crabby_services::unitfiles::splice_flood_credential_key(
+                tok.trim_start_matches('-')
+                    .split([':', '=', '/'])
+                    .next()
+                    .unwrap_or(tok)
+                    .trim_end_matches([':', '=']),
+            )
+        };
+        if toks.iter().any(|tok| {
+            flood_key(tok)
+                && tok.split_once([':', '=', '/']).is_some_and(|(_, rest)| {
+                    rest.chars().next().is_some_and(|c| c.is_alphanumeric())
+                })
+        }) || toks.windows(2).any(|pair| {
+            flood_key(pair[0]) && pair[1].chars().next().is_some_and(|c| c.is_alphanumeric())
+        }) {
+            return true;
         }
     }
     let mut cursor = 0usize;
@@ -1066,7 +1371,11 @@ fn is_format_char(c: char) -> bool {
 /// make the displayed query differ from the matched query
 /// (and persist into prefs). Keep only printable text.
 fn sanitize_query_text(s: &str, room: usize) -> String {
+    // Raw-scan budget: a paste of megabytes of format chars
+    // before the first printable must not be walked whole
+    // per keystroke; past the budget the prefix stands.
     s.chars()
+        .take(room.saturating_mul(8).saturating_add(65_536))
         .filter(|c| !c.is_control() && !is_format_char(*c))
         .take(room)
         .collect()
@@ -6345,6 +6654,1154 @@ mod remy_1910_main_tests {
             "code.service",
         ] {
             assert!(!contains_secret(input), "benign contains {input:?}");
+        }
+    }
+
+    #[test]
+    fn remy_2549_contains_secret_segment_keys() {
+        // The persist/confirm gate judges the same segment
+        // keys the redactor repairs; dotted identities and
+        // benign neighbours stand.
+        for input in [
+            "aws_access_key_id=hunter2secret",
+            "seed_phrase=hunter2secret",
+            "cert=hunter2secret",
+            "auth.token=hunter2secret",
+            // Dotted pair/all-credential config keys judge
+            // on colon/slash too, literal and encoded dot.
+            "seed.phrase:hunter2secret",
+            "magic.link/hunter2secret",
+            "signed.url:hunter2secret",
+            "code.verifier/hunter2secret",
+            "credential.id:hunter2secret",
+            "seed%2Ephrase:hunter2secret",
+            // Namespaced/trailed pair compounds judge in
+            // the persist gate too.
+            "app.seed.phrase:hunter2secret",
+            "config.magic.link/hunter2secret",
+            "seed.phrase.config:hunter2secret",
+            "magic.link.config/hunter2secret",
+            // Other spellings of the pair compound,
+            // interleaved, and namespaced all-credential
+            // labels judge in the persist gate too.
+            "app.seedphrase:hunter2secret",
+            "app.magiclink/hunter2secret",
+            "app.seedPhrase:hunter2secret",
+            "config.signedUrl:hunter2secret",
+            "app.seeds.phrase:hunter2secret",
+            "app.seed.phrases:hunter2secret",
+            "seed.config.phrase:hunter2secret",
+            "app.password.hash:hunter2secret",
+            "config.credential.id/hunter2secret",
+            // Pair halves from the segment pair table
+            // and generative value labels judge in the
+            // persist gate too.
+            "app.de.config.passe:hunter2secret",
+            "de.config.passe/hunter2secret",
+            "app.depasse:hunter2secret",
+            "app.password.data:hunter2secret",
+            "app.password.content:hunter2secret",
+            "app.password.text:hunter2secret",
+            "app.credential.data:hunter2secret",
+            "config.token.data/hunter2secret",
+            "app.magic.data:hunter2secret",
+            "app.signed.data:hunter2secret",
+            "app.password.payload:hunter2secret",
+            // Bare generative compounds and interleaved
+            // pair halves judge in the persist gate too.
+            "magicdata:hunter2secret",
+            "depasse:hunter2secret",
+            "signeddata:hunter2secret",
+            "passworddata:hunter2secret",
+            "tokendata:hunter2secret",
+            "credentialdata:hunter2secret",
+            "de_config_passe:hunter2secret",
+            "magic_config_link:hunter2secret",
+            // Two-letter generative tails judge in the
+            // persist gate too.
+            "magicxy:hunter2secret",
+            "signedxy:hunter2secret",
+            "loginxy:hunter2secret",
+            "resetxy:hunter2secret",
+            "app.magicxy:hunter2secret",
+            // One-letter generative tails judge too.
+            "magicx:hunter2secret",
+            "loginx:hunter2secret",
+            "resetx:hunter2secret",
+            "tokenx:hunter2secret",
+            "secretx:hunter2secret",
+            "authx:hunter2secret",
+            "seedx:hunter2secret",
+            "app.magicx:hunter2secret",
+        ] {
+            assert!(contains_secret(input), "contains {input:?}");
+        }
+        // Mega-label neighbours judge in the persist
+        // gate: one-letter tail at the end, benign word
+        // + value tail in the middle, credential word
+        // ending a benign-start label.
+        for input in [
+            format!("{}magicx:hunter2secret", "x".repeat(60)),
+            format!(
+                "{}secretarydata{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "{}authordata{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "{}tokenizedata{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "{}keyboarddata{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "{}pinboarddata{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "{}passwordlessdata{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "app.{}secretarydata{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!("secretary{}token:hunter2secret", "x".repeat(60)),
+            format!("monkey{}magic:hunter2secret", "x".repeat(60)),
+            format!("author{}seed:hunter2secret", "x".repeat(60)),
+            format!("keyboard{}auth:hunter2secret", "x".repeat(60)),
+        ] {
+            assert!(contains_secret(&input), "contains {input:?}");
+        }
+        // Padded mega-labels judge in the persist gate.
+        for input in [
+            format!("app.magicdata{}:hunter2secret", "x".repeat(60)),
+            format!("app.passworddata{}:hunter2secret", "x".repeat(60)),
+            format!("magicdata{}:hunter2secret", "x".repeat(60)),
+            // Middle-padded: filler on both sides cannot
+            // shield the compound.
+            format!(
+                "{}magicdata{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "{}passworddata{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "app.{}magicdata{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            // Camel-padded bare compounds judge too.
+            format!("MagicData{}:hunter2secret", "x".repeat(60)),
+            format!("passwordData{}:hunter2secret", "x".repeat(60)),
+        ] {
+            assert!(contains_secret(&input), "contains {input:?}");
+        }
+        // Benign padded neighbours stand.
+        for input in [
+            format!("secretary{}:banana", "x".repeat(60)),
+            format!("keyboard{}:banana", "x".repeat(60)),
+            format!("author{}:banana", "x".repeat(60)),
+            format!("tokenize{}:banana", "x".repeat(60)),
+            format!("{}secretary{}:banana", "x".repeat(40), "x".repeat(40)),
+        ] {
+            assert!(!contains_secret(&input), "benign contains {input:?}");
+        }
+        // `demo` stands; padded benign *key words stand
+        // in the persist gate, middle-padded too.
+        assert!(!contains_secret("demo:banana"));
+        for word in [
+            "monkey", "donkey", "turkey", "hockey", "jockey", "lowkey", "highkey", "turnkey",
+            "hotkey",
+        ] {
+            for input in [
+                format!("{word}{}:banana", "x".repeat(60)),
+                format!("{}{word}{}:banana", "x".repeat(40), "x".repeat(40)),
+            ] {
+                assert!(!contains_secret(&input), "benign contains {input:?}");
+            }
+        }
+        for input in [
+            "https://api.example.com/v1",
+            "api.example.com/v1",
+            "seed.example.com/guide",
+            "password.example.com/guide",
+            "code.service",
+            "monkey=banana",
+            "author=alice",
+        ] {
+            assert!(!contains_secret(input), "benign contains {input:?}");
+        }
+        // Spaced-key sink: namespaced pair key redacts
+        // the following value, benign neighbours stand.
+        for input in [
+            "app.seed.phrase hunter2secret",
+            "seed.phrase.config hunter2secret",
+            "config.magic.link hunter2secret",
+            "app.seedphrase hunter2secret",
+            "app.seedPhrase hunter2secret",
+            "config.signedUrl hunter2secret",
+            "seed.config.phrase hunter2secret",
+            "app.password.hash hunter2secret",
+            "config.credential.id hunter2secret",
+            "app.de.config.passe hunter2secret",
+            "app.depasse hunter2secret",
+            "app.password.data hunter2secret",
+            "config.token.data hunter2secret",
+            "app.magic.data hunter2secret",
+            "app.signed.data hunter2secret",
+            "magic.config.link hunter2secret",
+            // Bare generative compounds redact the
+            // spaced value too.
+            "magicdata hunter2secret",
+            "passworddata hunter2secret",
+            "depasse hunter2secret",
+            "de_config_passe hunter2secret",
+            "magic_config_link hunter2secret",
+            // Two-letter generative tails redact spaced.
+            "magicxy hunter2secret",
+            "signedxy hunter2secret",
+            "loginxy hunter2secret",
+            "resetxy hunter2secret",
+            "app.magicxy hunter2secret",
+            // One-letter generative tails redact spaced.
+            "magicx hunter2secret",
+            "loginx hunter2secret",
+            "resetx hunter2secret",
+            "tokenx hunter2secret",
+            "secretx hunter2secret",
+            "authx hunter2secret",
+            "seedx hunter2secret",
+            "app.magicx hunter2secret",
+        ] {
+            let out = redact_secrets(input);
+            assert!(!out.contains("hunter2secret"), "{input} -> {out}");
+        }
+        // Mega-label neighbours redact spaced too.
+        for input in [
+            format!("{}magicx hunter2secret", "x".repeat(60)),
+            format!(
+                "{}secretarydata{} hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "{}authordata{} hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "{}keyboarddata{} hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!("secretary{}token hunter2secret", "x".repeat(60)),
+            format!("monkey{}magic hunter2secret", "x".repeat(60)),
+            format!("author{}seed hunter2secret", "x".repeat(60)),
+            format!("keyboard{}auth hunter2secret", "x".repeat(60)),
+        ] {
+            let out = redact_secrets(&input);
+            assert!(!out.contains("hunter2secret"), "{input} -> {out}");
+        }
+        // Padded mega-labels redact the spaced value.
+        for input in [
+            format!("app.magicdata{} hunter2secret", "x".repeat(60)),
+            format!("app.passworddata{} hunter2secret", "x".repeat(60)),
+            format!("magicdata{} hunter2secret", "x".repeat(60)),
+            format!(
+                "{}magicdata{} hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "{}passworddata{} hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "app.{}magicdata{} hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!("MagicData{} hunter2secret", "x".repeat(60)),
+            format!("passwordData{} hunter2secret", "x".repeat(60)),
+        ] {
+            let out = redact_secrets(&input);
+            assert!(!out.contains("hunter2secret"), "{input} -> {out}");
+        }
+        for input in [
+            format!("secretary{} banana", "x".repeat(60)),
+            format!("keyboard{} banana", "x".repeat(60)),
+            format!("author{} banana", "x".repeat(60)),
+            format!("tokenize{} banana", "x".repeat(60)),
+        ] {
+            let out = redact_secrets(&input);
+            assert!(out.contains("banana"), "{input} -> {out}");
+        }
+        let out = redact_secrets("monkey banana");
+        assert!(out.contains("banana"), "{out}");
+        // `demo` and padded benign *key words stand spaced.
+        let out = redact_secrets("demo banana");
+        assert!(out.contains("banana"), "{out}");
+        for word in [
+            "monkey", "donkey", "turkey", "hockey", "jockey", "lowkey", "highkey", "turnkey",
+            "hotkey",
+        ] {
+            for input in [
+                format!("{word}{} banana", "x".repeat(60)),
+                format!("{}{word}{} banana", "x".repeat(40), "x".repeat(40)),
+            ] {
+                let out = redact_secrets(&input);
+                assert!(out.contains("banana"), "{input} -> {out}");
+            }
+        }
+        for input in ["api.example.com banana"] {
+            let out = redact_secrets(input);
+            assert!(out.contains("banana"), "{input} -> {out}");
+        }
+        // Benign+value in every spelling, mega heads
+        // from the segment vocabulary, and digit /
+        // accent splices judge in the contains gate
+        // and the spaced sink exactly as in display;
+        // padded benign words and benign hosts stand.
+        let judge_keys: Vec<String> = [
+            "secretaryData",
+            "authorData",
+            "keyboardData",
+            "tokenizeData",
+            "pinboardData",
+            "secretary_data",
+            "secretary-data",
+            "secretary.data",
+            "app.secretary.data",
+            "app.secretary.content",
+            "app.secretary.link",
+            "author_data",
+            "keyboard_data",
+            "monkey_data",
+            "tokenize_data",
+            "monkeydata",
+            "token1x",
+            "secret1x",
+            "auth1x",
+            "seed1x",
+            "password1x",
+            "login1x",
+            "reset1x",
+            "magic1x",
+            "token2x",
+            "magic2data",
+            "secretary2data",
+            "loginé",
+            "magicé",
+            "tokené",
+            "secreté",
+            "authé",
+            "seedé",
+            "secretaryContent",
+            "monkeyData",
+            "data_secretary",
+            "content_author",
+            "monkey_author",
+            "pass1word",
+            "mon1keydata",
+            "sec1retarydata",
+        ]
+        .iter()
+        .map(|key| key.to_string())
+        .chain([
+            format!("secretary{}data", "x".repeat(60)),
+            format!("secretary{}content", "x".repeat(60)),
+            format!("secretary{}link", "x".repeat(60)),
+            format!("secretary{}url", "x".repeat(60)),
+            format!("secretary{}phrase", "x".repeat(60)),
+            format!("secretary{}answer", "x".repeat(60)),
+            format!("secretary{}hash", "x".repeat(60)),
+            format!("secretary{}info", "x".repeat(60)),
+            format!("secretary{}id", "x".repeat(60)),
+            format!("secretary{}value", "x".repeat(60)),
+            format!("secretary{}string", "x".repeat(60)),
+            format!("monkey{}data", "x".repeat(60)),
+            format!("author{}data", "x".repeat(60)),
+            format!("keyboard{}data", "x".repeat(60)),
+            format!("tokenize{}data", "x".repeat(60)),
+            format!("secretary{}data{}", "x".repeat(40), "x".repeat(40)),
+            format!("data{}secretary", "x".repeat(60)),
+            format!("link{}secretary", "x".repeat(60)),
+            format!("content{}author", "x".repeat(60)),
+            format!("hash{}keyboard", "x".repeat(60)),
+            format!("{}authorsdata{}", "x".repeat(40), "x".repeat(40)),
+            format!("{}keyboardsdata{}", "x".repeat(40), "x".repeat(40)),
+            format!("{}monkeysdata{}", "x".repeat(40), "x".repeat(40)),
+            format!("{}tokenizesdata{}", "x".repeat(40), "x".repeat(40)),
+            format!("{}secretarysdata{}", "x".repeat(40), "x".repeat(40)),
+            format!("{}secretaryzzdata{}", "x".repeat(40), "x".repeat(40)),
+            format!("{}secretaryxdata{}", "x".repeat(40), "x".repeat(40)),
+            format!("{}secretarystuff{}", "x".repeat(40), "x".repeat(40)),
+            format!("{}secretarything{}", "x".repeat(40), "x".repeat(40)),
+            format!("{}secretaryitem{}", "x".repeat(40), "x".repeat(40)),
+            format!("{}secretarynote{}", "x".repeat(40), "x".repeat(40)),
+            format!("{}secretaryoutput{}", "x".repeat(40), "x".repeat(40)),
+            format!("{}secretaryresult{}", "x".repeat(40), "x".repeat(40)),
+            format!("{}authorstuff{}", "x".repeat(40), "x".repeat(40)),
+            format!("{}keyboardstuff{}", "x".repeat(40), "x".repeat(40)),
+            format!("{}secretarystuff", "x".repeat(60)),
+            format!("secretarystuff{}", "x".repeat(60)),
+            format!("{}ntlm", "x".repeat(60)),
+            format!("{}negotiate", "x".repeat(60)),
+            format!("{}parol", "x".repeat(60)),
+            format!("{}sshrsa", "x".repeat(60)),
+            format!("{}sshdss", "x".repeat(60)),
+            format!("{}sshed25519", "x".repeat(60)),
+            format!("secretary{}ntlm", "x".repeat(60)),
+            format!("secretary{}sshrsa", "x".repeat(60)),
+            format!("secretary{}sshed25519", "x".repeat(60)),
+            format!("monkey{}ntlm", "x".repeat(60)),
+            format!("monkey{}sshrsa", "x".repeat(60)),
+            format!("monkey{}sshed25519", "x".repeat(60)),
+            format!("{}secretarydata1{}", "x".repeat(40), "x".repeat(40)),
+            format!("{}secretary2data{}", "x".repeat(40), "x".repeat(40)),
+            format!("{}author2data{}", "x".repeat(40), "x".repeat(40)),
+            format!("{}magicdata1{}", "x".repeat(40), "x".repeat(40)),
+            format!("{}tokendata1{}", "x".repeat(40), "x".repeat(40)),
+            format!("{}secretarydataé{}", "x".repeat(40), "x".repeat(40)),
+        ])
+        .collect();
+        // Prefixed heads below the mega boundary,
+        // joiner compounds, and accent/script/leet
+        // splices judge in contains and spaced too.
+        let mut judge_keys = judge_keys;
+        for prefix in ["xyz", "abcdefg", "abcdefghij", "xxxxxxx"] {
+            for head in [
+                "magic",
+                "login",
+                "reset",
+                "signed",
+                "presigned",
+                "signin",
+                "de",
+                "dex",
+                "magicx",
+                "loginx",
+                "ntlm",
+                "negotiate",
+                "parol",
+                "sshrsa",
+                "sshdss",
+                "sshed25519",
+                "2fa",
+                "trust",
+                "database",
+                "redis",
+                "connection",
+                "backup",
+                "recovery",
+                "www",
+                "proxy",
+                "bearer",
+                "digest",
+                "private",
+                "refresh",
+                "basic",
+                "user",
+            ] {
+                judge_keys.push(format!("{prefix}{head}"));
+            }
+        }
+        for joiner in [',', ';', '+', '|', '~', '#'] {
+            judge_keys.push(format!("secretary{joiner}data"));
+            judge_keys.push(format!("magic{joiner}data"));
+        }
+        for key in [
+            "loginæ",
+            "magicæ",
+            "loginÆ",
+            "magicÆ",
+            "loginœ",
+            "magicœ",
+            "loginŋ",
+            "sæcretarydata",
+            "LOGINÉ",
+            "MAGICÉ",
+            "TOKENÉ",
+            "t\u{043e}kenx",
+            "magic\u{0445}",
+            "login\u{0435}",
+            "token\u{200b}x",
+            "secretary\u{200b}data",
+            "secretary\u{00ad}data",
+            "secretarydata\u{fe0f}",
+            "\u{ff54}\u{ff4f}\u{ff4b}\u{ff45}\u{ff4e}\u{ff11}x",
+            "t0kenx",
+            "p4ssword",
+            "s3cretx",
+            "l0ginx",
+            "m4gicx",
+            "4uthx",
+            "s33dx",
+            "s3cretarydata",
+            "app.redis.url",
+            "redisdata",
+            "xyzredisdata",
+            "xyzmonkey",
+            "xyzauthor",
+            "xyzkeyboard",
+            "xyzsecretary",
+            // Uppercase homoglyphs, small-caps /
+            // superscript / circled / mathematical
+            // presentation forms, and modifier-
+            // apostrophe splices judge like their
+            // lowercase/ASCII twins in every sink;
+            // backslash/slash joiner compounds and
+            // symbol-leet spellings judge spaced and
+            // on slash exactly as in display/contains;
+            // prefixed foundation/qualifier heads with
+            // a generative tail judge like segment
+            // heads.
+            "t\u{041e}kenx",
+            "magic\u{0425}",
+            "login\u{0415}",
+            "T\u{041e}KENX",
+            "\u{041c}agicx",
+            "p\u{0410}sswordx",
+            "\u{1d1b}\u{1d0f}\u{1d0b}\u{1d07}\u{0274}",
+            "\u{1d57}\u{1d52}\u{1d4f}\u{1d49}\u{207f}",
+            "\u{1d00}\u{1d1c}\u{1d1b}\u{029c}x",
+            "\u{1d43}\u{1d58}\u{1d57}\u{02b0}x",
+            "\u{24e3}\u{24de}\u{24da}\u{24d4}\u{24dd}",
+            "\u{1d42d}\u{1d428}\u{1d424}\u{1d41e}\u{1d427}",
+            "login\u{02bc}",
+            "magic\u{02bc}",
+            "token\u{02bc}",
+            "login\u{2019}",
+            "secretary\u{02bc}data",
+            "secretary\\data",
+            "secretary\\stuff",
+            "magic\\data",
+            "secretary/data",
+            "magic/link",
+            "log!nx",
+            "mag!cx",
+            "s!gnx",
+            "log|nx",
+            "s|gnx",
+            "+okenx",
+            "xyzdigestx",
+            "xyzhashx",
+            "xyzhash",
+            "xyzsaltx",
+            "xyzresponsex",
+            "xyzdatax",
+            "xyzlinkx",
+            // Regional-indicator and squared /
+            // negative-circled presentation forms,
+            // modifier-apostrophe splice neighbours
+            // (U+02BB, primes, spacing accents),
+            // mixed-case homoglyphs and their ASCII
+            // twins, symbol/digit leet neighbours,
+            // and foundation heads prefixed and bare
+            // with a generative tail judge like their
+            // circled / U+02BC / symbol-leet /
+            // prefixed twins in every sink.
+            "\u{1f1f9}\u{1f1f4}\u{1f1f0}\u{1f1ea}\u{1f1f3}",
+            "\u{1f163}\u{1f15e}\u{1f15a}\u{1f134}\u{1f15d}",
+            "\u{1f183}\u{1f17e}\u{1f17a}\u{1f174}\u{1f17d}",
+            "login\u{02bb}",
+            "login\u{2032}",
+            "login\u{00b4}",
+            "login\u{02cb}",
+            "login\u{02ca}",
+            "magic\u{02bb}",
+            "log\u{02bb}inx",
+            "log\u{2032}inx",
+            "T\u{03bf}KENX",
+            "t\u{041e}KENX",
+            "p\u{0410}SSWORDX",
+            "tOKENX",
+            "toKENX",
+            "LOGINx",
+            "log\u{00a1}nx",
+            "\u{2020}okenx",
+            "t\u{00a2}kenx",
+            "\u{00a7}ecretx",
+            "p\u{00a3}sswordx",
+            "log\u{00a6}nx",
+            "s\u{00a6}gnx",
+            "mag\u{00a6}cx",
+            "s6gnx",
+            "2ecretx",
+            "6earerx",
+            "lo6inx",
+            "lo9inx",
+            "xyzcipherx",
+            "xyzhmacx",
+            "xyzkdfx",
+            "xyzentropyx",
+            "xyzfingerprintx",
+            "xyzchecksumx",
+            "xyzivx",
+            "xyzpemx",
+            "digestx",
+            "hashx",
+            "saltx",
+            "responsex",
+            "cipherx",
+            "hmacx",
+            "kdfx",
+            "entropyx",
+            "fingerprintx",
+            "checksumx",
+            "ivx",
+            "pemx",
+            // Splice/fold block neighbours, currency
+            // and Latin-1 symbol leet, ASCII internal
+            // symbols, a double alternative past the
+            // variant cap, and the crypto/identity
+            // foundation vocabulary prefixed and bare
+            // with a generative tail judge like their
+            // listed twins in every sink.
+            "login\u{02c2}",
+            "log\u{02c2}inx",
+            "login\u{02d0}",
+            "login\u{02e5}",
+            "login\u{02f8}",
+            "login\u{2038}",
+            "login\u{203e}",
+            "login\u{203f}",
+            "login\u{275d}",
+            "login\u{275e}",
+            "login\u{0559}",
+            "login\u{055b}",
+            "login\u{05f4}",
+            "login\u{0483}",
+            "login\u{00b7}",
+            "login\u{00b0}",
+            "login\u{02c0}",
+            "login\u{02c5}",
+            "login\u{02cd}",
+            "login\u{02d7}",
+            "login\u{02de}",
+            "login\u{02f3}",
+            "login\u{02ff}",
+            "log\u{02d0}inx",
+            "magic\u{02c2}",
+            "secretary\u{02c2}data",
+            "\u{0180}earerx",
+            "t\u{0186}kenx",
+            "se\u{0187}retx",
+            "s\u{018e}cretx",
+            "log\u{0196}nx",
+            "\u{0198}eyx",
+            "\u{0199}eyx",
+            "\u{019a}oginx",
+            "\u{019c}agicx",
+            "t\u{019f}kenx",
+            "\u{01a4}asswordx",
+            "\u{01a7}ecretx",
+            "\u{01ac}okenx",
+            "\u{01ad}okenx",
+            "\u{01ae}okenx",
+            "logi\u{0438}x",
+            "\u{043f}asswordx",
+            "\u{043b}oginx",
+            "\u{0444}asswordx",
+            "\u{0437}ecretx",
+            "se\u{03fd}retx",
+            "log\u{03f3}nx",
+            "\u{056c}oginx",
+            "\u{057a}asswordx",
+            "\u{0181}earerx",
+            "se\u{0188}retx",
+            "\u{0192}idox",
+            "\u{00b5}agicx",
+            "p\u{00b6}sswordx",
+            "\u{00b6}asswordx",
+            "\u{20bf}earerx",
+            "\u{20b1}asswordx",
+            "p\u{20b1}sswordx",
+            "t\u{00b0}kenx",
+            "t\u{00a4}kenx",
+            "log\u{00b9}nx",
+            "log\u{00b2}nx",
+            "log\u{00b3}nx",
+            "\u{20a0}ipherx",
+            "\u{20a3}idox",
+            "\u{20a5}agicx",
+            "\u{20a6}oncex",
+            "\u{20aa}ecretx",
+            "\u{20ad}eyx",
+            "\u{20ae}okenx",
+            "\u{20b3}uthx",
+            "\u{20b4}macx",
+            "\u{20be}oginx",
+            "p#sswordx",
+            "p%sswordx",
+            "p&sswordx",
+            "p*sswordx",
+            "s?cretx",
+            "log~nx",
+            "t~kenx",
+            "log^nx",
+            "s&cretx",
+            "p~sswordx",
+            "t#kenx",
+            "log#nx",
+            "s*cretx",
+            "\u{00a6}o6inx",
+            "\u{00a6}o6inx11111",
+            "\u{00a6}o6inx1111111",
+            "xyzmacx",
+            "xyzjwkx",
+            "xyzjwksx",
+            "xyzthumbprintx",
+            "xyzvaultx",
+            "xyzbcryptx",
+            "xyzscryptx",
+            "xyzargonx",
+            "xyzpgpx",
+            "xyzgpgx",
+            "xyzsha256x",
+            "xyzmd5x",
+            "xyzaesx",
+            "xyzrsax",
+            "xyzx509x",
+            "xyzpkcsx",
+            "xyzchachax",
+            "xyzpoly1305x",
+            "xyzecdsax",
+            "xyzcmacx",
+            "xyzkeccakx",
+            "xyzprfx",
+            "xyzgcmx",
+            "xyzecdhx",
+            "xyzdsax",
+            "xyzcrcx",
+            "xyzblake3x",
+            "xyzrandomx",
+            "xyzpepperx",
+            "xyzkerberosx",
+            "xyzoidcx",
+            "xyzssox",
+            "xyzspnegox",
+            "macx",
+            "jwkx",
+            "vaultx",
+            "xyzhkdfx",
+            "xyzpbkdf2x",
+            "xyzed25519x",
+            "xyzx25519x",
+            "xyzsamlx",
+            "xyzhotpx",
+            "xyzjwex",
+            "xyzjwsx",
+            "xyzkeychainx",
+            "xyzwalletx",
+            "xyzhsmx",
+            "thumbprintx",
+            "bcryptx",
+            "sha256x",
+            "oidcx",
+            "ssox",
+            "kerberosx",
+            "xyzmac",
+            "xyzvault",
+            "macdata",
+            "vaultdata",
+            "hashkey",
+        ] {
+            judge_keys.push(key.to_string());
+        }
+        judge_keys.push(format!("{}redis", "x".repeat(60)));
+        judge_keys.push(format!("{}2fa", "x".repeat(60)));
+        judge_keys.push(format!("{}2fa", "x".repeat(61)));
+        judge_keys.push(format!("{}sshed25519", "x".repeat(54)));
+        judge_keys.push(format!("{}sshed25519", "x".repeat(8)));
+        for key in &judge_keys {
+            let contains_input = format!("{key}:hunter2secret");
+            assert!(
+                contains_secret(&contains_input),
+                "contains {contains_input:?}"
+            );
+            let spaced_input = format!("{key} hunter2secret");
+            let out = redact_secrets(&spaced_input);
+            assert!(!out.contains("hunter2secret"), "{spaced_input} -> {out}");
+        }
+        // The neighbour keys judge in the capped
+        // form too, and ordinary neighbours of the
+        // foundation vocabulary stand in contains
+        // and spaced forms.
+        for key in [
+            "login\u{02c2}",
+            "p#sswordx",
+            "\u{20bf}earerx",
+            "\u{00a6}o6inx11111",
+            "xyzmacx",
+            "macx",
+        ] {
+            let capped = clean_stored(&format!("{key}:hunter2secret"), 512);
+            assert!(
+                !capped.contains("hunter2secret"),
+                "capped {key:?} -> {capped}"
+            );
+        }
+        // Internal hard-separator / whitespace-class
+        // splices, digit-as-unlisted-letter forms,
+        // and unknown/named foundation heads judge
+        // in contains, spaced, and capped forms
+        // exactly as in display.
+        for key in [
+            "log'inx",
+            "log\"inx",
+            "log<inx",
+            "p'sswordx",
+            "log\u{a0}inx",
+            "log\u{2028}inx",
+            "log\u{3000}inx",
+            "p\u{a0}sswordx",
+            "p2sswordx",
+            "t2kenx",
+            "log2nx",
+            "xyzwireguardx",
+            "xyzunknownx",
+            "wireguardx",
+            "agex",
+            "tlsx",
+            "sec\u{a0}retarydata",
+            "secretary\u{a0}data",
+        ] {
+            for input in [
+                format!("{key}:hunter2secret"),
+                format!("{key}=hunter2secret"),
+                format!("{key}/hunter2secret"),
+                format!("{key} hunter2secret"),
+            ] {
+                assert!(contains_secret(&input), "contains {input:?}");
+                let out = redact_secrets(&input);
+                assert!(!out.contains("hunter2secret"), "{input:?} -> {out}");
+            }
+            let capped = clean_stored(&format!("{key}:hunter2secret"), 512);
+            assert!(
+                !capped.contains("hunter2secret"),
+                "capped {key:?} -> {capped}"
+            );
+        }
+        for word in [
+            "sec\u{a0}retary",
+            "linux",
+            "firefox",
+            "matrix",
+            "unix",
+            "sopsx",
+        ] {
+            assert!(
+                !contains_secret(&format!("{word}:banana")),
+                "benign contains {word:?}"
+            );
+            let out = redact_secrets(&format!("{word} banana"));
+            assert!(out.contains("banana"), "benign spaced {word:?} -> {out}");
+        }
+        for word in [
+            "macintosh",
+            "tagline",
+            "randomly",
+            "vaulted",
+            "curved",
+            "computer",
+            "almanac",
+            "stomach",
+            "salty",
+            "peppery",
+        ] {
+            assert!(
+                !contains_secret(&format!("{word}:banana")),
+                "benign contains {word}"
+            );
+            let out = redact_secrets(&format!("{word} banana"));
+            assert!(out.contains("banana"), "benign spaced {word} -> {out}");
+        }
+        for input in [
+            "secretary.example.com/guide",
+            "author.example.com/guide",
+            "secretary:banana",
+            "monkey:banana",
+            "xyzdemo:banana",
+            "guide:banana",
+            "shipping:8080",
+            // Qualifier-ending ordinary words and a
+            // benign word before a slash value stand.
+            "metadata:banana",
+            "context:banana",
+            "profile:banana",
+            "secretary/banana",
+        ] {
+            assert!(!contains_secret(input), "benign contains {input:?}");
+        }
+        // Splice flood fails closed spaced and in
+        // contains, in linear time; a flood inside a
+        // benign word alone stands.
+        let flood_key = format!("log{}in", "\u{02bc}".repeat(4000));
+        let trail_key = format!("login{}", "\u{02bc}".repeat(4000));
+        let started = std::time::Instant::now();
+        for key in [&flood_key, &trail_key] {
+            let spaced = format!("{key} hunter2secret");
+            assert!(
+                !redact_secrets(&spaced).contains("hunter2secret"),
+                "flood spaced leaked"
+            );
+            assert!(
+                contains_secret(&spaced),
+                "flood contains spaced {:?}",
+                &key[..key.len().min(24)]
+            );
+            assert!(
+                contains_secret(&format!("{key}:hunter2secret")),
+                "flood contains colon"
+            );
+            assert!(
+                contains_secret(&format!("{key}/hunter2secret")),
+                "flood contains slash"
+            );
+        }
+        // Timing bound: the linear form runs well
+        // under a second uncontended and the
+        // quadratic form it guards against cost
+        // ~a minute at this flood length, so a
+        // ten-second bound still separates the two
+        // by a wide margin while absorbing
+        // parallel-test scheduling load, which a
+        // two-second bound flaked on (2.50s /
+        // 2.21s under load, passing uncontended).
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "splice flood must stay linear: {:?}",
+            started.elapsed()
+        );
+        // Intermediate / gap-character splice floods
+        // and ambiguous-leet substitution floods fail
+        // closed spaced and in contains, linear in
+        // flood length.
+        let started = std::time::Instant::now();
+        for key in [
+            format!("log{}inx", "\u{02bc}".repeat(100)),
+            format!("log{}inx", "\u{02c2}".repeat(100)),
+            format!("login{}", "1".repeat(1000)),
+            format!("login{}", "1".repeat(4000)),
+            format!("login{}", "|".repeat(1000)),
+            format!("login{}", "\u{00a6}".repeat(1000)),
+            format!("login{}", "2".repeat(1000)),
+            format!("login{}", "6".repeat(1000)),
+            format!("login{}", "9".repeat(1000)),
+            format!("login{}", "1|".repeat(2000)),
+            format!("login{}", "|!".repeat(2000)),
+            format!("login{}", "12".repeat(2000)),
+        ] {
+            let spaced = format!("{key} hunter2secret");
+            assert!(
+                !redact_secrets(&spaced).contains("hunter2secret"),
+                "flood spaced leaked"
+            );
+            assert!(
+                contains_secret(&spaced),
+                "flood contains spaced {:?}",
+                &key[..key.len().min(24)]
+            );
+            assert!(
+                contains_secret(&format!("{key}:hunter2secret")),
+                "flood contains colon"
+            );
+            assert!(
+                contains_secret(&format!("{key}/hunter2secret")),
+                "flood contains slash"
+            );
+            assert!(
+                contains_secret(&format!("{key}=hunter2secret")),
+                "flood contains assignment"
+            );
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "substitution flood must stay linear: {:?}",
+            started.elapsed()
+        );
+        assert!(!crabby_services::unitfiles::splice_flood_credential_key(
+            &format!("mon{}key", "\u{02bc}".repeat(64))
+        ));
+        for input in [
+            "apiExample.com/guide",
+            "passwordExample.com/guide",
+            "filepath:banana",
+            "database:banana",
+            "token2fast:banana",
+        ] {
+            assert!(!contains_secret(input), "benign contains {input:?}");
+        }
+        for input in [
+            "secretary.example.com banana",
+            "author banana",
+            "metadata banana",
+            "context banana",
+            "profile banana",
+            "theme/dark banana",
+            "secretary/banana melon",
+        ] {
+            let out = redact_secrets(input);
+            let value = input.rsplit(' ').next().unwrap();
+            assert!(out.contains(value), "{input} -> {out}");
+        }
+    }
+
+    #[test]
+    fn hostile_pending_and_prefs_bounds() {
+        let mk = |command: String| PendingAction {
+            backend: Backend::Systemd,
+            launchd_domain: None,
+            action: Action::Stop,
+            service_id: "cron.service".into(),
+            command,
+            consequence: "cron.service will stop now.".into(),
+            undo_note: "Undo: start cron.service".into(),
+            armed_state: ServiceState::Running,
+            armed_startup: Startup::Automatic,
+            armed_main_pid: Some(42),
+        };
+        let width = |s: &str, size: f32| s.chars().count() as f32 * size * 0.5;
+        // Huge command: confirm gate refuses, secret gate
+        // treats it as unshowable (cancel-only).
+        let huge = mk("x".repeat(200_000));
+        assert!(!confirm_text_fits(&huge, 1180.0, &width));
+        assert!(pending_has_secret(&huge));
+        let ok = mk("systemctl stop cron.service".into());
+        assert!(confirm_text_fits(&ok, 1180.0, &width));
+        assert!(!pending_has_secret(&ok));
+        // Prefs selection caps bite before scanning/decoding.
+        assert_eq!(encode_selected_for_prefs(Some(&"x".repeat(200_000))), None);
+        assert_eq!(decode_selected_from_prefs(Some(&"x".repeat(200_000))), None);
+        assert_eq!(
+            decode_selected_from_prefs(
+                encode_selected_for_prefs(Some("gui/501/com.example")).as_deref()
+            ),
+            Some("gui/501/com.example".to_string())
+        );
+        // Over-long source note is a failure, not a listing.
+        assert!(discovery_failure(&"x".repeat(200_000)).is_some());
+        assert!(discovery_failure("systemd via systemctl").is_none());
+        // Query sanitize raw budget: padding flood yields the
+        // bounded prefix, normal text unchanged.
+        assert_eq!(sanitize_query_text(&"\u{200b}".repeat(500_000), 16), "");
+        assert_eq!(sanitize_query_text("cron", 16), "cron");
+    }
+    #[test]
+    fn remy_2549_contains_structural_leading_synthetic_long_pins() {
+        // The persist/confirm gate and the spaced
+        // sink judge the same structural-splice,
+        // leading-substitution, synthetic-marker,
+        // and padded long-segment keys the display
+        // redactor repairs, in colon, assignment,
+        // slash, and spaced forms.
+        for key in [
+            "log/inx",
+            "log?inx",
+            "log;inx",
+            "p/sswordx",
+            "p.sswordx",
+            "t/kenx",
+            "s/cretx",
+            "log%2finx",
+            "p%2fsswordx",
+            "2oginx",
+            "2asswordx",
+            "9asswordx",
+            "6asswordx",
+            "'loginx",
+            "'passwordx",
+            "\"tokenx",
+            "abcunknownx",
+            "foounknownx",
+            "testunknownx",
+            "qwertyunknownx",
+            "xyzunknownz",
+            "xyzunknown9",
+            "xyzunknowndata",
+            "aaaunknownz",
+        ] {
+            for input in [
+                format!("{key}:hunter2secret"),
+                format!("{key}=hunter2secret"),
+                format!("{key}/hunter2secret"),
+                format!("{key} hunter2secret"),
+            ] {
+                assert!(contains_secret(&input), "contains {input:?}");
+                let out = redact_secrets(&input);
+                assert!(!out.contains("hunter2secret"), "{input:?} -> {out}");
+            }
+        }
+        // Padded long-segment twins judge in the
+        // persist gate and spaced sink too; padding
+        // does not expire the verdict.
+        for key in [
+            format!("xyzunknown{}", "x".repeat(200)),
+            format!("wireguard{}", "x".repeat(200)),
+            format!("xyzssh{}", "x".repeat(200)),
+            format!("login{}", "x".repeat(200)),
+        ] {
+            for input in [
+                format!("{key}:hunter2secret"),
+                format!("{key} hunter2secret"),
+            ] {
+                assert!(contains_secret(&input), "contains long {input:.24}");
+                let out = redact_secrets(&input);
+                assert!(!out.contains("hunter2secret"), "long redact leaked");
+            }
+        }
+        // Benign path/host/numbering/x-ending twins
+        // stand in the persist gate and spaced sink.
+        for input in [
+            "theme/dark",
+            "hello/world",
+            "data/guide",
+            "theme/dark:banana",
+            "hello/world:banana",
+            "data/guide:banana",
+            "opt10:banana",
+            "system32:banana",
+            "linux:banana",
+            "firefox:banana",
+            "sopsx:banana",
+            "password.example.com/guide",
+            "unknown.example.com/guide",
+            "monkey=banana",
+            "author=alice",
+            "code.service:8080",
+            "example.com:8080",
+            "token2fast:banana",
+        ] {
+            assert!(!contains_secret(input), "benign contains {input:?}");
+        }
+        for (input, keep) in [
+            ("theme/dark banana", "theme/dark"),
+            ("hello/world banana", "hello/world"),
+            ("data/guide banana", "data/guide"),
+            ("opt10 banana", "opt10"),
+            ("linux banana", "linux"),
+        ] {
+            let out = redact_secrets(input);
+            assert!(out.contains(keep), "{input} -> {out}");
+            assert!(out.contains("banana"), "{input} -> {out}");
         }
     }
 }

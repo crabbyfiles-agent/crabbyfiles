@@ -53,6 +53,11 @@ fn valid_text(text: &str, what: &str) -> Result<(), String> {
             ));
         }
     }
+    if crate::credential_shaped(text) {
+        return Err(format!(
+            "parental {what} carries credential-shaped material; refusing to store secrets or PINs"
+        ));
+    }
     Ok(())
 }
 
@@ -127,6 +132,12 @@ impl FamilyProfile {
     }
     /// Spec: `name|max_age|allow_purchases|require_approval|blocked,blocked`.
     pub fn parse_spec(spec: &str) -> Result<FamilyProfile, String> {
+        if spec.len() > crate::MAX_SPEC_BYTES {
+            return Err(format!(
+                "spec over {} bytes; refusing, not truncating",
+                crate::MAX_SPEC_BYTES
+            ));
+        }
         let parts: Vec<&str> = spec.split('|').collect();
         if parts.len() != 5 {
             return Err(format!(
@@ -213,6 +224,12 @@ impl AppRating {
     }
     /// Spec: `app_id|min_age|categories|descriptors|paid`.
     pub fn parse_spec(spec: &str) -> Result<AppRating, String> {
+        if spec.len() > crate::MAX_SPEC_BYTES {
+            return Err(format!(
+                "spec over {} bytes; refusing, not truncating",
+                crate::MAX_SPEC_BYTES
+            ));
+        }
         let parts: Vec<&str> = spec.split('|').collect();
         if parts.len() != 5 {
             return Err(format!(
