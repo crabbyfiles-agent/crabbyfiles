@@ -5621,6 +5621,13 @@ impl App {
                         self.paste_as_file(window);
                         return false;
                     }
+                    // Ctrl+Shift+V toggles the preview pane; it
+                    // must precede plain Ctrl+V paste below or
+                    // the paste arm shadows it (proof39 gap).
+                    'v' if mods.shift => {
+                        self.toggle_preview();
+                        return false;
+                    }
                     'v' if self.focus == Focus::None => {
                         window.request_clipboard_files();
                         return false;
@@ -5639,10 +5646,6 @@ impl App {
                     }
                     'p' if mods.shift => {
                         self.open_palette();
-                        return false;
-                    }
-                    'v' if mods.shift => {
-                        self.toggle_preview();
                         return false;
                     }
                     'z' if self.focus == Focus::None && mods.shift => {
@@ -7832,6 +7835,36 @@ mod perf_tests {
         assert_eq!(window.paste_requests, 3);
         app.paste_clipboard_text("pasted");
         assert_eq!(app.search.text(), "pasted");
+    }
+
+    #[test]
+    fn ctrl_shift_v_toggles_preview_not_paste() {
+        // proof39 gap: the plain Ctrl+V paste arm shadowed
+        // Ctrl+Shift+V, so the advertised preview shortcut
+        // pasted instead of toggling.
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::NONE
+        };
+        let mut app = App::new();
+        app.wizard = None;
+        app.preview_open = false;
+        let mut window = ClipboardWindow {
+            clipboard: String::new(),
+            paste_requests: 0,
+        };
+        app.on_key(Key::Char('V'), ctrl_shift, 1180.0, 760.0, &mut window);
+        assert!(app.preview_open, "Ctrl+Shift+V must open preview");
+        app.on_key(Key::Char('V'), ctrl_shift, 1180.0, 760.0, &mut window);
+        assert!(!app.preview_open, "Ctrl+Shift+V must close preview");
+        // Plain Ctrl+V still routes to paste, not preview.
+        app.on_key(Key::Char('v'), ctrl, 1180.0, 760.0, &mut window);
+        assert!(!app.preview_open, "Ctrl+V must not toggle preview");
     }
 
     #[test]

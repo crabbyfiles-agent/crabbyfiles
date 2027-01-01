@@ -9,7 +9,10 @@
 //! `bookmark<TAB>title<TAB>url<TAB>folder<TAB>added`,
 //! `download<TAB>url<TAB>filename<TAB>total<TAB>received<TAB>state<TAB>started`,
 //! `privacy<TAB><PrivacySettings config string, escaped>`,
-//! `theme<TAB>light|dark|glass`, the reading-list block verbatim
+//! `theme<TAB>light|dark|glass`, `accent<TAB><palette id|#rrggbb>`
+//! and `rail-density<TAB>compact|comfortable|spacious` (both
+//! strict-parsed by `appearance`; corrupt values are skipped
+//! and counted, defaults kept), the reading-list block verbatim
 //! from [`ReadingList::serialize`] between
 //! `reading-begin`/`reading-end`, the site-permissions block
 //! verbatim from [`SitePermissions::serialize`] between
@@ -30,6 +33,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use crate::appearance::{AccentSetting, RailDensity};
 use crate::library::{
     Bookmark, Bookmarks, Download, DownloadState, Downloads, History, HistoryEntry,
 };
@@ -52,6 +56,10 @@ pub struct Profile {
     pub privacy: PrivacySettings,
     pub session: Option<Session>,
     pub theme: Option<String>,
+    /// Saved accent choice; `None` = never picked (env seed /
+    /// coral default applies in the shell).
+    pub accent: Option<AccentSetting>,
+    pub rail_density: RailDensity,
     pub language: Option<String>,
     pub reader_prefs: ReaderPrefs,
     pub site_zoom: SiteZoom,
@@ -151,6 +159,12 @@ impl Profile {
         }
         if let Some(language) = &self.language {
             out.push_str(&format!("language\t{}\n", escape(language)));
+        }
+        if let Some(accent) = &self.accent {
+            out.push_str(&format!("accent\t{}\n", accent.to_profile_value()));
+        }
+        if self.rail_density != RailDensity::default() {
+            out.push_str(&format!("rail-density\t{}\n", self.rail_density.id()));
         }
         out.push_str(&format!(
             "privacy\t{}\n",
@@ -288,6 +302,22 @@ impl Profile {
                         false
                     }
                 }
+                "accent" if fields.len() == 2 => {
+                    match AccentSetting::from_profile_value(fields[1]) {
+                        Some(accent) => {
+                            profile.accent = Some(accent);
+                            true
+                        }
+                        None => false,
+                    }
+                }
+                "rail-density" if fields.len() == 2 => match RailDensity::from_id(fields[1]) {
+                    Some(density) => {
+                        profile.rail_density = density;
+                        true
+                    }
+                    None => false,
+                },
                 "language" if fields.len() == 2 => {
                     let language = unescape(fields[1]);
                     if !language.is_empty() && language.len() <= 35 {
@@ -545,6 +575,10 @@ mod tests {
             privacy: PrivacySettings::default(),
             session: Some(session),
             theme: Some("dark".into()),
+            accent: Some(AccentSetting::Palette(
+                crate::appearance::AccentChoice::Violet,
+            )),
+            rail_density: RailDensity::Compact,
             language: Some("es".into()),
             reader_prefs: ReaderPrefs::from_config_string("font=18;width=760;theme=sepia"),
             site_zoom: {
@@ -579,6 +613,13 @@ mod tests {
         assert_eq!(restored.downloads.items()[0].state, DownloadState::Paused);
         assert_eq!(restored.downloads.items()[0].received_bytes, 400);
         assert_eq!(restored.theme.as_deref(), Some("dark"));
+        assert_eq!(
+            restored.accent,
+            Some(AccentSetting::Palette(
+                crate::appearance::AccentChoice::Violet
+            ))
+        );
+        assert_eq!(restored.rail_density, RailDensity::Compact);
         assert_eq!(restored.language.as_deref(), Some("es"));
         let session = restored.session.expect("session restored");
         assert_eq!(session.tabs().len(), 2);
@@ -740,5 +781,31 @@ mod tests {
         assert_eq!(profile.history.len(), 1);
         assert!(profile.site_permissions.is_empty());
         assert_eq!(profile.skipped_lines, 1);
+    }
+
+    #[test]
+    fn appearance_lines_strict_and_backward_compatible() {
+        // Old profile: no appearance lines, defaults apply and
+        // nothing new is written back for the default density.
+        let old = Profile::deserialize("# crabby-browser profile v1\ntheme\tdark\n");
+        assert_eq!(old.accent, None);
+        assert_eq!(old.rail_density, RailDensity::Comfortable);
+        assert!(!old.serialize().contains("rail-density"));
+        assert!(!old.serialize().contains("accent\t"));
+        // Custom accent round-trips; corrupt values are skipped
+        // and counted, never partially applied.
+        let text = "# crabby-browser profile v1\n\
+                    accent\t#123456\n\
+                    rail-density\tspacious\n\
+                    accent\t#12345678\n\
+                    rail-density\thuge\n\
+                    accent\tcoral\textra\n";
+        let profile = Profile::deserialize(text);
+        assert_eq!(
+            profile.accent.map(|a| a.to_profile_value()).as_deref(),
+            Some("#123456")
+        );
+        assert_eq!(profile.rail_density, RailDensity::Spacious);
+        assert_eq!(profile.skipped_lines, 3);
     }
 }
