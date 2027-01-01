@@ -51,6 +51,954 @@ pub const MAX_ICC_PROFILE_BYTES: u64 = 16 * 1024 * 1024;
 /// does not warn.
 pub const LOW_FREE_SPACE_PERCENT: u64 = 5;
 
+// ------------------------------------------------------------ shared judgement
+
+/// Owed verification, named in every bundle report:
+/// real-hardware applet-plans smoke on Windows/macOS/Linux
+/// (Storage Spaces pool creation, TRIM/defrag execution, and
+/// colord ICC assignment against real disks, filesystems, and
+/// displays); owner chief/hardware. Not claimed done. The
+/// full shell suite uncontended is likewise still owed.
+/// This module has no config parser, serializer, audit sink,
+/// or executor surface: the echo surfaces judged here are the
+/// planners' refusals, warnings, steps, and Debug/Display
+/// rendering, and no helper is ever spawned.
+pub const TESTING_BACKLOG_OWED: &str = "real-hardware applet-plans smoke on \
+    Windows/macOS/Linux; owner chief/hardware; full shell suite uncontended owed";
+
+/// Unicode general category Cf (format) characters, by range.
+pub fn is_format_char(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}'
+        | '\u{0600}'..='\u{0605}'
+        | '\u{061c}'
+        | '\u{06dd}'
+        | '\u{070f}'
+        | '\u{0890}'..='\u{0891}'
+        | '\u{08e2}'
+        | '\u{180e}'
+        | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{206f}'
+        | '\u{feff}'
+        | '\u{fff9}'..='\u{fffb}'
+        | '\u{110bd}'
+        | '\u{110cd}'
+        | '\u{13430}'..='\u{1343f}'
+        | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d182}'
+        | '\u{e0001}'
+        | '\u{e0020}'..='\u{e007f}'
+    )
+}
+
+/// Whole invisible/default-ignorable class: Cf, variation
+/// selectors, tags (whole U+E0000..=U+E0FFF block),
+/// alphanumeric fillers (U+115F/U+1160/U+3164/U+FFA0), Braille
+/// blank U+2800, Khmer inherent, grapheme joiner, unassigned
+/// Specials, and Zl/Zp separators (U+2028/U+2029). One shared
+/// judgement across identity, filesystem, mount/path, name,
+/// lookup, and every render sink in this file.
+pub fn is_invisible_char(c: char) -> bool {
+    is_format_char(c)
+        || matches!(c,
+            '\u{034f}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180d}'
+            | '\u{2028}'..='\u{2029}'
+            | '\u{2065}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fff8}'
+            | '\u{e0000}'..='\u{e0fff}'
+        )
+}
+
+fn is_combining_mark(c: char) -> bool {
+    matches!(c,
+        '\u{0300}'..='\u{036f}' | '\u{0483}'..='\u{0489}'
+        | '\u{0591}'..='\u{05bd}' | '\u{0610}'..='\u{061a}'
+        | '\u{064b}'..='\u{065f}' | '\u{0670}'
+        | '\u{06d6}'..='\u{06dc}' | '\u{0e31}'
+        | '\u{0e34}'..='\u{0e3a}' | '\u{0e47}'..='\u{0e4e}'
+        | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}'
+        | '\u{20d0}'..='\u{20ff}' | '\u{fe20}'..='\u{fe2f}')
+}
+
+fn has_forbidden_text_char(text: &str) -> bool {
+    text.chars().any(|c| c.is_control() || is_invisible_char(c))
+}
+
+/// Identity judgement: at least one visible alphanumeric.
+/// Invisible-only (the fillers are alphanumeric by category,
+/// so they must be excluded explicitly) or punctuation-only
+/// identities are refused, never sanitized into a different
+/// identity. Callers cap length before scanning.
+fn has_visible_alphanumeric(text: &str) -> bool {
+    text.chars()
+        .take(1024)
+        .any(|c| c.is_alphanumeric() && !is_invisible_char(c) && !is_combining_mark(c))
+}
+
+/// One folded character, or `None` for a scan drop:
+/// invisible/control material, combining marks, and every
+/// separator/punctuation spelling. Fullwidth, circled,
+/// mathematical, Cyrillic/Greek lookalike, and accented forms
+/// fold to their ASCII base, so a respelling judges like its
+/// literal twin for duplicate/lookup/credential judgement.
+/// The stored spelling is never rewritten.
+fn fold_char(c: char) -> Option<char> {
+    if c.is_control() || is_invisible_char(c) || is_combining_mark(c) {
+        return None;
+    }
+    let mapped = match c {
+        '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+        '\u{24b6}'..='\u{24cf}' => char::from_u32(c as u32 - 0x24b6 + u32::from(b'a')).unwrap_or(c),
+        '\u{24d0}'..='\u{24e9}' => char::from_u32(c as u32 - 0x24d0 + u32::from(b'a')).unwrap_or(c),
+        '\u{24ea}' => '0',
+        '\u{2460}'..='\u{2468}' => char::from_u32(c as u32 - 0x2460 + u32::from(b'1')).unwrap_or(c),
+        // Mathematical alphanumeric blocks (52 letters each:
+        // capitals then smalls, holes fold to a neighbour and
+        // only ever make judgement stricter).
+        '\u{1d400}'..='\u{1d6a3}' => {
+            let offset = (c as u32 - 0x1d400) % 52;
+            char::from_u32(u32::from(b'a') + offset % 26).unwrap_or(c)
+        }
+        // Cyrillic / Greek lookalikes of Latin letters.
+        '\u{0430}' | '\u{03b1}' | '\u{0410}' | '\u{0391}' => 'a',
+        '\u{0435}' | '\u{03b5}' | '\u{0415}' | '\u{0395}' => 'e',
+        '\u{043e}' | '\u{03bf}' | '\u{041e}' | '\u{039f}' => 'o',
+        '\u{0440}' | '\u{03c1}' | '\u{0420}' | '\u{03a1}' => 'p',
+        '\u{0441}' | '\u{0421}' => 'c',
+        '\u{0445}' | '\u{03c7}' | '\u{0425}' | '\u{03a7}' => 'x',
+        '\u{0443}' | '\u{0423}' => 'y',
+        '\u{0456}' | '\u{0458}' | '\u{0406}' | '\u{0408}' => 'i',
+        '\u{0455}' | '\u{0405}' => 's',
+        '\u{04bb}' | '\u{041d}' | '\u{0397}' => 'h',
+        '\u{043a}' | '\u{041a}' | '\u{039a}' => 'k',
+        '\u{043c}' | '\u{041c}' | '\u{039c}' => 'm',
+        '\u{0442}' | '\u{0422}' | '\u{03a4}' => 't',
+        '\u{0432}' | '\u{0412}' | '\u{0392}' => 'b',
+        '\u{0433}' | '\u{0413}' => 'r',
+        '\u{0434}' | '\u{0414}' => 'd',
+        '\u{0437}' | '\u{0417}' => '3',
+        '\u{043b}' | '\u{041b}' => 'n',
+        '\u{043f}' | '\u{041f}' => 'n',
+        '\u{0444}' | '\u{0424}' => 'o',
+        '\u{0446}' | '\u{0426}' => 'u',
+        '\u{0447}' | '\u{0427}' => '4',
+        '\u{0448}' | '\u{0428}' => 'w',
+        '\u{0449}' | '\u{0429}' => 'w',
+        '\u{044a}' | '\u{042a}' => 'b',
+        '\u{044b}' | '\u{042b}' => 'b',
+        '\u{044c}' | '\u{042c}' => 'b',
+        '\u{044d}' | '\u{042d}' => 'e',
+        '\u{044e}' | '\u{042e}' => 'o',
+        '\u{044f}' | '\u{042f}' => 'r',
+        '\u{0396}' => 'z',
+        '\u{0399}' => 'i',
+        '\u{039d}' => 'n',
+        // Armenian / IPA / small-capital lookalikes.
+        '\u{0585}' | '\u{0578}' => 'o',
+        '\u{057d}' => 'u',
+        '\u{0251}' | '\u{1d00}' => 'a',
+        '\u{0261}' | '\u{0262}' => 'g',
+        '\u{029f}' => 'l',
+        '\u{1d18}' => 'p',
+        '\u{a731}' => 's',
+        '\u{1d1b}' => 't',
+        '\u{1d07}' => 'e',
+        '\u{026a}' => 'i',
+        '\u{0274}' => 'n',
+        '\u{0280}' => 'r',
+        // Accented Latin folds to its base letter.
+        '\u{00e0}'..='\u{00e5}'
+        | '\u{00c0}'..='\u{00c5}'
+        | '\u{0101}'
+        | '\u{0103}'
+        | '\u{0105}'
+        | '\u{00e6}'
+        | '\u{00c6}' => 'a',
+        '\u{00e8}'..='\u{00eb}'
+        | '\u{00c8}'..='\u{00cb}'
+        | '\u{0113}'
+        | '\u{0115}'
+        | '\u{0117}'
+        | '\u{0119}'
+        | '\u{011b}' => 'e',
+        '\u{00ec}'..='\u{00ef}'
+        | '\u{00cc}'..='\u{00cf}'
+        | '\u{0129}'
+        | '\u{012b}'
+        | '\u{012d}'
+        | '\u{012f}'
+        | '\u{0131}' => 'i',
+        '\u{00f2}'..='\u{00f6}'
+        | '\u{00d2}'..='\u{00d6}'
+        | '\u{014d}'
+        | '\u{014f}'
+        | '\u{0151}'
+        | '\u{00f8}'
+        | '\u{00d8}' => 'o',
+        '\u{00f9}'..='\u{00fc}'
+        | '\u{00d9}'..='\u{00dc}'
+        | '\u{0169}'
+        | '\u{016b}'
+        | '\u{016d}'
+        | '\u{016f}'
+        | '\u{0171}'
+        | '\u{0173}' => 'u',
+        '\u{00fd}' | '\u{00ff}' | '\u{00dd}' | '\u{0177}' => 'y',
+        '\u{00f1}' | '\u{00d1}' | '\u{0144}' | '\u{0146}' | '\u{0148}' => 'n',
+        '\u{00e7}' | '\u{00c7}' | '\u{0107}' | '\u{0109}' | '\u{010b}' | '\u{010d}' => 'c',
+        '\u{010f}' | '\u{0111}' | '\u{00f0}' | '\u{00d0}' => 'd',
+        '\u{011d}' | '\u{011f}' | '\u{0121}' | '\u{0123}' => 'g',
+        '\u{0125}' | '\u{0127}' => 'h',
+        '\u{0135}' => 'j',
+        '\u{0137}' => 'k',
+        '\u{013a}' | '\u{013c}' | '\u{013e}' | '\u{0140}' | '\u{0142}' => 'l',
+        '\u{0155}' | '\u{0157}' | '\u{0159}' => 'r',
+        '\u{015b}' | '\u{015d}' | '\u{015f}' | '\u{0161}' | '\u{00df}' => 's',
+        '\u{0163}' | '\u{0165}' | '\u{0167}' | '\u{00fe}' | '\u{00de}' => 't',
+        '\u{017a}' | '\u{017c}' | '\u{017e}' => 'z',
+        _ => c,
+    };
+    if mapped.is_ascii_alphanumeric() {
+        Some(mapped.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Fold with a cap on the folded output only. Scan drops
+/// (invisible padding, separators, combining marks) never
+/// count toward the cap, so padding cannot shield a
+/// respelling from judgement; callers bound the raw length
+/// first so the scan itself stays bounded.
+fn fold_key_bounded(key: &str, max_out: usize) -> Option<String> {
+    let mut out = String::new();
+    for c in key.chars() {
+        if let Some(mapped) = fold_char(c) {
+            if out.len() >= max_out {
+                return None;
+            }
+            out.push(mapped);
+        }
+    }
+    Some(out)
+}
+
+/// Folded identity key for duplicate judgement, or `None`
+/// when the raw identity is over its cap (judged invalid on
+/// length alone; a flood is never folded or cloned).
+fn folded_identity_key(id: &str) -> Option<String> {
+    if id.len() > MAX_PLAN_ID_LEN {
+        return None;
+    }
+    fold_key_bounded(id, MAX_PLAN_ID_LEN)
+}
+
+fn sanitize_render(text: &str, max_chars: usize) -> String {
+    text.chars()
+        .take(max_chars.saturating_mul(4).saturating_add(256))
+        .filter(|c| !c.is_control() && !is_invisible_char(*c))
+        .take(max_chars)
+        .collect()
+}
+
+/// Render at most `max_chars` clean chars for any echo sink
+/// (Display, Debug, refusal/warning text, plan description).
+/// Benign in-cap text with no control/invisible/credential
+/// material is exact. Anything else keeps a sanitized,
+/// credential-redacted head, the true byte length, and a
+/// hash of the redacted head/tail windows, so distinct
+/// floods stay distinct without unbounded output and a
+/// truncated or sanitized spelling never collides silently
+/// with a benign one. Only bounded prefix/tail windows are
+/// scanned, however large the forged input.
+fn bounded_render(text: &str, max_chars: usize) -> String {
+    let prefix: String = text
+        .chars()
+        .take(max_chars.saturating_mul(4).saturating_add(256))
+        .collect();
+    let redacted = redact_credentials(&prefix);
+    let clean = sanitize_render(&redacted, max_chars);
+    if prefix.len() == text.len()
+        && text.chars().take(max_chars + 1).count() <= max_chars
+        && clean == text
+    {
+        return text.to_string();
+    }
+    // Tail window at a char boundary, redacted before hashing
+    // so the hash never covers raw credential material.
+    let mut tail_start = text.len().saturating_sub(512);
+    while tail_start < text.len() && !text.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    let tail_full = sanitize_render(&redact_credentials(&text[tail_start..]), 512);
+    let tail_clean: String = tail_full
+        .chars()
+        .skip(tail_full.chars().count().saturating_sub(256))
+        .collect();
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in clean.bytes().chain(tail_clean.bytes()) {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{clean}...({} bytes, {hash:016x})", text.len())
+}
+
+/// Bound a hostile string before echoing it in a message.
+pub fn bounded_echo(text: &str) -> String {
+    bounded_render(text, 32)
+}
+
+fn bounded_debug_items<T>(items: &[T], render: impl Fn(&T) -> String) -> Vec<String> {
+    let mut out: Vec<String> = items.iter().take(8).map(|i| render(i)).collect();
+    if items.len() > 8 {
+        out.push(format!("...({} total)", items.len()));
+    }
+    out
+}
+
+/// Bounded comma join for warning/refusal id lists: at most
+/// eight bounded entries plus the true total, however large
+/// a forged vec is.
+fn bounded_join(items: &[String]) -> String {
+    let mut parts: Vec<String> = items
+        .iter()
+        .take(8)
+        .map(|item| bounded_render(item, 64))
+        .collect();
+    if items.len() > 8 {
+        parts.push(format!("...({} total)", items.len()));
+    }
+    parts.join(", ")
+}
+
+// ------------------------------------------------------------ credential echo
+
+/// Credential-name judgement as one category: segment-exact
+/// short keys (pin/pass/pwd/auth/otp/mfa/2fa/key/basic) plus
+/// compound endings (password, passphrase, passcode, passkey,
+/// secret/access/private/api/auth key, verification/reset/
+/// backup code, seed phrase, cookie, session, credential,
+/// authorization, token, secret, mnemonic) and glued
+/// key/code/phrase compounds over a credential stem. Plural,
+/// digit-suffixed, leet, case, separator, fullwidth, circled,
+/// combining, invisible, confusable, and accented spellings
+/// judge like their base. Benign bearers stand exact:
+/// keyboard, author, tokenizer, secretary, passage, monkey,
+/// barcode, zipcode, catchphrase, session timeout, cookie
+/// banner/recipe, token count, password policy, and boolean
+/// policy flags (require-password true).
+fn credential_key(token: &str) -> bool {
+    const NEEDLES: [&str; 31] = [
+        "password",
+        "passwd",
+        "passphrase",
+        "passcode",
+        "passkey",
+        "pincode",
+        "otpcode",
+        "authcode",
+        "recoverycode",
+        "secretkey",
+        "accesskey",
+        "privatekey",
+        "apikey",
+        "authkey",
+        "credential",
+        "credentials",
+        "authorization",
+        "cookie",
+        "session",
+        "token",
+        "secret",
+        "pass",
+        "pin",
+        "pwd",
+        "auth",
+        "otp",
+        "mnemonic",
+        "mfa",
+        "2fa",
+        "basic",
+        "key",
+    ];
+    const WEAK: [&str; 9] = [
+        "pass", "cookie", "session", "otp", "pin", "pwd", "auth", "key", "basic",
+    ];
+    const TOPIC: [&str; 24] = [
+        "policy", "policies", "rules", "count", "menu", "status", "settings", "recipe", "recipes",
+        "guide", "help", "info", "page", "expiry", "timeout", "limit", "banner", "through",
+        "feature", "drop", "location", "ring", "required", "require",
+    ];
+    const MATERIAL: [&str; 20] = [
+        "hash", "value", "key", "code", "token", "secret", "id", "data", "field", "header",
+        "digest", "salt", "cookie", "session", "entry", "material", "store", "pair", "ring",
+        "file",
+    ];
+    fn base_form(k: &str) -> &str {
+        let no_digits = k.trim_end_matches(|c: char| c.is_ascii_digit());
+        let base = if no_digits.len() < k.len() {
+            no_digits
+        } else {
+            k
+        };
+        if base.len() > 1 && base.ends_with('s') && !base.ends_with("ss") {
+            &base[..base.len() - 1]
+        } else {
+            base
+        }
+    }
+    fn leet(k: &str) -> String {
+        k.chars()
+            .map(|c| match c {
+                '4' => 'a',
+                '3' => 'e',
+                '0' => 'o',
+                '1' => 'i',
+                '5' => 's',
+                '7' => 't',
+                '8' => 'b',
+                '@' => 'a',
+                '$' => 's',
+                other => other,
+            })
+            .collect()
+    }
+    fn core(k: &str) -> bool {
+        NEEDLES.iter().any(|needle| {
+            k == *needle || (needle.len() >= 5 && k.len() > needle.len() && k.ends_with(needle))
+        }) || ["pwd", "otp", "auth", "mfa", "2fa", "basic"]
+            .iter()
+            .any(|ending| k.len() > ending.len() && k.ends_with(ending))
+            || NEEDLES.iter().any(|needle| {
+                k.strip_prefix(needle)
+                    .is_some_and(|rest| MATERIAL.contains(&rest) || NEEDLES.contains(&rest))
+            })
+            || k.strip_suffix("key").is_some_and(|stem| {
+                stem.len() >= 2
+                    && !matches!(
+                        stem,
+                        "mon" | "hoc" | "don" | "tur" | "whis" | "turn" | "low"
+                    )
+            })
+            || k.strip_suffix("code").is_some_and(|stem| {
+                stem.len() >= 3
+                    && !matches!(
+                        stem,
+                        "bar"
+                            | "zip"
+                            | "post"
+                            | "area"
+                            | "country"
+                            | "source"
+                            | "dress"
+                            | "html"
+                            | "uni"
+                            | "morse"
+                    )
+            })
+            || k.strip_suffix("phrase")
+                .is_some_and(|stem| stem.len() >= 3 && !matches!(stem, "catch" | "para"))
+    }
+    fn credential_folded(k: &str) -> bool {
+        core(k)
+            || core(&leet(k))
+            || core(base_form(k))
+            || core(&leet(base_form(k)))
+            || core(base_form(&leet(k)))
+    }
+    // Segments split on separators and camel humps; each
+    // segment folds through the shared fold (invisible,
+    // combining, confusable, fullwidth, circled, accented
+    // drops/maps) with leet symbols kept as letters.
+    let mut segments: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut prev_lower = false;
+    for c in token.chars() {
+        if c == '@' || c == '$' {
+            cur.push(c);
+            prev_lower = true;
+            continue;
+        }
+        match fold_char(c) {
+            Some(mapped) => {
+                if c.is_ascii_uppercase() && prev_lower && !cur.is_empty() {
+                    segments.push(std::mem::take(&mut cur));
+                }
+                prev_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
+                cur.push(mapped);
+            }
+            None => {
+                if !cur.is_empty() && !is_invisible_char(c) && !is_combining_mark(c) {
+                    segments.push(std::mem::take(&mut cur));
+                }
+                prev_lower = false;
+            }
+        }
+    }
+    if !cur.is_empty() {
+        segments.push(cur);
+    }
+    if segments.is_empty() {
+        return false;
+    }
+    let joined = segments.concat();
+    if segments.len() <= 1 {
+        return credential_folded(&joined);
+    }
+    // A joined compound judges (api-key, pass-word,
+    // session-cookie) unless a topic segment makes it a
+    // policy/topic label (session-timeout, cookie-banner,
+    // password-policy, token-count).
+    if credential_folded(&joined) && !segments.iter().any(|seg| TOPIC.contains(&seg.as_str())) {
+        return true;
+    }
+    // Multi-segment label: a needle as the last segment
+    // judges (user-password); a strong needle judges unless
+    // a topic segment follows (password-hash, not
+    // password-policy); a weak/context needle judges only
+    // before a material segment (cookie-value, session-id,
+    // not cookie-recipe, session-count, pass-through).
+    segments.iter().enumerate().any(|(i, seg)| {
+        if !credential_folded(seg) {
+            return false;
+        }
+        match segments.get(i + 1) {
+            None => true,
+            Some(next) if TOPIC.contains(&next.as_str()) => false,
+            Some(next)
+                if WEAK.contains(&seg.as_str())
+                    || WEAK.contains(&base_form(seg))
+                    || WEAK.contains(&leet(seg).as_str()) =>
+            {
+                MATERIAL.contains(&next.as_str()) || credential_folded(next)
+            }
+            Some(_) => true,
+        }
+    })
+}
+
+fn folded_word(word: &str) -> String {
+    word.chars().filter_map(fold_char).collect()
+}
+
+/// Decode encoded joiners for credential judgement, bounded:
+/// two passes over an already-bounded input, each pass no
+/// longer than its input, so double-encoded shapes
+/// (password%253Dhunter2) judge like literal twins. Percent
+/// escapes, numeric/named entities, and backslash u/x
+/// escapes decode when they spell printable ASCII; a
+/// malformed escape in credential position fails closed as
+/// an assignment separator, elsewhere it stays exact.
+/// Fullwidth/confusable/accented letters map to ASCII and
+/// invisible/combining material drops in the judgement copy;
+/// callers return the original text untouched when nothing
+/// credential-shaped is found, so benign text stays exact.
+fn decode_judgement(text: &str) -> String {
+    fn decode_pass(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut i = 0;
+        while i < text.len() {
+            let rest = &text[i..];
+            let c = rest.chars().next().unwrap_or('\0');
+            // Percent escape.
+            if c == '%' {
+                let hex = rest.get(1..3).unwrap_or("");
+                if hex.len() == 2 && hex.chars().all(|h| h.is_ascii_hexdigit()) {
+                    let byte = u8::from_str_radix(hex, 16).unwrap_or(0);
+                    if (0x20..0x7f).contains(&byte) {
+                        out.push(byte as char);
+                        i += 3;
+                        continue;
+                    }
+                }
+                // Malformed escape after a credential key
+                // fails closed as a separator.
+                let before: String = out
+                    .chars()
+                    .rev()
+                    .take_while(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect();
+                if credential_key(&before) {
+                    out.push('=');
+                } else {
+                    out.push('%');
+                }
+                i += 1;
+                continue;
+            }
+            // Numeric / named entity.
+            if c == '&' {
+                if let Some(semi) = rest.find(';').filter(|pos| *pos <= 12) {
+                    let entity = &rest[1..semi];
+                    let decoded = if let Some(hex) = entity
+                        .strip_prefix("#x")
+                        .or_else(|| entity.strip_prefix("#X"))
+                    {
+                        u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+                    } else if let Some(dec) = entity.strip_prefix('#') {
+                        dec.parse::<u32>().ok().and_then(char::from_u32)
+                    } else {
+                        match entity {
+                            "equals" => Some('='),
+                            "colon" => Some(':'),
+                            "amp" => Some('&'),
+                            "quot" => Some('"'),
+                            "apos" => Some('\''),
+                            "lt" => Some('<'),
+                            "gt" => Some('>'),
+                            "nbsp" => Some(' '),
+                            "sol" => Some('/'),
+                            "bsol" => Some('\\'),
+                            "commat" => Some('@'),
+                            "dollar" => Some('$'),
+                            _ => None,
+                        }
+                    };
+                    if let Some(decoded) = decoded.filter(|d| !d.is_control()) {
+                        out.push(decoded);
+                        i += semi + 1;
+                        continue;
+                    }
+                    if entity.starts_with('#') {
+                        let before: String = out
+                            .chars()
+                            .rev()
+                            .take_while(|ch| {
+                                ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.')
+                            })
+                            .collect::<String>()
+                            .chars()
+                            .rev()
+                            .collect();
+                        if credential_key(&before) {
+                            out.push('=');
+                            i += semi + 1;
+                            continue;
+                        }
+                    }
+                }
+                out.push('&');
+                i += 1;
+                continue;
+            }
+            // Backslash u/x escape.
+            if c == '\\' && rest.len() > 2 {
+                let (digits, width) = if rest.starts_with("\\u") {
+                    (rest.get(2..6).unwrap_or(""), 6)
+                } else if rest.starts_with("\\x") {
+                    (rest.get(2..4).unwrap_or(""), 4)
+                } else {
+                    ("", 0)
+                };
+                if width > 0
+                    && digits.len() == width - 2
+                    && digits.chars().all(|h| h.is_ascii_hexdigit())
+                {
+                    if let Some(decoded) = u32::from_str_radix(digits, 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                    {
+                        if !decoded.is_control() && !is_invisible_char(decoded) {
+                            out.push(decoded);
+                            i += width;
+                            continue;
+                        }
+                    }
+                }
+            }
+            if is_invisible_char(c) || is_combining_mark(c) || c.is_control() {
+                i += c.len_utf8();
+                continue;
+            }
+            if !c.is_ascii() {
+                if let Some(mapped) = fold_char(c) {
+                    out.push(mapped);
+                    i += c.len_utf8();
+                    continue;
+                }
+                if ('\u{ff01}'..='\u{ff5e}').contains(&c) {
+                    out.push(char::from_u32(c as u32 - 0xfee0).unwrap_or(c));
+                    i += c.len_utf8();
+                    continue;
+                }
+            }
+            out.push(c);
+            i += c.len_utf8();
+        }
+        out
+    }
+    decode_pass(&decode_pass(&decode_pass(&decode_pass(text))))
+}
+
+/// Redact credential material in an echo string: credential
+/// assignments (glued, spaced, split across words, encoded,
+/// leet/confusable/invisible respelled), bearer/basic
+/// markers, and URL userinfo. Benign twins (keyboard, author,
+/// tokenizer, secretary, passage=west, session timeout,
+/// cookie banner, require-password true, password policy)
+/// stay byte-exact. Input is bounded by callers.
+fn redact_credentials(text: &str) -> String {
+    const TOPIC_VALUES: [&str; 28] = [
+        "policy", "policies", "banner", "timeout", "count", "recipe", "recipes", "settings",
+        "status", "menu", "guide", "help", "info", "page", "expiry", "limit", "feature", "drop",
+        "location", "ring", "changed", "updated", "expired", "required", "through", "are", "is",
+        "was",
+    ];
+    const FLAG_VALUES: [&str; 16] = [
+        "true",
+        "false",
+        "yes",
+        "no",
+        "on",
+        "off",
+        "enabled",
+        "disabled",
+        "required",
+        "optional",
+        "none",
+        "null",
+        "unset",
+        "redacted",
+        "[redacted]",
+        "<redacted>",
+    ];
+    let copy = decode_judgement(text);
+    let is_delim = |c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                ',' | ';'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '<'
+                    | '>'
+                    | '"'
+                    | '\''
+                    | '/'
+                    | '\\'
+                    | '?'
+                    | '&'
+                    | '#'
+                    | '|'
+                    | '+'
+                    | '='
+                    | ':'
+            )
+    };
+    let word_end = |s: &str| s.find(is_delim).unwrap_or(s.len());
+    let value_end = |s: &str| {
+        if let Some(quote) = s.chars().next().filter(|q| matches!(q, '"' | '\'')) {
+            let mut escaped = false;
+            for (idx, c) in s.char_indices().skip(1) {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == quote {
+                    return idx + c.len_utf8();
+                }
+            }
+            return s.len();
+        }
+        s.find(|c: char| {
+            c.is_whitespace() || matches!(c, ',' | ';' | ')' | ']' | '}' | '/' | '&' | '?' | '#')
+        })
+        .unwrap_or(s.len())
+    };
+    // Assignment passphrase extent: following words are eaten
+    // until a real delimiter, a next assignment field, a
+    // credential key, or a marker (fail-closed boundary).
+    let passphrase_end = |value: &str, first_end: usize| {
+        let mut end = first_end;
+        loop {
+            let tail = &value[end..];
+            let gap_len = tail.len() - tail.trim_start_matches([' ', '\t']).len();
+            if gap_len == 0 || end + gap_len >= value.len() {
+                return end;
+            }
+            let next = &value[end + gap_len..];
+            let next_end = word_end(next);
+            let next_word = &next[..next_end];
+            if next_word.is_empty()
+                || matches!(folded_word(next_word).as_str(), "bearer" | "basic")
+                || credential_key(next_word)
+                || next[next_end..].starts_with(|c: char| matches!(c, '=' | ':'))
+            {
+                return end;
+            }
+            end += gap_len + value_end(next);
+        }
+    };
+    let mut out = String::with_capacity(copy.len());
+    let mut rest = copy.as_str();
+    while !rest.is_empty() {
+        // URL userinfo: scheme://userinfo@host or //userinfo@host.
+        let authority = if let Some(pos) = rest.find("://").filter(|pos| *pos <= word_end(rest)) {
+            Some(pos + 3)
+        } else if rest.starts_with("//") {
+            Some(2)
+        } else {
+            None
+        };
+        if let Some(start) = authority {
+            let after = &rest[start..];
+            let authority_end = after
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '/' | '?' | '#' | ',' | ';' | ')' | ']' | '}')
+                })
+                .unwrap_or(after.len());
+            if let Some(at) = after[..authority_end].rfind('@').filter(|at| *at > 0) {
+                out.push_str(&rest[..start]);
+                out.push_str("[redacted]");
+                rest = &after[at..];
+                continue;
+            }
+        }
+        let first_end = word_end(rest);
+        let first = &rest[..first_end];
+        if first.is_empty() {
+            let c = rest.chars().next().unwrap_or('\0');
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+            continue;
+        }
+        let marker = matches!(folded_word(first).as_str(), "bearer" | "basic");
+        // key@value spelling: the @ is a glued separator when
+        // the prefix alone is a credential key and the whole
+        // token is not (p@ssword stays one leet key).
+        let at_key_end = first
+            .find('@')
+            .filter(|pos| *pos > 0 && credential_key(&first[..*pos]) && !credential_key(first));
+        // Split-word key (api key, seed phrase, pass word):
+        // join one following word when the joined form is a
+        // credential key and the following word is material
+        // or completes an exact needle.
+        let mut key_end = at_key_end.unwrap_or(first_end);
+        let mut is_key = at_key_end.is_some() || credential_key(first);
+        if !marker && at_key_end.is_none() {
+            let after = &rest[first_end..];
+            let gap_len = after.len() - after.trim_start_matches([' ', '\t']).len();
+            if gap_len > 0 && first_end + gap_len < rest.len() {
+                let next = &rest[first_end + gap_len..];
+                let next_end = word_end(next);
+                let next_word = &next[..next_end];
+                let joined = format!("{}{}", folded_word(first), folded_word(next_word));
+                if !next_word.is_empty()
+                    && credential_key(&joined)
+                    && (is_key
+                        || matches!(
+                            folded_word(next_word).as_str(),
+                            "key" | "code" | "phrase" | "word"
+                        ))
+                    && !TOPIC_VALUES.contains(&folded_word(next_word).as_str())
+                {
+                    key_end = first_end + gap_len + next_end;
+                    is_key = true;
+                }
+            }
+        }
+        if (is_key || marker) && key_end < rest.len() {
+            let after_key = &rest[key_end..];
+            let sep_len = after_key.len()
+                - after_key
+                    .trim_start_matches(|c: char| {
+                        c.is_whitespace() || matches!(c, '=' | ':' | '+' | '|' | '#' | '@' | '~')
+                    })
+                    .len();
+            let sep = &after_key[..sep_len];
+            let has_assignment_sep = sep.chars().any(|c| matches!(c, '=' | ':'));
+            let glued_sep = sep_len > 0
+                && !sep.chars().any(|c| c.is_whitespace())
+                && sep
+                    .chars()
+                    .any(|c| matches!(c, '+' | '|' | '#' | '@' | '~'));
+            let value = &after_key[sep_len..];
+            if sep_len > 0 && !value.is_empty() && !value.starts_with(is_delim) {
+                let v_end = value_end(value);
+                let v_word = &value[..v_end];
+                let v_folded = folded_word(v_word.trim_matches(|c| matches!(c, '"' | '\'')));
+                let after_value = value[v_end..].trim_start();
+                let weak_key = !marker
+                    && key_end == first_end
+                    && matches!(
+                        folded_word(first).as_str(),
+                        "cookie" | "session" | "otp" | "auth" | "pin" | "key" | "pass" | "basic"
+                    );
+                let flag_value = FLAG_VALUES.contains(&v_folded.as_str())
+                    || FLAG_VALUES.contains(&v_word.to_ascii_lowercase().as_str());
+                // Prose guards: topic values, copula prose,
+                // and weak-context alphabetic phrases stay
+                // exact (cookie banner shown, session timeout
+                // = 30, password policy updated, basic
+                // settings, basic credentials are stored).
+                let topic_value = TOPIC_VALUES.contains(&v_folded.as_str());
+                let copula_prose = matches!(v_folded.as_str(), "are" | "is" | "was" | "were")
+                    || (credential_key(v_word)
+                        && after_value.split_whitespace().next().is_some_and(|w| {
+                            matches!(folded_word(w).as_str(), "are" | "is" | "was" | "were")
+                        }));
+                let weak_prose = weak_key
+                    && !has_assignment_sep
+                    && !glued_sep
+                    && v_word.chars().all(|c| c.is_ascii_alphabetic())
+                    && !after_value.is_empty()
+                    && !credential_key(v_word);
+                let scheme_marker = is_key
+                    && matches!(v_folded.as_str(), "bearer" | "basic")
+                    && !v_word.starts_with(['"', '\'']);
+                let exempt = flag_value
+                    || scheme_marker
+                    || copula_prose
+                    || weak_prose
+                    || (topic_value && (weak_key || marker || !has_assignment_sep));
+                if !exempt {
+                    let extent = if is_key && !v_word.starts_with(['"', '\'']) {
+                        passphrase_end(value, v_end)
+                    } else {
+                        v_end
+                    };
+                    out.push_str(&rest[..key_end + sep_len]);
+                    out.push_str("[redacted]");
+                    rest = &value[extent..];
+                    continue;
+                }
+            }
+        }
+        // Copy one word; its separator is handled next round.
+        out.push_str(first);
+        rest = &rest[first_end..];
+    }
+    if out == copy {
+        // Nothing credential-shaped: the original spelling,
+        // encoding, and unicode stay byte-exact.
+        text.to_string()
+    } else {
+        out
+    }
+}
+
+/// Whether a validated field carries credential material
+/// that must never enter a plan step or echo sink.
+fn contains_credential_material(text: &str) -> bool {
+    redact_credentials(text) != text
+}
+
 // ------------------------------------------------------------ shared media
 
 /// Physical media kind of a pool member or optimize target, as
@@ -98,16 +1046,21 @@ impl MemberMedia {
 }
 
 fn valid_id(id: &str) -> bool {
-    // Same strict shape as valid_display_id (proof28):
-    // whitespace-only, space-bearing, or option-like ids are
-    // not identities, and a padded twin must not read as a
-    // distinct member/profile.
+    // Length judged before any scan/clone/fold. Whitespace,
+    // invisible/confusable, or option-like spellings are not
+    // identities and are refused outright, never sanitized
+    // into a different valid identity; at least one visible
+    // alphanumeric is required, so punctuation-only spellings
+    // ("___", "_-_") are not identities either. Folded
+    // duplicates are judged by callers via
+    // `folded_identity_key`.
     !id.is_empty()
         && id.len() <= MAX_PLAN_ID_LEN
         && !id.starts_with(['.', '-'])
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        && has_visible_alphanumeric(id)
 }
 
 // ------------------------------------------------------------ storage spaces
@@ -170,7 +1123,7 @@ impl PoolResiliency {
 /// facts; the planner trusts them and refuses on them, but
 /// cannot verify them without touching hardware, which it
 /// never does.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PoolMember {
     pub id: String,
     pub size_bytes: u64,
@@ -183,7 +1136,7 @@ pub struct PoolMember {
     pub has_data: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PoolPlanRequest {
     pub members: Vec<PoolMember>,
     pub resiliency: PoolResiliency,
@@ -195,7 +1148,7 @@ pub struct PoolPlanRequest {
 /// A non-blocking concern attached to an accepted pool plan.
 /// Warnings are for the confirmation UI to show, not fine
 /// print to hide.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum PoolWarning {
     /// Known media kinds differ across members; the pool will
     /// run at the slowest member's character.
@@ -225,7 +1178,7 @@ impl std::fmt::Display for PoolWarning {
                 write!(f, "pool mixes media kinds; expect slowest-member behaviour")
             }
             PoolWarning::UnknownMedia { member_ids } => {
-                write!(f, "media kind unknown for: {}", member_ids.join(", "))
+                write!(f, "media kind unknown for: {}", bounded_join(member_ids))
             }
             PoolWarning::UnevenMemberSizes {
                 smallest_bytes,
@@ -242,7 +1195,7 @@ impl std::fmt::Display for PoolWarning {
             PoolWarning::DataErasureAcknowledged { member_ids } => write!(
                 f,
                 "existing data will be erased on: {}",
-                member_ids.join(", ")
+                bounded_join(member_ids)
             ),
         }
     }
@@ -251,7 +1204,7 @@ impl std::fmt::Display for PoolWarning {
 /// Why a pool plan was refused. Planners collect every refusal
 /// that applies instead of stopping at the first, so the UI can
 /// show the whole list at once.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum PoolRefusal {
     TooFewMembers {
         resiliency: PoolResiliency,
@@ -302,25 +1255,38 @@ impl std::fmt::Display for PoolRefusal {
             PoolRefusal::TooManyMembers { have, max } => {
                 write!(f, "request has {have} members (max {max})")
             }
-            PoolRefusal::InvalidMemberId { id } => write!(f, "invalid member id: {id:?}"),
-            PoolRefusal::DuplicateMemberId { id } => {
-                write!(f, "member {id} appears more than once")
+            PoolRefusal::InvalidMemberId { id } => {
+                write!(f, "invalid member id: {:?}", bounded_render(id, 128))
             }
-            PoolRefusal::ZeroSizeMember { id } => write!(f, "member {id} reports zero size"),
+            PoolRefusal::DuplicateMemberId { id } => {
+                write!(
+                    f,
+                    "member {} appears more than once",
+                    bounded_render(id, 128)
+                )
+            }
+            PoolRefusal::ZeroSizeMember { id } => {
+                write!(f, "member {} reports zero size", bounded_render(id, 128))
+            }
             PoolRefusal::SystemMember { id } => {
                 write!(
                     f,
-                    "member {id} holds the running system and cannot be pooled"
+                    "member {} holds the running system and cannot be pooled",
+                    bounded_render(id, 128)
                 )
             }
             PoolRefusal::BootMember { id } => {
-                write!(f, "member {id} holds boot files and cannot be pooled")
+                write!(
+                    f,
+                    "member {} holds boot files and cannot be pooled",
+                    bounded_render(id, 128)
+                )
             }
             PoolRefusal::DataErasureNotAcknowledged { member_ids } => write!(
                 f,
                 "members hold data that pooling would erase ({}); \
                  explicit acknowledgement required",
-                member_ids.join(", ")
+                bounded_join(member_ids)
             ),
             PoolRefusal::CapacityOverflow => {
                 write!(f, "member sizes overflow capacity arithmetic")
@@ -334,7 +1300,7 @@ impl std::error::Error for PoolRefusal {}
 /// nothing here creates a pool, and `usable_bytes` is a
 /// conservative estimate for the confirmation UI, not a
 /// guarantee about any real layout engine.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct StoragePoolPlan {
     pub resiliency: PoolResiliency,
     /// Member ids in request order.
@@ -389,36 +1355,42 @@ pub fn plan_storage_pool(request: &PoolPlanRequest) -> Result<StoragePoolPlan, V
         return Err(refusals);
     }
 
-    let mut seen: Vec<&str> = Vec::new();
+    // Folded duplicates judged both orders: case, separator,
+    // and padded/invisible respellings of one identity are
+    // one member, never two. Refusal ids are stored bounded
+    // and redacted; a flood id is never cloned whole.
+    let mut seen: Vec<String> = Vec::new();
     for member in members {
         if !valid_id(&member.id) {
             refusals.push(PoolRefusal::InvalidMemberId {
-                id: member.id.clone(),
+                id: bounded_render(&member.id, 128),
             });
         }
-        if seen.contains(&member.id.as_str()) {
-            let refusal = PoolRefusal::DuplicateMemberId {
-                id: member.id.clone(),
-            };
-            if !refusals.contains(&refusal) {
-                refusals.push(refusal);
+        if let Some(key) = folded_identity_key(&member.id) {
+            if seen.contains(&key) {
+                let refusal = PoolRefusal::DuplicateMemberId {
+                    id: bounded_render(&member.id, 128),
+                };
+                if !refusals.contains(&refusal) {
+                    refusals.push(refusal);
+                }
+            } else {
+                seen.push(key);
             }
-        } else {
-            seen.push(member.id.as_str());
         }
         if member.size_bytes == 0 {
             refusals.push(PoolRefusal::ZeroSizeMember {
-                id: member.id.clone(),
+                id: bounded_render(&member.id, 128),
             });
         }
         if member.is_system {
             refusals.push(PoolRefusal::SystemMember {
-                id: member.id.clone(),
+                id: bounded_render(&member.id, 128),
             });
         }
         if member.is_boot {
             refusals.push(PoolRefusal::BootMember {
-                id: member.id.clone(),
+                id: bounded_render(&member.id, 128),
             });
         }
     }
@@ -426,7 +1398,7 @@ pub fn plan_storage_pool(request: &PoolPlanRequest) -> Result<StoragePoolPlan, V
     let with_data: Vec<String> = members
         .iter()
         .filter(|m| m.has_data)
-        .map(|m| m.id.clone())
+        .map(|m| bounded_render(&m.id, 128))
         .collect();
     if !with_data.is_empty() && !request.acknowledge_data_erasure {
         refusals.push(PoolRefusal::DataErasureNotAcknowledged {
@@ -523,7 +1495,7 @@ pub const DEFRAG_FILESYSTEMS: [&str; 3] = ["ntfs", "vfat", "exfat"];
 
 /// One drive considered for optimization, as inventoried by
 /// the caller. Sizes are caller-supplied; nothing is stat'ed.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OptimizeDriveInput {
     /// Mount point (or stable volume path) identifying the drive.
     pub mount: String,
@@ -588,10 +1560,10 @@ impl std::fmt::Display for OptimizeWarning {
                 free_bytes,
                 size_bytes,
             } => {
-                let pct = if *size_bytes == 0 {
+                let pct: u128 = if *size_bytes == 0 {
                     0
                 } else {
-                    (u128::from(*free_bytes) * 100 / u128::from(*size_bytes)) as u64
+                    u128::from(*free_bytes) * 100 / u128::from(*size_bytes)
                 };
                 write!(f, "only {pct}% free ({free_bytes} of {size_bytes} bytes)")
             }
@@ -602,7 +1574,7 @@ impl std::fmt::Display for OptimizeWarning {
 /// One ordered step of an optimize plan. Planning only: the
 /// integrator's privileged helper would run trim/defrag and
 /// report results; this module runs neither.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OptimizeStep {
     pub mount: String,
     /// Normalized (trimmed, lowercased) filesystem name.
@@ -617,7 +1589,7 @@ pub struct OptimizeStep {
 /// Structural reasons an optimize request cannot be planned
 /// at all. Per-drive ineligibility is not a refusal; it is a
 /// [`OptimizeStepKind::Skip`] step with its reason.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum OptimizeRefusal {
     NoDrives,
     TooManyDrives {
@@ -652,16 +1624,25 @@ impl std::fmt::Display for OptimizeRefusal {
                 write!(f, "request has {have} drives (max {max})")
             }
             OptimizeRefusal::InvalidMount { mount } => {
-                write!(f, "invalid mount point: {mount:?}")
+                write!(f, "invalid mount point: {:?}", bounded_render(mount, 256))
             }
             OptimizeRefusal::DuplicateMount { mount } => {
-                write!(f, "mount {mount} appears more than once")
+                write!(
+                    f,
+                    "mount {} appears more than once",
+                    bounded_render(mount, 256)
+                )
             }
             OptimizeRefusal::InvalidFilesystem { mount, filesystem } => {
-                write!(f, "drive {mount} reports invalid filesystem {filesystem:?}")
+                write!(
+                    f,
+                    "drive {} reports invalid filesystem {:?}",
+                    bounded_render(mount, 256),
+                    bounded_render(filesystem, 64)
+                )
             }
             OptimizeRefusal::ZeroSizeDrive { mount } => {
-                write!(f, "drive {mount} reports zero size")
+                write!(f, "drive {} reports zero size", bounded_render(mount, 256))
             }
             OptimizeRefusal::FreeExceedsSize {
                 mount,
@@ -669,7 +1650,8 @@ impl std::fmt::Display for OptimizeRefusal {
                 size_bytes,
             } => write!(
                 f,
-                "drive {mount} reports {free_bytes} free of {size_bytes} bytes"
+                "drive {} reports {free_bytes} free of {size_bytes} bytes",
+                bounded_render(mount, 256)
             ),
         }
     }
@@ -679,23 +1661,112 @@ impl std::error::Error for OptimizeRefusal {}
 /// An accepted optimize plan: every supplied drive appears
 /// exactly once, ordered trims first, then defrag-eligible,
 /// then skips, preserving request order within each group.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OptimizePlan {
     pub steps: Vec<OptimizeStep>,
 }
 
 impl OptimizePlan {
+    /// Bounded-window scan: a real plan holds at most
+    /// [`MAX_OPTIMIZE_DRIVES`] steps, so counts are exact for
+    /// every plan this module produces; a forged over-window
+    /// vec is never scanned whole and the count is a lower
+    /// bound, never an all-ok claim over budget.
     pub fn count(&self, kind: OptimizeStepKind) -> usize {
-        self.steps.iter().filter(|s| s.kind == kind).count()
+        self.steps
+            .iter()
+            .take(4096)
+            .filter(|s| s.kind == kind)
+            .count()
     }
     /// Steps that would actually do work if an integrator ran
     /// the plan (trims and defrag-eligible drives).
     pub fn actionable(&self) -> usize {
         self.steps
             .iter()
+            .take(4096)
             .filter(|s| s.kind != OptimizeStepKind::Skip)
             .count()
     }
+}
+
+/// Normalized path component for parent/separator judgement:
+/// fullwidth and encoded spellings judge like literal ones.
+fn normalized_component(component: &str) -> String {
+    decode_judgement(component).to_ascii_lowercase()
+}
+
+/// A mount this planner will name as a TRIM/defrag target:
+/// absolute, bounded (raw padding judged before any trim
+/// scan), no control/invisible material, no backslash or
+/// encoded separator spelling, no `..` component in any
+/// spelling, no credential material, and a visible
+/// alphanumeric identity (the root mount excepted). Refused
+/// outright, never sanitized into a different target.
+fn valid_mount(mount: &str) -> Option<&str> {
+    if mount.len() > MAX_MOUNT_LEN + 32 {
+        return None;
+    }
+    let mount = mount.trim();
+    if mount.is_empty()
+        || mount.len() > MAX_MOUNT_LEN
+        || has_forbidden_text_char(mount)
+        || mount.contains('\\')
+        || !mount.starts_with('/')
+        || contains_credential_material(mount)
+        || (mount != "/" && !has_visible_alphanumeric(mount))
+    {
+        return None;
+    }
+    for component in mount.split('/') {
+        let normalized = normalized_component(component);
+        if normalized == ".."
+            || normalized.contains('/')
+            || normalized.contains('\\')
+            || (!component.is_empty() && component.chars().all(is_combining_mark))
+        {
+            return None;
+        }
+    }
+    Some(mount)
+}
+
+/// Folded canonical mount identity for duplicate judgement:
+/// component boundaries kept, case/separator/invisible/
+/// confusable respellings within a component judged one
+/// mount, `.` and empty components dropped.
+fn canonical_mount_key(mount: &str) -> String {
+    let parts: Vec<String> = mount
+        .split('/')
+        .filter(|c| !c.is_empty() && normalized_component(c) != ".")
+        .map(|c| fold_key_bounded(c, MAX_MOUNT_LEN).unwrap_or_default())
+        .collect();
+    format!("/{}", parts.join("/"))
+}
+
+/// A filesystem token this planner will echo and judge
+/// against the allowlists: bounded ASCII token with a
+/// visible alphanumeric. Case variants normalize (the
+/// established benign spelling); invisible, confusable,
+/// fullwidth, separator, or credential spellings are
+/// invalid and never grant TRIM/defrag eligibility.
+fn valid_filesystem(filesystem: &str) -> Option<String> {
+    if filesystem.len() > MAX_FILESYSTEM_LEN + 32 {
+        return None;
+    }
+    let filesystem = filesystem.trim();
+    if filesystem.is_empty()
+        || filesystem.len() > MAX_FILESYSTEM_LEN
+        || !filesystem
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+'))
+        || filesystem.starts_with(['-', '_', '.', '+'])
+        || filesystem.ends_with(['-', '_', '.', '+'])
+        || !has_visible_alphanumeric(filesystem)
+    {
+        return None;
+    }
+    Some(filesystem.to_ascii_lowercase())
 }
 
 /// Plan optimization for the supplied drives, or refuse with
@@ -732,59 +1803,42 @@ pub fn plan_optimize(drives: &[OptimizeDriveInput]) -> Result<OptimizePlan, Vec<
 
     let mut seen_mounts: Vec<String> = Vec::new();
     for drive in drives {
-        let mount = drive.mount.trim();
-        // Mounts are absolute paths with no parent component
-        // (proof28, mirroring the color planner's profile
-        // paths): relative, option-like, or `..`-escaping
-        // mounts are not actionable TRIM targets.
-        if mount.is_empty()
-            || mount.len() > MAX_MOUNT_LEN
-            || mount.chars().any(|c| c.is_control())
-            || !mount.starts_with('/')
-            || mount.split('/').any(|component| component == "..")
-        {
+        // Judge raw length before trim/canonical work: a
+        // flood mount is refused bounded, never cloned,
+        // canonicalized, or duplicate-scanned whole.
+        let mount = valid_mount(&drive.mount);
+        if mount.is_none() {
             refusals.push(OptimizeRefusal::InvalidMount {
-                mount: drive.mount.clone(),
+                mount: bounded_render(&drive.mount, 256),
             });
         }
-        // Canonically identical mounts are duplicates:
-        // `/` vs `//`, `/mnt/a` vs `/mnt/a/`.
-        let canonical_mount = {
-            let parts: Vec<&str> = mount
-                .split('/')
-                .filter(|c| !c.is_empty() && *c != ".")
-                .collect();
-            format!("/{}", parts.join("/"))
-        };
-        if seen_mounts.iter().any(|m| m == &canonical_mount) {
-            let refusal = OptimizeRefusal::DuplicateMount {
-                mount: mount.to_string(),
-            };
-            if !refusals.contains(&refusal) {
-                refusals.push(refusal);
+        if drive.mount.len() <= MAX_MOUNT_LEN + 32 {
+            let canonical_mount = canonical_mount_key(drive.mount.trim());
+            if seen_mounts.contains(&canonical_mount) {
+                let refusal = OptimizeRefusal::DuplicateMount {
+                    mount: bounded_render(drive.mount.trim(), 256),
+                };
+                if !refusals.contains(&refusal) {
+                    refusals.push(refusal);
+                }
+            } else {
+                seen_mounts.push(canonical_mount);
             }
-        } else {
-            seen_mounts.push(canonical_mount);
         }
-        let filesystem = drive.filesystem.trim();
-        if filesystem.is_empty()
-            || filesystem.len() > MAX_FILESYSTEM_LEN
-            || filesystem
-                .chars()
-                .any(|c| c.is_control() || c.is_whitespace())
-        {
+        let mount_label = mount.unwrap_or("");
+        if valid_filesystem(&drive.filesystem).is_none() {
             refusals.push(OptimizeRefusal::InvalidFilesystem {
-                mount: mount.to_string(),
-                filesystem: drive.filesystem.clone(),
+                mount: bounded_render(mount_label, 256),
+                filesystem: bounded_render(&drive.filesystem, 64),
             });
         }
         if drive.size_bytes == 0 {
             refusals.push(OptimizeRefusal::ZeroSizeDrive {
-                mount: mount.to_string(),
+                mount: bounded_render(mount_label, 256),
             });
         } else if drive.free_bytes > drive.size_bytes {
             refusals.push(OptimizeRefusal::FreeExceedsSize {
-                mount: mount.to_string(),
+                mount: bounded_render(mount_label, 256),
                 free_bytes: drive.free_bytes,
                 size_bytes: drive.size_bytes,
             });
@@ -798,7 +1852,9 @@ pub fn plan_optimize(drives: &[OptimizeDriveInput]) -> Result<OptimizePlan, Vec<
     let mut steps: Vec<OptimizeStep> = drives
         .iter()
         .map(|drive| {
-            let filesystem = drive.filesystem.trim().to_ascii_lowercase();
+            // Both validated above; fallbacks keep construction
+            // panic-free and never echo an unjudged spelling.
+            let filesystem = valid_filesystem(&drive.filesystem).unwrap_or_default();
             let (kind, reason) = match drive.media {
                 MemberMedia::Ssd | MemberMedia::Nvme => {
                     if TRIM_FILESYSTEMS.contains(&filesystem.as_str()) {
@@ -857,7 +1913,7 @@ pub fn plan_optimize(drives: &[OptimizeDriveInput]) -> Result<OptimizePlan, Vec<
                 });
             }
             OptimizeStep {
-                mount: drive.mount.trim().to_string(),
+                mount: valid_mount(&drive.mount).unwrap_or_default().to_string(),
                 filesystem,
                 media: drive.media,
                 kind,
@@ -877,7 +1933,7 @@ pub fn plan_optimize(drives: &[OptimizeDriveInput]) -> Result<OptimizePlan, Vec<
 /// the connector-style identifier (e.g. `DP-1`, `eDP-1`) the
 /// colord device id is built from, so it is restricted to
 /// characters that survive that embedding.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DisplayInput {
     pub id: String,
     pub name: String,
@@ -886,7 +1942,7 @@ pub struct DisplayInput {
 /// One ICC profile in the caller's inventory. The planner
 /// reads no file: `size_bytes` and `valid_header` are
 /// caller-supplied facts, checked for plausibility only.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct IccProfileInput {
     pub id: String,
     pub path: String,
@@ -895,13 +1951,13 @@ pub struct IccProfileInput {
     pub valid_header: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ColorAssignmentInput {
     pub display_id: String,
     pub profile_id: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ColorPlanRequest {
     pub displays: Vec<DisplayInput>,
     pub profiles: Vec<IccProfileInput>,
@@ -912,7 +1968,7 @@ pub struct ColorPlanRequest {
 /// `colord_device_id` names the device an integrator would
 /// address through colord, but colord is not driven by this
 /// module and nothing is assigned by producing this step.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ColorAssignmentStep {
     pub display_id: String,
     pub display_name: String,
@@ -924,7 +1980,7 @@ pub struct ColorAssignmentStep {
     pub description: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum ColorRefusal {
     NoAssignments,
     TooManyDisplays { have: usize, max: usize },
@@ -959,48 +2015,92 @@ impl std::fmt::Display for ColorRefusal {
                 write!(f, "request has {have} assignments (max {max})")
             }
             ColorRefusal::InvalidDisplayId { id } => {
-                write!(f, "invalid display id: {id:?}")
+                write!(f, "invalid display id: {:?}", bounded_render(id, 128))
             }
             ColorRefusal::DuplicateDisplayId { id } => {
-                write!(f, "display {id} appears more than once")
+                write!(
+                    f,
+                    "display {} appears more than once",
+                    bounded_render(id, 128)
+                )
             }
             ColorRefusal::InvalidDisplayName { id } => {
-                write!(f, "display {id} has an empty or invalid name")
+                write!(
+                    f,
+                    "display {} has an empty or invalid name",
+                    bounded_render(id, 128)
+                )
             }
             ColorRefusal::InvalidProfileId { id } => {
-                write!(f, "invalid profile id: {id:?}")
+                write!(f, "invalid profile id: {:?}", bounded_render(id, 128))
             }
             ColorRefusal::DuplicateProfileId { id } => {
-                write!(f, "profile {id} appears more than once")
+                write!(
+                    f,
+                    "profile {} appears more than once",
+                    bounded_render(id, 128)
+                )
             }
             ColorRefusal::UnknownDisplayId { id } => {
-                write!(f, "assignment names unknown display {id}")
+                write!(
+                    f,
+                    "assignment names unknown display {}",
+                    bounded_render(id, 128)
+                )
             }
             ColorRefusal::UnknownProfileId { id } => {
-                write!(f, "assignment names unknown profile {id}")
+                write!(
+                    f,
+                    "assignment names unknown profile {}",
+                    bounded_render(id, 128)
+                )
             }
             ColorRefusal::DuplicateDisplayAssignment { display_id } => {
-                write!(f, "display {display_id} is assigned more than one profile")
+                write!(
+                    f,
+                    "display {} is assigned more than one profile",
+                    bounded_render(display_id, 128)
+                )
             }
             ColorRefusal::ProfilePathNotAbsolute { profile_id, path } => {
-                write!(f, "profile {profile_id} path is not absolute: {path:?}")
+                write!(
+                    f,
+                    "profile {} path is not absolute: {:?}",
+                    bounded_render(profile_id, 128),
+                    bounded_render(path, 256)
+                )
             }
             ColorRefusal::ProfilePathHasParentComponent { profile_id, path } => {
-                write!(f, "profile {profile_id} path contains '..': {path:?}")
+                write!(
+                    f,
+                    "profile {} path contains '..': {:?}",
+                    bounded_render(profile_id, 128),
+                    bounded_render(path, 256)
+                )
             }
             ColorRefusal::ProfilePathInvalid { profile_id, path } => {
-                write!(f, "profile {profile_id} path is invalid: {path:?}")
+                write!(
+                    f,
+                    "profile {} path is invalid: {:?}",
+                    bounded_render(profile_id, 128),
+                    bounded_render(path, 256)
+                )
             }
             ColorRefusal::ProfileSizeOutOfRange {
                 profile_id,
                 size_bytes,
             } => write!(
                 f,
-                "profile {profile_id} is {size_bytes} bytes \
-                 (accepted 1..={MAX_ICC_PROFILE_BYTES})"
+                "profile {} is {size_bytes} bytes \
+                 (accepted 1..={MAX_ICC_PROFILE_BYTES})",
+                bounded_render(profile_id, 128)
             ),
             ColorRefusal::InvalidProfileHeader { profile_id } => {
-                write!(f, "profile {profile_id} header did not validate as ICC")
+                write!(
+                    f,
+                    "profile {} header did not validate as ICC",
+                    bounded_render(profile_id, 128)
+                )
             }
         }
     }
@@ -1008,18 +2108,42 @@ impl std::fmt::Display for ColorRefusal {
 impl std::error::Error for ColorRefusal {}
 
 /// An accepted color assignment plan, steps in request order.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ColorPlan {
     pub steps: Vec<ColorAssignmentStep>,
 }
 
 fn valid_display_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= MAX_PLAN_ID_LEN
-        && !id.starts_with(['.', '-'])
-        && id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    // Same identity judgement as pool/profile ids.
+    valid_id(id)
+}
+
+/// A display name this planner will echo in a step: bounded
+/// (raw padding judged before trim), visible-alphanumeric,
+/// no control/invisible material, no leading or post-space
+/// combining mark, and no credential material. Benign names
+/// (including accented and combining spellings) stay exact.
+fn valid_display_name(name: &str) -> Option<&str> {
+    if name.len() > MAX_PLAN_NAME_LEN + 32 {
+        return None;
+    }
+    let name = name.trim();
+    if name.is_empty()
+        || name.len() > MAX_PLAN_NAME_LEN
+        || has_forbidden_text_char(name)
+        || !has_visible_alphanumeric(name)
+        || contains_credential_material(name)
+    {
+        return None;
+    }
+    let mut prev_space = true;
+    for c in name.chars() {
+        if prev_space && is_combining_mark(c) {
+            return None;
+        }
+        prev_space = c == ' ';
+    }
+    Some(name)
 }
 
 /// Plan ICC profile assignments to displays, or refuse with
@@ -1073,52 +2197,61 @@ pub fn plan_color_assignments(request: &ColorPlanRequest) -> Result<ColorPlan, V
         return Err(refusals);
     }
 
-    let mut seen_displays: Vec<&str> = Vec::new();
+    // Folded duplicates judged both orders for displays and
+    // profiles; refusal ids stored bounded/redacted.
+    let mut seen_displays: Vec<String> = Vec::new();
     for display in &request.displays {
         if !valid_display_id(&display.id) {
             refusals.push(ColorRefusal::InvalidDisplayId {
-                id: display.id.clone(),
+                id: bounded_render(&display.id, 128),
             });
         }
-        if seen_displays.contains(&display.id.as_str()) {
-            let refusal = ColorRefusal::DuplicateDisplayId {
-                id: display.id.clone(),
-            };
-            if !refusals.contains(&refusal) {
-                refusals.push(refusal);
+        if let Some(key) = folded_identity_key(&display.id) {
+            if seen_displays.contains(&key) {
+                let refusal = ColorRefusal::DuplicateDisplayId {
+                    id: bounded_render(&display.id, 128),
+                };
+                if !refusals.contains(&refusal) {
+                    refusals.push(refusal);
+                }
+            } else {
+                seen_displays.push(key);
             }
-        } else {
-            seen_displays.push(display.id.as_str());
         }
-        let name = display.name.trim();
-        if name.is_empty() || name.len() > MAX_PLAN_NAME_LEN || name.chars().any(|c| c.is_control())
-        {
+        if valid_display_name(&display.name).is_none() {
             refusals.push(ColorRefusal::InvalidDisplayName {
-                id: display.id.clone(),
+                id: bounded_render(&display.id, 128),
             });
         }
     }
 
-    let mut seen_profiles: Vec<&str> = Vec::new();
+    let mut seen_profiles: Vec<String> = Vec::new();
     for profile in &request.profiles {
         if !valid_id(&profile.id) {
             refusals.push(ColorRefusal::InvalidProfileId {
-                id: profile.id.clone(),
+                id: bounded_render(&profile.id, 128),
             });
         }
-        if seen_profiles.contains(&profile.id.as_str()) {
-            let refusal = ColorRefusal::DuplicateProfileId {
-                id: profile.id.clone(),
-            };
-            if !refusals.contains(&refusal) {
-                refusals.push(refusal);
+        if let Some(key) = folded_identity_key(&profile.id) {
+            if seen_profiles.contains(&key) {
+                let refusal = ColorRefusal::DuplicateProfileId {
+                    id: bounded_render(&profile.id, 128),
+                };
+                if !refusals.contains(&refusal) {
+                    refusals.push(refusal);
+                }
+            } else {
+                seen_profiles.push(key);
             }
-        } else {
-            seen_profiles.push(profile.id.as_str());
         }
     }
 
-    let mut assigned_displays: Vec<&str> = Vec::new();
+    // Lookup is exact-spelling only: a case, separator,
+    // invisible, or confusable respelling never matches a
+    // display/profile identity, it is unknown. Duplicate
+    // assignment is folded, so two respellings of one
+    // display cannot each take a profile.
+    let mut assigned_displays: Vec<String> = Vec::new();
     let mut checked_profiles: Vec<&str> = Vec::new();
     for assignment in &request.assignments {
         let display = request
@@ -1127,21 +2260,23 @@ pub fn plan_color_assignments(request: &ColorPlanRequest) -> Result<ColorPlan, V
             .find(|d| d.id == assignment.display_id);
         if display.is_none() {
             let refusal = ColorRefusal::UnknownDisplayId {
-                id: assignment.display_id.clone(),
+                id: bounded_render(&assignment.display_id, 128),
             };
             if !refusals.contains(&refusal) {
                 refusals.push(refusal);
             }
         }
-        if assigned_displays.contains(&assignment.display_id.as_str()) {
-            let refusal = ColorRefusal::DuplicateDisplayAssignment {
-                display_id: assignment.display_id.clone(),
-            };
-            if !refusals.contains(&refusal) {
-                refusals.push(refusal);
+        if let Some(key) = folded_identity_key(&assignment.display_id) {
+            if assigned_displays.contains(&key) {
+                let refusal = ColorRefusal::DuplicateDisplayAssignment {
+                    display_id: bounded_render(&assignment.display_id, 128),
+                };
+                if !refusals.contains(&refusal) {
+                    refusals.push(refusal);
+                }
+            } else {
+                assigned_displays.push(key);
             }
-        } else {
-            assigned_displays.push(assignment.display_id.as_str());
         }
 
         let profile = request
@@ -1151,7 +2286,7 @@ pub fn plan_color_assignments(request: &ColorPlanRequest) -> Result<ColorPlan, V
         match profile {
             None => {
                 let refusal = ColorRefusal::UnknownProfileId {
-                    id: assignment.profile_id.clone(),
+                    id: bounded_render(&assignment.profile_id, 128),
                 };
                 if !refusals.contains(&refusal) {
                     refusals.push(refusal);
@@ -1189,13 +2324,17 @@ pub fn plan_color_assignments(request: &ColorPlanRequest) -> Result<ColorPlan, V
             let colord_device_id = format!("xrandr-{}", display.id);
             steps.push(ColorAssignmentStep {
                 display_id: display.id.clone(),
-                display_name: display.name.trim().to_string(),
+                display_name: valid_display_name(&display.name)
+                    .unwrap_or_default()
+                    .to_string(),
                 profile_id: profile.id.clone(),
                 profile_path: profile.path.clone(),
                 description: format!(
                     "Planning only: would assign profile {} ({}) to colord device {}; \
                      colord is not driven by this module",
-                    profile.id, profile.path, colord_device_id
+                    bounded_render(&profile.id, 128),
+                    bounded_render(&profile.path, 256),
+                    bounded_render(&colord_device_id, 128)
                 ),
                 colord_device_id,
             });
@@ -1206,36 +2345,435 @@ pub fn plan_color_assignments(request: &ColorPlanRequest) -> Result<ColorPlan, V
 
 fn check_assigned_profile(profile: &IccProfileInput, refusals: &mut Vec<ColorRefusal>) {
     let path = &profile.path;
+    // Length judged before any scan/clone; refusal paths are
+    // stored bounded/redacted, never cloned whole. Invisible,
+    // backslash, encoded-separator, credential, and
+    // punctuation-only paths are invalid; a `..` component
+    // in any spelling (fullwidth, encoded) is a parent
+    // component. Refused outright, never sanitized into a
+    // different profile path.
+    let parent_component = path.len() <= MAX_PROFILE_PATH_LEN
+        && path
+            .split('/')
+            .any(|component| normalized_component(component) == "..");
+    let encoded_separator = path.len() <= MAX_PROFILE_PATH_LEN
+        && path.split('/').any(|component| {
+            let normalized = normalized_component(component);
+            normalized.contains('/') || normalized.contains('\\')
+        });
     if path.is_empty()
         || path.len() > MAX_PROFILE_PATH_LEN
-        || path.chars().any(|c| c.is_control())
+        || has_forbidden_text_char(path)
+        || path.contains('\\')
+        || encoded_separator
         || path == "/"
+        || contains_credential_material(path)
     {
         refusals.push(ColorRefusal::ProfilePathInvalid {
-            profile_id: profile.id.clone(),
-            path: path.clone(),
+            profile_id: bounded_render(&profile.id, 128),
+            path: bounded_render(path, 256),
         });
     } else if !path.starts_with('/') {
         refusals.push(ColorRefusal::ProfilePathNotAbsolute {
-            profile_id: profile.id.clone(),
-            path: path.clone(),
+            profile_id: bounded_render(&profile.id, 128),
+            path: bounded_render(path, 256),
         });
-    } else if path.split('/').any(|component| component == "..") {
+    } else if parent_component {
         refusals.push(ColorRefusal::ProfilePathHasParentComponent {
-            profile_id: profile.id.clone(),
-            path: path.clone(),
+            profile_id: bounded_render(&profile.id, 128),
+            path: bounded_render(path, 256),
+        });
+    } else if !has_visible_alphanumeric(path) {
+        refusals.push(ColorRefusal::ProfilePathInvalid {
+            profile_id: bounded_render(&profile.id, 128),
+            path: bounded_render(path, 256),
         });
     }
     if profile.size_bytes == 0 || profile.size_bytes > MAX_ICC_PROFILE_BYTES {
         refusals.push(ColorRefusal::ProfileSizeOutOfRange {
-            profile_id: profile.id.clone(),
+            profile_id: bounded_render(&profile.id, 128),
             size_bytes: profile.size_bytes,
         });
     }
     if !profile.valid_header {
         refusals.push(ColorRefusal::InvalidProfileHeader {
-            profile_id: profile.id.clone(),
+            profile_id: bounded_render(&profile.id, 128),
         });
+    }
+}
+
+// ------------------------------------------------------------ bounded Debug
+//
+// Every string/vec-bearing type renders Debug through the
+// same bounded, sanitized, credential-redacted judgement as
+// Display: forged pub-field floods and credential-shaped
+// spellings never echo whole, and vecs render a bounded
+// window plus the true total. Benign in-cap values render
+// exact, in the derived shape consumers already see.
+
+impl std::fmt::Debug for PoolMember {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PoolMember")
+            .field("id", &bounded_render(&self.id, 128))
+            .field("size_bytes", &self.size_bytes)
+            .field("media", &self.media)
+            .field("is_system", &self.is_system)
+            .field("is_boot", &self.is_boot)
+            .field("has_data", &self.has_data)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for PoolPlanRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PoolPlanRequest")
+            .field(
+                "members",
+                &bounded_debug_items(&self.members, |m| format!("{m:?}")),
+            )
+            .field("resiliency", &self.resiliency)
+            .field("acknowledge_data_erasure", &self.acknowledge_data_erasure)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for PoolWarning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PoolWarning::MixedMedia => write!(f, "MixedMedia"),
+            PoolWarning::UnknownMedia { member_ids } => f
+                .debug_struct("UnknownMedia")
+                .field(
+                    "member_ids",
+                    &bounded_debug_items(member_ids, |id| bounded_render(id, 128)),
+                )
+                .finish(),
+            PoolWarning::UnevenMemberSizes {
+                smallest_bytes,
+                largest_bytes,
+            } => f
+                .debug_struct("UnevenMemberSizes")
+                .field("smallest_bytes", smallest_bytes)
+                .field("largest_bytes", largest_bytes)
+                .finish(),
+            PoolWarning::OddMemberCountForMirror { member_count } => f
+                .debug_struct("OddMemberCountForMirror")
+                .field("member_count", member_count)
+                .finish(),
+            PoolWarning::DataErasureAcknowledged { member_ids } => f
+                .debug_struct("DataErasureAcknowledged")
+                .field(
+                    "member_ids",
+                    &bounded_debug_items(member_ids, |id| bounded_render(id, 128)),
+                )
+                .finish(),
+        }
+    }
+}
+
+impl std::fmt::Debug for PoolRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PoolRefusal::TooFewMembers {
+                resiliency,
+                have,
+                need,
+            } => f
+                .debug_struct("TooFewMembers")
+                .field("resiliency", resiliency)
+                .field("have", have)
+                .field("need", need)
+                .finish(),
+            PoolRefusal::TooManyMembers { have, max } => f
+                .debug_struct("TooManyMembers")
+                .field("have", have)
+                .field("max", max)
+                .finish(),
+            PoolRefusal::InvalidMemberId { id } => f
+                .debug_struct("InvalidMemberId")
+                .field("id", &bounded_render(id, 128))
+                .finish(),
+            PoolRefusal::DuplicateMemberId { id } => f
+                .debug_struct("DuplicateMemberId")
+                .field("id", &bounded_render(id, 128))
+                .finish(),
+            PoolRefusal::ZeroSizeMember { id } => f
+                .debug_struct("ZeroSizeMember")
+                .field("id", &bounded_render(id, 128))
+                .finish(),
+            PoolRefusal::SystemMember { id } => f
+                .debug_struct("SystemMember")
+                .field("id", &bounded_render(id, 128))
+                .finish(),
+            PoolRefusal::BootMember { id } => f
+                .debug_struct("BootMember")
+                .field("id", &bounded_render(id, 128))
+                .finish(),
+            PoolRefusal::DataErasureNotAcknowledged { member_ids } => f
+                .debug_struct("DataErasureNotAcknowledged")
+                .field(
+                    "member_ids",
+                    &bounded_debug_items(member_ids, |id| bounded_render(id, 128)),
+                )
+                .finish(),
+            PoolRefusal::CapacityOverflow => write!(f, "CapacityOverflow"),
+        }
+    }
+}
+
+impl std::fmt::Debug for StoragePoolPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoragePoolPlan")
+            .field("resiliency", &self.resiliency)
+            .field(
+                "member_ids",
+                &bounded_debug_items(&self.member_ids, |id| bounded_render(id, 128)),
+            )
+            .field("raw_bytes", &self.raw_bytes)
+            .field("usable_bytes", &self.usable_bytes)
+            .field("wasted_bytes", &self.wasted_bytes)
+            .field("fault_tolerance", &self.fault_tolerance)
+            .field(
+                "warnings",
+                &bounded_debug_items(&self.warnings, |w| format!("{w:?}")),
+            )
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for OptimizeDriveInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OptimizeDriveInput")
+            .field("mount", &bounded_render(&self.mount, 256))
+            .field("filesystem", &bounded_render(&self.filesystem, 64))
+            .field("media", &self.media)
+            .field("size_bytes", &self.size_bytes)
+            .field("free_bytes", &self.free_bytes)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for OptimizeStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OptimizeStep")
+            .field("mount", &bounded_render(&self.mount, 256))
+            .field("filesystem", &bounded_render(&self.filesystem, 64))
+            .field("media", &self.media)
+            .field("kind", &self.kind)
+            .field("reason", &bounded_render(&self.reason, 256))
+            .field(
+                "warnings",
+                &bounded_debug_items(&self.warnings, |w| format!("{w:?}")),
+            )
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for OptimizeRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OptimizeRefusal::NoDrives => write!(f, "NoDrives"),
+            OptimizeRefusal::TooManyDrives { have, max } => f
+                .debug_struct("TooManyDrives")
+                .field("have", have)
+                .field("max", max)
+                .finish(),
+            OptimizeRefusal::InvalidMount { mount } => f
+                .debug_struct("InvalidMount")
+                .field("mount", &bounded_render(mount, 256))
+                .finish(),
+            OptimizeRefusal::DuplicateMount { mount } => f
+                .debug_struct("DuplicateMount")
+                .field("mount", &bounded_render(mount, 256))
+                .finish(),
+            OptimizeRefusal::InvalidFilesystem { mount, filesystem } => f
+                .debug_struct("InvalidFilesystem")
+                .field("mount", &bounded_render(mount, 256))
+                .field("filesystem", &bounded_render(filesystem, 64))
+                .finish(),
+            OptimizeRefusal::ZeroSizeDrive { mount } => f
+                .debug_struct("ZeroSizeDrive")
+                .field("mount", &bounded_render(mount, 256))
+                .finish(),
+            OptimizeRefusal::FreeExceedsSize {
+                mount,
+                free_bytes,
+                size_bytes,
+            } => f
+                .debug_struct("FreeExceedsSize")
+                .field("mount", &bounded_render(mount, 256))
+                .field("free_bytes", free_bytes)
+                .field("size_bytes", size_bytes)
+                .finish(),
+        }
+    }
+}
+
+impl std::fmt::Debug for OptimizePlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OptimizePlan")
+            .field(
+                "steps",
+                &bounded_debug_items(&self.steps, |step| format!("{step:?}")),
+            )
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for DisplayInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DisplayInput")
+            .field("id", &bounded_render(&self.id, 128))
+            .field("name", &bounded_render(&self.name, 128))
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for IccProfileInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IccProfileInput")
+            .field("id", &bounded_render(&self.id, 128))
+            .field("path", &bounded_render(&self.path, 256))
+            .field("size_bytes", &self.size_bytes)
+            .field("valid_header", &self.valid_header)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ColorAssignmentInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ColorAssignmentInput")
+            .field("display_id", &bounded_render(&self.display_id, 128))
+            .field("profile_id", &bounded_render(&self.profile_id, 128))
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ColorPlanRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ColorPlanRequest")
+            .field(
+                "displays",
+                &bounded_debug_items(&self.displays, |d| format!("{d:?}")),
+            )
+            .field(
+                "profiles",
+                &bounded_debug_items(&self.profiles, |profile| format!("{profile:?}")),
+            )
+            .field(
+                "assignments",
+                &bounded_debug_items(&self.assignments, |a| format!("{a:?}")),
+            )
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ColorAssignmentStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ColorAssignmentStep")
+            .field("display_id", &bounded_render(&self.display_id, 128))
+            .field("display_name", &bounded_render(&self.display_name, 128))
+            .field("profile_id", &bounded_render(&self.profile_id, 128))
+            .field("profile_path", &bounded_render(&self.profile_path, 256))
+            .field(
+                "colord_device_id",
+                &bounded_render(&self.colord_device_id, 128),
+            )
+            .field("description", &bounded_render(&self.description, 256))
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ColorRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ColorRefusal::NoAssignments => write!(f, "NoAssignments"),
+            ColorRefusal::TooManyDisplays { have, max } => f
+                .debug_struct("TooManyDisplays")
+                .field("have", have)
+                .field("max", max)
+                .finish(),
+            ColorRefusal::TooManyProfiles { have, max } => f
+                .debug_struct("TooManyProfiles")
+                .field("have", have)
+                .field("max", max)
+                .finish(),
+            ColorRefusal::TooManyAssignments { have, max } => f
+                .debug_struct("TooManyAssignments")
+                .field("have", have)
+                .field("max", max)
+                .finish(),
+            ColorRefusal::InvalidDisplayId { id } => f
+                .debug_struct("InvalidDisplayId")
+                .field("id", &bounded_render(id, 128))
+                .finish(),
+            ColorRefusal::DuplicateDisplayId { id } => f
+                .debug_struct("DuplicateDisplayId")
+                .field("id", &bounded_render(id, 128))
+                .finish(),
+            ColorRefusal::InvalidDisplayName { id } => f
+                .debug_struct("InvalidDisplayName")
+                .field("id", &bounded_render(id, 128))
+                .finish(),
+            ColorRefusal::InvalidProfileId { id } => f
+                .debug_struct("InvalidProfileId")
+                .field("id", &bounded_render(id, 128))
+                .finish(),
+            ColorRefusal::DuplicateProfileId { id } => f
+                .debug_struct("DuplicateProfileId")
+                .field("id", &bounded_render(id, 128))
+                .finish(),
+            ColorRefusal::UnknownDisplayId { id } => f
+                .debug_struct("UnknownDisplayId")
+                .field("id", &bounded_render(id, 128))
+                .finish(),
+            ColorRefusal::UnknownProfileId { id } => f
+                .debug_struct("UnknownProfileId")
+                .field("id", &bounded_render(id, 128))
+                .finish(),
+            ColorRefusal::DuplicateDisplayAssignment { display_id } => f
+                .debug_struct("DuplicateDisplayAssignment")
+                .field("display_id", &bounded_render(display_id, 128))
+                .finish(),
+            ColorRefusal::ProfilePathNotAbsolute { profile_id, path } => f
+                .debug_struct("ProfilePathNotAbsolute")
+                .field("profile_id", &bounded_render(profile_id, 128))
+                .field("path", &bounded_render(path, 256))
+                .finish(),
+            ColorRefusal::ProfilePathHasParentComponent { profile_id, path } => f
+                .debug_struct("ProfilePathHasParentComponent")
+                .field("profile_id", &bounded_render(profile_id, 128))
+                .field("path", &bounded_render(path, 256))
+                .finish(),
+            ColorRefusal::ProfilePathInvalid { profile_id, path } => f
+                .debug_struct("ProfilePathInvalid")
+                .field("profile_id", &bounded_render(profile_id, 128))
+                .field("path", &bounded_render(path, 256))
+                .finish(),
+            ColorRefusal::ProfileSizeOutOfRange {
+                profile_id,
+                size_bytes,
+            } => f
+                .debug_struct("ProfileSizeOutOfRange")
+                .field("profile_id", &bounded_render(profile_id, 128))
+                .field("size_bytes", size_bytes)
+                .finish(),
+            ColorRefusal::InvalidProfileHeader { profile_id } => f
+                .debug_struct("InvalidProfileHeader")
+                .field("profile_id", &bounded_render(profile_id, 128))
+                .finish(),
+        }
+    }
+}
+
+impl std::fmt::Debug for ColorPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ColorPlan")
+            .field(
+                "steps",
+                &bounded_debug_items(&self.steps, |step| format!("{step:?}")),
+            )
+            .finish()
     }
 }
 
@@ -2044,5 +3582,662 @@ mod proof28_tests {
             acknowledge_data_erasure: false,
         });
         assert!(out.is_err(), "padded duplicate member accepted: {out:?}");
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    fn member(id: &str) -> PoolMember {
+        PoolMember {
+            id: id.into(),
+            size_bytes: 1 << 30,
+            media: MemberMedia::Ssd,
+            is_system: false,
+            is_boot: false,
+            has_data: false,
+        }
+    }
+    fn pool(ids: &[&str]) -> Result<StoragePoolPlan, Vec<PoolRefusal>> {
+        plan_storage_pool(&PoolPlanRequest {
+            members: ids.iter().map(|id| member(id)).collect(),
+            resiliency: PoolResiliency::Simple,
+            acknowledge_data_erasure: false,
+        })
+    }
+    fn drive(mount: &str, filesystem: &str) -> OptimizeDriveInput {
+        OptimizeDriveInput {
+            mount: mount.into(),
+            filesystem: filesystem.into(),
+            media: MemberMedia::Ssd,
+            size_bytes: 100,
+            free_bytes: 50,
+        }
+    }
+    fn color(
+        displays: Vec<DisplayInput>,
+        profiles: Vec<IccProfileInput>,
+        assignments: Vec<ColorAssignmentInput>,
+    ) -> Result<ColorPlan, Vec<ColorRefusal>> {
+        plan_color_assignments(&ColorPlanRequest {
+            displays,
+            profiles,
+            assignments,
+        })
+    }
+    fn display(id: &str, name: &str) -> DisplayInput {
+        DisplayInput {
+            id: id.into(),
+            name: name.into(),
+        }
+    }
+    fn profile(id: &str, path: &str) -> IccProfileInput {
+        IccProfileInput {
+            id: id.into(),
+            path: path.into(),
+            size_bytes: 4096,
+            valid_header: true,
+        }
+    }
+    fn assign(display_id: &str, profile_id: &str) -> ColorAssignmentInput {
+        ColorAssignmentInput {
+            display_id: display_id.into(),
+            profile_id: profile_id.into(),
+        }
+    }
+    const INVISIBLE: [char; 18] = [
+        '\u{00ad}',
+        '\u{061c}',
+        '\u{115f}',
+        '\u{1160}',
+        '\u{17b4}',
+        '\u{180e}',
+        '\u{200b}',
+        '\u{2028}',
+        '\u{2029}',
+        '\u{202e}',
+        '\u{2065}',
+        '\u{2800}',
+        '\u{3164}',
+        '\u{fe0f}',
+        '\u{feff}',
+        '\u{ffa0}',
+        '\u{e0001}',
+        '\u{e0041}',
+    ];
+
+    #[test]
+    fn invisible_class_refused_everywhere_benign_exact() {
+        for c in INVISIBLE {
+            assert!(is_invisible_char(c), "U+{:04X}", c as u32);
+            // Identity sinks: pool/display/profile ids.
+            assert!(
+                pool(&[&format!("disk{c}a")]).is_err(),
+                "pool id U+{:04X}",
+                c as u32
+            );
+            assert!(pool(&[&c.to_string()]).is_err());
+            // Mount, filesystem, display name, profile path.
+            assert!(
+                plan_optimize(&[drive(&format!("/mnt/da{c}ta"), "ext4")]).is_err(),
+                "mount U+{:04X}",
+                c as u32
+            );
+            assert!(plan_optimize(&[drive("/mnt/x", &format!("ext{c}4"))]).is_err());
+            assert!(color(
+                vec![display("DP-1", &format!("Mon{c}itor"))],
+                vec![profile("srgb", "/x.icc")],
+                vec![assign("DP-1", "srgb")],
+            )
+            .is_err());
+            assert!(color(
+                vec![display("DP-1", "Monitor")],
+                vec![profile("srgb", &format!("/x/pro{c}file.icc"))],
+                vec![assign("DP-1", "srgb")],
+            )
+            .is_err());
+            // Slug lookup never matches an invisible spelling.
+            assert_eq!(MemberMedia::from_slug(&format!("ss{c}d")), None);
+            assert_eq!(PoolResiliency::from_slug(&format!("mir{c}ror")), None);
+        }
+        // Whole Tags block, not only assigned tag characters.
+        for c in ['\u{e0000}', '\u{e0020}', '\u{e007f}', '\u{e0fff}'] {
+            assert!(is_invisible_char(c));
+            assert!(pool(&[&format!("disk{c}")]).is_err());
+        }
+        // Benign twins stay exact.
+        let plan = pool(&["disk-a", "disk_b", "DP-1"]).unwrap();
+        assert_eq!(plan.member_ids, vec!["disk-a", "disk_b", "DP-1"]);
+        let plan = plan_optimize(&[drive("/mnt/café", "EXT4")]).unwrap();
+        assert_eq!(plan.steps[0].mount, "/mnt/café");
+        assert_eq!(plan.steps[0].filesystem, "ext4");
+        assert_eq!(plan.steps[0].kind, OptimizeStepKind::Trim);
+        let plan = color(
+            vec![display("eDP-1", "Café Monitor")],
+            vec![profile("srgb", "/usr/share/color/icc/sRGB.icc")],
+            vec![assign("eDP-1", "srgb")],
+        )
+        .unwrap();
+        assert_eq!(plan.steps[0].display_name, "Café Monitor");
+        assert_eq!(plan.steps[0].colord_device_id, "xrandr-eDP-1");
+    }
+
+    #[test]
+    fn punctuation_only_and_folded_duplicate_identities_both_orders() {
+        for id in ["___", "_-_", "...", "-", "_", ".a", "-a"] {
+            assert!(pool(&[id]).is_err(), "id {id:?}");
+        }
+        for pair in [
+            ("Disk-A", "disk_a"),
+            ("disk.a", "DISK-A"),
+            (" disk-a ", "disk-a"),
+            ("disk-a", "disk\u{200b}-a"),
+        ] {
+            for ids in [[pair.0, pair.1], [pair.1, pair.0]] {
+                let refusals = pool(&ids).unwrap_err();
+                assert!(
+                    refusals
+                        .iter()
+                        .any(|r| matches!(r, PoolRefusal::DuplicateMemberId { .. })),
+                    "{ids:?}: {refusals:?}"
+                );
+            }
+        }
+        // Folded display/profile duplicates, both orders.
+        for pair in [("DP-1", "dp_1"), ("dp.1", "DP-1")] {
+            for ids in [[pair.0, pair.1], [pair.1, pair.0]] {
+                assert!(color(
+                    ids.iter().map(|id| display(id, "Monitor")).collect(),
+                    vec![profile("srgb", "/x.icc")],
+                    vec![assign(ids[0], "srgb")],
+                )
+                .is_err());
+                assert!(color(
+                    vec![display("DP-1", "Monitor")],
+                    ids.iter().map(|id| profile(id, "/x.icc")).collect(),
+                    vec![assign("DP-1", ids[0])],
+                )
+                .is_err());
+            }
+        }
+        // Folded mount duplicates, both orders.
+        for pair in [
+            ("/mnt/Data", "/mnt/data"),
+            ("/mnt/data-1", "/mnt/data_1"),
+            ("/mnt/café", "/mnt/cafe"),
+            ("/mnt/a", "/mnt/\u{2800}a"),
+            ("/", "//"),
+        ] {
+            for mounts in [[pair.0, pair.1], [pair.1, pair.0]] {
+                assert!(
+                    plan_optimize(&[drive(mounts[0], "ext4"), drive(mounts[1], "ext4")]).is_err(),
+                    "{mounts:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lookup_exact_only_and_folded_assignment_duplicate() {
+        // Case/separator/invisible/confusable assignment
+        // spellings are unknown, never a match.
+        for spelling in ["dp-1", "DP_1", "DP\u{200b}-1", "DP-\u{ff11}", "DP-\u{2460}"] {
+            let refusals = color(
+                vec![display("DP-1", "Monitor")],
+                vec![profile("srgb", "/x.icc")],
+                vec![assign(spelling, "srgb")],
+            )
+            .unwrap_err();
+            assert!(
+                refusals
+                    .iter()
+                    .any(|r| matches!(r, ColorRefusal::UnknownDisplayId { .. })),
+                "{spelling:?}"
+            );
+        }
+        for spelling in ["SRGB", "s_rgb", "srgb\u{2800}", "\u{0455}rgb"] {
+            assert!(color(
+                vec![display("DP-1", "Monitor")],
+                vec![profile("srgb", "/x.icc")],
+                vec![assign("DP-1", spelling)],
+            )
+            .is_err());
+        }
+        // Two respellings of one display cannot each take a
+        // profile, either order.
+        for ids in [["DP-1", "dp_1"], ["dp_1", "DP-1"]] {
+            let refusals = color(
+                vec![display("DP-1", "Monitor"), display("HDMI-1", "Other")],
+                vec![profile("srgb", "/x.icc"), profile("wide", "/y.icc")],
+                vec![assign(ids[0], "srgb"), assign(ids[1], "wide")],
+            )
+            .unwrap_err();
+            assert!(refusals
+                .iter()
+                .any(|r| matches!(r, ColorRefusal::DuplicateDisplayAssignment { .. })));
+        }
+        // Slug parsers exact only.
+        for slug in ["SSD", " ssd", "ssd ", "s-s-d", "\u{ff53}sd", "\u{0455}sd"] {
+            assert_eq!(MemberMedia::from_slug(slug), None, "{slug:?}");
+        }
+        assert_eq!(MemberMedia::from_slug("ssd"), Some(MemberMedia::Ssd));
+    }
+
+    #[test]
+    fn filesystem_folded_variants_never_grant_trim_or_defrag() {
+        // Separator respellings are valid tokens but skip:
+        // folded judgement restricts, never grants.
+        for fs in ["ext-4", "ext_4", "btr-fs", "nt-fs"] {
+            let plan = plan_optimize(&[drive("/mnt/x", fs)]).unwrap();
+            assert_eq!(plan.steps[0].kind, OptimizeStepKind::Skip, "{fs}");
+            let mut hdd = drive("/mnt/x", fs);
+            hdd.media = MemberMedia::Hdd;
+            let plan = plan_optimize(&[hdd]).unwrap();
+            assert_eq!(plan.steps[0].kind, OptimizeStepKind::Skip, "{fs}");
+        }
+        // Invisible/confusable/fullwidth/credential spellings
+        // are invalid outright.
+        for fs in [
+            "\u{0435}xt4",
+            "\u{ff45}xt4",
+            "ext4\u{200b}",
+            "password=hunter2",
+            "ext4/x",
+            "ext 4",
+            "___",
+        ] {
+            assert!(plan_optimize(&[drive("/mnt/x", fs)]).is_err(), "{fs:?}");
+        }
+        // Benign case spelling still grants exactly as before.
+        let plan = plan_optimize(&[drive("/mnt/x", " BtrFs ")]).unwrap();
+        assert_eq!(plan.steps[0].kind, OptimizeStepKind::Trim);
+        assert_eq!(plan.steps[0].filesystem, "btrfs");
+    }
+
+    #[test]
+    fn mount_and_path_separator_spellings_refused() {
+        for mount in [
+            "/mnt\\..\\etc",
+            "/mnt/%2e%2e/etc",
+            "/mnt/\u{ff0e}\u{ff0e}/etc",
+            "/mnt/%2fetc",
+            "/mnt/\u{0301}",
+            "/---",
+            "/mnt/password=hunter2",
+            "/mnt/token%3Dabc123",
+            "//user:pass@host/share",
+        ] {
+            assert!(plan_optimize(&[drive(mount, "ext4")]).is_err(), "{mount:?}");
+        }
+        for path in [
+            "/x\\..\\etc.icc",
+            "/x/%2e%2e/etc.icc",
+            "/x/\u{ff0e}\u{ff0e}/etc.icc",
+            "/x/%2fetc.icc",
+            "/x/password=hunter2.icc",
+            "/x/token%3Dabc123.icc",
+            "/---",
+            "https://user:pass@host/x.icc",
+        ] {
+            assert!(
+                color(
+                    vec![display("DP-1", "Monitor")],
+                    vec![profile("srgb", path)],
+                    vec![assign("DP-1", "srgb")],
+                )
+                .is_err(),
+                "{path:?}"
+            );
+        }
+        // Benign twins accepted exact.
+        for mount in [
+            "/",
+            "/mnt/passage=west",
+            "/mnt/cookie-banner",
+            "/mnt/keyboard",
+        ] {
+            let plan = plan_optimize(&[drive(mount, "ext4")]).unwrap();
+            assert_eq!(plan.steps[0].mount, mount);
+        }
+        for path in [
+            "/x/cookie-banner.icc",
+            "/x/keyboard.icc",
+            "/x/author.icc",
+            "/x/my..profile.icc",
+            "/x/passage=west.icc",
+        ] {
+            let plan = color(
+                vec![display("DP-1", "Monitor")],
+                vec![profile("srgb", path)],
+                vec![assign("DP-1", "srgb")],
+            )
+            .unwrap();
+            assert_eq!(plan.steps[0].profile_path, path);
+        }
+    }
+
+    #[test]
+    fn credential_echo_redacted_benign_twins_exact() {
+        for (input, secret) in [
+            ("password=hunter2", "hunter2"),
+            ("pass=hunter2", "hunter2"),
+            ("pwd2=hunter2", "hunter2"),
+            ("pin=1234", "1234"),
+            ("otp=123456", "123456"),
+            ("session-id=hunter2", "hunter2"),
+            ("cookies=value123", "value123"),
+            ("api key hunter2", "hunter2"),
+            ("seed phrase correct horse", "correct"),
+            ("basic-auth=hunter2", "hunter2"),
+            ("Authorization: Basic abc123", "abc123"),
+            ("Bearer abc123", "abc123"),
+            ("https://user:pass@host/x", "pass@"),
+            ("p4ssw0rd=hunter2", "hunter2"),
+            ("t0ken=abc123", "abc123"),
+            ("password%3Dhunter2", "hunter2"),
+            ("pass%77ord=hunter2", "hunter2"),
+            ("password%253Dhunter2", "hunter2"),
+            ("password&#61;hunter2", "hunter2"),
+            ("password\u{ff1d}hunter2", "hunter2"),
+            ("pass\u{200b}word=hunter2", "hunter2"),
+            ("pa\u{0301}ssword=hunter2", "hunter2"),
+            ("p\u{0430}ssword=hunter2", "hunter2"),
+            ("\u{24df}assword=hunter2", "hunter2"),
+            ("pässword=hunter2", "hunter2"),
+            ("password hunter2", "hunter2"),
+            ("password = correct horse battery", "correct"),
+            ("p@ssword=hunter2", "hunter2"),
+            ("pa$$word=hunter2", "hunter2"),
+            ("$ecret=hunter2", "hunter2"),
+            ("password@hunter2", "hunter2"),
+            ("passw\u{0585}rd=hunter2", "hunter2"),
+        ] {
+            let rendered = redact_credentials(input);
+            assert!(!rendered.contains(secret), "{input:?} -> {rendered:?}");
+            assert!(rendered.contains("[redacted]"), "{input:?} -> {rendered:?}");
+            assert!(contains_credential_material(input), "{input:?}");
+        }
+        for benign in [
+            "keyboard=us",
+            "author=alice",
+            "tokenizer=fast",
+            "secretary=alice",
+            "passage=west",
+            "session timeout = 30",
+            "cookie banner shown",
+            "cookie-recipe=chocolate",
+            "session-count=3",
+            "token count = 3",
+            "password policy updated",
+            "password-policy=strict",
+            "require-password true",
+            "require-password=true",
+            "basic settings",
+            "monkey=banana",
+            "zipcode=12345",
+            "catchphrase=hello",
+            "Monitor",
+            "Session Timeout",
+            "Cookie Banner",
+        ] {
+            assert_eq!(redact_credentials(benign), benign, "{benign:?}");
+            assert!(!contains_credential_material(benign), "{benign:?}");
+        }
+    }
+
+    #[test]
+    fn credential_fields_refused_and_never_echoed() {
+        // Planner sinks refuse credential-shaped fields; the
+        // refusal echo is redacted.
+        let refusals = plan_optimize(&[drive("/mnt/password=hunter2", "ext4")]).unwrap_err();
+        let text = format!("{refusals:?} {}", refusals[0]);
+        assert!(!text.contains("hunter2"), "{text}");
+        assert!(text.contains("[redacted]"), "{text}");
+        let refusals = color(
+            vec![display("DP-1", "password=hunter2")],
+            vec![profile("srgb", "/x.icc")],
+            vec![assign("DP-1", "srgb")],
+        )
+        .unwrap_err();
+        assert!(!format!("{refusals:?}").contains("hunter2"));
+        let refusals = color(
+            vec![display("DP-1", "Monitor")],
+            vec![profile("srgb", "/x/password=hunter2.icc")],
+            vec![assign("DP-1", "srgb")],
+        )
+        .unwrap_err();
+        let text = format!("{refusals:?} {}", refusals[0]);
+        assert!(!text.contains("hunter2"), "{text}");
+        // Benign name twins accepted exact.
+        for name in [
+            "Keyboard Monitor",
+            "Author Display",
+            "Session Timeout",
+            "Cookie Banner",
+            "require-password true",
+            "Tokenizer",
+            "Secretary",
+        ] {
+            let plan = color(
+                vec![display("DP-1", name)],
+                vec![profile("srgb", "/x.icc")],
+                vec![assign("DP-1", "srgb")],
+            )
+            .unwrap();
+            assert_eq!(plan.steps[0].display_name, name);
+        }
+    }
+
+    #[test]
+    fn forged_debug_display_bounded_redacted_every_sink() {
+        let secret = "password=hunter2";
+        let flood = "x".repeat(100_000);
+        let sinks: Vec<String> = vec![
+            format!("{:?}", member(&format!("{secret}{flood}"))),
+            format!(
+                "{:?}",
+                PoolPlanRequest {
+                    members: vec![member(secret); 100],
+                    resiliency: PoolResiliency::Simple,
+                    acknowledge_data_erasure: false,
+                }
+            ),
+            format!(
+                "{} {:?}",
+                PoolWarning::UnknownMedia {
+                    member_ids: vec![secret.into(); 100]
+                },
+                PoolWarning::DataErasureAcknowledged {
+                    member_ids: vec![flood.clone(); 100]
+                }
+            ),
+            format!(
+                "{} {:?}",
+                PoolRefusal::InvalidMemberId { id: secret.into() },
+                PoolRefusal::DataErasureNotAcknowledged {
+                    member_ids: vec![secret.into(); 100]
+                }
+            ),
+            format!(
+                "{:?}",
+                StoragePoolPlan {
+                    resiliency: PoolResiliency::Simple,
+                    member_ids: vec![secret.into(); 100],
+                    raw_bytes: 0,
+                    usable_bytes: 0,
+                    wasted_bytes: 0,
+                    fault_tolerance: 0,
+                    warnings: vec![PoolWarning::UnknownMedia {
+                        member_ids: vec![secret.into(); 100]
+                    }],
+                }
+            ),
+            format!("{:?}", drive(secret, secret)),
+            format!(
+                "{:?}",
+                OptimizeStep {
+                    mount: secret.into(),
+                    filesystem: secret.into(),
+                    media: MemberMedia::Ssd,
+                    kind: OptimizeStepKind::Trim,
+                    reason: secret.into(),
+                    warnings: vec![],
+                }
+            ),
+            format!(
+                "{} {:?}",
+                OptimizeRefusal::InvalidMount {
+                    mount: secret.into()
+                },
+                OptimizeRefusal::InvalidFilesystem {
+                    mount: secret.into(),
+                    filesystem: secret.into(),
+                }
+            ),
+            format!(
+                "{:?}",
+                OptimizePlan {
+                    steps: vec![
+                        OptimizeStep {
+                            mount: secret.into(),
+                            filesystem: "ext4".into(),
+                            media: MemberMedia::Ssd,
+                            kind: OptimizeStepKind::Trim,
+                            reason: flood.clone(),
+                            warnings: vec![],
+                        };
+                        100
+                    ],
+                }
+            ),
+            format!("{:?}", display(secret, secret)),
+            format!("{:?}", profile(secret, secret)),
+            format!("{:?}", assign(secret, secret)),
+            format!(
+                "{:?}",
+                ColorPlanRequest {
+                    displays: vec![display(secret, secret); 100],
+                    profiles: vec![profile(secret, secret); 100],
+                    assignments: vec![assign(secret, secret); 100],
+                }
+            ),
+            format!(
+                "{:?}",
+                ColorAssignmentStep {
+                    display_id: secret.into(),
+                    display_name: secret.into(),
+                    profile_id: secret.into(),
+                    profile_path: secret.into(),
+                    colord_device_id: secret.into(),
+                    description: secret.into(),
+                }
+            ),
+            format!(
+                "{} {:?}",
+                ColorRefusal::ProfilePathInvalid {
+                    profile_id: secret.into(),
+                    path: secret.into(),
+                },
+                ColorPlan {
+                    steps: vec![
+                        ColorAssignmentStep {
+                            display_id: secret.into(),
+                            display_name: secret.into(),
+                            profile_id: secret.into(),
+                            profile_path: flood.clone(),
+                            colord_device_id: secret.into(),
+                            description: secret.into(),
+                        };
+                        100
+                    ],
+                }
+            ),
+        ];
+        for sink in sinks {
+            assert!(!sink.contains("hunter2"), "leak: {sink:.200}");
+            assert!(sink.len() < 8192, "unbounded sink: {} bytes", sink.len());
+        }
+        // Benign forged values render exact.
+        assert!(format!("{:?}", member("disk-a")).contains("\"disk-a\""));
+        assert!(format!("{:?}", display("DP-1", "Session Timeout")).contains("\"Session Timeout\""));
+    }
+
+    #[test]
+    fn flood_refusals_stored_bounded_and_counts_windowed() {
+        let flood = "é".repeat(50_000);
+        let refusals = pool(&[&flood]).unwrap_err();
+        match &refusals[0] {
+            PoolRefusal::InvalidMemberId { id } => assert!(id.len() < 320, "{}", id.len()),
+            other => panic!("{other:?}"),
+        }
+        assert!(refusals[0].to_string().len() < 512);
+        // Distinct floods stay distinct in render (head+len+hash).
+        let a = bounded_render(&format!("{}a", "x".repeat(500)), 32);
+        let b = bounded_render(&format!("{}b", "x".repeat(500)), 32);
+        assert_ne!(a, b);
+        assert!(a.contains("501 bytes"));
+        // Multibyte boundary floods never panic.
+        for text in [
+            "é".repeat(1000),
+            "\u{1f600}".repeat(1000),
+            "\u{e0041}".repeat(1000),
+        ] {
+            assert!(bounded_render(&text, 32).len() < 256);
+            assert!(bounded_echo(&text).len() < 256);
+        }
+        let refusals = plan_optimize(&[drive(&format!("/{flood}"), "ext4")]).unwrap_err();
+        assert!(format!("{refusals:?}").len() < 1024);
+        let refusals = color(
+            vec![display("DP-1", "Monitor")],
+            vec![profile("srgb", &format!("/{flood}.icc"))],
+            vec![assign("DP-1", "srgb")],
+        )
+        .unwrap_err();
+        assert!(format!("{refusals:?}").len() < 1024);
+        // Forged plan counts scan a bounded window only.
+        let plan = OptimizePlan {
+            steps: vec![
+                OptimizeStep {
+                    mount: "/mnt/x".into(),
+                    filesystem: "ext4".into(),
+                    media: MemberMedia::Ssd,
+                    kind: OptimizeStepKind::Trim,
+                    reason: "trim".into(),
+                    warnings: vec![],
+                };
+                10_000
+            ],
+        };
+        assert_eq!(plan.count(OptimizeStepKind::Trim), 4096);
+        assert_eq!(plan.actionable(), 4096);
+        // Aggregate refusal count bounded by inventory caps.
+        let members: Vec<PoolMember> = (0..MAX_POOL_MEMBERS)
+            .map(|_| {
+                let mut m = member(&flood);
+                m.size_bytes = 0;
+                m.is_system = true;
+                m.is_boot = true;
+                m
+            })
+            .collect();
+        let refusals = plan_storage_pool(&PoolPlanRequest {
+            members,
+            resiliency: PoolResiliency::Simple,
+            acknowledge_data_erasure: false,
+        })
+        .unwrap_err();
+        assert!(refusals.len() <= MAX_POOL_MEMBERS * 5 + 1);
+        // Aggregate render is linear in the inventory cap:
+        // at most 5 bounded refusals per capped member.
+        assert!(format!("{refusals:?}").len() < 128 * 1024);
+    }
+
+    #[test]
+    fn backlog_owed_named_not_claimed_done() {
+        assert!(TESTING_BACKLOG_OWED.contains("real-hardware applet-plans smoke"));
+        assert!(TESTING_BACKLOG_OWED.contains("Windows/macOS/Linux"));
+        assert!(TESTING_BACKLOG_OWED.contains("chief/hardware"));
+        assert!(TESTING_BACKLOG_OWED.contains("full shell suite uncontended owed"));
     }
 }

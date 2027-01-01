@@ -30,9 +30,18 @@
 //!
 //! All parsers are bounded and hostile-input-safe: input
 //! size, line count, line length, field length, and entry
-//! count are capped, control characters are refused, and
-//! malformed lines are errors with line numbers rather than
-//! silently skipped rows. Pure `std`, no crate-internal
+//! count are capped, control and invisible characters are
+//! refused, and malformed lines are errors with line numbers
+//! rather than silently skipped rows. Identity fields need
+//! a visible alphanumeric and may not carry credential
+//! material; every echo sink (error Display/Debug, entry and
+//! plan Debug) is bounded and credential-redacted by one
+//! shared judgement. There is no serializer, audit, or
+//! executor surface in this module, and no probe result here
+//! is a claim of real hardware success: fixture text is only
+//! as real as the caller supplied, and plans describe what a
+//! future backend would do. Owed verification is named in
+//! [`TESTING_BACKLOG_OWED`]. Pure `std`, no crate-internal
 //! dependencies, so the module compiles standalone.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -46,18 +55,1143 @@ pub const MAX_PROBE_LINE_BYTES: usize = 512;
 /// Largest single field (name, manufacturer, model, …).
 pub const MAX_PROBE_FIELD_LEN: usize = 128;
 
+// ------------------------------------------------------------ shared judgement
+//
+// One judgement class shared by every surface in this file:
+// identity fields, parser keys/values, error echoes, and
+// Debug/Display renders. Invisible material is refused in an
+// identity (never sanitized into a different valid identity)
+// and stripped only when rendering an echo, where credential
+// material is redacted by category. There is no serializer,
+// audit, or executor surface in this module; the echo sinks
+// are ProbeError Display/Debug and the plans'/entries' Debug.
+
+/// Owed verification, named in every bundle report:
+/// real-hardware applet-probes smoke on Windows/macOS/Linux
+/// (remote host, phone/modem, speech calibration), owner
+/// chief/hardware, not claimed done; full shell suite
+/// uncontended owed.
+pub const TESTING_BACKLOG_OWED: &str = "real-hardware applet-probes smoke on \
+    Windows/macOS/Linux; owner chief/hardware; not claimed done; \
+    full shell suite uncontended owed";
+
+/// Unicode general category Cf (format) characters, by range.
+/// Pinned to the Unicode version current when written; on a
+/// Unicode bump, re-check the Cf/default-ignorable ranges.
+/// Key folding below also drops every unmapped character, so
+/// a newly assigned mark still cannot respell a restrictive
+/// key past the fold.
+pub fn is_format_char(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}'
+        | '\u{0600}'..='\u{0605}'
+        | '\u{061c}'
+        | '\u{06dd}'
+        | '\u{070f}'
+        | '\u{0890}'..='\u{0891}'
+        | '\u{08e2}'
+        | '\u{180e}'
+        | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{206f}'
+        | '\u{feff}'
+        | '\u{fff9}'..='\u{fffb}'
+        | '\u{110bd}'
+        | '\u{110cd}'
+        | '\u{13430}'..='\u{1343f}'
+        | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d182}'
+        | '\u{e0001}'
+        | '\u{e0020}'..='\u{e007f}'
+    )
+}
+
+/// Whole invisible/default-ignorable class: Cf, variation
+/// selectors, tags (whole U+E0000..=U+E0FFF block),
+/// alphanumeric fillers (U+115F/U+1160/U+3164/U+FFA0),
+/// Braille blank U+2800, Khmer inherent, grapheme joiner,
+/// unassigned Specials, and Zl/Zp separators U+2028/U+2029.
+pub fn is_invisible_char(c: char) -> bool {
+    is_format_char(c)
+        || matches!(c,
+            '\u{034f}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180d}'
+            | '\u{2028}'..='\u{2029}'
+            | '\u{2065}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fff8}'
+            | '\u{e0000}'..='\u{e0fff}'
+        )
+}
+
+/// Material that may never appear inside an identity field:
+/// controls, the whole invisible class, and any whitespace
+/// other than a plain interior space (NBSP and friends render
+/// as a space but are not one, so they would spoof spacing
+/// and shield parser tokens).
+fn has_forbidden_text_char(text: &str) -> bool {
+    text.chars()
+        .any(|c| c.is_control() || is_invisible_char(c) || (c.is_whitespace() && c != ' '))
+}
+
+/// Identity judgement: at least one visible alphanumeric.
+/// Invisible-only or punctuation-only identities are refused,
+/// never sanitized into a different identity. Callers bound
+/// the length before scanning.
+fn has_visible_alphanumeric(text: &str) -> bool {
+    text.chars()
+        .any(|c| c.is_alphanumeric() && !is_invisible_char(c))
+}
+
+/// ASCII space/tab trim only. Unicode whitespace padding
+/// (NBSP, U+2028, U+3000, ...) is not padding here: it stays
+/// in the token and the token then fails its strict shape,
+/// so invisible/unicode padding can never shield a
+/// restrictive key or grant a state.
+fn trim_ascii_ws(s: &str) -> &str {
+    s.trim_matches(|c| c == ' ' || c == '\t')
+}
+
+/// Fold one character to its ASCII identity letter for
+/// judgement only (never an output rewrite): case, fullwidth,
+/// circled/parenthesized/regional/squared letters,
+/// mathematical alphanumeric styles, Cyrillic/Greek
+/// confusables, and accented Latin to its base. Everything
+/// else — control/invisible padding, combining marks,
+/// separators, punctuation, unmapped scripts — drops, so
+/// padding and marks can never shield a restrictive key or a
+/// credential marker.
+fn fold_char(c: char) -> Option<char> {
+    if c.is_control() || is_invisible_char(c) {
+        return None;
+    }
+    let n = c as u32;
+    let block_letter = match n {
+        0xff21..=0xff3a => Some(n - 0xff21),
+        0xff41..=0xff5a => Some(n - 0xff41),
+        0x24b6..=0x24cf => Some(n - 0x24b6),
+        0x24d0..=0x24e9 => Some(n - 0x24d0),
+        0x249c..=0x24b5 => Some(n - 0x249c),
+        0x1f1e6..=0x1f1ff => Some(n - 0x1f1e6),
+        0x1f130..=0x1f149 => Some(n - 0x1f130),
+        0x1f150..=0x1f169 => Some(n - 0x1f150),
+        0x1f170..=0x1f189 => Some(n - 0x1f170),
+        0x1d400..=0x1d6a3 => {
+            let offset = (n - 0x1d400) % 52;
+            Some(if offset < 26 { offset } else { offset - 26 })
+        }
+        _ => None,
+    };
+    if let Some(offset) = block_letter {
+        return char::from_u32(u32::from(b'a') + offset);
+    }
+    if c.is_ascii_alphanumeric() {
+        return Some(c.to_ascii_lowercase());
+    }
+    // Fullwidth digits fold like their ASCII twins.
+    if ('\u{ff10}'..='\u{ff19}').contains(&c) {
+        return char::from_u32(u32::from(b'0') + (n - 0xff10));
+    }
+    let lower = c.to_lowercase().next().unwrap_or(c);
+    let mapped = match lower {
+        // Cyrillic lookalikes of Latin letters.
+        '\u{0430}' => 'a',
+        '\u{0435}' | '\u{0451}' | '\u{044d}' | '\u{0454}' => 'e',
+        '\u{043e}' | '\u{0444}' | '\u{044e}' => 'o',
+        '\u{0440}' => 'p',
+        '\u{0441}' => 'c',
+        '\u{0445}' | '\u{0436}' => 'x',
+        '\u{0443}' | '\u{045e}' => 'y',
+        '\u{0456}' | '\u{0458}' | '\u{0457}' => 'i',
+        '\u{0455}' => 's',
+        '\u{04bb}' | '\u{043d}' | '\u{045a}' => 'h',
+        '\u{043a}' | '\u{045c}' => 'k',
+        '\u{043c}' => 'm',
+        '\u{0442}' => 't',
+        '\u{0432}' | '\u{044a}' | '\u{044b}' | '\u{044c}' | '\u{0452}' => 'b',
+        '\u{0433}' | '\u{044f}' | '\u{0491}' | '\u{0453}' => 'r',
+        '\u{0434}' => 'd',
+        '\u{0437}' => '3',
+        '\u{043b}' | '\u{043f}' | '\u{0438}' | '\u{0439}' => 'n',
+        '\u{0446}' | '\u{045f}' => 'u',
+        '\u{0447}' => '4',
+        '\u{0448}' | '\u{0449}' => 'w',
+        '\u{0431}' => '6',
+        // Greek lookalikes of Latin letters.
+        '\u{03b1}' => 'a',
+        '\u{03b2}' => 'b',
+        '\u{03b3}' => 'r',
+        '\u{03b4}' => 'd',
+        '\u{03b5}' => 'e',
+        '\u{03b6}' => 'z',
+        '\u{03b7}' => 'n',
+        '\u{03b8}' => 'o',
+        '\u{03b9}' | '\u{03ca}' => 'i',
+        '\u{03ba}' => 'k',
+        '\u{03bb}' => 'l',
+        '\u{03bc}' => 'm',
+        '\u{03bd}' => 'v',
+        '\u{03be}' => 'x',
+        '\u{03bf}' => 'o',
+        '\u{03c0}' => 'n',
+        '\u{03c1}' => 'p',
+        '\u{03c2}' | '\u{03c3}' | '\u{03f2}' => 'c',
+        '\u{03c4}' => 't',
+        '\u{03c5}' | '\u{03cb}' => 'u',
+        '\u{03c6}' => 'o',
+        '\u{03c7}' => 'x',
+        '\u{03c8}' => 'y',
+        '\u{03c9}' => 'w',
+        // Accented Latin to its base: Latin-1 plus the
+        // Latin Extended-A letter groups by range.
+        '\u{00e0}'..='\u{00e6}' | '\u{0100}'..='\u{0105}' => 'a',
+        '\u{00e7}' | '\u{0106}'..='\u{010d}' => 'c',
+        '\u{00f0}' | '\u{010e}'..='\u{0111}' => 'd',
+        '\u{00e8}'..='\u{00eb}' | '\u{0112}'..='\u{011b}' => 'e',
+        '\u{011c}'..='\u{0123}' => 'g',
+        '\u{0124}'..='\u{0127}' => 'h',
+        '\u{00ec}'..='\u{00ef}' | '\u{0128}'..='\u{0131}' => 'i',
+        '\u{0134}'..='\u{0135}' => 'j',
+        '\u{0136}'..='\u{0138}' => 'k',
+        '\u{0139}'..='\u{0142}' => 'l',
+        '\u{00f1}' | '\u{0143}'..='\u{014b}' => 'n',
+        '\u{00f2}'..='\u{00f6}' | '\u{00f8}' | '\u{014c}'..='\u{0153}' => 'o',
+        '\u{0154}'..='\u{0159}' => 'r',
+        '\u{00df}' | '\u{015a}'..='\u{0161}' | '\u{017f}' => 's',
+        '\u{00fe}' | '\u{0162}'..='\u{0167}' => 't',
+        '\u{00f9}'..='\u{00fc}' | '\u{0168}'..='\u{0173}' => 'u',
+        '\u{0174}'..='\u{0175}' => 'w',
+        '\u{00fd}' | '\u{00ff}' | '\u{0176}'..='\u{0178}' => 'y',
+        '\u{0179}'..='\u{017e}' => 'z',
+        _ => return None,
+    };
+    Some(mapped)
+}
+
+/// Folded judgement form of a token, capped: `None` once the
+/// folded form exceeds `max` (it can then match no known key
+/// or marker). Dropped padding does not count toward the cap.
+fn fold_token(text: &str, max: usize) -> Option<String> {
+    let mut folded = String::new();
+    for c in text.chars() {
+        if let Some(mapped) = fold_char(c) {
+            folded.push(mapped);
+            if folded.len() > max {
+                return None;
+            }
+        }
+    }
+    Some(folded)
+}
+
+/// Clean head for an echo render: control/invisible material
+/// drops, unicode whitespace becomes a plain space (so a
+/// credential marker shielded by NBSP still judges as the
+/// marker), at most `max_chars` clean chars from a bounded
+/// scan window — a flood prefix is never scanned whole.
+fn sanitize_head(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut count = 0usize;
+    for c in text
+        .chars()
+        .take(max_chars.saturating_mul(4).saturating_add(64))
+    {
+        if count >= max_chars {
+            break;
+        }
+        count += 1;
+        if c.is_control() || is_invisible_char(c) {
+            if c.is_whitespace() {
+                out.push(' ');
+            }
+        } else if c.is_whitespace() && c != ' ' {
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+    }
+    out.trim().to_string()
+}
+
+fn tail_hash(text: &str) -> u64 {
+    let bytes = text.as_bytes();
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in bytes
+        .iter()
+        .take(256)
+        .chain(bytes[bytes.len().saturating_sub(256)..].iter())
+    {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// Render at most `max_chars` clean chars for an echo sink;
+/// overflow keeps the head, the true byte length, and a
+/// head+tail hash so distinct floods stay distinct without
+/// unbounded output. Benign in-cap text with no forbidden or
+/// credential-shaped material is exact; credential values
+/// redact (see `redact_credentials`). Judged by length
+/// before any scan or clone.
+fn bounded_render(text: &str, max_chars: usize) -> String {
+    if text.len() <= max_chars.saturating_mul(4).saturating_add(128)
+        && text.chars().take(max_chars + 1).count() <= max_chars
+        && !has_forbidden_text_char(text)
+    {
+        return redact_credentials(text);
+    }
+    let head = redact_credentials(&sanitize_head(text, max_chars));
+    format!("{head}...({} bytes, {:016x})", text.len(), tail_hash(text))
+}
+
+/// Bound a hostile string before echoing it in a
+/// message/Debug: at most 32 clean chars, credential values
+/// redacted, overflow marked with length and hash.
+pub fn bounded_echo(text: &str) -> String {
+    bounded_render(text, 32)
+}
+
+/// Judge before clone: benign bounded text clones exactly;
+/// hostile/flood text is stored in an error only as its
+/// bounded render.
+fn bounded_owned(text: &str) -> String {
+    bounded_render(text, 64)
+}
+
+/// Bounded Debug list: at most 8 items rendered, the rest
+/// counted. A forged vec is never scanned past the window
+/// and never claims all-ok over budget.
+fn bounded_debug_list<T>(items: &[T], render: impl Fn(&T) -> String) -> String {
+    let mut parts: Vec<String> = items.iter().take(8).map(|item| render(item)).collect();
+    if items.len() > 8 {
+        parts.push(format!("...({} total)", items.len()));
+    }
+    format!("[{}]", parts.join(", "))
+}
+
+// ------------------------------------------------------------ credential redaction
+//
+// Category judgement, not a finite shape list: a key is
+// credential material by segment identity over the stems
+// pin/pass/pwd/auth/session/cookie/key/basic/bearer and the
+// long needles below, in compounds, plurals, digit-suffixed,
+// leet, encoded, fullwidth/circled/confusable/accented, and
+// invisible-padded spellings. Benign bearers that merely
+// start with a stem (keyboard, author, tokenizer, secretary,
+// passage, pinpoint, authentic) and topic prose (session
+// timeout, cookie banner, password policy, require-password
+// true) stay exact. Callers pass only bounded text, so the
+// scan is linear in a bounded input.
+
+const CRED_NEEDLES: &[&str] = &[
+    "password",
+    "passwd",
+    "passphrase",
+    "passcode",
+    "passkey",
+    "pincode",
+    "otpcode",
+    "authcode",
+    "recoverycode",
+    "secretkey",
+    "accesskey",
+    "privatekey",
+    "apikey",
+    "authkey",
+    "credential",
+    "credentials",
+    "authorization",
+    "cookie",
+    "session",
+    "token",
+    "secret",
+    "mnemonic",
+    "bearer",
+    "pass",
+    "pin",
+    "pwd",
+    "auth",
+    "otp",
+    "mfa",
+    "2fa",
+    "key",
+];
+const CRED_WEAK: &[&str] = &[
+    "pass", "cookie", "session", "otp", "pin", "pwd", "auth", "key",
+];
+const CRED_TOPIC: &[&str] = &[
+    "policy", "policies", "rules", "count", "menu", "status", "settings", "recipe", "recipes",
+    "guide", "help", "info", "page", "expiry", "timeout", "limit", "banner", "through", "feature",
+    "features", "drop", "layout", "name", "type", "mode",
+];
+const CRED_MATERIAL: &[&str] = &[
+    "hash", "value", "key", "code", "token", "secret", "id", "data", "field", "header", "digest",
+    "salt", "cookie", "session", "entry", "material", "store", "pair", "ring", "file",
+];
+const CRED_BOOLEAN: &[&str] = &[
+    "true", "false", "yes", "no", "on", "off", "enabled", "disabled", "required", "optional",
+    "never", "always",
+];
+
+/// Plural/digit-suffixed spelling judges like its base
+/// (passwords, cookies, tokens, pwd2); judgement form only.
+fn cred_base_form(k: &str) -> &str {
+    let no_digits = k.trim_end_matches(|c: char| c.is_ascii_digit());
+    let base = if no_digits.len() < k.len() && !no_digits.is_empty() {
+        no_digits
+    } else {
+        k
+    };
+    if base.ends_with('s') && !base.ends_with("ss") && base.len() > 1 {
+        &base[..base.len() - 1]
+    } else {
+        base
+    }
+}
+
+fn cred_folded(k: &str) -> bool {
+    fn core(k: &str) -> bool {
+        CRED_NEEDLES.iter().any(|needle| {
+            k == *needle
+                // Glued compound ending in a long needle
+                // (userpassword, authtoken, mycookie); short
+                // pin/pass only by exact segment so
+                // hairpin/compass stand.
+                || (needle.len() >= 5 && k.len() > needle.len() && k.ends_with(needle))
+                // Glued needle plus material suffix
+                // (sessionid, tokenhash, cookievalue,
+                // keystore); a topic/ordinary suffix stands
+                // (sessioncount, secretary, tokenizer,
+                // keyboard, passage, author).
+                || k.strip_prefix(needle)
+                    .is_some_and(|rest| {
+                        CRED_MATERIAL.contains(&rest) || CRED_NEEDLES.contains(&rest)
+                    })
+        })
+            // Short compound endings with no common benign
+            // bearer: userpwd, myotp, oauth, usermfa.
+            || ["pwd", "otp", "auth", "mfa", "2fa"]
+                .iter()
+                .any(|ending| k.len() > ending.len() && k.ends_with(ending))
+            // Compound key/code/phrase endings over a stem
+            // judge as one class (sshkey, masterkey,
+            // verificationcode, seedphrase); ordinary
+            // bearers stand (monkey, hockey, barcode,
+            // zipcode, catchphrase).
+            || k.strip_suffix("key").is_some_and(|stem| {
+                stem.len() >= 2
+                    && !matches!(stem, "mon" | "hoc" | "don" | "tur" | "whis" | "turn" | "low")
+            })
+            || k.strip_suffix("code").is_some_and(|stem| {
+                stem.len() >= 3
+                    && !matches!(
+                        stem,
+                        "bar" | "zip" | "post" | "area" | "country" | "source" | "dress"
+                            | "html" | "uni" | "morse"
+                    )
+            })
+            || k.strip_suffix("phrase")
+                .is_some_and(|stem| stem.len() >= 3 && !matches!(stem, "catch" | "para"))
+    }
+    core(k) || {
+        let base = cred_base_form(k);
+        base != k && core(base)
+    }
+}
+
+/// Judgement forms of one segment: the folded spelling and
+/// its leet spelling (p@ssw0rd, s3cret, t0ken, c00kie, p1n,
+/// k3y, 4uth, b4sic), so either may judge as the stem.
+fn cred_segment_forms(segment: &str) -> Vec<String> {
+    let folded = fold_token(segment, 48).unwrap_or_default();
+    let leet: String = segment
+        .chars()
+        .filter_map(|c| match c {
+            '0' => Some('o'),
+            '1' | '!' => Some('i'),
+            '3' => Some('e'),
+            '4' | '@' => Some('a'),
+            '5' | '$' => Some('s'),
+            '7' => Some('t'),
+            _ => fold_char(c),
+        })
+        .take(49)
+        .collect();
+    if leet == folded {
+        vec![folded]
+    } else {
+        vec![folded, leet]
+    }
+}
+
+fn cred_segment_is_key(segment: &str) -> bool {
+    cred_segment_forms(segment)
+        .iter()
+        .any(|form| cred_folded(form))
+}
+
+fn cred_segment_is_weak(segment: &str) -> bool {
+    cred_segment_forms(segment)
+        .iter()
+        .any(|form| CRED_WEAK.contains(&form.as_str()) || CRED_WEAK.contains(&cred_base_form(form)))
+}
+
+/// Segment identity: split on non-alphanumerics and camel
+/// humps; any exact segment, or the joined segments, may be
+/// the needle (api_key, apiKey, pass-word). In a
+/// multi-segment label a weak segment judges only as the
+/// last segment or before a material segment
+/// (cookie-value, session-id, not cookie-banner,
+/// session-timeout, pass-through); a strong segment judges
+/// unless a topic segment follows (password-hash, not
+/// password-policy). A single ordinary segment that merely
+/// starts with a stem is benign.
+fn credential_key(token: &str) -> bool {
+    let mut segments: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut prev_lower = false;
+    for c in token.chars() {
+        if c.is_alphanumeric() || matches!(c, '@' | '$' | '!') {
+            if c.is_uppercase() && prev_lower && !cur.is_empty() {
+                segments.push(std::mem::take(&mut cur));
+            }
+            prev_lower = c.is_lowercase() || c.is_ascii_digit();
+            cur.push(c);
+        } else if is_invisible_char(c) || c.is_control() {
+            // Padding inside a marker drops; it neither splits
+            // the segment nor shields it.
+            continue;
+        } else {
+            if !cur.is_empty() {
+                segments.push(std::mem::take(&mut cur));
+            }
+            prev_lower = false;
+        }
+    }
+    if !cur.is_empty() {
+        segments.push(cur);
+    }
+    if segments.is_empty() {
+        return false;
+    }
+    let joined: String = segments
+        .iter()
+        .flat_map(|seg| cred_segment_forms(seg).into_iter().next())
+        .collect();
+    let joined_leet: String = segments
+        .iter()
+        .map(|seg| {
+            let forms = cred_segment_forms(seg);
+            forms.last().cloned().unwrap_or_default()
+        })
+        .collect();
+    if cred_folded(&joined) || cred_folded(&joined_leet) {
+        // A joined form that is only a weak stem plus a topic
+        // segment (sessiontimeout) already failed cred_folded
+        // above; a true joined needle judges.
+        if segments.len() <= 1 {
+            return true;
+        }
+        let last = &segments[segments.len() - 1];
+        let last_folded = fold_token(last, 48).unwrap_or_default();
+        if !CRED_TOPIC.contains(&last_folded.as_str()) {
+            return true;
+        }
+    }
+    if segments.len() <= 1 {
+        return cred_segment_is_key(&segments[0]);
+    }
+    segments.iter().enumerate().any(|(i, seg)| {
+        if !cred_segment_is_key(seg) {
+            return false;
+        }
+        match segments.get(i + 1) {
+            None => true,
+            Some(next) => {
+                let next_folded = fold_token(next, 48).unwrap_or_default();
+                if CRED_TOPIC.contains(&next_folded.as_str()) {
+                    false
+                } else if cred_segment_is_weak(seg) {
+                    CRED_MATERIAL.contains(&next_folded.as_str()) || cred_segment_is_key(next)
+                } else {
+                    true
+                }
+            }
+        }
+    })
+}
+
+fn cred_marker(token: &str) -> bool {
+    cred_segment_forms(token)
+        .iter()
+        .any(|form| matches!(form.as_str(), "bearer" | "basic"))
+}
+
+/// Decode percent/entity/backslash joiners and fullwidth
+/// separators before credential judgement, bounded: at most
+/// three passes over already-bounded text, each pass no
+/// longer than its input, so encoded and double-encoded
+/// shapes (password%3Dhunter2, pass%77ord, password&#61;x)
+/// judge like their literal twins and floods stay linear.
+fn decode_encoded_joiners(text: &str) -> String {
+    fn printable(code: u32) -> Option<char> {
+        char::from_u32(code).filter(|c| matches!(c, ' '..='~' | '\t'))
+    }
+    fn hex_val(bytes: &[u8]) -> Option<u32> {
+        let mut value: u32 = 0;
+        for b in bytes {
+            value = value * 16 + char::from(*b).to_digit(16)?;
+        }
+        Some(value)
+    }
+    fn pass(text: &str) -> (String, bool) {
+        let bytes = text.as_bytes();
+        let mut out = String::with_capacity(text.len());
+        let mut changed = false;
+        let mut i = 0;
+        while i < bytes.len() {
+            let rest = &text[i..];
+            let c = rest.chars().next().unwrap_or('\0');
+            // Fullwidth compatibility separators fold to
+            // their ASCII twins before judgement.
+            let folded_sep = match c {
+                '\u{ff1d}' => Some('='),
+                '\u{ff1a}' => Some(':'),
+                '\u{ff0b}' => Some('+'),
+                '\u{ff0c}' => Some(','),
+                '\u{ff1b}' => Some(';'),
+                '\u{ff08}' => Some('('),
+                '\u{ff09}' => Some(')'),
+                '\u{ff3b}' => Some('['),
+                '\u{ff3d}' => Some(']'),
+                '\u{ff5b}' => Some('{'),
+                '\u{ff5d}' => Some('}'),
+                '\u{ff0d}' => Some('-'),
+                '\u{ff3f}' => Some('_'),
+                '\u{ff0e}' => Some('.'),
+                '\u{ff05}' => Some('%'),
+                '\u{ff06}' => Some('&'),
+                '\u{3000}' => Some(' '),
+                _ => None,
+            };
+            if let Some(folded) = folded_sep {
+                out.push(folded);
+                i += c.len_utf8();
+                changed = true;
+                continue;
+            }
+            if rest.starts_with('%') && i + 3 <= bytes.len() {
+                if let Some(decoded) = hex_val(&bytes[i + 1..i + 3]).and_then(printable) {
+                    out.push(decoded);
+                    i += 3;
+                    changed = true;
+                    continue;
+                }
+            }
+            if rest.starts_with("&#") {
+                let body = &rest[2..];
+                let (digits, radix) = if let Some(hex) = body.strip_prefix(['x', 'X']) {
+                    (
+                        hex.chars()
+                            .take_while(|ch| ch.is_ascii_hexdigit())
+                            .collect::<String>(),
+                        16,
+                    )
+                } else {
+                    (
+                        body.chars()
+                            .take_while(|ch| ch.is_ascii_digit())
+                            .collect::<String>(),
+                        10,
+                    )
+                };
+                if !digits.is_empty() && digits.len() <= 6 {
+                    if let Some(decoded) =
+                        u32::from_str_radix(&digits, radix).ok().and_then(printable)
+                    {
+                        let mut consumed = 2 + digits.len() + usize::from(radix == 16);
+                        if rest[consumed..].starts_with(';') {
+                            consumed += 1;
+                        }
+                        out.push(decoded);
+                        i += consumed;
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+            if rest.starts_with('&') {
+                let name: String = rest[1..]
+                    .chars()
+                    .take_while(|ch| ch.is_ascii_alphabetic())
+                    .collect();
+                let named = match name.to_ascii_lowercase().as_str() {
+                    "equals" => Some('='),
+                    "colon" => Some(':'),
+                    "tab" | "nbsp" | "newline" => Some(' '),
+                    "sol" => Some('/'),
+                    "commat" => Some('@'),
+                    "semi" => Some(';'),
+                    "comma" => Some(','),
+                    "hyphen" | "dash" => Some('-'),
+                    "lowbar" => Some('_'),
+                    "period" => Some('.'),
+                    "plus" => Some('+'),
+                    "percnt" => Some('%'),
+                    "amp" => Some('&'),
+                    "num" => Some('#'),
+                    _ => None,
+                };
+                if let Some(decoded) = named {
+                    if rest[1 + name.len()..].starts_with(';') {
+                        out.push(decoded);
+                        i += 1 + name.len() + 1;
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+            if rest.starts_with("\\u") || rest.starts_with("\\x") {
+                let width = if rest.starts_with("\\u") { 4 } else { 2 };
+                if i + 2 + width <= bytes.len() {
+                    if let Some(decoded) = hex_val(&bytes[i + 2..i + 2 + width]).and_then(printable)
+                    {
+                        out.push(decoded);
+                        i += 2 + width;
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+            out.push(c);
+            i += c.len_utf8();
+        }
+        (out, changed)
+    }
+    let mut current = text.to_string();
+    for _ in 0..3 {
+        let (next, changed) = pass(&current);
+        current = next;
+        if !changed {
+            break;
+        }
+    }
+    current
+}
+
+/// Redact credential material in an echo: credential-key
+/// assignments (glued, spaced, split across words, or
+/// whitespace-joined), bearer/basic marker values, and URL
+/// userinfo. Judged on bounded, sanitized, joiner-decoded
+/// text. An assignment value runs to a real delimiter or
+/// the next assignment field, whatever its word shapes, so
+/// a multi-word passphrase cannot leak its tail; the plain
+/// tail after an assignment is eaten whole, pinned as the
+/// accepted fail-closed boundary. Boolean/policy values
+/// (require-password true) and topic prose stay exact.
+fn redact_credentials(text: &str) -> String {
+    let text = decode_encoded_joiners(text);
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let byte_at = |i: usize| chars.get(i).map(|(b, _)| *b).unwrap_or(text.len());
+    let slice = |a: usize, b: usize| &text[byte_at(a)..byte_at(b)];
+    // A word: alphanumerics (invisible padding inside drops
+    // for judgement, stays in the copied marker) with
+    // internal - _ . @ $ ! between alphanumerics.
+    let word_end = |start: usize| -> usize {
+        let mut j = start;
+        while j < chars.len() {
+            let c = chars[j].1;
+            if c.is_alphanumeric() || is_invisible_char(c) {
+                j += 1;
+            } else if matches!(c, '-' | '_' | '.' | '@' | '$' | '!')
+                && j + 1 < chars.len()
+                && (chars[j + 1].1.is_alphanumeric() || is_invisible_char(chars[j + 1].1))
+                && j > start
+            {
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        j
+    };
+    let value_end = |start: usize| -> usize {
+        if start < chars.len() && matches!(chars[start].1, '"' | '\'') {
+            let quote = chars[start].1;
+            let mut j = start + 1;
+            let mut escaped = false;
+            while j < chars.len() {
+                let c = chars[j].1;
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == quote {
+                    return j + 1;
+                }
+                j += 1;
+            }
+            return chars.len();
+        }
+        let mut j = start;
+        while j < chars.len() {
+            let c = chars[j].1;
+            if c.is_whitespace() || matches!(c, ',' | ';' | ')' | ']' | '}' | '>') {
+                break;
+            }
+            j += 1;
+        }
+        j
+    };
+    // Passphrase extent: extend over following plain words
+    // until a delimiter, a following assignment field, a
+    // following credential key, or a marker.
+    let passphrase_end = |start: usize, first_end: usize| -> usize {
+        let _ = start;
+        let mut end = first_end;
+        loop {
+            let mut gap = end;
+            while gap < chars.len() && matches!(chars[gap].1, ' ' | '\t') {
+                gap += 1;
+            }
+            if gap == end || gap >= chars.len() {
+                return end;
+            }
+            let next_end = value_end(gap);
+            if next_end == gap {
+                return end;
+            }
+            let next_word = slice(gap, next_end);
+            let mut after = next_end;
+            while after < chars.len() && chars[after].1 == ' ' {
+                after += 1;
+            }
+            let next_is_assignment = after < chars.len() && matches!(chars[after].1, '=' | ':');
+            if next_is_assignment || cred_marker(next_word) || credential_key(next_word) {
+                return end;
+            }
+            end = next_end;
+        }
+    };
+
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        // URL userinfo: scheme://user:password@host and the
+        // scheme-relative //user:password@host shape. The
+        // whole userinfo redacts; a bare email (no scheme)
+        // and a host with no userinfo stay exact.
+        let rest = slice(i, chars.len());
+        let authority_at = if rest.starts_with("//") {
+            Some(2)
+        } else if let Some(pos) = rest.find("://") {
+            // Only when the scheme is the word at the cursor.
+            let scheme_ok = pos > 0
+                && rest[..pos]
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+            if scheme_ok {
+                Some(pos + 3)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(authority_at) = authority_at {
+            let after = &rest[authority_at..];
+            let authority_end = after
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '/' | '?' | '#' | ',' | ';' | ')' | ']' | '}')
+                })
+                .unwrap_or(after.len());
+            if let Some(at) = after[..authority_end].rfind('@') {
+                if at > 0 && after[..at].contains(':') {
+                    out.push_str(&rest[..authority_at]);
+                    out.push_str("[redacted]");
+                    // Advance past the userinfo, keep @host.
+                    let consumed = authority_at + at;
+                    i += text[byte_at(i)..byte_at(i) + consumed].chars().count();
+                    continue;
+                }
+            }
+        }
+        let c = chars[i].1;
+        if !c.is_alphanumeric() && !is_invisible_char(c) {
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut end = word_end(start);
+        if end == start {
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        let word = slice(start, end);
+        let marker = cred_marker(word);
+        let mut is_key = credential_key(word);
+        // Split-word keys: pass word, api key, private key,
+        // auth token. Join up to two following words when
+        // the joined form is a needle or a stem plus a
+        // material word; a following credential word is
+        // judged on its own, never swallowed, and a marker
+        // never joins (Basic password is marker plus value).
+        if !marker {
+            let mut joined = fold_token(word, 48).unwrap_or_default();
+            let mut cursor = end;
+            for _ in 0..2 {
+                let mut gap = cursor;
+                while gap < chars.len() && chars[gap].1 == ' ' {
+                    gap += 1;
+                }
+                if gap == cursor || gap >= chars.len() {
+                    break;
+                }
+                let next_end = word_end(gap);
+                if next_end == gap {
+                    break;
+                }
+                let next_word = slice(gap, next_end);
+                let next_folded = fold_token(next_word, 48).unwrap_or_default();
+                let candidate = format!("{joined}{next_folded}");
+                // A material word completes a split key only
+                // over a known stem fragment (api key, master
+                // key, verification code); two benign words
+                // that merely glue into a key/code ending
+                // (unknown key, banana hockey) never join.
+                let stem_fragment = matches!(
+                    joined.as_str(),
+                    "api"
+                        | "private"
+                        | "public"
+                        | "verification"
+                        | "seed"
+                        | "reset"
+                        | "backup"
+                        | "master"
+                        | "ssh"
+                        | "gpg"
+                        | "encryption"
+                        | "signing"
+                        | "recovery"
+                        | "security"
+                        | "login"
+                        | "confirmation"
+                        | "factor"
+                        | "host"
+                        | "device"
+                        | "license"
+                        | "product"
+                        | "activation"
+                        | "auth"
+                        | "access"
+                        | "secret"
+                        | "session"
+                        | "cookie"
+                );
+                let material_join = stem_fragment
+                    && CRED_MATERIAL.contains(&next_folded.as_str())
+                    && cred_folded(&candidate);
+                if (credential_key(next_word) || cred_marker(next_word)) && !material_join {
+                    break;
+                }
+                if cred_folded(&candidate)
+                    && (CRED_NEEDLES.contains(&candidate.as_str())
+                        || cred_folded(&joined)
+                        || material_join)
+                {
+                    end = next_end;
+                    is_key = true;
+                    break;
+                }
+                joined = candidate;
+                cursor = next_end;
+                if joined.len() > 32 {
+                    break;
+                }
+            }
+        }
+        if !is_key && !marker {
+            out.push_str(slice(start, end));
+            i = end;
+            continue;
+        }
+        // Separator: spaces, an assignment char, a glued
+        // malformed-escape marker (% / & in credential
+        // position fails closed), or whitespace alone.
+        let mut sep = end;
+        let mut assignment = false;
+        let mut glued_escape = false;
+        while sep < chars.len() && matches!(chars[sep].1, ' ' | '\t') {
+            sep += 1;
+        }
+        let had_space = sep > end;
+        if sep < chars.len() && matches!(chars[sep].1, '=' | ':') {
+            assignment = true;
+            sep += 1;
+            while sep < chars.len() && matches!(chars[sep].1, ' ' | '\t') {
+                sep += 1;
+            }
+        } else if sep == end && sep < chars.len() && matches!(chars[sep].1, '%' | '&' | '+') {
+            glued_escape = true;
+            sep += 1;
+        }
+        let value_at = sep;
+        if value_at >= chars.len()
+            || matches!(
+                chars[value_at].1,
+                ',' | ';' | ')' | ']' | '}' | '>' | ' ' | '\t'
+            )
+            || (!assignment && !had_space && !glued_escape)
+        {
+            out.push_str(slice(start, end));
+            i = end;
+            continue;
+        }
+        let v_end = value_end(value_at);
+        let raw_value = slice(value_at, v_end);
+        let value_word = raw_value.trim_matches(|ch| ch == '"' || ch == '\'');
+        let value_folded = fold_token(value_word, 48).unwrap_or_default();
+        // A value word glued to its own assignment is the
+        // next field's key, not this key's value
+        // (bearer token=abc judges token itself).
+        let mut after_value = v_end;
+        while after_value < chars.len() && chars[after_value].1 == ' ' {
+            after_value += 1;
+        }
+        let value_is_next_key = after_value < chars.len()
+            && matches!(chars[after_value].1, '=' | ':')
+            && (credential_key(value_word) || cred_marker(value_word));
+        // Prose guards: boolean/policy values, topic words,
+        // weak-context phrases (cookie banner shown, session
+        // timeout, pin drop), copula prose (password changed
+        // today, token is stored), and marker topic phrases
+        // (basic settings, basic credentials are stored).
+        let mut following = v_end;
+        while following < chars.len() && matches!(chars[following].1, ' ' | '\t') {
+            following += 1;
+        }
+        let following_end = if following < chars.len() {
+            word_end(following)
+        } else {
+            following
+        };
+        let following_folded = if following_end > following {
+            fold_token(slice(following, following_end), 48).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let quoted = matches!(chars[value_at].1, '"' | '\'');
+        let weak_context = is_key && end == word_end(start) && cred_segment_is_weak(word);
+        let prose = value_is_next_key
+            || raw_value.starts_with("[redacted")
+            || CRED_BOOLEAN.contains(&value_folded.as_str())
+            || (!assignment
+                && !glued_escape
+                && !quoted
+                && (CRED_TOPIC.contains(&value_folded.as_str())
+                    || (marker
+                        && matches!(
+                            value_folded.as_str(),
+                            "settings" | "credentials" | "authentication" | "auth"
+                        ))
+                    || (marker
+                        && matches!(value_folded.as_str(), "token" | "auth")
+                        && (following >= chars.len()
+                            || CRED_TOPIC.contains(&following_folded.as_str())
+                            || CRED_BOOLEAN.contains(&following_folded.as_str())))
+                    || (value_folded.ends_with("ed") && following < chars.len())
+                    || (matches!(
+                        value_folded.as_str(),
+                        "are" | "is" | "was" | "were" | "have" | "has" | "been"
+                    ) && following_folded.ends_with("ed"))
+                    || (credential_key(value_word)
+                        && matches!(
+                            following_folded.as_str(),
+                            "are" | "is" | "was" | "were" | "have" | "has" | "been"
+                        ))
+                    || (weak_context
+                        && value_word.chars().all(|ch| ch.is_alphabetic())
+                        && following < chars.len()
+                        && !CRED_MATERIAL.contains(&value_folded.as_str())
+                        && !credential_key(value_word))));
+        if prose {
+            // Copy the key (and a prose credential noun, so
+            // it is not re-judged over the copula) and move on.
+            if credential_key(value_word) && !assignment {
+                out.push_str(slice(start, v_end));
+                i = v_end;
+            } else {
+                out.push_str(slice(start, end));
+                i = end;
+            }
+            continue;
+        }
+        // Redact the value; assignment and whitespace-joined
+        // credential values may be multi-word passphrases,
+        // marker values are one word.
+        let extent = if is_key && !quoted {
+            passphrase_end(value_at, v_end)
+        } else {
+            v_end
+        };
+        out.push_str(slice(start, value_at));
+        if quoted {
+            out.push(chars[value_at].1);
+            out.push_str("[redacted]");
+            if extent > value_at + 1 && chars[extent - 1].1 == chars[value_at].1 {
+                out.push(chars[value_at].1);
+            }
+        } else {
+            out.push_str("[redacted]");
+        }
+        i = extent;
+    }
+    out
+}
+
+/// True when the bounded text carries credential material
+/// that an echo would redact. Identity fields carrying such
+/// material are refused outright, never stored and echoed.
+fn has_credential_material(text: &str) -> bool {
+    redact_credentials(text) != text
+}
+
 // ------------------------------------------------------------ errors
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum ProbeError {
     // Shared parser bounds.
     TextTooLong(usize),
     TooManyLines(usize),
-    LineTooLong { line: usize, bytes: usize },
-    ControlCharacter { line: usize },
-    MalformedLine { line: usize, reason: &'static str },
-    TooManyEntries { kind: &'static str, max: usize },
-    DuplicateEntry { kind: &'static str, key: String },
+    LineTooLong {
+        line: usize,
+        bytes: usize,
+    },
+    ControlCharacter {
+        line: usize,
+    },
+    MalformedLine {
+        line: usize,
+        reason: &'static str,
+    },
+    TooManyEntries {
+        kind: &'static str,
+        max: usize,
+    },
+    DuplicateEntry {
+        kind: &'static str,
+        key: String,
+    },
     // Remote host plan.
     PrivilegedPort(u16),
     InvalidMaxSessions(u16),
@@ -65,13 +1199,92 @@ pub enum ProbeError {
     // Phone/Modem.
     InvalidModemEntry(String),
     InvalidPhoneNumber(String),
-    ModemNotReady { state: ModemState },
+    ModemNotReady {
+        state: ModemState,
+    },
     // Speech.
     InvalidVoiceEntry(String),
     UnknownVoice(String),
     InvalidRateWpm(u16),
     InvalidPitch(u16),
     EmptyVoiceInventory,
+    // A hand-built/forged plan whose fields do not match
+    // what its constructor would have derived.
+    InvalidPlan {
+        kind: &'static str,
+        reason: &'static str,
+    },
+}
+
+impl std::fmt::Debug for ProbeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Bounded, credential-redacted even for a forged
+        // error carrying a flood or secret string.
+        match self {
+            ProbeError::DuplicateEntry { kind, key } => write!(
+                f,
+                "DuplicateEntry {{ kind: {:?}, key: {:?} }}",
+                bounded_render(kind, 128),
+                bounded_owned(key)
+            ),
+            ProbeError::InvalidModemEntry(m) => {
+                write!(f, "InvalidModemEntry({:?})", bounded_owned(m))
+            }
+            ProbeError::InvalidPhoneNumber(n) => {
+                write!(f, "InvalidPhoneNumber({:?})", bounded_owned(n))
+            }
+            ProbeError::InvalidVoiceEntry(m) => {
+                write!(f, "InvalidVoiceEntry({:?})", bounded_owned(m))
+            }
+            ProbeError::UnknownVoice(n) => {
+                write!(f, "UnknownVoice({:?})", bounded_owned(n))
+            }
+            ProbeError::MalformedLine { line, reason } => write!(
+                f,
+                "MalformedLine {{ line: {line}, reason: {:?} }}",
+                bounded_render(reason, 128)
+            ),
+            ProbeError::TooManyEntries { kind, max } => write!(
+                f,
+                "TooManyEntries {{ kind: {:?}, max: {max} }}",
+                bounded_render(kind, 128)
+            ),
+            other => write!(f, "{}", other.bounded_label()),
+        }
+    }
+}
+
+impl ProbeError {
+    /// Fixed-shape label for the payload-free variants.
+    fn bounded_label(&self) -> String {
+        match self {
+            ProbeError::TextTooLong(n) => format!("TextTooLong({n})"),
+            ProbeError::TooManyLines(n) => format!("TooManyLines({n})"),
+            ProbeError::LineTooLong { line, bytes } => {
+                format!("LineTooLong {{ line: {line}, bytes: {bytes} }}")
+            }
+            ProbeError::ControlCharacter { line } => {
+                format!("ControlCharacter {{ line: {line} }}")
+            }
+            ProbeError::PrivilegedPort(p) => format!("PrivilegedPort({p})"),
+            ProbeError::InvalidMaxSessions(n) => format!("InvalidMaxSessions({n})"),
+            ProbeError::PasswordOnlyBeyondLan => "PasswordOnlyBeyondLan".into(),
+            ProbeError::ModemNotReady { state } => {
+                format!("ModemNotReady {{ state: {state:?} }}")
+            }
+            ProbeError::InvalidRateWpm(r) => format!("InvalidRateWpm({r})"),
+            ProbeError::InvalidPitch(p) => format!("InvalidPitch({p})"),
+            ProbeError::EmptyVoiceInventory => "EmptyVoiceInventory".into(),
+            ProbeError::InvalidPlan { kind, reason } => format!(
+                "InvalidPlan {{ kind: {:?}, reason: {:?} }}",
+                bounded_render(kind, 128),
+                bounded_render(reason, 128)
+            ),
+            // String-carrying variants are rendered by the
+            // Debug/Display arms above, never here.
+            _ => "ProbeError".into(),
+        }
+    }
 }
 
 impl std::fmt::Display for ProbeError {
@@ -91,13 +1304,18 @@ impl std::fmt::Display for ProbeError {
                 write!(f, "probe line {line} contains a control character")
             }
             ProbeError::MalformedLine { line, reason } => {
-                write!(f, "malformed probe line {line}: {reason}")
+                write!(f, "malformed probe line {line}: {}", bounded_render(reason, 128))
             }
             ProbeError::TooManyEntries { kind, max } => {
-                write!(f, "at most {max} {kind} entries are accepted")
+                write!(f, "at most {max} {} entries are accepted", bounded_render(kind, 128))
             }
             ProbeError::DuplicateEntry { kind, key } => {
-                write!(f, "duplicate {kind} entry: {key}")
+                write!(
+                    f,
+                    "duplicate {} entry: {}",
+                    bounded_render(kind, 128),
+                    bounded_owned(key)
+                )
             }
             ProbeError::PrivilegedPort(p) => write!(
                 f,
@@ -111,16 +1329,26 @@ impl std::fmt::Display for ProbeError {
                 f,
                 "password-only authentication is refused when the host is reachable beyond the LAN"
             ),
-            ProbeError::InvalidModemEntry(m) => write!(f, "invalid modem entry: {m}"),
-            ProbeError::InvalidPhoneNumber(n) => write!(f, "invalid phone number: {n:?}"),
+            ProbeError::InvalidModemEntry(m) => {
+                write!(f, "invalid modem entry: {}", bounded_owned(m))
+            }
+            ProbeError::InvalidPhoneNumber(n) => {
+                write!(f, "invalid phone number: {}", bounded_owned(n))
+            }
             ProbeError::ModemNotReady { state } => write!(
                 f,
                 "modem state {} cannot dial; registered or connected is required",
                 state.slug()
             ),
-            ProbeError::InvalidVoiceEntry(m) => write!(f, "invalid voice entry: {m}"),
+            ProbeError::InvalidVoiceEntry(m) => {
+                write!(f, "invalid voice entry: {}", bounded_owned(m))
+            }
             ProbeError::UnknownVoice(n) => {
-                write!(f, "selected voice is not in the inventory: {n}")
+                write!(
+                    f,
+                    "selected voice is not in the inventory: {}",
+                    bounded_owned(n)
+                )
             }
             ProbeError::InvalidRateWpm(r) => write!(
                 f,
@@ -133,6 +1361,12 @@ impl std::fmt::Display for ProbeError {
             ProbeError::EmptyVoiceInventory => {
                 write!(f, "speech calibration needs a non-empty voice inventory")
             }
+            ProbeError::InvalidPlan { kind, reason } => write!(
+                f,
+                "invalid {} plan: {}",
+                bounded_render(kind, 128),
+                bounded_render(reason, 128)
+            ),
         }
     }
 }
@@ -142,7 +1376,13 @@ impl std::error::Error for ProbeError {}
 /// `\n` and `\r\n` line endings and tab separators are
 /// accepted; every other control character (including a lone
 /// `\r`) is refused, as are oversize text, too many lines,
-/// and overlong lines. Line numbers in errors are 1-based.
+/// and overlong lines. Length is judged before any scan, the
+/// line collection is capped at the bound plus one, and the
+/// whole scan is linear in the capped text. Line numbers in
+/// errors are 1-based. Invisible characters are not refused
+/// here only because field/key judgement refuses them where
+/// they would matter; a comment line carrying them is still
+/// just a comment, never content.
 fn bounded_lines(text: &str) -> Result<Vec<&str>, ProbeError> {
     if text.len() > MAX_PROBE_TEXT_BYTES {
         return Err(ProbeError::TextTooLong(text.len()));
@@ -158,10 +1398,19 @@ fn bounded_lines(text: &str) -> Result<Vec<&str>, ProbeError> {
             _ => {}
         }
     }
-    let lines: Vec<&str> = text.lines().collect();
-    if lines.len() > MAX_PROBE_LINES {
-        return Err(ProbeError::TooManyLines(lines.len()));
+    // `lines()` count: a trailing newline ends the last line
+    // rather than starting a new one.
+    let line_count = if text.is_empty() {
+        0
+    } else if text.ends_with('\n') {
+        line_no - 1
+    } else {
+        line_no
+    };
+    if line_count > MAX_PROBE_LINES {
+        return Err(ProbeError::TooManyLines(line_count));
     }
+    let lines: Vec<&str> = text.lines().take(MAX_PROBE_LINES).collect();
     for (i, line) in lines.iter().enumerate() {
         if line.len() > MAX_PROBE_LINE_BYTES {
             return Err(ProbeError::LineTooLong {
@@ -173,29 +1422,25 @@ fn bounded_lines(text: &str) -> Result<Vec<&str>, ProbeError> {
     Ok(lines)
 }
 
-/// A display field (manufacturer, model, voice name): non-empty,
-/// capped, no control characters, no leading/trailing space,
-/// and no invisible format characters (bidi overrides/isolates,
-/// directional marks, zero-width characters, BOM) that could
-/// spoof how the field renders. Callers trim before checking;
-/// interior spaces are fine.
+/// A display/identity field (manufacturer, model, voice
+/// name): length judged before scanning, non-empty, capped,
+/// no leading/trailing or doubled space, at least one
+/// visible alphanumeric, no control/invisible/unicode-space
+/// material, and no credential-shaped material. Refused
+/// whole, never sanitized into a different identity.
+/// Callers ASCII-trim before checking; interior single
+/// spaces are fine and benign twins (Keyboard, Author,
+/// Tokenizer, Secretary, Session Timeout, Cookie Banner)
+/// stand exact.
 fn valid_field(s: &str, max_len: usize) -> bool {
     !s.is_empty()
         && s.len() <= max_len
         && !s.starts_with(' ')
         && !s.ends_with(' ')
-        && s.chars().all(|c| {
-            !c.is_control()
-                && !matches!(
-                    c,
-                    '\u{061c}'
-                        | '\u{200b}'..='\u{200f}'
-                        | '\u{202a}'..='\u{202e}'
-                        | '\u{2060}'
-                        | '\u{2066}'..='\u{2069}'
-                        | '\u{feff}'
-                )
-        })
+        && !s.contains("  ")
+        && !has_forbidden_text_char(s)
+        && has_visible_alphanumeric(s)
+        && !has_credential_material(s)
 }
 
 // ------------------------------------------------------------ remote host plan
@@ -243,6 +1488,12 @@ impl RemoteAuth {
         }
     }
     pub fn from_slug(s: &str) -> Option<RemoteAuth> {
+        // Exact spelling only: a folded, confusable, or
+        // invisible-padded slug is refused, never matched.
+        // Length judged before any comparison scan.
+        if s.len() > 32 {
+            return None;
+        }
         match s {
             "password" => Some(RemoteAuth::Password),
             "key-only" => Some(RemoteAuth::KeyOnly),
@@ -364,13 +1615,40 @@ impl RemoteHostConfig {
 /// A validated remote-host plan: the configuration plus the
 /// warnings it carries. Planning only — constructing one
 /// opens no socket and starts no service.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RemoteHostPlan {
     pub config: RemoteHostConfig,
     pub warnings: Vec<RemoteHostWarning>,
 }
 
+impl std::fmt::Debug for RemoteHostPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "RemoteHostPlan {{ config: {:?}, warnings: {} }}",
+            self.config,
+            bounded_debug_list(&self.warnings, |w| format!("{w:?}"))
+        )
+    }
+}
+
 impl RemoteHostPlan {
+    /// Re-validate a possibly forged plan: the configuration
+    /// must validate and the warnings must be exactly the
+    /// ones validation derives. The warnings vec is judged
+    /// by length before it is scanned, so a forged flood
+    /// never claims all-ok over budget.
+    pub fn validate(&self) -> Result<(), ProbeError> {
+        let expected = self.config.validate()?;
+        if self.warnings.len() > expected.len() || self.warnings != expected {
+            return Err(ProbeError::InvalidPlan {
+                kind: "remote host",
+                reason: "warnings do not match its configuration",
+            });
+        }
+        Ok(())
+    }
+
     pub fn from_config(config: RemoteHostConfig) -> Result<RemoteHostPlan, ProbeError> {
         let warnings = config.validate()?;
         Ok(RemoteHostPlan { config, warnings })
@@ -528,10 +1806,25 @@ impl SessionRefusal {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum SessionDecision {
     Accept { peer_class: PeerClass },
     Refuse { reasons: Vec<SessionRefusal> },
+}
+
+impl std::fmt::Debug for SessionDecision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SessionDecision::Accept { peer_class } => {
+                write!(f, "Accept {{ peer_class: {peer_class:?} }}")
+            }
+            SessionDecision::Refuse { reasons } => write!(
+                f,
+                "Refuse {{ reasons: {} }}",
+                bounded_debug_list(reasons, |r| format!("{r:?}"))
+            ),
+        }
+    }
 }
 
 impl SessionDecision {
@@ -551,7 +1844,9 @@ impl SessionDecision {
 pub fn classify_peer(peer_ip: &str) -> Result<PeerClass, SessionRefusal> {
     if peer_ip.is_empty()
         || peer_ip.len() > MAX_PEER_ADDRESS_LEN
-        || peer_ip.chars().any(|c| c.is_control() || c.is_whitespace())
+        || peer_ip
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || is_invisible_char(c))
     {
         return Err(SessionRefusal::MalformedPeerAddress);
     }
@@ -683,6 +1978,12 @@ impl ModemState {
         }
     }
     pub fn from_slug(s: &str) -> Option<ModemState> {
+        // Exact spelling only, length judged first: folded,
+        // confusable, or invisible-padded slugs never match
+        // a dial-ready state.
+        if s.len() > 32 {
+            return None;
+        }
         match s {
             "unknown" => Some(ModemState::Unknown),
             "initializing" => Some(ModemState::Initializing),
@@ -710,7 +2011,7 @@ impl ModemState {
 /// One modem as reported in fixture text. The parser is the
 /// intended source; hand-built entries are re-validated by
 /// [`plan_dial`] before use.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ModemEntry {
     pub index: u32,
     /// D-Bus object path, always `MODEM_PATH_PREFIX` + index.
@@ -720,7 +2021,25 @@ pub struct ModemEntry {
     pub state: ModemState,
 }
 
+impl std::fmt::Debug for ModemEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "ModemEntry {{ index: {}, path: {:?}, manufacturer: {:?}, model: {:?}, state: {:?} }}",
+            self.index,
+            bounded_owned(&self.path),
+            bounded_owned(&self.manufacturer),
+            bounded_owned(&self.model),
+            self.state
+        )
+    }
+}
+
 impl ModemEntry {
+    /// Re-validate a possibly hand-built entry. Every field
+    /// is judged by length before scanning, and error echoes
+    /// are bounded/redacted, so a forged flood or credential
+    /// string is neither cloned nor leaked.
     pub fn validate(&self) -> Result<(), ProbeError> {
         if self.index > MAX_MODEM_INDEX {
             return Err(ProbeError::InvalidModemEntry(format!(
@@ -728,24 +2047,27 @@ impl ModemEntry {
                 self.index
             )));
         }
-        if self.path != format!("{MODEM_PATH_PREFIX}{}", self.index) {
+        if self.path.len() > MODEM_PATH_PREFIX.len() + 5
+            || self.path != format!("{MODEM_PATH_PREFIX}{}", self.index)
+        {
             return Err(ProbeError::InvalidModemEntry(format!(
-                "path {:?} does not match index {}",
-                self.path, self.index
+                "path {} does not match index {}",
+                bounded_echo(&self.path),
+                self.index
             )));
         }
         if !valid_field(&self.manufacturer, MAX_MODEM_FIELD_LEN)
             || self.manufacturer.contains(['[', ']'])
         {
             return Err(ProbeError::InvalidModemEntry(format!(
-                "bad manufacturer {:?}",
-                self.manufacturer
+                "bad manufacturer {}",
+                bounded_echo(&self.manufacturer)
             )));
         }
         if !valid_field(&self.model, MAX_MODEM_FIELD_LEN) {
             return Err(ProbeError::InvalidModemEntry(format!(
-                "bad model {:?}",
-                self.model
+                "bad model {}",
+                bounded_echo(&self.model)
             )));
         }
         Ok(())
@@ -796,10 +2118,16 @@ impl ModemEntry {
 /// an incomplete block is an error.
 ///
 /// Blank lines and `#` comment lines are ignored everywhere.
-/// Anything else — unknown keys, duplicate indexes, bad
-/// states, paths outside [`MODEM_PATH_PREFIX`], oversize or
-/// control-character input — is an error naming the line.
-/// At most [`MAX_MODEM_ENTRIES`] modems are accepted.
+/// Padding is ASCII space/tab only. Anything else — unknown
+/// or folded keys (case/separator/fullwidth/confusable/
+/// invisible respellings of `state` never grant a state),
+/// duplicate keys or indexes in either order, wrong-typed
+/// or bad states, paths outside [`MODEM_PATH_PREFIX`],
+/// credential-shaped or invisible field material, oversize
+/// or control-character input — is an error naming the line
+/// and tombstones the whole parse: no partial inventory is
+/// ever returned. At most [`MAX_MODEM_ENTRIES`] modems are
+/// accepted.
 pub fn parse_modem_inventory(text: &str) -> Result<Vec<ModemEntry>, ProbeError> {
     let lines = bounded_lines(text)?;
     let mut entries: Vec<ModemEntry> = Vec::new();
@@ -818,7 +2146,7 @@ pub fn parse_modem_inventory(text: &str) -> Result<Vec<ModemEntry>, ProbeError> 
 
     for (i, raw) in lines.iter().enumerate() {
         let line_no = i + 1;
-        let line = raw.trim();
+        let line = trim_ascii_ws(raw);
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -861,7 +2189,7 @@ pub fn parse_modem_inventory(text: &str) -> Result<Vec<ModemEntry>, ProbeError> 
                 reason: "expected key=value inside modem block",
             })?;
             match &mut block {
-                Some(open) => open.set(key.trim(), value.trim(), line_no)?,
+                Some(open) => open.set(trim_ascii_ws(key), trim_ascii_ws(value), line_no)?,
                 None => {
                     return Err(ProbeError::MalformedLine {
                         line: line_no,
@@ -882,16 +2210,17 @@ pub fn parse_modem_inventory(text: &str) -> Result<Vec<ModemEntry>, ProbeError> 
 
 fn push_modem(entries: &mut Vec<ModemEntry>, entry: ModemEntry) -> Result<(), ProbeError> {
     entry.validate()?;
-    if entries.iter().any(|e| e.index == entry.index) {
-        return Err(ProbeError::DuplicateEntry {
-            kind: "modem",
-            key: entry.path.clone(),
-        });
-    }
+    // Cap judged before the duplicate scan.
     if entries.len() >= MAX_MODEM_ENTRIES {
         return Err(ProbeError::TooManyEntries {
             kind: "modem",
             max: MAX_MODEM_ENTRIES,
+        });
+    }
+    if entries.iter().any(|e| e.index == entry.index) {
+        return Err(ProbeError::DuplicateEntry {
+            kind: "modem",
+            key: bounded_owned(&entry.path),
         });
     }
     entries.push(entry);
@@ -911,6 +2240,27 @@ fn parse_modem_index(s: &str) -> Option<u32> {
     s.parse::<u32>().ok().filter(|n| *n <= MAX_MODEM_INDEX)
 }
 
+/// True when a token folds to a `state=...` assignment
+/// under case/separator/fullwidth/circled/confusable/
+/// accented/invisible respelling. Judgement only: the exact
+/// trailing token is handled by the caller, every folded
+/// twin is refused.
+fn folded_state_token(token: &str) -> bool {
+    // Split on the first assignment-shaped separator,
+    // ASCII or fullwidth; the key side must fold to `state`.
+    let mut split_at = None;
+    for (i, c) in token.char_indices() {
+        if matches!(c, '=' | ':' | '\u{ff1d}' | '\u{ff1a}') {
+            split_at = Some(i);
+            break;
+        }
+    }
+    match split_at {
+        Some(at) => fold_token(&token[..at], 16).as_deref() == Some("state"),
+        None => false,
+    }
+}
+
 fn parse_modem_list_line(line: &str, line_no: usize) -> Result<ModemEntry, ProbeError> {
     let malformed = |reason: &'static str| ProbeError::MalformedLine {
         line: line_no,
@@ -925,34 +2275,45 @@ fn parse_modem_list_line(line: &str, line_no: usize) -> Result<ModemEntry, Probe
     };
     let index =
         parse_modem_index(index_text).ok_or_else(|| malformed("bad modem index in path"))?;
-    let after_index = after_index.trim_start();
+    let after_index = after_index.trim_start_matches(|c| c == ' ' || c == '\t');
     let bracketed = after_index
         .strip_prefix('[')
         .ok_or_else(|| malformed("expected [<manufacturer>] after modem path"))?;
     let (manufacturer, after_manufacturer) = bracketed
         .split_once(']')
         .ok_or_else(|| malformed("unterminated [<manufacturer>]"))?;
-    let mut model = after_manufacturer.trim();
+    let mut model = trim_ascii_ws(after_manufacturer);
     if model.is_empty() || model.starts_with("state=") {
         return Err(malformed("missing modem model"));
     }
     // Optional trailing ` state=<slug>` token (documented
     // ambiguity: a model ending that way reads as a state).
+    // A folded respelling of that token (State=, state with
+    // a fullwidth equals, confusable/invisible letters) is
+    // malformed, never a granted state and never silently
+    // absorbed into the model; the same judgement applies
+    // to a state-shaped token anywhere in the model.
     let mut state = ModemState::Unknown;
     if let Some((head, tail)) = model.rsplit_once(' ') {
         if let Some(slug) = tail.strip_prefix("state=") {
             state =
                 ModemState::from_slug(slug).ok_or_else(|| malformed("unknown modem state slug"))?;
-            model = head.trim_end();
+            model = head.trim_end_matches(|c| c == ' ' || c == '\t');
             if model.is_empty() {
                 return Err(malformed("missing modem model"));
             }
         }
     }
+    if model
+        .split(|c| c == ' ' || c == '\t')
+        .any(|token| folded_state_token(token))
+    {
+        return Err(malformed("folded state token in modem model"));
+    }
     let entry = ModemEntry {
         index,
         path: format!("{MODEM_PATH_PREFIX}{index}"),
-        manufacturer: manufacturer.trim().to_string(),
+        manufacturer: trim_ascii_ws(manufacturer).to_string(),
         model: model.to_string(),
         state,
     };
@@ -1044,7 +2405,7 @@ impl ModemBlock {
 /// A validated dial plan: which modem, and the normalized
 /// number a backend would dial. Planning only — nothing here
 /// opens the modem or places a call.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DialPlan {
     pub modem_index: u32,
     pub modem_path: String,
@@ -1052,6 +2413,52 @@ pub struct DialPlan {
     /// stripped. E.164-shaped when `+` is present.
     pub normalized_number: String,
     pub modem_state: ModemState,
+}
+
+impl std::fmt::Debug for DialPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "DialPlan {{ modem_index: {}, modem_path: {:?}, normalized_number: {:?}, modem_state: {:?} }}",
+            self.modem_index,
+            bounded_owned(&self.modem_path),
+            bounded_owned(&self.normalized_number),
+            self.modem_state
+        )
+    }
+}
+
+impl DialPlan {
+    /// Re-validate a possibly forged plan: the path must
+    /// match the index, the number must already be in
+    /// normalized form, and the state must be dial-ready.
+    /// Fields are judged by length before scanning.
+    pub fn validate(&self) -> Result<(), ProbeError> {
+        if self.modem_index > MAX_MODEM_INDEX
+            || self.modem_path.len() > MODEM_PATH_PREFIX.len() + 5
+            || self.modem_path != format!("{MODEM_PATH_PREFIX}{}", self.modem_index)
+        {
+            return Err(ProbeError::InvalidPlan {
+                kind: "dial",
+                reason: "modem path does not match modem index",
+            });
+        }
+        if self.normalized_number.len() > MAX_PHONE_DIGITS + 1
+            || normalize_phone_number(&self.normalized_number).as_deref()
+                != Ok(self.normalized_number.as_str())
+        {
+            return Err(ProbeError::InvalidPlan {
+                kind: "dial",
+                reason: "number is not in normalized form",
+            });
+        }
+        if !self.modem_state.can_dial() {
+            return Err(ProbeError::ModemNotReady {
+                state: self.modem_state,
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Validate a phone number and a modem's readiness to dial it.
@@ -1089,7 +2496,10 @@ pub fn plan_dial(modem: &ModemEntry, number: &str) -> Result<DialPlan, ProbeErro
 }
 
 fn normalize_phone_number(number: &str) -> Result<String, ProbeError> {
-    let invalid = || ProbeError::InvalidPhoneNumber(number.to_string());
+    // Judge before clone: a flood or credential-shaped
+    // number is stored in the error only as its bounded,
+    // redacted render.
+    let invalid = || ProbeError::InvalidPhoneNumber(bounded_owned(number));
     if number.is_empty() || number.len() > MAX_PHONE_NUMBER_LEN {
         return Err(invalid());
     }
@@ -1191,31 +2601,48 @@ pub const MAX_SPEECH_PITCH: u16 = 99;
 /// (`en`, `en-US`, `pt-BR`, `es-419`); `variant` is the
 /// espeak voice variant (`f3`, `m1`, …) when the fixture
 /// named one, split out of the language or file column.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct VoiceEntry {
     pub language: String,
     pub name: String,
     pub variant: Option<String>,
 }
 
+impl std::fmt::Debug for VoiceEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "VoiceEntry {{ language: {:?}, name: {:?}, variant: {:?} }}",
+            bounded_owned(&self.language),
+            bounded_owned(&self.name),
+            self.variant.as_deref().map(bounded_owned)
+        )
+    }
+}
+
 impl VoiceEntry {
+    /// Re-validate a possibly hand-built entry: strict
+    /// language/variant shapes and the shared field
+    /// judgement for the name, length judged before
+    /// scanning and error echoes bounded/redacted.
     pub fn validate(&self) -> Result<(), ProbeError> {
         if !valid_voice_language(&self.language) {
             return Err(ProbeError::InvalidVoiceEntry(format!(
-                "bad language {:?}",
-                self.language
+                "bad language {}",
+                bounded_echo(&self.language)
             )));
         }
         if !valid_field(&self.name, MAX_VOICE_NAME_LEN) {
             return Err(ProbeError::InvalidVoiceEntry(format!(
-                "bad voice name {:?}",
-                self.name
+                "bad voice name {}",
+                bounded_echo(&self.name)
             )));
         }
         if let Some(variant) = &self.variant {
             if !valid_voice_variant(variant) {
                 return Err(ProbeError::InvalidVoiceEntry(format!(
-                    "bad voice variant {variant:?}"
+                    "bad voice variant {}",
+                    bounded_echo(variant)
                 )));
             }
         }
@@ -1223,11 +2650,28 @@ impl VoiceEntry {
     }
 
     /// Stable identifier for selection UIs:
-    /// `en-US`, or `en+f3` with a variant.
+    /// `en-US`, or `en+f3` with a variant. A forged entry
+    /// whose language/variant break their strict shapes
+    /// renders only a bounded, hashed form, never a flood
+    /// clone and never a truncated id that could collide
+    /// with a real voice.
     pub fn voice_id(&self) -> String {
-        match &self.variant {
-            Some(variant) => format!("{}+{}", self.language, variant),
-            None => self.language.clone(),
+        let variant_ok = match &self.variant {
+            Some(variant) => valid_voice_variant(variant),
+            None => true,
+        };
+        if valid_voice_language(&self.language) && variant_ok {
+            match &self.variant {
+                Some(variant) => format!("{}+{}", self.language, variant),
+                None => self.language.clone(),
+            }
+        } else {
+            match &self.variant {
+                Some(variant) => {
+                    format!("{}+{}", bounded_echo(&self.language), bounded_echo(variant))
+                }
+                None => bounded_echo(&self.language),
+            }
         }
     }
 }
@@ -1301,20 +2745,28 @@ fn valid_voice_variant(variant: &str) -> bool {
 /// name, and variant only, because that is what selection
 /// and calibration need.
 ///
-/// Blank lines and `#` comment lines are ignored. Anything
-/// else — missing columns, bad tags, duplicate voice_id
-/// (language+variant) rows, oversize or
-/// control-character input — is an error naming the line.
-/// At most [`MAX_VOICE_ENTRIES`] voices are accepted. This
-/// is a fixture format in espeak's shape, not a claim that
-/// every espeak version's output parses unchanged.
+/// Blank lines and `#` comment lines are ignored; padding
+/// and column separators are ASCII space/tab only, so
+/// unicode/invisible padding cannot shield a token. The
+/// header, when present, is exactly the documented column
+/// names. Anything else — missing columns, bad or folded
+/// tags, duplicate voice_id (language+variant) rows in
+/// either order, credential-shaped or invisible name
+/// material, malformed other-languages tokens, oversize or
+/// control-character input — is an error naming the line
+/// and tombstones the whole parse. At most
+/// [`MAX_VOICE_ENTRIES`] voices are accepted. This is a
+/// fixture format in espeak's shape, not a claim that every
+/// espeak version's output parses unchanged, and a parsed
+/// inventory is never a claim that a synthesizer or voice
+/// exists on this machine.
 pub fn parse_voice_inventory(text: &str) -> Result<Vec<VoiceEntry>, ProbeError> {
     let lines = bounded_lines(text)?;
     let mut entries: Vec<VoiceEntry> = Vec::new();
     let mut saw_header = false;
     for (i, raw) in lines.iter().enumerate() {
         let line_no = i + 1;
-        let line = raw.trim();
+        let line = trim_ascii_ws(raw);
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -1325,22 +2777,52 @@ pub fn parse_voice_inventory(text: &str) -> Result<Vec<VoiceEntry>, ProbeError> 
                     reason: "voice header must appear once, before any voice",
                 });
             }
+            // Exactly the documented columns; a header-shaped
+            // line carrying extra material is malformed, not
+            // silently skipped.
+            let columns: Vec<&str> = line
+                .split(|c| c == ' ' || c == '\t')
+                .filter(|t| !t.is_empty())
+                .collect();
+            let known = columns == ["Pty", "Language", "Age/Gender", "VoiceName", "File"]
+                || columns
+                    == [
+                        "Pty",
+                        "Language",
+                        "Age/Gender",
+                        "VoiceName",
+                        "File",
+                        "Other",
+                        "Languages",
+                    ];
+            if !known {
+                return Err(ProbeError::MalformedLine {
+                    line: line_no,
+                    reason: "voice header columns are not the documented set",
+                });
+            }
             saw_header = true;
             continue;
         }
         let entry = parse_voice_line(line, line_no)?;
-        // The voice_id is the selection identity: two rows with
-        // the same id are ambiguous even if their names differ.
-        if entries.iter().any(|e| e.voice_id() == entry.voice_id()) {
-            return Err(ProbeError::DuplicateEntry {
-                kind: "voice",
-                key: format!("{} {}", entry.voice_id(), entry.name),
-            });
-        }
+        // Cap judged before the duplicate scan.
         if entries.len() >= MAX_VOICE_ENTRIES {
             return Err(ProbeError::TooManyEntries {
                 kind: "voice",
                 max: MAX_VOICE_ENTRIES,
+            });
+        }
+        // The voice_id is the selection identity: two rows
+        // with the same language+variant are ambiguous even
+        // if their names differ. Compared by field, with no
+        // per-row id allocation.
+        if entries
+            .iter()
+            .any(|e| e.language == entry.language && e.variant == entry.variant)
+        {
+            return Err(ProbeError::DuplicateEntry {
+                kind: "voice",
+                key: bounded_owned(&format!("{} {}", entry.voice_id(), entry.name)),
             });
         }
         entries.push(entry);
@@ -1353,7 +2835,13 @@ fn parse_voice_line(line: &str, line_no: usize) -> Result<VoiceEntry, ProbeError
         line: line_no,
         reason,
     };
-    let tokens: Vec<&str> = line.split_whitespace().collect();
+    // ASCII separators only: unicode whitespace stays inside
+    // a token and fails its strict shape instead of splitting
+    // a name or shielding a column.
+    let tokens: Vec<&str> = line
+        .split(|c| c == ' ' || c == '\t')
+        .filter(|t| !t.is_empty())
+        .collect();
     // pty, language, age/gender, at least one name token, file.
     if tokens.len() < 5 {
         return Err(malformed(
@@ -1388,6 +2876,12 @@ fn parse_voice_line(line: &str, line_no: usize) -> Result<VoiceEntry, ProbeError
     if !valid_voice_file(file) {
         return Err(malformed("bad voice file column"));
     }
+    // Other-languages tokens are validated, not ignored: a
+    // trailing token that is not `(lang priority)` groups
+    // (credential-shaped material included) is malformed.
+    if !valid_other_languages(&tokens[file_at + 1..]) {
+        return Err(malformed("bad other-languages column"));
+    }
     let name = tokens[3..file_at].join(" ");
     let basename = match file.rsplit('/').next() {
         Some(base) => base,
@@ -1416,6 +2910,54 @@ fn parse_voice_line(line: &str, line_no: usize) -> Result<VoiceEntry, ProbeError
         .validate()
         .map_err(|_| malformed("voice name is empty, overlong, or invalid"))?;
     Ok(entry)
+}
+
+/// Espeak other-languages shape: one or more
+/// `(<language> <priority>)` groups, glued or spaced
+/// (`(nl 5)(de 7)`, `(nl 5) (de 7)`). Anything else,
+/// including credential-shaped tokens, is refused.
+fn valid_other_languages(tokens: &[&str]) -> bool {
+    if tokens.is_empty() {
+        return true;
+    }
+    let joined = tokens.join(" ");
+    let bytes = joined.as_bytes();
+    let mut i = 0usize;
+    let mut groups = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b' ' {
+            i += 1;
+            continue;
+        }
+        if bytes[i] != b'(' {
+            return false;
+        }
+        i += 1;
+        let lang_start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
+            i += 1;
+        }
+        if !valid_voice_language(&joined[lang_start..i]) {
+            return false;
+        }
+        if i >= bytes.len() || bytes[i] != b' ' {
+            return false;
+        }
+        i += 1;
+        let prio_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == prio_start || i - prio_start > 2 {
+            return false;
+        }
+        if i >= bytes.len() || bytes[i] != b')' {
+            return false;
+        }
+        i += 1;
+        groups += 1;
+    }
+    groups > 0
 }
 
 /// Split `en+f3` into (`en`, Some(`f3`)); no `+`, no variant.
@@ -1449,7 +2991,7 @@ fn valid_voice_file(file: &str) -> bool {
 /// One step of a calibration plan, in execution order. These
 /// are instructions for a future speech backend; building
 /// the plan speaks nothing and measures nothing.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum CalibrationStep {
     SelectVoice {
         voice: VoiceEntry,
@@ -1475,12 +3017,104 @@ pub enum CalibrationStep {
 
 /// A validated calibration plan: the selected voice, the
 /// rate/pitch to try, and the ordered steps. No audio.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SpeechCalibrationPlan {
     pub voice: VoiceEntry,
     pub rate_wpm: u16,
     pub pitch: u16,
     pub steps: Vec<CalibrationStep>,
+}
+
+impl std::fmt::Debug for CalibrationStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CalibrationStep::SelectVoice { voice } => {
+                write!(f, "SelectVoice {{ voice: {voice:?} }}")
+            }
+            CalibrationStep::SetRateWpm(rate) => write!(f, "SetRateWpm({rate})"),
+            CalibrationStep::SetPitch(pitch) => write!(f, "SetPitch({pitch})"),
+            CalibrationStep::SpeakTestPhrase {
+                phrase_language,
+                voice_language,
+                phrase,
+                is_fallback,
+            } => write!(
+                f,
+                "SpeakTestPhrase {{ phrase_language: {:?}, voice_language: {:?}, phrase: {:?}, is_fallback: {is_fallback} }}",
+                bounded_echo(phrase_language),
+                bounded_owned(voice_language),
+                bounded_owned(phrase)
+            ),
+            CalibrationStep::ConfirmIntelligibility => {
+                write!(f, "ConfirmIntelligibility")
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for SpeechCalibrationPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "SpeechCalibrationPlan {{ voice: {:?}, rate_wpm: {}, pitch: {}, steps: {} }}",
+            self.voice,
+            self.rate_wpm,
+            self.pitch,
+            bounded_debug_list(&self.steps, |step| format!("{step:?}"))
+        )
+    }
+}
+
+impl SpeechCalibrationPlan {
+    /// Re-validate a possibly forged plan: the voice must
+    /// validate, rate/pitch must be in range, and the steps
+    /// must be exactly the five [`plan_speech_calibration`]
+    /// derives, in order. The steps vec is judged by length
+    /// before it is scanned, so a forged flood never claims
+    /// all-ok over budget. A valid plan still speaks
+    /// nothing; it is instructions for a future backend.
+    pub fn validate(&self) -> Result<(), ProbeError> {
+        self.voice.validate()?;
+        if !(MIN_SPEECH_RATE_WPM..=MAX_SPEECH_RATE_WPM).contains(&self.rate_wpm) {
+            return Err(ProbeError::InvalidRateWpm(self.rate_wpm));
+        }
+        if !(MIN_SPEECH_PITCH..=MAX_SPEECH_PITCH).contains(&self.pitch) {
+            return Err(ProbeError::InvalidPitch(self.pitch));
+        }
+        let invalid_steps = || ProbeError::InvalidPlan {
+            kind: "speech calibration",
+            reason: "steps do not match the selected voice, rate, and pitch",
+        };
+        if self.steps.len() != 5 {
+            return Err(invalid_steps());
+        }
+        let base_language = match self.voice.language.split('-').next() {
+            Some(base) => base,
+            None => &self.voice.language,
+        };
+        let (phrase_language, phrase, is_fallback) = match test_phrase(base_language) {
+            Some((language, phrase)) => (language, phrase, false),
+            None => ("en", "The quick brown fox jumps over the lazy dog.", true),
+        };
+        let expected = [
+            CalibrationStep::SelectVoice {
+                voice: self.voice.clone(),
+            },
+            CalibrationStep::SetRateWpm(self.rate_wpm),
+            CalibrationStep::SetPitch(self.pitch),
+            CalibrationStep::SpeakTestPhrase {
+                phrase_language,
+                voice_language: self.voice.language.clone(),
+                phrase,
+                is_fallback,
+            },
+            CalibrationStep::ConfirmIntelligibility,
+        ];
+        if self.steps != expected {
+            return Err(invalid_steps());
+        }
+        Ok(())
+    }
 }
 
 /// Test phrases by base language. Short, neutral, and
@@ -1542,25 +3176,30 @@ pub fn plan_speech_calibration(
             max: MAX_VOICE_ENTRIES,
         });
     }
+    // Inventory length was judged above, before this scan;
+    // duplicates compare by identity field with no per-row
+    // id allocation, and the scan is bounded by the cap.
     for (i, voice) in inventory.iter().enumerate() {
         voice.validate()?;
         if inventory[..i]
             .iter()
-            .any(|v| v.voice_id() == voice.voice_id())
+            .any(|v| v.language == voice.language && v.variant == voice.variant)
         {
             return Err(ProbeError::DuplicateEntry {
                 kind: "voice",
-                key: format!("{} {}", voice.voice_id(), voice.name),
+                key: bounded_owned(&format!("{} {}", voice.voice_id(), voice.name)),
             });
         }
     }
     selected.validate()?;
+    // Exact lookup only: a confusable or invisible spelling
+    // of an inventoried voice never matches it.
     if !inventory.contains(selected) {
-        return Err(ProbeError::UnknownVoice(format!(
+        return Err(ProbeError::UnknownVoice(bounded_owned(&format!(
             "{} {}",
             selected.voice_id(),
             selected.name
-        )));
+        ))));
     }
     if !(MIN_SPEECH_RATE_WPM..=MAX_SPEECH_RATE_WPM).contains(&rate_wpm) {
         return Err(ProbeError::InvalidRateWpm(rate_wpm));
@@ -2417,5 +4056,440 @@ mod proof15_tests {
             "bidi-spoof voice name accepted: {:?}",
             parse_voice_inventory(bidi)
         );
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    const SECRET: &str = "hunter2zz";
+
+    fn modem(manufacturer: &str, model: &str) -> ModemEntry {
+        ModemEntry {
+            index: 0,
+            path: format!("{MODEM_PATH_PREFIX}0"),
+            manufacturer: manufacturer.into(),
+            model: model.into(),
+            state: ModemState::Registered,
+        }
+    }
+
+    fn voice(name: &str) -> VoiceEntry {
+        VoiceEntry {
+            language: "en".into(),
+            name: name.into(),
+            variant: None,
+        }
+    }
+
+    #[test]
+    fn invisible_class_refused_on_every_identity_surface() {
+        // Complete Cf/default-ignorable class, incl. the
+        // alphanumeric fillers, Braille blank, the whole Tags
+        // block, and Zl/Zp separators.
+        for ch in [
+            '\u{115f}',
+            '\u{1160}',
+            '\u{3164}',
+            '\u{ffa0}',
+            '\u{2800}',
+            '\u{e0000}',
+            '\u{e0041}',
+            '\u{e0fff}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{00ad}',
+            '\u{180e}',
+            '\u{fe0f}',
+            '\u{034f}',
+            '\u{061c}',
+            '\u{200b}',
+            '\u{202e}',
+            '\u{2066}',
+            '\u{feff}',
+            '\u{17b4}',
+            '\u{fff9}',
+            '\u{a0}',
+            '\u{3000}',
+        ] {
+            assert!(
+                is_invisible_char(ch) || ch.is_whitespace(),
+                "class gap {ch:?}"
+            );
+            assert!(
+                voice(&format!("Eng{ch}lish")).validate().is_err(),
+                "voice {ch:?}"
+            );
+            assert!(
+                modem(&format!("Quec{ch}tel"), "EC25").validate().is_err(),
+                "manufacturer {ch:?}"
+            );
+            assert!(
+                modem("Quectel", &format!("EC{ch}25")).validate().is_err(),
+                "model {ch:?}"
+            );
+            let text = format!("5 en --/M Eng{ch}lish gmw/en\n");
+            assert!(parse_voice_inventory(&text).is_err(), "voice parse {ch:?}");
+            let text = format!("/org/freedesktop/ModemManager1/Modem/0 [Quec{ch}tel] EC25\n");
+            assert!(parse_modem_inventory(&text).is_err(), "modem parse {ch:?}");
+            assert_eq!(
+                ModemState::from_slug(&format!("regist{ch}ered")),
+                None,
+                "slug {ch:?}"
+            );
+            assert_eq!(
+                classify_peer(&format!("192.168.1.1{ch}")),
+                Err(SessionRefusal::MalformedPeerAddress),
+                "peer {ch:?}"
+            );
+        }
+        // Punctuation-only / invisible-only identities are
+        // refused, never sanitized into a valid identity.
+        for name in ["!!!", "---", "\u{200b}\u{200b}", " "] {
+            assert!(voice(name).validate().is_err(), "{name:?}");
+            assert!(modem(name, "EC25").validate().is_err(), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn benign_twins_stand_exact() {
+        for name in [
+            "Keyboard",
+            "Author",
+            "Tokenizer",
+            "Secretary",
+            "Session Timeout",
+            "Cookie Banner",
+            "Require Password True",
+            "English (America)",
+            "Sierra Wireless",
+        ] {
+            assert!(voice(name).validate().is_ok(), "voice {name:?}");
+            assert!(modem(name, "EC25").validate().is_ok(), "modem {name:?}");
+            assert_eq!(bounded_echo(name), name);
+        }
+        for text in [
+            "author=alice",
+            "tokenizer=fast",
+            "secretary=bob",
+            "passage=west",
+            "require-password true",
+            "require-password=true",
+            "session timeout = 30",
+            "cookie banner shown",
+            "password policy updated",
+            "basic settings",
+            "basic credentials are stored",
+            "token count = 3",
+            "pin drop location",
+            "key feature list",
+            "monkey=banana",
+            "barcode=123",
+            "unknown key in modem block",
+        ] {
+            assert_eq!(bounded_echo(text), text, "benign echo {text:?}");
+        }
+        // A model literally named like a benign assignment
+        // parses exact and grants no state.
+        let entries = parse_modem_inventory(
+            "/org/freedesktop/ModemManager1/Modem/0 [Quectel] passage=west\n",
+        )
+        .unwrap();
+        assert_eq!(entries[0].model, "passage=west");
+        assert_eq!(entries[0].state, ModemState::Unknown);
+    }
+
+    #[test]
+    fn credential_material_refused_and_redacted_on_every_sink() {
+        let shapes = [
+            format!("password={SECRET}"),
+            format!("p@ssw0rd={SECRET}"),
+            format!("passw0rd={SECRET}"),
+            format!("s3cret={SECRET}"),
+            format!("t0ken={SECRET}"),
+            format!("c00kie={SECRET}"),
+            format!("session={SECRET}"),
+            format!("cookie={SECRET}"),
+            format!("api-key={SECRET}"),
+            format!("api key {SECRET}"),
+            format!("private key: {SECRET}"),
+            format!("pass word {SECRET}"),
+            format!("user_password={SECRET}"),
+            format!("passwords={SECRET}"),
+            format!("pwd2={SECRET}"),
+            format!("pin={SECRET}"),
+            format!("key={SECRET}"),
+            format!("Basic {SECRET}"),
+            format!("b4sic {SECRET}"),
+            format!("Bearer {SECRET}"),
+            format!("https://user:{SECRET}@example.com/x"),
+            format!("password%3D{SECRET}"),
+            format!("pass%77ord={SECRET}"),
+            format!("password%253D{SECRET}"),
+            format!("password&#61;{SECRET}"),
+            format!("pass\u{200b}word={SECRET}"),
+            format!("master key {SECRET}"),
+            format!("verification code {SECRET}"),
+            format!("password = {SECRET} correct horse"),
+        ];
+        for shape in &shapes {
+            // Identity fields refuse it whole.
+            assert!(voice(shape).validate().is_err(), "voice {shape:?}");
+            assert!(modem(shape, "EC25").validate().is_err(), "modem {shape:?}");
+            // Every echo sink redacts it, forged or not.
+            let echo = bounded_echo(shape);
+            assert!(!echo.contains(SECRET), "echo leak {shape:?} -> {echo:?}");
+            assert!(!echo.contains("correct horse"), "tail leak {shape:?}");
+            let forged_modem = modem(shape, "EC25");
+            assert!(
+                !format!("{forged_modem:?}").contains(SECRET),
+                "modem Debug {shape:?}"
+            );
+            let forged_voice = voice(shape);
+            assert!(
+                !format!("{forged_voice:?}").contains(SECRET),
+                "voice Debug {shape:?}"
+            );
+            let err = ProbeError::InvalidPhoneNumber(shape.clone());
+            assert!(!err.to_string().contains(SECRET), "error Display {shape:?}");
+            assert!(
+                !format!("{err:?}").contains(SECRET),
+                "error Debug {shape:?}"
+            );
+            let dial = DialPlan {
+                modem_index: 0,
+                modem_path: format!("{MODEM_PATH_PREFIX}0"),
+                normalized_number: shape.clone(),
+                modem_state: ModemState::Registered,
+            };
+            assert!(
+                !format!("{dial:?}").contains(SECRET),
+                "dial Debug {shape:?}"
+            );
+        }
+        // Parser surfaces refuse credential-shaped fields.
+        let text = format!("/org/freedesktop/ModemManager1/Modem/0 [password={SECRET}] EC25\n");
+        assert!(parse_modem_inventory(&text).is_err());
+        let text = format!("5 en --/M Bearer {SECRET} gmw/en\n");
+        assert!(parse_voice_inventory(&text).is_err());
+        let text = format!("5 en --/M English gmw/en password={SECRET}\n");
+        assert!(parse_voice_inventory(&text).is_err());
+        // A credential-shaped phone number is refused and
+        // its error echo redacts.
+        let err = plan_dial(&modem("Quectel", "EC25"), &format!("password={SECRET}")).unwrap_err();
+        assert!(!err.to_string().contains(SECRET));
+        assert!(!format!("{err:?}").contains(SECRET));
+    }
+
+    #[test]
+    fn bounded_debug_display_and_flood_errors() {
+        let flood = "x".repeat(1_000_000);
+        let forged = modem(&flood, &flood);
+        let debug = format!("{forged:?}");
+        assert!(debug.len() < 512, "modem Debug flood: {}", debug.len());
+        assert!(debug.contains("1000000 bytes"));
+        let err = forged.validate().unwrap_err();
+        assert!(err.to_string().len() < 256);
+        assert!(format!("{err:?}").len() < 256);
+        // Distinct flood tails stay distinct via the hash.
+        let a = bounded_echo(&format!("{}a", "x".repeat(10_000)));
+        let b = bounded_echo(&format!("{}b", "x".repeat(10_000)));
+        assert_ne!(a, b);
+        // Forged vecs render a bounded window plus a count.
+        let plan = RemoteHostPlan {
+            config: RemoteHostConfig::default(),
+            warnings: vec![RemoteHostWarning::PasswordOnlyAuth; 100_000],
+        };
+        let debug = format!("{plan:?}");
+        assert!(
+            debug.len() < 512 && debug.contains("100000 total"),
+            "{debug}"
+        );
+        let decision = SessionDecision::Refuse {
+            reasons: vec![SessionRefusal::HostDisabled; 100_000],
+        };
+        assert!(format!("{decision:?}").len() < 512);
+        let speech = SpeechCalibrationPlan {
+            voice: voice(&flood),
+            rate_wpm: 175,
+            pitch: 50,
+            steps: vec![CalibrationStep::ConfirmIntelligibility; 100_000],
+        };
+        assert!(format!("{speech:?}").len() < 1024);
+        // Judge before clone: a flood phone number errors
+        // bounded, and a flood inventory is capped by length
+        // before any entry scan.
+        let err = plan_dial(&modem("Quectel", "EC25"), &flood).unwrap_err();
+        assert!(err.to_string().len() < 256);
+        let inventory = vec![voice("English"); 100_000];
+        assert!(matches!(
+            plan_speech_calibration(&inventory, &voice("English"), 175, 50),
+            Err(ProbeError::TooManyEntries { .. })
+        ));
+        // Forged voice_id is bounded and hashed, never a
+        // truncated id that could collide with a real voice.
+        let forged_id = VoiceEntry {
+            language: flood.clone(),
+            name: "English".into(),
+            variant: Some(flood),
+        }
+        .voice_id();
+        assert!(forged_id.len() < 160 && forged_id.contains("bytes"));
+    }
+
+    #[test]
+    fn folded_config_keys_restrict_never_grant_both_orders() {
+        let block = |extra: &str| {
+            format!(
+                "[modem 0]\npath=/org/freedesktop/ModemManager1/Modem/0\n\
+                 manufacturer=Quectel\nmodel=EC25\n{extra}"
+            )
+        };
+        // Folded keys/values never grant a dial-ready state.
+        for extra in [
+            "State=registered\n",
+            "STATE=registered\n",
+            "st\u{200b}ate=registered\n",
+            "\u{ff53}\u{ff54}\u{ff41}\u{ff54}\u{ff45}=registered\n",
+            "st\u{0430}te=registered\n",
+            "state=Registered\n",
+            "state=regist\u{200b}ered\n",
+            "state=\u{ff52}egistered\n",
+            "\u{a0}state=registered\n",
+            "state\u{a0}=registered\n",
+            "state=\u{a0}registered\n",
+            "state=123\n",
+            "state=true\n",
+            "state=\n",
+        ] {
+            assert!(parse_modem_inventory(&block(extra)).is_err(), "{extra:?}");
+        }
+        // Duplicates are most-restrictive (whole parse
+        // refused) in both orders, exact or folded.
+        for extra in [
+            "state=registered\nstate=disabled\n",
+            "state=disabled\nstate=registered\n",
+            "state=registered\nState=disabled\n",
+            "State=disabled\nstate=registered\n",
+            "model=EC25\nmodel=EC21\n",
+        ] {
+            assert!(parse_modem_inventory(&block(extra)).is_err(), "{extra:?}");
+        }
+        // Malformed lines tombstone the whole parse in both
+        // orders: no partial inventory.
+        let good = "/org/freedesktop/ModemManager1/Modem/0 [Quectel] EC25\n";
+        assert!(parse_modem_inventory(&format!("{good}bogus\n")).is_err());
+        assert!(parse_modem_inventory(&format!("bogus\n{good}")).is_err());
+        let good_voice = "5 en --/M English gmw/en\n";
+        assert!(parse_voice_inventory(&format!("{good_voice}bogus\n")).is_err());
+        assert!(parse_voice_inventory(&format!("bogus\n{good_voice}")).is_err());
+        // Folded list-form state tokens are malformed, never
+        // a granted state absorbed into the model.
+        for line in [
+            "/org/freedesktop/ModemManager1/Modem/0 [Quectel] EC25 State=registered\n",
+            "/org/freedesktop/ModemManager1/Modem/0 [Quectel] EC25 state\u{ff1d}registered\n",
+            "/org/freedesktop/ModemManager1/Modem/0 [Quectel] EC25 st\u{0430}te=registered\n",
+            "\u{a0}/org/freedesktop/ModemManager1/Modem/0 [Quectel] EC25 state=registered\n",
+        ] {
+            assert!(parse_modem_inventory(line).is_err(), "{line:?}");
+        }
+        // Folded voice header / columns never parse as a
+        // skipped header or a voice.
+        assert!(parse_voice_inventory(
+            "pty language age/gender voicename file\n5 en --/M English gmw/en\n"
+        )
+        .is_err());
+        assert!(parse_voice_inventory(
+            "Pty Language Age/Gender VoiceName File Extra\n5 en --/M English gmw/en\n"
+        )
+        .is_err());
+        // ASCII padding remains benign and exact.
+        let entries = parse_modem_inventory(&block("  state = registered  \n")).unwrap();
+        assert_eq!(entries[0].state, ModemState::Registered);
+    }
+
+    #[test]
+    fn duplicate_identity_both_orders_and_confusable_lookup() {
+        // Duplicate modem index across forms, both orders.
+        let list = "/org/freedesktop/ModemManager1/Modem/0 [Quectel] EC25\n";
+        let block = "[modem 0]\npath=/org/freedesktop/ModemManager1/Modem/0\n\
+                     manufacturer=Quectel\nmodel=EC25\n";
+        assert!(parse_modem_inventory(&format!("{list}{block}")).is_err());
+        assert!(parse_modem_inventory(&format!("{block}{list}")).is_err());
+        // Duplicate voice_id with different names, both orders.
+        let a = "5 en --/M English gmw/en\n";
+        let b = "5 en --/M English Evil gmw/en\n";
+        assert!(parse_voice_inventory(&format!("{a}{b}")).is_err());
+        assert!(parse_voice_inventory(&format!("{b}{a}")).is_err());
+        // Lookup is exact: a confusable spelling of an
+        // inventoried voice never matches it, and folded
+        // slugs never match.
+        let inventory = parse_voice_inventory(a).unwrap();
+        let confusable = VoiceEntry {
+            language: "en".into(),
+            name: "\u{0415}nglish".into(),
+            variant: None,
+        };
+        assert!(matches!(
+            plan_speech_calibration(&inventory, &confusable, 175, 50),
+            Err(ProbeError::UnknownVoice(_))
+        ));
+        assert_eq!(RemoteAuth::from_slug("\u{ff4b}ey-only"), None);
+        assert_eq!(RemoteAuth::from_slug("KEY-ONLY"), None);
+        assert_eq!(ModemState::from_slug("REGISTERED"), None);
+    }
+
+    #[test]
+    fn forged_plans_revalidate_and_valid_plans_stand() {
+        // Remote: forged warnings mismatch, flood warnings.
+        let mut plan = RemoteHostPlan::from_config(RemoteHostConfig::default()).unwrap();
+        assert!(plan.validate().is_ok());
+        plan.warnings = vec![RemoteHostWarning::PasswordOnlyAuth; 100_000];
+        assert!(matches!(
+            plan.validate(),
+            Err(ProbeError::InvalidPlan { .. })
+        ));
+        // Dial: forged number/state/path.
+        let dial = plan_dial(&modem("Quectel", "EC25"), "+1 (415) 555-0132").unwrap();
+        assert!(dial.validate().is_ok());
+        let mut forged = dial.clone();
+        forged.normalized_number = "+1 (415) 555-0132".into();
+        assert!(forged.validate().is_err());
+        let mut forged = dial.clone();
+        forged.modem_state = ModemState::Disabled;
+        assert!(matches!(
+            forged.validate(),
+            Err(ProbeError::ModemNotReady { .. })
+        ));
+        // Speech: valid plan stands, forged steps refuse.
+        let inventory = parse_voice_inventory("5 en --/M English gmw/en\n").unwrap();
+        let speech = plan_speech_calibration(&inventory, &inventory[0], 175, 50).unwrap();
+        assert!(speech.validate().is_ok());
+        let mut forged = speech.clone();
+        forged.steps = vec![CalibrationStep::ConfirmIntelligibility; 100_000];
+        assert!(matches!(
+            forged.validate(),
+            Err(ProbeError::InvalidPlan { .. })
+        ));
+        let mut forged = speech;
+        forged.rate_wpm = 999;
+        assert!(forged.validate().is_err());
+    }
+
+    #[test]
+    fn honest_stub_backlog_named_not_claimed() {
+        assert!(TESTING_BACKLOG_OWED.contains("real-hardware applet-probes smoke"));
+        assert!(TESTING_BACKLOG_OWED.contains("Windows/macOS/Linux"));
+        assert!(TESTING_BACKLOG_OWED.contains("owner chief/hardware"));
+        assert!(TESTING_BACKLOG_OWED.contains("not claimed done"));
+        assert!(TESTING_BACKLOG_OWED.contains("full shell suite uncontended owed"));
+        // An empty inventory is empty, never invented voices;
+        // a plan decision is about the plan, and the modem
+        // list form without a state token stays unknown.
+        assert!(parse_voice_inventory("").unwrap().is_empty());
+        assert!(parse_modem_inventory("No modems were found\n")
+            .unwrap()
+            .is_empty());
     }
 }
