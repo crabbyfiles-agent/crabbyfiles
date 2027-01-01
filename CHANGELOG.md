@@ -27,6 +27,19 @@ AI-assisted. No new dependencies.
   exempting only apostrophe/quote/backslash so benign
   names stand verbatim; the 128-char cap is on the input
   and escaping expands output by a bounded constant.
+### Search/notifications: bounded hostile echoes
+
+AI-assisted. No new dependencies.
+
+- Search and notifications quote hostile strings only
+  through bounded, redacted echoes routed through the
+  shared crabby-redact judgement: control/format
+  characters stripped, credential-shaped values masked,
+  truncation marked visibly at the sink. Alphabetic
+  tails behind ordinary-separator joins judge like
+  digit-bearing ones, and a value ending in a
+  credential keyword masks whole without eating its
+  list neighbour.
 
 ### Docs: campaign-tagged README app links, pinned by the manifest checker
 

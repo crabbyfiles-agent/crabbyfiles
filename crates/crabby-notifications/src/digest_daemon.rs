@@ -362,12 +362,10 @@ pub fn acquire_digest_daemon_lock(store: &Path) -> Result<DigestDaemonLock, Stri
 /// Bounded, escaped log text: an error/path carrying
 /// newlines or megabytes must not forge or flood log lines.
 fn bounded_log_text(v: &str) -> String {
-    let capped: String = v.chars().take(256).collect();
-    if v.chars().nth(256).is_some() {
-        format!("{capped:?}...")
-    } else {
-        format!("{capped:?}")
-    }
+    // Redact before capping: an error/path carrying a
+    // credential-shaped token must not ride into the log.
+    let capped = crate::bounded::echo_bounded(v, 256);
+    format!("{capped:?}")
 }
 
 /// Distinct-error log gate: the same error (or an alternating

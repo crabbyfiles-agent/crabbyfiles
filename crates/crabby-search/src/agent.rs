@@ -1054,6 +1054,12 @@ impl AgentApi {
         // well as control/format characters: audit details
         // must not become a side channel for ids the query
         // path masked.
+        // Bound before tokenising: a hostile detail must
+        // not make the audit scrub scan megabytes, and
+        // credential-shaped tokens (`--token=...`, URLs
+        // with userinfo) are masked on top of the
+        // path/sensitive scrub below.
+        let detail = crate::bounded::redact_secret_shaped(&detail);
         let detail: String = detail
             .split_whitespace()
             .map(|token| {
@@ -2070,7 +2076,14 @@ impl AgentApi {
                                 }
                                 Ok(applied) => {
                                     execution.wired = true;
-                                    let shown = sanitize_text(&applied.name, 128, "saved search");
+                                    let shown = {
+                                        let s = crate::bounded::echo_bounded(&applied.name, 128);
+                                        if s.is_empty() {
+                                            "saved search".to_string()
+                                        } else {
+                                            s
+                                        }
+                                    };
                                     execution.message = match &applied.warning {
                                         Some(warning) => format!(
                                             "Saved search {shown:?} applied; {}.",
@@ -2281,7 +2294,14 @@ impl AgentApi {
                     true,
                     "call undo to restore",
                 );
-                let shown = sanitize_text(&entry.name, 128, "saved search");
+                let shown = {
+                    let s = crate::bounded::echo_bounded(&entry.name, 128);
+                    if s.is_empty() {
+                        "saved search".to_string()
+                    } else {
+                        s
+                    }
+                };
                 Ok(if replaced {
                     format!("Saved search {shown:?} updated ({total} total).")
                 } else {

@@ -181,9 +181,12 @@ fn env_accent(raw: Option<std::ffi::OsString>) -> Result<Option<AccentChoice>, S
             let v = v
                 .into_string()
                 .map_err(|_| "CRABBY_SEARCH_ACCENT is not valid UTF-8".to_string())?;
-            AccentChoice::from_name(&v)
-                .map(Some)
-                .ok_or_else(|| format!("unknown CRABBY_SEARCH_ACCENT {v:?} (coral|teal|navy)"))
+            AccentChoice::from_name(&v).map(Some).ok_or_else(|| {
+                format!(
+                    "unknown CRABBY_SEARCH_ACCENT {} (coral|teal|navy)",
+                    echo(&v)
+                )
+            })
         }
     }
 }
@@ -201,7 +204,8 @@ fn env_ui_state(raw: Option<std::ffi::OsString>) -> Result<Option<UiState>, Stri
                 "loading" => Ok(Some(UiState::Loading)),
                 "dialog" => Ok(Some(UiState::Dialog)),
                 _ => Err(format!(
-                    "unknown CRABBY_SEARCH_STATE {v:?} (empty|error|loading|dialog)"
+                    "unknown CRABBY_SEARCH_STATE {} (empty|error|loading|dialog)",
+                    echo(&v)
                 )),
             }
         }
@@ -232,7 +236,10 @@ fn env_render_size(raw: Option<std::ffi::OsString>) -> Result<Option<(u32, u32)>
                 .into_string()
                 .map_err(|_| "CRABBY_SEARCH_RENDER_SIZE is not valid UTF-8".to_string())?;
             parse_render_size(&v).map(Some).ok_or_else(|| {
-                format!("invalid CRABBY_SEARCH_RENDER_SIZE {v:?} (WxH, 1000x720..3840x2160)")
+                format!(
+                    "invalid CRABBY_SEARCH_RENDER_SIZE {} (WxH, 1000x720..3840x2160)",
+                    echo(&v)
+                )
             })
         }
     }
@@ -796,7 +803,8 @@ impl App {
         if self.pending_delete.as_deref() != Some(name.as_str()) {
             self.pending_delete = Some(name.clone());
             self.status = format!(
-                "Delete saved search {name:?}? Press Delete again to confirm, Esc to cancel."
+                "Delete saved search {}? Press Delete again to confirm, Esc to cancel.",
+                echo(&name)
             );
             return;
         }
@@ -1708,7 +1716,7 @@ fn draw_confirm_dialog(
     p.border(panel, radius_token(18.0), stroke::HAIRLINE, app_pal.line);
     let (title, body, verb) = if let Some(name) = &app.pending_delete {
         (
-            format!("Delete saved search {name:?}?"),
+            format!("Delete saved search {}?", echo(name)),
             "The saved query is removed from the store. Ctrl+Z undoes it.".to_string(),
             "Delete".to_string(),
         )
@@ -2977,7 +2985,7 @@ fn parse_args_from<I: IntoIterator<Item = std::ffi::OsString>>(
                 // `--store --demo` must not persist to a file
                 // named `--demo`; use --store=--demo if meant.
                 Some(v) if v.starts_with("--") => {
-                    Err(format!("{name} needs a value (got flag {v:?})"))
+                    Err(format!("{name} needs a value (got flag {})", echo(&v)))
                 }
                 Some(v) => Ok(v),
                 None => Err(format!("{name} needs a value")),
@@ -3011,7 +3019,7 @@ fn parse_args_from<I: IntoIterator<Item = std::ffi::OsString>>(
                 let v = value(&mut it, "--theme")?;
                 a.theme = Some(
                     chrome::theme_from_str(&v)
-                        .ok_or_else(|| format!("unknown theme {v:?} (light|dark|glass)"))?,
+                        .ok_or_else(|| format!("unknown theme {} (light|dark|glass)", echo(&v)))?,
                 );
             }
             "--render" => a.render = Some(value(&mut it, "--render")?),
@@ -3088,7 +3096,7 @@ fn parse_args_from<I: IntoIterator<Item = std::ffi::OsString>>(
             "--index-state" => {
                 a.index_state = Some(PathBuf::from(value(&mut it, "--index-state")?))
             }
-            other => return Err(format!("unknown argument {other:?} (try --help)")),
+            other => return Err(format!("unknown argument {} (try --help)", echo(other))),
         }
     }
     if a.no_clipboard_store && a.clipboard_store.is_some() {
@@ -3232,8 +3240,8 @@ fn run_saved_op(op: &SavedOp, path: &PathBuf) -> i32 {
         SavedOp::Add { name, query } => match saved.save(name, query, crabby_search::now_unix()) {
             Ok((entry, replaced)) => {
                 println!(
-                    "saved search {:?} {} ({} total)",
-                    entry.name,
+                    "saved search {} {} ({} total)",
+                    echo(&entry.name),
                     if replaced { "updated" } else { "stored" },
                     saved.len()
                 );
@@ -3246,11 +3254,15 @@ fn run_saved_op(op: &SavedOp, path: &PathBuf) -> i32 {
         },
         SavedOp::Remove { name } => match saved.delete(name) {
             Ok(true) => {
-                println!("saved search {name:?} deleted ({} remain)", saved.len());
+                println!(
+                    "saved search {} deleted ({} remain)",
+                    echo(name),
+                    saved.len()
+                );
                 0
             }
             Ok(false) => {
-                eprintln!("crabby-search: no saved search named {name:?}");
+                eprintln!("crabby-search: no saved search named {}", echo(name));
                 1
             }
             Err(e) => {
@@ -3341,6 +3353,14 @@ fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
     // render must never write through a planted link.
     crabby_search::store_paths::atomic_write(&dest, png, "render")
         .map_err(|e| format!("could not write {shown}: {e}"))
+}
+
+/// Bounded, redacted, escaped echo of a hostile CLI/env
+/// value for usage errors and status lines: never quote
+/// an argument or env value whole, and never let a
+/// credential-shaped value ride into the terminal log.
+fn echo(v: &str) -> String {
+    format!("{:?}", crabby_search::bounded::echo_bounded(v, 128))
 }
 
 fn main() {
