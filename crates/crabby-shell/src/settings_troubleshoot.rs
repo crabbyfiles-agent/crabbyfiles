@@ -1086,3 +1086,364 @@ mod proof22_tests {
         assert_eq!(skipped, 1);
     }
 }
+
+// ---------- scope: catalog digest, history digest, flow ranking ----------
+
+fn bounded_id(text: &str) -> String {
+    text.chars().take(64).collect()
+}
+
+/// Shape of the built-in flow catalog, for a settings header:
+/// how many flows, how much of each step kind, and how many
+/// fixes would need an administrator. Derived from [`FLOWS`]
+/// only; no flow text is echoed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FlowCatalogDigest {
+    pub flows: usize,
+    pub categories: usize,
+    pub steps: usize,
+    pub checks: usize,
+    pub questions: usize,
+    pub fixes: usize,
+    pub admin_fixes: usize,
+    pub info_steps: usize,
+    /// Longest flow, in steps (bounded by MAX_STEPS_PER_FLOW
+    /// for any flow that validates).
+    pub longest_flow_steps: usize,
+    pub headline: String,
+}
+
+pub fn flow_catalog_digest() -> FlowCatalogDigest {
+    let mut d = FlowCatalogDigest {
+        flows: FLOWS.len(),
+        ..Default::default()
+    };
+    let mut categories: Vec<&str> = Vec::new();
+    for flow in FLOWS.iter().take(256) {
+        if !categories.contains(&flow.category) && categories.len() < 64 {
+            categories.push(flow.category);
+        }
+        d.longest_flow_steps = d.longest_flow_steps.max(flow.steps.len());
+        for step in flow.steps.iter().take(MAX_STEPS_PER_FLOW) {
+            d.steps += 1;
+            match step.kind {
+                StepKind::Check { .. } => d.checks += 1,
+                StepKind::Question { .. } => d.questions += 1,
+                StepKind::Fix { requires_admin } => {
+                    d.fixes += 1;
+                    if requires_admin {
+                        d.admin_fixes += 1;
+                    }
+                }
+                StepKind::Info => d.info_steps += 1,
+            }
+        }
+    }
+    d.categories = categories.len();
+    d.headline = format!(
+        "{} guided troubleshooter(s) in {} categor{}; {} fix(es), {} needing an administrator",
+        d.flows,
+        d.categories,
+        if d.categories == 1 { "y" } else { "ies" },
+        d.fixes,
+        d.admin_fixes
+    );
+    d
+}
+
+/// What past sessions say, relative to an explicit `today`
+/// (days since epoch): outcome mix, recency, and whether
+/// anything is still unresolved. Only the first
+/// [`MAX_HISTORY`] records count; unknown flows and
+/// future-dated records are reported as ignored, never
+/// folded into the outcome mix.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TroubleshootHistoryDigest {
+    pub sessions: usize,
+    pub ignored: usize,
+    pub fixed: usize,
+    pub not_fixed: usize,
+    pub needs_admin: usize,
+    pub inconclusive: usize,
+    pub total_steps: usize,
+    /// Days since the most recent counted session.
+    pub days_since_last: Option<i64>,
+    /// Bounded id of the most recent unresolved flow
+    /// (not-fixed / needs-admin / inconclusive), if any.
+    pub last_unresolved_flow: Option<String>,
+    pub headline: String,
+}
+
+pub fn troubleshoot_history_digest(
+    settings: &TroubleshootSettings,
+    today: i64,
+) -> TroubleshootHistoryDigest {
+    let mut d = TroubleshootHistoryDigest::default();
+    let mut last_day: Option<i64> = None;
+    let mut last_unresolved: Option<(i64, usize, String)> = None;
+    for (pos, record) in settings.history.iter().take(MAX_HISTORY).enumerate() {
+        if flow(&record.flow_id).is_none()
+            || !(0..=MAX_HISTORY_DAY).contains(&record.day)
+            || record.day > today
+            || record.steps_taken == 0
+            || record.steps_taken > MAX_STEPS_PER_FLOW
+        {
+            d.ignored += 1;
+            continue;
+        }
+        d.sessions += 1;
+        d.total_steps = d.total_steps.saturating_add(record.steps_taken);
+        match record.outcome {
+            Outcome::Fixed => d.fixed += 1,
+            Outcome::NotFixed => d.not_fixed += 1,
+            Outcome::NeedsAdmin => d.needs_admin += 1,
+            Outcome::Inconclusive => d.inconclusive += 1,
+        }
+        last_day = Some(last_day.map_or(record.day, |day| day.max(record.day)));
+        if record.outcome != Outcome::Fixed {
+            let candidate = (record.day, pos, bounded_id(&record.flow_id));
+            let newer = match &last_unresolved {
+                None => true,
+                Some((day, at, _)) => {
+                    candidate.0 > *day || (candidate.0 == *day && candidate.1 > *at)
+                }
+            };
+            if newer {
+                last_unresolved = Some(candidate);
+            }
+        }
+    }
+    d.ignored += settings.history.len().saturating_sub(MAX_HISTORY);
+    d.days_since_last = last_day.map(|day| today.saturating_sub(day).max(0));
+    d.last_unresolved_flow = last_unresolved.map(|(_, _, id)| id);
+    d.headline = if d.sessions == 0 {
+        "No troubleshooting sessions yet".to_string()
+    } else if d.needs_admin > 0 {
+        format!(
+            "{} session(s); {} waiting on an administrator",
+            d.sessions, d.needs_admin
+        )
+    } else if d.not_fixed + d.inconclusive > 0 {
+        format!(
+            "{} session(s); {} unresolved",
+            d.sessions,
+            d.not_fixed + d.inconclusive
+        )
+    } else {
+        format!("{} session(s), all fixed", d.sessions)
+    };
+    d
+}
+
+/// One ranked suggestion for "what to run next".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlowSuggestion {
+    pub flow_id: String,
+    pub title: String,
+    pub category: String,
+    pub score: u32,
+    pub reason: &'static str,
+}
+
+/// Rank flows against a typed symptom and past history:
+/// title/category/description matches first, a recently
+/// unresolved flow boosted (it is probably still broken),
+/// a flow fixed very recently demoted. Deterministic;
+/// the query is bounded and never echoed back.
+pub fn rank_flow_suggestions(
+    settings: &TroubleshootSettings,
+    query: &str,
+    today: i64,
+    limit: usize,
+) -> Vec<FlowSuggestion> {
+    let needle: String = query
+        .trim()
+        .chars()
+        .take(128)
+        .collect::<String>()
+        .to_lowercase();
+    let terms: Vec<&str> = needle.split_whitespace().take(8).collect();
+    let mut out: Vec<FlowSuggestion> = Vec::new();
+    for flow in FLOWS.iter().take(256) {
+        let mut score: u32 = 0;
+        let mut reason = "Matches your description";
+        if terms.is_empty() {
+            score = 10;
+            reason = "Guided troubleshooter";
+        } else {
+            let title = flow.title.to_lowercase();
+            let category = flow.category.to_lowercase();
+            let description = flow.description.to_lowercase();
+            for term in &terms {
+                if title.contains(term) {
+                    score += 40;
+                } else if category.contains(term) {
+                    score += 25;
+                } else if description.contains(term) || flow.id.contains(term) {
+                    score += 15;
+                }
+            }
+            if score == 0 {
+                continue;
+            }
+        }
+        // Latest counted record for this flow adjusts the rank.
+        let latest = settings
+            .history
+            .iter()
+            .take(MAX_HISTORY)
+            .filter(|r| r.flow_id == flow.id && (0..=today).contains(&r.day))
+            .max_by_key(|r| r.day);
+        if let Some(record) = latest {
+            let age = today.saturating_sub(record.day);
+            if record.outcome != Outcome::Fixed && age <= 30 {
+                score += 30;
+                reason = "Still unresolved from a recent session";
+            } else if record.outcome == Outcome::Fixed && age <= 7 {
+                score = score.saturating_sub(20);
+                reason = "Fixed recently; run again only if it returned";
+            }
+        }
+        out.push(FlowSuggestion {
+            flow_id: bounded_id(flow.id),
+            title: flow.title.chars().take(128).collect(),
+            category: flow.category.chars().take(64).collect(),
+            score,
+            reason,
+        });
+    }
+    out.sort_by(|a, b| b.score.cmp(&a.score).then(a.flow_id.cmp(&b.flow_id)));
+    out.truncate(limit.min(32));
+    out
+}
+
+/// Where a live session stands, for a progress header.
+/// Distinct steps visited over the flow's step count; a
+/// forged transcript cannot inflate it past the flow size.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionProgress {
+    pub flow_id: String,
+    pub answers_given: usize,
+    pub distinct_steps_visited: usize,
+    pub flow_steps: usize,
+    pub done: bool,
+    pub outcome: Option<Outcome>,
+    pub headline: String,
+}
+
+pub fn session_progress(session: &Session) -> SessionProgress {
+    let mut visited: Vec<&str> = Vec::new();
+    for entry in session.transcript.iter().take(MAX_STEPS_PER_FLOW * 4) {
+        if session.flow.step(&entry.step_id).is_some()
+            && !visited.contains(&entry.step_id.as_str())
+            && visited.len() < MAX_STEPS_PER_FLOW
+        {
+            visited.push(&entry.step_id);
+        }
+    }
+    let outcome = session.outcome();
+    let headline = match (outcome, session.current()) {
+        (Some(o), _) => format!("{}: {}", session.flow.title, o.label()),
+        (None, Some(_step)) => format!(
+            "{}: step {} of at most {}",
+            session.flow.title,
+            visited
+                .len()
+                .saturating_add(1)
+                .min(session.flow.steps.len()),
+            session.flow.steps.len()
+        ),
+        (None, None) => format!("{}: in progress", session.flow.title),
+    };
+    SessionProgress {
+        flow_id: bounded_id(session.flow.id),
+        answers_given: session.transcript.len().min(MAX_STEPS_PER_FLOW * 4),
+        distinct_steps_visited: visited.len(),
+        flow_steps: session.flow.steps.len(),
+        done: outcome.is_some(),
+        outcome,
+        headline: headline.chars().take(256).collect(),
+    }
+}
+
+#[cfg(test)]
+mod sst_scope_tests {
+    use super::*;
+
+    fn record(flow_id: &str, day: i64, outcome: Outcome) -> SessionRecord {
+        SessionRecord {
+            flow_id: flow_id.into(),
+            day,
+            outcome,
+            steps_taken: 3,
+        }
+    }
+
+    #[test]
+    fn sst_catalog_digest_matches_flows() {
+        let d = flow_catalog_digest();
+        assert_eq!(d.flows, FLOWS.len());
+        assert!(d.categories >= 1 && d.categories <= d.flows);
+        assert_eq!(d.steps, d.checks + d.questions + d.fixes + d.info_steps);
+        assert!(d.admin_fixes <= d.fixes);
+        assert!(d.longest_flow_steps <= MAX_STEPS_PER_FLOW);
+        assert!(d.headline.contains("guided troubleshooter"));
+    }
+
+    #[test]
+    fn sst_history_digest_outcomes_and_ignored() {
+        let mut s = TroubleshootSettings::default();
+        s.history = vec![
+            record("sound-no-output", 19_990, Outcome::Fixed),
+            record("network-no-connection", 19_995, Outcome::NeedsAdmin),
+            record("no-such-flow", 19_999, Outcome::Fixed),
+            record("slow-pc", 20_001, Outcome::Inconclusive),
+        ];
+        let d = troubleshoot_history_digest(&s, 20_000);
+        assert_eq!(d.sessions, 2);
+        assert_eq!(d.ignored, 2);
+        assert_eq!(d.fixed, 1);
+        assert_eq!(d.needs_admin, 1);
+        assert_eq!(d.days_since_last, Some(5));
+        assert_eq!(
+            d.last_unresolved_flow.as_deref(),
+            Some("network-no-connection")
+        );
+        assert!(d.headline.contains("administrator"));
+        let empty = troubleshoot_history_digest(&TroubleshootSettings::default(), 20_000);
+        assert_eq!(empty.days_since_last, None);
+    }
+
+    #[test]
+    fn sst_flow_suggestions_rank_unresolved_first() {
+        let mut s = TroubleshootSettings::default();
+        s.history = vec![record("network-no-connection", 19_999, Outcome::NotFixed)];
+        let out = rank_flow_suggestions(&s, "internet connection", 20_000, 5);
+        assert!(!out.is_empty());
+        assert_eq!(out[0].flow_id, "network-no-connection");
+        assert!(out[0].reason.contains("unresolved"));
+        assert!(rank_flow_suggestions(&s, "zzzzqqqq", 20_000, 5).is_empty());
+        assert!(rank_flow_suggestions(&s, "", 20_000, 0).is_empty());
+        let all = rank_flow_suggestions(&s, "", 20_000, 100);
+        assert_eq!(all.len(), FLOWS.len());
+    }
+
+    #[test]
+    fn sst_session_progress_tracks_and_finishes() {
+        let mut session = Session::start(flow("sound-no-output").unwrap());
+        let start = session_progress(&session);
+        assert!(!start.done);
+        assert_eq!(start.answers_given, 0);
+        session.answer(0, "pass", false).unwrap();
+        let mid = session_progress(&session);
+        assert_eq!(mid.answers_given, 1);
+        assert_eq!(mid.distinct_steps_visited, 1);
+        session.answer(0, "pass", false).unwrap();
+        session.answer(0, "heard", false).unwrap();
+        session.answer(0, "ok", false).unwrap();
+        let done = session_progress(&session);
+        assert!(done.done);
+        assert_eq!(done.outcome, Some(Outcome::Fixed));
+        assert!(done.headline.contains("Fixed"));
+    }
+}
