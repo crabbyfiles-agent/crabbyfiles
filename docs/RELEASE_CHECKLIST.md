@@ -5069,6 +5069,69 @@ and does not imply that every planned asset shipped.
       owed, so this box stays unchecked;
       the icon-cache `index.theme` gap
       named earlier also remains.)
+      (2027-01-01 partial, main `f0fa6131d`:
+      send-to-refusal-depth partial:
+      offline release `crabbyfiles`
+      cargo-fresh under Xvfb 1280x800
+      (window 1180x760), fresh HOME
+      with list view seeded, preview
+      pane off and scratch Desktop/
+      Documents places, wizard
+      suppressed, index/nearby/watch
+      disabled, scratch fixture
+      alpha.txt 104,000 B / big.bin
+      27,264,000 B + sub/inner.txt
+      97,500 B, seeded custom
+      destination store pointing at a
+      missing scratch folder, synthetic
+      X11 `XSendEvent` button-1 clicks
+      with pointer warp/motion and key
+      events, raw-frame SHA-256 hashes
+      (ffmpeg x11grab grayscale) and
+      on-disk assertions, run twice
+      with identical outcomes: 19/19
+      checks both runs — baseline
+      stable, sub folder click distinct,
+      palette "Send selection to..."
+      dialog distinct, Down Down Down
+      to the Mail recipient row, Enter
+      refused with an error banner
+      distinct and the dialog stayed
+      open, no .eml created and no
+      Desktop shortcut created, Down
+      to the missing custom row
+      distinct, Enter refused distinct
+      with the missing destination
+      still absent, Escape closed the
+      dialog distinct, big.bin click
+      distinct, dialog reopened
+      distinct, Down Down Down to Mail
+      recipient, Enter refused
+      distinct (attachments total
+      27,264,000 bytes, over the
+      26,214,400 byte mail limit) with
+      no .eml created and no mail
+      client opened, then Up Up to
+      Documents and Enter recovered in
+      the same dialog: big.bin copied
+      into scratch Documents
+      byte-identical (external
+      SHA-256 match) with the source
+      intact, alpha intact, alive at
+      end (RSS 28,952 / 28,680 kB).
+      Frame hashes differ between runs
+      because the scratch path shown
+      differs; outcomes are the
+      identical part. This closes the
+      send-to refusal/recovery gap
+      (successful mail-draft opening
+      and removable-drive rows remain
+      unexercised). Hands-on smoke in
+      a real desktop session is still
+      owed, so this box stays
+      unchecked; the icon-cache
+      `index.theme` gap named earlier
+      also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
