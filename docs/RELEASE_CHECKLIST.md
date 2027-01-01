@@ -4627,6 +4627,49 @@ and does not imply that every planned asset shipped.
       this box stays unchecked; the icon-cache
       `index.theme` gap named earlier also
       remains.)
+      (2027-01-01 drag-cancel-pointer-depth
+      partial, main `e5ce92055`: offline
+      release `crabbyfiles` cargo-fresh under
+      Xvfb 1280x800 (window 1180x760), fresh
+      HOME, wizard suppressed, index/nearby/
+      watch disabled, scratch fixture
+      alpha.txt 104,000 B / beta.txt 84,000 B
+      + sub/inner.txt 97,500 B, synthetic X11
+      `XSendEvent` button-1 drags and an
+      Escape key event with pointer
+      warp/motion in separate fresh launches,
+      raw-frame SHA-256 hashes (ffmpeg x11grab
+      grayscale) and on-disk assertions, run
+      twice with identical outcomes: 9/9
+      checks in each of the escape and
+      empty-release launches, both runs —
+      baseline stable, dragging alpha showed a
+      distinct drag frame, Escape mid-drag
+      showed a distinct frame but did not
+      cancel the drag: moving onto the sub
+      folder row and releasing still moved
+      alpha into sub byte-identical with the
+      source gone, beta/inner untouched,
+      settled stable; in the empty-release
+      launch dragging alpha onto empty listing
+      area (900,520) and releasing transferred
+      nothing, alpha stayed byte-identical
+      with no copy in sub, beta/inner
+      untouched, settled stable, alive at end
+      (RSS 29,860 / 29,348 kB run 1, 29,568 /
+      29,564 kB run 2). A no-Escape control
+      drag in calibration moved alpha the same
+      way, so the Escape result is a measured
+      gap, named honestly: pointer drags have
+      no Escape cancel today (keyboard drag
+      Escape cancel was measured earlier).
+      Frame hashes differ between runs because
+      the scratch path shown differs; outcomes
+      are the identical part. Hands-on smoke
+      in a real desktop session is still owed,
+      so this box stays unchecked; the
+      icon-cache `index.theme` gap named
+      earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
