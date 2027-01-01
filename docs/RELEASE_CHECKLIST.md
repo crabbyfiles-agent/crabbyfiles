@@ -652,6 +652,24 @@ and does not imply that every planned asset shipped.
       evidence only; PIN match and file + folder transfer
       between a real Windows and a real Linux machine on a
       LAN are still owed, so this box stays unchecked.)
+      (2026-12-31 partial, main `dd703daa2`, workflows
+      disabled: two-process nearby loopback transfer on the
+      real release binary, run twice with identical
+      outcomes — two crabbyfiles processes under Xvfb
+      1280x800, separate fresh HOMEs, wizard suppressed,
+      index disabled; receiver listening on
+      127.0.0.1:47811 via the nearby env hooks, sender
+      device seeded via `CRABBY_NEARBY_FAKE_DEVICE`,
+      Down-selected a 1 MiB payload, opened Share Nearby
+      from the command palette, typed the PIN, clicked
+      Send, receiver Enter-accepted the incoming prompt.
+      Payload arrived byte-identical both runs (1,048,576
+      bytes, SHA-256 match; receiver RSS 29,376 / 29,596
+      kB, sender 30,596 / 30,364 kB). Wrong-PIN runs x2:
+      no payload in the receiver folder, both processes
+      alive. Loopback only, one file, no folder transfer;
+      real Windows + Linux LAN transfer is still owed, so
+      this box stays unchecked.)
 - [ ] Settings persist across restarts on both OSes.
       (2026-12-31 partial, main `13f9620ed`, workflows
       disabled, offline: settings-filtered crabbyfiles bin
