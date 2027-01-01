@@ -1586,6 +1586,267 @@ pub fn alt_tab_filter(wm: &Wm, query: &str) -> Vec<u64> {
         .collect()
 }
 
+// ---------- session-text inspection (counts only) ----------
+
+/// Most lines one inspection pass will classify. A real
+/// session is header + singletons + at most
+/// [`MAX_WORKSPACES`] + [`MAX_RESTORED_MONITORS`] +
+/// [`MAX_RESTORED_WINDOWS`] records; past this the text
+/// is reported truncated instead of walked line by line.
+pub const MAX_INSPECT_LINES: usize = 4096;
+
+/// Counts-only inspection of session text, for a
+/// diagnostics/status surface before (or instead of) a
+/// restore attempt. It classifies record kinds and
+/// framing only: no title, app, or name field is copied
+/// out, so hostile text cannot echo through a summary.
+/// Oversized input is inspected over a bounded prefix
+/// (at most [`MAX_SESSION_BYTES`]) with `truncated` set.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SessionTextDigest {
+    /// Full input length in bytes (not just the prefix).
+    pub bytes: usize,
+    pub lines_scanned: usize,
+    pub truncated: bool,
+    pub header_ok: bool,
+    /// Framing the writer never emits, within the prefix.
+    pub carriage_returns: usize,
+    pub blank_lines: usize,
+    pub missing_final_newline: bool,
+    pub policy_lines: usize,
+    pub layout_lines: usize,
+    pub workspace_lines: usize,
+    pub monitor_lines: usize,
+    pub window_lines: usize,
+    pub focused_lines: usize,
+    pub mru_lines: usize,
+    pub z_lines: usize,
+    /// Lines whose record kind is not recognised.
+    pub unknown_lines: usize,
+    /// Known kind, wrong field count for the format.
+    pub malformed_lines: usize,
+    /// Repeated policy/layout/focused/mru/z singletons.
+    pub duplicate_singletons: usize,
+    /// Workspace/monitor/window ids repeated across kinds
+    /// (first record wins, as in restore).
+    pub duplicate_ids: usize,
+    /// Id fields that are not canonical restored ids.
+    pub invalid_ids: usize,
+    /// Id entries listed on mru/z lines (bounded count),
+    /// and how many of them are not canonical ids.
+    pub mru_ids: usize,
+    pub z_ids: usize,
+    pub invalid_list_ids: usize,
+}
+
+impl SessionTextDigest {
+    /// True when framing and record shape match what
+    /// [`serialize_wm`] emits. This is shape only: field
+    /// values can still need restore-time repair.
+    pub fn is_writer_shaped(&self) -> bool {
+        self.header_ok
+            && !self.truncated
+            && self.carriage_returns == 0
+            && self.blank_lines == 0
+            && !self.missing_final_newline
+            && self.unknown_lines == 0
+            && self.malformed_lines == 0
+            && self.duplicate_singletons == 0
+            && self.duplicate_ids == 0
+            && self.invalid_ids == 0
+            && self.invalid_list_ids == 0
+    }
+
+    pub fn summary_line(&self) -> String {
+        format!(
+            "session text: {} bytes, {} lines{} header={} \
+             workspaces={} monitors={} windows={} mru-ids={} z-ids={} \
+             unknown={} malformed={} duplicate-ids={} duplicate-singletons={} \
+             invalid-ids={}",
+            self.bytes,
+            self.lines_scanned,
+            if self.truncated { " (truncated)" } else { "" },
+            if self.header_ok { "ok" } else { "bad" },
+            self.workspace_lines,
+            self.monitor_lines,
+            self.window_lines,
+            self.mru_ids,
+            self.z_ids,
+            self.unknown_lines,
+            self.malformed_lines,
+            self.duplicate_ids,
+            self.duplicate_singletons,
+            self.invalid_ids,
+        )
+    }
+}
+
+/// Inspect session text without restoring it. Pure and
+/// bounded: at most [`MAX_SESSION_BYTES`] bytes and
+/// [`MAX_INSPECT_LINES`] lines are examined, field splits
+/// stop just past the widest record, and id lists are
+/// counted with a cap, so a forged file cannot force
+/// unbounded work or allocation here.
+pub fn inspect_session_text(text: &str) -> SessionTextDigest {
+    let cap = (MAX_SESSION_BYTES as usize).min(text.len());
+    let mut end = cap;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let prefix = &text[..end];
+    let mut d = SessionTextDigest {
+        bytes: text.len(),
+        truncated: end < text.len(),
+        missing_final_newline: !text.is_empty() && !text.ends_with('\n'),
+        carriage_returns: prefix.bytes().filter(|b| *b == b'\r').count(),
+        ..SessionTextDigest::default()
+    };
+    let mut seen_ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut seen_singletons: Vec<&str> = Vec::new();
+    for (i, line) in prefix.lines().enumerate() {
+        if i >= MAX_INSPECT_LINES {
+            d.truncated = true;
+            break;
+        }
+        d.lines_scanned += 1;
+        if i == 0 {
+            d.header_ok = line == WM_SESSION_HEADER;
+            continue;
+        }
+        if line.is_empty() {
+            d.blank_lines += 1;
+            continue;
+        }
+        // Widest record is a window (22 fields); one extra
+        // field proves malformed without splitting a
+        // hostile megabyte-wide line into a Vec.
+        let fields: Vec<&str> = line.split('\t').take(24).collect();
+        let (kind, arity) = match fields[0] {
+            "policy" => (&mut d.policy_lines, 2),
+            "layout" => (&mut d.layout_lines, 5),
+            "workspace" => (&mut d.workspace_lines, 4),
+            "monitor" => (&mut d.monitor_lines, 14),
+            "window" => (&mut d.window_lines, 22),
+            "focused" => (&mut d.focused_lines, 2),
+            "mru" => (&mut d.mru_lines, 2),
+            "z" => (&mut d.z_lines, 2),
+            _ => {
+                d.unknown_lines += 1;
+                continue;
+            }
+        };
+        *kind = kind.saturating_add(1);
+        if fields.len() != arity {
+            d.malformed_lines += 1;
+            continue;
+        }
+        match fields[0] {
+            "policy" | "layout" | "focused" | "mru" | "z" => {
+                if seen_singletons.contains(&fields[0]) {
+                    d.duplicate_singletons += 1;
+                } else {
+                    seen_singletons.push(fields[0]);
+                }
+            }
+            _ => {}
+        }
+        match fields[0] {
+            "workspace" | "monitor" | "window" | "focused" => match parse_id(fields[1]) {
+                Some(id) if fields[0] != "focused" => {
+                    if !seen_ids.insert(id) {
+                        d.duplicate_ids += 1;
+                    }
+                }
+                Some(_) => {}
+                None => d.invalid_ids += 1,
+            },
+            "mru" | "z" => {
+                let mut listed = 0usize;
+                if !fields[1].is_empty() {
+                    for entry in fields[1].split(',').take(MAX_RESTORED_WINDOWS + 1) {
+                        listed += 1;
+                        if parse_id(entry).is_none() {
+                            d.invalid_list_ids += 1;
+                        }
+                    }
+                }
+                if fields[0] == "mru" {
+                    d.mru_ids = d.mru_ids.saturating_add(listed);
+                } else {
+                    d.z_ids = d.z_ids.saturating_add(listed);
+                }
+            }
+            _ => {}
+        }
+    }
+    d
+}
+
+#[cfg(test)]
+mod inspect_tests {
+    use super::*;
+    use crate::model::demo_wm;
+
+    #[test]
+    fn inspect_serialized_demo_is_writer_shaped() {
+        let wm = demo_wm();
+        let text = serialize_wm(&wm);
+        let d = inspect_session_text(&text);
+        assert!(d.is_writer_shaped(), "{d:?}");
+        assert_eq!(d.workspace_lines, wm.workspaces.len());
+        assert_eq!(d.monitor_lines, wm.monitors.len());
+        assert_eq!(d.window_lines, wm.windows.len());
+        assert_eq!(d.mru_ids, wm.mru.len());
+        assert_eq!(d.z_ids, wm.z_order.len());
+        assert!(!d.summary_line().contains("Crabby"));
+    }
+
+    #[test]
+    fn inspect_counts_damage_without_echoing_labels() {
+        let text = format!(
+            "{WM_SESSION_HEADER}\n\
+             policy\tclick\npolicy\tclick\n\
+             workspace\t10\tsecret-name\tGrid\n\
+             window\t10\tsecret-title\tapp\n\
+             focused\t01\n\
+             mru\t10,bogus,11\n\
+             mystery\tsecret\n\n"
+        );
+        let d = inspect_session_text(&text);
+        assert!(d.header_ok && !d.is_writer_shaped());
+        assert_eq!(d.duplicate_singletons, 1);
+        assert_eq!(d.malformed_lines, 1, "short window record");
+        assert_eq!(d.unknown_lines, 1);
+        assert_eq!(d.blank_lines, 1);
+        assert_eq!(d.invalid_ids, 1, "leading-zero focused id");
+        assert_eq!((d.mru_ids, d.invalid_list_ids), (3, 1));
+        assert!(!d.summary_line().contains("secret"));
+        // A well-formed duplicate id across kinds counts.
+        let dup = format!(
+            "{WM_SESSION_HEADER}\nworkspace\t7\tA\tGrid\nmonitor\t7\tB\t0\t0\t1\t1\t0\t0\t1\t1\t1000\t1\t7\n"
+        );
+        assert_eq!(inspect_session_text(&dup).duplicate_ids, 1);
+    }
+
+    #[test]
+    fn inspect_bounds_forged_flood() {
+        let mut text = String::from(WM_SESSION_HEADER);
+        text.push('\n');
+        for _ in 0..(MAX_INSPECT_LINES + 5000) {
+            text.push_str("window\t1\thostile\tapp\t1\t1\tnormal\tnormal\tfloating\t0\t0\t1\t1\t0\t0\t1\t1\t0\t0\t0\t0\t0\n");
+        }
+        text.push_str(&"x".repeat(MAX_SESSION_BYTES as usize));
+        let d = inspect_session_text(&text);
+        assert!(d.truncated);
+        assert!(d.lines_scanned <= MAX_INSPECT_LINES);
+        assert!(d.window_lines <= MAX_INSPECT_LINES);
+        assert!(d.duplicate_ids > 0);
+        assert!(!d.summary_line().contains("hostile"));
+        let empty = inspect_session_text("");
+        assert!(!empty.header_ok && !empty.is_writer_shaped());
+    }
+}
+
 #[cfg(test)]
 mod tests {
 

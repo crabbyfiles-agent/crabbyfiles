@@ -933,6 +933,261 @@ pub fn keyboard_resize(
     Geo::new(rect.x, rect.y, w, h)
 }
 
+// ---------- snap-candidate ranking ----------
+
+/// Most candidates one ranking returns. A shell menu or
+/// keyboard snap-cycle only ever shows a handful; the
+/// cap keeps the result (and any summary of it) small
+/// however many work areas a forged list carries.
+pub const MAX_SNAP_CANDIDATES: usize = 64;
+
+/// One ranked snap destination for a rect: which zone on
+/// which work area, the rect it would land in, and how
+/// far that is from where the window already is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SnapCandidate {
+    pub zone: SnapZone,
+    /// Index into the caller's work-area slice.
+    pub work_area: usize,
+    pub rect: Geo,
+    /// Manhattan distance over origin and size deltas
+    /// (saturating `i64`, so extreme rects cannot wrap
+    /// a far candidate into looking near).
+    pub distance: i64,
+    /// The window already occupies this rect exactly.
+    pub exact: bool,
+}
+
+/// Rank every snap zone on every work area by closeness
+/// to `rect`, nearest first, for a snap menu, a
+/// keyboard cycle order, or "snap to nearest" command.
+///
+/// Pure planner over existing geometry: destinations are
+/// exactly [`crate::model::snap_rect`] results. Identical
+/// destination rects (overlapping monitors, degenerate
+/// areas) collapse to their nearest/first candidate.
+/// Work areas are capped like every drag pass
+/// ([`MAX_WORK_AREAS`]), degenerate areas are skipped,
+/// `limit` is clamped to [`MAX_SNAP_CANDIDATES`], and a
+/// zero limit returns nothing.
+pub fn rank_snap_candidates(
+    rect: Geo,
+    work_areas: &[Geo],
+    gap: i32,
+    limit: usize,
+) -> Vec<SnapCandidate> {
+    let limit = limit.min(MAX_SNAP_CANDIDATES);
+    if limit == 0 {
+        return Vec::new();
+    }
+    let rect = rect.sanitized();
+    let mut ranked: Vec<(i64, usize, usize, SnapCandidate)> = Vec::new();
+    for (area_idx, area) in capped_work_areas(work_areas).iter().enumerate() {
+        if area.w <= 0 || area.h <= 0 {
+            continue;
+        }
+        for (zone_idx, zone) in SnapZone::ALL.iter().enumerate() {
+            let dest = crate::model::snap_rect(*zone, *area, gap);
+            let distance = (dest.x as i64 - rect.x as i64)
+                .abs()
+                .saturating_add((dest.y as i64 - rect.y as i64).abs())
+                .saturating_add((dest.w as i64 - rect.w as i64).abs())
+                .saturating_add((dest.h as i64 - rect.h as i64).abs());
+            ranked.push((
+                distance,
+                area_idx,
+                zone_idx,
+                SnapCandidate {
+                    zone: *zone,
+                    work_area: area_idx,
+                    rect: dest,
+                    distance,
+                    exact: dest == rect,
+                },
+            ));
+        }
+    }
+    // Nearest first; ties keep caller area order, then
+    // SnapZone::ALL order, so ranking is deterministic.
+    ranked.sort_by_key(|(distance, area, zone, _)| (*distance, *area, *zone));
+    let mut out: Vec<SnapCandidate> = Vec::new();
+    for (_, _, _, candidate) in ranked {
+        if out.iter().any(|c: &SnapCandidate| c.rect == candidate.rect) {
+            continue;
+        }
+        out.push(candidate);
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out
+}
+
+/// Counts-only summary of a candidate list for logs or a
+/// status line: how many, how many are exact matches,
+/// and the nearest zone's static label. Scans a bounded
+/// prefix, so a forged list cannot make it walk forever.
+pub fn snap_candidate_summary(candidates: &[SnapCandidate]) -> String {
+    let scanned = &candidates[..candidates.len().min(256)];
+    let exact = scanned.iter().filter(|c| c.exact).count();
+    match scanned.first() {
+        Some(best) => format!(
+            "snap candidates: {} (exact={}) nearest={} on work-area {} at distance {}{}",
+            scanned.len(),
+            exact,
+            best.zone.label(),
+            best.work_area,
+            best.distance,
+            if candidates.len() > scanned.len() {
+                " (truncated)"
+            } else {
+                ""
+            },
+        ),
+        None => "snap candidates: 0".into(),
+    }
+}
+
+/// Counts-only digest of a recorded drag/resize session,
+/// for diagnostics: how many steps, when it activated,
+/// which guides/previews engaged, and how far the rect
+/// travelled. No geometry beyond the final rect.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DragStepDigest {
+    pub steps: usize,
+    pub truncated: bool,
+    pub active_steps: usize,
+    /// Index of the first active step, if any.
+    pub first_active: Option<usize>,
+    pub vertical_guides: usize,
+    pub horizontal_guides: usize,
+    pub snap_previews: usize,
+    /// Distinct preview zones seen.
+    pub preview_zones: usize,
+    /// Summed Manhattan origin travel between steps
+    /// (saturating; extreme rects cannot wrap it).
+    pub travel_px: i64,
+    pub max_step_px: i64,
+    pub final_rect: Option<Geo>,
+}
+
+/// Digest at most 4096 steps; guides per step are also
+/// capped, so a forged session cannot force unbounded
+/// counting for a summary.
+pub fn digest_drag_steps(steps: &[DragStep]) -> DragStepDigest {
+    let scanned = &steps[..steps.len().min(4096)];
+    let mut d = DragStepDigest {
+        steps: scanned.len(),
+        truncated: steps.len() > scanned.len(),
+        final_rect: scanned.last().map(|s| s.rect),
+        ..DragStepDigest::default()
+    };
+    let mut zones_seen = [false; SnapZone::ALL.len()];
+    let mut prev: Option<Geo> = None;
+    for (i, step) in scanned.iter().enumerate() {
+        if step.active {
+            d.active_steps += 1;
+            if d.first_active.is_none() {
+                d.first_active = Some(i);
+            }
+        }
+        for guide in step.guides.iter().take(64) {
+            match guide {
+                Guide::Vertical(_) => d.vertical_guides += 1,
+                Guide::Horizontal(_) => d.horizontal_guides += 1,
+            }
+        }
+        if let Some(zone) = step.snap_preview {
+            d.snap_previews += 1;
+            if let Some(idx) = SnapZone::ALL.iter().position(|z| *z == zone) {
+                zones_seen[idx] = true;
+            }
+        }
+        if let Some(p) = prev {
+            let dist = (step.rect.x as i64 - p.x as i64)
+                .abs()
+                .saturating_add((step.rect.y as i64 - p.y as i64).abs());
+            d.travel_px = d.travel_px.saturating_add(dist);
+            d.max_step_px = d.max_step_px.max(dist);
+        }
+        prev = Some(step.rect);
+    }
+    d.preview_zones = zones_seen.iter().filter(|seen| **seen).count();
+    d
+}
+
+#[cfg(test)]
+mod snap_rank_tests {
+    use super::*;
+
+    #[test]
+    fn ranking_puts_current_zone_first_and_dedupes() {
+        let area = Geo::new(0, 0, 1920, 1040);
+        let left = crate::model::snap_rect(SnapZone::LeftHalf, area, 8);
+        // Same area twice: identical destinations collapse.
+        let ranked = rank_snap_candidates(left, &[area, area], 8, 64);
+        assert_eq!(ranked[0].zone, SnapZone::LeftHalf);
+        assert!(ranked[0].exact);
+        assert_eq!(ranked[0].distance, 0);
+        let mut rects: Vec<Geo> = ranked.iter().map(|c| c.rect).collect();
+        rects.sort_by_key(|r| (r.x, r.y, r.w, r.h));
+        rects.dedup();
+        assert_eq!(rects.len(), ranked.len(), "duplicate destinations kept");
+        assert!(ranked.windows(2).all(|w| w[0].distance <= w[1].distance));
+        assert!(snap_candidate_summary(&ranked).contains("Left half"));
+    }
+
+    #[test]
+    fn ranking_orders_by_closeness_across_monitors() {
+        let areas = [Geo::new(0, 0, 1920, 1040), Geo::new(1920, 0, 1280, 720)];
+        // Near the second monitor's right half.
+        let rect = Geo::new(2550, 10, 630, 700);
+        let ranked = rank_snap_candidates(rect, &areas, 0, 4);
+        assert_eq!(ranked.len(), 4);
+        assert_eq!(ranked[0].work_area, 1);
+        assert_eq!(ranked[0].zone, SnapZone::RightHalf);
+        assert!(rank_snap_candidates(rect, &areas, 0, 0).is_empty());
+        assert!(rank_snap_candidates(rect, &[], 0, 8).is_empty());
+        assert_eq!(snap_candidate_summary(&[]), "snap candidates: 0");
+        let steps = vec![
+            DragStep {
+                rect,
+                active: false,
+                guides: vec![],
+                snap_preview: None,
+            },
+            DragStep {
+                rect: Geo::new(2560, 20, 630, 700),
+                active: true,
+                guides: vec![Guide::Vertical(2560), Guide::Horizontal(20)],
+                snap_preview: Some(SnapZone::RightHalf),
+            },
+        ];
+        let d = digest_drag_steps(&steps);
+        assert_eq!((d.steps, d.active_steps, d.first_active), (2, 1, Some(1)));
+        assert_eq!((d.vertical_guides, d.horizontal_guides), (1, 1));
+        assert_eq!((d.snap_previews, d.preview_zones), (1, 1));
+        assert_eq!(d.travel_px, 20);
+        assert_eq!(d.final_rect, Some(steps[1].rect));
+    }
+
+    #[test]
+    fn ranking_bounds_forged_areas_and_extreme_rects() {
+        let mut areas =
+            vec![Geo::new(i32::MIN, i32::MAX, i32::MAX, i32::MAX); MAX_WORK_AREAS + 500];
+        areas.push(Geo::new(0, 0, -10, 0));
+        let rect = Geo::new(i32::MAX, i32::MIN, i32::MAX, -5);
+        let ranked = rank_snap_candidates(rect, &areas, i32::MAX, usize::MAX);
+        assert!(ranked.len() <= MAX_SNAP_CANDIDATES);
+        assert!(ranked.iter().all(|c| c.work_area < MAX_WORK_AREAS));
+        assert!(ranked.iter().all(|c| c.distance >= 0));
+        assert!(ranked.windows(2).all(|w| w[0].distance <= w[1].distance));
+        // Summary scans a bounded prefix of a forged list.
+        let forged = vec![ranked[0]; 100_000];
+        assert!(snap_candidate_summary(&forged).contains("truncated"));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
