@@ -2630,6 +2630,46 @@ and does not imply that every planned asset shipped.
       owed, so this box stays unchecked;
       the icon-cache `index.theme` gap
       named earlier also remains.)
+      (2027-01-01 compare-two-way-depth
+      proof, main `8807d2803`: offline
+      release `crabbyfiles` (cargo-fresh)
+      under Xvfb 1280x800, fresh HOME,
+      wizard suppressed,
+      index/nearby/watch disabled,
+      left/right scratch fixture (shared
+      identical, left-newer changed,
+      right-newer changed, leftonly,
+      rightonly), synthetic X11
+      `XSendEvent` keys+button, raw-frame
+      SHA-256 hashes (ffmpeg x11grab,
+      grayscale) and on-disk assertions,
+      run twice with identical outcomes,
+      12/12 checks both runs — baseline
+      frame stable across two captures,
+      command palette opened, Compare /
+      Sync Folders dialog opened, Enter
+      ran the compare (frame changed),
+      Two-way newest mode segment click
+      changed the frame with disk
+      unchanged, Ctrl+Enter executed:
+      left-newer and right-newer files
+      both converged to the newest
+      content byte-identical on both
+      sides, leftonly copied right and
+      rightonly copied left
+      byte-identical, shared untouched,
+      five files per side, nothing
+      deleted, alive at end (RSS 29,544 /
+      29,424 kB). This closes the two-way
+      gap named in #3172. Frame hashes
+      differ between runs because the
+      scratch path shown in the window
+      differs; outcomes are the
+      identical part. Hands-on smoke in
+      a real desktop session is still
+      owed, so this box stays unchecked;
+      the icon-cache `index.theme` gap
+      named earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
