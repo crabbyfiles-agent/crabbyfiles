@@ -4168,6 +4168,40 @@ and does not imply that every planned asset shipped.
       session is still owed, so this box stays
       unchecked; the icon-cache `index.theme` gap
       named earlier also remains.)
+      (2027-01-01 window-resize-sidebar-collapse-depth
+      partial, main `6d93f29da`: offline release
+      `crabbyfiles` cargo-fresh under Xvfb 1280x800
+      (window 1180x760 at 0,0), fresh HOME, wizard
+      suppressed, index/nearby/watch disabled, scratch
+      fixture alpha.txt 104,000 B / beta.txt 84,000 B +
+      sub/inner.txt 97,500 B, synthetic X11
+      `XResizeWindow` plus `XSendEvent` button-1 row
+      clicks and Ctrl+Shift+C, raw-frame SHA-256
+      hashes (ffmpeg x11grab grayscale), external X
+      CLIPBOARD readback of copy-path, external window
+      geometry readback, and on-disk assertions, run
+      twice with identical outcomes: 12/12 checks both
+      runs — baseline stable at 1180x760, alpha row
+      click copy-path exactly the alpha path, resize
+      to 700x760 (below the 760px sidebar-collapse
+      threshold) geometry confirmed and frame
+      distinct, row click at x=200 (inside the former
+      232px sidebar) copy-path exactly the alpha path
+      again, proving the sidebar collapsed and the
+      listing stayed usable, resize back to 1180x760
+      geometry confirmed and frame distinct from the
+      narrow frame, beta row click copy-path exactly
+      the beta path, settled stable, fixture
+      byte-identical, alive at end (RSS 29,932 /
+      29,796 kB). Frame hashes differ between runs
+      because the scratch path shown differs; outcomes
+      are the identical part. This closes the window
+      resize / sidebar collapse-restore gap (sidebar
+      pointer navigation measured earlier at full
+      width). Hands-on smoke in a real desktop session
+      is still owed, so this box stays unchecked; the
+      icon-cache `index.theme` gap named earlier also
+      remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
