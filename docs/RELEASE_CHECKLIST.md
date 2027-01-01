@@ -5132,6 +5132,67 @@ and does not imply that every planned asset shipped.
       unchecked; the icon-cache
       `index.theme` gap named earlier
       also remains.)
+      (2027-01-01 partial, main
+      `0914ee8e1`:
+      file-double-click-launch-depth
+      partial: offline release
+      `crabbyfiles` cargo-fresh under
+      Xvfb 1280x800 (window 1180x760),
+      fresh HOME with list view
+      seeded, preview pane off, wizard
+      suppressed, index/nearby/watch
+      disabled, scratch fixture
+      alpha.txt 104,000 B / beta.txt
+      84,000 B + sub/inner.txt 97,500
+      B, one scratch `.desktop`
+      handler (MimeType `text/plain`,
+      Exec a scratch recorder script)
+      isolated via scratch
+      `XDG_DATA_HOME` /
+      `XDG_DATA_DIRS` /
+      `XDG_CONFIG_HOME` /
+      `XDG_CONFIG_DIRS` with a seeded
+      associations override for
+      `text/plain`, synthetic X11
+      `XSendEvent` button-1 clicks
+      with pointer warp/motion,
+      raw-frame SHA-256 hashes (ffmpeg
+      x11grab grayscale) and on-disk
+      assertions, run twice with
+      identical outcomes: 11/11 checks
+      both runs — baseline stable, no
+      launch before, single click on
+      the alpha row distinct with no
+      launch, a second click after a
+      0.9 s wait past the 650 ms
+      double-click window restored the
+      exact select frame with no
+      launch, a pre-double single
+      click still launched nothing,
+      then a true double-click (two
+      clicks 0.12 s apart) launched
+      the scratch recorder exactly
+      once with exactly the alpha path
+      in its externally read log
+      (nothing outside scratch
+      launched), settled frame stable
+      after launch, fixture
+      byte-identical, alive at end
+      (RSS 24,920 / 28,864 kB). Frame
+      hashes differ between runs
+      because the scratch path shown
+      differs; outcomes are the
+      identical part. This closes the
+      file double-click launch gap
+      named in the double-click-depth
+      proof; plain text file only, so
+      no warning or masquerade path
+      was exercised. Hands-on smoke in
+      a real desktop session is still
+      owed, so this box stays
+      unchecked; the icon-cache
+      `index.theme` gap named earlier
+      also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
