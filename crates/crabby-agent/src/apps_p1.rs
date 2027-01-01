@@ -2911,6 +2911,8 @@ impl SemanticApp for BrowserApp {
                     privacy: self.api.privacy.clone(),
                     session: Some(self.api.session.clone()),
                     theme: existing.theme,
+                    accent: existing.accent,
+                    rail_density: existing.rail_density,
                     language: existing.language,
                     reader_prefs: existing.reader_prefs,
                     site_zoom: existing.site_zoom,
