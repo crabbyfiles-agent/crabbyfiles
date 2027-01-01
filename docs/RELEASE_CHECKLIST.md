@@ -4876,6 +4876,53 @@ and does not imply that every planned asset shipped.
       this box stays unchecked; the icon-cache
       `index.theme` gap named earlier also
       remains.)
+      (2027-01-01 partial, main `cc0026d15`:
+      grid-pointer-selection-depth partial: offline release
+      `crabbyfiles` cargo-fresh under Xvfb
+      1280x800 (window 1180x760), fresh HOME
+      with grid view seeded and preview pane
+      off, wizard suppressed, index/nearby/
+      watch disabled, scratch fixture
+      f00.txt..f05.txt 104,000 B each +
+      sub/inner.txt 97,500 B, synthetic X11
+      `XSendEvent` button-1 clicks with
+      pointer warp/motion and key events,
+      raw-frame SHA-256 hashes (ffmpeg
+      x11grab grayscale), external X
+      CLIPBOARD readback and on-disk
+      assertions, run twice with identical
+      outcomes: 12/12 checks both runs —
+      baseline stable, plain click on the
+      f00 cell (col 1) distinct with
+      copy-path exactly the f00 path
+      externally, Ctrl+click f02 (col 3)
+      copy-path exactly f00+f02 paths,
+      Ctrl+click f02 again toggled it out
+      (copy-path f00 only), plain click f00
+      re-anchored and Shift+click f03
+      (col 4) copy-path exactly
+      f00..f03 paths, double-click the sub
+      folder cell (col 0) navigated in
+      distinct, click inner copy-path
+      exactly the sub/inner.txt path,
+      Alt+Left back distinct, click f00
+      copy-path exactly the f00 path again,
+      fixture byte-identical, alive at end
+      (RSS 19,760 / 19,876 kB). Frame
+      hashes differ between runs because
+      the scratch path shown differs;
+      outcomes are the identical part.
+      Calibration: shift-range anchors at
+      the last Ctrl+click, so the recorded
+      runs re-anchored with a plain click
+      first. Closes the grid pointer
+      selection gap (grid keyboard
+      navigation measured earlier).
+      Hands-on smoke in a real desktop
+      session is still owed, so this box
+      stays unchecked; the icon-cache
+      `index.theme` gap named earlier also
+      remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
