@@ -1116,3 +1116,413 @@ mod proof22_tests {
         );
     }
 }
+
+// ------------------------------------------------------------ Notify request planning
+
+/// Scan bounds for the Notify planner, stricter than the
+/// live handler: past a bound is truncated, never walked.
+pub const MAX_NOTIFY_PLAN_TEXT_BYTES: usize = 16_384;
+pub const MAX_NOTIFY_PLAN_HINTS: usize = 64;
+pub const MAX_NOTIFY_PLAN_ACTION_STRINGS: usize = 128;
+pub const MAX_NOTIFY_PLAN_EXISTING_IDS: usize = 4_096;
+/// Action pairs the live handler considers before the
+/// center keeps at most three valid, deduped actions.
+const MAX_NOTIFY_PLAN_ACTION_PAIRS: usize = 16;
+
+/// What a `replaces_id` would do against the current
+/// center contents, mirroring `NotificationCenter::upsert`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplacesPlan {
+    New,
+    ReplaceExisting { id: u32 },
+    AdoptUnknownId { id: u32 },
+}
+
+/// Expiry outcome of a Notify request, mirroring the live
+/// handler's `expire_timeout` handling exactly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpirePlan {
+    Never,
+    AtMs(i64),
+}
+
+/// Why a Notify argument vector cannot be planned. Field
+/// names are static; no argument value is echoed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotifyPlanError {
+    WrongArgCount { got: usize },
+    WrongType { field: &'static str },
+}
+
+/// Read-only projection of one `Notify` call as counts
+/// and flags only: no app/summary/body/category/hint text
+/// appears, no bus or center is touched, no well-known
+/// name is requested, and it is not wired into the live
+/// handler yet. Markup is reported stripped to text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotifyPlan {
+    pub replaces: ReplacesPlan,
+    pub urgency: Urgency,
+    pub invalid_urgency_hint: bool,
+    pub expire: ExpirePlan,
+    pub nonstandard_negative_timeout: bool,
+    pub suppressed_by_dnd: bool,
+    pub app_name_fallback: bool,
+    pub summary_chars: usize,
+    pub body_chars: usize,
+    pub markup_stripped: bool,
+    pub icon_present: bool,
+    pub category_present: bool,
+    pub resident: bool,
+    pub transient: bool,
+    pub persists: bool,
+    pub valid_actions: usize,
+    pub kept_actions: usize,
+    pub dropped_actions: usize,
+    pub unknown_hints: usize,
+    pub duplicate_hints: usize,
+    pub truncated: bool,
+}
+
+fn plan_text(raw: &str, stored_cap: usize) -> (usize, bool, bool) {
+    // (chars after stripping, truncated, markup present)
+    if raw.len() > MAX_NOTIFY_PLAN_TEXT_BYTES {
+        // Byte-scan a bounded prefix for markup only; the
+        // hostile tail is never stripped or counted whole.
+        let markup = raw.as_bytes()[..MAX_NOTIFY_PLAN_TEXT_BYTES].contains(&b'<');
+        return (stored_cap, true, markup);
+    }
+    let stripped = strip_markup(raw);
+    let chars = stripped.chars().count();
+    (chars.min(stored_cap), chars > stored_cap, stripped != raw)
+}
+
+/// Plan one `Notify` argument vector against the ids
+/// currently live in the center. Pure and total.
+pub fn plan_notify_request(
+    args: &[Value],
+    existing_ids: &[u32],
+    do_not_disturb: bool,
+    now_ms: i64,
+) -> Result<NotifyPlan, NotifyPlanError> {
+    if args.len() != 8 {
+        return Err(NotifyPlanError::WrongArgCount { got: args.len() });
+    }
+    let wrong = |field: &'static str| NotifyPlanError::WrongType { field };
+    let app = as_str(&args[0]).ok_or_else(|| wrong("app_name"))?;
+    let replaces_id = match &args[1] {
+        Value::UInt32(u) => *u,
+        _ => return Err(wrong("replaces_id")),
+    };
+    let icon = as_str(&args[2]).ok_or_else(|| wrong("app_icon"))?;
+    let summary = as_str(&args[3]).ok_or_else(|| wrong("summary"))?;
+    let body = as_str(&args[4]).ok_or_else(|| wrong("body"))?;
+    let action_items = match &args[5] {
+        Value::Array { items, .. } => items,
+        _ => return Err(wrong("actions")),
+    };
+    let hint_items = match &args[6] {
+        Value::Array { items, .. } => items,
+        _ => return Err(wrong("hints")),
+    };
+    let expire_timeout = match &args[7] {
+        Value::Int32(i) => *i,
+        _ => return Err(wrong("expire_timeout")),
+    };
+
+    let mut truncated = false;
+
+    // Hints: first known key wins (as live); unknown keys
+    // are counted, never stored.
+    const KNOWN_HINTS: [&str; 7] = [
+        "urgency",
+        "category",
+        "desktop-entry",
+        "image-path",
+        "resident",
+        "transient",
+        "action-icons",
+    ];
+    let mut seen_hints = [false; KNOWN_HINTS.len()];
+    let (mut unknown_hints, mut duplicate_hints) = (0usize, 0usize);
+    let mut urgency = Urgency::Normal;
+    let mut invalid_urgency_hint = false;
+    let (mut resident, mut transient) = (false, false);
+    let mut category_present = false;
+    let mut image_path_present = false;
+    truncated |= hint_items.len() > MAX_NOTIFY_PLAN_HINTS;
+    for item in hint_items.iter().take(MAX_NOTIFY_PLAN_HINTS) {
+        let Value::DictEntry(k, val) = item else {
+            return Err(wrong("hints"));
+        };
+        let key = as_str(k).ok_or_else(|| wrong("hints"))?;
+        let value = match &**val {
+            Value::Variant { value, .. } => &**value,
+            other => other,
+        };
+        let Some(idx) = KNOWN_HINTS.iter().position(|h| *h == key) else {
+            unknown_hints = unknown_hints.saturating_add(1);
+            continue;
+        };
+        if seen_hints[idx] {
+            duplicate_hints = duplicate_hints.saturating_add(1);
+            continue;
+        }
+        seen_hints[idx] = true;
+        match key {
+            "urgency" => match value {
+                Value::Byte(0) => urgency = Urgency::Low,
+                Value::Byte(1) => urgency = Urgency::Normal,
+                Value::Byte(2) => urgency = Urgency::Critical,
+                _ => invalid_urgency_hint = true,
+            },
+            "category" => category_present = as_str(value).is_some_and(|s| !s.is_empty()),
+            "image-path" => image_path_present = as_str(value).is_some_and(|s| !s.is_empty()),
+            "resident" => resident = matches!(value, Value::Bool(true)),
+            "transient" => transient = matches!(value, Value::Bool(true)),
+            _ => {}
+        }
+    }
+
+    // Actions: (id, label) pairs, at most 16 considered as
+    // live; over-long labels drop before any stripping.
+    truncated |= action_items.len() > MAX_NOTIFY_PLAN_ACTION_STRINGS;
+    let scanned = action_items.len().min(MAX_NOTIFY_PLAN_ACTION_STRINGS);
+    let mut dropped_actions = usize::from(scanned % 2 == 1);
+    let pairs = scanned / 2;
+    let considered = pairs.min(MAX_NOTIFY_PLAN_ACTION_PAIRS);
+    dropped_actions = dropped_actions.saturating_add(pairs - considered);
+    let mut valid_ids: Vec<&str> = Vec::new();
+    let mut valid_actions = 0usize;
+    for pair in 0..considered {
+        let (Some(id), Some(label)) = (
+            as_str(&action_items[pair * 2]),
+            as_str(&action_items[pair * 2 + 1]),
+        ) else {
+            return Err(wrong("actions"));
+        };
+        let valid = label.len() <= 1_024
+            && NotificationAction::new(id, &truncate_chars(&strip_markup(label), 40)).is_some();
+        if valid {
+            valid_actions = valid_actions.saturating_add(1);
+            if valid_ids.contains(&id) {
+                dropped_actions = dropped_actions.saturating_add(1);
+            } else {
+                valid_ids.push(id);
+            }
+        } else {
+            dropped_actions = dropped_actions.saturating_add(1);
+        }
+    }
+    let kept_actions = valid_ids.len().min(3);
+    dropped_actions = dropped_actions.saturating_add(valid_ids.len() - kept_actions);
+
+    truncated |= existing_ids.len() > MAX_NOTIFY_PLAN_EXISTING_IDS;
+    let replaces = if replaces_id == 0 {
+        ReplacesPlan::New
+    } else if existing_ids
+        .iter()
+        .take(MAX_NOTIFY_PLAN_EXISTING_IDS)
+        .any(|id| *id == replaces_id)
+    {
+        ReplacesPlan::ReplaceExisting { id: replaces_id }
+    } else {
+        ReplacesPlan::AdoptUnknownId { id: replaces_id }
+    };
+
+    let expire = match expire_timeout {
+        0 => ExpirePlan::Never,
+        t if t > 0 => ExpirePlan::AtMs(now_ms.saturating_add(i64::from(t))),
+        _ => match urgency {
+            Urgency::Low => ExpirePlan::AtMs(now_ms.saturating_add(DEFAULT_TIMEOUT_LOW_MS)),
+            Urgency::Normal => ExpirePlan::AtMs(now_ms.saturating_add(DEFAULT_TIMEOUT_NORMAL_MS)),
+            Urgency::Critical => ExpirePlan::Never,
+        },
+    };
+
+    let (summary_chars, summary_trunc, summary_markup) = plan_text(summary, 512);
+    let (body_chars, body_trunc, body_markup) = plan_text(body, 4_096);
+    truncated = truncated || summary_trunc || body_trunc;
+
+    Ok(NotifyPlan {
+        replaces,
+        urgency,
+        invalid_urgency_hint,
+        expire,
+        nonstandard_negative_timeout: expire_timeout < -1,
+        suppressed_by_dnd: do_not_disturb && urgency != Urgency::Critical,
+        app_name_fallback: app.trim().is_empty(),
+        summary_chars,
+        body_chars,
+        markup_stripped: summary_markup || body_markup,
+        icon_present: !icon.is_empty() || image_path_present,
+        category_present,
+        resident,
+        transient,
+        persists: !transient,
+        valid_actions,
+        kept_actions,
+        dropped_actions,
+        unknown_hints,
+        duplicate_hints,
+        truncated,
+    })
+}
+
+#[cfg(test)]
+mod notify_plan_tests {
+    use super::*;
+    use platform::dbus::Value as V;
+
+    fn hint(key: &str, value: V) -> (V, V) {
+        (V::String(key.into()), V::variant(value).unwrap())
+    }
+    fn args(replaces: u32, body: &str, actions: Vec<V>, hints: Vec<(V, V)>, expire: i32) -> Vec<V> {
+        vec![
+            V::String("Files".into()),
+            V::UInt32(replaces),
+            V::String(String::new()),
+            V::String("Done".into()),
+            V::String(body.into()),
+            V::array("s", actions),
+            V::dict("s", "v", hints),
+            V::Int32(expire),
+        ]
+    }
+    fn s(v: &str) -> V {
+        V::String(v.into())
+    }
+
+    #[test]
+    fn benign_critical_plan_is_exact_and_text_free() {
+        let plan = plan_notify_request(
+            &args(
+                7,
+                "<b>3</b> files &amp; folders",
+                vec![s("default"), s("Open"), s("dismiss"), s("Dismiss")],
+                vec![
+                    hint("urgency", V::Byte(2)),
+                    hint("category", s("transfer.complete")),
+                    hint("resident", V::Bool(true)),
+                ],
+                -1,
+            ),
+            &[7, 9],
+            true,
+            1_000_000,
+        )
+        .unwrap();
+        assert_eq!(plan.replaces, ReplacesPlan::ReplaceExisting { id: 7 });
+        assert_eq!(plan.urgency, Urgency::Critical);
+        assert_eq!(plan.expire, ExpirePlan::Never);
+        assert!(!plan.suppressed_by_dnd);
+        assert_eq!(plan.summary_chars, 4);
+        assert_eq!(plan.body_chars, "3 files & folders".chars().count());
+        assert!(plan.markup_stripped && plan.category_present && plan.persists);
+        assert_eq!(
+            (plan.valid_actions, plan.kept_actions, plan.dropped_actions),
+            (2, 2, 0)
+        );
+        assert!(!plan.truncated);
+        let debug = format!("{plan:?}");
+        assert!(!debug.contains("Files") && !debug.contains("transfer.complete"));
+    }
+
+    #[test]
+    fn replaces_expire_and_invalid_args_match_live_semantics() {
+        let plan = |replaces, expire, urgency| {
+            plan_notify_request(
+                &args(
+                    replaces,
+                    "",
+                    vec![],
+                    vec![hint("urgency", V::Byte(urgency))],
+                    expire,
+                ),
+                &[5],
+                false,
+                i64::MAX - 10,
+            )
+            .unwrap()
+        };
+        assert_eq!(plan(0, 0, 1).replaces, ReplacesPlan::New);
+        assert_eq!(
+            plan(42, 0, 1).replaces,
+            ReplacesPlan::AdoptUnknownId { id: 42 }
+        );
+        assert_eq!(plan(5, 0, 1).expire, ExpirePlan::Never);
+        assert_eq!(plan(5, 60_000, 1).expire, ExpirePlan::AtMs(i64::MAX));
+        assert!(plan(5, -99, 1).nonstandard_negative_timeout);
+        assert_eq!(
+            plan_notify_request(&[], &[], false, 0),
+            Err(NotifyPlanError::WrongArgCount { got: 0 })
+        );
+        let mut bad = args(0, "", vec![], vec![], 0);
+        bad[1] = s("7");
+        assert_eq!(
+            plan_notify_request(&bad, &[], false, 0),
+            Err(NotifyPlanError::WrongType {
+                field: "replaces_id"
+            })
+        );
+    }
+
+    #[test]
+    fn hostile_floods_are_bounded_and_counted() {
+        let body = "<b>".repeat(400_000);
+        let actions: Vec<V> = (0..10_000).map(|i| s(&format!("a{i}"))).collect();
+        let hints: Vec<(V, V)> = (0..10_000)
+            .map(|i| hint(&format!("x-hint-{i}"), V::Bool(true)))
+            .collect();
+        let existing: Vec<u32> = (0..100_000).collect();
+        let plan = plan_notify_request(
+            &args(999_999, &body, actions, hints, -1),
+            &existing,
+            true,
+            0,
+        )
+        .unwrap();
+        assert!(plan.truncated && plan.markup_stripped);
+        assert_eq!(plan.body_chars, 4_096);
+        assert_eq!(plan.unknown_hints, MAX_NOTIFY_PLAN_HINTS);
+        assert!(plan.dropped_actions >= 48 && plan.suppressed_by_dnd);
+        assert_eq!(plan.replaces, ReplacesPlan::AdoptUnknownId { id: 999_999 });
+    }
+
+    #[test]
+    fn duplicate_and_invalid_hints_and_actions_are_counted() {
+        let plan = plan_notify_request(
+            &args(
+                0,
+                "",
+                vec![
+                    s("open"),
+                    s("Open"),
+                    s("open"),
+                    s("Again"),
+                    s("bad id!"),
+                    s("No"),
+                    s("x"),
+                ],
+                vec![
+                    hint("urgency", V::Byte(9)),
+                    hint("urgency", V::Byte(2)),
+                    hint("transient", V::Bool(true)),
+                ],
+                5_000,
+            ),
+            &[],
+            false,
+            100,
+        )
+        .unwrap();
+        assert_eq!(plan.urgency, Urgency::Normal);
+        assert!(plan.invalid_urgency_hint && plan.transient && !plan.persists);
+        assert_eq!(plan.duplicate_hints, 1);
+        assert_eq!(
+            (plan.valid_actions, plan.kept_actions, plan.dropped_actions),
+            (2, 1, 3)
+        );
+        assert_eq!(plan.expire, ExpirePlan::AtMs(5_100));
+    }
+}
