@@ -1888,6 +1888,56 @@ and does not imply that every planned asset shipped.
       stays unchecked; the icon-cache
       `index.theme` gap named earlier
       also remains.)
+      (2026-12-31 real-binary index-
+      cache-depth partial, main
+      `674606d94`: offline release
+      `crabbyfiles` (cargo-fresh) under
+      Xvfb 1280x800, fresh HOME, wizard
+      suppressed, nearby/watch
+      disabled, index bounded to the
+      fixture via `CRABBY_INDEX_ROOT`
+      with `CRABBY_INDEX_FILE` in
+      scratch, `alpha.txt`/`beta.txt`/
+      `sub/inner.txt` fixture,
+      synthetic X11 `XSendEvent` keys,
+      raw-frame SHA-256 hashes (ffmpeg
+      x11grab, grayscale) and on-disk
+      assertions, run twice with
+      identical outcomes, 13/13 checks
+      both runs — background index
+      built the scratch index file
+      (1,967 bytes both runs),
+      baseline frame stable across two
+      captures, command palette
+      "Search Index & Thumbnail Cache"
+      opened the dialog, B cycled the
+      thumbnail budget 16 to 32 MiB
+      persisted as
+      `thumb_budget_mb = 32` in
+      settings, T cleared thumbnails
+      (note frame changed), R armed
+      the rebuild confirmation, and
+      Escape closed restoring the
+      exact baseline frame hash;
+      reopening and pressing R twice
+      rebuilt the index (scratch index
+      file rewritten, mtime advanced)
+      and Escape again restored the
+      exact baseline frame hash,
+      fixture files byte-identical,
+      alive at end (RSS 26,028 /
+      29,312 kB). Frame hashes differ
+      between runs because the scratch
+      path shown in the window
+      differs; outcomes are the
+      identical part. Cancel of a
+      long build and delete-index were
+      not exercised. Hands-on smoke in
+      a real desktop session is still
+      owed, so this box stays
+      unchecked; the icon-cache
+      `index.theme` gap named earlier
+      also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
