@@ -1385,6 +1385,299 @@ impl A11yRuntime {
     }
 }
 
+// ------------------------------------------------------------------
+// Input-state snapshot, diff, and announcement planning
+// ------------------------------------------------------------------
+
+/// How many announcements a single diff may plan. A settings
+pub const MAX_PLANNED_ANNOUNCEMENTS: usize = 8;
+
+/// Dropped-announcement count as reported in a snapshot:
+const MAX_REPORTED_DROPPED: u64 = 1_000_000;
+
+fn mods_count(mods: Mods) -> u8 {
+    mods.shift as u8 + mods.ctrl as u8 + mods.alt as u8 + mods.meta as u8
+}
+
+/// Modifier transition between two observations: which
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ModsTransition {
+    pub pressed: Mods,
+    pub released: Mods,
+}
+
+impl ModsTransition {
+    pub fn between(before: Mods, after: Mods) -> Self {
+        ModsTransition {
+            pressed: after.without(before),
+            released: before.without(after),
+        }
+    }
+
+    pub fn is_empty(self) -> bool {
+        !self.pressed.any() && !self.released.any()
+    }
+}
+
+/// A text-free digest of the whole accessibility/input
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct A11yInputSnapshot {
+    pub sticky_enabled: bool,
+    pub sticky_active: Mods,
+    pub sticky_locked: Mods,
+    pub filter_held: usize,
+    pub filter_delivered: usize,
+    pub mouse_drag_locked: bool,
+    pub mouse_button: MouseButtonKind,
+    pub dwell_progress_pct: u8,
+    pub announcements_queued: usize,
+    pub announcements_low: usize,
+    pub announcements_normal: usize,
+    pub announcements_high: usize,
+    pub oldest_announcement_ms: Option<u64>,
+    pub announcements_dropped: u64,
+    pub caption_present: bool,
+    pub osk_shift: bool,
+    pub osk_caps: bool,
+    pub osk_symbols: bool,
+}
+
+impl A11yInputSnapshot {
+    pub fn of(runtime: &A11yRuntime) -> Self {
+        let mut low = 0usize;
+        let mut normal = 0usize;
+        let mut high = 0usize;
+        // The queue is capped at MAX_ANNOUNCEMENTS by the
+        // announcer; take() keeps this scan bounded even if
+        // that invariant is ever broken by a future edit.
+        for (_, priority, _) in runtime.announcer.queue.iter().take(MAX_ANNOUNCEMENTS) {
+            match priority {
+                AnnouncePriority::Low => low += 1,
+                AnnouncePriority::Normal => normal += 1,
+                AnnouncePriority::High => high += 1,
+            }
+        }
+        let dwell = runtime.dwell_progress;
+        A11yInputSnapshot {
+            sticky_enabled: runtime.sticky.enabled,
+            sticky_active: runtime.sticky.active(),
+            sticky_locked: runtime.sticky.is_locked(),
+            filter_held: runtime.filter.held.len().min(32),
+            filter_delivered: runtime
+                .filter
+                .held
+                .iter()
+                .take(32)
+                .filter(|h| h.delivered)
+                .count(),
+            mouse_drag_locked: runtime.mouse_keys.drag_locked,
+            mouse_button: runtime.mouse_keys.button,
+            dwell_progress_pct: if dwell.is_finite() {
+                (dwell.clamp(0.0, 1.0) * 100.0) as u8
+            } else {
+                0
+            },
+            announcements_queued: low + normal + high,
+            announcements_low: low,
+            announcements_normal: normal,
+            announcements_high: high,
+            oldest_announcement_ms: runtime.announcer.queue.front().map(|(_, _, at)| *at),
+            announcements_dropped: runtime.announcer.dropped.min(MAX_REPORTED_DROPPED),
+            caption_present: runtime.announcer.caption.is_some(),
+            osk_shift: runtime.osk.shift,
+            osk_caps: runtime.osk.caps,
+            osk_symbols: runtime.osk.symbols,
+        }
+    }
+
+    pub fn is_quiescent(self) -> bool {
+        !self.sticky_active.any()
+            && self.filter_held == 0
+            && !self.mouse_drag_locked
+            && self.dwell_progress_pct == 0
+    }
+}
+
+/// What changed between two snapshots, as flags. Each flag
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct A11yInputDiff {
+    pub sticky_toggled: bool,
+    pub sticky_latched_changed: bool,
+    pub sticky_locked_changed: bool,
+    pub filter_held_changed: bool,
+    pub drag_lock_changed: bool,
+    pub mouse_button_changed: bool,
+    pub dwell_completed: bool,
+    pub announcements_dropped_increased: bool,
+    pub caption_appeared: bool,
+    pub caption_cleared: bool,
+    pub osk_layer_changed: bool,
+}
+
+impl A11yInputDiff {
+    pub fn between(before: A11yInputSnapshot, after: A11yInputSnapshot) -> Self {
+        A11yInputDiff {
+            sticky_toggled: before.sticky_enabled != after.sticky_enabled,
+            // Latched = active minus locked, on both sides.
+            sticky_latched_changed: before.sticky_active.without(before.sticky_locked)
+                != after.sticky_active.without(after.sticky_locked),
+            sticky_locked_changed: before.sticky_locked != after.sticky_locked,
+            filter_held_changed: before.filter_held != after.filter_held,
+            drag_lock_changed: before.mouse_drag_locked != after.mouse_drag_locked,
+            mouse_button_changed: before.mouse_button != after.mouse_button,
+            dwell_completed: before.dwell_progress_pct < 100 && after.dwell_progress_pct >= 100,
+            announcements_dropped_increased: after.announcements_dropped
+                > before.announcements_dropped,
+            caption_appeared: !before.caption_present && after.caption_present,
+            caption_cleared: before.caption_present && !after.caption_present,
+            osk_layer_changed: before.osk_symbols != after.osk_symbols
+                || before.osk_caps != after.osk_caps,
+        }
+    }
+
+    pub fn is_empty(self) -> bool {
+        self == A11yInputDiff::default()
+    }
+
+    pub fn announcement_plan(
+        self,
+        after: A11yInputSnapshot,
+    ) -> Vec<(AnnouncePriority, &'static str)> {
+        let mut plan: Vec<(AnnouncePriority, &'static str)> = Vec::new();
+        let mut push = |priority, text| {
+            if plan.len() < MAX_PLANNED_ANNOUNCEMENTS {
+                plan.push((priority, text));
+            }
+        };
+        if self.announcements_dropped_increased {
+            push(AnnouncePriority::High, "Some announcements were dropped");
+        }
+        if self.sticky_toggled {
+            push(
+                AnnouncePriority::Normal,
+                if after.sticky_enabled {
+                    "Sticky keys on"
+                } else {
+                    "Sticky keys off"
+                },
+            );
+        }
+        if self.sticky_locked_changed {
+            push(
+                AnnouncePriority::Normal,
+                if after.sticky_locked.any() {
+                    "Modifier locked"
+                } else {
+                    "Modifier unlocked"
+                },
+            );
+        }
+        if self.drag_lock_changed {
+            push(
+                AnnouncePriority::Normal,
+                if after.mouse_drag_locked {
+                    "Drag locked"
+                } else {
+                    "Drag released"
+                },
+            );
+        }
+        if self.dwell_completed {
+            push(AnnouncePriority::Normal, "Dwell click");
+        }
+        if self.sticky_latched_changed && after.sticky_active.any() {
+            push(AnnouncePriority::Low, "Modifier latched");
+        }
+        if self.mouse_button_changed {
+            push(AnnouncePriority::Low, "Mouse button changed");
+        }
+        if self.osk_layer_changed {
+            push(AnnouncePriority::Low, "Keyboard layer changed");
+        }
+        if self.caption_appeared {
+            push(AnnouncePriority::Low, "Caption shown");
+        }
+        plan
+    }
+}
+
+#[cfg(test)]
+mod shell_scope_a11y_tests {
+    use super::*;
+
+    #[test]
+    fn shell_scope_mods_transition_is_set_arithmetic() {
+        let before = Mods {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+        let after = Mods {
+            shift: true,
+            alt: true,
+            ..Default::default()
+        };
+        let t = ModsTransition::between(before, after);
+        assert!(t.pressed.alt && !t.pressed.ctrl);
+        assert!(t.released.ctrl && !t.released.shift);
+        assert!(!t.is_empty());
+        assert!(ModsTransition::between(before, before).is_empty());
+    }
+
+    #[test]
+    fn shell_scope_snapshot_is_text_free_and_quiescent_after_clear() {
+        let mut rt = A11yRuntime::default();
+        rt.sticky.enabled = true;
+        rt.sticky.modifier_pressed(
+            Mods {
+                ctrl: true,
+                ..Default::default()
+            },
+            0,
+            true,
+            true,
+        );
+        rt.mouse_keys.drag_locked = true;
+        rt.dwell_progress = f32::NAN;
+        let snap = A11yInputSnapshot::of(&rt);
+        assert_eq!(mods_count(snap.sticky_active), 1);
+        assert_eq!(snap.dwell_progress_pct, 0, "NaN never reads complete");
+        assert!(!snap.is_quiescent());
+        rt.clear_transient();
+        assert!(A11yInputSnapshot::of(&rt).is_quiescent());
+    }
+
+    #[test]
+    fn shell_scope_diff_plan_is_capped_fixed_strings() {
+        let before = A11yInputSnapshot::default();
+        let mut after = A11yInputSnapshot {
+            sticky_enabled: true,
+            sticky_active: Mods {
+                ctrl: true,
+                ..Default::default()
+            },
+            sticky_locked: Mods {
+                ctrl: true,
+                ..Default::default()
+            },
+            mouse_drag_locked: true,
+            dwell_progress_pct: 100,
+            announcements_dropped: 3,
+            caption_present: true,
+            osk_symbols: true,
+            ..Default::default()
+        };
+        after.mouse_button = MouseButtonKind::Right;
+        let diff = A11yInputDiff::between(before, after);
+        assert!(!diff.is_empty());
+        let plan = diff.announcement_plan(after);
+        assert!(plan.len() <= MAX_PLANNED_ANNOUNCEMENTS);
+        assert_eq!(plan[0].0, AnnouncePriority::High);
+        assert!(plan.iter().any(|(_, t)| *t == "Sticky keys on"));
+        assert!(A11yInputDiff::between(after, after).is_empty());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
