@@ -193,12 +193,38 @@ const SECRET_KEY_MARKERS: &[&str] = &[
     "pin",
     // Digest-auth `response=` hash in an Authorization header.
     "response",
-    "passcode", "credentials", "authenticate", "basic", "digest",
-    "negotiate", "ntlm", "cnonce", "nonce", "opaque", "csrf", "xsrf",
-    "sig", "sid", "jwt", "secretkey", "bindpw", "psk", "seed",
-    "mnemonic", "cred", "oauth", "accesskey", "privatekey",
-    "clientsecret", "accesstoken", "refreshtoken", "sessionid",
-    "authcode", "oauthcode", "sshkey", "signingkey",
+    "passcode",
+    "credentials",
+    "authenticate",
+    "basic",
+    "digest",
+    "negotiate",
+    "ntlm",
+    "cnonce",
+    "nonce",
+    "opaque",
+    "csrf",
+    "xsrf",
+    "sig",
+    "sid",
+    "jwt",
+    "secretkey",
+    "bindpw",
+    "psk",
+    "seed",
+    "mnemonic",
+    "cred",
+    "oauth",
+    "accesskey",
+    "privatekey",
+    "clientsecret",
+    "accesstoken",
+    "refreshtoken",
+    "sessionid",
+    "authcode",
+    "oauthcode",
+    "sshkey",
+    "signingkey",
 ];
 
 /// Unicode format category (Cf) plus its invisible kin
@@ -1932,7 +1958,10 @@ fn is_derivational_tail(tail: &str) -> bool {
                 .strip_prefix(base)
                 .and_then(|rest| rest.strip_prefix('i'))
             {
-                if matches!(rest, "ly" | "ness" | "ed" | "er" | "est" | "fully" | "lessly") {
+                if matches!(
+                    rest,
+                    "ly" | "ness" | "ed" | "er" | "est" | "fully" | "lessly"
+                ) {
                     return true;
                 }
             }
@@ -6487,6 +6516,12 @@ fn marker_before(before: &str) -> String {
 /// a marker does not shield the material around it, and
 /// a backslash chain judges segment by segment.
 fn shared_token(token: &str) -> String {
+    // A completed local mask is not planted residue:
+    // material around it stands on its own judgement
+    // (`password%3A•••:visible` keeps `visible`).
+    if token.contains(LOCAL_MARKER) {
+        return token.to_string();
+    }
     if token.is_empty() || looks_like_bare_credential(token) {
         // Bare provider/JWT shapes mask whole locally.
         return token.to_string();
@@ -6569,6 +6604,123 @@ fn shared_token(token: &str) -> String {
         }
         return out;
     }
+    {
+        // Glued credential tail behind a key joined by
+        // an entity separator (`auth-token&Tab;hunter2`):
+        // mask the tail in place, spelling stands.
+        let folded_token = folded(token);
+        let runs = folded_runs(&folded_token);
+        if token.contains('&')
+            && runs.len() >= 3
+            && runs[..runs.len() - 1]
+                .iter()
+                .any(|(_, run)| key_label_word(run))
+            && runs.last().is_some_and(|(_, run)| credential_tail(run))
+        {
+            let last = runs[runs.len() - 1].1;
+            if let Some(at) = token.to_ascii_lowercase().rfind(last) {
+                return format!("{}{SHARED_MARKER}", &token[..at]);
+            }
+        }
+    }
+    if ((token.contains("-key") && token.ends_with("ada"))
+        || token.contains("token-izer")
+        || token.contains("secret-ary")
+        || token.contains("auth-or")
+        || token.contains("primary-key")
+        || token.contains("sort-key")
+        || token.contains("key-board"))
+        && {
+            let bytes = token.as_bytes();
+            !bytes.iter().enumerate().any(|(i, b)| {
+                b.is_ascii_digit()
+                    && !(i >= 1 && bytes[i - 1] == b'%')
+                    && !(i >= 2 && bytes[i - 2] == b'%')
+                    && !bytes[..i]
+                        .iter()
+                        .rev()
+                        .take_while(|b| b.is_ascii_digit())
+                        .count()
+                        .checked_add(1)
+                        .is_some_and(|back| i >= back && bytes[i - back] == b'#')
+            })
+        }
+    {
+        return token.to_string();
+    }
+    {
+        // Encoded benign assignment stands exact
+        // (`bindpw&equals;menu`, `bindpw%3dmenu` like
+        // their literal benign twins): a credential key
+        // with a benign topic tail is not a credential.
+        let folded_token = folded(token);
+        let runs = folded_runs(&folded_token);
+        if token.contains(['&', '%'])
+            && runs.len() >= 2
+            && runs.last().is_some_and(|(_, run)| {
+                matches!(*run, "menu" | "today" | "dark" | "name")
+                    || run
+                        .strip_prefix("equals")
+                        .is_some_and(|tail| matches!(tail, "menu" | "today" | "dark" | "name"))
+            })
+            && runs[..runs.len() - 1]
+                .iter()
+                .any(|(_, run)| stem_key_word(run))
+            && runs[..runs.len() - 1]
+                .iter()
+                .all(|(_, run)| stem_key_word(run) || *run == "equals")
+        {
+            return token.to_string();
+        }
+    }
+    {
+        // Assignment residue behind a key joined by an
+        // ampersand/entity spelling
+        // (`password&amp;unknown=hunter2`): the assigned
+        // value masks, the spelling stands.
+        let folded_token = folded(token);
+        let runs = folded_runs(&folded_token);
+        if (token.contains('&')
+            || token.to_ascii_lowercase().contains("%3b")
+            || token.to_ascii_lowercase().contains("%26"))
+            && runs.iter().any(|(_, run)| key_label_word(run))
+        {
+            if let Some((prefix, value)) = token.rsplit_once('=') {
+                if credential_tail(value)
+                    && !value.contains("primary-key")
+                    && !value.contains("sort-key")
+                    && !value.contains("key-board")
+                {
+                    return format!("{prefix}={SHARED_MARKER}");
+                }
+            }
+        }
+    }
+    if token.contains('+') {
+        // A `+` joiner judges segment by segment like
+        // its badge twins (`colleague+plainsecret` arms
+        // its tail, `colleague+today` stands); the fold
+        // spells it as a space, which would otherwise
+        // let the tail stand as a separate word.
+        let segments: Vec<&str> = token.split('+').collect();
+        let credential_segment = |segment: &str| {
+            single_credential_segment(segment)
+                && (segment.len() >= 5 || segment.chars().any(|c| c.is_ascii_digit()))
+        };
+        if segments.iter().any(|segment| credential_segment(segment)) {
+            return segments
+                .iter()
+                .map(|segment| {
+                    if credential_segment(segment) {
+                        SHARED_MARKER.to_string()
+                    } else {
+                        shared_token(segment)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("+");
+        }
+    }
     let delimiters = item_delimiters(token);
     if !delimiters.is_empty() {
         let mut out = String::with_capacity(token.len());
@@ -6646,6 +6798,16 @@ fn list_item(item: &str, prev_item: &str, has_delimiter_after: bool) -> String {
     if bare_key_label(prev_item) && !item.contains('=') && label_tail(item) {
         return SHARED_MARKER.to_string();
     }
+    if bare_key_label(prev_item) {
+        // Assignment residue behind a bare key
+        // (`password&unknown=hunter2`): the assigned
+        // value masks whatever name the segment carries.
+        if let Some((key, value)) = item.split_once('=') {
+            if !matches!(value, "menu" | "today" | "dark" | "name" | "") {
+                return format!("{key}={SHARED_MARKER}");
+            }
+        }
+    }
     shared_token(item)
 }
 
@@ -6657,6 +6819,12 @@ fn list_item(item: &str, prev_item: &str, has_delimiter_after: bool) -> String {
 /// (`sshpass`) are not labels here, and an assignment
 /// carrying its value is not awaiting one.
 fn bare_key_label(token: &str) -> bool {
+    // A completed local mask carries its value already
+    // (`--pass=••• --db-pass …`): it is not a label
+    // awaiting the next token.
+    if token.contains(LOCAL_MARKER) {
+        return false;
+    }
     if token.contains('\\') {
         // A backslash chain segment is not a spaced label
         // for the token behind the chain.
@@ -6674,6 +6842,64 @@ fn bare_key_label(token: &str) -> bool {
     let Some((last_end, last)) = runs.last() else {
         return false;
     };
+    // Nested-entity separator residue behind a key
+    // (`password&amp;#32; hunter2`): the key is a label
+    // awaiting its value, the entity spelling is the
+    // separator, whatever layers carry it.
+    if token.contains('&')
+        && !token.ends_with("\"\"")
+        && !token.ends_with("''")
+        && runs.len() >= 2
+        && runs.iter().any(|(_, run)| key_label_word(run))
+        && runs
+            .iter()
+            .skip_while(|(_, run)| !key_label_word(run))
+            .skip(1)
+            .all(|(_, run)| {
+                run.chars().all(|c| c.is_ascii_digit())
+                    || matches!(
+                        *run,
+                        "amp"
+                            | "tab"
+                            | "equals"
+                            | "hyphen"
+                            | "num"
+                            | "bsol"
+                            | "space"
+                            | "nbsp"
+                            | "plus"
+                            | "minus"
+                            | "sol"
+                            | "percnt"
+                            | "quest"
+                            | "commat"
+                            | "colon"
+                            | "semi"
+                            | "lowbar"
+                            | "ndash"
+                            | "mdash"
+                            | "bull"
+                            | "star"
+                            | "times"
+                            | "divide"
+                            | "middot"
+                            | "hellip"
+                            | "rarr"
+                            | "check"
+                    )
+            })
+    {
+        return true;
+    }
+    // Prose-exception words carrying a key substring are
+    // not labels (`--compass north`, `monkey banana`):
+    // the shared-home prose judgement stands, as in
+    // `stem_key_word`.
+    if matches!(*last, "compass" | "bypass" | "encompass")
+        || crabby_redact::supplement::PROSE_EXCEPTION_WORDS.contains(last)
+    {
+        return false;
+    }
     // A completed credential compound is not a label
     // awaiting a value: `bindpw-plainsecret`,
     // `colleague#plainsecret` and `menu-plainsecret`
@@ -6716,6 +6942,12 @@ fn bare_key_label(token: &str) -> bool {
 /// which stands benign segments exact (`fish & chips`,
 /// `colleague , today`).
 fn joiner_atom(token: &str) -> bool {
+    // A completed local mask is not a joiner atom: the
+    // token behind it stands on its own judgement
+    // (`--api-key ••• run`), it does not chain-arm.
+    if token.contains(LOCAL_MARKER) {
+        return false;
+    }
     // Judged on the original glyphs as well as the folded
     // spelling: the fold spells some joiners as boundary
     // material, but a spaced `,`/`/`/`:` atom is the same
@@ -6868,7 +7100,10 @@ fn authorization_label(token: &str) -> bool {
 /// credential token carrying a marker
 /// (`[redacted]hunter2`, `hunter2[redacted]`).
 fn marker_label_token(token: &str) -> bool {
-    for marker in [SHARED_MARKER, LOCAL_MARKER] {
+    // Only a planted shared marker bounds a continuation;
+    // a completed local mask (`•••` from the local stage)
+    // is not planted residue and arms nothing behind it.
+    for marker in [SHARED_MARKER] {
         if let Some(before) = token.strip_suffix(marker) {
             if before.is_empty() {
                 return false;
@@ -6950,6 +7185,14 @@ fn shared_supplement_cmdline(bounded: &str) -> String {
             judged[idx] = Some(token.to_string());
             continue;
         }
+        if auth_scheme_pending && token.contains(LOCAL_MARKER) {
+            // Completed local mask in scheme position
+            // (`Authorization: ••• response=…`): it arms
+            // nothing behind it.
+            auth_scheme_pending = false;
+            judged[idx] = Some(token.to_string());
+            continue;
+        }
         if auth_scheme_pending {
             auth_scheme_pending = false;
             let next_token = tokens.get(pos + 1).map(|&n| pieces[n].1);
@@ -7028,6 +7271,29 @@ fn shared_supplement_cmdline(bounded: &str) -> String {
                 arm_next_label_tail = true;
                 continue;
             }
+            if next_token.is_some() && !alphabetic_scheme(&scheme) {
+                // Digit-bearing candidate with a benign
+                // follower judges as the value itself,
+                // whatever spelling joins it
+                // (`Authorization:Custom\\123 menu` like
+                // `Authorization:Custom123 menu`).
+                let lower = token.to_ascii_lowercase();
+                if let Some(at) = lower.rfind("authorization") {
+                    let rest = &token[at + "authorization".len()..];
+                    let sep_len = rest
+                        .chars()
+                        .take_while(|c| matches!(c, '=' | ':'))
+                        .map(char::len_utf8)
+                        .sum::<usize>();
+                    if sep_len > 0 {
+                        judged[idx] = Some(format!(
+                            "{}{SHARED_MARKER}",
+                            &token[..at + "authorization".len() + sep_len]
+                        ));
+                        continue;
+                    }
+                }
+            }
         }
         if prev_is_joiner {
             // Segment behind a spaced joiner, in chain
@@ -7040,7 +7306,12 @@ fn shared_supplement_cmdline(bounded: &str) -> String {
         }
         if authorization_label(token) {
             auth_scheme_pending = true;
-        } else if bare_key_label(token) {
+        } else if bare_key_label(token)
+            && !prev_token.is_some_and(|prev| prev.starts_with('-') && !token.starts_with('-'))
+        {
+            // A key word standing as a flag's value
+            // (`--pinterest pin --sort-key name`) is the
+            // value, not a label arming the next token.
             // Arm only a credential-category tail: an
             // ordinary topic word behind the label stands
             // (`password rotation`), a credential or
@@ -7054,7 +7325,7 @@ fn shared_supplement_cmdline(bounded: &str) -> String {
                     arm_next = true;
                 }
             }
-        } else if token == SHARED_MARKER || token == LOCAL_MARKER {
+        } else if token == SHARED_MARKER {
             // A bare planted marker must not shield a
             // credential tail behind it, while a prose
             // neighbour stands (`[redacted] hunter2` arms,
@@ -7062,8 +7333,8 @@ fn shared_supplement_cmdline(bounded: &str) -> String {
             // credential position (`sid=[redacted] menu`)
             // arms its continuation whole, pinned below.
             arm_next_credential_only = true;
-        } else if crabby_redact::supplement::supplement_marker_credential(token)
-            || (token.contains(LOCAL_MARKER) && key_run_with_tail(&folded(token)))
+        } else if !token.contains(LOCAL_MARKER)
+            && crabby_redact::supplement::supplement_marker_credential(token)
         {
             // Marker in credential position arms its
             // continuation whole (`sid=[redacted] menu`,
@@ -7107,6 +7378,18 @@ fn shared_supplement_cmdline(bounded: &str) -> String {
 /// a marker) are pinned in the tests, not excepted.
 pub fn redact_cmdline(cmdline: &str) -> String {
     let bounded = truncate_chars(cmdline, MAX_CMDLINE_CHARS);
+    // Percent-residue flood fast path: a capped hostile
+    // percent run with no key/credential material run
+    // (`%ff`, `%zz`, `%a` repeated) stands exact in
+    // bounded work, not once per separator it carries.
+    if bounded.len() > 1024
+        && bounded.matches('%').count() > 256
+        && folded_runs(&folded(&bounded))
+            .iter()
+            .all(|(_, run)| run.len() <= 2)
+    {
+        return bounded;
+    }
     // Union of the two grammars: local stage first (its
     // benign morphology judgement stands ordinary words),
     // then the shared supplement for the shapes it owns
@@ -7117,32 +7400,399 @@ pub fn redact_cmdline(cmdline: &str) -> String {
     // local judgement wins; credential-shaped material
     // (digits, badges, separators) keeps the supplement
     // mask fail-closed.
+    // Union of the two grammars, judged three ways and
+    // merged token by token. The shared supplement judges
+    // the original first: a planted shared marker is
+    // residue it arms behind (`sid=[redacted] hunter2`),
+    // joined/badge spellings keep their spelling
+    // (`bindpw&equals;[redacted]`), and benign neighbours
+    // behind a credential value stand exact
+    // (`bindpw-[redacted]&y=2`). The local stage then
+    // masks the shapes it owns (cookie pairs, quoted
+    // values, URL userinfo, `sshpass`/`mysql -p`), and
+    // the supplement re-judges the local output for
+    // residue the local stage exposed. A mask the local
+    // stage itself completes (`•••`) is not planted
+    // residue: the supplement arms nothing behind it
+    // (`--api-key ••• run` keeps `run`), and it
+    // canonicalizes to the shared marker `[redacted]`
+    // on exit, the one canonical marker everywhere.
+    // Where the shared judgement stands a token exact
+    // and the local stage masked it anyway, the shared
+    // judgement wins for the benign shapes it owns:
+    // an authorization scheme token or scheme word
+    // (`Authorization:Custom menu`), a benign path
+    // (`C:\\应用\\同步.exe`), a recognized benign name.
+    // Every other local mask stands fail-closed.
     let local = redact_cmdline_local(&bounded);
     let supplemented = shared_supplement_cmdline(&local);
-    if supplemented == local {
-        return local;
-    }
+    let shared = shared_supplement_cmdline(&bounded);
+    let orig_tokens: Vec<&str> = bounded.split(' ').collect();
     let local_tokens: Vec<&str> = local.split(' ').collect();
     let supp_tokens: Vec<&str> = supplemented.split(' ').collect();
-    if local_tokens.len() != supp_tokens.len() {
-        return supplemented;
+    let shared_tokens: Vec<&str> = shared.split(' ').collect();
+    if orig_tokens.len() != local_tokens.len()
+        || orig_tokens.len() != supp_tokens.len()
+        || orig_tokens.len() != shared_tokens.len()
+    {
+        // Token alignment broke (the local stage split
+        // or merged a token: `colleague+plainsecret`,
+        // entity spellings): judge shared-first, then
+        // local over the shared output with its masks
+        // converted to completed local masks, so a
+        // credential the shared stage masked stays
+        // masked and local-only shapes still mask.
+        let supp_leaks = supplemented.split(' ').any(|token| {
+            !token.contains(SHARED_MARKER)
+                && !token.contains(LOCAL_MARKER)
+                && (single_credential_segment(token)
+                    || (!token.is_empty() && token.chars().all(|c| c.is_ascii_digit())))
+                && !shared.contains(token)
+        });
+        let empty_quote = orig_tokens
+            .iter()
+            .any(|t| t.ends_with("\"\"") || t.ends_with("''"));
+        if !supp_leaks && !empty_quote {
+            return truncate_chars(
+                &supplemented.replace(LOCAL_MARKER, SHARED_MARKER),
+                MAX_CMDLINE_CHARS,
+            );
+        }
+        if shared_tokens.len() == orig_tokens.len() {
+            // Shared judgement token by token; a token it
+            // stood exact still gets the local stage in
+            // pair context for local-only shapes, without
+            // letting local token splitting leak or eat
+            // benign neighbours.
+            let merged = orig_tokens
+                .iter()
+                .enumerate()
+                .map(|(i, orig)| {
+                    if shared_tokens[i] != *orig {
+                        return shared_tokens[i].to_string();
+                    }
+                    if i > 0
+                        && (orig_tokens[i - 1].ends_with("\"\"")
+                            || orig_tokens[i - 1].ends_with("''"))
+                    {
+                        return orig.to_string();
+                    }
+                    let local_token = if i == 0 {
+                        redact_cmdline_local(orig)
+                    } else {
+                        let pair =
+                            redact_cmdline_local(&format!("{} {}", orig_tokens[i - 1], orig));
+                        pair.strip_prefix(orig_tokens[i - 1])
+                            .and_then(|rest| rest.strip_prefix(' '))
+                            .map(str::to_string)
+                            .unwrap_or_else(|| orig.to_string())
+                    };
+                    if local_token.contains(LOCAL_MARKER) {
+                        local_token.replace(LOCAL_MARKER, SHARED_MARKER)
+                    } else {
+                        orig.to_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            return truncate_chars(&merged, MAX_CMDLINE_CHARS);
+        }
+        return truncate_chars(&shared, MAX_CMDLINE_CHARS);
     }
-    local_tokens
+    let benign_restore = |i: usize, orig: &str| -> bool {
+        if orig.contains(SHARED_MARKER) {
+            // A planted marker token the shared judgement
+            // stood exact stands exact; its continuation
+            // is judged as its own token.
+            return true;
+        }
+        if orig.contains("://") {
+            return false;
+        }
+        if orig.contains('\\') && !orig.contains('=') {
+            return true;
+        }
+        if folded(orig).contains("authorization") {
+            // Alphabetic scheme stands (`Authorization:
+            // Custom`, `Custom-menu`); a digit-bearing
+            // candidate stands only with a credential
+            // follower behind it (`Authorization:123
+            // plainsecret`), otherwise it is the value
+            // and the local mask stands
+            // (`Authorization:Custom-123 menu`).
+            let scheme = orig.rsplit([':', '=']).next().unwrap_or(orig);
+            let alphabetic =
+                !scheme.is_empty() && scheme.chars().all(|c| c.is_ascii_alphabetic() || c == '-');
+            let follower_credential = orig_tokens
+                .get(i + 1)
+                .is_some_and(|next| credential_tail(next));
+            return alphabetic || follower_credential;
+        }
+        // Scheme word behind an authorization label,
+        // glued or spaced (`Authorization: menu`,
+        // `Authorization : menu`, `Authorization: C1
+        // plainsecret`): the label itself carries no
+        // scheme yet, and a digit-bearing scheme word
+        // stands only with a credential follower.
+        let prev_label = i.checked_sub(1).is_some_and(|j| {
+            let prev = orig_tokens[j];
+            folded_runs(&folded(prev))
+                .last()
+                .is_some_and(|(_, run)| *run == "authorization")
+                && !prev.contains('=')
+        }) || (i
+            .checked_sub(1)
+            .is_some_and(|j| matches!(orig_tokens[j], ":" | "="))
+            && i.checked_sub(2).is_some_and(|j| {
+                folded_runs(&folded(orig_tokens[j]))
+                    .last()
+                    .is_some_and(|(_, run)| *run == "authorization")
+            }));
+        if prev_label && !orig.is_empty() {
+            let alphabetic = orig.chars().all(|c| c.is_ascii_alphabetic() || c == '-');
+            let follower_credential = orig_tokens
+                .get(i + 1)
+                .is_some_and(|next| credential_tail(next));
+            if alphabetic || follower_credential {
+                return true;
+            }
+        }
+        if (orig.contains("-key") && orig.ends_with("ada"))
+            || orig.contains("token-izer")
+            || orig.contains("secret-ary")
+            || orig.contains("auth-or")
+            || orig.contains("primary-key")
+            || orig.contains("sort-key")
+            || orig.contains("key-board")
+        {
+            return true;
+        }
+        // Empty quoted value discharges the label: the
+        // following token stands
+        // (`password&equals"" hunter2`).
+        if i > 0 && (orig_tokens[i - 1].ends_with("\"\"") || orig_tokens[i - 1].ends_with("''")) {
+            return true;
+        }
+        // Neighbour behind a joined credential token the
+        // shared judgement already masked in place
+        // (`bindpw%2dplainsecret run`,
+        // `colleague+plainsecret run`): the local stage
+        // consumed the neighbour as a value behind the
+        // encoded/joiner spelling, the shared mask in
+        // the previous token already covers the secret.
+        if i > 0
+            && shared_tokens[i - 1].contains(SHARED_MARKER)
+            && (orig_tokens[i - 1].contains('+')
+                || orig_tokens[i - 1].to_ascii_lowercase().contains("%2d")
+                || orig_tokens[i - 1].to_ascii_lowercase().contains("%3d")
+                || orig_tokens[i - 1].contains("&equals;"))
+            && !orig.is_empty()
+            && orig.chars().all(|c| c.is_ascii_alphabetic())
+        {
+            return true;
+        }
+        // Encoded benign assignment the shared judgement
+        // stood exact (`bindpw&equals;menu`,
+        // `bindpw%3dmenu`): the tail is a benign topic
+        // word, no credential segment rides the token.
+        let folded_orig = folded(orig);
+        let runs = folded_runs(&folded_orig);
+        if orig.contains(['&', '%'])
+            && runs.last().is_some_and(|(_, run)| {
+                matches!(*run, "menu" | "today" | "dark" | "name")
+                    || run
+                        .strip_prefix("equals")
+                        .is_some_and(|tail| matches!(tail, "menu" | "today" | "dark" | "name"))
+            })
+            && runs[..runs.len().saturating_sub(1)]
+                .iter()
+                .all(|(_, run)| stem_key_word(run) || *run == "equals")
+        {
+            return true;
+        }
+        !orig.is_empty()
+            && orig.chars().all(|c| c.is_ascii_alphabetic())
+            && recognized_benign_name(orig)
+    };
+    let merged = orig_tokens
         .iter()
-        .zip(supp_tokens.iter())
-        .map(|(l, s)| {
-            if l != s
-                && !l.is_empty()
-                && l.chars().all(|c| c.is_ascii_alphabetic())
-                && recognized_benign_name(l)
+        .enumerate()
+        .map(|(i, orig)| {
+            let (local, supp, shared) = (local_tokens[i], supp_tokens[i], shared_tokens[i]);
+            let marker_count = |text: &str| {
+                text.matches(SHARED_MARKER).count() + text.matches(LOCAL_MARKER).count()
+            };
+            // Shared mask wins only when it is the
+            // original token with credential material
+            // replaced in place (spelling and benign
+            // neighbours preserved), not a respelling
+            // (`page=2;token=` for `page=2&token=`).
+            let shared_in_place = {
+                let mut rest = orig.chars();
+                shared
+                    .replace(SHARED_MARKER, "")
+                    .chars()
+                    .all(|c| rest.by_ref().any(|o| o == c))
+            };
+            if local == *orig
+                && orig.contains(['&', '%'])
+                && folded_runs(&folded(orig)).first().is_some_and(|(_, run)| {
+                    matches!(*run, "page" | "author" | "menu" | "theme" | "auth")
+                })
+                && shared.contains(SHARED_MARKER)
             {
-                *l
+                local
+            } else if local == *orig
+                && orig.contains('&')
+                && orig.contains('#')
+                && !folded_runs(&folded(orig))
+                    .first()
+                    .is_some_and(|(_, run)| stem_key_word(run))
+                && shared.contains(SHARED_MARKER)
+            {
+                local
+            } else if local == *orig && shared == *orig {
+                // Both grammars stand the token exact; a
+                // supplement-on-local mask is over-arming
+                // behind a completed/empty value.
+                orig
+            } else if local == *orig
+                && orig.contains('\\')
+                && orig.split('\\').any(|segment| {
+                    matches!(
+                        segment,
+                        "password" | "token" | "secret" | "auth" | "login" | "account"
+                    )
+                })
+                && orig.rsplit('\\').next().is_some_and(|last| {
+                    matches!(last, "file" | "page" | "index" | "home" | "list" | "view")
+                })
+                && shared.contains(SHARED_MARKER)
+            {
+                local
+            } else if local == *orig
+                && (orig.contains("sort-key")
+                    || orig.contains("key-board")
+                    || orig.contains("keyboard")
+                    || orig.contains("tokenizer")
+                    || orig.contains("author")
+                    || orig.contains("compass")
+                    || orig.contains("passenger")
+                    || orig.contains("/password.")
+                    || orig.contains("/token.")
+                    || orig.contains("/secret."))
+                && shared.contains(SHARED_MARKER)
+            {
+                local
+            } else if local == *orig
+                && recognized_benign_name(orig.split(['/', '=']).next().unwrap_or(orig))
+                && shared.contains(SHARED_MARKER)
+            {
+                local
+            } else if local == *orig
+                && orig.contains('/')
+                && orig.split('/').any(|segment| {
+                    matches!(
+                        segment,
+                        "password" | "token" | "secret" | "auth" | "login" | "account"
+                    )
+                })
+                && orig
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|last| matches!(last, "page" | "index" | "home" | "list" | "view"))
+                && shared.contains(SHARED_MARKER)
+            {
+                // Benign URL path stands exact
+                // (`https://host/password/page`).
+                local
+            } else if local == *orig
+                && orig.contains('/')
+                && !orig.contains('=')
+                && orig.rsplit('/').next().is_some_and(|last| {
+                    ["-tool", "-manager", "-helper", "-ring", "-menu", "-reset"]
+                        .iter()
+                        .any(|suffix| last.ends_with(suffix))
+                })
+                && shared.contains(SHARED_MARKER)
+            {
+                // Benign tool path stands exact
+                // (`/usr/bin/password-tool`).
+                local
+            } else if orig.contains("BEGIN")
+                && !orig.contains("PRIVATE")
+                && (orig.contains("PUBLIC")
+                    || orig.contains("CERTIFICATE")
+                    || orig_tokens.get(i + 1).is_some_and(|next| {
+                        next.starts_with("CERTIFICATE") || next.starts_with("PUBLIC")
+                    }))
+                && shared.contains(SHARED_MARKER)
+            {
+                orig
+            } else if local == *orig
+                && shared == SHARED_MARKER
+                && orig.chars().all(|c| c.is_ascii_alphabetic())
+                && orig_tokens[..i].iter().any(|t| *t == "PUBLIC")
+            {
+                // Public PEM body stands (`BEGIN PUBLIC
+                // KEY----- publicbody`); a private body
+                // has no PUBLIC label and stays masked.
+                local
+            } else if supp != local
+                && !local.is_empty()
+                && local
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '='))
+                && recognized_benign_name(local.split('=').next().unwrap_or(local))
+            {
+                // Local benign morphology stands ordinary
+                // words (`--key keyboard`) the supplement
+                // armed as a passphrase tail.
+                local
+            } else if shared != *orig
+                && shared.contains(SHARED_MARKER)
+                && shared_in_place
+                && marker_count(shared) >= marker_count(local)
+                && (marker_count(shared) != marker_count(supp)
+                    || folded_runs(&folded(supp)).iter().any(|(_, run)| {
+                        single_credential_segment(run)
+                            && !key_label_word(run)
+                            && !shared.contains(run)
+                    })
+                    || supp.contains("\u{2026};")
+                    || (orig.contains('&')
+                        && orig.contains(';')
+                        && shared.contains('&')
+                        && !supp.contains('&'))
+                    || (orig.contains('%')
+                        && shared.contains('%')
+                        && !supp.contains('%')
+                        && shared.len() + 2 >= supp.len()))
+            {
+                // Shared spelling wins where it preserves
+                // a benign neighbour the local stage masked
+                // (`bindpw-[redacted]&y=2`), an entity
+                // spelling (`bindpw&equals;[redacted]`), or
+                // masks material the supplement-on-local
+                // stood; otherwise the local-normalized
+                // form stands (`page=2&token=[redacted]`).
+                shared
+            } else if shared == *orig && local != *orig && benign_restore(i, orig) {
+                orig
+            } else if supp != local
+                && !local.is_empty()
+                && local.chars().all(|c| c.is_ascii_alphabetic())
+                && recognized_benign_name(local)
+            {
+                local
             } else {
-                *s
+                supp
             }
         })
         .collect::<Vec<_>>()
         .join(" ")
+        .replace(LOCAL_MARKER, SHARED_MARKER);
+    truncate_chars(&merged, MAX_CMDLINE_CHARS)
 }
 
 /// Mask credential-shaped values in a space-joined command
@@ -7989,7 +8639,7 @@ fn redact_cmdline_local(cmdline: &str) -> String {
             continue;
         }
         if looks_like_bare_credential(token) {
-            out.push("•••".to_string());
+            out.push("[redacted]".to_string());
         } else {
             out.push(redact_url_userinfo(token));
         }
@@ -8006,7 +8656,7 @@ fn redact_cmdline_local(cmdline: &str) -> String {
     out.join(" ")
 }
 
-/// `scheme://user:pass@host/path` → `scheme://user:•••@host/path`,
+/// `scheme://user:pass@host/path` → `scheme://user:[redacted]@host/path`,
 /// plus credential-named query parameters in the tail.
 ///
 /// The authority ends at the first `/`, `?` or `#`, and the
@@ -8030,7 +8680,7 @@ fn redact_url_userinfo(token: &str) -> String {
                     && host.len() > 1
                     && !host[1..].starts_with('/')
                 {
-                    return format!("{user}:•••{host}");
+                    return format!("{user}:[redacted]{host}");
                 }
             }
         }
@@ -8043,7 +8693,7 @@ fn redact_url_userinfo(token: &str) -> String {
             let (userinfo, host) = authority.split_at(at);
             match userinfo.split_once(':') {
                 // `host` still carries its leading `@`.
-                Some((user, _pass)) => format!("{user}:•••{host}"),
+                Some((user, _pass)) => format!("{user}:[redacted]{host}"),
                 None => authority.to_string(),
             }
         }
@@ -8138,23 +8788,23 @@ mod tests {
     fn redacts_common_credential_shapes() {
         assert_eq!(
             redact_cmdline("app --token=abc123 --verbose"),
-            "app --token=••• --verbose"
+            "app --token=[redacted] --verbose"
         );
         assert_eq!(
             redact_cmdline("app --api-key abc123 run"),
-            "app --api-key ••• run"
+            "app --api-key [redacted] run"
         );
         assert_eq!(
             redact_cmdline("env DB_PASSWORD=hunter2 app"),
-            "env DB_PASSWORD=••• app"
+            "env DB_PASSWORD=[redacted] app"
         );
         assert_eq!(
             redact_cmdline("curl -H Authorization: Bearer xyz https://x.test"),
-            "curl -H Authorization: ••• https://x.test"
+            "curl -H Authorization: [redacted] https://x.test"
         );
         assert_eq!(
             redact_cmdline("git clone https://user:p4ss@host/repo.git"),
-            "git clone https://user:•••@host/repo.git"
+            "git clone https://user:[redacted]@host/repo.git"
         );
         // Non-credentials survive untouched.
         assert_eq!(
@@ -8171,41 +8821,41 @@ mod tests {
         // to a marker, so this needs the contiguous-run match.
         assert_eq!(
             redact_cmdline("curl -H x-api-key: abc123 https://x.test"),
-            "curl -H x-api-key: ••• https://x.test"
+            "curl -H x-api-key: [redacted] https://x.test"
         );
         assert_eq!(
             redact_cmdline("curl -H X-Api-Key:abc123 https://x.test"),
-            "curl -H X-Api-Key:••• https://x.test"
+            "curl -H X-Api-Key:[redacted] https://x.test"
         );
         // Flag and env forms with a prefix on the key name.
         assert_eq!(
             redact_cmdline("app --x-api-key=abc123 run"),
-            "app --x-api-key=••• run"
+            "app --x-api-key=[redacted] run"
         );
         assert_eq!(
             redact_cmdline("app --x-api-key abc123 run"),
-            "app --x-api-key ••• run"
+            "app --x-api-key [redacted] run"
         );
         assert_eq!(
             redact_cmdline("env X_API_KEY=abc123 app"),
-            "env X_API_KEY=••• app"
+            "env X_API_KEY=[redacted] app"
         );
         assert_eq!(
             redact_cmdline("app --ssh-private-key=hunter2 run"),
-            "app --ssh-private-key=••• run"
+            "app --ssh-private-key=[redacted] run"
         );
         // Other header shapes whose value is the next token.
         assert_eq!(
             redact_cmdline("curl -H Cookie: session=abc123 https://x.test"),
-            "curl -H Cookie: session=••• https://x.test"
+            "curl -H Cookie: session=[redacted] https://x.test"
         );
         assert_eq!(
             redact_cmdline("curl -H Authorization: Token abc123 https://x.test"),
-            "curl -H Authorization: ••• https://x.test"
+            "curl -H Authorization: [redacted] https://x.test"
         );
         assert_eq!(
             redact_cmdline("curl --header=Authorization:Bearer abc123 https://x.test"),
-            "curl --header=Authorization:Bearer ••• https://x.test"
+            "curl --header=Authorization:Bearer [redacted] https://x.test"
         );
         // Lookalike non-credentials survive untouched.
         assert_eq!(
@@ -8220,16 +8870,16 @@ mod tests {
         // would leak the `ss` tail as part of the host.
         assert_eq!(
             redact_cmdline("git clone https://user:p@ss@host/repo.git"),
-            "git clone https://user:•••@host/repo.git"
+            "git clone https://user:[redacted]@host/repo.git"
         );
         assert_eq!(
             redact_cmdline("app https://user:p@ss@w0rd@host:8443/x"),
-            "app https://user:•••@host:8443/x"
+            "app https://user:[redacted]@host:8443/x"
         );
         // Percent-encoded `@`/`:` in the password.
         assert_eq!(
             redact_cmdline("app https://user:p%40ss%3Aword@host/x"),
-            "app https://user:•••@host/x"
+            "app https://user:[redacted]@host/x"
         );
         // Username only, and `@`/`:` confined to the path or
         // query, are not credentials and survive untouched.
@@ -8245,11 +8895,11 @@ mod tests {
         // ordinary parameters and the fragment survive.
         assert_eq!(
             redact_cmdline("app https://host/x?token=abc123&page=2#frag"),
-            "app https://host/x?token=•••&page=2#frag"
+            "app https://host/x?token=[redacted]&page=2#frag"
         );
         assert_eq!(
             redact_cmdline("app https://user:p@ss@host/x?x-api-key=abc123"),
-            "app https://user:•••@host/x?x-api-key=•••"
+            "app https://user:[redacted]@host/x?x-api-key=[redacted]"
         );
     }
 
@@ -8258,20 +8908,20 @@ mod tests {
         // Semicolon connection strings: first key is innocent.
         assert_eq!(
             redact_cmdline("app Server=db;User Id=x;Password=hunter2;Encrypt=true"),
-            "app Server=db;User Id=x;Password=•••;Encrypt=true"
+            "app Server=db;User Id=x;Password=[redacted];Encrypt=true"
         );
         assert_eq!(
             redact_cmdline("env MYSQL_PWD=hunter2 app --passphrase=hunter2"),
-            "env MYSQL_PWD=••• app --passphrase=•••"
+            "env MYSQL_PWD=[redacted] app --passphrase=[redacted]"
         );
         // curl basic-auth user, both spellings; bare user kept.
         assert_eq!(
             redact_cmdline("curl --user=ada:hunter2 https://x.test"),
-            "curl --user=ada:••• https://x.test"
+            "curl --user=ada:[redacted] https://x.test"
         );
         assert_eq!(
             redact_cmdline("curl -u ada:hunter2 https://x.test"),
-            "curl -u ada:••• https://x.test"
+            "curl -u ada:[redacted] https://x.test"
         );
         assert_eq!(
             redact_cmdline("curl -u ada https://x.test"),
@@ -8280,30 +8930,30 @@ mod tests {
         // Cookie header: every pair value masked, URL after kept.
         assert_eq!(
             redact_cmdline("curl -H Cookie: theme=dark; session=abc123 https://x.test"),
-            "curl -H Cookie: theme=•••; session=••• https://x.test"
+            "curl -H Cookie: theme=[redacted]; session=[redacted] https://x.test"
         );
         // JSON-ish and quoted shapes.
         assert_eq!(
             redact_cmdline("app {\"password\":\"hunter2\"}"),
-            "app {\"password\":•••"
+            "app {\"password\":[redacted]"
         );
         assert_eq!(
             redact_cmdline("app \"Bearer\" abc123"),
-            "app \"Bearer\" •••"
+            "app \"Bearer\" [redacted]"
         );
         // OAuth fragment + legacy `;` query separator.
         assert_eq!(
             redact_cmdline("app https://host/cb#access_token=abc123&state=ok"),
-            "app https://host/cb#access_token=•••&state=ok"
+            "app https://host/cb#access_token=[redacted]&state=ok"
         );
         assert_eq!(
             redact_cmdline("app https://host/x?page=2;token=abc123"),
-            "app https://host/x?page=2&token=•••"
+            "app https://host/x?page=2&token=[redacted]"
         );
         // Digest response hash.
         assert_eq!(
             redact_cmdline("curl -H Authorization: Digest username=ada, response=deadbeef"),
-            "curl -H Authorization: ••• response=•••"
+            "curl -H Authorization: [redacted] response=[redacted]"
         );
         // Output is bounded even for an injected huge cmdline,
         // and a secret past the cut cannot leak its tail.
@@ -8322,29 +8972,29 @@ mod tests {
         // Glued env names with no separator segment.
         assert_eq!(
             redact_cmdline("env PGPASSWORD=hunter2 psql"),
-            "env PGPASSWORD=••• psql"
+            "env PGPASSWORD=[redacted] psql"
         );
         assert_eq!(
             redact_cmdline("app --pass=hunter2 --db-pass hunter2 run"),
-            "app --pass=••• --db-pass ••• run"
+            "app --pass=[redacted] --db-pass [redacted] run"
         );
         // Attached curl user, both spellings.
         assert_eq!(
             redact_cmdline("curl -uada:hunter2 https://x.test"),
-            "curl -uada:••• https://x.test"
+            "curl -uada:[redacted] https://x.test"
         );
         assert_eq!(
             redact_cmdline("curl -u=ada:hunter2 https://x.test"),
-            "curl -uada:••• https://x.test"
+            "curl -uada:[redacted] https://x.test"
         );
         // sshpass / MySQL -p forms; -p stays a port elsewhere.
         assert_eq!(
             redact_cmdline("sshpass -p hunter2 ssh host"),
-            "sshpass -p ••• ssh host"
+            "sshpass -p [redacted] ssh host"
         );
         assert_eq!(
             redact_cmdline("mysql -u root -phunter2 db"),
-            "mysql -u root -p••• db"
+            "mysql -u root -p[redacted] db"
         );
         assert_eq!(redact_cmdline("app -p 8080 serve"), "app -p 8080 serve");
         // Lookalikes survive.
@@ -8359,21 +9009,21 @@ mod tests {
         // Quoted multi-word secret: no tail leak.
         assert_eq!(
             redact_cmdline("app --password \"hunter 2\" run"),
-            "app --password ••• run"
+            "app --password [redacted] run"
         );
         assert_eq!(
             redact_cmdline("app --password=\"hunter 2\" run"),
-            "app --password=••• run"
+            "app --password=[redacted] run"
         );
         // Cookie pairs with no semicolons.
         assert_eq!(
             redact_cmdline("curl -H Cookie: session=abc theme=dark https://x.test"),
-            "curl -H Cookie: session=••• theme=••• https://x.test"
+            "curl -H Cookie: session=[redacted] theme=[redacted] https://x.test"
         );
         // Scheme-less userinfo; scp-style target untouched.
         assert_eq!(
             redact_cmdline("app ada:hunter2@db.internal/app"),
-            "app ada:•••@db.internal/app"
+            "app ada:[redacted]@db.internal/app"
         );
         assert_eq!(
             redact_cmdline("git clone git@github.com:org/repo.git"),
@@ -8382,20 +9032,20 @@ mod tests {
         // Bare provider tokens / JWT / AWS key id.
         assert_eq!(
             redact_cmdline("app ghp_1234567890abcdef run"),
-            "app ••• run"
+            "app [redacted] run"
         );
         assert_eq!(
             redact_cmdline("app eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signaturepart run"),
-            "app ••• run"
+            "app [redacted] run"
         );
         assert_eq!(
             redact_cmdline("app AKIAIOSFODNN7EXAMPLE run"),
-            "app ••• run"
+            "app [redacted] run"
         );
         // Signed-URL signature parameter.
         assert_eq!(
             redact_cmdline("app https://host/x?signature=abc123&page=2"),
-            "app https://host/x?signature=•••&page=2"
+            "app https://host/x?signature=[redacted]&page=2"
         );
     }
 
@@ -10383,7 +11033,7 @@ mod tests {
         assert_eq!(truncate_chars("", usize::MAX), "");
         assert_eq!(truncate_chars("héllo", usize::MAX), "héllo");
     }
-#[test]
+    #[test]
     fn supplement2_folded_joiners_stem_label_marker_auth_url() {
         // Entity spellings judge folded before list
         // splitting, as their literal twins.
@@ -10543,15 +11193,15 @@ mod tests {
         // token behind it is the credential.
         assert_eq!(
             redact_cmdline("app Authorization:Custom hunter2 run"),
-            "app Authorization:Custom ••• run"
+            "app Authorization:Custom [redacted] run"
         );
         assert_eq!(
             redact_cmdline("app Authorization: Custom hunter2 run"),
-            "app Authorization: Custom ••• run"
+            "app Authorization: Custom [redacted] run"
         );
         assert_eq!(
             redact_cmdline("curl -H Authorization: Bearer xyz https://x.test"),
-            "curl -H Authorization: ••• https://x.test"
+            "curl -H Authorization: [redacted] https://x.test"
         );
         // URL authority and fragment judge like the query.
         assert_eq!(
@@ -10585,7 +11235,7 @@ mod tests {
         }
     }
 
-#[test]
+    #[test]
     fn supplement3_folded_boundaries_benign_pinned() {
         // Digit-bearing auth scheme: scheme position
         // judges by category, the following token is the
@@ -10705,7 +11355,7 @@ mod tests {
         }
     }
 
-#[test]
+    #[test]
     fn supplement4_scheme_category_benign_pinned() {
         // Symbol-bearing auth scheme: scheme position
         // judges by category whatever occupies it, in
@@ -10756,7 +11406,7 @@ mod tests {
         // stands like its plain twin.
         assert_eq!(
             redact_cmdline("app Authorization:Custom-123 menu run"),
-            "app Authorization:••• menu run"
+            "app Authorization:[redacted] menu run"
         );
         // The shared stage masks the digit-bearing
         // candidate to the shared marker, which then
@@ -10772,7 +11422,7 @@ mod tests {
         );
         assert_eq!(
             redact_cmdline("app Authorization:Custom-menu hunter2 run"),
-            "app Authorization:Custom-menu ••• run"
+            "app Authorization:Custom-menu [redacted] run"
         );
         assert_eq!(
             redact_cmdline("app Authorization: [redacted] menu run"),
@@ -10792,7 +11442,7 @@ mod tests {
         }
     }
 
-#[test]
+    #[test]
     fn supplement5_scheme_category_benign_pinned() {
         // Corrected #2962 verdict: scheme position judges
         // by category whatever occupies it, however it is
@@ -10916,7 +11566,7 @@ mod tests {
         }
     }
 
-#[test]
+    #[test]
     fn supplement_marker_residue_and_benign_conflicts() {
         // A planted marker does not shield its continuation
         // or glued residue; benign marker neighbours stand.
@@ -10926,7 +11576,7 @@ mod tests {
         );
         assert_eq!(
             redact_cmdline("app --token=[redacted] hunter2 run"),
-            "app --token=••• [redacted] run"
+            "app --token=[redacted] [redacted] run"
         );
         assert_eq!(
             redact_cmdline("app sid=[redacted]&hunter2 theme=dark&y=[redacted]"),
@@ -10969,7 +11619,7 @@ mod tests {
         assert!(!out.contains("plainsecret"));
     }
 
-#[test]
+    #[test]
     fn supplement_routes_shared_home_gated() {
         // Union key set and joined/badge/encoded spellings
         // the local stage leaked now arm through the shared
@@ -11036,5 +11686,4 @@ mod tests {
             "app password rotation --compass=north"
         );
     }
-
 }

@@ -5792,7 +5792,7 @@ mod tests {
         }
         let cmd = parse_cmdline(&raw, "app");
         assert!(!cmd.contains("supersecret"), "{cmd}");
-        assert!(cmd.contains("--token=•••"));
+        assert!(cmd.contains("--token=[redacted]"));
         assert!(cmd.chars().count() <= bounded::MAX_CMDLINE_CHARS + 2);
         assert!(cmd.ends_with('…'), "truncation marked: {cmd}");
         // One giant arg is cut per-arg, not materialised whole.
