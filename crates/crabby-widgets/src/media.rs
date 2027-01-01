@@ -2977,3 +2977,311 @@ mod proof24_tests {
         assert_eq!(got[1], "org.mpris.MediaPlayer2.aab");
     }
 }
+
+// ---- scope: sessions digest + seek plan (model depth) ----
+
+/// Cap on sessions one digest scan inspects. A forged slice
+/// longer than this is reported `truncated`, never walked
+/// whole per frame.
+pub const MAX_DIGEST_SESSIONS: usize = 256;
+
+/// At-a-glance summary over every known media session, for a
+/// shell media shelf / tray tooltip. Only sessions passing
+/// `validate()` count toward state/controllable/headline;
+/// invalid (forged or half-extracted) sessions are counted
+/// separately and never named in the headline.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionsDigest {
+    /// Sessions actually inspected (capped).
+    pub scanned: usize,
+    /// The slice held more than `MAX_DIGEST_SESSIONS`.
+    pub truncated: bool,
+    pub valid: usize,
+    pub invalid: usize,
+    pub playing: usize,
+    pub paused: usize,
+    pub stopped: usize,
+    /// Valid sessions with at least one live transport control.
+    pub controllable: usize,
+    /// Valid sessions advertising seek while controllable.
+    pub seekable: usize,
+    /// Valid sessions with a coherent position/duration pair.
+    pub with_progress: usize,
+    /// Best session (Playing > Paused > Stopped, bus-name
+    /// tie-break, matching `select_session`), sanitised and
+    /// capped. `None` when no valid session exists — never a
+    /// fabricated track.
+    pub headline: Option<String>,
+    /// Seconds until the soonest-ending *playing* track ends,
+    /// when position and duration are both known.
+    pub soonest_ending_secs: Option<f64>,
+    pub summary: String,
+}
+
+pub fn sessions_digest(sessions: &[MediaSession]) -> SessionsDigest {
+    let truncated = sessions.len() > MAX_DIGEST_SESSIONS;
+    let scanned_slice = &sessions[..sessions.len().min(MAX_DIGEST_SESSIONS)];
+    let mut d = SessionsDigest {
+        scanned: scanned_slice.len(),
+        truncated,
+        valid: 0,
+        invalid: 0,
+        playing: 0,
+        paused: 0,
+        stopped: 0,
+        controllable: 0,
+        seekable: 0,
+        with_progress: 0,
+        headline: None,
+        soonest_ending_secs: None,
+        summary: String::new(),
+    };
+    let mut best: Option<&MediaSession> = None;
+    for s in scanned_slice {
+        if s.validate().is_err() {
+            d.invalid += 1;
+            continue;
+        }
+        d.valid += 1;
+        match s.state {
+            PlaybackState::Playing => d.playing += 1,
+            PlaybackState::Paused => d.paused += 1,
+            PlaybackState::Stopped => d.stopped += 1,
+        }
+        if s.any_control_enabled() {
+            d.controllable += 1;
+        }
+        if s.can_control && s.can_seek {
+            d.seekable += 1;
+        }
+        if s.progress().is_some() {
+            d.with_progress += 1;
+        }
+        if s.state == PlaybackState::Playing {
+            if let Some(remaining) = s.remaining_secs() {
+                d.soonest_ending_secs = Some(match d.soonest_ending_secs {
+                    Some(cur) => cur.min(remaining),
+                    None => remaining,
+                });
+            }
+        }
+        let better = match best {
+            None => true,
+            Some(b) => {
+                (s.state.rank(), s.bus_name.as_str()) < (b.state.rank(), b.bus_name.as_str())
+            }
+        };
+        if better {
+            best = Some(s);
+        }
+    }
+    if let Some(s) = best {
+        let title = sanitize_media_text(&s.title, MAX_TITLE_CHARS);
+        let artist_album = s.artist_album_label();
+        let source = sanitize_media_text(&s.source, MAX_IDENTITY_CHARS);
+        d.headline = Some(if artist_album.is_empty() || artist_album == source {
+            format!("{}: {title} ({source})", s.state.label())
+        } else {
+            format!("{}: {title} — {artist_album} ({source})", s.state.label())
+        });
+    }
+    d.summary = if d.valid == 0 {
+        if d.invalid > 0 {
+            format!("No valid media sessions ({} invalid)", d.invalid)
+        } else {
+            "No media sessions".to_string()
+        }
+    } else {
+        let mut parts = Vec::new();
+        if d.playing > 0 {
+            parts.push(format!("{} playing", d.playing));
+        }
+        if d.paused > 0 {
+            parts.push(format!("{} paused", d.paused));
+        }
+        if d.stopped > 0 {
+            parts.push(format!("{} stopped", d.stopped));
+        }
+        let mut summary = parts.join(", ");
+        if d.invalid > 0 {
+            summary.push_str(&format!(" ({} invalid)", d.invalid));
+        }
+        if d.truncated {
+            summary.push_str(" (truncated)");
+        }
+        summary
+    };
+    d
+}
+
+/// A planned relative seek, clamped to the track bounds the
+/// player actually reported. Planning never sends anything;
+/// the caller still goes through the gated transport path.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SeekPlan {
+    pub from_secs: f64,
+    pub target_secs: f64,
+    /// Applied delta after clamping (may be 0 at a bound).
+    pub applied_delta_secs: f64,
+    /// The requested delta ran past the start or the known end.
+    pub clamped: bool,
+    pub at_start: bool,
+    /// Only set when a positive duration is known.
+    pub at_end: bool,
+}
+
+impl MediaSession {
+    /// Seconds left in the track, when position and a
+    /// positive duration are both coherent.
+    pub fn remaining_secs(&self) -> Option<f64> {
+        match (self.position_secs, self.duration_secs) {
+            (Some(pos), Some(dur))
+                if pos.is_finite() && dur.is_finite() && pos >= 0.0 && dur > 0.0 && pos <= dur =>
+            {
+                Some(dur - pos)
+            }
+            _ => None,
+        }
+    }
+
+    /// Plan a relative seek of `delta_secs`. Refuses (`None`)
+    /// when the session is invalid, not controllable, does not
+    /// advertise seek, has no known position, or the delta is
+    /// zero/non-finite/absurd — a seek button must never
+    /// invent a target the player did not support.
+    pub fn seek_plan(&self, delta_secs: f64) -> Option<SeekPlan> {
+        if !delta_secs.is_finite() || delta_secs == 0.0 || delta_secs.abs() > 7.0 * 86_400.0 {
+            return None;
+        }
+        if !self.can_control || !self.can_seek || self.validate().is_err() {
+            return None;
+        }
+        let from = self.position_secs.filter(|p| p.is_finite() && *p >= 0.0)?;
+        let wanted = from + delta_secs;
+        let mut target = wanted.max(0.0);
+        let mut at_end = false;
+        if let Some(dur) = self.duration_secs.filter(|d| d.is_finite() && *d > 0.0) {
+            if target >= dur {
+                target = dur;
+                at_end = true;
+            }
+        }
+        Some(SeekPlan {
+            from_secs: from,
+            target_secs: target,
+            applied_delta_secs: target - from,
+            clamped: (target - wanted).abs() > f64::EPSILON,
+            at_start: target == 0.0,
+            at_end,
+        })
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    fn session(title: &str, bus: &str, state: PlaybackState) -> MediaSession {
+        MediaSession {
+            title: title.into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            state,
+            position_secs: Some(30.0),
+            duration_secs: Some(90.0),
+            source: "Player (MPRIS)".into(),
+            bus_name: bus.into(),
+            track_id: None,
+            can_play: true,
+            can_pause: true,
+            can_go_next: true,
+            can_go_previous: true,
+            can_seek: true,
+            can_control: true,
+        }
+    }
+
+    #[test]
+    fn digest_counts_valid_only_and_headlines_best() {
+        let playing = session("Song", "org.mpris.MediaPlayer2.bbb", PlaybackState::Playing);
+        let paused = session("Other", "org.mpris.MediaPlayer2.aaa", PlaybackState::Paused);
+        let mut forged = session("", "org.mpris.MediaPlayer2.ccc", PlaybackState::Playing);
+        forged.title = "x".repeat(100_000);
+        let d = sessions_digest(&[paused, forged, playing]);
+        assert_eq!((d.valid, d.invalid, d.playing, d.paused), (2, 1, 1, 1));
+        assert_eq!(d.controllable, 2);
+        assert_eq!(d.seekable, 2);
+        assert_eq!(d.with_progress, 2);
+        assert_eq!(d.soonest_ending_secs, Some(60.0));
+        let headline = d.headline.unwrap();
+        assert!(headline.starts_with("Playing: Song"), "{headline}");
+        assert!(headline.chars().count() <= 400);
+        assert_eq!(d.summary, "1 playing, 1 paused (1 invalid)");
+        let empty = sessions_digest(&[]);
+        assert_eq!(empty.headline, None);
+        assert_eq!(empty.summary, "No media sessions");
+    }
+
+    #[test]
+    fn digest_scan_is_capped_and_truncation_is_honest() {
+        let many: Vec<MediaSession> = (0..MAX_DIGEST_SESSIONS + 50)
+            .map(|i| {
+                session(
+                    "T",
+                    &format!("org.mpris.MediaPlayer2.p{i}"),
+                    PlaybackState::Stopped,
+                )
+            })
+            .collect();
+        let d = sessions_digest(&many);
+        assert_eq!(d.scanned, MAX_DIGEST_SESSIONS);
+        assert!(d.truncated);
+        assert_eq!(d.stopped, MAX_DIGEST_SESSIONS);
+        assert!(d.summary.contains("truncated"), "{}", d.summary);
+    }
+
+    #[test]
+    fn seek_plan_clamps_and_refuses_unsupported() {
+        let s = session("Song", "org.mpris.MediaPlayer2.aaa", PlaybackState::Playing);
+        assert_eq!(s.remaining_secs(), Some(60.0));
+        let fwd = s.seek_plan(10.0).unwrap();
+        assert_eq!(
+            (fwd.target_secs, fwd.clamped, fwd.at_end),
+            (40.0, false, false)
+        );
+        let past_end = s.seek_plan(600.0).unwrap();
+        assert_eq!(
+            (
+                past_end.target_secs,
+                past_end.applied_delta_secs,
+                past_end.at_end
+            ),
+            (90.0, 60.0, true)
+        );
+        assert!(past_end.clamped);
+        let before_start = s.seek_plan(-600.0).unwrap();
+        assert_eq!(
+            (before_start.target_secs, before_start.at_start),
+            (0.0, true)
+        );
+        // Unknown duration: only the start bound clamps.
+        let mut live = s.clone();
+        live.duration_secs = None;
+        let plan = live.seek_plan(600.0).unwrap();
+        assert_eq!((plan.target_secs, plan.at_end), (630.0, false));
+        assert_eq!(live.remaining_secs(), None);
+        // Refusals: no seek, no control, no position, bad delta.
+        let mut no_seek = s.clone();
+        no_seek.can_seek = false;
+        assert_eq!(no_seek.seek_plan(10.0), None);
+        let mut no_control = s.clone();
+        no_control.can_control = false;
+        assert_eq!(no_control.seek_plan(10.0), None);
+        let mut no_pos = s.clone();
+        no_pos.position_secs = None;
+        assert_eq!(no_pos.seek_plan(10.0), None);
+        for delta in [0.0, f64::NAN, f64::INFINITY, 1e12] {
+            assert_eq!(s.seek_plan(delta), None, "{delta}");
+        }
+    }
+}

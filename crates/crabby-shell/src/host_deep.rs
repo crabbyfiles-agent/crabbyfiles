@@ -2656,3 +2656,661 @@ mod chief2141_lane3_tests {
         assert_eq!(diff.removed, 2);
     }
 }
+
+// ------------------------------------------------------------ cross-leg health digest
+
+/// The seven host legs above, as a closed set so a digest
+/// proves it covered every leg, not only probed ones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum HostLeg {
+    Indexer,
+    Dbus,
+    Ipp,
+    ExtensionRuntime,
+    Compositor,
+    Session,
+    Accessibility,
+}
+
+impl HostLeg {
+    pub const ALL: [HostLeg; 7] = [
+        HostLeg::Indexer,
+        HostLeg::Dbus,
+        HostLeg::Ipp,
+        HostLeg::ExtensionRuntime,
+        HostLeg::Compositor,
+        HostLeg::Session,
+        HostLeg::Accessibility,
+    ];
+    pub fn id(self) -> &'static str {
+        match self {
+            HostLeg::Indexer => "indexer",
+            HostLeg::Dbus => "dbus",
+            HostLeg::Ipp => "ipp",
+            HostLeg::ExtensionRuntime => "extension-runtime",
+            HostLeg::Compositor => "compositor",
+            HostLeg::Session => "session",
+            HostLeg::Accessibility => "accessibility",
+        }
+    }
+    fn index(self) -> usize {
+        HostLeg::ALL.iter().position(|l| *l == self).unwrap_or(0)
+    }
+}
+
+/// State of one leg at its last probe; `Unavailable` is
+/// the honest absent-service state, never fake-healthy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostLegState {
+    Healthy,
+    Degraded,
+    Unavailable,
+    NotProbed,
+}
+
+impl HostLegState {
+    fn severity(self) -> u8 {
+        match self {
+            HostLegState::Healthy => 0,
+            HostLegState::Degraded => 1,
+            HostLegState::NotProbed => 2,
+            HostLegState::Unavailable => 3,
+        }
+    }
+    fn base_interval_secs(self) -> i64 {
+        match self {
+            HostLegState::Healthy => 300,
+            HostLegState::Degraded => 60,
+            HostLegState::Unavailable => 120,
+            HostLegState::NotProbed => 0,
+        }
+    }
+}
+
+/// One leg observation, counts only: no printer, job,
+/// bus, app, or session name is accepted here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostLegObservation {
+    pub leg: HostLeg,
+    pub state: HostLegState,
+    pub item_count: u64,
+    pub error_count: u64,
+    pub last_probe_unix: i64,
+    pub consecutive_failures: u32,
+}
+
+/// Normalised per-leg health in a digest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostLegHealth {
+    pub leg: HostLeg,
+    pub state: HostLegState,
+    pub item_count: u64,
+    pub error_count: u64,
+    pub age_secs: Option<i64>,
+    pub stale: bool,
+    pub next_probe_in_secs: i64,
+}
+
+/// Overall rollup: `AllHealthy` requires all seven legs
+/// present, healthy, and fresh.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostHealthRollup {
+    AllHealthy,
+    Degraded,
+    Unavailable,
+}
+
+/// One scheduled re-probe, in due order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostProbeStep {
+    pub leg: HostLeg,
+    pub due_in_secs: i64,
+    pub state: HostLegState,
+}
+
+/// Read-only cross-leg health digest plus probe schedule.
+/// It probes nothing, mutates no leg, and is not wired
+/// into the live rows yet; the caller owns probing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostHealthDigest {
+    pub legs: Vec<HostLegHealth>,
+    pub rollup: HostHealthRollup,
+    pub healthy_legs: usize,
+    pub degraded_legs: usize,
+    pub unavailable_legs: usize,
+    pub not_probed_legs: usize,
+    pub stale_legs: usize,
+    pub total_items: u64,
+    pub total_errors: u64,
+    pub probe_schedule: Vec<HostProbeStep>,
+    pub ignored_observations: usize,
+    pub truncated: bool,
+}
+
+/// Freshness window: a probe older than this is stale.
+pub const HOST_LEG_FRESH_SECS: i64 = 900;
+/// Re-probe intervals never exceed this, however much
+/// failure backoff has accumulated.
+pub const HOST_LEG_MAX_INTERVAL_SECS: i64 = 3_600;
+/// Scan bound for observations: a flood past this is
+/// truncated and reported, not walked whole.
+pub const MAX_HOST_LEG_OBSERVATIONS: usize = 256;
+
+/// Build the digest for `now_unix`; duplicates resolve
+/// to the newest probe, ties to the worse state.
+pub fn plan_host_health(observations: &[HostLegObservation], now_unix: i64) -> HostHealthDigest {
+    let truncated = observations.len() > MAX_HOST_LEG_OBSERVATIONS;
+    let mut best: [Option<HostLegObservation>; 7] = [None; 7];
+    let mut ignored = observations.len().saturating_sub(MAX_HOST_LEG_OBSERVATIONS);
+    for obs in observations.iter().take(MAX_HOST_LEG_OBSERVATIONS) {
+        let slot = &mut best[obs.leg.index()];
+        let replace = match slot {
+            None => true,
+            Some(cur) => {
+                obs.last_probe_unix > cur.last_probe_unix
+                    || (obs.last_probe_unix == cur.last_probe_unix
+                        && obs.state.severity() > cur.state.severity())
+            }
+        };
+        if replace {
+            if slot.is_some() {
+                ignored = ignored.saturating_add(1);
+            }
+            *slot = Some(*obs);
+        } else {
+            ignored = ignored.saturating_add(1);
+        }
+    }
+
+    let mut legs = Vec::with_capacity(HostLeg::ALL.len());
+    let (mut healthy, mut degraded, mut unavailable, mut not_probed) =
+        (0usize, 0usize, 0usize, 0usize);
+    let mut stale_legs = 0usize;
+    let (mut total_items, mut total_errors) = (0u64, 0u64);
+    for leg in HostLeg::ALL {
+        let obs = best[leg.index()];
+        let (state, item_count, error_count, age_secs, stale, next_probe) = match obs {
+            None => (HostLegState::NotProbed, 0, 0, None, true, 0),
+            Some(o) if o.state == HostLegState::NotProbed || o.last_probe_unix <= 0 => {
+                (HostLegState::NotProbed, 0, 0, None, true, 0)
+            }
+            Some(o) => {
+                // A far-future probe time is clock skew,
+                // not freshness: age clamps, row is stale.
+                let skew = o.last_probe_unix.saturating_sub(now_unix);
+                let age = now_unix.saturating_sub(o.last_probe_unix).max(0);
+                let stale = age > HOST_LEG_FRESH_SECS || skew > 300;
+                // Failure backoff doubles the base interval
+                // per failure, capped in shift and result.
+                let shift = o.consecutive_failures.min(4);
+                let interval = o
+                    .state
+                    .base_interval_secs()
+                    .saturating_mul(1i64 << shift)
+                    .min(HOST_LEG_MAX_INTERVAL_SECS);
+                let next = interval.saturating_sub(age).max(0);
+                (o.state, o.item_count, o.error_count, Some(age), stale, next)
+            }
+        };
+        match state {
+            HostLegState::Healthy => healthy = healthy.saturating_add(1),
+            HostLegState::Degraded => degraded = degraded.saturating_add(1),
+            HostLegState::Unavailable => unavailable = unavailable.saturating_add(1),
+            HostLegState::NotProbed => not_probed = not_probed.saturating_add(1),
+        }
+        if stale {
+            stale_legs = stale_legs.saturating_add(1);
+        }
+        total_items = total_items.saturating_add(item_count);
+        total_errors = total_errors.saturating_add(error_count);
+        legs.push(HostLegHealth {
+            leg,
+            state,
+            item_count,
+            error_count,
+            age_secs,
+            stale,
+            next_probe_in_secs: next_probe,
+        });
+    }
+
+    let fresh_healthy = legs
+        .iter()
+        .filter(|l| l.state == HostLegState::Healthy && !l.stale)
+        .count();
+    let rollup = if fresh_healthy == HostLeg::ALL.len() {
+        HostHealthRollup::AllHealthy
+    } else if fresh_healthy > 0 {
+        HostHealthRollup::Degraded
+    } else {
+        HostHealthRollup::Unavailable
+    };
+
+    let mut probe_schedule: Vec<HostProbeStep> = legs
+        .iter()
+        .map(|l| HostProbeStep {
+            leg: l.leg,
+            due_in_secs: l.next_probe_in_secs,
+            state: l.state,
+        })
+        .collect();
+    probe_schedule.sort_by(|a, b| {
+        a.due_in_secs
+            .cmp(&b.due_in_secs)
+            .then_with(|| a.leg.cmp(&b.leg))
+    });
+
+    HostHealthDigest {
+        legs,
+        rollup,
+        healthy_legs: healthy,
+        degraded_legs: degraded,
+        unavailable_legs: unavailable,
+        not_probed_legs: not_probed,
+        stale_legs,
+        total_items,
+        total_errors,
+        probe_schedule,
+        ignored_observations: ignored,
+        truncated,
+    }
+}
+
+impl HostHealthDigest {
+    pub fn summary_lines(&self) -> Vec<String> {
+        let mut lines = Vec::with_capacity(9);
+        lines.push(format!(
+            "host health: {:?} ({} healthy, {} degraded, {} unavailable, {} not probed, {} stale)",
+            self.rollup,
+            self.healthy_legs,
+            self.degraded_legs,
+            self.unavailable_legs,
+            self.not_probed_legs,
+            self.stale_legs
+        ));
+        for l in self.legs.iter().take(HostLeg::ALL.len()) {
+            lines.push(format!(
+                "{}: {:?}, {} item(s), {} error(s){}",
+                l.leg.id(),
+                l.state,
+                l.item_count,
+                l.error_count,
+                if l.stale { ", stale" } else { "" }
+            ));
+        }
+        if let Some(next) = self.probe_schedule.first() {
+            lines.push(format!(
+                "next probe: {} in {}s",
+                next.leg.id(),
+                next.due_in_secs
+            ));
+        }
+        lines
+    }
+}
+
+#[cfg(test)]
+mod host_health_tests {
+    use super::*;
+
+    fn obs(leg: HostLeg, state: HostLegState, items: u64, at: i64) -> HostLegObservation {
+        HostLegObservation {
+            leg,
+            state,
+            item_count: items,
+            error_count: 0,
+            last_probe_unix: at,
+            consecutive_failures: 0,
+        }
+    }
+    fn all_healthy(now: i64) -> Vec<HostLegObservation> {
+        HostLeg::ALL
+            .into_iter()
+            .map(|leg| obs(leg, HostLegState::Healthy, 3, now - 10))
+            .collect()
+    }
+    fn leg<'a>(d: &'a HostHealthDigest, leg: HostLeg) -> &'a HostLegHealth {
+        d.legs.iter().find(|h| h.leg == leg).unwrap()
+    }
+
+    #[test]
+    fn all_fresh_healthy_legs_roll_up_healthy() {
+        let d = plan_host_health(&all_healthy(10_000), 10_000);
+        assert_eq!(d.rollup, HostHealthRollup::AllHealthy);
+        assert_eq!((d.healthy_legs, d.total_items, d.stale_legs), (7, 21, 0));
+        assert!(d.probe_schedule.iter().all(|s| s.due_in_secs == 290));
+        assert!(d.summary_lines().len() <= 9);
+    }
+
+    #[test]
+    fn missing_or_absent_leg_is_never_fake_healthy() {
+        let rows: Vec<_> = all_healthy(10_000)
+            .into_iter()
+            .filter(|o| o.leg != HostLeg::Dbus)
+            .collect();
+        let d = plan_host_health(&rows, 10_000);
+        assert_eq!(d.rollup, HostHealthRollup::Degraded);
+        assert_eq!(d.not_probed_legs, 1);
+        assert_eq!(d.probe_schedule[0].leg, HostLeg::Dbus);
+        assert_eq!(d.probe_schedule[0].due_in_secs, 0);
+        let d = plan_host_health(
+            &[obs(HostLeg::Ipp, HostLegState::Unavailable, 0, 9_990)],
+            10_000,
+        );
+        assert_eq!(d.rollup, HostHealthRollup::Unavailable);
+        assert_eq!(
+            (d.unavailable_legs, d.not_probed_legs, d.healthy_legs),
+            (1, 6, 0)
+        );
+    }
+
+    #[test]
+    fn stale_future_and_duplicate_observations_resolve_safely() {
+        let mut rows = all_healthy(10_000);
+        rows[0].last_probe_unix = 10_000 - HOST_LEG_FRESH_SECS - 1;
+        rows[1].last_probe_unix = 110_000;
+        let d = plan_host_health(&rows, 10_000);
+        assert_eq!(d.rollup, HostHealthRollup::Degraded);
+        assert_eq!(d.stale_legs, 2);
+        assert_eq!(d.legs[1].age_secs, Some(0));
+        let d = plan_host_health(
+            &[
+                obs(HostLeg::Dbus, HostLegState::Healthy, 5, 9_000),
+                obs(HostLeg::Dbus, HostLegState::Unavailable, 0, 9_500),
+                obs(HostLeg::Ipp, HostLegState::Healthy, 2, 9_500),
+                obs(HostLeg::Ipp, HostLegState::Degraded, 2, 9_500),
+            ],
+            10_000,
+        );
+        assert_eq!(leg(&d, HostLeg::Dbus).state, HostLegState::Unavailable);
+        assert_eq!(leg(&d, HostLeg::Ipp).state, HostLegState::Degraded);
+        assert_eq!(d.ignored_observations, 2);
+    }
+
+    #[test]
+    fn hostile_flood_counts_saturate_and_backoff_is_capped() {
+        let mut rows = vec![
+            obs(HostLeg::Indexer, HostLegState::Healthy, u64::MAX, 9_990),
+            obs(HostLeg::Dbus, HostLegState::Healthy, u64::MAX, 9_990),
+        ];
+        rows[0].error_count = u64::MAX;
+        rows[0].consecutive_failures = u32::MAX;
+        rows.extend((0..100_000).map(|_| obs(HostLeg::Ipp, HostLegState::Healthy, 1, 9_990)));
+        let d = plan_host_health(&rows, 10_000);
+        assert!(d.truncated);
+        assert_eq!((d.total_items, d.total_errors), (u64::MAX, u64::MAX));
+        assert!(d.legs[0].next_probe_in_secs <= HOST_LEG_MAX_INTERVAL_SECS);
+        assert!(d.summary_lines().len() <= 9);
+        let mut row = obs(HostLeg::Ipp, HostLegState::Unavailable, 0, 10_000);
+        row.consecutive_failures = 2;
+        let d = plan_host_health(&[row], 10_000);
+        assert_eq!(leg(&d, HostLeg::Ipp).next_probe_in_secs, 480);
+    }
+}
+
+// ------------------------------------------------------------ host recovery transitions
+
+/// How one leg moved between the previous digest and a
+/// fresh observation set. `Recovered` is reserved for a
+/// leg that is healthy again; a partial climb out of
+/// `Unavailable` is only `Improved`, never dressed up as
+/// a recovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostLegTransition {
+    Recovered,
+    Improved,
+    Worsened,
+    StillImpaired,
+    NewlyProbed,
+    ProbeLost,
+    Unchanged,
+}
+
+/// One leg's transition row, in [`HostLeg::ALL`] order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostLegTransitionRow {
+    pub leg: HostLeg,
+    pub from: HostLegState,
+    pub to: HostLegState,
+    pub transition: HostLegTransition,
+}
+
+/// Read-only diff between the previous health digest and
+/// fresh observations: which legs recovered, which got
+/// worse, and which still need attention. It probes
+/// nothing and trusts no count stored in the previous
+/// digest — states are re-read per leg, first row wins,
+/// and a flooded previous leg list is truncated, not
+/// walked whole.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostRecoveryDigest {
+    pub rows: Vec<HostLegTransitionRow>,
+    pub recovered: usize,
+    pub improved: usize,
+    pub worsened: usize,
+    pub still_impaired: usize,
+    pub newly_probed: usize,
+    pub probe_lost: usize,
+    pub unchanged: usize,
+    pub previous_rollup: Option<HostHealthRollup>,
+    pub current_rollup: HostHealthRollup,
+    /// Legs that worsened, stayed impaired, or lost their
+    /// probe, in leg order: the attention list.
+    pub attention_legs: Vec<HostLeg>,
+    pub truncated: bool,
+}
+
+fn rollup_rank(rollup: HostHealthRollup) -> u8 {
+    match rollup {
+        HostHealthRollup::AllHealthy => 0,
+        HostHealthRollup::Degraded => 1,
+        HostHealthRollup::Unavailable => 2,
+    }
+}
+
+/// Diff fresh `observations` against `previous` (the last
+/// digest shown, if any) at `now_unix`.
+pub fn plan_host_recovery(
+    previous: Option<&HostHealthDigest>,
+    observations: &[HostLegObservation],
+    now_unix: i64,
+) -> HostRecoveryDigest {
+    let current = plan_host_health(observations, now_unix);
+    let mut truncated = current.truncated;
+    // Previous states: first row per leg wins, scan capped
+    // well past the seven real legs so a forged digest
+    // cannot inflate the work.
+    let mut prev_state = [HostLegState::NotProbed; 7];
+    if let Some(prev) = previous {
+        truncated |= prev.legs.len() > MAX_HOST_LEG_OBSERVATIONS;
+        let mut seen = [false; 7];
+        for row in prev.legs.iter().take(MAX_HOST_LEG_OBSERVATIONS) {
+            let idx = row.leg.index();
+            if !seen[idx] {
+                seen[idx] = true;
+                prev_state[idx] = row.state;
+            }
+        }
+    }
+
+    let mut rows = Vec::with_capacity(HostLeg::ALL.len());
+    let (mut recovered, mut improved, mut worsened) = (0usize, 0usize, 0usize);
+    let (mut still_impaired, mut newly_probed, mut probe_lost, mut unchanged) =
+        (0usize, 0usize, 0usize, 0usize);
+    let mut attention_legs = Vec::new();
+    for health in &current.legs {
+        let from = prev_state[health.leg.index()];
+        let to = health.state;
+        let transition = if previous.is_none() {
+            if to == HostLegState::NotProbed {
+                HostLegTransition::Unchanged
+            } else {
+                HostLegTransition::NewlyProbed
+            }
+        } else if to == HostLegState::NotProbed && from != HostLegState::NotProbed {
+            HostLegTransition::ProbeLost
+        } else if from == HostLegState::NotProbed && to != HostLegState::NotProbed {
+            HostLegTransition::NewlyProbed
+        } else if from == HostLegState::NotProbed {
+            HostLegTransition::Unchanged
+        } else if to == HostLegState::Healthy && from != HostLegState::Healthy {
+            HostLegTransition::Recovered
+        } else if to.severity() < from.severity() {
+            HostLegTransition::Improved
+        } else if to.severity() > from.severity() {
+            HostLegTransition::Worsened
+        } else if to == HostLegState::Healthy {
+            HostLegTransition::Unchanged
+        } else {
+            HostLegTransition::StillImpaired
+        };
+        match transition {
+            HostLegTransition::Recovered => recovered = recovered.saturating_add(1),
+            HostLegTransition::Improved => improved = improved.saturating_add(1),
+            HostLegTransition::Worsened => worsened = worsened.saturating_add(1),
+            HostLegTransition::StillImpaired => still_impaired = still_impaired.saturating_add(1),
+            HostLegTransition::NewlyProbed => newly_probed = newly_probed.saturating_add(1),
+            HostLegTransition::ProbeLost => probe_lost = probe_lost.saturating_add(1),
+            HostLegTransition::Unchanged => unchanged = unchanged.saturating_add(1),
+        }
+        if matches!(
+            transition,
+            HostLegTransition::Worsened
+                | HostLegTransition::StillImpaired
+                | HostLegTransition::ProbeLost
+        ) {
+            attention_legs.push(health.leg);
+        }
+        rows.push(HostLegTransitionRow {
+            leg: health.leg,
+            from,
+            to,
+            transition,
+        });
+    }
+
+    HostRecoveryDigest {
+        rows,
+        recovered,
+        improved,
+        worsened,
+        still_impaired,
+        newly_probed,
+        probe_lost,
+        unchanged,
+        previous_rollup: previous.map(|p| p.rollup),
+        current_rollup: current.rollup,
+        attention_legs,
+        truncated,
+    }
+}
+
+impl HostRecoveryDigest {
+    /// True only when a previous digest exists and the
+    /// rollup strictly climbed; a first digest is not an
+    /// improvement over nothing.
+    pub fn rollup_improved(&self) -> bool {
+        self.previous_rollup
+            .is_some_and(|prev| rollup_rank(self.current_rollup) < rollup_rank(prev))
+    }
+
+    pub fn summary_lines(&self) -> Vec<String> {
+        let mut lines = Vec::with_capacity(3);
+        lines.push(format!(
+            "host recovery: {} recovered, {} improved, {} worsened, {} still impaired, {} probe lost",
+            self.recovered, self.improved, self.worsened, self.still_impaired, self.probe_lost
+        ));
+        if !self.attention_legs.is_empty() {
+            let names: Vec<&str> = self.attention_legs.iter().map(|l| l.id()).collect();
+            lines.push(format!("needs attention: {}", names.join(", ")));
+        }
+        lines.push(format!("rollup now: {:?}", self.current_rollup));
+        lines
+    }
+}
+
+#[cfg(test)]
+mod host_recovery_tests {
+    use super::*;
+
+    fn obs(leg: HostLeg, state: HostLegState, at: i64) -> HostLegObservation {
+        HostLegObservation {
+            leg,
+            state,
+            item_count: 1,
+            error_count: 0,
+            last_probe_unix: at,
+            consecutive_failures: 0,
+        }
+    }
+
+    #[test]
+    fn recovery_improvement_and_worsening_are_distinct() {
+        let prev = plan_host_health(
+            &[
+                obs(HostLeg::Indexer, HostLegState::Unavailable, 9_900),
+                obs(HostLeg::Dbus, HostLegState::Unavailable, 9_900),
+                obs(HostLeg::Ipp, HostLegState::Healthy, 9_900),
+                obs(HostLeg::Session, HostLegState::Degraded, 9_900),
+            ],
+            10_000,
+        );
+        let d = plan_host_recovery(
+            Some(&prev),
+            &[
+                obs(HostLeg::Indexer, HostLegState::Healthy, 10_000),
+                obs(HostLeg::Dbus, HostLegState::Degraded, 10_000),
+                obs(HostLeg::Ipp, HostLegState::Degraded, 10_000),
+                obs(HostLeg::Session, HostLegState::Degraded, 10_000),
+            ],
+            10_000,
+        );
+        assert_eq!(
+            (d.recovered, d.improved, d.worsened, d.still_impaired),
+            (1, 1, 1, 1)
+        );
+        assert_eq!(d.attention_legs, vec![HostLeg::Ipp, HostLeg::Session]);
+        assert!(d.summary_lines().len() <= 3);
+    }
+
+    #[test]
+    fn first_digest_is_newly_probed_not_recovered() {
+        let d = plan_host_recovery(
+            None,
+            &[obs(HostLeg::Indexer, HostLegState::Healthy, 10_000)],
+            10_000,
+        );
+        assert_eq!((d.recovered, d.newly_probed, d.unchanged), (0, 1, 6));
+        assert!(!d.rollup_improved());
+        assert_eq!(d.previous_rollup, None);
+    }
+
+    #[test]
+    fn forged_previous_digest_is_capped_and_first_row_wins() {
+        let mut prev = plan_host_health(
+            &[obs(HostLeg::Indexer, HostLegState::Unavailable, 9_900)],
+            10_000,
+        );
+        // A later duplicate claiming healthy must not win,
+        // and a flood of rows must flag truncation.
+        let healthy_row = HostLegHealth {
+            leg: HostLeg::Indexer,
+            state: HostLegState::Healthy,
+            item_count: 0,
+            error_count: 0,
+            age_secs: Some(0),
+            stale: false,
+            next_probe_in_secs: 0,
+        };
+        prev.legs = vec![healthy_row; 100_000];
+        prev.legs[0].state = HostLegState::Unavailable;
+        let d = plan_host_recovery(
+            Some(&prev),
+            &[obs(HostLeg::Indexer, HostLegState::Healthy, 10_000)],
+            10_000,
+        );
+        assert!(d.truncated);
+        assert_eq!(d.recovered, 1);
+        assert_eq!(d.rows.len(), HostLeg::ALL.len());
+    }
+}

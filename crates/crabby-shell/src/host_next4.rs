@@ -3616,7 +3616,12 @@ pub fn power_plan_assessment(
     let what = match action {
         "suspend" | "hibernate" => "sleep",
         "poweroff" | "reboot" => "shutdown",
-        _ => return vec![format!("power-plan:refused unknown action {action:?}")],
+        _ => {
+            return vec![format!(
+                "power-plan:refused unknown action {action:?}",
+                action = crate::core::bounded_echo(action)
+            )]
+        }
     };
     let verdict = match inhibitors.assess(what, now) {
         InhibitAssessment::Blocked => {

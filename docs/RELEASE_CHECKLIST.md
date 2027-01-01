@@ -91,6 +91,14 @@ and does not imply that every planned asset shipped.
 - [ ] Code signing decision (Authenticode/Developer ID not
       purchased; publishing unsigned is the owner's call), then
       tag/assets/SHA256SUMS/winget/AUR in that order.
+  - [x] Readiness leg: unsigned state is machine-checked,
+        not asserted — `tools/signing/check-signing-readiness.sh`
+        rc=0 report / rc=1 `--strict`, every production piece
+        [missing], zero [ready] lines (2027-01-01 signing/packaging evidence bundle, base main `8ef17aee8`; NSS `signtool`
+        false-positive fixed in the same bundle, 18/18
+        readiness tests). Remainder above stays unchecked
+        (the signing decision/purchase is Roshan's call;
+        nothing signed, spent or submitted).
 
 ## Version & docs
 - [ ] Bump version in every `crates/*/Cargo.toml` (and both
@@ -116,6 +124,15 @@ and does not imply that every planned asset shipped.
       `check-release-facts.py` OK. Box stays unchecked: the
       actual bump is a release decision, and nothing is
       tagged or submitted.
+  - [x] Consistency leg: all version surfaces agree at
+        0.2.0 (52 crate manifests, Inno `AppVersion`, AUR
+        `pkgver`/`pkgrel=1`, Nix, macOS plist token) —
+        evidence: partial above (2026-12-31, main
+        `0b468ead4`), re-proven 2027-01-01 by
+        check-suite-catalog / check-aur / check-nix /
+        check-macos all OK at 0.2.0. Remainder above stays
+        unchecked (the actual bump is a release decision;
+        nothing tagged or submitted).
 - [ ] Update `CHANGELOG.md` (move Unreleased → version + date).
 - [ ] Update `docs/TRACKER.md` status table and log.
 - [ ] README status/features still accurate; screenshots current
@@ -405,6 +422,15 @@ and does not imply that every planned asset shipped.
       the audit VM and workflows are manual/off, so advisory
       status is owed from a real `cargo audit --deny warnings`
       run; this box stays unchecked until then.)
+  - [x] Linux leg: allowlist set-equal 197 = 197 with 15
+        direct exact-pinned — evidence: partial above
+        (2026-12-31, main `768d041a6`), re-proven
+        2027-01-01 by `packaging/check-dependencies.py` OK
+        (197 shipped external, allowlists + audit counts in
+        parity). Remainder above stays unchecked (real
+        `cargo audit --deny warnings` still owed;
+        cargo-audit not installed on this VM, workflows
+        manual-only).
 - [ ] Budgets re-measured: binary size, idle RSS, cold start, 100k-folder scroll.
       (2026-12-31 partial, main `5cc9669b1`, Xvfb: binary 11.8 MiB,
       idle RSS 53.5 MiB small folder / 79.6 MiB at 100k — over the
@@ -511,6 +537,53 @@ and does not imply that every planned asset shipped.
       a real desktop merges it with the system hicolor theme.
       Real `~/.local` install and desktop-environment icon
       rendering still owed, box stays unchecked.)
+      (2027-01-01 installer-packaging evidence bundle, base
+      main `7e1a04151`, stub binaries — file placement only;
+      real-binary launch evidence is the 2026-12-31 records
+      above. `install.sh` now ships `index.theme` in the
+      installed hicolor tree (written only when none exists,
+      removed on full uninstall only when byte-identical to
+      the generated text, so a pre-existing shared
+      `index.theme` survives install and uninstall; pinned
+      in `packaging/test-packaging.py`), closing the
+      icon-cache gap named above. Scratch-prefix runs,
+      never real `~/.local`: `--suite=all --context-menus`
+      installed 126 files / 40 desktop entries, strict
+      keyfile parse 40/40 (Type/Name/Exec/Icon/Categories
+      present, Exec target executable, Icon resolves in
+      the tree; `desktop-file-validate` and python-gi are
+      absent on this VM, so no desktop-file-validate claim),
+      `gtk-update-icon-cache` on the installed hicolor tree
+      rc=0 with `icon-theme.cache` created; `--uninstall`
+      left 0 files, a second `--uninstall` rc=0 still 0
+      files, reinstall clean, final uninstall 0 files.
+      Prefix path with spaces: 40/40 entries, Exec quoted
+      (`Exec="<prefix with spaces>/bin/crabbyfiles" %F`),
+      icon cache rc=0, uninstall 0 files. Upgrade over an
+      existing prefix (core+terminal, then `--suite=all`
+      with a changed core binary): manifest union 40 rows,
+      core binary replaced, 40/40 entries, uninstall x2
+      0 files. Packaging validators full run, all rc=0:
+      test-packaging (all checks passed),
+      check-suite-catalog (40 rows), check-release-facts,
+      check-dependencies (197 shipped external),
+      check-workspace (51 members), aur/check-aur,
+      nix/check-nix, macos/check-macos, stores/check-stores
+      (191 files), linux/check-shell-integration,
+      tools/check-doc-links, distro/validate-distro.sh.
+      Real `~/.local` install and desktop-environment
+      launch/icon rendering still owed, box stays
+      unchecked.)
+  - [x] Linux leg: throwaway-prefix suite install (40/40
+        entries, icons incl. `index.theme`, icon cache
+        builds), gio launch 37/37, uninstall 0 files,
+        reinstall clean, spaces/upgrade/idempotent edges —
+        evidence: partials above (2026-12-31, mains
+        `826060f15`, `db663e9da`) and the 2027-01-01
+        installer-packaging evidence bundle record.
+        Remainder above stays unchecked (real `~/.local`
+        install and desktop-environment launch/icon
+        rendering still owed).
 - [ ] Smoke test: navigate, search, copy/paste, trash, rename, tabs, dual
       pane, dark mode, nearby-share dialog.
       (2026-12-31 partial, main `bb79ee5f8`: crabbyfiles bin tests
@@ -5132,6 +5205,67 @@ and does not imply that every planned asset shipped.
       unchecked; the icon-cache
       `index.theme` gap named earlier
       also remains.)
+      (2027-01-01 partial, main
+      `0914ee8e1`:
+      file-double-click-launch-depth
+      partial: offline release
+      `crabbyfiles` cargo-fresh under
+      Xvfb 1280x800 (window 1180x760),
+      fresh HOME with list view
+      seeded, preview pane off, wizard
+      suppressed, index/nearby/watch
+      disabled, scratch fixture
+      alpha.txt 104,000 B / beta.txt
+      84,000 B + sub/inner.txt 97,500
+      B, one scratch `.desktop`
+      handler (MimeType `text/plain`,
+      Exec a scratch recorder script)
+      isolated via scratch
+      `XDG_DATA_HOME` /
+      `XDG_DATA_DIRS` /
+      `XDG_CONFIG_HOME` /
+      `XDG_CONFIG_DIRS` with a seeded
+      associations override for
+      `text/plain`, synthetic X11
+      `XSendEvent` button-1 clicks
+      with pointer warp/motion,
+      raw-frame SHA-256 hashes (ffmpeg
+      x11grab grayscale) and on-disk
+      assertions, run twice with
+      identical outcomes: 11/11 checks
+      both runs — baseline stable, no
+      launch before, single click on
+      the alpha row distinct with no
+      launch, a second click after a
+      0.9 s wait past the 650 ms
+      double-click window restored the
+      exact select frame with no
+      launch, a pre-double single
+      click still launched nothing,
+      then a true double-click (two
+      clicks 0.12 s apart) launched
+      the scratch recorder exactly
+      once with exactly the alpha path
+      in its externally read log
+      (nothing outside scratch
+      launched), settled frame stable
+      after launch, fixture
+      byte-identical, alive at end
+      (RSS 24,920 / 28,864 kB). Frame
+      hashes differ between runs
+      because the scratch path shown
+      differs; outcomes are the
+      identical part. This closes the
+      file double-click launch gap
+      named in the double-click-depth
+      proof; plain text file only, so
+      no warning or masquerade path
+      was exercised. Hands-on smoke in
+      a real desktop session is still
+      owed, so this box stays
+      unchecked; the icon-cache
+      `index.theme` gap named earlier
+      also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
@@ -5168,6 +5302,13 @@ and does not imply that every planned asset shipped.
       Never publish a stub-marker build — the script refuses.
 - [ ] Install / upgrade / uninstall on clean Windows 10 and 11 VMs.
 - [ ] Exe + installer code-signed; SmartScreen behavior checked.
+  - [x] Linux leg: Authenticode absence honestly reported —
+        readiness checker no longer counts the POSIX NSS jar
+        `signtool` (`/usr/bin/signtool`) as Windows SDK
+        tooling, and all Azure/SignPath env names report
+        [missing] (2027-01-01 signing/packaging evidence bundle, base main `8ef17aee8`). Remainder above stays unchecked
+        (real Authenticode signing + SmartScreen check still
+        owed, Roshan-gated spend).
 - [ ] `.ico` embedded (exe resources + `SetupIconFile`).
       (2026-12-31 partial, main `04331fa82`: `assets/icons/
       crabbyfiles.ico` is a valid 7-entry 32bpp PNG ICO
@@ -5178,6 +5319,12 @@ and does not imply that every planned asset shipped.
       found: no `build.rs`/resource embedding exists in
       `crates/`, so the exe-resource half is not implemented
       yet and stays owed, so this box stays unchecked.)
+  - [x] Linux leg: `crabbyfiles.ico` is a valid 7-entry
+        32bpp PNG ICO and `SetupIconFile` points at it
+        (`validate-iss.py` OK) — evidence: partial above
+        (2026-12-31, main `04331fa82`). Remainder above
+        stays unchecked (exe-resource embedding not
+        implemented; ISCC compile still owed).
 
 ## macOS
 - [ ] `packaging/macos/package-zip.sh` from the release commit's
@@ -5194,6 +5341,14 @@ and does not imply that every planned asset shipped.
       agreement and arm64/x86_64-only package-zip gate).
       `LC_BUILD_VERSION` on a native binary still owed, so
       this box stays unchecked.)
+  - [x] Docs leg: arm64-only / macOS 11+ stated in
+        `INSTALL-MACOS.md` and `Info.plist`
+        `LSMinimumSystemVersion` 11.0 agree —
+        evidence: partial above (2026-12-31, main
+        `04331fa82`), re-proven 2027-01-01 by
+        `packaging/macos/check-macos.py` OK. Remainder
+        above stays unchecked (`LC_BUILD_VERSION` on a
+        native binary still owed).
 - [ ] Developer ID signed + notarized, Gatekeeper checked on a
       clean Mac; until then release notes + `INSTALL-MACOS.md`
       state unsigned/unnotarized and the right-click-Open steps.
@@ -5203,6 +5358,14 @@ and does not imply that every planned asset shipped.
       `check-macos.py` OK. Not tested on a real Mac;
       signing/notarization/Gatekeeper on a clean Mac still
       owed, so this box stays unchecked.)
+  - [x] Docs leg: unsigned/unnotarized status and
+        Gatekeeper right-click-Open steps stated in
+        `INSTALL-MACOS.md` and draft notes, pinned by
+        check-macos — evidence: partial above (2026-12-31,
+        main `04331fa82`), check-macos OK again
+        2027-01-01. Remainder above stays unchecked
+        (Developer ID signing, notarization and Gatekeeper
+        on a clean Mac still owed, Roshan-gated).
 - [ ] Smoke test on a real Mac (still outstanding as of v0.1.3:
       CI runs tests + GUI smoke on Apple Silicon, but the app has
       never launched on a real Mac).
@@ -5295,6 +5458,12 @@ and does not imply that every planned asset shipped.
 ## Updates & signing
 - [ ] Release signing seed generated offline and backed up; only the
       public key is in the binary (`UPDATE_PUBLIC_KEY`).
+  - [x] Linux leg: unpinned state machine-checked —
+        readiness checker reports `UPDATE_PUBLIC_KEY` and
+        `STORE_PUBLIC_KEY` both None/[missing] and no seed
+        file configured (2027-01-01 signing/packaging evidence bundle, base main `8ef17aee8`). Remainder above stays
+        unchecked (offline key ceremony + backup still owed;
+        no seed generated by this bundle).
 - [ ] Manifest signed with `build_signed_manifest`, artifact SHA-256/size
       match the published binaries, manifest + artifacts served over HTTPS.
 - [ ] Update path smoke-tested: previous version checks, downloads,
@@ -5344,6 +5513,14 @@ and does not imply that every planned asset shipped.
       stage empty, exe unchanged, frame stable, RSS
       44,732–45,132 kB debug. Real seed ceremony/backup and
       HTTPS serving still owed, so this box stays unchecked.)
+  - [x] Linux leg: update module tests 6/6 offline,
+        loopback live update/restart smoke and refusal
+        depth on the real binary (test seed only, nothing
+        signed) — evidence: partials above (2026-12-31,
+        mains `6ab67367e`, `dba099fe1`, `25b5e4635`).
+        Remainder above stays unchecked (real seed
+        ceremony/backup and HTTPS serving of manifest +
+        artifacts still owed, Roshan-gated).
 - [x] `docs/PRIVACY.md` still accurate (no new data leaves the machine
       without an opt-in documented there first).
       (2026-12-31, main `768d041a6`: audited against network
@@ -5432,8 +5609,29 @@ and does not imply that every planned asset shipped.
       builder-home paths 0, canonical `/build-home` panic
       locations 14. Sums from published assets remain owed,
       box stays unchecked.)
+  - [x] Linux leg: reproducible byte-identical rebuild
+        (with remap flags wired into release entry points)
+        and SHA256SUMS generator/verifier tooling proven
+        in the offline publish dry run — evidence:
+        partials above (2026-12-31, mains `46f278994`,
+        `3649c1153`, `ccc0c3cb5`) and the checked dry-run
+        item above. Remainder above stays unchecked (sums
+        generated from actual published assets still owed;
+        nothing published by this bundle).
+  - [x] Linux leg: SHA256SUMS tooling re-proven —
+        `test_generate_sha256sums.py` 14/14 and
+        `test_verify_release.py` 28/28 pass, `release-gate`
+        13/13 and `release-dry-run` 6/6 pass (2027-01-01 signing/packaging evidence bundle, base main `8ef17aee8`).
+        Remainder above stays unchecked (sums generated
+        from actual published assets still owed).
 - [ ] Signing status stated: unsigned until Authenticode/Developer ID
       certs exist; never imply signed when not.
+  - [x] Docs leg: unsigned status stated and drift-checked
+        — `docs/SIGNING.md` and the v0.2.0 draft notes state
+        unsigned/unnotarized plainly, `check-release-facts.py`
+        rc=0, readiness report closes "Unsigned today"
+        (2027-01-01 signing/packaging evidence bundle, base main `8ef17aee8`). Remainder above stays unchecked (restate at
+        each publish until certs exist).
 - [ ] winget (first submission still pending): only after the
       setup.exe asset + `SHA256SUMS.txt` line are published,
       regenerate the manifest from that exact asset
@@ -5467,3 +5665,11 @@ and does not imply that every planned asset shipped.
       signed/spent; winget validate/test-install/submission,
       green ISO/QEMU/LUKS/USB runs, `execute_real` and guest
       journal stay owed, so this box stays unchecked.)
+  - [x] Linux leg: winget placeholder honesty re-proven —
+        `packaging/windows/winget/check-winget.py` rc=0
+        (draft placeholders honest, static only),
+        `test_generate_winget.py` rc=0, readiness checker
+        reports the committed set [missing]/not submittable
+        (2027-01-01 signing/packaging evidence bundle, base main `8ef17aee8`). Remainder above stays unchecked (published
+        setup.exe asset, `winget validate`, test-install and
+        submission still owed; nothing submitted).

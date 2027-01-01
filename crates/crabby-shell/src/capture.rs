@@ -57,7 +57,8 @@ pub fn select_backend(
             }
         }
         Some(other) => Err(format!(
-            "unknown CRABBY_SCREENSHOT_BACKEND={other} (portal|x11|auto)"
+            "unknown CRABBY_SCREENSHOT_BACKEND={other:?} (portal|x11|auto)",
+            other = crate::core::bounded_echo(&other)
         )),
     }
 }
@@ -366,35 +367,45 @@ pub fn validate_portal_image(src: &Path) -> Result<String, String> {
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase())
-        .ok_or_else(|| format!("portal file {} has no extension", src.display()))?;
+        .ok_or_else(|| {
+            format!(
+                "portal file {:?} has no extension",
+                crate::core::bounded_echo(src.to_string_lossy())
+            )
+        })?;
     if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
         return Err(format!(
-            "portal returned a non-image file (.{ext}); refusing to copy {}",
-            src.display()
+            "portal returned a non-image file (extension {ext:?}); refusing to copy {:?}",
+            crate::core::bounded_echo(src.to_string_lossy()),
+            ext = crate::core::bounded_echo(&ext)
         ));
     }
     // symlink_metadata, not metadata: a portal-returned
     // shot.png -> ~/.ssh/id_rsa must refuse, not copy the
     // target into Pictures under an image extension.
-    let meta = std::fs::symlink_metadata(src)
-        .map_err(|e| format!("portal file {} unreadable: {e}", src.display()))?;
+    let meta = std::fs::symlink_metadata(src).map_err(|e| {
+        format!(
+            "portal file {:?} unreadable: {e}",
+            crate::core::bounded_echo(src.to_string_lossy())
+        )
+    })?;
     if meta.file_type().is_symlink() {
         return Err(format!(
-            "portal path {} is a symlink; refusing to copy its target",
-            src.display()
+            "portal path {:?} is a symlink; refusing to copy its target",
+            crate::core::bounded_echo(src.to_string_lossy())
         ));
     }
     if !meta.is_file() {
         return Err(format!(
-            "portal path {} is not a regular file",
-            src.display()
+            "portal path {:?} is not a regular file",
+            crate::core::bounded_echo(src.to_string_lossy())
         ));
     }
     const MAX_PORTAL_BYTES: u64 = 64 * 1024 * 1024;
     if meta.len() == 0 || meta.len() > MAX_PORTAL_BYTES {
         return Err(format!(
-            "portal file {} has implausible size {} bytes",
-            src.display(),
+            "portal file {:?} has implausible size {} bytes",
+            crate::core::bounded_echo(src.to_string_lossy()),
             meta.len()
         ));
     }
@@ -417,7 +428,12 @@ pub fn validate_portal_image(src: &Path) -> Result<String, String> {
             }
             Ok(n)
         })
-        .map_err(|e| format!("portal file {} unreadable: {e}", src.display()))?;
+        .map_err(|e| {
+            format!(
+                "portal file {:?} unreadable: {e}",
+                crate::core::bounded_echo(src.to_string_lossy())
+            )
+        })?;
     let magic_ok = match ext.as_str() {
         "png" => read >= 8 && &head[..8] == b"\x89PNG\r\n\x1a\n",
         "jpg" | "jpeg" => read >= 3 && head[..3] == [0xff, 0xd8, 0xff],
@@ -426,8 +442,9 @@ pub fn validate_portal_image(src: &Path) -> Result<String, String> {
     };
     if !magic_ok {
         return Err(format!(
-            "portal file {} content does not match .{ext}; refusing to copy",
-            src.display()
+            "portal file {:?} content does not match extension {ext:?}; refusing to copy",
+            crate::core::bounded_echo(src.to_string_lossy()),
+            ext = crate::core::bounded_echo(&ext)
         ));
     }
     Ok(ext)
@@ -512,13 +529,22 @@ fn portal_capture(
         }
         let values = msg.body_values().map_err(|e| e.to_string())?;
         let uri = parse_portal_response(&values)?;
-        let src =
-            file_uri_to_path(&uri).ok_or_else(|| format!("portal returned non-file uri {uri}"))?;
+        let src = file_uri_to_path(&uri).ok_or_else(|| {
+            format!(
+                "portal returned non-file uri {uri:?}",
+                uri = crate::core::bounded_echo(&uri)
+            )
+        })?;
         let ext = validate_portal_image(&src)?;
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let dest = unique_dest(dir, unix_secs, offset_secs, &ext);
-        std::fs::copy(&src, &dest)
-            .map_err(|e| format!("copy {} -> {}: {e}", src.display(), dest.display()))?;
+        std::fs::copy(&src, &dest).map_err(|e| {
+            format!(
+                "copy {:?} -> {:?}: {e}",
+                crate::core::bounded_echo(src.to_string_lossy()),
+                crate::core::bounded_echo(dest.to_string_lossy())
+            )
+        })?;
         let (w, h) = png_dimensions(&dest).unwrap_or((0, 0));
         return Ok(CaptureOutcome {
             path: dest,
@@ -871,6 +897,66 @@ mod tests {
             .contains("non-image"));
         assert!(validate_portal_image(&dir.join("missing.png")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn portal_image_refusal_rows_bound_hostile_paths() {
+        // Every path row in the gate is bounded and Debug-escaped:
+        // a portal-controlled path must not grow the row or inject
+        // terminal controls, whatever row refuses it.
+        let long = "x".repeat(100_000);
+        for (path, needle) in [
+            (format!("/tmp/{long}"), "no extension"),
+            (format!("/tmp/shot.{long}"), "non-image"),
+            (format!("/tmp/{long}.png"), "unreadable"),
+        ] {
+            let err = validate_portal_image(Path::new(&path)).unwrap_err();
+            assert!(err.contains(needle), "{err}");
+            assert!(err.len() < 700, "row grew to {}", err.len());
+            assert!(err.contains('…'), "{err}");
+        }
+        // Controls in the extension are escaped, not passed through.
+        let evil = "/tmp/shot.png\n\u{1b}[31mFAKE-ROW";
+        let err = validate_portal_image(Path::new(evil)).unwrap_err();
+        assert!(!err.contains('\u{1b}'), "{err}");
+        assert!(!err.contains("FAKE-ROW\n"), "{err}");
+        assert!(err.contains("\\u{1b}"), "{err}");
+
+        // Symlink, empty-file, and magic-mismatch rows under a
+        // long (but creatable) nested path.
+        let base =
+            std::env::temp_dir().join(format!("crabby-portal-hostile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let mut deep = base.clone();
+        for _ in 0..6 {
+            deep = deep.join("d".repeat(100));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        let target = deep.join("target.png");
+        std::fs::write(&target, crate::encode_png(1, 1, &[0xff00_0000])).unwrap();
+        #[cfg(unix)]
+        {
+            let link = deep.join("link.png");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let err = validate_portal_image(&link).unwrap_err();
+            assert!(err.contains("symlink"), "{err}");
+            assert!(err.len() < 700, "row grew to {}", err.len());
+        }
+        let empty = deep.join("empty.png");
+        std::fs::write(&empty, b"").unwrap();
+        let err = validate_portal_image(&empty).unwrap_err();
+        assert!(err.contains("implausible size"), "{err}");
+        assert!(err.len() < 700, "row grew to {}", err.len());
+        let fake = deep.join("fake.png");
+        std::fs::write(&fake, b"not a png at all").unwrap();
+        let err = validate_portal_image(&fake).unwrap_err();
+        assert!(err.contains("does not match"), "{err}");
+        assert!(err.len() < 700, "row grew to {}", err.len());
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Benign short input stands verbatim (Debug-quoted).
+        let err = validate_portal_image(Path::new("/tmp/id_rsa")).unwrap_err();
+        assert_eq!(err, "portal file \"/tmp/id_rsa\" has no extension");
     }
 }
 

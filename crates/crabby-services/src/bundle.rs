@@ -250,7 +250,33 @@ pub(crate) fn is_format_char(c: char) -> bool {
         )
 }
 
+/// Raw chars scanned while collecting `cap` cleaned chars.
+/// Format/control padding is stripped, so without a raw
+/// budget a megabyte of zero-width chars before the first
+/// retained char is scanned whole on every display sink.
+/// Past the budget the collected prefix stands (a credential
+/// beyond it is not retained either, so nothing leaks); the
+/// budget is generous enough that real padding (thousands of
+/// format chars in the pinned corpus) still strip-joins.
+fn raw_scan_budget(cap: usize) -> usize {
+    cap.saturating_mul(8).saturating_add(65_536)
+}
+
 pub(crate) fn sanitize_text(s: &str, cap: usize) -> String {
+    s.chars()
+        .take(raw_scan_budget(cap))
+        .filter(|c| !c.is_control() && !is_format_char(*c))
+        .take(cap)
+        .collect()
+}
+
+/// Same cleaning with no raw-scan budget, for identity
+/// judgement only: a duplicate candidate padded past the
+/// display budget must still be recognised as the identity
+/// it launders into, or the budget silently un-poisons a
+/// contradictory listing. The scan is linear in a line
+/// already held in memory; display sinks keep the budget.
+pub(crate) fn sanitize_text_full_scan(s: &str, cap: usize) -> String {
     s.chars()
         .filter(|c| !c.is_control() && !is_format_char(*c))
         .take(cap)
@@ -280,6 +306,7 @@ pub(crate) const REDACTED_MARKER: &str = "[redacted]";
 /// retained region out of the scan window ("sanitize-wide").
 fn sanitize_wide(text: &str, cap: usize) -> String {
     text.chars()
+        .take(raw_scan_budget(cap))
         .filter_map(|c| {
             if matches!(c, '\t' | '\n' | '\r') {
                 Some(' ')
@@ -341,11 +368,56 @@ pub(crate) fn redact_auth_supplement(text: &str) -> String {
 fn guarded_shared_stage(supplemented: &str, cap: usize) -> String {
     let guarded = crate::unitfiles::redact_exec_capped_guarded(supplemented, cap);
     let shared = shared_supplement_tokens(&guarded);
-    if shared == guarded {
+    let mut result = if shared == guarded {
         guarded
     } else {
         redact_auth_supplement_local(&shared)
+    };
+    // Restore benign assignment neighbours the
+    // guarded foundation consumed behind a joined
+    // credential shape (`bindpw-<value>&y=2` ->
+    // `bindpw-[redacted][redacted]`): the shared
+    // token restore cannot see the item once the
+    // guarded stage ate it, so restore from the
+    // supplemented input here, under the same
+    // ordinary-key / benign-item judgement. A
+    // credential-key item, a credential-shaped
+    // value, or an item whose head the result
+    // still carries is not restored.
+    if result.contains(REDACTED_MARKER) && supplemented.contains('&') {
+        result = result.replace(
+            &format!("{REDACTED_MARKER}{REDACTED_MARKER}"),
+            REDACTED_MARKER,
+        );
+        let result_heads: std::collections::HashSet<String> = result
+            .split('&')
+            .skip(1)
+            .filter_map(|item| {
+                assignment_separator(item).map(|(key_end, _)| item[..key_end].to_string())
+            })
+            .collect();
+        let mut restored_items: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for item in supplemented.split('&').skip(1) {
+            let item = item.split_whitespace().next().unwrap_or("");
+            let Some((key_end, value_start)) = assignment_separator(item) else {
+                continue;
+            };
+            let (key, value) = (&item[..key_end], &item[value_start..]);
+            if result_heads.contains(key) || result.contains(item) || !restored_items.insert(item) {
+                continue;
+            }
+            let ordinary_key = !key.is_empty()
+                && key
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                && !material_runs(key).iter().any(|&(_, _, key)| key);
+            if ordinary_key && !value.is_empty() && judge_assignment_item(item) == item {
+                result.push('&');
+                result.push_str(item);
+            }
+        }
     }
+    result
 }
 
 /// Shared supplement token judgement over `text`,
@@ -360,6 +432,86 @@ fn guarded_shared_stage(supplemented: &str, cap: usize) -> String {
 /// launder it, while benign marker neighbours
 /// (`theme=dark&y=[redacted]`) stand exact.
 fn shared_supplement_tokens(text: &str) -> String {
+    // Pure function of the text; the display
+    // pipeline re-judges the same flood token
+    // across probe/verify/fragment stages, and
+    // the shared judgement is the expensive one.
+    // Bounded memoisation, same rule as the
+    // guarded stage: long text clears at 128.
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+    if text.len() <= 8192 {
+        if let Ok(guard) = CACHE.lock() {
+            if let Some(hit) = guard.as_ref().and_then(|map| map.get(text)) {
+                return hit.clone();
+            }
+        }
+    }
+    let judged = shared_supplement_tokens_uncached(text);
+    if text.len() <= 8192 {
+        if let Ok(mut guard) = CACHE.lock() {
+            let map = guard.get_or_insert_with(HashMap::new);
+            if map.len() >= if text.len() > 512 { 128 } else { 1024 } {
+                map.clear();
+            }
+            map.insert(text.to_string(), judged.clone());
+        }
+    }
+    judged
+}
+
+fn shared_supplement_tokens_uncached(text: &str) -> String {
+    // Tokens the services pipeline pins standing
+    // (`shared_stage_stands`) ride through the
+    // shared stages placeholder-protected, exactly
+    // as benign tokens ride through the guarded
+    // stage: the spaced-joiner judgement arms a
+    // structural-pair key's tail (`##flurpx/hunter`)
+    // on its badge category even though the key
+    // stands in every sink. A spaced joiner behind
+    // the placeholder still judges its tail
+    // (`monkey / hunter2` arms), so protection
+    // covers the token, not the chain behind it.
+    let mut protected: Vec<(String, String)> = Vec::new();
+    let mut staged = String::with_capacity(text.len());
+    {
+        let mut rest = text;
+        while !rest.is_empty() {
+            let ws_len = rest
+                .char_indices()
+                .find(|(_, c)| !c.is_whitespace())
+                .map_or(rest.len(), |(idx, _)| idx);
+            if ws_len > 0 {
+                staged.push_str(&rest[..ws_len]);
+                rest = &rest[ws_len..];
+                continue;
+            }
+            let tok_len = rest
+                .char_indices()
+                .find(|(_, c)| c.is_whitespace())
+                .map_or(rest.len(), |(idx, _)| idx);
+            let tok = &rest[..tok_len];
+            if shared_stage_stands(tok) {
+                let mut n = protected.len();
+                let mut suffix = String::new();
+                loop {
+                    suffix.push((b'a' + (n % 26) as u8) as char);
+                    n /= 26;
+                    if n == 0 {
+                        break;
+                    }
+                }
+                let placeholder = format!("examplezxq{suffix}");
+                protected.push((placeholder.clone(), tok.to_string()));
+                staged.push_str(&placeholder);
+            } else {
+                staged.push_str(tok);
+            }
+            rest = &rest[tok_len..];
+        }
+    }
+    let text = staged.as_str();
     // Credential-key assignments judge across token
     // spacing first, while the key word still stands:
     // token judgement alone would arm the key segment
@@ -385,7 +537,11 @@ fn shared_supplement_tokens(text: &str) -> String {
         out.push_str(&shared_supplement_token(&rest[..tok_len]));
         rest = &rest[tok_len..];
     }
-    spaced_joiner_judgement(&out)
+    let mut judged = spaced_joiner_judgement(&out);
+    for (placeholder, tok) in protected.iter().rev() {
+        judged = judged.replace(placeholder, tok);
+    }
+    judged
 }
 
 /// Spaced or encoded joiner judgement: a segment
@@ -2565,7 +2721,337 @@ fn key_assignment_judgement(text: &str) -> String {
     out
 }
 
-fn shared_supplement_token(token: &str) -> String {
+/// Token shapes the services pipeline pins standing
+/// that the shared supplement judgement arms on its
+/// own categories, gated narrowly so the shared
+/// stage still catches the joined/badge/union
+/// shapes it was routed for (`bindpw-…`,
+/// `password★…`, `colleague#plainsecret`):
+///
+/// - a host-shaped authority with a benign path
+///   (`api.example.com/v1`,
+///   `password.example.com/guide`): the dotted host
+///   guard stands in the glued/slash/display sinks,
+///   and a path segment judges on its own spelling
+///   (`example.com/passwordabc` still arms, as does
+///   a credential assignment in the query);
+/// - a structural repeat-pair key (`##flurpx`,
+///   `--flurpx`, `__flurpx`) whose key stands in
+///   every key sink: the pair is syntax (comment,
+///   flag, dunder), not a synthetic marker, in the
+///   slash/spaced display forms. Assignment and
+///   colon forms keep their own judgement, and a
+///   credential rest (`##password/hunter`) arms.
+///   The pair is judged on the decoded/folded
+///   spelling, so an encoded or fullwidth
+///   structural pair stands exactly where its
+///   ASCII twin stands (fullwidth `--verbose`
+///   assignment included, when the supplement
+///   stands the folded twin) and redacts where
+///   the twin redacts (`##verbose=today` in
+///   either spelling).
+fn shared_stage_stands(token: &str) -> bool {
+    // Memoised: a spaced-chain flood repeats the
+    // same tokens thousands of times, and the gate
+    // judges each in several sinks. Pure function
+    // of the token, bounded entries.
+    if token.len() > 512 {
+        return shared_stage_stands_uncached(token);
+    }
+    thread_local! {
+        static CACHE: std::cell::RefCell<std::collections::HashMap<String, bool>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    if let Some(verdict) = CACHE.with(|cache| cache.borrow().get(token).copied()) {
+        return verdict;
+    }
+    let verdict = shared_stage_stands_uncached(token);
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 4096 {
+            cache.clear();
+        }
+        cache.insert(token.to_string(), verdict);
+    });
+    verdict
+}
+
+fn shared_stage_stands_uncached(token: &str) -> bool {
+    if crate::unitfiles::authority_host_shaped(token)
+        && token
+            .split_once("://")
+            .map_or(token, |(_, rest)| rest)
+            .split(['/', '?', '#'])
+            .next()
+            .is_some_and(|authority| {
+                // Plausible DNS labels only: a percent
+                // residue segment (`%5zz.zz`) is not a
+                // host however dotted it looks.
+                let host = authority.rsplit('@').next().unwrap_or(authority);
+                let host = host.split(':').next().unwrap_or(host);
+                host.contains('.')
+                    && host.split('.').all(|label| {
+                        !label.is_empty()
+                            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                    })
+                    && host.rsplit('.').next().is_some_and(|tld| {
+                        tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic())
+                    })
+            })
+    {
+        // Segments behind the authority: path,
+        // query, and fragment items judge on their
+        // own spelling.
+        let after_scheme = token.split_once("://").map_or(token, |(_, rest)| rest);
+        let tail_start = after_scheme
+            .find(['/', '?', '#'])
+            .unwrap_or(after_scheme.len());
+        let tail = &after_scheme[tail_start..];
+        let benign_tail = tail
+            .split(['/', '\\', '?', '#', '&', ';', ',', '|'])
+            .filter(|seg| !seg.is_empty())
+            .all(|seg| {
+                let key = seg.split(['=', ':']).next().unwrap_or(seg);
+                !crate::unitfiles::slash_secret_key(seg)
+                    && !crate::unitfiles::separated_credential_key(seg)
+                    && !(seg.contains(['=', ':']) && crate::unitfiles::segment_credential_key(key))
+            });
+        if benign_tail {
+            return true;
+        }
+    }
+    // Benign compound neighbour in slash form
+    // (`monkey/banana`, `secretary/banana`,
+    // `author/alice`): the exact benign word stands
+    // in every key sink, and a benign tail behind
+    // it is not a value. Extra content beside the
+    // word (`monkeydata/banana`) or a credential
+    // tail segment still arms.
+    if let Some((head, tail)) = token.split_once('/') {
+        let head_key = head.trim_start_matches('-').to_ascii_lowercase();
+        if crate::unitfiles::benign_compound_word(&head_key)
+            && !tail.is_empty()
+            && tail.split('/').all(|seg| {
+                !seg.is_empty()
+                    && !crate::unitfiles::slash_secret_key(seg)
+                    && !crate::unitfiles::separated_credential_key(seg)
+                    && !crate::unitfiles::segment_credential_key(seg)
+                    && tail_segment_stands(seg)
+            })
+        {
+            return true;
+        }
+    }
+    // Benign compound key modulo splice/filler
+    // spelling (`sec'retary:banana`,
+    // `secretary` + filler padding): the exact
+    // benign word stands in every key sink once
+    // splice material is removed, and a benign
+    // tail behind it is not a value. Extra content
+    // beside the word (`secretarydata:banana`,
+    // `colleague★plainsecret`) still arms.
+    {
+        let (key, tail) = match token.find(['/', '=', ':']) {
+            Some(pos) => (&token[..pos], Some(&token[pos + 1..])),
+            None => (token, None),
+        };
+        // Long keys are flood material, not a benign
+        // neighbour spelling: normalising and judging
+        // them per gate rescans the flood.
+        if key.len() > 512 {
+            return false;
+        }
+        let normalized: String = key
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        let normalized = normalized.trim_start_matches('-');
+        if (crate::unitfiles::benign_compound_word(normalized)
+            || crate::unitfiles::benign_filler_padded(normalized))
+            && tail.is_none_or(|tail| {
+                !tail.is_empty()
+                    && tail.split('/').all(|seg| {
+                        !seg.is_empty()
+                            && !crate::unitfiles::slash_secret_key(seg)
+                            && !crate::unitfiles::separated_credential_key(seg)
+                            && !crate::unitfiles::segment_credential_key(seg)
+                            && tail_segment_stands(seg)
+                    })
+            })
+        {
+            return true;
+        }
+    }
+    // Structural pair judged on the decoded/
+    // folded spelling: an encoded (`%23%23`,
+    // `&num;&num;`, `&#35;&#35;`) or fullwidth
+    // structural pair is the same recorded syntax
+    // as its ASCII twin, so it stands in the
+    // slash/spaced forms exactly where the twin
+    // stands, and in assignment/colon forms when
+    // the supplement stands the folded twin
+    // (fullwidth `--verbose=today` like
+    // `--verbose=today`, while `##verbose=today`
+    // redacts in either spelling because the
+    // folded twin redacts). The folded form is
+    // stable under decoding and differs from the
+    // token, so the supplement judgement on it
+    // cannot recurse back into this gate.
+    let decoded = crate::unitfiles::decode_symbol_spelling(token);
+    let pair_token: &str = &decoded;
+    let mut chars = pair_token.chars();
+    if let (Some(first), Some(second)) = (chars.next(), chars.next()) {
+        let structural_pair = first == second
+            && matches!(
+                first,
+                '.' | '_'
+                    | '-'
+                    | '/'
+                    | ':'
+                    | '='
+                    | ';'
+                    | ','
+                    | '&'
+                    | '?'
+                    | '#'
+                    | '\\'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '<'
+                    | '>'
+                    | '"'
+                    | '\''
+                    | '`'
+            );
+        if structural_pair {
+            let rest = &pair_token[first.len_utf8() + second.len_utf8()..];
+            let key = rest.split(['/', '=', ':']).next().unwrap_or(rest);
+            if key.len() <= 512
+                && !key.is_empty()
+                && !crate::unitfiles::segment_credential_key(key)
+                && !crate::unitfiles::separated_credential_key(key)
+                && !crate::unitfiles::glued_secret_key(key)
+                && !crate::unitfiles::slash_secret_key(key)
+                && (!rest.contains(['=', ':', '\\'])
+                    || (first != '\\'
+                        && pair_token != token
+                        && shared_supplement_token(pair_token) == pair_token))
+            {
+                return true;
+            }
+        }
+    }
+    // Symbol-pair key standing in every sink
+    // (`app!!flurpx/hunter2secret`, `##flurpx/...`):
+    // the pair behind letters is syntax, not a
+    // marker, when the whole key judges benign and
+    // the tail is benign. A credential segment
+    // inside the key (`colleague#plainsecret`,
+    // `password★plainsecret`) still arms. Judged
+    // on the decoded spelling too, so a buried
+    // encoded pair (`app%21%21flurpx/...`) stands
+    // like its literal twin while a boundary
+    // encoded pair (`app.%21%21flurpx/...`)
+    // judges in the key sinks and never reaches
+    // this gate.
+    if let Some((key, tail)) = pair_token.split_once('/') {
+        let symbol_pair = key.chars().zip(key.chars().skip(1)).any(|(a, b)| {
+            !a.is_alphanumeric() && !a.is_whitespace() && !b.is_alphanumeric() && !b.is_whitespace()
+        });
+        // The tail behind a standing symbol-pair
+        // key is a path segment, not a value
+        // (`app!!flurpx/hunter2secret` stands
+        // whole, like the structural-pair form).
+        if symbol_pair
+            && key.len() <= 512
+            && !tail.is_empty()
+            && !crate::unitfiles::segment_credential_key(key)
+            && !crate::unitfiles::separated_credential_key(key)
+            && !crate::unitfiles::glued_secret_key(key)
+            && !crate::unitfiles::slash_secret_key(key)
+        {
+            return true;
+        }
+    }
+    // Marker-valued assignment with benign
+    // neighbours (query `token=[redacted]` beside
+    // `theme=dark`): the marker carries no live
+    // material, and every other segment judges
+    // benign, so the token stands whole instead
+    // of the shared stage eating the neighbours.
+    if token.len() <= 2048
+        && (token.contains(REDACTED_MARKER)
+            || token.contains("<redacted>")
+            || token.contains("zxqplaceholderqxz"))
+    {
+        let mut saw_marker = false;
+        let benign = token
+            .split(['&', ';', '#', '?', '/', '\\'])
+            .filter(|seg| !seg.is_empty())
+            .all(|seg| {
+                if seg.split_once('=').is_some_and(|(_, v)| {
+                    matches!(v, "[redacted]" | "<redacted>") || v.starts_with("zxqplaceholderqxz")
+                }) {
+                    saw_marker = true;
+                    return true;
+                }
+                if seg.ends_with(':') {
+                    return true;
+                }
+                // Benign assignment neighbour
+                // (`a=1`, `theme=dark`): benign key
+                // in every sink, benign value.
+                if let Some((k, v)) = seg.split_once('=') {
+                    return !crate::unitfiles::segment_credential_key(k)
+                        && !crate::unitfiles::separated_credential_key(k)
+                        && !crate::unitfiles::glued_secret_key(k)
+                        && !crate::unitfiles::slash_secret_key(k)
+                        && (tail_segment_stands(v)
+                            || v.chars().all(|c| c.is_ascii_alphanumeric()));
+                }
+                !crate::unitfiles::slash_secret_key(seg)
+                    && !crate::unitfiles::separated_credential_key(seg)
+                    && !crate::unitfiles::segment_credential_key(seg)
+                    && tail_segment_stands(seg)
+            });
+        if saw_marker && benign {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn shared_supplement_token(token: &str) -> String {
+    // Memoised: flood chains repeat the same
+    // tokens thousands of times. Pure function of
+    // the token, bounded entries.
+    if token.len() > 512 {
+        return shared_supplement_token_uncached(token);
+    }
+    thread_local! {
+        static CACHE: std::cell::RefCell<std::collections::HashMap<String, String>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    if let Some(hit) = CACHE.with(|cache| cache.borrow().get(token).cloned()) {
+        return hit;
+    }
+    let judged = shared_supplement_token_uncached(token);
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 4096 {
+            cache.clear();
+        }
+        cache.insert(token.to_string(), judged.clone());
+    });
+    judged
+}
+
+fn shared_supplement_token_uncached(token: &str) -> String {
     if token.contains(REDACTED_MARKER) {
         // Judge the non-marker segments either side of
         // every marker and reassemble: the marker stands,
@@ -2594,6 +3080,9 @@ fn shared_supplement_token(token: &str) -> String {
             })
             .collect::<Vec<_>>()
             .join(REDACTED_MARKER);
+    }
+    if shared_stage_stands(token) {
+        return token.to_string();
     }
     // Gate: a supplement-key segment in the folded token,
     // or badge/entity/encoded material the shared token
@@ -3148,14 +3637,10 @@ fn first_judged_char(suffix: &str) -> Option<char> {
 }
 
 fn fold_fullwidth(c: char) -> char {
-    // Fullwidth ASCII variants U+FF01..=U+FF5E fold to
-    // their ASCII twins by range, like the shared
-    // redactor's compatibility fold.
-    if ('\u{ff01}'..='\u{ff5e}').contains(&c) {
-        char::from_u32(c as u32 - 0xff01 + 0x21).unwrap_or(c)
-    } else {
-        c
-    }
+    // The shared supplement fold, not a local subset, so
+    // small forms, hyphen kin and grammar kin judge here
+    // exactly as the shared home judges them.
+    crabby_redact::supplement::fold_fullwidth(c)
 }
 
 fn suffix_atoms(suffix: &str) -> Vec<SuffixAtom> {
@@ -3364,10 +3849,29 @@ fn atoms_residue(atoms: &[SuffixAtom], mut separated: bool, depth: usize) -> boo
 }
 
 fn placeholder_for(text: &str) -> String {
-    let mut p = "zxqplaceholderqxz".to_string();
-    while text.contains(&p) {
-        p.push('x');
+    // Single pass for the longest `x` run after the base:
+    // growing the candidate one `x` at a time and rescanning
+    // the whole text per step is quadratic on a planted
+    // `zxqplaceholderqxzxxxx…` window.
+    const BASE: &str = "zxqplaceholderqxz";
+    let mut longest = 0usize;
+    let mut found = false;
+    let mut rest = text;
+    while let Some(pos) = rest.find(BASE) {
+        found = true;
+        let after = &rest[pos + BASE.len()..];
+        let run = after.bytes().take_while(|b| *b == b'x').count();
+        longest = longest.max(run);
+        // Advance past this occurrence (not past the run, so
+        // an overlapping later base is still seen).
+        rest = &rest[pos + BASE.len()..];
     }
+    if !found {
+        return BASE.to_string();
+    }
+    let mut p = String::with_capacity(BASE.len() + longest + 1);
+    p.push_str(BASE);
+    p.extend(std::iter::repeat_n('x', longest + 1));
     p
 }
 
@@ -3394,7 +3898,10 @@ fn sanitize_wide_sentinel(text: &str, cap: usize) -> String {
     let mut out = String::new();
     let mut cleaned = 0usize;
     let mut in_format_run = false;
-    for c in text.chars() {
+    // Raw budget as in sanitize_wide: a format run collapses
+    // to one sentinel without advancing `cleaned`, so an
+    // unbounded run was scanned whole.
+    for c in text.chars().take(raw_scan_budget(cap)) {
         if cleaned >= cap {
             break;
         }
@@ -3693,7 +4200,9 @@ fn marker_context_hits(
 
 fn context_hits_for(text: &str) -> Vec<(usize, usize, bool)> {
     let placeholder = placeholder_for(text);
-    let scrubbed = text.replace(REDACTED_MARKER, &placeholder);
+    let scrubbed = text
+        .replace(REDACTED_MARKER, &placeholder)
+        .replace("<redacted>", &placeholder);
     let supplemented = redact_auth_supplement(&scrubbed);
     let probed = guarded_shared_stage(&supplemented, scan_cap_for(&supplemented));
     marker_context_hits(text, &scrubbed, &probed, &placeholder)
@@ -3742,6 +4251,36 @@ impl ProbeReasons {
 /// through the whole-text scan), and standalone probing of
 /// credential-hint tokens a shield may have covered.
 fn probe_reasons(text: &str) -> ProbeReasons {
+    // Memoised: verify re-probes the same
+    // candidate every repair round, and the
+    // display pipeline probes the window it just
+    // redacted; re-judging a flood token per
+    // probe was the flood timing trap. Pure
+    // function of the text, bounded entries, a
+    // long text clears at 128 entries.
+    if text.len() > 8192 {
+        return probe_reasons_uncached(text);
+    }
+    thread_local! {
+        static CACHE: std::cell::RefCell<
+            std::collections::HashMap<String, ProbeReasons>,
+        > = std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    if let Some(hit) = CACHE.with(|cache| cache.borrow().get(text).copied()) {
+        return hit;
+    }
+    let verdict = probe_reasons_uncached(text);
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= if text.len() > 512 { 128 } else { 1024 } {
+            cache.clear();
+        }
+        cache.insert(text.to_string(), verdict);
+    });
+    verdict
+}
+
+fn probe_reasons_uncached(text: &str) -> ProbeReasons {
     let cleaned = sanitize_wide(text, usize::MAX);
     let mut reasons = ProbeReasons {
         // Marker-following material judges by the same
@@ -3758,7 +4297,15 @@ fn probe_reasons(text: &str) -> ProbeReasons {
         ..ProbeReasons::default()
     };
     let placeholder = placeholder_for(&cleaned);
-    let scrubbed = cleaned.replace(REDACTED_MARKER, &placeholder);
+    // Both marker spellings scrub: a planted
+    // `<redacted>` is the same marker, and the
+    // guarded stage normalising it to
+    // `[redacted]` must not read as consuming
+    // live material (it ate benign query
+    // neighbours behind `token=<redacted>`).
+    let scrubbed = cleaned
+        .replace(REDACTED_MARKER, &placeholder)
+        .replace("<redacted>", &placeholder);
     let supplemented = redact_auth_supplement(&scrubbed);
     let probed = guarded_shared_stage(&supplemented, scan_cap_for(&supplemented));
     reasons.consumed = scan_consumed_secret(&scrubbed, &probed, &placeholder);
@@ -3771,13 +4318,19 @@ fn probe_reasons(text: &str) -> ProbeReasons {
     if sentinel != cleaned {
         reasons.residue |= marker_residue(&sentinel);
         let s_placeholder = placeholder_for(&sentinel);
-        let s_scrubbed = sentinel.replace(REDACTED_MARKER, &s_placeholder);
+        let s_scrubbed = sentinel
+            .replace(REDACTED_MARKER, &s_placeholder)
+            .replace("<redacted>", &s_placeholder);
         reasons.consumed |= fragment_consumes_secret(&s_scrubbed, &s_placeholder);
     }
     let tokens: Vec<&str> = scrubbed.split_whitespace().collect();
     // Pass-through shields: probe the shielded argument(s)
     // standalone, where the shield cannot cover them.
-    for (idx, tok) in tokens.iter().enumerate() {
+    // Both reasons are plain booleans: once one is proven,
+    // probing every remaining shield/hint token (each a full
+    // supplement+redactor fragment scan) is pure CPU
+    // amplification on a window full of `api api api …`.
+    'shields: for (idx, tok) in tokens.iter().enumerate() {
         let norm = tok
             .trim_matches(|c| matches!(c, '"' | '\'' | '{' | '}' | ',' | ';'))
             .to_ascii_lowercase();
@@ -3800,6 +4353,7 @@ fn probe_reasons(text: &str) -> ProbeReasons {
             };
             if fragment_consumes_secret(&window.join(" "), &placeholder) {
                 reasons.shield = true;
+                break 'shields;
             }
         }
     }
@@ -3862,6 +4416,7 @@ fn probe_reasons(text: &str) -> ProbeReasons {
             || (tok.contains('=') && lower.contains("key"));
         if hint && fragment_consumes_secret(tok, &placeholder) {
             reasons.hint = true;
+            break;
         }
     }
     reasons
@@ -3869,6 +4424,33 @@ fn probe_reasons(text: &str) -> ProbeReasons {
 
 fn credential_probe(text: &str) -> bool {
     probe_reasons(text).any()
+}
+
+/// Whether a sentinel-view candidate actually caught a
+/// format-separated key + value: the marker is attached
+/// inside the token that carried the format separator
+/// (`password<ZWSP>[redacted]`), or the whole field is
+/// one token collapsing to the marker. A sentinel
+/// candidate whose markers only replace whole following
+/// tokens is the spaced-value judgement firing on a
+/// token the format char made look like a key
+/// (`boom<ZWSP>[31m red<ZWSP>text second line`, where
+/// the strip-joined view is benign prose): choosing it
+/// over the benign cleaned view eats ordinary words
+/// and then collapses the field in verify, so the
+/// cleaned view stands there. A format-separated spaced
+/// key (`magic<ZWSP>data hunter2`) strip-joins to the
+/// same compound key and redacts in the cleaned view
+/// already, so no live shape depends on the
+/// whole-token sentinel form.
+fn sentinel_candidate_catches(candidate: &str) -> bool {
+    candidate.split_whitespace().any(|tok| {
+        tok.contains(REDACTED_MARKER)
+            && tok
+                .replace(REDACTED_MARKER, "")
+                .chars()
+                .any(|c| c.is_alphanumeric())
+    }) || candidate.trim() == REDACTED_MARKER
 }
 
 /// Supplement + shared-redactor candidate for `text`, from
@@ -3887,7 +4469,7 @@ fn redaction_candidate(text: &str) -> String {
     if sentinel != cleaned {
         let supplemented = redact_auth_supplement(&sentinel);
         let candidate_raw = guarded_shared_stage(&supplemented, scan_cap_for(&supplemented));
-        if candidate_raw.contains(REDACTED_MARKER) {
+        if sentinel_candidate_catches(&candidate_raw) {
             return candidate_raw;
         }
     }
@@ -3938,7 +4520,9 @@ fn repair_once(current: &str, reasons: &ProbeReasons) -> Option<String> {
                     break;
                 };
                 let joined = window.join(" ");
-                let scrubbed = joined.replace(REDACTED_MARKER, &placeholder);
+                let scrubbed = joined
+                    .replace(REDACTED_MARKER, &placeholder)
+                    .replace("<redacted>", &placeholder);
                 if fragment_consumes_secret(&scrubbed, &placeholder) {
                     let replacement = redaction_candidate(&joined);
                     let replacement = if credential_probe(&replacement) {
@@ -3956,7 +4540,9 @@ fn repair_once(current: &str, reasons: &ProbeReasons) -> Option<String> {
     }
     if reasons.hint {
         for (idx, tok) in tokens.iter().enumerate() {
-            let scrubbed = tok.replace(REDACTED_MARKER, &placeholder);
+            let scrubbed = tok
+                .replace(REDACTED_MARKER, &placeholder)
+                .replace("<redacted>", &placeholder);
             if fragment_consumes_secret(&scrubbed, &placeholder) {
                 let replacement = redaction_candidate(tok);
                 let replacement = if credential_probe(&replacement) {
@@ -4111,7 +4697,26 @@ fn verify_candidate_planted(
                         .iter()
                         .any(|sep| prefix_lower.contains(sep)))
                     && crate::unitfiles::slash_secret_key(prefix);
-                trigger = if prev_cred || tok.contains(['=', ':']) || slash_cred {
+                // A marker in URL userinfo position
+                // (`https://[redacted]@example.com/x
+                // banana`, `https://user:[redacted]@host
+                // retry`) is terminated by the `@host`
+                // inside its own token: the scheme colon
+                // is not an assignment colon shielding
+                // the following word, which is benign
+                // tail exactly as after a real userinfo
+                // redaction. A marker in a query
+                // assignment (`https://host/x?token=
+                // [redacted] hunter2`) has no `@`
+                // terminating it and still triggers.
+                let userinfo_marker = prefix.contains("://")
+                    && tok
+                        .split(REDACTED_MARKER)
+                        .nth(1)
+                        .is_some_and(|after| after.starts_with('@'));
+                trigger = if prev_cred
+                    || (!userinfo_marker && (tok.contains(['=', ':']) || slash_cred))
+                {
                     Some(prev_cred)
                 } else if first_marker && original_planted_cred {
                     // Candidate collapsed to a bare marker
@@ -4147,10 +4752,39 @@ fn verify_candidate_planted(
         // Consumed waiver only when the original itself
         // consumed live material (marker is ours), never
         // for planted input (planted branch above).
+        // Hint dirt from a benign quoted assignment
+        // neighbour behind our own marker
+        // (`bindpw-[redacted]&y="2"`): the quoted
+        // benign value reads as consumed to the
+        // fragment probe, exactly as the unquoted
+        // neighbour the restore stage pins standing
+        // (`&y=2`). Waive only when every item
+        // behind the marker item is an ordinary-key
+        // benign assignment the item judgement
+        // leaves exact; residue/shield/context
+        // dirt still repairs, and a live first item
+        // (no marker) never waives.
+        let benign_marker_neighbour = candidate.split_whitespace().all(|tok| {
+            let mut items = tok.split('&');
+            let Some(first) = items.next() else {
+                return false;
+            };
+            first.contains(REDACTED_MARKER)
+                && items.all(|item| {
+                    assignment_separator(item).is_some_and(|(key_end, _)| {
+                        let key = &item[..key_end];
+                        !key.is_empty()
+                            && key
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                            && judge_assignment_item(item) == item
+                    })
+                })
+        });
         if !r.residue
             && (!r.consumed || _original.consumed)
             && !r.shield
-            && !r.hint
+            && (!r.hint || benign_marker_neighbour)
             && !r.context_separator
         {
             return candidate.to_string();
@@ -4301,7 +4935,7 @@ pub(crate) fn redact_display_capped(text: &str, cap: usize, exec: bool) -> Strin
         } else {
             String::new()
         };
-        if raw_redacted.contains(REDACTED_MARKER) {
+        if sentinel_candidate_catches(&raw_redacted) {
             raw_redacted
         } else if exec {
             redacted
@@ -4593,6 +5227,12 @@ fn prefs_parent_chain_ok(path: &std::path::Path) -> bool {
         return false;
     };
     let mut cur = std::path::PathBuf::new();
+    // Depth cap: an env-supplied path of thousands of
+    // one-char components must not turn into thousands of
+    // stat calls per load/save.
+    if parent.components().count() > 256 {
+        return false;
+    }
     for comp in parent.components() {
         cur.push(comp.as_os_str());
         if let Ok(md) = std::fs::symlink_metadata(&cur) {
@@ -4740,6 +5380,7 @@ fn csv_field(s: &str) -> String {
     // exported CSV cannot inject escapes when viewed in a terminal.
     let cleaned: String = s
         .chars()
+        .take(raw_scan_budget(4096))
         .filter(|c| matches!(c, '\t' | '\r' | '\n') || (!c.is_control() && !is_format_char(*c)))
         .take(4096)
         .collect();
@@ -4818,6 +5459,7 @@ pub fn export_csv(services: &[Service]) -> String {
             }
             let retained: String = text
                 .chars()
+                .take(raw_scan_budget(4096))
                 .filter(|c| {
                     matches!(c, '\t' | '\r' | '\n') || (!c.is_control() && !is_format_char(*c))
                 })
@@ -6082,6 +6724,32 @@ mod remy_1910_bundle_tests {
             redact_display_text("theme/[redacted] news", 512),
             "theme/[redacted] news"
         );
+    }
+
+    #[test]
+    fn hostile_format_padding_and_placeholder_runs_bounded() {
+        // Padding far past the raw budget: the credential
+        // beyond it is not retained, so it cannot leak, and
+        // the scan does not walk the whole padding run.
+        let padded = format!("{}password=hunter2", "\u{200b}".repeat(500_000));
+        let out = redact_display_text(&padded, 300);
+        assert!(!out.contains("hunter2"), "{out:?}");
+        assert!(out.chars().count() <= 300);
+        assert_eq!(sanitize_text(&padded, 16), "");
+        // Padding inside the budget still strip-joins and
+        // the credential is judged (and redacted) whole.
+        let near = format!("{}password=hunter2", "\u{200b}".repeat(6_000));
+        assert!(!redact_display_text(&near, 300).contains("hunter2"));
+        // Placeholder: absent base stays exact; a planted
+        // base + long x-run yields a placeholder absent
+        // from the text in one pass.
+        assert_eq!(placeholder_for("plain text"), "zxqplaceholderqxz");
+        let planted = format!("zxqplaceholderqxz{}", "x".repeat(5_000));
+        let ph = placeholder_for(&planted);
+        assert!(!planted.contains(&ph));
+        assert_eq!(ph.len(), "zxqplaceholderqxz".len() + 5_001);
+        let twice = "zxqplaceholderqxzxx zxqplaceholderqxzxxxx";
+        assert!(!twice.contains(&placeholder_for(twice)));
     }
 
     #[test]

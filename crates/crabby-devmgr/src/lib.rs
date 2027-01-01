@@ -276,7 +276,12 @@ impl Device {
         redact_device_field_capped(self, &self.name, 256)
     }
     pub fn display_id(&self) -> String {
-        redact_device_field(self, &self.id)
+        // Capped like display_name/driver (512, the audit cap):
+        // an uncapped display id retained a hostile multi-KB id
+        // in status lines / undo targets. Redact-before-cap via
+        // the 2048 scan window, so a serial straddling 512 is
+        // masked whole, not leaked as a prefix.
+        redact_device_field_capped(self, &self.id, 512)
     }
     pub fn display_driver(&self) -> String {
         redact_device_field_capped(self, self.driver.as_deref().unwrap_or("none"), 256)
@@ -366,19 +371,37 @@ pub(crate) fn device_redactor(d: &Device) -> crate::inventory::FieldRedactor {
 pub(crate) fn devices_redactor<'a>(
     devices: impl Iterator<Item = &'a Device>,
 ) -> crate::inventory::FieldRedactor {
-    // Streamed, not collected: collecting every device (and a
-    // Vec per device) made the redactor allocate proportionally
-    // to the whole batch before its own needle caps could trip.
-    crate::inventory::FieldRedactor::from_values(devices.flat_map(|d| {
-        crate::inventory::win_serial_segment(&d.id)
-            .into_iter()
-            .chain(
-                d.properties
-                    .iter()
-                    .filter(|(k, _)| is_sensitive_property(k))
-                    .map(|(_, v)| v.as_str()),
-            )
-    }))
+    // Bounded scan, fail-closed past the budget: collecting
+    // needles from an unbounded batch (every device x every
+    // property row) ran before the export row cap could trip,
+    // so a hostile inventory made every export/health call scan
+    // it whole. Budgets sit above the largest legitimate batch
+    // (10k exported rows, a 4096-device profiler/Windows parse,
+    // ~90k Linux enumeration rows with a handful of properties
+    // each); past them no field can be proven clean.
+    const MAX_DEVICES: usize = 262_144;
+    const MAX_PROPERTY_ROWS: usize = 1_048_576;
+    const MAX_VALUES: usize = 262_144;
+    let mut values: Vec<&'a str> = Vec::new();
+    let mut rows = 0usize;
+    for (n, d) in devices.enumerate() {
+        if n >= MAX_DEVICES {
+            return crate::inventory::FieldRedactor::overflow();
+        }
+        if let Some(seg) = crate::inventory::win_serial_segment(&d.id) {
+            values.push(seg);
+        }
+        for (k, v) in &d.properties {
+            rows += 1;
+            if rows > MAX_PROPERTY_ROWS || values.len() > MAX_VALUES {
+                return crate::inventory::FieldRedactor::overflow();
+            }
+            if is_sensitive_property(k) {
+                values.push(v.as_str());
+            }
+        }
+    }
+    crate::inventory::FieldRedactor::from_values(values.into_iter())
 }
 
 pub(crate) fn redact_device_field(d: &Device, field: &str) -> String {
@@ -641,6 +664,11 @@ pub fn pci_location(address: &str) -> String {
     // Canonical sysfs form only: DDDD:BB:DD.F, hex, device <= 31,
     // function <= 7. Junk fields must not mint a clean-looking
     // "bus 0, device 0" location; they fall back to the raw text.
+    // Canonical form is 12 bytes; anything else is the raw-text
+    // fallback, never a split-collect over a hostile mega-address.
+    if address.len() != 12 {
+        return format!("PCI {}", sanitize_untrusted(address, 256));
+    }
     let parts: Vec<&str> = address.split(|c| c == ':' || c == '.').collect();
     let field = |s: &str, width: usize| -> Option<u32> {
         if s.len() != width || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -744,7 +772,10 @@ pub fn parse_cpuinfo(text: &str) -> Vec<CpuInfo> {
             "cpu MHz" => {
                 // Plain decimal only: inf/NaN/signs/exponents are
                 // not a clock speed, and absurd values are junk.
-                let shape_ok = {
+                // A clock speed is short; a mega-digit value must
+                // not reach the float parser (long-digit decimal
+                // conversion is superlinear).
+                let shape_ok = v.len() <= 32 && {
                     let (i, f) = match v.split_once('.') {
                         Some((i, f)) => (i, Some(f)),
                         None => (v, None),
@@ -767,7 +798,13 @@ pub fn parse_cpuinfo(text: &str) -> Vec<CpuInfo> {
             }
             "microcode" => c.microcode = sanitize_untrusted(v, 256),
             "flags" | "Features" => {
-                let uniq: HashSet<&str> = v.split_ascii_whitespace().take(4096).collect();
+                // Bound token length too: hashing 4096 mega-tokens
+                // retained/scanned the whole flags value.
+                let uniq: HashSet<&str> = v
+                    .split_ascii_whitespace()
+                    .take(4096)
+                    .filter(|t| t.len() <= 64)
+                    .collect();
                 c.flags = uniq.len();
             }
             _ => {}
@@ -2948,11 +2985,19 @@ pub fn utf8_args<I: Iterator<Item = std::ffi::OsString>>(args: I) -> Result<Vec<
 /// itself and every existing parent component must be plain
 /// (macOS canonical /tmp, /var, /etc links exempt).
 pub fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
+    // Bound the component walk: each ancestor stat copies the
+    // remaining path, so a mega-component path was quadratic in
+    // syscalls/bytes. Error text carries the path sanitized +
+    // capped (terminal-injection via a hostile destination).
+    if path.as_os_str().len() > 4096 {
+        return Err("refusing oversized render destination".into());
+    }
+    let shown = |p: &std::path::Path| sanitize_untrusted(&p.display().to_string(), 256);
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(format!(
                 "refusing symlinked/non-regular render destination {}",
-                path.display()
+                shown(path)
             ));
         }
     }
@@ -2971,16 +3016,10 @@ pub fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
                             .map(|c| c.starts_with("/private/"))
                             .unwrap_or(false);
                     if !exempt {
-                        return Err(format!(
-                            "refusing symlinked render parent {}",
-                            dir.display()
-                        ));
+                        return Err(format!("refusing symlinked render parent {}", shown(dir)));
                     }
                 } else if !meta.is_dir() {
-                    return Err(format!(
-                        "render parent is not a directory: {}",
-                        dir.display()
-                    ));
+                    return Err(format!("render parent is not a directory: {}", shown(dir)));
                 }
             }
             // Missing component: keep walking up — a symlinked
@@ -3042,7 +3081,7 @@ pub fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
         if !md.is_file() || md.nlink() > 1 {
             return Err(format!(
                 "refusing render destination {}: not a singly-linked regular file",
-                dest.display()
+                sanitize_untrusted(&dest.display().to_string(), 256)
             ));
         }
         // Tighten a pre-existing file (e.g. 0644) to 0600 through
@@ -5661,6 +5700,79 @@ mod reapply_tests {
         std::os::unix::fs::symlink(&not_driver, devdir.join("driver")).unwrap();
         assert_eq!(driver_of(&sys, &devdir), None);
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod devmgr0707_tests {
+    use super::*;
+
+    fn dev(id: String) -> Device {
+        Device {
+            id,
+            name: "Widget".into(),
+            category: Category::Network,
+            status: Status::Working,
+            manufacturer: None,
+            driver: None,
+            bus: "pci".into(),
+            location: "slot 1".into(),
+            sysfs_path: None,
+            properties: vec![],
+        }
+    }
+
+    #[test]
+    fn devmgr0707_display_id_capped_and_serial_straddle_masked() {
+        let serial = "S".repeat(300);
+        let mut d = dev(format!("{}{}{}", "x".repeat(500), serial, "y".repeat(400)));
+        d.properties = vec![("Serial".into(), serial)];
+        let shown = d.display_id();
+        assert!(shown.chars().count() <= 512, "{}", shown.len());
+        assert!(!shown.contains("SSSS"), "{shown}");
+    }
+
+    #[test]
+    fn devmgr0707_pci_location_mega_address_bounded() {
+        let shown = pci_location(&":".repeat(100_000));
+        assert!(shown.chars().count() <= 260, "{}", shown.len());
+        assert_eq!(
+            pci_location("0000:00:03.0"),
+            "PCI bus 0, device 3, function 0"
+        );
+    }
+
+    #[test]
+    fn devmgr0707_cpuinfo_mega_mhz_and_flags() {
+        let text = format!(
+            "processor\t: 0\nmodel name\t: CPU\ncpu MHz\t\t: {}\nflags\t\t: fpu {} vme\n\n",
+            "9".repeat(100_000),
+            "z".repeat(100_000)
+        );
+        let cpus = parse_cpuinfo(&text);
+        assert_eq!(cpus.len(), 1);
+        assert_eq!(cpus[0].mhz, None);
+        assert_eq!(cpus[0].flags, 2);
+    }
+
+    #[test]
+    fn devmgr0707_batch_redactor_scan_budget_fails_closed() {
+        let d = dev("pci:1".into());
+        let batch = devices_redactor(std::iter::repeat(&d).take(262_145));
+        assert_eq!(batch.redact("hello"), "[redacted]");
+        let mut many = dev("pci:2".into());
+        many.properties = vec![(String::new(), "value".to_string()); 8192];
+        let batch = devices_redactor(std::iter::repeat(&many).take(129));
+        assert_eq!(batch.redact("hello"), "[redacted]");
+        // A normal batch still redacts only what it should.
+        let batch = devices_redactor(std::iter::once(&d));
+        assert_eq!(batch.redact("hello"), "hello");
+    }
+
+    #[test]
+    fn devmgr0707_render_destination_oversized_refused() {
+        let path = std::path::PathBuf::from(format!("/{}/out.png", "a/".repeat(3_000)));
+        assert!(check_render_destination(&path).is_err());
     }
 }
 

@@ -196,6 +196,11 @@ fn valid_label(text: &str, what: &str) -> Result<(), String> {
             ));
         }
     }
+    if crate::credential_shaped(text) {
+        return Err(format!(
+            "external link {what} carries credential-shaped material; refusing to store secrets"
+        ));
+    }
     // URL credentials in any authority, with or without a
     // scheme (protocol-relative and nested redirect targets
     // included): an authority carrying '@' before the path,

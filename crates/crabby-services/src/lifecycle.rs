@@ -210,12 +210,24 @@ pub fn parse_systemd_dependencies(show_text: &str) -> UnitDependencies {
 /// A directed graph of hard dependencies: an edge A -> B means
 /// "A needs B running before A can start" (systemd Requires= plus
 /// ordering, Windows SCM DependOnService, launchd is flat).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct DependencyGraph {
     deps: HashMap<String, Vec<String>>,
     /// Edge set for O(1) duplicate checks (a Vec scan per insert is
     /// quadratic on a unit with many dependencies).
     edges: HashSet<(String, String)>,
+}
+
+// Counts only: derived Debug would dump up to the service/
+// edge caps (tens of thousands of ids) into any log line
+// that formats the graph.
+impl std::fmt::Debug for DependencyGraph {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DependencyGraph")
+            .field("services", &self.deps.len())
+            .field("edges", &self.edges.len())
+            .finish()
+    }
 }
 
 /// Graph size caps: a hostile unit set must not grow the graph
@@ -293,6 +305,9 @@ impl DependencyGraph {
     }
 
     pub fn dependencies_of(&self, id: &str) -> &[String] {
+        if id.len() > 255 {
+            return &[];
+        }
         self.deps.get(id).map(Vec::as_slice).unwrap_or(&[])
     }
 
@@ -321,10 +336,15 @@ impl DependencyGraph {
             Visiting,
             Done,
         }
+        if targets.len() > MAX_GRAPH_SERVICES {
+            return Err(format!("too many targets (cap {MAX_GRAPH_SERVICES})"));
+        }
         let mut order: Vec<String> = Vec::new();
         let mut marks: HashMap<&str, Mark> = HashMap::new();
         for target in targets {
-            if !self.deps.contains_key(*target) {
+            // Length before hashing: an over-long target is
+            // unknown without hashing a hostile megabyte id.
+            if target.len() > 255 || !self.deps.contains_key(*target) {
                 return Err(format!("unknown service {}", display_id(target)));
             }
             if marks.get(target) == Some(&Mark::Done) {
@@ -423,15 +443,24 @@ impl DependencyGraph {
                 dependents.entry(d.as_str()).or_default().push(id.as_str());
             }
         }
-        let mut affected: HashSet<String> = HashSet::new();
-        let mut queue: Vec<String> = targets.iter().map(|s| s.to_string()).collect();
-        while let Some(id) = queue.pop() {
-            if !self.deps.contains_key(&id) {
-                return Err(format!("unknown service {}", display_id(&id)));
+        if targets.len() > MAX_GRAPH_SERVICES {
+            return Err(format!("too many targets (cap {MAX_GRAPH_SERVICES})"));
+        }
+        // Validate before cloning anything: queue/affected
+        // borrow graph/target ids, so a hostile megabyte
+        // target is refused by length, never cloned whole
+        // into the work queue first.
+        for target in targets {
+            if target.len() > 255 || !self.deps.contains_key(*target) {
+                return Err(format!("unknown service {}", display_id(target)));
             }
-            if affected.insert(id.clone()) {
-                if let Some(ds) = dependents.get(id.as_str()) {
-                    queue.extend(ds.iter().map(|s| s.to_string()));
+        }
+        let mut affected: HashSet<&str> = HashSet::new();
+        let mut queue: Vec<&str> = targets.to_vec();
+        while let Some(id) = queue.pop() {
+            if affected.insert(id) {
+                if let Some(ds) = dependents.get(id) {
+                    queue.extend(ds.iter().copied());
                 }
             }
         }
@@ -441,19 +470,18 @@ impl DependencyGraph {
         // stopped cache, which does not depend on db).
         // Deterministic: HashSet iteration order must not leak into
         // the stop sequence for independent services.
-        let mut affected_sorted: Vec<String> = affected.iter().cloned().collect();
+        let mut affected_sorted: Vec<&str> = affected.iter().copied().collect();
         affected_sorted.sort_unstable();
         let mut sub = DependencyGraph::default();
         for id in &affected_sorted {
-            sub.deps.entry(id.clone()).or_default();
+            sub.deps.entry((*id).to_string()).or_default();
             for d in self.dependencies_of(id) {
-                if affected.contains(d) {
+                if affected.contains(d.as_str()) {
                     sub.add_dependency(id, d)?;
                 }
             }
         }
-        let affected_refs: Vec<&str> = affected_sorted.iter().map(String::as_str).collect();
-        let mut order = sub.start_order(&affected_refs)?;
+        let mut order = sub.start_order(&affected_sorted)?;
         order.reverse();
         // Explicit unknown/transitional evidence blocks the
         // plan: that dependent may be running, and stopping
@@ -462,7 +490,7 @@ impl DependencyGraph {
         // simply vanish from the order. Deterministic first
         // blocker (sorted affected set).
         for id in &affected_sorted {
-            match states.get(id) {
+            match states.get(*id) {
                 Some(ServiceState::Unknown) => {
                     return Err(format!(
                         "cannot plan stop: {} state is unknown; refresh before acting",
@@ -483,7 +511,7 @@ impl DependencyGraph {
         // evidence keeps the node planned (partial map).
         order.retain(|id| {
             !matches!(
-                states.get(id),
+                states.get(id.as_str()),
                 Some(ServiceState::Stopped | ServiceState::Exited)
             )
         });
@@ -537,10 +565,13 @@ pub fn start_plan(
     states: &HashMap<String, ServiceState>,
 ) -> Result<Vec<PlannedStart>, String> {
     let order = graph.start_order(targets)?;
-    let failed: HashSet<String> = states
+    // Failed set from the order only: cloning every failed
+    // id in a hostile/unrelated states map (megabyte keys
+    // included) to plan a handful of targets is the blow-up.
+    let failed: HashSet<String> = order
         .iter()
-        .filter(|(_, s)| **s == ServiceState::Failed)
-        .map(|(id, _)| id.clone())
+        .filter(|id| states.get(id.as_str()) == Some(&ServiceState::Failed))
+        .cloned()
         .collect();
     let blocked: HashSet<String> = graph
         .blocked_by_failure(targets, &failed)?
@@ -1754,5 +1785,39 @@ mod depth2_tests {
             .stop_order(&["https://user:hunter2secret@host"], &HashMap::new())
             .unwrap_err();
         assert!(!err.contains("hunter2secret"), "{err}");
+    }
+
+    #[test]
+    fn hostile_targets_and_graph_debug_bounded() {
+        let mut g = DependencyGraph::new();
+        g.add_dependency("app.service", "db.service").unwrap();
+        // Debug is counts only, never the id dump.
+        let dbg = format!("{g:?}");
+        assert!(dbg.contains("services: 2"), "{dbg}");
+        assert!(!dbg.contains("app.service"), "{dbg}");
+        // Over-long / over-count targets refuse.
+        let huge = "x".repeat(200_000);
+        assert!(g.start_order(&[huge.as_str()]).is_err());
+        assert!(g.stop_order(&[huge.as_str()], &HashMap::new()).is_err());
+        let many: Vec<&str> = vec!["db.service"; MAX_GRAPH_SERVICES + 1];
+        assert!(g.start_order(&many).is_err());
+        assert!(g.stop_order(&many, &HashMap::new()).is_err());
+        // Normal orders unchanged.
+        assert_eq!(
+            g.start_order(&["app.service"]).unwrap(),
+            vec!["db.service", "app.service"]
+        );
+        assert_eq!(
+            g.stop_order(&["db.service"], &HashMap::new()).unwrap(),
+            vec!["app.service", "db.service"]
+        );
+        // Unrelated failed entries do not block the plan.
+        let states = HashMap::from([
+            ("db.service".to_string(), ServiceState::Stopped),
+            ("app.service".to_string(), ServiceState::Stopped),
+            ("x".repeat(100_000), ServiceState::Failed),
+        ]);
+        let plan = start_plan(&g, &["app.service"], &states).unwrap();
+        assert!(plan.iter().all(|p| p.skip_reason.is_none()), "{plan:?}");
     }
 }

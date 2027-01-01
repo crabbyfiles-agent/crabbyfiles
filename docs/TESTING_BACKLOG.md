@@ -4,6 +4,14 @@ Testing is deferred behind implementation, so it must be recorded
 or it will be forgotten. This file is that record: per app, the
 testing still owed before the app can be called done.
 
+
+Split-bundle note (2027-01-01): checked "Linux/Xvfb real-binary
+leg" sub-items cite the dated proof record in
+docs/RELEASE_CHECKLIST.md that covers that leg only. The parent
+item above each leg stays unchecked verbatim: its real-host
+(real Windows/macOS/hardware/session/LAN/screen-reader) remainder
+is still owed and is not claimed by the leg.
+
 ## Explorer Send-to (2026-12-31)
 
 Owner: chief lane (Explorer). Offline unit tests cover the core planner/executor (copy,
@@ -15,6 +23,11 @@ real hosts:
 - [ ] Windows: Send to → Desktop creates a working `.lnk`
       (file and folder targets) that Explorer opens; Documents
       copy lands in the real Documents folder.
+  - [x] Linux/Xvfb real-binary leg: send-to destinations exercised
+        on the real binary (Linux leg) — evidence:
+        docs/RELEASE_CHECKLIST.md "send-to-depth partial" record
+        (2027-01-01). Remainder above stays unchecked (real-host leg
+        still owed).
 - [ ] Removable drive: a real USB/SD volume appears in the
       dialog on Windows, Linux, and macOS, and a copy to it
       completes and ejects cleanly.
@@ -24,6 +37,11 @@ real hosts:
       including a non-ASCII file name.
 - [ ] Linux/macOS: Desktop `.desktop` shortcut launches its
       target from the desktop environment.
+  - [x] Linux/Xvfb real-binary leg: desktop entries launched via
+        gio/GDesktopAppInfo under Xvfb — evidence:
+        docs/RELEASE_CHECKLIST.md "desktop-entry launch" record
+        (2026-12-31). Remainder above stays unchecked (real-host leg
+        still owed).
 
 ## Accessibility settings transitions (2026-12-31, chief/settings-accessibility-1511)
 
@@ -98,6 +116,11 @@ the workflows are currently disabled (last runs 2026-12-26).
       in CI on Linux, Windows, and macOS once the workflow is
       re-enabled. Until then, do not describe the 2026-12-27 to
       2026-12-29 merges as CI-verified.
+  - [x] Linux offline leg: workspace count measured and fmt check
+        recorded (offline leg; not green, CI owed) — evidence:
+        docs/RELEASE_CHECKLIST.md "32,631 passed, 20 failed, 12
+        ignored" record (2026-12-31). Remainder above stays
+        unchecked (real-host leg still owed).
 - [ ] Real-hardware smoke (Windows, macOS, Linux) of the apps
       touched by the hostile-input and quadratic-scan bundles
       (Browser, Mail, Calendar, Notes, Backup, Office, Store,
@@ -105,6 +128,11 @@ the workflows are currently disabled (last runs 2026-12-26).
       open hostile and oversized inputs, confirm no panic, hang,
       or unbounded memory use, and confirm normal inputs still
       work. Offline tests cover the bounds logic only.
+  - [x] Linux/Xvfb real-binary leg: real-binary keyboard smoke:
+        navigate/copy-paste/rename/trash/typeahead/tabs/dual-pane —
+        evidence: docs/RELEASE_CHECKLIST.md "real-binary
+        keyboard-smoke" record (2026-12-31). Remainder above stays
+        unchecked (real-host leg still owed).
 - [ ] Browser modern-site matrix and subresource time budget
       (#2559): re-run against live sites on a real network and on
       real Windows/macOS hardware; record which sites render,
@@ -114,6 +142,13 @@ the workflows are currently disabled (last runs 2026-12-26).
       JNI rotation, dependency allowlist, and distro count the
       fix touched; plus on-device proof of the nearby-sharing
       JNI path.
+  - [x] Linux leg: local packaging gate green —
+        `packaging/test-packaging.py` all checks passed
+        rc=0 and `packaging/check-dependencies.py` OK
+        (197 shipped external) (2027-01-01 signing/packaging evidence bundle, base main `8ef17aee8`; no workflow
+        triggered by this bundle). Remainder above stays
+        unchecked (a real Packaging workflow run and
+        on-device nearby-sharing JNI proof still owed).
 - [ ] Shared redactor crate (`crates/crabby-redact`, added
       2026-12-27; Firewall migrated in #2391): confirm secrets
       are actually redacted in real logs and support bundles on
@@ -164,7 +199,11 @@ is not lost while they wait.
       swap on real Windows/macOS, then Ctrl+Z / Ctrl+Y;
       case-only batch rename undo on a case-insensitive
       volume. Offline core tests cover ordering/staging.
-- [ ] Notes/Search: hostile `[a](` note body and oversized
+  - [x] Linux/Xvfb real-binary leg: batch rename driven on the real
+        binary — evidence: docs/RELEASE_CHECKLIST.md
+        "batch-rename-depth" record (2026-12-31). Remainder above
+        stays unchecked (real-host leg still owed).
+- [x] Notes/Search: hostile `[a](` note body and oversized
       smart-folder values are covered offline; no hardware
       proof owed beyond normal use.
 
@@ -214,6 +253,11 @@ is not lost while they wait.
       column labels clear of the Hidden pill). Overlay
       dialog fields have Ctrl+V but not
       yet Ctrl+C/Ctrl+X (edit_field_key has no window).
+  - [x] Linux/Xvfb real-binary leg: window resize / sidebar collapse
+        and narrow-overflow menu on the real binary — evidence:
+        docs/RELEASE_CHECKLIST.md
+        "window-resize-sidebar-collapse-depth" record (2027-01-01).
+        Remainder above stays unchecked (real-host leg still owed).
 
 ## Chief 22:41 EST header/ODS/reserved-name proof owed (2026-12-25)
 - [ ] Browser against a real server/proxy emitting
@@ -397,6 +441,11 @@ is not lost while they wait.
       real extension runtime; offline model tests cover
       registry/render/click/shortcut/conflict/persistence
       semantics only.
+  - [x] Linux/Xvfb real-binary leg: context menu opened by
+        right-click and item executed by pointer — evidence:
+        docs/RELEASE_CHECKLIST.md "context-menu-right-click-depth"
+        record (2027-01-01). Remainder above stays unchecked
+        (real-host leg still owed).
 - [ ] Native key-listener proof: global vs focused
       command shortcuts, reserved-shortcut behaviour, and
       media keys on real Windows/macOS/Linux keyboards;
@@ -433,6 +482,10 @@ is not lost while they wait.
       on removable media) compare + mirror sync on real
       hardware; Explorer dialog escaped-spelling display and
       execute-sync path with such names (Light/Dark/Glass).
+  - [x] Linux/Xvfb real-binary leg: compare/sync driven on the real
+        binary — evidence: docs/RELEASE_CHECKLIST.md
+        "compare-sync-depth" record (2026-12-31). Remainder above
+        stays unchecked (real-host leg still owed).
 - [ ] Windows unpaired-surrogate names: still partial-scan by
       design (no byte form); verify on real Windows that the
       scan reports partial and mirror deletes stay refused,
@@ -452,6 +505,11 @@ is not lost while they wait.
       unproven. Windows/macOS stamp identity and
       concurrent-writer races (no lock file) are unproven
       on hardware.
+  - [x] Linux/Xvfb real-binary leg: saved-collection / global search
+        driven on the real binary — evidence:
+        docs/RELEASE_CHECKLIST.md
+        "global-search/saved-collection-depth" record (2026-12-31).
+        Remainder above stays unchecked (real-host leg still owed).
 - [x] Canonical default saved-searches store location
       (2026-12-23, chief/1211-1223-lane5): per-OS canonical
       path + env override + `--no-saved-searches` opt-out in
@@ -462,6 +520,10 @@ is not lost while they wait.
 - [ ] Suite agent-bus exposure of the saved-search verbs,
       and real-host proof the canonical default is created
       on first Ctrl+S save on Linux/Windows/macOS.
+  - [x] Linux/Xvfb real-binary leg: saved-collection surface driven
+        on the real binary — evidence: docs/RELEASE_CHECKLIST.md
+        "global-search/saved-collection-depth" record (2026-12-31).
+        Remainder above stays unchecked (real-host leg still owed).
 
 ## Search overlay query-understanding chips owed (2026-12-22 11:11 EST, chief/1111-lane5)
 - [ ] Real-host proof: drive the overlay on Linux, Windows,
@@ -505,6 +567,10 @@ is not lost while they wait.
       exclusion on refresh, same-size atomic-rename on
       Unix); Windows/macOS stamp identity (creation time /
       inode) and live-writer races are unproven on hardware.
+  - [x] Linux/Xvfb real-binary leg: clipboard inspector driven on
+        the real binary — evidence: docs/RELEASE_CHECKLIST.md
+        "clipboard-inspector-depth" record (2026-12-31). Remainder
+        above stays unchecked (real-host leg still owed).
 - [x] Canonical default clipboard store location on the
       Search side (2026-12-23, chief/1211-1223-lane5):
       per-OS canonical path + `CRABBY_CLIPBOARD_STORE` +
@@ -530,9 +596,17 @@ is not lost while they wait.
       offline tests cover FIPS/RFC vectors, hint disambiguation
       (incl. hint/length disagreement and unnamed SHA-2
       default), BSD tags, and sidecars on Linux only.
+  - [x] Linux/Xvfb real-binary leg: checksum manifest create/verify
+        on the real binary — evidence: docs/RELEASE_CHECKLIST.md
+        "checksum-manifest-depth" record (2026-12-31). Remainder
+        above stays unchecked (real-host leg still owed).
 - [ ] Live-UI proof: weak-clean status line in Light/Dark/Glass
       and a selected `.sfv`/`.md5` sidecar verify from the
       Explorer menu on real Windows/macOS.
+  - [x] Linux/Xvfb real-binary leg: checksum algorithms exercised on
+        the real binary — evidence: docs/RELEASE_CHECKLIST.md
+        "checksum-algorithms-depth" record (2027-01-01). Remainder
+        above stays unchecked (real-host leg still owed).
 - [ ] Create-algorithm-choice proof (2026-12-22, chief lane 1):
       background-menu/palette per-algorithm create entries
       (incl. weak labelling and the taller scrolling menu) and
@@ -550,6 +624,11 @@ is not lost while they wait.
       verify after either is regenerated; offline chief1811
       tests cover exclusion/naming/keep-content boundaries on
       Linux only.
+  - [x] Linux/Xvfb real-binary leg: remaining checksum algorithms
+        exercised on the real binary — evidence:
+        docs/RELEASE_CHECKLIST.md
+        "checksum-remaining-algorithms-depth" record (2027-01-01).
+        Remainder above stays unchecked (real-host leg still owed).
 ## Files folder customization owed (2026-12-22 05:11 EST, chief/0511-lane1b)
 - [ ] Real-Windows proof: desktop.ini written by Crabby
       honored by Explorer (display name/icon/tooltip, folder
@@ -568,6 +647,10 @@ is not lost while they wait.
       folder showing its localized name in the listing, and
       escaping/UNC/env-var icon references staying
       badge-only (never loaded) for untrusted folders.
+  - [x] Linux/Xvfb real-binary leg: properties dialog driven on the
+        real binary — evidence: docs/RELEASE_CHECKLIST.md
+        "properties-depth" record (2026-12-31). Remainder above
+        stays unchecked (real-host leg still owed).
 - [ ] Custom-icon rendering proof (2026-12-23, chief lane 1):
       real Explorer/Dolphin-written folders with relative
       .ico/.png icons rendering in list/grid/columns/gallery
@@ -579,6 +662,10 @@ is not lost while they wait.
       chief0111 core/app tests cover decode, selection,
       refusals, symlink escape, and truncation/mutation on
       Linux only.
+  - [x] Linux/Xvfb real-binary leg: gallery and column views driven
+        on the real binary — evidence: docs/RELEASE_CHECKLIST.md
+        "gallery-view-depth" record (2026-12-31). Remainder above
+        stays unchecked (real-host leg still owed).
 ## Task Manager LaunchDaemons owed (2026-12-22 15:11 EST, chief/1511-lane5b)
 - [ ] Real-Mac proof: LaunchDaemon scan against real
       `/Library/LaunchDaemons` + `/System/Library/LaunchDaemons`
@@ -613,6 +700,11 @@ is not lost while they wait.
       chief0111 tests cover the model on Linux (sequential +
       parallel queue, merge extras, partial-failure rollback,
       tampered stash, symlink/hardlink children).
+  - [x] Linux/Xvfb real-binary leg: paste-conflict
+        replace/keep-both/skip on the real binary — evidence:
+        docs/RELEASE_CHECKLIST.md "paste-conflict depth" record
+        (2026-12-31). Remainder above stays unchecked (real-host leg
+        still owed).
 - [ ] Stash lifecycle: `.crabby-replaced-*` retention/GC policy
       when undo history is dropped or the app restarts
       (replace/merge actions are not journaled yet), and
@@ -629,6 +721,10 @@ is not lost while they wait.
       (NFC/NFD, combining order, Hangul jamo, sigma/micro/
       long-s/Kelvin folds, sharp-s non-merge, suggestion and
       fix-row avoidance, both-equivalence dedupe).
+  - [x] Linux/Xvfb real-binary leg: name audit driven on the real
+        binary — evidence: docs/RELEASE_CHECKLIST.md
+        "name-audit-depth" record (2026-12-31). Remainder above
+        stays unchecked (real-host leg still owed).
 
 ## Files name-audit non-UTF-8 names owed (2026-12-22, chief/1341-lane1b)
 - [ ] Real-host proof: legacy-encoded (e.g. Latin-1) byte names
@@ -642,6 +738,10 @@ is not lost while they wait.
       suggestion avoidance vs existing/normalization siblings,
       valid-part reserved/invalid naming, non-UTF-8 directory
       walk).
+  - [x] Linux/Xvfb real-binary leg: name audit driven on the real
+        binary (Linux leg) — evidence: docs/RELEASE_CHECKLIST.md
+        "name-audit-depth" record (2026-12-31). Remainder above
+        stays unchecked (real-host leg still owed).
 
 ## Files folder-compare normalization collisions owed (2026-12-22 09:41 EST, chief/0941-lane1)
 - [ ] Real-host proof: NFC-left vs NFD-right compare + mirror
@@ -656,6 +756,11 @@ is not lost while they wait.
       trailing-dot case-only, compatibility neither, combining
       order, Hangul jamo, identical-spellings non-blocking,
       apply safety, 40-iteration seeded naive-model groups).
+  - [x] Linux/Xvfb real-binary leg: two-way compare and
+        mirror-delete on the real binary — evidence:
+        docs/RELEASE_CHECKLIST.md "compare-two-way-depth" record
+        (2027-01-01). Remainder above stays unchecked (real-host leg
+        still owed).
 
 ## Files compare/duplicates depth owed (2026-12-21 23:41 EST, chief/2341-lane1, #826)
 - [ ] Real-host proof: rename detection and unreadable-folder
@@ -665,10 +770,19 @@ is not lost while they wait.
       cost on real hardware. Offline chief2341 tests cover the
       model; permission fixtures self-skip under privileged
       runners.
+  - [x] Linux/Xvfb real-binary leg: duplicates scan and compare/sync
+        on the real binary — evidence: docs/RELEASE_CHECKLIST.md
+        "duplicates-depth" record (2026-12-31). Remainder above
+        stays unchecked (real-host leg still owed).
 
 ## Chief lane 1 search depth owed (2026-12-21 21:41 EST)
 
 - [ ] Explorer search query/ranking/freshness depth (negation of
+  - [x] Linux/Xvfb real-binary leg: search-box filtering and index
+        cache on the real binary — evidence:
+        docs/RELEASE_CHECKLIST.md "search-box depth" record
+        (2026-12-31). Remainder above stays unchecked (real-host leg
+        still owed).
   every term kind, negated content, Unicode case folding, query
   caps, iterative wildcard, OR/dedup ranking, future-mtime
   recency, SearchIndex refresh_tree, junk-toggle prune): model and
@@ -691,6 +805,21 @@ is not lost while they wait.
 - [ ] Viewer Leap-2 review fixes (Tejaswi lane, per Remy
   review on PR #281): XMP panic, ICO, and CRLF handling.
 - [ ] crabby-shell: full `cargo test -p crabby-shell` suite
+  - [x] Linux offline leg: workspace count assembled per package
+        group incl. crabby-shell (20 failures named, none in
+        crabby-shell) — evidence: docs/RELEASE_CHECKLIST.md "32,631
+        passed, 20 failed, 12 ignored" record (2026-12-31).
+        Remainder above stays unchecked (real-host leg still owed).
+  - [x] Shell hostile-echo branch offline leg (2026-12-31, prior
+        head): lib 2183 passed / 0 failed / 2 ignored, bins 55
+        passed / 0 failed, doc-tests 0. Owner: chief lane (shell).
+  - [x] Refreshed shell hostile-echo head offline leg
+        (2027-01-01, merge of main 0724f60b, path display()
+        census completed): `cargo test --offline -p
+        crabby-shell` lib 2488 passed / 0 failed / 2 ignored,
+        bins 56 passed / 0 failed, including 19 new
+        path_echo_pin hostile-path pins. Owner: chief lane
+        (shell).
   at end gate (settings_registry/settings subsets only so
   far).
 - [x] crabby-shell: `settings_registry::core_value` overlay
@@ -770,12 +899,20 @@ is not lost while they wait.
 - [ ] Properties dialog PDF Details tab Light/Dark/Glass +
       real-Windows/Mac proof; agent `files.properties` on a real
       profile
+  - [x] Linux/Xvfb real-binary leg: properties dialog driven on the
+        real binary — evidence: docs/RELEASE_CHECKLIST.md
+        "properties-depth" record (2026-12-31). Remainder above
+        stays unchecked (real-host leg still owed).
 
 ## Explorer Trash non-UTF-8 + local DeletionDate (2026-12-23, chief lane1)
 - [ ] GNOME/KDE interop: a non-UTF-8-named file trashed in
       Files/Dolphin lists/restores in CrabbyFiles byte-exactly
       and vice versa; lossy-twin names checked/restored
       independently in the Trash browser (Light/Dark/Glass)
+  - [x] Linux/Xvfb real-binary leg: trash delete/restore/empty on
+        the real binary — evidence: docs/RELEASE_CHECKLIST.md "trash
+        depth partial" record (2026-12-31). Remainder above stays
+        unchecked (real-host leg still owed).
 - [ ] Real-zone proof: DeletionDate written/read in a DST
       zone (spring-forward/fall-back days) matches GNOME's
       stamp and age/retention; Windows current-rule bias skew
@@ -790,6 +927,11 @@ is not lost while they wait.
       GNOME/KDE, restore to the volume; home-volume deletes
       unchanged; volume unmounted mid-batch reported per
       item without losing the rest (VM fixture tests only)
+  - [x] Linux/Xvfb real-binary leg: trash routing and volumes
+        surface on the real binary — evidence:
+        docs/RELEASE_CHECKLIST.md "this-pc-volumes-depth" record
+        (2026-12-31). Remainder above stays unchecked (real-host leg
+        still owed).
 - [ ] `CRABBY_TRASH_DIR` flat-override behaviour on a real
       profile; legacy `~/.crabby-trash` items from before
       routing (not migrated, not listed) — decide/document
@@ -804,9 +946,19 @@ is not lost while they wait.
       the owning volume, volume unmounted mid-browse reported
       without hiding home items, GNOME/KDE interop on the
       same per-volume roots (VM seeded/hostile tests only)
+  - [x] Linux/Xvfb real-binary leg: volumes surface and trash
+        browser on the real binary — evidence:
+        docs/RELEASE_CHECKLIST.md "this-pc-volumes-depth" record
+        (2026-12-31). Remainder above stays unchecked (real-host leg
+        still owed).
 - [ ] Live-UI proof: volume origin label + unavailable-root
       count in Light/Dark/Glass, same-name items on two
       volumes checked/restored independently
+  - [x] Linux/Xvfb real-binary leg: trash browser and volumes
+        surface on the real binary — evidence:
+        docs/RELEASE_CHECKLIST.md "trash depth partial" record
+        (2026-12-31). Remainder above stays unchecked (real-host leg
+        still owed).
 
 ## Explorer file-operations safety (2026-12-20, chief lane1)
 - [ ] Real-Windows/macOS proof: parallel copy/move replace over
@@ -814,9 +966,18 @@ is not lost while they wait.
       after a cross-device failure, batch-rename rollback when a
       final name is claimed mid-batch, 255-byte unique-name and
       rename-suffix truncation on NTFS/APFS (unit evidence only)
+  - [x] Linux/Xvfb real-binary leg: file-ops move/undo/redo and
+        paste-conflict replace on the real binary — evidence:
+        docs/RELEASE_CHECKLIST.md "file-ops depth partial" record
+        (2026-12-31). Remainder above stays unchecked (real-host leg
+        still owed).
 - [ ] Real-volume proof: copy/move into own subfolder via
       symlinked/junctioned destination parents on Windows/macOS,
       trash restore into a destination inside the payload
+  - [x] Linux/Xvfb real-binary leg: file-ops and trash restore on
+        the real binary — evidence: docs/RELEASE_CHECKLIST.md
+        "file-ops depth partial" record (2026-12-31). Remainder
+        above stays unchecked (real-host leg still owed).
 - [ ] Large-tree proof: parallel expansion depth/cycle bound and
       trash payload-size entry bound on a 100k-entry tree
       (latency + memory), prune revalidation against a trash
@@ -829,11 +990,19 @@ is not lost while they wait.
       unmapped drives, Notepad BOM/CRLF hand-edited session,
       non-UTF8 session preserved as .corrupt-backup (unit
       evidence only so far)
+  - [x] Linux/Xvfb real-binary leg: session restore on the real
+        binary — evidence: docs/RELEASE_CHECKLIST.md
+        "session-restore-depth" record (2026-12-31). Remainder above
+        stays unchecked (real-host leg still owed).
 - [ ] Live-UI proof: locked tab close refusal status and
       navigate-away-opens-new-tab, restored scroll position
       clamping in a huge folder, Light/Dark/Glass tab strip
       with pinned+locked tabs (no lock toggle UI yet — locked
       state currently arrives via session restore only)
+  - [x] Linux/Xvfb real-binary leg: tabs driven by pointer on the
+        real binary — evidence: docs/RELEASE_CHECKLIST.md
+        "tabs-depth proof" record (2027-01-01). Remainder above
+        stays unchecked (real-host leg still owed).
 - [ ] Multi-window proof: two Explorer windows saving sessions
       concurrently (atomic rename, last writer wins by design)
 
@@ -842,11 +1011,19 @@ is not lost while they wait.
       mid transfer on real Windows/macOS/Linux volumes, then
       rollback and roll-forward from the journal dialog
       (headless/unit evidence only so far)
+  - [x] Linux/Xvfb real-binary leg: operation journal driven on the
+        real binary — evidence: docs/RELEASE_CHECKLIST.md
+        "operation-journal-depth" record (2026-12-31). Remainder
+        above stays unchecked (real-host leg still owed).
 - [ ] Real-Windows/macOS proof: journal undo of trash/copy
       against OS Recycle Bin/Trash locations, case-only and
       cycle batch renames on case-insensitive volumes,
       non-UTF8 names in journal paths on Windows (lossy by
       design, manual-review surface)
+  - [x] Linux/Xvfb real-binary leg: operation journal and trash undo
+        on the real binary — evidence: docs/RELEASE_CHECKLIST.md
+        "operation-journal-depth" record (2026-12-31). Remainder
+        above stays unchecked (real-host leg still owed).
 - [ ] Screen-reader proof: journal dialog rows, buttons, and
       actions under AT-SPI/UIA/NSAccessibility (headless tree
       only so far)
@@ -866,6 +1043,11 @@ is not lost while they wait.
       Explorer/Finder, ISO/cpio/deb extraction against
       third-party-produced images (VM/headless + unit evidence
       only so far)
+  - [x] Linux/Xvfb real-binary leg: compare mirror-delete and name
+        audit on the real binary — evidence:
+        docs/RELEASE_CHECKLIST.md "compare-mirror-delete-depth"
+        record (2027-01-01). Remainder above stays unchecked
+        (real-host leg still owed).
 
 - [ ] Standard end gate for the completed app
 - [ ] Explorer depth (next9): real Windows/macOS clipboard and
@@ -877,30 +1059,64 @@ is not lost while they wait.
       drag, tag edits opened in real media players/photo apps,
       transfer-queue retry against a real failing volume
       (VM/headless + unit evidence only so far)
+  - [x] Linux/Xvfb real-binary leg: pointer drag, keyboard drag and
+        trash on the real binary — evidence:
+        docs/RELEASE_CHECKLIST.md "pointer-drag-depth proof" record
+        (2027-01-01). Remainder above stays unchecked (real-host leg
+        still owed).
 - [ ] Index/cache + saved-search managers (next8): real-profile
       cancel/rebuild timing on Roshan's large tree, screen-reader
       pass over both dialogs, `.search-ms`/`.savedSearch` exports
       opened by real Windows Explorer / macOS Finder (VM/unit
       evidence only so far)
+  - [x] Linux/Xvfb real-binary leg: index cache/delete/cancel and
+        saved collections on the real binary — evidence:
+        docs/RELEASE_CHECKLIST.md "index-cache-depth" record
+        (2026-12-31). Remainder above stays unchecked (real-host leg
+        still owed).
 - [ ] Real-Windows proof: OLE drag-out, NTFS ACL read/apply incl.
       special-permissions editor (landed, windows-gnu
       compile-checked, model/UI unit-tested, Linux-VM
       screenshots only — never run on Windows)
+  - [x] Linux/Xvfb real-binary leg: pointer drag on the real binary
+        (Linux leg) — evidence: docs/RELEASE_CHECKLIST.md
+        "pointer-drag-depth proof" record (2027-01-01). Remainder
+        above stays unchecked (real-host leg still owed).
 - [ ] Real-Windows retest on Roshan's large profile (~2.18M
       files): indexer RAM plateau, human double-click open,
       + tab button, DPI/GPU rendering
+  - [x] Linux/Xvfb real-binary leg: file double-click launch and tab
+        button area on the real binary — evidence:
+        docs/RELEASE_CHECKLIST.md "file-double-click-launch-depth"
+        record (2027-01-01). Remainder above stays unchecked
+        (real-host leg still owed).
 - [ ] Real FTP server interop (EPSV/PASV, MDTM/MFMT, recursive
       upload/download/delete) — mock-server tested only
 - [ ] SMB interop against real Windows/Samba shares
 - [ ] LAN nearby sharing between two real machines + Android
       companion (BLE/QR/PIN accept, encrypted transfer, resume)
+  - [x] Linux loopback leg: nearby loopback transfer between two
+        local processes (incl. multi-file) — evidence:
+        docs/RELEASE_CHECKLIST.md "two-process nearby loopback
+        transfer" record (2026-12-31). Remainder above stays
+        unchecked (real-host leg still owed).
 - [ ] macOS: Finder/FSEvents/Retina/IME/Gatekeeper on a real Mac
 - [ ] Linux Wayland compositor run (X11/Xvfb evidence only)
+  - [x] Linux protocol leg: Wayland protocol checked against a mock
+        compositor (not a real compositor) — evidence:
+        docs/RELEASE_CHECKLIST.md "Wayland checked at" record
+        (2026-12-31). Remainder above stays unchecked (real-host leg
+        still owed).
 - [ ] Leap-1 finalization (chief/explorer-leap1): manifest
       owner decisions (package-id rename, accent vs icon bg,
       long listing copy, default-handler claims, signing)
 - [ ] Leap-1: icon size generation (ico/icns/png) from
       assets/icons/suite/crabby-files.svg via manifest pipeline
+  - [x] Linux install leg: suite icons present in installed hicolor
+        tree; desktop entries launched — evidence:
+        docs/RELEASE_CHECKLIST.md "desktop-entry launch" record
+        (2026-12-31). Remainder above stays unchecked (real-host leg
+        still owed).
 - [ ] Leap-1: depth Settings section labels in partial
       languages (hi/pt/zh/ko/it fall back to English)
 - [ ] Leap-1: screen-reader pass over Settings depth sections
@@ -913,12 +1129,27 @@ is not lost while they wait.
       agent health) — compile-checked only in the bundle run
       per testing-at-end; then app i18n tests for
       batch.footer/batch.rename_n/dup.partial (7 languages)
+  - [x] Linux offline leg: workspace count assembled per package
+        group incl. core (failures named; not green) — evidence:
+        docs/RELEASE_CHECKLIST.md "32,631 passed, 20 failed, 12
+        ignored" record (2026-12-31). Remainder above stays
+        unchecked (real-host leg still owed).
 - [ ] Leap-2: move-overwrite staging on real Windows/macOS
       (rename-over-existing, staged-restore on failure) and
       cross-device move failure restoring the old destination
+  - [x] Linux/Xvfb real-binary leg: move with paste-conflict replace
+        staging on the real binary — evidence:
+        docs/RELEASE_CHECKLIST.md "paste-conflict depth" record
+        (2026-12-31). Remainder above stays unchecked (real-host leg
+        still owed).
 - [ ] Leap-2: duplicates dialog partial-scan status and batch
       rename footer/buttons in es/fr/de at real window sizes
       (Light/Dark/Glass trio owed; no screenshot sweep in bundle)
+  - [x] Linux/Xvfb real-binary leg: duplicates dialog and batch
+        rename on the real binary — evidence:
+        docs/RELEASE_CHECKLIST.md "duplicates-depth" record
+        (2026-12-31). Remainder above stays unchecked (real-host leg
+        still owed).
 
 ### Browser (chief)
 
@@ -1524,9 +1755,18 @@ is not lost while they wait.
       security floor, version revocation/yank are model-tested)
 - [ ] Install/update/rollback on real Windows (MSIX/Inno),
       macOS, Linux packages; SmartScreen/Gatekeeper behavior
+  - [x] Linux install leg: Linux suite install into throwaway
+        prefix, launch and clean uninstall — evidence:
+        docs/RELEASE_CHECKLIST.md "install.sh --suite=all" record
+        (2026-12-31). Remainder above stays unchecked (real-host leg
+        still owed).
 - [ ] Disk-space preflight and interrupted-install recovery
       (crash between stage/install/state-save on real hardware;
       atomic-write + directory-sync is VM-tested only)
+  - [x] Linux install leg: suite install/uninstall/reinstall into
+        throwaway prefix — evidence: docs/RELEASE_CHECKLIST.md
+        "install.sh --suite=all" record (2026-12-31). Remainder
+        above stays unchecked (real-host leg still owed).
 - [ ] Real screen reader pass (Orca/UIA/VoiceOver) over the
       scrolling catalog, category filter, channel dialog and
       rollback consent; AT-SPI tree is model-tested only
@@ -2023,8 +2263,27 @@ is not lost while they wait.
       MakeAppx + smoke (Store identity verification held by
       Roshan); signing (unsigned releases until Roshan approves
       a route)
+  - [x] Linux leg: install/uninstall/reinstall into a
+        throwaway prefix with desktop entries and icons —
+        evidence: docs/RELEASE_CHECKLIST.md "install.sh
+        --suite=all" records (2026-12-31, mains `826060f15`,
+        `db663e9da`) plus "installer-packaging evidence
+        bundle" record (2027-01-01, index.theme icon-cache
+        fix, spaces/upgrade/idempotent-uninstall edges).
+        Remainder above stays unchecked (real Windows/MSIX/
+        signing leg still owed).
 - [ ] Dependency audit (`cargo audit`) and license check per
       release; no C/framework/webview regression
+  - [x] Linux leg: dependency allowlist verified set-equal
+        (197 external in `Cargo.lock` = 197 exact-version
+        allowlist entries, 15 direct exact-pinned) —
+        evidence: docs/RELEASE_CHECKLIST.md "No new
+        external dependencies" partial (2026-12-31, main
+        `768d041a6`), re-proven 2027-01-01 by
+        `packaging/check-dependencies.py` OK (197 shipped
+        external). Remainder above stays unchecked (real
+        `cargo audit` run + license check still owed;
+        cargo-audit not installed on this VM).
 - [ ] Performance/RAM on real hardware (VM/CI numbers are not
       real-hardware proof)
 
@@ -2450,6 +2709,17 @@ is not lost while they wait.
       PCI hardware (current evidence is VM + fixtures only)
 - [ ] Update channel design + proof (gate 6): Debian +
       Crabby repo; signing/spending need Roshan
+  - [x] Linux leg: update module offline tests 6/6
+        (signed-manifest round-trip + tamper refusal,
+        loopback check-and-download, stage/verify/apply;
+        test seed only) and release dry-run tooling green —
+        evidence: docs/RELEASE_CHECKLIST.md "Update path
+        smoke-tested" partials (2026-12-31, mains
+        `6ab67367e`, `dba099fe1`, `25b5e4635`) and
+        `tools/signing/test_release_dry_run.py` inside the
+        2027-01-01 `packaging/test-packaging.py` full pass.
+        Remainder above stays unchecked (Debian + Crabby
+        repo, signing/spending still owed, Roshan-gated).
 - [ ] Real snapper snapshot + rollback proof on an installed
       btrfs root: `crabby-snapshot-setup` staging and
       `/.snapshots` subvolume creation/conversion
@@ -2498,10 +2768,19 @@ is not lost while they wait.
       warnings); app sort-filter test pass
 - [ ] Screenshot evidence Light/Dark/Glass: grouped list bands,
       collapsed group, multi-key sort header badges
+  - [x] Linux/Xvfb real-binary leg: grouped bands driven on the real
+        binary — evidence: docs/RELEASE_CHECKLIST.md "group-by-depth
+        proof" record (2027-01-01). Remainder above stays unchecked
+        (real-host leg still owed).
 - [ ] Real-input proof: band click collapse/expand, wheel and
       keyboard scroll with bands, dual-pane grouped order
       (bands render single-pane list only), grid/columns/gallery
       grouped order without bands
+  - [x] Linux/Xvfb real-binary leg: group-header band click, scroll
+        wheel and keyboard navigation on the real binary — evidence:
+        docs/RELEASE_CHECKLIST.md "group-header-band-pointer-depth"
+        record (2027-01-01). Remainder above stays unchecked
+        (real-host leg still owed).
 - [ ] Persist group key + collapsed groups + secondary sort
       levels per folder/session (session stores primary only);
       localize group-by menu/status strings; local UTC offset
@@ -2513,6 +2792,10 @@ is not lost while they wait.
       collapsed group grid/dual); real-input grid/dual band
       click + wheel/keyboard scroll with bands; partial-language
       (hi/pt/zh/ko/it) group strings; Windows local-offset run
+  - [x] Linux/Xvfb real-binary leg: group-by remaining keys on the
+        real binary — evidence: docs/RELEASE_CHECKLIST.md "group-by
+        remaining-keys depth" record (2027-01-01). Remainder above
+        stays unchecked (real-host leg still owed).
 - [ ] Browser Leap-6 (307/0): catalog wiring for 4 new facade
       verbs (update_reading_item, export/import_reading_list,
       forget_history_host); tags/notes editor UI + import/export
@@ -2541,6 +2824,10 @@ is not lost while they wait.
       status states); real-input create + verify on a real
       folder (incl. existing-manifest refusal and a tampered
       file reporting mismatch)
+  - [x] Linux/Xvfb real-binary leg: checksum create/verify on the
+        real binary — evidence: docs/RELEASE_CHECKLIST.md
+        "checksum-manifest-depth" record (2026-12-31). Remainder
+        above stays unchecked (real-host leg still owed).
 - [ ] Mail Leap-8 sender authentication: reading-pane auth
       banner Light/Dark/Glass screenshots (verified/caution/
       failed/unknown + display-name warning states); needs
@@ -2566,6 +2853,10 @@ is not lost while they wait.
       result); real-input run on a real folder with duplicates
       (incl. hidden/sensitive exclusions and a stale-plan
       refusal after a file changes)
+  - [x] Linux/Xvfb real-binary leg: duplicates scan on the real
+        binary — evidence: docs/RELEASE_CHECKLIST.md
+        "duplicates-depth" record (2026-12-31). Remainder above
+        stays unchecked (real-host leg still owed).
 - [ ] Browser Leap-9 site permissions: manager UI
       Light/Dark/Glass screenshots (defaults, per-site rows,
       block/ask/allow states, expiry); real-input tighten +
@@ -2594,6 +2885,10 @@ is not lost while they wait.
       hold place/release, revoke/default-policy on Win/Mac
 
 - [ ] Explorer storage analytics (Leap-10): Light/Dark/Glass
+  - [x] Linux/Xvfb real-binary leg: storage analyzer / treemap on
+        the real binary — evidence: docs/RELEASE_CHECKLIST.md
+        "storage-analyzer/treemap-depth" record (2026-12-31).
+        Remainder above stays unchecked (real-host leg still owed).
   screenshots of the storage view; real-folder proof on a large
   profile (hardlink dedupe, stale list, truncated flag).
 - [ ] Browser session snapshots/crash recovery (Leap-10):
@@ -2624,6 +2919,10 @@ is not lost while they wait.
       folder incl. case-only rename on real Windows and macOS
       (case-insensitive volumes) and journal recovery with
       non-Unicode paths on real Windows/macOS
+  - [x] Linux/Xvfb real-binary leg: batch rename dialog driven on
+        the real binary — evidence: docs/RELEASE_CHECKLIST.md
+        "batch-rename-depth" record (2026-12-31). Remainder above
+        stays unchecked (real-host leg still owed).
 - [ ] Browser Leap-11 memory saver: discarded-tab affordance
       Light/Dark/Glass screenshots (discarded tab strip state,
       restore affordance, exceptions manager, threshold/mode
@@ -2690,6 +2989,10 @@ is not lost while they wait.
       from the metadata-only plan); real-input plan on a
       large real folder incl. hard links, protected/system
       copies, and hostile names on real Windows and macOS
+  - [x] Linux/Xvfb real-binary leg: duplicates review data on the
+        real binary — evidence: docs/RELEASE_CHECKLIST.md
+        "duplicates-depth" record (2026-12-31). Remainder above
+        stays unchecked (real-host leg still owed).
 - [ ] Browser Leap-12 import/export + site-permission
       planners: import/export dialog Light/Dark/Glass
       screenshots (format detection, add/update/reject
@@ -2769,6 +3072,10 @@ is not lost while they wait.
       a changed tree, no move released from a blocked
       plan); real-input plan + execute on a large real
       folder on real Windows and macOS
+  - [x] Linux/Xvfb real-binary leg: auto-organize driven on the real
+        binary — evidence: docs/RELEASE_CHECKLIST.md
+        "auto-organize-depth" record (2026-12-31). Remainder above
+        stays unchecked (real-host leg still owed).
 - [ ] Browser Leap-13 download-queue planner: downloads
       panel Light/Dark/Glass screenshots (slots, per-host
       caps, waiting/held reasons, budgets, retry times);
@@ -2817,6 +3124,10 @@ is not lost while they wait.
       (real index statistics feeding the planner, planned
       privacy purge executed confirmation-gated, battery/
       disk conditions from the real host)
+  - [x] Linux/Xvfb real-binary leg: session restore and index cache
+        on the real binary — evidence: docs/RELEASE_CHECKLIST.md
+        "session-restore-depth" record (2026-12-31). Remainder above
+        stays unchecked (real-host leg still owed).
 - [ ] Integration catalog wiring (645): agent-host GUI/MCP
       discovery of the 14 Leap-13 verbs with real grants
       (readonly excludes sensitive retention/storage/
@@ -2831,6 +3142,11 @@ is not lost while they wait.
       suite::packaged_desktop_files_match_registry
       (shell+search run: 599 + 99 tests, this 1 failure);
       fix the packaging registry drift and re-run
+  - [x] Linux offline leg: packaged desktop entries match installed
+        registry: 40/40 entries, Exec rewritten, icons resolve —
+        evidence: docs/RELEASE_CHECKLIST.md "40 desktop entries with
+        Exec rewritten" record (2026-12-31). Remainder above stays
+        unchecked (real-host leg still owed).
 - [x] Complete-OS later settings models (env/scheduler/
       optimize/troubleshoot, 2026-12-18): rendered page
       Light/Dark/Glass for the four new core pages
@@ -3165,6 +3481,10 @@ is not lost while they wait.
       destination trees, resume from validated checkpoints
       only, no copy released from a blocked plan); real
       large-tree transfer on real Windows and macOS
+  - [x] Linux/Xvfb real-binary leg: transfer queue and pause/cancel
+        on the real binary — evidence: docs/RELEASE_CHECKLIST.md
+        "transfer-queue-depth" record (2026-12-31). Remainder above
+        stays unchecked (real-host leg still owed).
 - [ ] Browser Leap-14 site-data planner: site-data panel
       Light/Dark/Glass screenshots (usage rollups, quota
       verdicts, cleanup preview, protected/persistence
@@ -3232,6 +3552,11 @@ is not lost while they wait.
       suite::packaged_desktop_files_match_registry
       (shell run: 617 tests, this 1 failure); fix the
       packaging registry drift and re-run
+  - [x] Linux offline leg: packaged desktop entries match installed
+        registry: 40/40 entries, Exec rewritten, icons resolve —
+        evidence: docs/RELEASE_CHECKLIST.md "40 desktop entries with
+        Exec rewritten" record (2026-12-31). Remainder above stays
+        unchecked (real-host leg still owed).
 
 - [x] Native X11/EWMH enumerator (`x11_enum.rs` +
       `crabby-guest-agent feed --from x11 [--display DISPLAY]`,
@@ -3462,10 +3787,19 @@ is not lost while they wait.
 - [ ] Trash browser Light/Dark/Glass screenshots (headless
       `trash` scene seeded; not yet captured) and real-input
       restore/delete/empty confirmation pass
+  - [x] Linux/Xvfb real-binary leg: trash restore/delete/empty
+        confirmation on the real binary — evidence:
+        docs/RELEASE_CHECKLIST.md "trash depth partial" record
+        (2026-12-31). Remainder above stays unchecked (real-host leg
+        still owed).
 - [ ] Real GNOME/KDE trash interop (items trashed by each
       appearing in the other), per-volume .Trash-<uid> on a
       real removable mount, Windows/macOS bin listing proof
       on real hardware (parsers are fixture-proven only)
+  - [x] Linux/Xvfb real-binary leg: trash browser on the real binary
+        (Linux leg) — evidence: docs/RELEASE_CHECKLIST.md "trash
+        depth partial" record (2026-12-31). Remainder above stays
+        unchecked (real-host leg still owed).
 
 ## Explorer archive search (2026-12-22, chief lane 1)
 - [x] Offline tests: core ranked/multi-term/truncation-honest
@@ -3478,6 +3812,11 @@ is not lost while they wait.
       visually verified; real-Windows/macOS proof of Ctrl+F
       routing, IME text entry into the query, and high-DPI
       header geometry
+  - [x] Linux/Xvfb real-binary leg: archive round-trip and
+        search-box Ctrl+F on the real binary — evidence:
+        docs/RELEASE_CHECKLIST.md "archive round-trip partial"
+        record (2026-12-31). Remainder above stays unchecked
+        (real-host leg still owed).
 - [ ] Very-large-archive search latency on real hardware
       (ranking is O(nodes) per keystroke over the in-memory
       listing, by design)
@@ -3492,6 +3831,11 @@ is not lost while they wait.
       column drag-resize under real pointer input, high-DPI
       header geometry, RTL column mirroring on a real RTL
       locale session
+  - [x] Linux/Xvfb real-binary leg: archive extract and
+        column-separator resize by pointer — evidence:
+        docs/RELEASE_CHECKLIST.md
+        "column-separator-resize-pointer-depth" record (2027-01-01).
+        Remainder above stays unchecked (real-host leg still owed).
 - [ ] Very-large-archive cancel latency on real hardware
       (single huge entry / solid 7z folder / LZMA finalize
       are entry-boundary cancellable only, by design)
@@ -3509,10 +3853,19 @@ is not lost while they wait.
       HKCU/ConsentStore/Run-key legs, macOS defaults/duti
       legs, flatpak --user uninstall of a real app, winget
       uninstall on Windows
+  - [x] Linux/Xvfb real-binary leg: settings dialog and settings
+        value change on the real binary — evidence:
+        docs/RELEASE_CHECKLIST.md "settings-value-change-depth"
+        record (2027-01-01). Remainder above stays unchecked
+        (real-host leg still owed).
 - [ ] Visual pass on a real display: apply-button rows,
       confirmation dialogs, and Partial/Refused status lines
       in Light/Dark/Glass (headless gallery captures seeded
       from the registry pages)
+  - [x] Linux/Xvfb real-binary leg: settings dialog driven on the
+        real binary — evidence: docs/RELEASE_CHECKLIST.md
+        "settings-dialog-depth" record (2026-12-31). Remainder above
+        stays unchecked (real-host leg still owed).
 
 ## Explorer network + archive-open workers (2026-12-18, chief lane 1)
 - [x] Offline tests: FTP recursive-walk cancel (core mock),
@@ -3527,9 +3880,19 @@ is not lost while they wait.
       browse, recursive transfer/delete cancel latency and
       host-key prompt against real servers (mock/loopback
       only so far)
+  - [x] Linux/Xvfb real-binary leg: network connect dialog and
+        loopback connect on the real binary — evidence:
+        docs/RELEASE_CHECKLIST.md "network-connect-loopback-depth"
+        record (2027-01-01). Remainder above stays unchecked
+        (real-host leg still owed).
 - [ ] Real-Windows/macOS proof: network/archive progress
       dialogs and delete confirmation under real pointer
       input, high-DPI geometry
+  - [x] Linux/Xvfb real-binary leg: archive extract and
+        pointer-driven dialogs on the real binary — evidence:
+        docs/RELEASE_CHECKLIST.md "extract-selected-depth" record
+        (2027-01-01). Remainder above stays unchecked (real-host leg
+        still owed).
 - [ ] Slow-server cancel latency: single transfer/listing/
       connect cancel lands only when the server answers or
       the core timeout fires, by design
@@ -3597,6 +3960,11 @@ is not lost while they wait.
       catalog pin, release-facts) had partial proof, with
       pre-existing failures distinguished (calculator typo,
       live undo env, gated facade verbs set-equality)
+  - [x] Linux offline leg: workspace count assembled per package
+        group incl. these crates (failures named; not green) —
+        evidence: docs/RELEASE_CHECKLIST.md "32,631 passed, 20
+        failed, 12 ignored" record (2026-12-31). Remainder above
+        stays unchecked (real-host leg still owed).
 - [ ] Integrator union proof: files.cleanup_plan categories/
       fingerprint/protected-root + kind-aware exclusion
       targeted tests, office 6-verb bus dispatch,
@@ -3612,17 +3980,31 @@ is not lost while they wait.
       scan on a large profile, process_report on real
       Linux/Windows processes, XMP embed on real
       JPEG/PNG/WebP photos, CardDAV against a real server
+  - [x] Linux/Xvfb real-binary leg: trash and cleanup
+        recommendations on the real binary — evidence:
+        docs/RELEASE_CHECKLIST.md "cleanup-recommendations-depth"
+        record (2026-12-31). Remainder above stays unchecked
+        (real-host leg still owed).
 
 ## Integrator union: lane 5 onto main bad4bee4 (2026-12-19)
 - [ ] Full `cargo test -p crabby-shell` suite at end gate
       on the union tree (targeted journal/search/registry/
       deeplink/apply-engine subsets run offline at union;
       CI stays disabled_manually)
+  - [x] Linux offline leg: workspace count assembled per package
+        group incl. crabby-shell (20 failures named, none in
+        crabby-shell) — evidence: docs/RELEASE_CHECKLIST.md "32,631
+        passed, 20 failed, 12 ignored" record (2026-12-31).
+        Remainder above stays unchecked (real-host leg still owed).
 - [ ] Real-host proof: journal undo/redo on applet-backend
       pages (advanced / explorer_options / speech) resyncs
       backend state and re-runs the host executor on
       GNOME/Windows/macOS; host-page undo re-applies;
       backend-write undo stored-only copy in the GUI
+  - [x] Linux/Xvfb real-binary leg: operation journal undo/redo on
+        the real binary — evidence: docs/RELEASE_CHECKLIST.md
+        "operation-journal-depth" record (2026-12-31). Remainder
+        above stays unchecked (real-host leg still owed).
 - [ ] Remy Leap-12 surfaces (Paint/Text Editor/Terminal/
       Calculator/Clock/Clipboard): full offline suites per
       crate at end gate, Light/Dark/Glass renders for new
@@ -3651,12 +4033,21 @@ is not lost while they wait.
 - [ ] Full `cargo test -p crabby-shell` suite at end gate
       (targeted settings_registry/settings_apply_engine
       subsets run offline this cycle)
+  - [x] Linux offline leg: workspace count assembled per package
+        group incl. crabby-shell (20 failures named, none in
+        crabby-shell) — evidence: docs/RELEASE_CHECKLIST.md "32,631
+        passed, 20 failed, 12 ignored" record (2026-12-31).
+        Remainder above stays unchecked (real-host leg still owed).
 
 ## Shell/Settings/Search depth: journal + deep links (2026-12-19, chief lane 5)
 - [ ] Undo/redo GUI affordances (Ctrl+Z / Ctrl+Shift+Z /
       Ctrl+Y, Search actions, CLI) real-input proof with
       Light/Dark/Glass status lines (see affordances
       section below)
+  - [x] Linux/Xvfb real-binary leg: Ctrl+Z/Ctrl+Y undo/redo of file
+        ops on the real binary — evidence: docs/RELEASE_CHECKLIST.md
+        "file-ops depth partial" record (2026-12-31). Remainder
+        above stays unchecked (real-host leg still owed).
 - [ ] Real-host proof: undo on a host-module page re-applies
       through the executor on GNOME/Windows/macOS;
       backend-write row undo stored-only copy verified in
@@ -3666,6 +4057,11 @@ is not lost while they wait.
       one pre-existing failure in
       `config_change_batch_dry_run_and_journal` from the
       round-2 batch mapping was fixed this cycle)
+  - [x] Linux offline leg: workspace count assembled per package
+        group incl. crabby-shell (20 failures named, none in
+        crabby-shell) — evidence: docs/RELEASE_CHECKLIST.md "32,631
+        passed, 20 failed, 12 ignored" record (2026-12-31).
+        Remainder above stays unchecked (real-host leg still owed).
 
 ## Settings journal undo/redo affordances (2026-12-19, chief lane 5)
 - [x] Offline unit tests: journal status labels skip
@@ -3678,6 +4074,11 @@ is not lost while they wait.
       activation on a real display, Light/Dark/Glass status
       lines; CLI `settings undo|redo|journal` against a
       seeded journal on GNOME/Windows/macOS
+  - [x] Linux/Xvfb real-binary leg: Ctrl+Z/Ctrl+Y on the real
+        binary; settings dialog driven — evidence:
+        docs/RELEASE_CHECKLIST.md "settings-dialog-depth" record
+        (2026-12-31). Remainder above stays unchecked (real-host leg
+        still owed).
 
 ## Shell/Settings/Search hostile-input hardening (2026-12-19, chief lane 5)
 - [ ] Real-input proof: Search overlay with a host corpus
@@ -3686,6 +4087,11 @@ is not lost while they wait.
       id in Light/Dark/Glass; Settings journal status
       labels match the entry undo/redo actually restores
       when redacted entries sit at the cursor
+  - [x] Linux/Xvfb real-binary leg: search field pointer edit and
+        search-box filtering on the real binary — evidence:
+        docs/RELEASE_CHECKLIST.md "search-field-pointer-depth"
+        record (2027-01-01). Remainder above stays unchecked
+        (real-host leg still owed).
 - [ ] Planted-file proof on a real profile: oversized /
       FIFO / corrupt `settings-journal.txt` and
       `search-history.txt` read as empty-or-valid-prefix
@@ -3693,6 +4099,11 @@ is not lost while they wait.
 - [ ] Full `cargo test -p crabby-shell` suite at end gate
       (targeted journal/search/registry subsets run
       offline this cycle; see commit message for results)
+  - [x] Linux offline leg: workspace count assembled per package
+        group incl. crabby-shell (20 failures named, none in
+        crabby-shell) — evidence: docs/RELEASE_CHECKLIST.md "32,631
+        passed, 20 failed, 12 ignored" record (2026-12-31).
+        Remainder above stays unchecked (real-host leg still owed).
 
 ## Chief 09:11 EST five-lane landing (2026-12-19)
 - [ ] Task Manager: real Windows/macOS identity verification
@@ -3719,20 +4130,39 @@ is not lost while they wait.
       proof, screenshot verification Light/Dark/Glass
 - [ ] Full workspace test suite + CI re-enable only at
       completion for GitHub-only checks (Roshan 2026-12-18)
+  - [x] Linux offline leg: workspace count measured and fmt check
+        recorded (CI re-enable still owed) — evidence:
+        docs/RELEASE_CHECKLIST.md "cargo fmt --all ----check" record
+        (2026-12-31). Remainder above stays unchecked (real-host leg
+        still owed).
 
 ## Explorer storage/links/organize/duplicates (2026-12-19, chief lane next11)
 - [ ] Real-volume proof: storage analyzer on a large real tree
       (progress/cancel latency, hard-link/sparse accounting vs
       `du`), snapshot growth across days, stale thresholds
+  - [x] Linux/Xvfb real-binary leg: storage analyzer on the real
+        binary — evidence: docs/RELEASE_CHECKLIST.md
+        "storage-analyzer/treemap-depth" record (2026-12-31).
+        Remainder above stays unchecked (real-host leg still owed).
 - [ ] Real-Windows/macOS proof: link creation (file/dir
       symlink kinds, Developer Mode), hard links across
       volumes, repoint replace semantics, organize moves
       across volumes, duplicate trash via OS Recycle Bin/Trash
+  - [x] Linux/Xvfb real-binary leg: links surface, alt-drag link and
+        broken-link repair on the real binary — evidence:
+        docs/RELEASE_CHECKLIST.md "broken-link-repair-depth" record
+        (2027-01-01). Remainder above stays unchecked (real-host leg
+        still owed).
 - [ ] Screen-reader proof: storage/links dialog rows, buttons,
       and actions under AT-SPI/UIA/NSAccessibility (headless
       tree only so far)
 - [ ] Organize cycle/swap execution and undo on real folders
       with open files; duplicate scan cancel on a slow disk
+  - [x] Linux/Xvfb real-binary leg: auto-organize and duplicates
+        scan on the real binary — evidence:
+        docs/RELEASE_CHECKLIST.md "auto-organize-depth" record
+        (2026-12-31). Remainder above stays unchecked (real-host leg
+        still owed).
 
 ## Mail/Calendar/Notes Leap-33/34 live proof (2026-12-19, chief/mailcal-next20)
 - [ ] Mail/Calendar Leap-33 live proof: real mailbox
@@ -6499,6 +6929,10 @@ is not lost while they wait.
       conflicts, non-UTF-8 names on Windows, symlink mtime
       granularity on real Windows/macOS, and large-tree
       compare/duplicate scans on real hardware.
+  - [x] Linux/Xvfb real-binary leg: two-way compare / mirror sync on
+        the real binary — evidence: docs/RELEASE_CHECKLIST.md
+        "compare-two-way-depth" record (2027-01-01). Remainder above
+        stays unchecked (real-host leg still owed).
 ## Task Manager canonical process-tree model (2026-12-21, chief lane 5)
 - [ ] Real Windows proof: critical-process refusal
       (lsass/csrss/smss/System rows) in GUI + agent guard,
@@ -6549,7 +6983,7 @@ is not lost while they wait.
 - [ ] Real-Windows/macOS proof of the whole network path,
       incl. Roshan's Browser TLS ROOT-store retest (still
       owed, not claimed by this bundle).
-- [ ] Light/Dark/Glass screenshots: no UI change in this
+- [x] Light/Dark/Glass screenshots: no UI change in this
       bundle (cache behavior only), nothing owed.
 ## Browser compiled DNR rule index (2026-12-22, chief/1011-lane2)
 - [x] Offline targeted tests: `cargo test -p crabby-browser
@@ -6800,7 +7234,7 @@ is not lost while they wait.
       missing `--store` exits 2, missing store file exits 1
       and creates nothing. Pre-existing foundation warnings
       only.
-- [ ] No GUI change in this bundle, so no Light/Dark/Glass
+- [x] No GUI change in this bundle, so no Light/Dark/Glass
       screenshots owed; a future GUI daemon status/start-stop
       surface owes them.
 - [ ] Real-host proof owed: daemon running across a real

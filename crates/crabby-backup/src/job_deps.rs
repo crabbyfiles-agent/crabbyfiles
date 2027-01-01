@@ -58,6 +58,11 @@ fn valid_text(text: &str, what: &str) -> Result<(), String> {
             ));
         }
     }
+    if crate::credential_shaped(text) {
+        return Err(format!(
+            "job deps {what} carries credential-shaped material; refusing to store secrets"
+        ));
+    }
     if let Some(pos) = lower.find("://") {
         if lower[pos + 3..]
             .split('/')
@@ -121,6 +126,12 @@ impl JobNode {
     /// Spec: `name:dep,dep:group:minutes:enabled`
     /// (deps and group may be empty).
     pub fn parse_spec(spec: &str) -> Result<JobNode, String> {
+        if spec.len() > crate::MAX_SPEC_BYTES {
+            return Err(format!(
+                "spec over {} bytes; refusing, not truncating",
+                crate::MAX_SPEC_BYTES
+            ));
+        }
         let parts: Vec<&str> = spec.split(':').collect();
         if parts.len() != 5 {
             return Err(format!(

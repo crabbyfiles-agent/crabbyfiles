@@ -1442,7 +1442,7 @@ impl std::fmt::Display for PoolRefusal {
             }
             PoolRefusal::DataErasureNotAcknowledged { member_ids } => write!(
                 f,
-                "members hold data that pooling would erase ({}); \
+                "members hold data that pooling would erase ({:?}); \
                  explicit acknowledgement required",
                 bounded_join(member_ids)
             ),
@@ -1782,25 +1782,25 @@ impl std::fmt::Display for OptimizeRefusal {
                 write!(f, "request has {have} drives (max {max})")
             }
             OptimizeRefusal::InvalidMount { mount } => {
-                write!(f, "invalid mount point: {:?}", bounded_render(mount, 256))
+                write!(f, "invalid mount point: {:?}", bounded_render(mount, 128))
             }
             OptimizeRefusal::DuplicateMount { mount } => {
                 write!(
                     f,
                     "mount {} appears more than once",
-                    bounded_render(mount, 256)
+                    bounded_render(mount, 128)
                 )
             }
             OptimizeRefusal::InvalidFilesystem { mount, filesystem } => {
                 write!(
                     f,
                     "drive {} reports invalid filesystem {:?}",
-                    bounded_render(mount, 256),
+                    bounded_render(mount, 128),
                     bounded_render(filesystem, 64)
                 )
             }
             OptimizeRefusal::ZeroSizeDrive { mount } => {
-                write!(f, "drive {} reports zero size", bounded_render(mount, 256))
+                write!(f, "drive {} reports zero size", bounded_render(mount, 128))
             }
             OptimizeRefusal::FreeExceedsSize {
                 mount,
@@ -1809,7 +1809,7 @@ impl std::fmt::Display for OptimizeRefusal {
             } => write!(
                 f,
                 "drive {} reports {free_bytes} free of {size_bytes} bytes",
-                bounded_render(mount, 256)
+                bounded_render(mount, 128)
             ),
         }
     }
@@ -2232,7 +2232,7 @@ impl std::fmt::Display for ColorRefusal {
                     f,
                     "profile {} path is not absolute: {:?}",
                     bounded_render(profile_id, 128),
-                    bounded_render(path, 256)
+                    bounded_render(path, 128)
                 )
             }
             ColorRefusal::ProfilePathHasParentComponent { profile_id, path } => {
@@ -2240,7 +2240,7 @@ impl std::fmt::Display for ColorRefusal {
                     f,
                     "profile {} path contains '..': {:?}",
                     bounded_render(profile_id, 128),
-                    bounded_render(path, 256)
+                    bounded_render(path, 128)
                 )
             }
             ColorRefusal::ProfilePathInvalid { profile_id, path } => {
@@ -2248,7 +2248,7 @@ impl std::fmt::Display for ColorRefusal {
                     f,
                     "profile {} path is invalid: {:?}",
                     bounded_render(profile_id, 128),
-                    bounded_render(path, 256)
+                    bounded_render(path, 128)
                 )
             }
             ColorRefusal::ProfileSizeOutOfRange {

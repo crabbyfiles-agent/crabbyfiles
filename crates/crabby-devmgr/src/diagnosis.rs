@@ -87,6 +87,10 @@ pub const CLEAN_FIELD_MAX_CHARS: usize = 512;
 /// and trailing punctuation, so `<Unknown>`, `(none)` and `N/A.`
 /// are placeholders too, not bound-driver proof.
 fn is_placeholder(s: &str) -> bool {
+    // Placeholders are short spellings; never fold a mega-value.
+    if s.len() > CLEAN_FIELD_MAX_CHARS * 4 {
+        return false;
+    }
     let folded: String = s
         .trim()
         .trim_matches(['<', '>', '(', ')', '[', ']', '{', '}'])
@@ -138,9 +142,13 @@ fn is_placeholder(s: &str) -> bool {
 
 fn clean_field(v: &Option<String>) -> Option<&str> {
     v.as_deref().filter(|s| {
+        // Length gate first: is_placeholder collects a folded
+        // copy + word vec of the whole value, so a mega driver/
+        // manufacturer string was copied whole (repeatedly, per
+        // diagnose call) before the cap could refuse it.
         !s.is_empty()
-            && !is_placeholder(s)
             && s.len() <= CLEAN_FIELD_MAX_CHARS * 4
+            && !is_placeholder(s)
             && s.chars().take(CLEAN_FIELD_MAX_CHARS + 1).count() <= CLEAN_FIELD_MAX_CHARS
             && s.trim() == *s
             && crate::sanitize_untrusted(s, CLEAN_FIELD_MAX_CHARS + 1) == *s
@@ -1190,5 +1198,29 @@ mod reapply_tests {
             "{:?}",
             d.evidence
         );
+    }
+}
+
+#[cfg(test)]
+mod devmgr0707_tests {
+    use super::*;
+
+    #[test]
+    fn devmgr0707_mega_driver_field_is_absence_not_copied() {
+        let d = Device {
+            id: "pci:1".into(),
+            name: "Widget".into(),
+            category: Category::Network,
+            status: Status::Working,
+            manufacturer: Some("Acme".into()),
+            driver: Some("x".repeat(100_000)),
+            bus: "pci".into(),
+            location: "slot 1".into(),
+            sysfs_path: None,
+            properties: vec![],
+        };
+        let diag = diagnose(&d);
+        assert!(!format!("{diag:?}").contains(&"x".repeat(600)), "{diag:?}");
+        assert!(diag.evidence.iter().any(|e| e == "driver: none bound"));
     }
 }

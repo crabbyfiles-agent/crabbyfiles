@@ -101,7 +101,7 @@ fn is_basename(s: &str) -> bool {
 
 /// `Ctrl+Alt+G`, `Super+F9`: >=1 modifier, no repeats, one final key.
 pub fn is_valid_hotkey(s: &str) -> bool {
-    let parts: Vec<&str> = s.split('+').map(str::trim).collect();
+    let parts: Vec<&str> = s.split('+').take(6).map(str::trim).collect();
     if parts.len() < 2 || parts.len() > 5 {
         return false;
     }
@@ -2167,7 +2167,7 @@ impl GamingSettings {
 }
 
 fn parse_compat_line(v: &str) -> Option<CompatProfile> {
-    let f: Vec<&str> = v.split('|').collect();
+    let f: Vec<&str> = v.split('|').take(11).collect();
     if f.len() != 10 {
         return None;
     }
@@ -2194,7 +2194,7 @@ fn parse_compat_line(v: &str) -> Option<CompatProfile> {
 }
 
 fn parse_game_line(v: &str) -> Option<GameProfile> {
-    let f: Vec<&str> = v.split('|').collect();
+    let f: Vec<&str> = v.split('|').take(8).collect();
     if f.len() != 7 {
         return None;
     }
@@ -3086,7 +3086,7 @@ pub fn apply_game_mode_with(cfg: &GameModeSettings, runner: Runner<'_>) -> ExecO
                         ExecStatus::Failed,
                         format!(
                             "game mode profile set to {profile} but read back {:?}; not claiming success",
-                            rb.stdout.trim()
+                            crate::core::bounded_echo(rb.stdout.trim())
                         ),
                         attempted,
                     );
@@ -3179,7 +3179,10 @@ pub fn enforce_fps_limit_with(
     if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, &text)) {
         return ExecOutcome::new(
             ExecStatus::Failed,
-            format!("could not write {}: {e}", path.display()),
+            format!(
+                "could not write {:?}: {e}",
+                crate::core::bounded_path_echo(&path)
+            ),
             Vec::new(),
         );
     }
@@ -3188,16 +3191,16 @@ pub fn enforce_fps_limit_with(
             ExecStatus::Applied,
             match cap {
                 Some(fps) => format!(
-                    "FPS cap {fps} written to {} (MangoHud enforces it for games launched with mangohud)",
-                    path.display()
+                    "FPS cap {fps} written to {:?} (MangoHud enforces it for games launched with mangohud)",
+                    crate::core::bounded_path_echo(&path)
                 ),
-                None => format!("FPS cap removed in {}", path.display()),
+                None => format!("FPS cap removed in {:?}", crate::core::bounded_path_echo(&path)),
             },
             Vec::new(),
         ),
         _ => ExecOutcome::new(
             ExecStatus::Failed,
-            format!("MangoHud config read-back disagrees at {}", path.display()),
+            format!("MangoHud config read-back disagrees at {:?}", crate::core::bounded_path_echo(&path)),
             Vec::new(),
         ),
     }
@@ -3288,14 +3291,20 @@ pub fn start_capture_with(
     let Some(folder) = expand_home(&cfg.folder, home) else {
         return ExecOutcome::new(
             ExecStatus::Refused,
-            format!("capture folder {:?} failed validation", cfg.folder),
+            format!(
+                "capture folder {:?} failed validation",
+                crate::core::bounded_echo(&cfg.folder)
+            ),
             Vec::new(),
         );
     };
     if let Err(e) = std::fs::create_dir_all(&folder) {
         return ExecOutcome::new(
             ExecStatus::Failed,
-            format!("could not create capture folder {}: {e}", folder.display()),
+            format!(
+                "could not create capture folder {:?}: {e}",
+                crate::core::bounded_path_echo(&folder)
+            ),
             Vec::new(),
         );
     }
@@ -3307,7 +3316,11 @@ pub fn start_capture_with(
         Ok(argv) => argv,
         Err(reason) => return ExecOutcome::new(ExecStatus::Unavailable, reason, Vec::new()),
     };
-    spawn_detached(&argv, &[], &format!("recording to {}", output.display()))
+    spawn_detached(
+        &argv,
+        &[],
+        &format!("recording to {:?}", crate::core::bounded_path_echo(&output)),
+    )
 }
 
 /// Screenshot argv chain (grim -> scrot -> import), pure planning.
@@ -3392,7 +3405,7 @@ pub fn launch_argv(
     if !is_basename(&plan.executable) || plan.executable.starts_with('-') {
         return Err(format!(
             "executable {:?} is not a plain basename; refusing to launch",
-            plan.executable
+            crate::core::bounded_echo(&plan.executable)
         ));
     }
     let exe_path = if tool_exists(dirs, &plan.executable) {
@@ -3409,8 +3422,8 @@ pub fn launch_argv(
         }
         found.ok_or_else(|| {
             format!(
-                "{} not found on PATH or in ~/Games; nothing launched",
-                plan.executable
+                "{:?} not found on PATH or in ~/Games; nothing launched",
+                crate::core::bounded_echo(&plan.executable)
             )
         })?
     };
@@ -4053,6 +4066,8 @@ mod tests {
         assert!(!is_valid_hotkey("G"));
         assert!(!is_valid_hotkey("Ctrl+Ctrl+G"));
         assert!(!is_valid_hotkey("Ctrl+Alt+F13"));
+        // Separator flood refuses without materialising parts.
+        assert!(!is_valid_hotkey(&"+".repeat(1_000_000)));
         assert!(is_valid_pci_id("10de:2684"));
         assert!(!is_valid_pci_id("10de:268"));
         assert!(is_slug("proton-stable"));
@@ -4362,5 +4377,39 @@ mod chief1111_tests {
         ];
         let errors = forged.validate();
         assert_eq!(errors.iter().filter(|e| e.field == "game.id").count(), 2);
+    }
+}
+
+#[cfg(test)]
+mod path_echo_pin_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn hostile_path() -> PathBuf {
+        PathBuf::from(format!("/tmp/\n\u{1b}{}", "x".repeat(100_000)))
+    }
+
+    fn assert_bounded_row(row: &str) {
+        assert!(row.len() < 600, "row grew to {} bytes", row.len());
+        assert!(row.contains('…'), "missing truncation marker: {row}");
+        assert!(!row.contains('\u{1b}'), "raw ESC in row: {row:?}");
+        assert!(!row.contains('\n'), "raw LF in row: {row:?}");
+    }
+
+    #[test]
+    fn mangohud_row_bounds_hostile_config_home() {
+        let out = enforce_fps_limit_with(&FpsLimiterSettings::default(), None, &hostile_path());
+        assert_bounded_row(&out.message);
+        let home =
+            std::env::temp_dir().join(format!("crabby-gaming-path-pin-{}", std::process::id()));
+        let out = enforce_fps_limit_with(&FpsLimiterSettings::default(), None, &home);
+        let expected = home.join("MangoHud").join("MangoHud.conf");
+        assert!(
+            out.message
+                .contains(&format!("{:?}", expected.to_string_lossy())),
+            "{}",
+            out.message
+        );
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

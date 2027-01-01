@@ -393,8 +393,8 @@ impl ForegroundAppSource for FileForegroundAppSource {
             return ForegroundAppReading::unusable(
                 origin,
                 format!(
-                    "{} exceeds {MAX_FOREGROUND_APP_BYTES} bytes; refusing whole",
-                    self.path.display()
+                    "{:?} exceeds {MAX_FOREGROUND_APP_BYTES} bytes; refusing whole",
+                    crate::core::bounded_path_echo(&self.path)
                 ),
             );
         }
@@ -403,7 +403,7 @@ impl ForegroundAppSource for FileForegroundAppSource {
             Err(error) => {
                 return ForegroundAppReading::unusable(
                     origin,
-                    format!("{}: {error}", self.path.display()),
+                    format!("{:?}: {error}", crate::core::bounded_path_echo(&self.path)),
                 )
             }
         };
@@ -412,8 +412,8 @@ impl ForegroundAppSource for FileForegroundAppSource {
             return ForegroundAppReading::unusable(
                 origin,
                 format!(
-                    "{} stamp is clock-skewed ahead of the reader; identity unknown",
-                    self.path.display()
+                    "{:?} stamp is clock-skewed ahead of the reader; identity unknown",
+                    crate::core::bounded_path_echo(&self.path)
                 ),
             );
         }
@@ -422,8 +422,8 @@ impl ForegroundAppSource for FileForegroundAppSource {
             return ForegroundAppReading::unusable(
                 origin,
                 format!(
-                    "{} is stale (age {age_secs}s exceeds {}s); identity unknown",
-                    self.path.display(),
+                    "{:?} is stale (age {age_secs}s exceeds {}s); identity unknown",
+                    crate::core::bounded_path_echo(&self.path),
                     self.max_age_secs
                 ),
             );
@@ -490,7 +490,8 @@ fn validate_app(app: &str) -> Result<(), String> {
     });
     if app.is_empty() || app.len() > 96 || spoof {
         return Err(format!(
-            "invalid app: {app:?} (non-empty, at most 96 bytes, no control or spoof characters)"
+            "invalid app: {app:?} (non-empty, at most 96 bytes, no control or spoof characters)",
+            app = crate::core::bounded_echo(app)
         ));
     }
     // Padded/case variants of the reserved marker are
@@ -621,7 +622,8 @@ pub fn parse_foreground_app_aliases(text: &str) -> Result<ForegroundAppAliases, 
         validate_app(allowed).map_err(|error| format!("line {line_no}: allowed-apps {error}"))?;
         if seen_producers.contains(producer) {
             return Err(format!(
-                "line {line_no}: duplicate producer identity {producer:?}"
+                "line {line_no}: duplicate producer identity {producer:?}",
+                producer = crate::core::bounded_echo(&producer)
             ));
         }
         if entries.len() >= MAX_FOREGROUND_APP_ALIASES {
@@ -657,7 +659,7 @@ fn load_foreground_app_alias_text(
         None => Ok(None),
         Some(text) => parse_foreground_app_aliases(&text)
             .map(|aliases| Some((text, aliases)))
-            .map_err(|error| format!("{}: {error}", path.display())),
+            .map_err(|error| format!("{:?}: {error}", crate::core::bounded_path_echo(&path))),
     }
 }
 
@@ -672,7 +674,8 @@ pub fn validate_foreground_app_alias_producer(producer: &str) -> Result<(), Stri
     if producer.starts_with('#') {
         return Err(format!(
             "invalid producer identity {producer:?}: a leading '#' would read as a comment \
-             line, so it cannot be an alias key"
+             line, so it cannot be an alias key",
+            producer = crate::core::bounded_echo(&producer)
         ));
     }
     Ok(())
@@ -712,7 +715,10 @@ pub fn render_foreground_app_aliases(entries: &[(String, String)]) -> Result<Str
         validate_foreground_app_alias(producer, allowed)
             .map_err(|error| format!("entry {}: {error}", index + 1))?;
         if !seen_producers.insert(producer.as_str()) {
-            return Err(format!("duplicate producer identity {producer:?}"));
+            return Err(format!(
+                "duplicate producer identity {producer:?}",
+                producer = crate::core::bounded_echo(&producer)
+            ));
         }
         text.push_str(producer);
         text.push('\t');
@@ -754,9 +760,9 @@ pub struct ForegroundAppAliasChange {
 /// remedy instead.
 fn refuse_unusable_alias_file(path: &Path, error: String) -> String {
     format!(
-        "{error}; refusing to modify {} — fix it by hand, or move it (or a symlinked \
+        "{error}; refusing to modify {:?} — fix it by hand, or move it (or a symlinked \
          parent) aside and re-run; nothing written",
-        path.display()
+        crate::core::bounded_path_echo(&path)
     )
 }
 
@@ -862,22 +868,33 @@ fn refuse_symlinked_alias_parent(dir: &Path) -> Result<(), String> {
     for comp in dir.components() {
         if comp == std::path::Component::ParentDir {
             return Err(format!(
-                "{} contains a parent-directory component; refusing",
-                dir.display()
+                "{:?} contains a parent-directory component; refusing",
+                crate::core::bounded_path_echo(&dir)
             ));
         }
         cur.push(comp.as_os_str());
         match std::fs::symlink_metadata(&cur) {
             Ok(md) => {
                 if md.file_type().is_symlink() {
-                    return Err(format!("{} is a symlink; refusing", cur.display()));
+                    return Err(format!(
+                        "{:?} is a symlink; refusing",
+                        crate::core::bounded_path_echo(&cur)
+                    ));
                 }
                 if !md.is_dir() {
-                    return Err(format!("{} is not a directory; refusing", cur.display()));
+                    return Err(format!(
+                        "{:?} is not a directory; refusing",
+                        crate::core::bounded_path_echo(&cur)
+                    ));
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("could not stat {}: {e}", cur.display())),
+            Err(e) => {
+                return Err(format!(
+                    "could not stat {:?}: {e}",
+                    crate::core::bounded_path_echo(&cur)
+                ))
+            }
         }
     }
     Ok(())
@@ -923,11 +940,20 @@ fn acquire_foreground_app_alias_lock(
             if !create_parent {
                 return Ok(None);
             }
-            std::fs::create_dir_all(dir)
-                .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+            std::fs::create_dir_all(dir).map_err(|e| {
+                format!(
+                    "could not create {:?}: {e}",
+                    crate::core::bounded_path_echo(&dir)
+                )
+            })?;
             refuse_symlinked_alias_parent(dir)?;
         }
-        Err(e) => return Err(format!("could not stat {}: {e}", dir.display())),
+        Err(e) => {
+            return Err(format!(
+                "could not stat {:?}: {e}",
+                crate::core::bounded_path_echo(&dir)
+            ))
+        }
     }
 
     let started = SystemTime::now()
@@ -956,16 +982,16 @@ fn acquire_foreground_app_alias_lock(
         match std::fs::symlink_metadata(&lock_path) {
             Ok(md) if md.file_type().is_symlink() => {
                 return Err(format!(
-                    "{} is a symlink; refusing to lock through it — move it aside and \
+                    "{:?} is a symlink; refusing to lock through it — move it aside and \
                      re-run; nothing written",
-                    lock_path.display()
+                    crate::core::bounded_path_echo(&lock_path)
                 ));
             }
             Ok(md) if !md.is_file() => {
                 return Err(format!(
-                    "{} is not a regular file; refusing to use it as the alias lock — \
+                    "{:?} is not a regular file; refusing to use it as the alias lock — \
                      move it aside and re-run; nothing written",
-                    lock_path.display()
+                    crate::core::bounded_path_echo(&lock_path)
                 ));
             }
             _ => {}
@@ -992,8 +1018,8 @@ fn acquire_foreground_app_alias_lock(
                     drop(file);
                     let _ = std::fs::remove_file(&lock_path);
                     return Err(format!(
-                        "could not write alias lock {}: {e}; nothing written",
-                        lock_path.display()
+                        "could not write alias lock {:?}: {e}; nothing written",
+                        crate::core::bounded_path_echo(&lock_path)
                     ));
                 }
                 return Ok(Some(ForegroundAppAliasLock {
@@ -1010,19 +1036,20 @@ fn acquire_foreground_app_alias_lock(
                             .to_string()
                     });
                     return Err(format!(
-                        "alias {operation} refused: {} is held ({owner}); another writer \
+                        "alias {operation} refused: {:?} is held ({owner:?}); another writer \
                          may be running — wait and re-run, or if that process is dead, \
                          remove the lock file by hand and re-run; locks are never stolen \
                          automatically; nothing written",
-                        lock_path.display()
+                        crate::core::bounded_path_echo(&lock_path),
+                        owner = crate::core::bounded_echo(&owner)
                     ));
                 }
                 std::thread::sleep(FOREGROUND_APP_ALIAS_LOCK_POLL.min(deadline - now));
             }
             Err(e) => {
                 return Err(format!(
-                    "could not create alias lock {}: {e}; nothing written",
-                    lock_path.display()
+                    "could not create alias lock {:?}: {e}; nothing written",
+                    crate::core::bounded_path_echo(&lock_path)
                 ));
             }
         }
@@ -1048,12 +1075,16 @@ fn finish_foreground_app_alias_change(
     existed: bool,
     execute: bool,
 ) -> Result<ForegroundAppAliasChange, String> {
-    let parsed = parse_foreground_app_aliases(candidate)
-        .map_err(|error| format!("{}: {error}; nothing written", path.display()))?;
+    let parsed = parse_foreground_app_aliases(candidate).map_err(|error| {
+        format!(
+            "{:?}: {error}; nothing written",
+            crate::core::bounded_path_echo(&path)
+        )
+    })?;
     if parsed.entries() != expected.as_slice() {
         return Err(format!(
-            "{}: planned alias file does not read back as the planned entries; nothing written",
-            path.display()
+            "{:?}: planned alias file does not read back as the planned entries; nothing written",
+            crate::core::bounded_path_echo(&path)
         ));
     }
     if !execute {
@@ -1077,13 +1108,13 @@ fn finish_foreground_app_alias_change(
             })
         }
         Ok(_) => Err(format!(
-            "{} was written but does not re-read as the planned entries; \
+            "{:?} was written but does not re-read as the planned entries; \
              check for a concurrent writer",
-            path.display()
+            crate::core::bounded_path_echo(&path)
         )),
         Err(error) => Err(format!(
-            "{} was written but cannot be re-read: {error}",
-            path.display()
+            "{:?} was written but cannot be re-read: {error}",
+            crate::core::bounded_path_echo(&path)
         )),
     }
 }
@@ -1143,16 +1174,18 @@ fn add_foreground_app_alias_with_lock_wait(
         .unwrap_or_default();
     if let Some((_, current)) = expected.iter().find(|(key, _)| key == producer) {
         return Err(format!(
-            "{}: producer {producer:?} already maps to {current:?}; \
+            "{:?}: producer {producer:?} already maps to {current:?}; \
              remove that alias first to change it; nothing written",
-            path.display()
+            crate::core::bounded_path_echo(&path),
+            producer = crate::core::bounded_echo(&producer),
+            current = crate::core::bounded_echo(&current)
         ));
     }
     if expected.len() >= MAX_FOREGROUND_APP_ALIASES {
         return Err(format!(
-            "{}: already holds {MAX_FOREGROUND_APP_ALIASES} alias entries (the reader cap); \
+            "{:?}: already holds {MAX_FOREGROUND_APP_ALIASES} alias entries (the reader cap); \
              remove one before adding; nothing written",
-            path.display()
+            crate::core::bounded_path_echo(&path)
         ));
     }
     expected.push((producer.to_string(), allowed.to_string()));
@@ -1224,9 +1257,10 @@ fn remove_foreground_app_alias_with_lock_wait(
             Some(lock) => Some(lock),
             None => {
                 return Err(format!(
-                    "{}: no alias file exists, so producer {producer:?} has no alias to \
+                    "{:?}: no alias file exists, so producer {producer:?} has no alias to \
                      remove; nothing written",
-                    path.display()
+                    crate::core::bounded_path_echo(&path),
+                    producer = crate::core::bounded_echo(&producer)
                 ));
             }
         }
@@ -1237,16 +1271,18 @@ fn remove_foreground_app_alias_with_lock_wait(
         .map_err(|error| refuse_unusable_alias_file(path, error))?;
     let Some((text, aliases)) = existing else {
         return Err(format!(
-            "{}: no alias file exists, so producer {producer:?} has no alias to remove; \
+            "{:?}: no alias file exists, so producer {producer:?} has no alias to remove; \
              nothing written",
-            path.display()
+            crate::core::bounded_path_echo(&path),
+            producer = crate::core::bounded_echo(&producer)
         ));
     };
     let Some(allowed) = aliases.get(producer).map(str::to_string) else {
         return Err(format!(
-            "{}: producer {producer:?} has no alias ({} present); nothing written",
-            path.display(),
-            aliases.len()
+            "{:?}: producer {producer:?} has no alias ({} present); nothing written",
+            crate::core::bounded_path_echo(&path),
+            aliases.len(),
+            producer = crate::core::bounded_echo(&producer)
         ));
     };
     let expected: Vec<(String, String)> = aliases
@@ -1275,9 +1311,10 @@ fn remove_foreground_app_alias_with_lock_wait(
     }
     if dropped != 1 {
         return Err(format!(
-            "{}: planned removal matched {dropped} mapping lines for {producer:?}; \
+            "{:?}: planned removal matched {dropped} mapping lines for {producer:?}; \
              nothing written",
-            path.display()
+            crate::core::bounded_path_echo(&path),
+            producer = crate::core::bounded_echo(&producer)
         ));
     }
     finish_foreground_app_alias_change(path, &candidate, expected, allowed, true, execute)
@@ -1297,11 +1334,17 @@ fn parse_canonical_u64(what: &str, value: &str) -> Result<u64, String> {
         || !value.bytes().all(|b| b.is_ascii_digit())
         || (value.len() > 1 && value.starts_with('0'))
     {
-        return Err(format!("invalid {what}: {value:?} (canonical decimal)"));
+        return Err(format!(
+            "invalid {what}: {value:?} (canonical decimal)",
+            value = crate::core::bounded_echo(value)
+        ));
     }
-    value
-        .parse::<u64>()
-        .map_err(|_| format!("invalid {what}: {value:?} (canonical decimal)"))
+    value.parse::<u64>().map_err(|_| {
+        format!(
+            "invalid {what}: {value:?} (canonical decimal)",
+            value = crate::core::bounded_echo(value)
+        )
+    })
 }
 
 /// Strict parse: exact header, exact key order, exactly the
@@ -1312,13 +1355,21 @@ pub fn parse_foreground_app(text: &str) -> Result<ParsedForegroundApp, String> {
     let mut lines = text.split('\n');
     let header = lines.next().unwrap_or("");
     if header != "crabby-foreground-app 1" {
-        return Err(format!("invalid header: {header:?}"));
+        return Err(format!(
+            "invalid header: {header:?}",
+            header = crate::core::bounded_echo(&header)
+        ));
     }
     let mut field = |key: &str| -> Result<&str, String> {
         let line = lines.next().ok_or_else(|| format!("missing {key} line"))?;
         line.strip_prefix(key)
             .and_then(|rest| rest.strip_prefix('\t'))
-            .ok_or_else(|| format!("invalid {key} line: {line:?}"))
+            .ok_or_else(|| {
+                format!(
+                    "invalid {key} line: {line:?}",
+                    line = crate::core::bounded_echo(&line)
+                )
+            })
     };
     let app_raw = field("app")?;
     let app = if app_raw == "none" {
@@ -1328,8 +1379,13 @@ pub fn parse_foreground_app(text: &str) -> Result<ParsedForegroundApp, String> {
         Some(app_raw.to_string())
     };
     let writer_pid_raw = field("writer-pid")?;
-    let writer_pid = u32::try_from(parse_canonical_u64("writer-pid", writer_pid_raw)?)
-        .map_err(|_| format!("invalid writer-pid: {writer_pid_raw:?}"))?;
+    let writer_pid =
+        u32::try_from(parse_canonical_u64("writer-pid", writer_pid_raw)?).map_err(|_| {
+            format!(
+                "invalid writer-pid: {writer_pid_raw:?}",
+                writer_pid_raw = crate::core::bounded_echo(&writer_pid_raw)
+            )
+        })?;
     if writer_pid == 0 {
         return Err("invalid writer-pid: 0".into());
     }
@@ -2445,5 +2501,30 @@ mod chief0311_tests {
         assert!(err.contains("duplicate producer"), "{err}");
         // Case-distinct producers are distinct identities.
         assert!(parse_foreground_app_aliases("App\tone\napp\ttwo\n").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod path_echo_pin_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    fn hostile_path() -> PathBuf {
+        PathBuf::from(format!("/tmp/\n\u{1b}{}", "x".repeat(100_000)))
+    }
+
+    fn assert_bounded_row(row: &str) {
+        assert!(row.len() < 600, "row grew to {} bytes", row.len());
+        assert!(row.contains('…'), "missing truncation marker: {row}");
+        assert!(!row.contains('\u{1b}'), "raw ESC in row: {row:?}");
+        assert!(!row.contains('\n'), "raw LF in row: {row:?}");
+    }
+
+    #[test]
+    fn alias_load_row_bounds_hostile_path() {
+        let row = load_foreground_app_aliases(&hostile_path()).unwrap_err();
+        assert_bounded_row(&row);
+        let row = load_foreground_app_aliases(Path::new("/tmp")).unwrap_err();
+        assert!(row.contains("\"/tmp\""), "{row}");
     }
 }

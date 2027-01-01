@@ -458,16 +458,29 @@ pub fn serialize_store(store: &Store) -> String {
 }
 
 fn parse_u64(s: &str, what: &str) -> Result<u64> {
-    s.parse().map_err(|_| fmt_err(format!("bad {what}: {s:?}")))
+    s.parse().map_err(|_| {
+        fmt_err(format!(
+            "bad {what}: {s:?}",
+            s = crate::bounded::bounded_echo(s)
+        ))
+    })
 }
 fn parse_i64(s: &str, what: &str) -> Result<i64> {
-    s.parse().map_err(|_| fmt_err(format!("bad {what}: {s:?}")))
+    s.parse().map_err(|_| {
+        fmt_err(format!(
+            "bad {what}: {s:?}",
+            s = crate::bounded::bounded_echo(s)
+        ))
+    })
 }
 fn parse_flag(s: &str) -> Result<bool> {
     match s {
         "0" => Ok(false),
         "1" => Ok(true),
-        _ => Err(fmt_err(format!("bad flag: {s:?}"))),
+        _ => Err(fmt_err(format!(
+            "bad flag: {s:?}",
+            s = crate::bounded::bounded_echo(s)
+        ))),
     }
 }
 
@@ -483,7 +496,8 @@ pub fn deserialize_store(text: &str) -> Result<Store> {
         Some(HEADER_V1) => false,
         other => {
             return Err(fmt_err(format!(
-                "expected {HEADER:?} header, got {other:?}"
+                "expected {HEADER:?} header, got {other:?}",
+                other = other.map(crate::bounded::bounded_echo)
             )))
         }
     };
@@ -538,8 +552,12 @@ pub fn deserialize_store(text: &str) -> Result<Store> {
                 }
                 let id = parse_u64(fields[1], "notebook id")?;
                 claim_id(id, &mut seen_ids)?;
-                let color_rgb = u32::from_str_radix(fields[2], 16)
-                    .map_err(|_| at(format!("bad color {:?}", fields[2])))?;
+                let color_rgb = u32::from_str_radix(fields[2], 16).map_err(|_| {
+                    at(format!(
+                        "bad color {:?}",
+                        crate::bounded::bounded_echo(fields[2])
+                    ))
+                })?;
                 let name = unescape(fields[3])?;
                 check_len("notebook name", &name, MAX_SHORT_FIELD_BYTES)
                     .map_err(|e| at(e.to_string()))?;
@@ -674,7 +692,10 @@ pub fn deserialize_store(text: &str) -> Result<Store> {
                 }
                 let mime = unescape(fields[4])?;
                 if !valid_mime(&mime) {
-                    return Err(at(format!("bad attachment mime {mime:?}")));
+                    return Err(at(format!(
+                        "bad attachment mime {mime:?}",
+                        mime = crate::bounded::bounded_echo(mime)
+                    )));
                 }
                 let sha = unescape(fields[5])?;
                 let sha256_hex = if sha == "-" {
@@ -686,12 +707,16 @@ pub fn deserialize_store(text: &str) -> Result<Store> {
                 };
                 let file_name = unescape(fields[6])?;
                 if !valid_file_name(&file_name) {
-                    return Err(at(format!("bad attachment file name {file_name:?}")));
+                    return Err(at(format!(
+                        "bad attachment file name {file_name:?}",
+                        file_name = crate::bounded::bounded_echo(file_name)
+                    )));
                 }
                 let relative_path = unescape(fields[7])?;
                 if !valid_recorded_rel_path(&relative_path) {
                     return Err(at(format!(
-                        "unsafe attachment relative path {relative_path:?}"
+                        "unsafe attachment relative path {relative_path:?}",
+                        relative_path = crate::bounded::bounded_echo(relative_path)
                     )));
                 }
                 let idx = *note_index
@@ -829,7 +854,10 @@ pub fn deserialize_store(text: &str) -> Result<Store> {
                 }
                 let mime = unescape(fields[4])?;
                 if !valid_mime(&mime) {
-                    return Err(at(format!("bad revision attachment mime {mime:?}")));
+                    return Err(at(format!(
+                        "bad revision attachment mime {mime:?}",
+                        mime = crate::bounded::bounded_echo(mime)
+                    )));
                 }
                 let sha = unescape(fields[5])?;
                 let sha256_hex = if sha == "-" {
@@ -842,13 +870,15 @@ pub fn deserialize_store(text: &str) -> Result<Store> {
                 let file_name = unescape(fields[6])?;
                 if !valid_file_name(&file_name) {
                     return Err(at(format!(
-                        "bad revision attachment file name {file_name:?}"
+                        "bad revision attachment file name {file_name:?}",
+                        file_name = crate::bounded::bounded_echo(file_name)
                     )));
                 }
                 let relative_path = unescape(fields[7])?;
                 if !valid_recorded_rel_path(&relative_path) {
                     return Err(at(format!(
-                        "unsafe revision attachment relative path {relative_path:?}"
+                        "unsafe revision attachment relative path {relative_path:?}",
+                        relative_path = crate::bounded::bounded_echo(relative_path)
                     )));
                 }
                 let idx = *revision_index.get(&revision_id).ok_or_else(|| {
@@ -893,7 +923,12 @@ pub fn deserialize_store(text: &str) -> Result<Store> {
                 revision.pinned = parse_flag(fields[2])?;
                 revision.label = (label != "-").then_some(label);
             }
-            other => return Err(at(format!("unknown or malformed record {other:?}"))),
+            other => {
+                return Err(at(format!(
+                    "unknown or malformed record {other:?}",
+                    other = crate::bounded::bounded_echo(other)
+                )))
+            }
         }
     }
 
@@ -2741,6 +2776,21 @@ pub fn import_markdown_dir_with_attachments(
 mod tests {
     use super::*;
     use crate::model::demo_store;
+
+    #[test]
+    fn hostile_record_echoes_are_bounded() {
+        let huge = "y".repeat(100_000);
+        let err = deserialize_store(&format!("{HEADER}\n{huge}\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.chars().count() < 220, "bounded: {}", err.len());
+        assert!(err.contains('…'));
+        // Short values stand verbatim inside the Debug quotes.
+        let err = deserialize_store(&format!("{HEADER}\nbogus\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("\"bogus\""), "{err}");
+    }
 
     #[test]
     fn store_roundtrip_preserves_everything() {

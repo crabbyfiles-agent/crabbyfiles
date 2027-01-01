@@ -202,6 +202,9 @@ fn credential_scan(text: &str) -> bool {
             return true;
         }
     }
+    if crate::credential_shaped(text) {
+        return true;
+    }
     // URL credentials in any authority, with or without a
     // scheme (protocol-relative and nested redirect targets
     // included): an authority carrying '@' before the path,

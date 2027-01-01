@@ -1826,6 +1826,224 @@ pub fn window_matches(rule: &WindowRule, window: &Window) -> bool {
     rule.matches(&window.app, &window.title)
 }
 
+// ---------- rule-set digest & conflict report ----------
+
+/// Most conflicting/redundant rule pairs listed by index in
+/// a [`RuleConflictReport`]. Totals are always counted; the
+/// listing is capped so a forged rule set cannot make the
+/// report itself unbounded.
+pub const MAX_RULE_CONFLICT_PAIRS_LISTED: usize = 32;
+
+/// Counts-only digest of a rule set plus same-matcher
+/// conflict/redundancy analysis, for a settings UI or
+/// diagnostics surface. Carries counts and rule *indices*
+/// only — never rule names, pattern text, or workspace
+/// names — so it is safe to log even for a forged rule set.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RuleConflictReport {
+    /// Rules the caller supplied.
+    pub total: usize,
+    /// Rules actually scanned (<= [`MAX_RULES_SCANNED`]).
+    pub scanned: usize,
+    /// True when the scan cap or the pairwise cap left some
+    /// rules unexamined; totals then describe the scanned
+    /// prefix only and say so.
+    pub truncated: bool,
+    pub enabled: usize,
+    pub disabled: usize,
+    /// Enabled rules that fire only once.
+    pub once: usize,
+    /// Enabled rules with no app/title pattern (match all).
+    pub match_all: usize,
+    pub app_patterns: usize,
+    pub title_patterns: usize,
+    /// Pattern count per kind, in [`MatchKind::ALL`] order,
+    /// across both app and title patterns.
+    pub per_kind: [usize; 5],
+    /// Patterns that can never match (empty, truncated,
+    /// over-cap, or hostile text).
+    pub invalid_patterns: usize,
+    /// Rules whose cleaned name duplicates an earlier rule.
+    pub duplicate_name_rules: usize,
+    /// Rules with an empty or over-cap name.
+    pub invalid_name_rules: usize,
+    /// Enabled rules setting no action field at all.
+    pub no_action_rules: usize,
+    /// Action-field usage counts across scanned rules.
+    pub workspace_actions: usize,
+    pub monitor_actions: usize,
+    pub floating_actions: usize,
+    pub sticky_actions: usize,
+    pub always_on_top_actions: usize,
+    pub snap_actions: usize,
+    pub initial_state_actions: usize,
+    pub min_size_actions: usize,
+    pub opacity_actions: usize,
+    pub layer_actions: usize,
+    pub focus_actions: usize,
+    pub follow_actions: usize,
+    pub rect_actions: usize,
+    /// (min, max) priority among enabled scanned rules.
+    pub enabled_priority_range: Option<(i32, i32)>,
+    /// Enabled rule pairs with identical matchers and equal
+    /// priority but different actions: list order alone
+    /// decides which wins per-field, which is exactly the
+    /// ambiguity a settings UI should flag.
+    pub conflicting_pairs: usize,
+    /// First [`MAX_RULE_CONFLICT_PAIRS_LISTED`] conflicting
+    /// pairs as rule indices.
+    pub conflicting_pair_indices: Vec<(usize, usize)>,
+    /// Enabled rule pairs with identical matchers, equal
+    /// priority, and identical actions (pure duplicates).
+    pub redundant_pairs: usize,
+    /// Enabled rules excluded from pairwise analysis because
+    /// a name/pattern/workspace string exceeds the length
+    /// caps (comparing forged megabyte strings pairwise
+    /// would be unbounded work).
+    pub skipped_for_conflicts: usize,
+}
+
+impl RuleConflictReport {
+    /// One-line counts-only summary for logs/diagnostics.
+    pub fn summary_line(&self) -> String {
+        format!(
+            "rules: {}/{} scanned{} enabled={} disabled={} match-all={} conflicts={} redundant={} duplicate-names={} invalid-patterns={}",
+            self.scanned,
+            self.total,
+            if self.truncated { " (truncated)" } else { "" },
+            self.enabled,
+            self.disabled,
+            self.match_all,
+            self.conflicting_pairs,
+            self.redundant_pairs,
+            self.duplicate_name_rules,
+            self.invalid_patterns,
+        )
+    }
+}
+
+fn pattern_never_matches(p: &Pattern) -> bool {
+    p.text.is_empty()
+        || p.truncated
+        || over_char_cap(&p.text, MAX_PATTERN_CHARS)
+        || has_hostile_text(&p.text)
+}
+
+fn actions_empty(a: &RuleActions) -> bool {
+    a.workspace.is_none()
+        && a.monitor.is_none()
+        && a.floating.is_none()
+        && a.sticky.is_none()
+        && a.always_on_top.is_none()
+        && a.snap.is_none()
+        && a.initial_state.is_none()
+        && a.min_w.is_none()
+        && a.min_h.is_none()
+        && a.opacity_milli.is_none()
+        && a.layer.is_none()
+        && a.focus_on_open.is_none()
+        && a.follow_on_open.is_none()
+        && a.rect.is_none()
+}
+
+/// Digest a rule set and report same-matcher conflicts.
+/// Pairwise analysis covers at most [`MAX_RULES`] enabled,
+/// length-capped rules (the most one resolution pass will
+/// consider anyway); anything past the caps sets
+/// `truncated` rather than being silently ignored. Two
+/// rules at *different* priorities with the same matcher
+/// are not a conflict — priority decides, by design.
+pub fn rule_conflict_report(rules: &[WindowRule]) -> RuleConflictReport {
+    let mut report = RuleConflictReport {
+        total: rules.len(),
+        ..RuleConflictReport::default()
+    };
+    let scanned = &rules[..rules.len().min(MAX_RULES_SCANNED)];
+    report.scanned = scanned.len();
+    report.truncated = report.scanned < report.total;
+    let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Indices eligible for pairwise comparison.
+    let mut pairable: Vec<usize> = Vec::new();
+    for (index, rule) in scanned.iter().enumerate() {
+        let cleaned = clean_rule_name(&rule.name);
+        if cleaned.is_empty() || over_char_cap(&rule.name, MAX_RULE_NAME_CHARS) {
+            report.invalid_name_rules += 1;
+        } else if !seen_names.insert(cleaned) {
+            report.duplicate_name_rules += 1;
+        }
+        for pat in [&rule.app, &rule.title].into_iter().flatten() {
+            if let Some(slot) = MatchKind::ALL.iter().position(|k| *k == pat.kind) {
+                report.per_kind[slot] += 1;
+            }
+            if pattern_never_matches(pat) {
+                report.invalid_patterns += 1;
+            }
+        }
+        if rule.app.is_some() {
+            report.app_patterns += 1;
+        }
+        if rule.title.is_some() {
+            report.title_patterns += 1;
+        }
+        let a = &rule.actions;
+        report.workspace_actions += usize::from(a.workspace.is_some());
+        report.monitor_actions += usize::from(a.monitor.is_some());
+        report.floating_actions += usize::from(a.floating.is_some());
+        report.sticky_actions += usize::from(a.sticky.is_some());
+        report.always_on_top_actions += usize::from(a.always_on_top.is_some());
+        report.snap_actions += usize::from(a.snap.is_some());
+        report.initial_state_actions += usize::from(a.initial_state.is_some());
+        report.min_size_actions += usize::from(a.min_w.is_some() || a.min_h.is_some());
+        report.opacity_actions += usize::from(a.opacity_milli.is_some());
+        report.layer_actions += usize::from(a.layer.is_some());
+        report.focus_actions += usize::from(a.focus_on_open.is_some());
+        report.follow_actions += usize::from(a.follow_on_open.is_some());
+        report.rect_actions += usize::from(a.rect.is_some());
+        if !rule.enabled {
+            report.disabled += 1;
+            continue;
+        }
+        report.enabled += 1;
+        report.once += usize::from(rule.once);
+        if rule.app.is_none() && rule.title.is_none() {
+            report.match_all += 1;
+        }
+        if actions_empty(a) {
+            report.no_action_rules += 1;
+        }
+        report.enabled_priority_range = Some(match report.enabled_priority_range {
+            None => (rule.priority, rule.priority),
+            Some((lo, hi)) => (lo.min(rule.priority), hi.max(rule.priority)),
+        });
+        if rule_within_length_caps(rule) {
+            if pairable.len() < MAX_RULES {
+                pairable.push(index);
+            } else {
+                report.truncated = true;
+            }
+        } else {
+            report.skipped_for_conflicts += 1;
+        }
+    }
+    for (pos, &i) in pairable.iter().enumerate() {
+        for &j in &pairable[pos + 1..] {
+            let (a, b) = (&scanned[i], &scanned[j]);
+            if a.priority != b.priority || a.app != b.app || a.title != b.title {
+                continue;
+            }
+            if a.actions == b.actions {
+                report.redundant_pairs += 1;
+            } else {
+                report.conflicting_pairs += 1;
+                if report.conflicting_pair_indices.len() < MAX_RULE_CONFLICT_PAIRS_LISTED {
+                    report.conflicting_pair_indices.push((i, j));
+                }
+            }
+        }
+    }
+    report
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -3122,5 +3340,96 @@ mod wm_depth_tests {
         // mutated before the snap discovered the ambiguity.
         assert!(report.refused, "{report:?}");
         assert_eq!(wm.window(id).unwrap().sticky, before_sticky);
+    }
+}
+
+#[cfg(test)]
+mod wm_scope_conflict_tests {
+    use super::*;
+
+    fn rule(name: &str, priority: i32, floating: bool) -> WindowRule {
+        WindowRule::new(name)
+            .app(Pattern::exact("chat"))
+            .priority(priority)
+            .actions(RuleActions {
+                floating: Some(floating),
+                ..Default::default()
+            })
+    }
+
+    #[test]
+    fn conflict_report_counts_and_pairs() {
+        let mut disabled = rule("off", 0, true);
+        disabled.enabled = false;
+        let rules = vec![
+            rule("chat float", 0, true),
+            rule("chat tile", 0, false),   // conflicts with 0
+            rule("chat float", 0, true),   // redundant with 0, dup name
+            rule("chat later", 5, false),  // priority decides: no conflict
+            WindowRule::new("everything"), // match-all, no actions
+            disabled,
+        ];
+        let report = rule_conflict_report(&rules);
+        assert_eq!(report.total, 6);
+        assert_eq!(report.scanned, 6);
+        assert!(!report.truncated);
+        assert_eq!(report.enabled, 5);
+        assert_eq!(report.disabled, 1);
+        assert_eq!(report.match_all, 1);
+        assert_eq!(report.no_action_rules, 1);
+        assert_eq!(report.duplicate_name_rules, 1);
+        assert_eq!(report.app_patterns, 5);
+        assert_eq!(report.per_kind[0], 5); // Exact
+        assert_eq!(report.floating_actions, 5);
+        assert_eq!(report.enabled_priority_range, Some((0, 5)));
+        // Pairs at equal priority, same matcher: (0,1) conflict,
+        // (1,2) conflict, (0,2) redundant.
+        assert_eq!(report.conflicting_pairs, 2);
+        assert_eq!(report.redundant_pairs, 1);
+        assert!(report.conflicting_pair_indices.contains(&(0, 1)));
+        assert!(report.summary_line().contains("conflicts=2"));
+        // Counts/indices only: no rule name or pattern text.
+        assert!(!report.summary_line().contains("chat"));
+    }
+
+    #[test]
+    fn conflict_report_empty_and_invalid() {
+        let report = rule_conflict_report(&[]);
+        assert_eq!(report.scanned, 0);
+        assert_eq!(report.enabled_priority_range, None);
+        let bad = WindowRule::new("").app(Pattern::exact(""));
+        let report = rule_conflict_report(&[bad]);
+        assert_eq!(report.invalid_name_rules, 1);
+        assert_eq!(report.invalid_patterns, 1);
+    }
+
+    #[test]
+    fn conflict_report_flood_truncates_and_caps_pairs() {
+        // Forged flood past the scan cap.
+        let rules: Vec<_> = (0..MAX_RULES_SCANNED + 100)
+            .map(|i| rule(&format!("r{i}"), 0, i % 2 == 0))
+            .collect();
+        let report = rule_conflict_report(&rules);
+        assert_eq!(report.scanned, MAX_RULES_SCANNED);
+        assert!(report.truncated);
+        assert!(report.conflicting_pairs > MAX_RULE_CONFLICT_PAIRS_LISTED);
+        assert_eq!(
+            report.conflicting_pair_indices.len(),
+            MAX_RULE_CONFLICT_PAIRS_LISTED
+        );
+        // Over-cap forged pattern: skipped pairwise, counted,
+        // and its text never appears in the summary.
+        let mut forged = rule("forged", 0, true);
+        forged.app = Some(Pattern {
+            kind: MatchKind::Exact,
+            text: "x".repeat(MAX_PATTERN_CHARS + 5000),
+            case_sensitive: false,
+            truncated: false,
+        });
+        let report = rule_conflict_report(&[forged, rule("plain", 0, false)]);
+        assert_eq!(report.skipped_for_conflicts, 1);
+        assert_eq!(report.invalid_patterns, 1);
+        assert_eq!(report.conflicting_pairs, 0);
+        assert!(report.summary_line().len() < 200);
     }
 }

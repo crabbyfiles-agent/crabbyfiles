@@ -527,7 +527,10 @@ pub fn validate_key(key: &str) -> Result<(), String> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
     {
-        return Err(format!("invalid settings key {key:?}"));
+        return Err(format!(
+            "invalid settings key {key:?}",
+            key = crate::core::bounded_echo(key)
+        ));
     }
     Ok(())
 }
@@ -536,23 +539,38 @@ fn validate_value_shape(key: &str, value: &ConfigValue, depth: usize) -> Result<
     match value {
         ConfigValue::String(s) => {
             if s.chars().count() > settings_bundle::MAX_VALUE_CHARS {
-                return Err(format!("value for {key} is too long"));
+                return Err(format!(
+                    "value for {key:?} is too long",
+                    key = crate::core::bounded_echo(&key)
+                ));
             }
             if s.chars().any(|c| c.is_control() && c != '\t') {
-                return Err(format!("value for {key} contains control characters"));
+                return Err(format!(
+                    "value for {key:?} contains control characters",
+                    key = crate::core::bounded_echo(&key)
+                ));
             }
             Ok(())
         }
-        ConfigValue::Float(f) if !f.is_finite() => Err(format!("value for {key} is not finite")),
+        ConfigValue::Float(f) if !f.is_finite() => Err(format!(
+            "value for {key:?} is not finite",
+            key = crate::core::bounded_echo(&key)
+        )),
         ConfigValue::Array(items) => {
             if depth > 4 || items.len() > 1024 {
-                return Err(format!("value for {key} is nested or long beyond limits"));
+                return Err(format!(
+                    "value for {key:?} is nested or long beyond limits",
+                    key = crate::core::bounded_echo(&key)
+                ));
             }
             items
                 .iter()
                 .try_for_each(|v| validate_value_shape(key, v, depth + 1))
         }
-        ConfigValue::Table(_) => Err(format!("value for {key} is a table, not a setting")),
+        ConfigValue::Table(_) => Err(format!(
+            "value for {key:?} is a table, not a setting",
+            key = crate::core::bounded_echo(&key)
+        )),
         _ => Ok(()),
     }
 }
@@ -566,13 +584,14 @@ fn validate_entry_semantics(key: &str, value: &ConfigValue) -> Result<(), String
     let mut probe = Config::new();
     probe.set(key, value.clone());
     let preview = settings_bundle::import_preview(&Config::new(), &probe.serialize())
-        .map_err(|e| format!("{key}: {e}"))?;
+        .map_err(|e| format!("{key:?}: {e}", key = crate::core::bounded_echo(&key)))?;
     // import_preview reports sensitive / credentialed-URL
     // entries as refused, not as an error; treating Ok as
     // valid let a proxy URL with credentials migrate.
     if preview.refused.iter().any(|k| k == key) {
         return Err(format!(
-            "{key}: sensitive or credential-bearing values never migrate"
+            "{key:?}: sensitive or credential-bearing values never migrate",
+            key = crate::core::bounded_echo(&key)
         ));
     }
     Ok(())
@@ -607,7 +626,10 @@ pub fn validate_profile_name(name: &str) -> Result<String, String> {
         || trimmed.starts_with(['.', '-'])
         || trimmed.ends_with(['.', ' '])
     {
-        return Err(format!("profile name {name:?} is path-shaped or unsafe"));
+        return Err(format!(
+            "profile name {name:?} is path-shaped or unsafe",
+            name = crate::core::bounded_echo(&name)
+        ));
     }
     let stem = trimmed.split('.').next().unwrap_or("").to_ascii_uppercase();
     if matches!(
@@ -635,7 +657,10 @@ pub fn validate_profile_name(name: &str) -> Result<String, String> {
             | "LPT8"
             | "LPT9"
     ) {
-        return Err(format!("profile name {name:?} is a reserved device name"));
+        return Err(format!(
+            "profile name {name:?} is a reserved device name",
+            name = crate::core::bounded_echo(&name)
+        ));
     }
     if !trimmed.chars().any(|c| c.is_alphanumeric()) {
         return Err("profile name needs at least one letter or digit".into());
@@ -821,11 +846,15 @@ pub fn export_bundle(
         validate_key(key)?;
         if is_sensitive_key(key) {
             return Err(format!(
-                "{key} is sensitive and cannot be a deletion tombstone"
+                "{key:?} is sensitive and cannot be a deletion tombstone",
+                key = crate::core::bounded_echo(&key)
             ));
         }
         if entry_keys.contains(key.as_str()) {
-            return Err(format!("{key} is both exported and tombstoned"));
+            return Err(format!(
+                "{key:?} is both exported and tombstoned",
+                key = crate::core::bounded_echo(&key)
+            ));
         }
         if tombstone_keys.insert(key.as_str()) {
             declared.insert(SettingsPage::for_key(key));
@@ -844,7 +873,10 @@ pub fn export_bundle(
         if let Some(names) = &options.profile_names {
             for name in names {
                 if store.get(name).is_none() {
-                    return Err(format!("no profile named {name:?}"));
+                    return Err(format!(
+                        "no profile named {name:?}",
+                        name = crate::core::bounded_echo(&name)
+                    ));
                 }
             }
         }
@@ -885,8 +917,12 @@ pub fn export_bundle(
     }
     entries.sort_by(|a, b| a.key.cmp(&b.key));
     for entry in &entries {
-        let encoded = encode_value(&entry.value)
-            .ok_or_else(|| format!("cannot encode value for {}", entry.key))?;
+        let encoded = encode_value(&entry.value).ok_or_else(|| {
+            format!(
+                "cannot encode value for {:?}",
+                crate::core::bounded_echo(&entry.key)
+            )
+        })?;
         body.push_str(&format!(
             "entry\t{}\t{}\t{}\n",
             entry.page.id(),
@@ -1023,7 +1059,8 @@ pub fn parse_bundle(text: &str) -> Result<ParsedBundle, String> {
                 meta_version = v.parse::<u32>().ok();
                 if meta_version != Some(BUNDLE_VERSION) {
                     return Err(format!(
-                        "bundle meta version {v:?} does not match header v{BUNDLE_VERSION}"
+                        "bundle meta version {v:?} does not match header v{BUNDLE_VERSION}",
+                        v = crate::core::bounded_echo(&v)
                     ));
                 }
             }
@@ -1053,13 +1090,19 @@ pub fn parse_bundle(text: &str) -> Result<ParsedBundle, String> {
                 }
             }
             ["meta", other, ..] => {
-                warnings.push(format!("unknown bundle meta field {other:?} ignored"));
+                warnings.push(format!(
+                    "unknown bundle meta field {other:?} ignored",
+                    other = crate::core::bounded_echo(other)
+                ));
             }
             ["page", id] => match SettingsPage::from_id(id) {
                 Some(page) => {
                     pages.insert(page);
                 }
-                None => warnings.push(format!("unknown page {id:?} ignored")),
+                None => warnings.push(format!(
+                    "unknown page {id:?} ignored",
+                    id = crate::core::bounded_echo(id)
+                )),
             },
             ["entry", page_id, raw_key, raw_value] => {
                 let Some(key) = unesc(raw_key) else {
@@ -1067,7 +1110,14 @@ pub fn parse_bundle(text: &str) -> Result<ParsedBundle, String> {
                     continue;
                 };
                 let Some(page) = SettingsPage::from_id(page_id) else {
-                    refuse(&mut refused, &key, format!("unknown page {page_id:?}"));
+                    refuse(
+                        &mut refused,
+                        &key,
+                        format!(
+                            "unknown page {page_id:?}",
+                            page_id = crate::core::bounded_echo(&page_id)
+                        ),
+                    );
                     continue;
                 };
                 if !pages.contains(&page) {
@@ -1104,7 +1154,10 @@ pub fn parse_bundle(text: &str) -> Result<ParsedBundle, String> {
                 }
                 match entry_keys.get(&key) {
                     Some(existing) if *existing == value => {
-                        warnings.push(format!("duplicate entry for {key} ignored"));
+                        warnings.push(format!(
+                            "duplicate entry for {key:?} ignored",
+                            key = crate::core::bounded_echo(&key)
+                        ));
                         continue;
                     }
                     Some(_) => {
@@ -1131,7 +1184,14 @@ pub fn parse_bundle(text: &str) -> Result<ParsedBundle, String> {
                     continue;
                 };
                 let Some(page) = SettingsPage::from_id(page_id) else {
-                    refuse(&mut refused, &key, format!("unknown page {page_id:?}"));
+                    refuse(
+                        &mut refused,
+                        &key,
+                        format!(
+                            "unknown page {page_id:?}",
+                            page_id = crate::core::bounded_echo(&page_id)
+                        ),
+                    );
                     continue;
                 };
                 if !pages.contains(&page) || SettingsPage::for_key(&key) != page {
@@ -1219,7 +1279,10 @@ pub fn parse_bundle(text: &str) -> Result<ParsedBundle, String> {
                     refuse(
                         &mut refused,
                         &key,
-                        format!("profile value for undeclared profile {name:?}"),
+                        format!(
+                            "profile value for undeclared profile {name:?}",
+                            name = crate::core::bounded_echo(&name)
+                        ),
                     );
                     continue;
                 };
@@ -1251,7 +1314,10 @@ pub fn parse_bundle(text: &str) -> Result<ParsedBundle, String> {
                 }
             }
             [kind, ..] => {
-                warnings.push(format!("unknown bundle line kind {kind:?} ignored"));
+                warnings.push(format!(
+                    "unknown bundle line kind {kind:?} ignored",
+                    kind = crate::core::bounded_echo(kind)
+                ));
             }
             [] => {}
         }
@@ -1460,7 +1526,11 @@ impl MigrationPlan {
             lines.push(line);
         }
         for refusal in &self.refused {
-            lines.push(format!("refused {}: {}", refusal.subject, refusal.reason));
+            lines.push(format!(
+                "refused {:?}: {}",
+                crate::core::bounded_echo(&refusal.subject),
+                refusal.reason
+            ));
         }
         for warning in &self.warnings {
             lines.push(format!("warning: {warning}"));
@@ -1510,8 +1580,8 @@ pub fn plan_import(
         }
         if !SettingsPage::is_known_key(&entry.key) {
             plan.warnings.push(format!(
-                "{} is not owned by a known Settings page; kept as-is",
-                entry.key
+                "{:?} is not owned by a known Settings page; kept as-is",
+                crate::core::bounded_echo(&entry.key)
             ));
         }
         let existing = current.get(&entry.key).cloned();
@@ -1643,7 +1713,8 @@ pub fn plan_import(
             }
             if is_sensitive_key(&key) {
                 plan.warnings.push(format!(
-                    "{key} is sensitive and survives replace-page import"
+                    "{key:?} is sensitive and survives replace-page import",
+                    key = crate::core::bounded_echo(&key)
                 ));
                 continue;
             }
@@ -1789,17 +1860,23 @@ impl RollbackSnapshot {
                 ["withheld", raw_key] => {
                     let key = unesc(raw_key).unwrap_or_else(|| raw_key.to_string());
                     return Err(format!(
-                        "rollback snapshot withholds {key} (sensitive or unencodable);                          refusing a partial undo token"
-                    ));
+                        "rollback snapshot withholds {key:?} (sensitive or unencodable);                          refusing a partial undo token", key = crate::core::bounded_echo(&key)));
                 }
                 ["prior", raw_key, raw_value] => {
                     let key = unesc(raw_key).ok_or("snapshot key has invalid escaping")?;
                     validate_key(&key)?;
                     if is_sensitive_key(&key) {
-                        return Err(format!("snapshot contains sensitive key {key}"));
+                        return Err(format!(
+                            "snapshot contains sensitive key {key:?}",
+                            key = crate::core::bounded_echo(&key)
+                        ));
                     }
-                    let value = decode_value(raw_value)
-                        .ok_or_else(|| format!("snapshot value for {key} is invalid"))?;
+                    let value = decode_value(raw_value).ok_or_else(|| {
+                        format!(
+                            "snapshot value for {key:?} is invalid",
+                            key = crate::core::bounded_echo(&key)
+                        )
+                    })?;
                     validate_value_shape(&key, &value, 0)?;
                     // Semantic gate too: a snapshot must not
                     // restore a value import would refuse
@@ -1807,7 +1884,10 @@ impl RollbackSnapshot {
                     // URL) just because it parses.
                     validate_entry_semantics(&key, &value)?;
                     if !seen.insert(key.clone()) {
-                        return Err(format!("snapshot repeats key {key}"));
+                        return Err(format!(
+                            "snapshot repeats key {key:?}",
+                            key = crate::core::bounded_echo(&key)
+                        ));
                     }
                     if snapshot.prior.len() >= MAX_BUNDLE_ENTRIES {
                         return Err("rollback snapshot has too many keys".into());
@@ -1818,10 +1898,16 @@ impl RollbackSnapshot {
                     let key = unesc(raw_key).ok_or("snapshot key has invalid escaping")?;
                     validate_key(&key)?;
                     if is_sensitive_key(&key) {
-                        return Err(format!("snapshot contains sensitive key {key}"));
+                        return Err(format!(
+                            "snapshot contains sensitive key {key:?}",
+                            key = crate::core::bounded_echo(&key)
+                        ));
                     }
                     if !seen.insert(key.clone()) {
-                        return Err(format!("snapshot repeats key {key}"));
+                        return Err(format!(
+                            "snapshot repeats key {key:?}",
+                            key = crate::core::bounded_echo(&key)
+                        ));
                     }
                     if snapshot.prior.len() >= MAX_BUNDLE_ENTRIES {
                         return Err("rollback snapshot has too many keys".into());
@@ -1863,24 +1949,36 @@ pub fn apply_plan(
         }
         validate_key(&action.key)?;
         if is_sensitive_key(&action.key) {
-            return Err(format!("plan touches sensitive key {}", action.key));
+            return Err(format!(
+                "plan touches sensitive key {:?}",
+                crate::core::bounded_echo(&action.key)
+            ));
         }
         // Contradictory duplicate actions must not resolve
         // last-wins, and a Set with no value (or a Delete
         // carrying one) is not an honest action to count,
         // snapshot, or report as applied.
         if !planned.insert(action.key.as_str()) {
-            return Err(format!("plan repeats key {}", action.key));
+            return Err(format!(
+                "plan repeats key {:?}",
+                crate::core::bounded_echo(&action.key)
+            ));
         }
         match (action.kind, &action.new) {
             (ActionKind::Set, Some(value)) => {
                 validate_entry_semantics(&action.key, value)?;
             }
             (ActionKind::Set, None) => {
-                return Err(format!("plan sets {} with no value", action.key));
+                return Err(format!(
+                    "plan sets {:?} with no value",
+                    crate::core::bounded_echo(&action.key)
+                ));
             }
             (ActionKind::Delete, Some(_)) => {
-                return Err(format!("plan deletes {} but carries a value", action.key));
+                return Err(format!(
+                    "plan deletes {:?} but carries a value",
+                    crate::core::bounded_echo(&action.key)
+                ));
             }
             _ => {}
         }
@@ -1926,10 +2024,16 @@ pub fn rollback(current: &Config, snapshot: &RollbackSnapshot) -> Result<Config,
     for (key, prior) in &snapshot.prior {
         validate_key(key)?;
         if is_sensitive_key(key) {
-            return Err(format!("snapshot touches sensitive key {key}"));
+            return Err(format!(
+                "snapshot touches sensitive key {key:?}",
+                key = crate::core::bounded_echo(&key)
+            ));
         }
         if !seen.insert(key.as_str()) {
-            return Err(format!("snapshot repeats key {key}"));
+            return Err(format!(
+                "snapshot repeats key {key:?}",
+                key = crate::core::bounded_echo(&key)
+            ));
         }
         if let Some(value) = prior {
             validate_entry_semantics(key, value)?;
@@ -2147,7 +2251,7 @@ pub fn apply_profile_migration(
         else {
             return Err(format!(
                 "plan refers to profile {:?} which is not in the bundle",
-                action.incoming_name
+                crate::core::bounded_echo(&action.incoming_name)
             ));
         };
         match action.kind {

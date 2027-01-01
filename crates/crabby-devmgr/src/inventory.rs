@@ -377,14 +377,28 @@ pub fn find_duplicates(devices: &[Device]) -> Vec<DuplicateGroup> {
     // Exact ids only: case/control/truncation variants are
     // different identities to every action path, so grouping them
     // here would flag distinct devices (and hide which records).
-    let mut by_id: BTreeMap<&str, usize> = BTreeMap::new();
-    for d in devices {
+    // Group by length+128-bit hash, never by the raw id: a
+    // BTreeMap keyed on mega-ids with a long common prefix made
+    // every comparison scan the prefix (quadratic), and retained
+    // the raw serial as a map key.
+    fn id_key(id: &str) -> String {
+        let (mut h1, mut h2) = (0xcbf2_9ce4_8422_2325u64, 0x8422_2325_cbf2_9ce4u64);
+        for b in id.bytes() {
+            h1 = (h1 ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+            h2 = (h2 ^ u64::from(b).rotate_left(23)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        format!("\u{0}id-{}-{h1:016x}{h2:016x}", id.len())
+    }
+    let mut by_id: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    for (i, d) in devices.iter().enumerate() {
         if !d.id.is_empty() {
-            *by_id.entry(d.id.as_str()).or_default() += 1;
+            let e = by_id.entry(id_key(&d.id)).or_insert((i, 0));
+            e.1 += 1;
         }
     }
-    for (id, n) in by_id {
+    for (_key, (first, n)) in by_id {
         if n > 1 {
+            let id = &devices[first].id;
             out.push(DuplicateGroup {
                 reason: format!(
                     "device id {} enumerated {n} times",
@@ -407,15 +421,17 @@ pub fn find_duplicates(devices: &[Device]) -> Vec<DuplicateGroup> {
         }
     }
     for (path, claimants) in by_path {
-        let mut raw: Vec<&str> = claimants.iter().map(|d| d.id.as_str()).collect();
-        raw.sort();
-        raw.dedup();
-        if raw.len() > 1 {
+        let raw_len = claimants
+            .iter()
+            .map(|d| id_key(&d.id))
+            .collect::<std::collections::HashSet<_>>()
+            .len();
+        if raw_len > 1 {
             out.push(DuplicateGroup {
                 reason: format!(
                     "same sysfs path {} claimed by {} devices",
                     clean(&batch.redact(&path)),
-                    raw.len()
+                    raw_len
                 ),
                 device_ids: claimants
                     .iter()
@@ -446,26 +462,37 @@ pub fn find_duplicates(devices: &[Device]) -> Vec<DuplicateGroup> {
             .or_default()
             .push(d);
     }
-    for ((name, category, bus, location, _path), claimants) in by_name {
-        let mut raw: Vec<&str> = claimants.iter().map(|d| d.id.as_str()).collect();
-        raw.sort();
-        raw.dedup();
+    for ((_name, category, _bus, location, _path), claimants) in by_name {
+        // Unique-claimant count by hashed id, not a sort of raw
+        // mega-ids with a common prefix.
+        let raw_len = claimants
+            .iter()
+            .map(|d| id_key(&d.id))
+            .collect::<std::collections::HashSet<_>>()
+            .len();
         let unique: Vec<String> = claimants
             .iter()
             .map(|d| clean(&batch.redact_id(&d.id)))
             .collect();
-        if raw.len() > 1 {
+        if raw_len > 1 {
+            // Display from a claimant's original fields through a
+            // 2048-char scan window: the normalized grouping keys
+            // are truncated at 512 before redaction, so a serial
+            // straddling that cap leaked its prefix into the
+            // reason (redact-before-cap).
+            let first = claimants[0];
+            let shown = |v: &str| clean(&batch.redact(&crate::sanitize_untrusted(v, 2048)));
             out.push(DuplicateGroup {
                 reason: format!(
                     "{} devices named {:?} in {} on bus {}{}",
-                    raw.len(),
-                    clean(&batch.redact(&name)),
+                    raw_len,
+                    shown(&first.name),
                     category.label(),
-                    clean(&batch.redact(&bus)),
+                    shown(&first.bus),
                     if location.is_empty() {
                         String::new()
                     } else {
-                        format!(" at {}", clean(&batch.redact(&location)))
+                        format!(" at {}", shown(&first.location))
                     }
                 ),
                 device_ids: unique,
@@ -566,6 +593,12 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 
 /// Parse a driver date (`YYYY-MM-DD` or `MM/DD/YYYY`) to epoch days.
 pub fn parse_driver_date(text: &str) -> Option<i64> {
+    // Canonical forms are exactly 10 bytes; refuse before the
+    // split-collect below can materialize a vec per separator in
+    // a hostile mega-value.
+    if text.len() != 10 {
+        return None;
+    }
     let t = text;
     // Canonical fields only: YYYY-MM-DD or MM/DD/YYYY, zero-padded,
     // no signs, and a real calendar day (Feb 31 is not a date).
@@ -1118,13 +1151,93 @@ fn secret_assignment_ranges(field: &str) -> Vec<(usize, usize)> {
     ];
     let bytes = field.as_bytes();
     let mut ranges = Vec::new();
+    // Lazily built run-end table (alphanumeric/`_`/`-` runs): a
+    // key-suffix scan per key start was quadratic on
+    // `token_token_token_...` (each start rescanned the run to
+    // EOF). One reverse pass makes every suffix/scheme scan O(1).
+    let mut run_end: Option<Vec<usize>> = None;
+    let run_end_of = |run_end: &mut Option<Vec<usize>>, from: usize| -> usize {
+        let table = run_end.get_or_insert_with(|| {
+            let mut t = vec![0usize; bytes.len() + 1];
+            for k in (0..bytes.len()).rev() {
+                t[k] = if bytes[k].is_ascii_alphanumeric() || matches!(bytes[k], b'_' | b'-') {
+                    t[k + 1].max(k + 1)
+                } else {
+                    k
+                };
+            }
+            t[bytes.len()] = bytes.len();
+            t
+        });
+        table[from.min(bytes.len())]
+    };
+    // Any non-alphanumeric joiner joins a qualifier run
+    // (`;value`, `,value`, `[value]`, `(value)`,
+    // `<value>`, unicode `；value` / `｜value` /
+    // `／value` / `．value`, quoted `"value"`): the
+    // services judgement splits on any separator, so a
+    // finite separator class here expires on the next
+    // punctuation, bracket, or unicode form. Only the
+    // assignment itself (`=`/`:`) is structural. A
+    // separator may also be followed by space before
+    // the assignment (`password; =<v>`), and a closing
+    // bracket/angle may trail the qualifier segment
+    // (`password[value]=<v>`).
+    let is_separator_char =
+        |c: char| !c.is_ascii_alphanumeric() && !matches!(c, '=' | ':' | '\n' | '\r');
+    // Separator qualifier run: one or more separators
+    // -- any of them, empty segments and spaces
+    // included -- then an alphanumeric segment,
+    // repeated, with an optional trailing separator
+    // run (closing bracket) when an assignment
+    // follows. Also the bare separator-then-assignment
+    // form (`password; =<v>`). Returns the end of the
+    // run (before any space preceding `=`/`:`).
+    // Segment ends come from the run-end table, so the
+    // scan stays linear.
+    let scan_separator_run = |run_end: &mut Option<Vec<usize>>,
+                              run_end_of: &dyn Fn(&mut Option<Vec<usize>>, usize) -> usize,
+                              from: usize|
+     -> Option<usize> {
+        let mut m = from;
+        let mut segments = 0usize;
+        loop {
+            let sep_start = m;
+            while let Some(c) = field[m..].chars().next() {
+                if is_separator_char(c) {
+                    m += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if m == sep_start {
+                break;
+            }
+            // Separator run (spaces included) straight
+            // into the assignment: `password; =<v>`,
+            // `password[value]=<v>` trailing bracket.
+            let mut n = m;
+            while matches!(bytes.get(n), Some(b' ' | b'\t')) {
+                n += 1;
+            }
+            if matches!(bytes.get(n), Some(b'=' | b':')) {
+                return Some(m);
+            }
+            if !bytes.get(m).is_some_and(|c| c.is_ascii_alphanumeric()) {
+                break;
+            }
+            m = run_end_of(run_end, m);
+            segments += 1;
+        }
+        (segments > 0).then_some(m)
+    };
     let mut i = 0usize;
     while i < bytes.len() {
         if !field.is_char_boundary(i) || (i > 0 && bytes[i - 1].is_ascii_alphanumeric()) {
             i += 1;
             continue;
         }
-        let mut matched = false;
+        let mut matched: Option<usize> = None;
         for key in KEYS {
             let Some(head) = field[i..].get(..key.len()) else {
                 continue;
@@ -1133,15 +1246,477 @@ fn secret_assignment_ranges(field: &str) -> Vec<(usize, usize)> {
                 continue;
             }
             let mut j = i + key.len();
+            // `password2fa/<value>`, `password2fa.<value>`:
+            // slash/dot itself assigns when no `=`/`:`
+            // follows the qualifier run.
+            let mut slash_value = false;
             // Key suffixes: `token_value`, `secret-key`,
-            // `passwordHash`. A lowercase/digit continuation is a
-            // different word (`tokens`, `secretary`), not a key.
+            // `passwordHash`. Numbered/plural forms judge as
+            // their base key (`password2`, `tokens`,
+            // `tokens2`), matching the services judgement.
+            // A lowercase continuation is a different word
+            // (`secretary`, `tokenize`), not a key.
             match bytes.get(j) {
                 Some(b'_' | b'-') | Some(b'A'..=b'Z') => {
-                    while j < bytes.len()
-                        && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'_' | b'-'))
+                    j = run_end_of(&mut run_end, j);
+                }
+                Some(b) if b.is_ascii_digit() || *b == b's' => {
+                    // Consume the numbered/plural suffix
+                    // (`2`, `s`, `s2`, `2s`); what follows
+                    // must still end the key -- a separator,
+                    // quote, space, `_`/`-` qualifier run, or
+                    // camelCase qualifier -- or it is a
+                    // different word. A digit+qualifier tail
+                    // (`password2fa`, `token2factor`) is the
+                    // exception: a 2fa-suffixed credential
+                    // key is a credential key.
+                    let mut k = j;
+                    let mut saw_digit = false;
+                    let mut saw_plural = false;
+                    while let Some(&c) = bytes.get(k) {
+                        if c.is_ascii_digit() {
+                            saw_digit = true;
+                            k += 1;
+                        } else if c == b's'
+                            && !saw_plural
+                            && !bytes.get(k + 1).is_some_and(|n| n.is_ascii_lowercase())
+                        {
+                            // Plural `s` only when it ends
+                            // the suffix (`passwords=`,
+                            // `tokens2`); an `s` starting a
+                            // lowercase tail is the
+                            // qualifier's first letter
+                            // (`password2secret`).
+                            saw_plural = true;
+                            k += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if !saw_digit && !saw_plural {
+                        continue;
+                    }
+                    match bytes.get(k) {
+                        Some(b'_' | b'-') | Some(b'A'..=b'Z') => {
+                            j = run_end_of(&mut run_end, k);
+                        }
+                        Some(b) if b.is_ascii_alphanumeric() => {
+                            // Digit+qualifier tail judges as
+                            // the base, generatively: the
+                            // tail is a qualifier/credential
+                            // word (`2fa`, `2factor`, kin
+                            // `2mfa`/`2otp`/`2totp`/
+                            // `2passkey`/`2securitykey`/
+                            // `2code`/`2secret`/`2key`/
+                            // `2auth`/`2credential`/
+                            // `2webauthn`/`2fido`/
+                            // `2authenticator`), a compound
+                            // of two such words, or a word
+                            // ending in a credential suffix
+                            // -- matching the services
+                            // judgement, which reaches the
+                            // same base by segment split.
+                            // The qualifier may end the key
+                            // or a qualifier run may follow
+                            // it on any separator
+                            // (`password2fa_value`,
+                            // `password2fa.value`,
+                            // `password2fa\value`,
+                            // `password2fa..value`). A
+                            // longer lowercase word
+                            // (`token2fast`, `token2monkey`)
+                            // is a different word and
+                            // stands.
+                            let tail_end = run_end_of(&mut run_end, k);
+                            let tail = field[k..tail_end].to_ascii_lowercase();
+                            // Credential/qualifier vocabulary
+                            // matching the services segment
+                            // judgement, so a tail kin
+                            // (`2cookie`, `2session`, `2cert`,
+                            // `2signature`, `2nonce`, `2csrf`,
+                            // `2jwt`, `2sid`, `2passphrase`,
+                            // `2opaque`) cannot expire here
+                            // while judging there. A longer
+                            // different word (`token2fast`)
+                            // stands by the boundary rule.
+                            const QUALIFIER_WORDS: &[&str] = &[
+                                "authorization",
+                                "authenticate",
+                                "authentication",
+                                "wwwauthenticate",
+                                "proxyauthenticate",
+                                "ntlm",
+                                "negotiate",
+                                "sshrsa",
+                                "sshdss",
+                                "sshed25519",
+                                "connectsid",
+                                "phpsessid",
+                                "jsessionid",
+                                "pincode",
+                                "pass",
+                                "pwd",
+                                "pw",
+                                "psk",
+                                "otp",
+                                "sig",
+                                "xsrf",
+                                "passwort",
+                                "wachtwoord",
+                                "motdepasse",
+                                "clave",
+                                "senha",
+                                "heslo",
+                                "parol",
+                                "parola",
+                                "contrasena",
+                                "lozinka",
+                                "jelszo",
+                                "salasana",
+                                "losenord",
+                                "passord",
+                                "adgangskode",
+                                "kodeord",
+                                "parole",
+                                "sifre",
+                                "authenticationinfo",
+                                "securityanswer",
+                                "secretanswer",
+                                "passwordhint",
+                                "passwordhash",
+                                "authenticator",
+                                "securitykey",
+                                "mnemonicphrase",
+                                "verificationcode",
+                                "onetimecode",
+                                "recoverycode",
+                                "backupcode",
+                                "securitycode",
+                                "encryptionkey",
+                                "credentials",
+                                "credential",
+                                "certificate",
+                                "passphrase",
+                                "privatekey",
+                                "secretkey",
+                                "accesskey",
+                                "sessionkey",
+                                "signingkey",
+                                "masterkey",
+                                "seedphrase",
+                                "magiclink",
+                                "signedurl",
+                                "signedlink",
+                                "biometric",
+                                "signature",
+                                "sessionid",
+                                "authcode",
+                                "webauthn",
+                                "password",
+                                "passcode",
+                                "mnemonic",
+                                "verifier",
+                                "passkey",
+                                "authkey",
+                                "sshkey",
+                                "apikey",
+                                "cookie",
+                                "session",
+                                "factor",
+                                "secret",
+                                "bearer",
+                                "opaque",
+                                "passwd",
+                                "phrase",
+                                "nonce",
+                                "cnonce",
+                                "token",
+                                "value",
+                                "data",
+                                "content",
+                                "text",
+                                "payload",
+                                "body",
+                                "field",
+                                "string",
+                                "digest",
+                                "oauth",
+                                "basic",
+                                "cert",
+                                "fido",
+                                "totp",
+                                "code",
+                                "auth",
+                                "hash",
+                                "salt",
+                                "file",
+                                "path",
+                                "store",
+                                "link",
+                                "url",
+                                "info",
+                                "answer",
+                                "seed",
+                                "csrf",
+                                "xsrf",
+                                "jwt",
+                                "sid",
+                                "mfa",
+                                "otp",
+                                "key",
+                                "pin",
+                                "psk",
+                                "pwd",
+                                "api",
+                                "id",
+                                "fa",
+                            ];
+                            // A rest ends the qualifier when
+                            // it is empty/plural, a `_`/`-`
+                            // or digit qualifier run, or a
+                            // camelCase qualifier.
+                            let boundary = |rest: &str| -> bool {
+                                rest.is_empty()
+                                    || rest == "s"
+                                    || rest.starts_with(['_', '-'])
+                                    || rest.chars().next().is_some_and(|c| c.is_ascii_digit())
+                                    || field[k + tail.len() - rest.len()..]
+                                        .chars()
+                                        .next()
+                                        .is_some_and(|c| c.is_ascii_uppercase())
+                            };
+                            let head = tail.split(['_', '-']).next().unwrap_or(&tail);
+                            let judges = saw_digit
+                                && (QUALIFIER_WORDS.iter().any(|q| {
+                                    tail.strip_prefix(q).is_some_and(|rest| {
+                                        boundary(rest)
+                                            || QUALIFIER_WORDS.iter().any(|q2| {
+                                                rest.strip_prefix(q2).is_some_and(&boundary)
+                                            })
+                                    })
+                                }) || (!matches!(
+                                    head,
+                                    "monkey"
+                                        | "donkey"
+                                        | "turkey"
+                                        | "hockey"
+                                        | "jockey"
+                                        | "lowkey"
+                                        | "highkey"
+                                        | "turnkey"
+                                        | "hotkey"
+                                        | "keyboard"
+                                        | "keynote"
+                                ) && [
+                                    "authorization",
+                                    "passwort",
+                                    "wachtwoord",
+                                    "motdepasse",
+                                    "authenticator",
+                                    "securitykey",
+                                    "credential",
+                                    "credentials",
+                                    "certificate",
+                                    "passphrase",
+                                    "signature",
+                                    "webauthn",
+                                    "passkey",
+                                    "password",
+                                    "mnemonic",
+                                    "verifier",
+                                    "session",
+                                    "cookie",
+                                    "secret",
+                                    "opaque",
+                                    "nonce",
+                                    "token",
+                                    "seed",
+                                    "csrf",
+                                    "xsrf",
+                                    "auth",
+                                    "cert",
+                                    "code",
+                                    "pass",
+                                    "fido",
+                                    "jwt",
+                                    "sid",
+                                    "mfa",
+                                    "key",
+                                ]
+                                .iter()
+                                .any(|w| head.len() > w.len() && head.ends_with(w))));
+                            if judges {
+                                j = tail_end;
+                                // Separator qualifier runs
+                                // on any separator (`.value`,
+                                // `/value`, `\value`,
+                                // `..value`, chained) belong
+                                // to the key when an
+                                // assignment follows them;
+                                // otherwise a leading slash
+                                // or dot assigns the value
+                                // itself (`password2fa/<v>`,
+                                // `password2fa.<v>`,
+                                // `password2fa.value/<v>`).
+                                if let Some(m) = scan_separator_run(&mut run_end, &run_end_of, j) {
+                                    let mut n = m;
+                                    while matches!(bytes.get(n), Some(b' ' | b'\t')) {
+                                        n += 1;
+                                    }
+                                    if matches!(bytes.get(n), Some(b'=' | b':')) {
+                                        j = m;
+                                    } else if matches!(bytes.get(j), Some(b'/' | b'.')) {
+                                        slash_value = true;
+                                    }
+                                }
+                            } else {
+                                continue;
+                            }
+                        }
+                        _ => j = k,
+                    }
+                }
+                Some(_)
+                    if field[j..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| is_separator_char(c)) =>
+                {
+                    // Plain separator qualifier run
+                    // (`password.value=`, `token.value=`,
+                    // `password/hash=`): the run belongs
+                    // to the key when an assignment
+                    // follows it, matching services. A
+                    // leading slash assigns the value
+                    // itself (`password/<value>`); a
+                    // leading dot assigns only a
+                    // qualifier/credential segment
+                    // (`password.value`, `token.hash`),
+                    // so a host-shaped run
+                    // (`password.example.com`) stands.
+                    // Scheme keys keep whitespace assignment
+                    // (`Bearer <token>`, `Basic <cred>`):
+                    // a space-only run is not a qualifier
+                    // run for them.
+                    if matches!(*key, "bearer" | "basic")
+                        && matches!(bytes.get(j), Some(b' ' | b'\t'))
                     {
-                        j += 1;
+                        // fall through to whitespace handling
+                    } else {
+                        let Some(m) = scan_separator_run(&mut run_end, &run_end_of, j) else {
+                            continue;
+                        };
+                        let mut n = m;
+                        while matches!(bytes.get(n), Some(b' ' | b'\t')) {
+                            n += 1;
+                        }
+                        if matches!(bytes.get(n), Some(b'=' | b':')) {
+                            j = m;
+                        } else if bytes.get(j) == Some(&b'/') {
+                            slash_value = true;
+                        } else if bytes.get(j) == Some(&b'.') {
+                            // Dot assigns the following segment
+                            // generatively (`password.data`,
+                            // `token.content`, `password.text`
+                            // mask like `password.value`), unless
+                            // the run is host-shaped: an unknown
+                            // segment followed by a TLD/unit
+                            // final label (`password.example.com`
+                            // stands). A known credential /
+                            // qualifier / value segment masks
+                            // whatever follows it.
+                            let seg_start = j + 1;
+                            let seg_end = run_end_of(&mut run_end, seg_start);
+                            let seg = field[seg_start..seg_end].to_ascii_lowercase();
+                            let known = matches!(
+                                seg.as_str(),
+                                "value"
+                                    | "data"
+                                    | "content"
+                                    | "text"
+                                    | "payload"
+                                    | "body"
+                                    | "field"
+                                    | "hash"
+                                    | "digest"
+                                    | "salt"
+                                    | "id"
+                                    | "phrase"
+                                    | "link"
+                                    | "url"
+                                    | "info"
+                                    | "answer"
+                                    | "string"
+                                    | "key"
+                                    | "code"
+                                    | "secret"
+                                    | "token"
+                                    | "auth"
+                                    | "credential"
+                                    | "cookie"
+                                    | "session"
+                                    | "cert"
+                                    | "signature"
+                                    | "nonce"
+                                    | "csrf"
+                                    | "jwt"
+                                    | "sid"
+                                    | "passphrase"
+                                    | "opaque"
+                                    | "seed"
+                                    | "mnemonic"
+                                    | "verifier"
+                                    | "passkey"
+                            );
+                            let host_shaped = !known && bytes.get(seg_end) == Some(&b'.') && {
+                                let tld_start = seg_end + 1;
+                                let tld_end = run_end_of(&mut run_end, tld_start);
+                                let tld = field[tld_start..tld_end].to_ascii_lowercase();
+                                (tld.len() == 2 && tld.chars().all(|c| c.is_ascii_alphabetic()))
+                                    || matches!(
+                                        tld.as_str(),
+                                        "com"
+                                            | "org"
+                                            | "net"
+                                            | "edu"
+                                            | "gov"
+                                            | "mil"
+                                            | "int"
+                                            | "info"
+                                            | "biz"
+                                            | "name"
+                                            | "pro"
+                                            | "museum"
+                                            | "travel"
+                                            | "cloud"
+                                            | "app"
+                                            | "dev"
+                                            | "page"
+                                            | "site"
+                                            | "online"
+                                            | "store"
+                                            | "tech"
+                                            | "xyz"
+                                            | "top"
+                                            | "club"
+                                            | "service"
+                                            | "socket"
+                                            | "timer"
+                                            | "mount"
+                                            | "target"
+                                            | "slice"
+                                            | "scope"
+                                            | "device"
+                                            | "swap"
+                                    )
+                            };
+                            if host_shaped {
+                                continue;
+                            }
+                            slash_value = true;
+                        } else {
+                            continue;
+                        }
                     }
                 }
                 Some(b) if b.is_ascii_alphanumeric() => continue,
@@ -1171,6 +1746,8 @@ fn secret_assignment_ranges(field: &str) -> Vec<(usize, usize)> {
                 } else if j == after_key {
                     continue;
                 }
+            } else if slash_value && matches!(bytes.get(j), Some(b'/' | b'.')) {
+                j += 1;
             } else {
                 if !matches!(bytes.get(j), Some(b'=' | b':')) {
                     continue;
@@ -1193,11 +1770,7 @@ fn secret_assignment_ranges(field: &str) -> Vec<(usize, usize)> {
             let mut mask_to_eol = false;
             if *key == "authorization" {
                 let scheme_start = j;
-                while j < bytes.len()
-                    && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'-' | b'_'))
-                {
-                    j += 1;
-                }
+                j = run_end_of(&mut run_end, j);
                 let scheme = &field[scheme_start..j];
                 let mut k = j;
                 while matches!(bytes.get(k), Some(b' ' | b'\t')) {
@@ -1289,7 +1862,72 @@ fn secret_assignment_ranges(field: &str) -> Vec<(usize, usize)> {
             // value still masks.
             let benign_value = {
                 let value = crabby_redact::supplement::folded_text(&field[start..end]);
-                benign_topic_follower(&value) && !credential_segment(&value)
+                // Dot/slash assignment (`password.data`)
+                // masks the value segment generatively
+                // even when it is a benign topic word:
+                // the dot assigns, unlike `password=menu`
+                // topic form. A benign query neighbour
+                // behind a label (`password1info1info?y=2`)
+                // stands exact like the shared-home
+                // judgement: the assignment key is the
+                // ordinary query key, not the label head.
+                let query_benign = field[i..start].rsplit_once('?').is_some_and(|(_, item)| {
+                    let qkey = item.split(['=', ':']).next().unwrap_or(item).trim();
+                    !qkey.is_empty()
+                        && qkey
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                        && !credential_segment(&crabby_redact::supplement::folded_text(qkey))
+                        && (benign_topic_follower(&value)
+                            || (!value.is_empty() && value.chars().all(|c| c.is_ascii_digit())))
+                });
+                // Slash/dot value that is a value-
+                // qualifier segment (`password.data`)
+                // masks; a benign topic segment
+                // (`/password1info1info/page`) stands
+                // like the shared-home judgement.
+                let value_qualifier = matches!(
+                    value.as_str(),
+                    "value"
+                        | "data"
+                        | "content"
+                        | "text"
+                        | "payload"
+                        | "body"
+                        | "field"
+                        | "hash"
+                        | "digest"
+                        | "salt"
+                        | "id"
+                        | "phrase"
+                        | "link"
+                        | "url"
+                        | "info"
+                        | "answer"
+                        | "string"
+                        | "key"
+                        | "code"
+                        | "secret"
+                        | "token"
+                        | "auth"
+                        | "credential"
+                        | "cookie"
+                        | "session"
+                        | "cert"
+                        | "signature"
+                        | "nonce"
+                        | "csrf"
+                        | "jwt"
+                        | "sid"
+                        | "passphrase"
+                        | "opaque"
+                        | "seed"
+                        | "mnemonic"
+                        | "verifier"
+                        | "passkey"
+                );
+                (!value_qualifier && benign_topic_follower(&value) && !credential_segment(&value))
+                    || query_benign
             };
             if end > start
                 && !benign_value
@@ -1297,12 +1935,17 @@ fn secret_assignment_ranges(field: &str) -> Vec<(usize, usize)> {
                 && !field[start..].starts_with("[redacted]")
             {
                 ranges.push((start, end));
+                // Skip the masked value whole: rescanning inside
+                // it made `password=password=password=...`
+                // quadratic (each inner key rescanned to EOF),
+                // and its contents are already masked.
+                matched = Some(end);
+            } else {
+                matched = Some(i + 1);
             }
-            matched = true;
             break;
         }
-        let _ = matched;
-        i += 1;
+        i = matched.unwrap_or(i + 1).max(i + 1);
     }
     ranges
 }
@@ -23573,6 +24216,30 @@ impl FieldRedactor {
         }
         self.redact(id)
     }
+    /// True when a *complete* needle (folded, or an exact
+    /// un-foldable value) appears in `field`, ignoring the
+    /// boundary-partial masking `redact` also applies. Lets
+    /// callers distinguish a key quoting a whole serial from
+    /// one merely sharing a prefix with it, in one AC pass
+    /// instead of a per-needle substring scan (quadratic).
+    pub(crate) fn contains_full_needle(&self, field: &str) -> bool {
+        if self.exact_overflow {
+            return true;
+        }
+        if self.exact.iter().any(|seg| field.contains(seg.as_str())) {
+            return true;
+        }
+        let mut state = 0usize;
+        for c in field.chars() {
+            if let Some(f) = fold_alnum(c) {
+                state = self.ac.step(state, f);
+                if self.ac.nodes[state].out_len > 0 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 fn redact_exact_value(seg: &str, field: &str) -> String {
@@ -23582,28 +24249,60 @@ fn redact_exact_value(seg: &str, field: &str) -> String {
     // prefix/suffix String per length (quadratic in segment
     // length, repeated for every exported field), and never try
     // a partial longer than the field it must fit inside.
-    let seg_chars = seg.chars().count();
-    let max_k = seg_chars
-        .saturating_sub(1)
-        .min(out.chars().take(seg_chars).count());
-    if seg_chars >= 4 && max_k >= 3 {
-        // Only the boundary windows a partial can occupy:
-        // prefix bounds for k <= max_k, suffix starts likewise.
-        let prefix_bounds: Vec<usize> =
-            seg.char_indices().map(|(i, _)| i).take(max_k + 1).collect();
-        let suffix_starts: Vec<usize> = seg
-            .char_indices()
-            .map(|(i, _)| i)
-            .skip(seg_chars - max_k)
-            .collect();
-        for k in (3..=max_k).rev() {
-            if let Some(head) = out.strip_suffix(&seg[..prefix_bounds[k]]) {
-                out = format!("{head}[redacted]");
-                break;
+    // Longest prefix of `seg` that is a suffix of `out`, and
+    // longest suffix of `seg` that is a prefix of `out`, each in
+    // one KMP pass: trying every length with strip_suffix/
+    // strip_prefix was quadratic when the boundary text shared
+    // a long run with the segment (`!!!!...` exact needles).
+    fn longest_overlap(pattern: &[char], text: &[char], cap: usize) -> usize {
+        // Longest prefix of `pattern` (<= cap) ending at the end
+        // of `text`.
+        if pattern.is_empty() || text.is_empty() || cap == 0 {
+            return 0;
+        }
+        let pat = &pattern[..pattern.len().min(cap)];
+        let mut lps = vec![0usize; pat.len()];
+        let mut len = 0usize;
+        let mut i = 1usize;
+        while i < pat.len() {
+            if pat[i] == pat[len] {
+                len += 1;
+                lps[i] = len;
+                i += 1;
+            } else if len > 0 {
+                len = lps[len - 1];
+            } else {
+                i += 1;
             }
-            if let Some(tail) = out.strip_prefix(&seg[suffix_starts[max_k - k]..]) {
-                out = format!("[redacted]{tail}");
-                break;
+        }
+        let mut matched = 0usize;
+        for &c in text {
+            while matched > 0 && (matched >= pat.len() || pat[matched] != c) {
+                matched = lps[matched - 1];
+            }
+            if matched < pat.len() && pat[matched] == c {
+                matched += 1;
+            }
+        }
+        matched.min(cap)
+    }
+    let seg_chars: Vec<char> = seg.chars().collect();
+    if seg_chars.len() >= 4 {
+        let out_chars: Vec<char> = out.chars().collect();
+        let max_k = (seg_chars.len() - 1).min(out_chars.len());
+        if max_k >= 3 {
+            // Prefix-of-seg at the end of out wins ties, as the
+            // old longest-first loop checked it first.
+            let head_k = longest_overlap(&seg_chars, &out_chars, max_k);
+            let rev_seg: Vec<char> = seg_chars.iter().rev().copied().collect();
+            let rev_out: Vec<char> = out_chars.iter().rev().copied().collect();
+            let tail_k = longest_overlap(&rev_seg, &rev_out, max_k);
+            if head_k >= 3 && head_k >= tail_k {
+                let keep: String = out_chars[..out_chars.len() - head_k].iter().collect();
+                out = format!("{keep}[redacted]");
+            } else if tail_k >= 3 {
+                let keep: String = out_chars[tail_k..].iter().collect();
+                out = format!("[redacted]{keep}");
             }
         }
     }
@@ -24579,6 +25278,241 @@ mod reapply_tests {
         assert!(!r.redact("456 hub").contains("456"));
         // Split respelling still folds.
         assert!(!r.redact("hub SEC RET-123 456 here").contains("RET"));
+    }
+}
+
+#[cfg(test)]
+mod devmgr0707_tests {
+    use super::*;
+
+    fn dev(id: &str, name: String) -> Device {
+        Device {
+            id: id.into(),
+            name,
+            category: Category::Network,
+            status: Status::Working,
+            manufacturer: None,
+            driver: None,
+            bus: "pci".into(),
+            location: "slot 1".into(),
+            sysfs_path: None,
+            properties: vec![],
+        }
+    }
+
+    #[test]
+    fn devmgr0707_driver_date_mega_separators_refused() {
+        assert_eq!(parse_driver_date(&"-".repeat(100_000)), None);
+        assert_eq!(parse_driver_date(&"/".repeat(100_000)), None);
+        assert!(parse_driver_date("2024-02-29").is_some());
+    }
+
+    #[test]
+    fn devmgr0707_secret_assignment_nested_and_suffixed_keys_still_mask() {
+        // Nested assignment inside a masked value, suffixed keys,
+        // and a bearer scheme nested in a suffixed key: the
+        // linear-scan rewrite must not unmask any of them.
+        for field in [
+            "password=password=hunter2secret",
+            "token_token_token=abc123secret",
+            "token_bearer abc123secret",
+            "password=foo;token=bar123secret",
+            "authorization: Bearer abc123secret",
+        ] {
+            let out = redact_secret_shapes(field);
+            assert!(!out.contains("hunter2secret"), "{field} -> {out}");
+            assert!(!out.contains("abc123secret"), "{field} -> {out}");
+            assert!(!out.contains("bar123secret"), "{field} -> {out}");
+        }
+        // Long suffix run with no separator is not an assignment.
+        let field = "token_".repeat(1_000);
+        assert_eq!(redact_secret_shapes(&field), field);
+    }
+
+    #[test]
+    fn devmgr0707_exact_needle_boundary_partials() {
+        let r = FieldRedactor::from_values(std::iter::once("!!!!????"));
+        assert_eq!(r.redact("xx!!!!"), "xx[redacted]");
+        assert_eq!(r.redact("????yy"), "[redacted]yy");
+        assert_eq!(r.redact("xx!!yy"), "xx!!yy");
+    }
+
+    #[test]
+    fn devmgr0707_contains_full_needle_ignores_partials() {
+        let r = FieldRedactor::from_values(std::iter::once("SECRET123456"));
+        assert!(r.contains_full_needle("hub SECRET-123456 here"));
+        assert!(!r.contains_full_needle("hub SECRET12 here"));
+        assert!(!r.contains_full_needle("Serial Number"));
+    }
+
+    #[test]
+    fn remy_2549_numbered_credential_keys_mask() {
+        // Numbered / plural forms judge as their base key,
+        // matching the services judgement in this bundle.
+        for field in [
+            "password2=bar123secret",
+            "token2=bar123secret",
+            "api_key2=bar123secret",
+            "note, password2=bar123secret",
+            "password2 = bar123secret",
+            "passwords=bar123secret",
+            "tokens2=bar123secret",
+            "pin2=bar123secret",
+            // Digit+qualifier tails judge as their base.
+            "password2fa=bar123secret",
+            "token2fa=bar123secret",
+            "pin2fa=bar123secret",
+            "password2factor=bar123secret",
+            "note, token2fa = bar123secret",
+            // Qualifier followed by a qualifier run, and
+            // mfa/otp/totp kin -- matching services.
+            "password2fa_value=bar123secret",
+            "password2fa-code=bar123secret",
+            "password2fa2=bar123secret",
+            "password2mfa=bar123secret",
+            "token2otp=bar123secret",
+            "pin2totp=bar123secret",
+            // Separator qualifier runs and passkey kin --
+            // matching services.
+            "password2fa.value=bar123secret",
+            "password2fa/value=bar123secret",
+            "password2fa/bar123secret",
+            "password2passkey=bar123secret",
+            "token2passkey=bar123secret",
+            // Every separator, empty segments, the
+            // dot-value form, and qualifier kin beyond
+            // the finite list -- matching services.
+            "password2fa\\value=bar123secret",
+            "password2fa|value=bar123secret",
+            "password2fa+value=bar123secret",
+            "password2fa~value=bar123secret",
+            "password2fa..value=bar123secret",
+            "password2fa./value=bar123secret",
+            "password2fa.bar123secret",
+            "password2fa.value/bar123secret",
+            "password2securitykey=bar123secret",
+            "password2code=bar123secret",
+            "password2secret=bar123secret",
+            "password2key=bar123secret",
+            "password2auth=bar123secret",
+            "password2credential=bar123secret",
+            "password2webauthn=bar123secret",
+            "password2fido=bar123secret",
+            "token2authenticator=bar123secret",
+            // Plain dotted/slash qualifier runs.
+            "password.value=bar123secret",
+            "token.value=bar123secret",
+            "password/hash=bar123secret",
+            "password/bar123secret",
+            "token.hash=bar123secret",
+            // Any-separator qualifier runs, plain and
+            // digit-tail -- matching services.
+            "password2fa;value=bar123secret",
+            "password2fa,value=bar123secret",
+            "password2fa&value=bar123secret",
+            "password2fa?value=bar123secret",
+            "password2fa$value=bar123secret",
+            "password2fa%value=bar123secret",
+            "password2fa!value=bar123secret",
+            "password;value=bar123secret",
+            "password,value=bar123secret",
+            "password&value=bar123secret",
+            "token?value=bar123secret",
+            // Credential tails beyond the old finite
+            // list -- matching services.
+            "password2cookie=bar123secret",
+            "password2session=bar123secret",
+            "password2cert=bar123secret",
+            "password2signature=bar123secret",
+            "password2nonce=bar123secret",
+            "password2csrf=bar123secret",
+            "password2jwt=bar123secret",
+            "password2sid=bar123secret",
+            "password2passphrase=bar123secret",
+            "password2opaque=bar123secret",
+            "password2seed=bar123secret",
+            "token2mnemonic=bar123secret",
+            // Dot-value generative labels mask like
+            // `password.value`.
+            "password.data",
+            "token.data",
+            "password.content",
+            "token.text",
+            "password.payload",
+            // Bracket/angle/unicode separators and
+            // separator-then-space assignment, plain and
+            // digit-tail -- matching services.
+            "password[value]=bar123secret",
+            "password2fa[value]=bar123secret",
+            "password(value)=bar123secret",
+            "password{value}=bar123secret",
+            "password<value>=bar123secret",
+            "password；value=bar123secret",
+            "password2fa；value=bar123secret",
+            "password｜value=bar123secret",
+            "password／value=bar123secret",
+            "password．value=bar123secret",
+            "password; =bar123secret",
+            "password2fa; =bar123secret",
+            // Authorization/pass/foreign-password tails
+            // services judges by segment/suffix.
+            "password2authorization=bar123secret",
+            "password2authorizations=bar123secret",
+            "password2pass=bar123secret",
+            "password2passwort=bar123secret",
+            "password2wachtwoord=bar123secret",
+            "password2motdepasse=bar123secret",
+        ] {
+            let out = redact_secret_shapes(field);
+            assert!(!out.contains("bar123secret"), "{field} -> {out}");
+        }
+        // Dot-value forms actually mask the value
+        // segment, not merely lack the sentinel.
+        for field in ["password.data", "token.data", "password.content"] {
+            let out = redact_secret_shapes(field);
+            assert!(out.contains("[redacted]"), "{field} -> {out}");
+            assert!(!out.contains("data"), "{field} -> {out}");
+            assert!(!out.contains("content"), "{field} -> {out}");
+        }
+        // Benign neighbours whose continuation is a
+        // different word stand.
+        // Shared-home judgement arms a passphrase-
+        // category value behind the secretary stem
+        // (`secretary=banana` masks, `secretary=menu`
+        // stands): benign pins follow the shared home.
+        assert_eq!(redact_secret_shapes("secretary=menu"), "secretary=menu");
+        assert!(!redact_secret_shapes("secretary=banana").contains("banana"));
+        // Host-shaped run with a path segment arms
+        // in the shared home (flagged fail-closed
+        // conflict, as in services segment sink).
+        assert!(!redact_secret_shapes("password.example.com/guide").contains("example"));
+        for field in [
+            "tokenize=menu",
+            "passwordless=menu",
+            "pinboard=menu",
+            "token2fast=menu",
+            "password2fast=menu",
+            "token2factorial=menu",
+            "token2monkey=menu",
+            "token2keyboard=menu",
+            "token2authorship=menu",
+        ] {
+            assert_eq!(redact_secret_shapes(field), field);
+        }
+    }
+
+    #[test]
+    fn devmgr0707_duplicate_reason_serial_straddling_normalize_cap() {
+        let serial = "S".repeat(300);
+        let name = format!("{}{}{}", "x".repeat(240), serial, "y".repeat(400));
+        let mut a = dev("pci:1", name.clone());
+        a.properties = vec![("Serial".into(), serial)];
+        let b = dev("pci:2", name);
+        let groups = find_duplicates(&[a, b]);
+        assert!(!groups.is_empty());
+        for g in &groups {
+            assert!(!g.reason.contains("SSSS"), "{}", g.reason);
+        }
     }
 }
 

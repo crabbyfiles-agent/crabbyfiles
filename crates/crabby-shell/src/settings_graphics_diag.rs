@@ -440,21 +440,28 @@ impl GraphicsDiagReport {
                 out.push("A display adapter was reported without a name".into());
             }
             if driver_missing(&adapter.driver_version) {
-                out.push(format!("{name}: driver version is empty or unknown"));
+                out.push(format!(
+                    "{name:?}: driver version is empty or unknown",
+                    name = crate::core::bounded_echo(&name)
+                ));
             }
             if adapter.driver_date.trim().is_empty() {
                 out.push(format!("{name}: driver date was not reported"));
             } else if !valid_driver_date(&adapter.driver_date) {
                 out.push(format!(
-                    "{name}: driver date {:?} is not a valid YYYY-MM-DD date",
-                    adapter.driver_date.trim()
+                    "{name:?}: driver date {:?} is not a valid YYYY-MM-DD date",
+                    crate::core::bounded_echo(adapter.driver_date.trim()),
+                    name = crate::core::bounded_echo(&name)
                 ));
             }
             if adapter.vram_mb == 0 {
                 out.push(format!("{name}: video memory was not reported"));
             }
             if adapter.feature_level == FeatureLevel::Unknown {
-                out.push(format!("{name}: feature level is unknown"));
+                out.push(format!(
+                    "{name:?}: feature level is unknown",
+                    name = crate::core::bounded_echo(&name)
+                ));
             }
             if adapter.outputs == 0 {
                 out.push(format!("{name}: no display outputs were reported"));
@@ -464,14 +471,16 @@ impl GraphicsDiagReport {
             }
             if adapter.outputs > MAX_OUTPUTS {
                 out.push(format!(
-                    "{name}: implausible output count {}",
-                    adapter.outputs
+                    "{name:?}: implausible output count {}",
+                    adapter.outputs,
+                    name = crate::core::bounded_echo(&name)
                 ));
             }
             if adapter.vram_mb > MAX_VRAM_MB {
                 out.push(format!(
-                    "{name}: implausible video memory {} MB",
-                    adapter.vram_mb
+                    "{name:?}: implausible video memory {} MB",
+                    adapter.vram_mb,
+                    name = crate::core::bounded_echo(&name)
                 ));
             }
         }
@@ -480,8 +489,8 @@ impl GraphicsDiagReport {
                 out.push("A sound device was reported without a name".into());
             } else if driver_missing(&device.driver_version) {
                 out.push(format!(
-                    "{}: driver version is empty or unknown",
-                    clean_field(&device.name)
+                    "{:?}: driver version is empty or unknown",
+                    crate::core::bounded_echo(clean_field(&device.name))
                 ));
             }
         }

@@ -1953,7 +1953,11 @@ fn apply_dispatched_write(
             let value = match choice_value {
                 Some(v) => {
                     if !options.iter().any(|o| o == v) {
-                        return Err(format!("invalid choice {v:?} for {}", row.label));
+                        return Err(format!(
+                            "invalid choice {v:?} for {}",
+                            row.label,
+                            v = crate::core::bounded_echo(&v)
+                        ));
                     }
                     v.to_string()
                 }
@@ -1965,7 +1969,10 @@ fn apply_dispatched_write(
             if settings::is_dynamic_choice(core_id) {
                 let status = settings::apply_choice_value(&mut s, core_id, &value);
                 if status.is_empty() || status.starts_with("Unknown") {
-                    return Err(format!("{value} is not valid for {core_id}"));
+                    return Err(format!(
+                        "{value:?} is not valid for {core_id}",
+                        value = crate::core::bounded_echo(&value)
+                    ));
                 }
                 let snap = settings::snapshot();
                 let suffix = settings::dynamic_backend_status(&snap, &s, core_id, &value);
@@ -3091,8 +3098,7 @@ fn apply_host_button(row: &Row) -> Option<Result<String, String>> {
                         settings_apps::execute_uninstall_with(&runner, os, &plan, &app).message
                     }
                     None => format!(
-                        "Uninstall not run: {target} is not an installed app Crabby can uninstall on this host"
-                    ),
+                        "Uninstall not run: {target:?} is not an installed app Crabby can uninstall on this host", target = crate::core::bounded_echo(&target)),
                 }
             }
         }
@@ -3869,7 +3875,11 @@ pub fn apply_write(
             // options; arbitrary strings never persist.
             if let Some(v) = choice_value {
                 if !options.iter().any(|o| o == v) {
-                    return Err(format!("invalid choice {v:?} for {}", row.label));
+                    return Err(format!(
+                        "invalid choice {v:?} for {}",
+                        row.label,
+                        v = crate::core::bounded_echo(&v)
+                    ));
                 }
                 v.to_string()
             } else {
@@ -4040,7 +4050,10 @@ fn cleared_host_resync(
 /// cleared, never a silent success.
 pub fn clear_override(row_id: &str) -> Result<bool, String> {
     if !is_ext_id(row_id) {
-        return Err(format!("{row_id} is not an extension row"));
+        return Err(format!(
+            "{row_id:?} is not an extension row",
+            row_id = crate::core::bounded_echo(&row_id)
+        ));
     }
     let mut cfg = settings::load_config_file_checked()?;
     let old_value = cfg.get_string(&override_key(row_id)).map(str::to_string);
@@ -4063,7 +4076,12 @@ pub fn clear_override(row_id: &str) -> Result<bool, String> {
                 .to_string();
             let roots = settings_applet_backends::default_roots();
             settings_applet_backends::clear_module_keys(&roots, module, &[native]).map_err(
-                |e| format!("{row_id} override cleared, but applet backend resync failed: {e}"),
+                |e| {
+                    format!(
+                        "{row_id:?} override cleared, but applet backend resync failed: {e}",
+                        row_id = crate::core::bounded_echo(&row_id)
+                    )
+                },
             )?;
             let runner = crate::settings_backends::SystemRunner {
                 timeout: std::time::Duration::from_secs(20),
@@ -4084,7 +4102,12 @@ pub fn clear_override(row_id: &str) -> Result<bool, String> {
                 &runner,
                 crate::settings_personalization::OsKind::current(),
             ) {
-                resync.map_err(|e| format!("{row_id} override cleared, but {e}"))?;
+                resync.map_err(|e| {
+                    format!(
+                        "{row_id:?} override cleared, but {e}",
+                        row_id = crate::core::bounded_echo(&row_id)
+                    )
+                })?;
             }
         }
     }
@@ -4136,7 +4159,10 @@ fn record_journal(
 /// cannot rewrite core settings through undo.
 fn apply_journal_restore(cfg: &mut Config, key: &str, value: Option<&str>) -> Result<(), String> {
     if !is_ext_id(key) {
-        return Err(format!("{key} is not an extension row; not restored"));
+        return Err(format!(
+            "{key:?} is not an extension row; not restored",
+            key = crate::core::bounded_echo(&key)
+        ));
     }
     match value {
         Some(v) => cfg.set(&override_key(key), ConfigValue::String(v.to_string())),
@@ -4354,7 +4380,10 @@ fn resync_cleared_with(
                     }
                     notes.push(note);
                 }
-                Err(e) => notes.push(format!("{module}: backend resync failed: {e}")),
+                Err(e) => notes.push(format!(
+                    "{module:?}: backend resync failed: {e}",
+                    module = crate::core::bounded_echo(&module)
+                )),
             }
         } else if let Some(resync) = cleared_host_resync(module, cfg, runner, os) {
             notes.push(match resync {

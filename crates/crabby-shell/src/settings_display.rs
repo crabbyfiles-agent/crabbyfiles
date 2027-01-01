@@ -2055,43 +2055,125 @@ impl fmt::Display for DisplayError {
             TooManyEnumeratedMonitors(n) => {
                 write!(f, "too many displays enumerated ({n})")
             }
-            TooManyEnumeratedModes(id, n) => {
-                write!(f, "too many modes enumerated for {id} ({n})")
-            }
-            DuplicateMonitor(id) => write!(f, "duplicate display {id}"),
-            UnknownMonitor(id) => write!(f, "unknown display {id}"),
-            DisconnectedMonitor(id) => write!(f, "display {id} is not connected"),
+            TooManyEnumeratedModes(id, n) => write!(
+                f,
+                "too many modes enumerated for {id:?} ({n})",
+                id = crate::core::bounded_echo(&id.0)
+            ),
+            DuplicateMonitor(id) => write!(
+                f,
+                "duplicate display {id:?}",
+                id = crate::core::bounded_echo(&id.0)
+            ),
+            UnknownMonitor(id) => write!(
+                f,
+                "unknown display {id:?}",
+                id = crate::core::bounded_echo(&id.0)
+            ),
+            DisconnectedMonitor(id) => write!(
+                f,
+                "display {id:?} is not connected",
+                id = crate::core::bounded_echo(&id.0)
+            ),
             NoPrimary => write!(f, "no primary display selected"),
             MultiplePrimaries => write!(f, "more than one primary display"),
-            PrimaryDisabled(id) => write!(f, "primary display {id} is disabled"),
+            PrimaryDisabled(id) => write!(
+                f,
+                "primary display {id:?} is disabled",
+                id = crate::core::bounded_echo(&id.0)
+            ),
             AllMonitorsDisabled => write!(f, "all displays are disabled"),
-            InvalidResolution(id, r) => write!(f, "invalid resolution {r} for {id}"),
-            InvalidRefresh(id, r) => write!(f, "invalid refresh rate {} for {id}", r.label()),
-            UnsupportedMode(id, m) => write!(f, "mode {} not supported by {id}", m.label()),
-            InvalidScale(id, p) => write!(f, "invalid scale {p}% for {id}"),
+            InvalidResolution(id, r) => write!(
+                f,
+                "invalid resolution {r} for {id:?}",
+                id = crate::core::bounded_echo(&id.0)
+            ),
+            InvalidRefresh(id, r) => write!(
+                f,
+                "invalid refresh rate {} for {id:?}",
+                r.label(),
+                id = crate::core::bounded_echo(&id.0)
+            ),
+            UnsupportedMode(id, m) => write!(
+                f,
+                "mode {} not supported by {id:?}",
+                m.label(),
+                id = crate::core::bounded_echo(&id.0)
+            ),
+            InvalidScale(id, p) => write!(
+                f,
+                "invalid scale {p}% for {id:?}",
+                id = crate::core::bounded_echo(&id.0)
+            ),
             FractionalScaleNotAllowed(id, p) => {
-                write!(f, "scale {p}% for {id} needs fractional scaling enabled")
+                write!(
+                    f,
+                    "scale {p}% for {id:?} needs fractional scaling enabled",
+                    id = crate::core::bounded_echo(&id.0)
+                )
             }
-            InvalidBrightness(id, p) => write!(f, "invalid brightness {p}% for {id}"),
+            InvalidBrightness(id, p) => write!(
+                f,
+                "invalid brightness {p}% for {id:?}",
+                id = crate::core::bounded_echo(&id.0)
+            ),
             InvalidNightLightTemperature(k) => {
                 write!(f, "night light temperature {k}K out of range")
             }
             InvalidScheduleMinute(m) => write!(f, "invalid schedule minute {m}"),
-            HdrNotSupported(id) => write!(f, "HDR not supported by {id}"),
-            InvalidHdrPeakNits(id, n) => write!(f, "invalid HDR peak {n} nits for {id}"),
-            VrrNotSupported(id) => write!(f, "variable refresh not supported by {id}"),
-            InvalidColorDepth(id, b) => write!(f, "invalid color depth {b} bits for {id}"),
-            InvalidOverscan(id, p) => write!(f, "invalid overscan {p}% for {id}"),
+            HdrNotSupported(id) => write!(
+                f,
+                "HDR not supported by {id:?}",
+                id = crate::core::bounded_echo(&id.0)
+            ),
+            InvalidHdrPeakNits(id, n) => write!(
+                f,
+                "invalid HDR peak {n} nits for {id:?}",
+                id = crate::core::bounded_echo(&id.0)
+            ),
+            VrrNotSupported(id) => write!(
+                f,
+                "variable refresh not supported by {id:?}",
+                id = crate::core::bounded_echo(&id.0)
+            ),
+            InvalidColorDepth(id, b) => write!(
+                f,
+                "invalid color depth {b} bits for {id:?}",
+                id = crate::core::bounded_echo(&id.0)
+            ),
+            InvalidOverscan(id, p) => write!(
+                f,
+                "invalid overscan {p}% for {id:?}",
+                id = crate::core::bounded_echo(&id.0)
+            ),
             InvalidColorTemperature(id, k) => {
-                write!(f, "invalid color temperature {k}K for {id}")
+                write!(
+                    f,
+                    "invalid color temperature {k}K for {id:?}",
+                    id = crate::core::bounded_echo(&id.0)
+                )
             }
-            InvalidGamma(id) => write!(f, "invalid gamma for {id}"),
-            MissingIccProfile(id) => write!(f, "custom ICC profile not set for {id}"),
-            OverlappingDisplays(a, b) => write!(f, "displays {a} and {b} overlap"),
+            InvalidGamma(id) => write!(
+                f,
+                "invalid gamma for {id:?}",
+                id = crate::core::bounded_echo(&id.0)
+            ),
+            MissingIccProfile(id) => write!(
+                f,
+                "custom ICC profile not set for {id:?}",
+                id = crate::core::bounded_echo(&id.0)
+            ),
+            OverlappingDisplays(a, b) => write!(
+                f,
+                "displays {a:?} and {b:?} overlap",
+                a = crate::core::bounded_echo(&a.0),
+                b = crate::core::bounded_echo(&b.0)
+            ),
             InvalidPosition(id, x, y) => {
                 write!(
                     f,
-                    "display {id} position ({x}, {y}) is outside the virtual desktop"
+                    "display {id:?} position ({x}, {y}) is outside the virtual desktop",
+                    id = crate::core::bounded_echo(&id.0)
                 )
             }
             MirrorResolutionMismatch => {

@@ -1058,7 +1058,8 @@ pub fn wayland_fake_output_roundtrip(state_dir: &Path) -> Result<(usize, String)
                 }
                 _ => {
                     return Err(format!(
-                        "fake compositor refused: op {op:?} not allowlisted"
+                        "fake compositor refused: op {op:?} not allowlisted",
+                        op = crate::core::bounded_echo(op)
                     ))
                 }
             }
@@ -2386,7 +2387,8 @@ pub fn idle_action_assessment(
 ) -> Result<String, String> {
     if !IDLE_ACTIONS.contains(&action) {
         return Err(format!(
-            "idle action refused: {action:?} not allowlisted (assessment only)"
+            "idle action refused: {action:?} not allowlisted (assessment only)",
+            action = crate::core::bounded_echo(action)
         ));
     }
     if idle_delay_secs > 7 * 24 * 3600 {
@@ -2506,7 +2508,10 @@ pub const ACTION_NAME_ALLOWLIST: &[&str] = &[
 impl ActionModel {
     pub fn add(&mut self, name: &str, keybinding: &str) -> Result<(), String> {
         if !ACTION_NAME_ALLOWLIST.contains(&name) {
-            return Err(format!("a11y action refused: {name:?} not allowlisted"));
+            return Err(format!(
+                "a11y action refused: {name:?} not allowlisted",
+                name = crate::core::bounded_echo(name)
+            ));
         }
         if keybinding.len() > 64
             || !keybinding

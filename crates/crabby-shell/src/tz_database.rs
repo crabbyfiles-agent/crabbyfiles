@@ -184,44 +184,58 @@ impl TzDatabase {
             Ok(md) => {
                 if md.file_type().is_symlink() {
                     return Err(format!(
-                        "{} is a symlink; refusing to read it",
-                        path.display()
+                        "{:?} is a symlink; refusing to read it",
+                        crate::core::bounded_path_echo(&path)
                     ));
                 }
                 if !md.is_file() {
                     return Err(format!(
-                        "{} is not a regular file; refusing",
-                        path.display()
+                        "{:?} is not a regular file; refusing",
+                        crate::core::bounded_path_echo(&path)
                     ));
                 }
                 if md.len() > MAX_TZIF_BYTES {
                     return Err(format!(
-                        "{} exceeds {MAX_TZIF_BYTES} bytes; refusing whole",
-                        path.display()
+                        "{:?} exceeds {MAX_TZIF_BYTES} bytes; refusing whole",
+                        crate::core::bounded_path_echo(&path)
                     ));
                 }
             }
-            Err(e) => return Err(format!("could not stat {}: {e}", path.display())),
+            Err(e) => {
+                return Err(format!(
+                    "could not stat {:?}: {e}",
+                    crate::core::bounded_path_echo(&path)
+                ))
+            }
         }
         // Shared no-follow non-blocking regular-only open:
         // a swap after the stat above cannot redirect or
         // stall the read. The stat keeps the steady-state
         // wording; a swapped-in non-regular file reads
         // "could not open".
-        let mut file = crate::core::open_regular_nonblocking(path, false)
-            .map_err(|e| format!("could not open {}: {e}", path.display()))?;
+        let mut file = crate::core::open_regular_nonblocking(path, false).map_err(|e| {
+            format!(
+                "could not open {:?}: {e}",
+                crate::core::bounded_path_echo(&path)
+            )
+        })?;
         let mut bytes = Vec::new();
         file.by_ref()
             .take(MAX_TZIF_BYTES + 1)
             .read_to_end(&mut bytes)
-            .map_err(|e| format!("could not read {}: {e}", path.display()))?;
+            .map_err(|e| {
+                format!(
+                    "could not read {:?}: {e}",
+                    crate::core::bounded_path_echo(&path)
+                )
+            })?;
         if bytes.len() as u64 > MAX_TZIF_BYTES {
             return Err(format!(
-                "{} exceeds {MAX_TZIF_BYTES} bytes; refusing whole",
-                path.display()
+                "{:?} exceeds {MAX_TZIF_BYTES} bytes; refusing whole",
+                crate::core::bounded_path_echo(&path)
             ));
         }
-        Self::parse(&bytes).map_err(|e| format!("{}: {e}", path.display()))
+        Self::parse(&bytes).map_err(|e| format!("{:?}: {e}", crate::core::bounded_path_echo(&path)))
     }
 
     /// Seconds east of UTC in effect at `epoch_secs`.
@@ -895,6 +909,635 @@ impl TzParser<'_> {
     }
 }
 
+// ------------------------------------------------- world clock / meetings
+
+/// Most zones a world-clock digest or meeting search
+/// considers; extras are ignored, never scanned.
+pub const MAX_WORLD_CLOCK_ZONES: usize = 24;
+/// Most common-hours windows a meeting search returns.
+pub const MAX_MEETING_WINDOWS: usize = 32;
+/// Longest meeting-search horizon, hours (one week).
+pub const MAX_MEETING_HORIZON_HOURS: u32 = 7 * 24;
+/// Label length cap in a world-clock digest, characters.
+pub const MAX_ZONE_LABEL_CHARS: usize = 48;
+
+/// One zone's row in a world-clock digest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorldClockEntry {
+    /// Caller label, cleaned (control/spoof chars stripped,
+    /// capped); never empty.
+    pub label: String,
+    pub offset_secs: i64,
+    pub abbreviation: String,
+    pub is_dst: bool,
+    /// Local wall-clock minute of day, 0..1440.
+    pub local_minute_of_day: u32,
+    /// Local calendar day minus the UTC calendar day at the
+    /// same instant: -1, 0, or 1 for every real offset.
+    pub day_shift: i64,
+    /// This zone's offset minus the home zone's offset, so
+    /// the UI can show "+5h from home" without re-deriving.
+    pub diff_from_home_secs: i64,
+}
+
+impl WorldClockEntry {
+    /// `HH:MM` local wall time.
+    pub fn local_hhmm(&self) -> String {
+        format!(
+            "{:02}:{:02}",
+            self.local_minute_of_day / 60,
+            self.local_minute_of_day % 60
+        )
+    }
+}
+
+/// World-clock digest for `epoch_secs`: one row per zone
+/// (capped at [`MAX_WORLD_CLOCK_ZONES`]), in caller order,
+/// with offsets/abbreviations resolved through each zone's
+/// transition table and footer rules. `home` indexes the
+/// zone differences are measured from and clamps into
+/// range. Pure; the caller owns zone names/files.
+pub fn world_clock(
+    zones: &[(&str, &TzDatabase)],
+    epoch_secs: i64,
+    home: usize,
+) -> Vec<WorldClockEntry> {
+    let zones = &zones[..zones.len().min(MAX_WORLD_CLOCK_ZONES)];
+    if zones.is_empty() {
+        return Vec::new();
+    }
+    let home_offset = zones[home.min(zones.len() - 1)].1.offset_at(epoch_secs);
+    let utc_day = epoch_secs.div_euclid(86_400);
+    zones
+        .iter()
+        .enumerate()
+        .map(|(i, (label, db))| {
+            let offset_secs = db.offset_at(epoch_secs);
+            let local = epoch_secs.saturating_add(offset_secs);
+            WorldClockEntry {
+                label: clean_zone_label(label, i),
+                offset_secs,
+                abbreviation: db.abbreviation_at(epoch_secs).to_string(),
+                is_dst: db.is_dst_at(epoch_secs),
+                local_minute_of_day: (local.rem_euclid(86_400) / 60) as u32,
+                day_shift: local
+                    .div_euclid(86_400)
+                    .saturating_sub(utc_day)
+                    .clamp(-2, 2),
+                diff_from_home_secs: offset_secs.saturating_sub(home_offset),
+            }
+        })
+        .collect()
+}
+
+fn clean_zone_label(label: &str, index: usize) -> String {
+    let cleaned: String = label
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{200b}'..='\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2060}'..='\u{206f}'
+                        | '\u{feff}'
+                )
+        })
+        .take(MAX_ZONE_LABEL_CHARS)
+        .collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        format!("Zone {}", index + 1)
+    } else {
+        cleaned.to_string()
+    }
+}
+
+/// A stretch where every zone is inside working hours.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MeetingWindow {
+    pub start_epoch: i64,
+    /// Exclusive end.
+    pub end_epoch: i64,
+}
+
+impl MeetingWindow {
+    pub fn duration_mins(&self) -> i64 {
+        self.end_epoch.saturating_sub(self.start_epoch) / 60
+    }
+}
+
+/// Find meeting windows: stretches within the next
+/// `horizon_hours` (clamped 1..=[`MAX_MEETING_HORIZON_HOURS`])
+/// where every zone's local time stays inside
+/// `[work_start_minute, work_end_minute)` local minutes.
+///
+/// The horizon is scanned in `slot_mins` slots (clamped
+/// 15..=240); a slot counts only if its first and last
+/// second are inside working hours in every zone, so a
+/// DST transition mid-slot is judged by the offsets
+/// actually in effect. Consecutive good slots merge into
+/// one window; at most [`MAX_MEETING_WINDOWS`] return.
+/// An empty/invalid working-hours range, no zones, or
+/// more than [`MAX_WORLD_CLOCK_ZONES`] zones yields no
+/// windows rather than a guess.
+pub fn common_hours(
+    zones: &[&TzDatabase],
+    start_epoch: i64,
+    horizon_hours: u32,
+    slot_mins: u32,
+    work_start_minute: u16,
+    work_end_minute: u16,
+) -> Vec<MeetingWindow> {
+    if zones.is_empty()
+        || zones.len() > MAX_WORLD_CLOCK_ZONES
+        || work_start_minute >= work_end_minute
+        || work_end_minute > 1440
+    {
+        return Vec::new();
+    }
+    let horizon_mins = i64::from(horizon_hours.clamp(1, MAX_MEETING_HORIZON_HOURS)) * 60;
+    let slot_mins = i64::from(slot_mins.clamp(15, 240)).min(horizon_mins);
+    let slot_secs = slot_mins * 60;
+    let inside = |epoch: i64| {
+        zones.iter().all(|db| {
+            let local_minute =
+                (epoch.saturating_add(db.offset_at(epoch)).rem_euclid(86_400) / 60) as u16;
+            local_minute >= work_start_minute && local_minute < work_end_minute
+        })
+    };
+    let mut windows: Vec<MeetingWindow> = Vec::new();
+    let mut open: Option<i64> = None;
+    let mut elapsed_mins = 0i64;
+    while elapsed_mins + slot_mins <= horizon_mins {
+        let slot_start = start_epoch.saturating_add(elapsed_mins * 60);
+        let slot_end = slot_start.saturating_add(slot_secs);
+        let good = inside(slot_start) && inside(slot_end.saturating_sub(1));
+        match (good, open) {
+            (true, None) => open = Some(slot_start),
+            (false, Some(start)) => {
+                windows.push(MeetingWindow {
+                    start_epoch: start,
+                    end_epoch: slot_start,
+                });
+                open = None;
+                if windows.len() >= MAX_MEETING_WINDOWS {
+                    return windows;
+                }
+            }
+            _ => {}
+        }
+        elapsed_mins += slot_mins;
+    }
+    if let Some(start) = open {
+        if windows.len() < MAX_MEETING_WINDOWS {
+            windows.push(MeetingWindow {
+                start_epoch: start,
+                end_epoch: start_epoch.saturating_add(elapsed_mins * 60),
+            });
+        }
+    }
+    windows
+}
+
+// ------------------------------------------------- transition forecast
+
+/// Most transitions one forecast returns; a clock UI
+/// shows the next change or two, never a decade.
+pub const MAX_TRANSITION_FORECAST: usize = 32;
+
+/// One upcoming clock change in a zone: at `at_epoch`
+/// the offset/abbreviation switch from the `*_before`
+/// values to the `*_after` values.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TzTransition {
+    pub at_epoch: i64,
+    pub offset_before_secs: i64,
+    pub offset_after_secs: i64,
+    pub abbreviation_before: String,
+    pub abbreviation_after: String,
+    pub is_dst_after: bool,
+}
+
+impl TzTransition {
+    /// Signed clock shift: positive springs forward,
+    /// negative falls back.
+    pub fn shift_secs(&self) -> i64 {
+        self.offset_after_secs
+            .saturating_sub(self.offset_before_secs)
+    }
+
+    /// One-line summary for a clock/calendar UI, e.g.
+    /// `clocks move forward 1h to EDT (UTC-04:00)`.
+    pub fn summary(&self) -> String {
+        let shift = self.shift_secs();
+        let direction = if shift > 0 {
+            "forward"
+        } else if shift < 0 {
+            "back"
+        } else {
+            "sideways"
+        };
+        format!(
+            "clocks move {direction} {} to {} (UTC{})",
+            format_shift(shift),
+            self.abbreviation_after,
+            format_utc_offset(self.offset_after_secs)
+        )
+    }
+}
+
+/// `+05:30` / `-04:00` style offset, seconds shown only
+/// when nonzero (historical LMT offsets).
+fn format_utc_offset(offset_secs: i64) -> String {
+    let sign = if offset_secs < 0 { '-' } else { '+' };
+    let abs = offset_secs.saturating_abs();
+    if abs % 60 == 0 {
+        format!("{sign}{:02}:{:02}", abs / 3600, (abs % 3600) / 60)
+    } else {
+        format!(
+            "{sign}{:02}:{:02}:{:02}",
+            abs / 3600,
+            (abs % 3600) / 60,
+            abs % 60
+        )
+    }
+}
+
+/// `1h`, `30m`, `1h30m`, `45s` style shift magnitude.
+fn format_shift(shift_secs: i64) -> String {
+    let abs = shift_secs.saturating_abs();
+    let (h, m, s) = (abs / 3600, (abs % 3600) / 60, abs % 60);
+    let mut out = String::new();
+    if h > 0 {
+        out.push_str(&format!("{h}h"));
+    }
+    if m > 0 {
+        out.push_str(&format!("{m}m"));
+    }
+    if s > 0 || out.is_empty() {
+        out.push_str(&format!("{s}s"));
+    }
+    out
+}
+
+impl TzDatabase {
+    /// The next clock change strictly after `from_epoch`,
+    /// if the zone ever changes again.
+    pub fn next_transition(&self, from_epoch: i64) -> Option<TzTransition> {
+        self.upcoming_transitions(from_epoch, 1).into_iter().next()
+    }
+
+    /// Upcoming clock changes strictly after `from_epoch`,
+    /// soonest first, at most `count` (clamped to
+    /// [`MAX_TRANSITION_FORECAST`]).
+    ///
+    /// Sources, in order: the transition table, then —
+    /// past the last table entry — the POSIX footer rules
+    /// generated year by year, exactly as
+    /// [`TzDatabase::offset_at`] resolves them. A table
+    /// entry that changes nothing visible (same offset,
+    /// abbreviation, and DST flag) is not a clock change
+    /// and is skipped. A fixed zone, or one whose footer
+    /// is absent/malformed past its table, returns what
+    /// the table has and no invented changes. Pure and
+    /// bounded: the footer scan covers at most
+    /// `count + 3` years.
+    pub fn upcoming_transitions(&self, from_epoch: i64, count: usize) -> Vec<TzTransition> {
+        let count = count.min(MAX_TRANSITION_FORECAST);
+        if count == 0 {
+            return Vec::new();
+        }
+        let mut instants: Vec<i64> = self
+            .transitions
+            .iter()
+            .map(|&(at, _)| at)
+            .filter(|&at| at > from_epoch)
+            .collect();
+        // Footer rules govern past the last table entry
+        // (or for all times with no table). Generate the
+        // rule instants for a bounded span of years past
+        // whichever is later: `from_epoch` or the table.
+        if let Some(footer) = &self.footer {
+            if let Some(dst) = &footer.dst {
+                let threshold = match self.transitions.last() {
+                    Some(&(last_at, _)) => from_epoch.max(last_at),
+                    None => from_epoch,
+                };
+                let (year, _, _) = civil_from_days(threshold.div_euclid(86_400));
+                let years = i64::try_from(count).unwrap_or(0).saturating_add(3);
+                for y in year.saturating_sub(1)..=year.saturating_add(years) {
+                    for (rule, offset_before) in
+                        [(&dst.start, footer.std_offset), (&dst.end, dst.offset)]
+                    {
+                        let at = rule_instant(y, rule, offset_before);
+                        if at > threshold {
+                            instants.push(at);
+                        }
+                    }
+                }
+            }
+        }
+        instants.sort_unstable();
+        instants.dedup();
+        let mut out: Vec<TzTransition> = Vec::new();
+        for at in instants {
+            if out.len() >= count {
+                break;
+            }
+            // `at > from_epoch >= i64::MIN`, so `at - 1`
+            // cannot underflow; saturating for safety.
+            let before = self.resolve(at.saturating_sub(1));
+            let after = self.resolve(at);
+            if before.offset == after.offset
+                && before.is_dst == after.is_dst
+                && before.abbrev == after.abbrev
+            {
+                continue;
+            }
+            out.push(TzTransition {
+                at_epoch: at,
+                offset_before_secs: before.offset,
+                offset_after_secs: after.offset,
+                abbreviation_before: before.abbrev.to_string(),
+                abbreviation_after: after.abbrev.to_string(),
+                is_dst_after: after.is_dst,
+            });
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod transition_forecast_tests {
+    use super::*;
+
+    /// Minimal v1 tzfile builder: types + transitions, no
+    /// footer (mirrors the world-clock fixture style).
+    fn zone(types: &[(i32, u8, &'static str)], transitions: &[(i64, u8)]) -> TzDatabase {
+        let mut pool: Vec<u8> = Vec::new();
+        let mut offsets = Vec::new();
+        for (_, _, abbrev) in types {
+            offsets.push(pool.len() as u8);
+            pool.extend_from_slice(abbrev.as_bytes());
+            pool.push(0);
+        }
+        let mut b = Vec::new();
+        b.extend_from_slice(b"TZif");
+        b.push(0);
+        b.extend_from_slice(&[0u8; 15]);
+        for count in [
+            0u32,
+            0,
+            0,
+            transitions.len() as u32,
+            types.len() as u32,
+            pool.len() as u32,
+        ] {
+            b.extend_from_slice(&count.to_be_bytes());
+        }
+        for (at, _) in transitions {
+            b.extend_from_slice(&(*at as i32).to_be_bytes());
+        }
+        for (_, idx) in transitions {
+            b.push(*idx);
+        }
+        for (i, (offset, is_dst, _)) in types.iter().enumerate() {
+            b.extend_from_slice(&offset.to_be_bytes());
+            b.push(*is_dst);
+            b.push(offsets[i]);
+        }
+        b.extend_from_slice(&pool);
+        TzDatabase::parse(&b).unwrap()
+    }
+
+    // 2026-03-08T07:00Z spring forward, 2026-11-01T06:00Z back.
+    const SPRING: i64 = 1_772_953_200;
+    const FALL: i64 = 1_793_512_800;
+    const JAN: i64 = 1_768_478_400;
+
+    fn new_york() -> TzDatabase {
+        zone(
+            &[(-5 * 3600, 0, "EST"), (-4 * 3600, 1, "EDT")],
+            &[(SPRING, 1), (FALL, 0)],
+        )
+    }
+
+    #[test]
+    fn forecast_reads_table_in_order() {
+        let db = new_york();
+        let next = db.next_transition(JAN).unwrap();
+        assert_eq!(next.at_epoch, SPRING);
+        assert_eq!(next.shift_secs(), 3600);
+        assert!(next.is_dst_after);
+        assert_eq!(next.abbreviation_before, "EST");
+        assert_eq!(next.abbreviation_after, "EDT");
+        assert_eq!(next.summary(), "clocks move forward 1h to EDT (UTC-04:00)");
+        // Strictly after: at the spring instant the next
+        // change is the fall one, shifting back.
+        let both = db.upcoming_transitions(JAN, 10);
+        assert_eq!(both.len(), 2, "no footer, nothing invented");
+        assert_eq!(db.next_transition(SPRING).unwrap().at_epoch, FALL);
+        assert_eq!(both[1].shift_secs(), -3600);
+        assert_eq!(both[1].summary(), "clocks move back 1h to EST (UTC-05:00)");
+        assert!(db.next_transition(FALL).is_none());
+        assert!(db.upcoming_transitions(JAN, 0).is_empty());
+    }
+
+    #[test]
+    fn forecast_skips_noop_and_fixed_zones() {
+        // A transition into an identical type is not a
+        // clock change.
+        let db = zone(
+            &[(-5 * 3600, 0, "EST"), (-5 * 3600, 0, "EST")],
+            &[(SPRING, 1)],
+        );
+        assert!(db.next_transition(JAN).is_none());
+        // Fixed-offset zone never changes.
+        let db = zone(&[(9 * 3600, 0, "JST")], &[]);
+        assert!(db.upcoming_transitions(JAN, 5).is_empty());
+        // Abbreviation-only change still counts.
+        let db = zone(&[(0, 0, "GMT"), (0, 0, "UTC")], &[(SPRING, 1)]);
+        let next = db.next_transition(JAN).unwrap();
+        assert_eq!(next.shift_secs(), 0);
+        assert_eq!(next.abbreviation_after, "UTC");
+    }
+
+    #[test]
+    fn forecast_follows_footer_past_table() {
+        // v2 file: one table transition, then EST5EDT
+        // footer rules govern. Built byte-by-byte like the
+        // main fixture: v1 block, second header, 64-bit
+        // block, footer.
+        let types: [(i32, u8, &str); 2] = [(-5 * 3600, 0, "EST"), (-4 * 3600, 1, "EDT")];
+        let build = |wide: bool| {
+            let mut pool: Vec<u8> = Vec::new();
+            let mut offsets = Vec::new();
+            for (_, _, abbrev) in &types {
+                offsets.push(pool.len() as u8);
+                pool.extend_from_slice(abbrev.as_bytes());
+                pool.push(0);
+            }
+            let mut b = Vec::new();
+            b.extend_from_slice(b"TZif");
+            b.push(b'2');
+            b.extend_from_slice(&[0u8; 15]);
+            for count in [0u32, 0, 0, 1, 2, pool.len() as u32] {
+                b.extend_from_slice(&count.to_be_bytes());
+            }
+            if wide {
+                b.extend_from_slice(&SPRING.to_be_bytes());
+            } else {
+                b.extend_from_slice(&(SPRING as i32).to_be_bytes());
+            }
+            b.push(1);
+            for (i, (offset, is_dst, _)) in types.iter().enumerate() {
+                b.extend_from_slice(&offset.to_be_bytes());
+                b.push(*is_dst);
+                b.push(offsets[i]);
+            }
+            b.extend_from_slice(&pool);
+            b
+        };
+        let mut bytes = build(false);
+        bytes.extend_from_slice(&build(true));
+        bytes.extend_from_slice(b"\nEST5EDT,M3.2.0,M11.1.0\n");
+        let db = TzDatabase::parse(&bytes).unwrap();
+        // Past the table, footer years keep alternating:
+        // fall 2026, spring 2027, fall 2027, ...
+        let forecast = db.upcoming_transitions(SPRING, 4);
+        assert_eq!(forecast.len(), 4);
+        assert_eq!(forecast[0].at_epoch, FALL);
+        assert_eq!(forecast[0].abbreviation_after, "EST");
+        assert_eq!(forecast[1].abbreviation_after, "EDT");
+        assert!(forecast[1].at_epoch > forecast[0].at_epoch);
+        assert_eq!(forecast[2].abbreviation_after, "EST");
+        // Every forecast instant agrees with offset_at.
+        for t in &forecast {
+            assert_eq!(db.offset_at(t.at_epoch), t.offset_after_secs);
+            assert_eq!(db.offset_at(t.at_epoch - 1), t.offset_before_secs);
+        }
+        // Count clamps; hostile epochs never panic.
+        assert_eq!(
+            db.upcoming_transitions(JAN, usize::MAX).len(),
+            MAX_TRANSITION_FORECAST
+        );
+        let _ = db.upcoming_transitions(i64::MAX - 1, 4);
+        let _ = db.upcoming_transitions(i64::MIN, 4);
+    }
+}
+
+#[cfg(test)]
+mod world_clock_tests {
+    use super::*;
+
+    /// Minimal v1 tzfile: one fixed-offset type, no
+    /// transitions.
+    fn fixed_zone(offset_secs: i32, abbrev: &'static str) -> TzDatabase {
+        let mut b = Vec::new();
+        b.extend_from_slice(b"TZif");
+        b.push(0);
+        b.extend_from_slice(&[0u8; 15]);
+        for count in [0u32, 0, 0, 0, 1, (abbrev.len() + 1) as u32] {
+            b.extend_from_slice(&count.to_be_bytes());
+        }
+        b.extend_from_slice(&offset_secs.to_be_bytes());
+        b.push(0); // not DST
+        b.push(0); // abbreviation index
+        b.extend_from_slice(abbrev.as_bytes());
+        b.push(0);
+        TzDatabase::parse(&b).unwrap()
+    }
+
+    // 2026-01-15T20:00:00Z.
+    const EVENING_UTC: i64 = 1_768_507_200;
+
+    #[test]
+    fn world_clock_rows_day_shift_and_home_diff() {
+        let home = fixed_zone(-5 * 3600, "EST");
+        let london = fixed_zone(0, "GMT");
+        let tokyo = fixed_zone(9 * 3600, "JST");
+        let rows = world_clock(
+            &[("Home", &home), ("London", &london), ("Tokyo", &tokyo)],
+            EVENING_UTC,
+            0,
+        );
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].local_hhmm(), "15:00");
+        assert_eq!(rows[0].day_shift, 0);
+        assert_eq!(rows[0].diff_from_home_secs, 0);
+        assert_eq!(rows[1].local_hhmm(), "20:00");
+        assert_eq!(rows[1].diff_from_home_secs, 5 * 3600);
+        // 20:00 UTC is 05:00 tomorrow in Tokyo.
+        assert_eq!(rows[2].local_hhmm(), "05:00");
+        assert_eq!(rows[2].day_shift, 1);
+        assert_eq!(rows[2].abbreviation, "JST");
+        // Early UTC is still yesterday at home.
+        let rows = world_clock(&[("Home", &home)], EVENING_UTC - 18 * 3600, 99);
+        assert_eq!(rows[0].local_hhmm(), "21:00");
+        assert_eq!(rows[0].day_shift, -1);
+    }
+
+    #[test]
+    fn world_clock_caps_and_cleans_labels() {
+        let zone = fixed_zone(0, "GMT");
+        let many: Vec<(&str, &TzDatabase)> = (0..100).map(|_| ("Z", &zone)).collect();
+        assert_eq!(
+            world_clock(&many, EVENING_UTC, 0).len(),
+            MAX_WORLD_CLOCK_ZONES
+        );
+        assert!(world_clock(&[], EVENING_UTC, 0).is_empty());
+        let long = "x".repeat(200);
+        let rows = world_clock(
+            &[("Bad\u{202e}\nLabel", &zone), ("", &zone), (&long, &zone)],
+            i64::MAX,
+            0,
+        );
+        assert_eq!(rows[0].label, "BadLabel");
+        assert_eq!(rows[1].label, "Zone 2");
+        assert_eq!(rows[2].label.chars().count(), MAX_ZONE_LABEL_CHARS);
+    }
+
+    #[test]
+    fn common_hours_overlap_merges_slots() {
+        let est = fixed_zone(-5 * 3600, "EST");
+        let gmt = fixed_zone(0, "GMT");
+        // From 2026-01-15T00:00Z, 9–17 in both EST and GMT
+        // overlaps 14:00–17:00 UTC each day.
+        let midnight = EVENING_UTC - 20 * 3600;
+        let windows = common_hours(&[&est, &gmt], midnight, 48, 30, 9 * 60, 17 * 60);
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].start_epoch, midnight + 14 * 3600);
+        assert_eq!(windows[0].end_epoch, midnight + 17 * 3600);
+        assert_eq!(windows[0].duration_mins(), 180);
+        assert_eq!(windows[1].start_epoch, midnight + 38 * 3600);
+        // Tokyo added: no 9–17 overlap with EST+GMT.
+        let tokyo = fixed_zone(9 * 3600, "JST");
+        assert!(common_hours(&[&est, &gmt, &tokyo], midnight, 48, 30, 9 * 60, 17 * 60).is_empty());
+        // One zone, full-day working hours: one merged window.
+        let windows = common_hours(&[&gmt], midnight, 24, 60, 0, 1440);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].duration_mins(), 24 * 60);
+    }
+
+    #[test]
+    fn common_hours_bounds_and_invalid_inputs() {
+        let gmt = fixed_zone(0, "GMT");
+        // Invalid ranges / zone counts guess nothing.
+        assert!(common_hours(&[], 0, 24, 30, 540, 1020).is_empty());
+        assert!(common_hours(&[&gmt], 0, 24, 30, 1020, 540).is_empty());
+        assert!(common_hours(&[&gmt], 0, 24, 30, 540, 1441).is_empty());
+        let many: Vec<&TzDatabase> = (0..=MAX_WORLD_CLOCK_ZONES).map(|_| &gmt).collect();
+        assert!(common_hours(&many, 0, 24, 30, 540, 1020).is_empty());
+        // Hostile horizon/slot/epoch values clamp, never panic
+        // or scan unboundedly.
+        let windows = common_hours(&[&gmt], i64::MAX - 3600, u32::MAX, 0, 0, 1440);
+        assert!(windows.len() <= MAX_MEETING_WINDOWS);
+        let windows = common_hours(&[&gmt], 0, 0, u32::MAX, 0, 1440);
+        assert_eq!(windows.len(), 1);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1456,5 +2099,30 @@ mod proof13_tests {
             TzDatabase::parse(&v1_with_pool(b"E\x01ST\0")).is_err(),
             "control abbreviation accepted"
         );
+    }
+}
+
+#[cfg(test)]
+mod path_echo_pin_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    fn hostile_path() -> PathBuf {
+        PathBuf::from(format!("/tmp/\n\u{1b}{}", "x".repeat(100_000)))
+    }
+
+    fn assert_bounded_row(row: &str) {
+        assert!(row.len() < 600, "row grew to {} bytes", row.len());
+        assert!(row.contains('…'), "missing truncation marker: {row}");
+        assert!(!row.contains('\u{1b}'), "raw ESC in row: {row:?}");
+        assert!(!row.contains('\n'), "raw LF in row: {row:?}");
+    }
+
+    #[test]
+    fn load_row_bounds_hostile_path() {
+        let row = TzDatabase::load(&hostile_path()).unwrap_err();
+        assert_bounded_row(&row);
+        let row = TzDatabase::load(Path::new("/tmp")).unwrap_err();
+        assert!(row.contains("\"/tmp\""), "{row}");
     }
 }

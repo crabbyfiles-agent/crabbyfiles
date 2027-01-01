@@ -9,6 +9,7 @@ shape is missing. Secret env values must never be printed.
 """
 
 import os
+import platform
 import shutil
 import subprocess
 import tempfile
@@ -287,6 +288,35 @@ class SigningReadinessTests(unittest.TestCase):
         proc = self.run_script()
         self.assertIn("exactly 3 YAML", proc.stdout)
         self.assertNotIn("submittable (real hash", proc.stdout)
+
+
+    def test_posix_signtool_and_codesign_names_not_ready(self):
+        # On POSIX, `signtool` is normally the NSS jar signer
+        # (observed /usr/bin/signtool on Linux), not the Windows
+        # SDK Authenticode tool, and a non-Darwin `codesign` is
+        # not Apple's. Neither name alone may read as [ready].
+        if platform.system() == "Windows":
+            self.skipTest("name-collision guard is POSIX only")
+        self.write_keys("None", "None")
+        fake_bin = self.root / "fake-bin"
+        fake_bin.mkdir()
+        for name in ("signtool", "codesign"):
+            tool = fake_bin / name
+            tool.write_text("#!/bin/sh\nexit 0\n")
+            tool.chmod(0o755)
+        proc = self.run_script(env_extra={
+            "PATH": str(fake_bin) + os.pathsep + os.environ["PATH"]})
+        self.assertNotIn("[ready]   signtool", proc.stdout)
+        if shutil.which("osslsigncode"):
+            # Real POSIX Authenticode tool present: it, not the
+            # fake signtool, is the ready line.
+            self.assertIn("[ready]   osslsigncode found", proc.stdout)
+        else:
+            self.assertIn("is not counted as Authenticode tooling",
+                          proc.stdout)
+        if platform.system() != "Darwin":
+            self.assertNotIn("[ready]   codesign", proc.stdout)
+            self.assertIn("is not counted (not Darwin", proc.stdout)
 
 
 if __name__ == "__main__":

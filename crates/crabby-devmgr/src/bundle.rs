@@ -297,16 +297,24 @@ impl Prefs {
         home: Option<&std::ffi::OsStr>,
     ) -> Option<PathBuf> {
         if let Some(p) = override_path {
+            // Bound the component walks in load/save: each
+            // ancestor stat copies the remaining path, so a
+            // mega-component env path was quadratic.
+            if p.len() > 4096 {
+                return None;
+            }
             let p = PathBuf::from(p);
             return (p.is_absolute()
                 && p.file_name().and_then(|n| n.to_str()) == Some("devmgr.conf"))
             .then_some(p);
         }
         let base = xdg
+            .filter(|p| p.len() <= 4096)
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .or_else(|| {
-                home.map(PathBuf::from)
+                home.filter(|p| p.len() <= 4096)
+                    .map(PathBuf::from)
                     .filter(|h| h.is_absolute())
                     .map(|h| h.join(".config"))
             })?;

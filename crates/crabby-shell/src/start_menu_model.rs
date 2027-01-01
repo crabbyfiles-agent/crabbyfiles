@@ -165,7 +165,10 @@ impl StartPins {
         }
         let label = clean_label(label, 64).ok_or("invalid label")?;
         if self.is_pinned(&app_id) {
-            return Err(format!("'{app_id}' is already pinned"));
+            return Err(format!(
+                "'{app_id:?}' is already pinned",
+                app_id = crate::core::bounded_echo(&app_id)
+            ));
         }
         if self.pins.len() >= MAX_START_PINS {
             return Err("pinned grid is full".into());
@@ -181,7 +184,12 @@ impl StartPins {
             .pins
             .iter()
             .position(|p| p.app_id == app_id)
-            .ok_or_else(|| format!("'{app_id}' is not pinned"))?;
+            .ok_or_else(|| {
+                format!(
+                    "'{app_id:?}' is not pinned",
+                    app_id = crate::core::bounded_echo(&app_id)
+                )
+            })?;
         self.pins.remove(pos);
         self.order.retain(|o| o != &app_id);
         if let Some(fi) = self.folder_of(&app_id) {

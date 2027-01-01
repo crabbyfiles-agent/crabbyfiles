@@ -1325,6 +1325,257 @@ impl SearchOverlay {
     }
 }
 
+// ------------------------------------------------------------- pinned results
+
+pub const MAX_PINNED_RESULTS: usize = 24;
+pub const PINNED_HEADER: &str = "crabby-search-pins\t1";
+
+/// A result the user pinned to the overlay home. Identity is
+/// (kind, id); title/subtitle are display snapshots, cleaned
+/// on the way in and out. History/journal rows cannot pin:
+/// re-running a query or an undo is not a destination.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PinnedResult {
+    pub kind: ResultKind,
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+}
+
+impl PinnedResult {
+    pub fn from_result(r: &SearchResult) -> Option<PinnedResult> {
+        if matches!(
+            r.intent,
+            Intent::RunQuery { .. } | Intent::SettingsJournal { .. }
+        ) {
+            return None;
+        }
+        Some(PinnedResult {
+            kind: r.kind,
+            id: clean(&r.id, 512)?,
+            title: clean(&r.title, 256)?,
+            subtitle: clean(&r.subtitle, 256).unwrap_or_else(|| r.kind.label().into()),
+        })
+    }
+    /// Rebuild the activation intent from identity alone.
+    /// `None` for an id that no longer parses (stale pin).
+    pub fn intent(&self) -> Option<Intent> {
+        match self.kind {
+            ResultKind::App => Some(Intent::LaunchApp {
+                id: self.id.clone(),
+            }),
+            ResultKind::Setting => Some(Intent::OpenSetting {
+                link: self.id.clone(),
+            }),
+            ResultKind::Recent => Some(Intent::OpenRecent {
+                id: self.id.clone(),
+            }),
+            ResultKind::Action => {
+                if let Some(panel) = self.id.strip_prefix("panel:") {
+                    Panel::from_id(panel).map(|panel| Intent::OpenPanel { panel })
+                } else {
+                    ShellAction::from_id(&self.id).map(|action| Intent::RunShellAction { action })
+                }
+            }
+        }
+    }
+    pub fn to_result(&self) -> Option<SearchResult> {
+        Some(SearchResult {
+            kind: self.kind,
+            id: self.id.clone(),
+            title: self.title.clone(),
+            subtitle: self.subtitle.clone(),
+            score: 0,
+            highlights: Vec::new(),
+            intent: self.intent()?,
+        })
+    }
+}
+
+/// Ordered pinned-results store with bounded, forgiving
+/// persistence (same line-format family as search history).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PinnedResults {
+    pins: Vec<PinnedResult>,
+}
+
+fn pin_escape(v: &str) -> String {
+    v.replace('%', "%25")
+        .replace('\t', "%09")
+        .replace('\n', "%0A")
+        .replace('\r', "%0D")
+}
+fn pin_unescape(v: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut chars = v.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        match (chars.next(), chars.next()) {
+            (Some('2'), Some('5')) => out.push('%'),
+            (Some('0'), Some('9')) => out.push('\t'),
+            (Some('0'), Some('A')) => out.push('\n'),
+            (Some('0'), Some('D')) => out.push('\r'),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+impl PinnedResults {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn pins(&self) -> &[PinnedResult] {
+        &self.pins
+    }
+    pub fn len(&self) -> usize {
+        self.pins.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.pins.is_empty()
+    }
+    pub fn contains(&self, kind: ResultKind, id: &str) -> bool {
+        self.pins.iter().any(|p| p.kind == kind && p.id == id)
+    }
+    /// Ids for `SearchCorpus::pinned_ids` (federation boost).
+    pub fn pinned_ids(&self) -> Vec<String> {
+        self.pins.iter().map(|p| p.id.clone()).collect()
+    }
+
+    /// Pin a result (refreshing its snapshot if already
+    /// pinned). `false` at capacity or for unpinnable rows.
+    pub fn pin(&mut self, r: &SearchResult) -> bool {
+        let Some(pin) = PinnedResult::from_result(r) else {
+            return false;
+        };
+        if let Some(existing) = self
+            .pins
+            .iter_mut()
+            .find(|p| p.kind == pin.kind && p.id == pin.id)
+        {
+            *existing = pin;
+            return true;
+        }
+        if self.pins.len() >= MAX_PINNED_RESULTS {
+            return false;
+        }
+        self.pins.push(pin);
+        true
+    }
+    pub fn unpin(&mut self, kind: ResultKind, id: &str) -> bool {
+        let before = self.pins.len();
+        self.pins.retain(|p| !(p.kind == kind && p.id == id));
+        self.pins.len() != before
+    }
+    /// Toggle from a live result; returns the new state.
+    pub fn toggle(&mut self, r: &SearchResult) -> Option<bool> {
+        if self.contains(r.kind, &r.id) {
+            self.unpin(r.kind, &r.id);
+            Some(false)
+        } else if self.pin(r) {
+            Some(true)
+        } else {
+            None
+        }
+    }
+    pub fn move_pin(&mut self, kind: ResultKind, id: &str, to_index: usize) -> bool {
+        let Some(pos) = self.pins.iter().position(|p| p.kind == kind && p.id == id) else {
+            return false;
+        };
+        if to_index >= self.pins.len() {
+            return false;
+        }
+        let pin = self.pins.remove(pos);
+        self.pins.insert(to_index, pin);
+        true
+    }
+    pub fn clear(&mut self) {
+        self.pins.clear();
+    }
+
+    /// Home group for the empty-query overlay, honouring the
+    /// filter tab. Stale pins (unparseable intent) are
+    /// skipped, not rendered as dead rows.
+    pub fn group(&self, filter: SearchFilter) -> Option<ResultGroup> {
+        let results: Vec<SearchResult> = self
+            .pins
+            .iter()
+            .filter(|p| filter.accepts(p.kind))
+            .filter_map(PinnedResult::to_result)
+            .take(filter.cap())
+            .collect();
+        if results.is_empty() {
+            return None;
+        }
+        let total = self.pins.iter().filter(|p| filter.accepts(p.kind)).count();
+        Some(ResultGroup {
+            kind: ResultKind::Action,
+            results,
+            total,
+        })
+    }
+
+    pub fn to_text(&self) -> String {
+        let mut out = String::from(PINNED_HEADER);
+        out.push('\n');
+        for p in &self.pins {
+            out.push_str(&format!(
+                "pin\t{}\t{}\t{}\t{}\n",
+                p.kind.id(),
+                pin_escape(&p.id),
+                pin_escape(&p.title),
+                pin_escape(&p.subtitle)
+            ));
+        }
+        out
+    }
+    /// Bounded parse: junk/duplicate/over-cap lines skipped,
+    /// headerless text yields an empty store.
+    pub fn parse(text: &str) -> PinnedResults {
+        let mut lines = text.lines().take(4096);
+        if lines.next() != Some(PINNED_HEADER) {
+            return PinnedResults::new();
+        }
+        let mut store = PinnedResults::new();
+        for line in lines {
+            if store.pins.len() >= MAX_PINNED_RESULTS {
+                break;
+            }
+            let mut f = line.split('\t');
+            if f.next() != Some("pin") {
+                continue;
+            }
+            let (Some(kind), Some(id), Some(title), Some(subtitle)) =
+                (f.next(), f.next(), f.next(), f.next())
+            else {
+                continue;
+            };
+            let Some(kind) = ResultKind::from_id(kind) else {
+                continue;
+            };
+            let (Some(id), Some(title), Some(subtitle)) = (
+                pin_unescape(id).and_then(|v| clean(&v, 512)),
+                pin_unescape(title).and_then(|v| clean(&v, 256)),
+                pin_unescape(subtitle).and_then(|v| clean(&v, 256)),
+            ) else {
+                continue;
+            };
+            if !store.contains(kind, &id) {
+                store.pins.push(PinnedResult {
+                    kind,
+                    id,
+                    title,
+                    subtitle,
+                });
+            }
+        }
+        store
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2194,5 +2445,328 @@ mod chief0741_tests {
             h.entries()[MAX_HISTORY - 1],
             format!("q{}", MAX_HISTORY - 2)
         );
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+    fn result(kind: ResultKind, id: &str, intent: Intent) -> SearchResult {
+        SearchResult {
+            kind,
+            id: id.into(),
+            title: "Files".into(),
+            subtitle: "App".into(),
+            score: 9,
+            highlights: Vec::new(),
+            intent,
+        }
+    }
+    #[test]
+    fn pins_toggle_persist_and_render_home_group() {
+        let app = result(
+            ResultKind::App,
+            "files",
+            Intent::LaunchApp { id: "files".into() },
+        );
+        let panel = result(
+            ResultKind::Action,
+            "panel:search",
+            Intent::OpenPanel {
+                panel: Panel::Search,
+            },
+        );
+        let hist = result(
+            ResultKind::Action,
+            "history:x",
+            Intent::RunQuery { query: "x".into() },
+        );
+        let mut pins = PinnedResults::new();
+        assert_eq!(pins.toggle(&app), Some(true));
+        assert!(pins.pin(&panel));
+        assert!(!pins.pin(&hist));
+        assert!(pins.move_pin(ResultKind::Action, "panel:search", 0));
+        let text = pins.to_text();
+        assert_eq!(PinnedResults::parse(&text), pins);
+        let group = pins.group(SearchFilter::All).unwrap();
+        assert_eq!(group.results.len(), 2);
+        assert_eq!(
+            group.results[0].intent,
+            Intent::OpenPanel {
+                panel: Panel::Search
+            }
+        );
+        assert_eq!(pins.pinned_ids(), ["panel:search", "files"]);
+        assert_eq!(pins.toggle(&app), Some(false));
+        assert_eq!(pins.len(), 1);
+    }
+    #[test]
+    fn pins_parse_junk_and_cap() {
+        assert!(PinnedResults::parse("junk").is_empty());
+        let mut text = String::from(PINNED_HEADER);
+        text.push('\n');
+        for i in 0..40 {
+            text.push_str(&format!("pin\tapps\tapp{i}\tTitle {i}\tSub\n"));
+        }
+        text.push_str("pin\tapps\tapp0\tDup\tSub\npin\tbogus\tx\tT\tS\n");
+        assert_eq!(PinnedResults::parse(&text).len(), MAX_PINNED_RESULTS);
+    }
+}
+
+// ---------------------------------------------------------------- result-set diff
+
+/// Most rows one side of a [`diff_result_groups`] comparison
+/// examines. Groups are host-supplied, so a forged or flooded
+/// corpus must not make a change digest scan without limit;
+/// rows past the cap are reported as unscanned.
+pub const MAX_DIFF_SCAN_ROWS: usize = 1_024;
+/// Longest result id a diff will key on, in chars. Longer (or
+/// empty) ids are counted invalid and skipped rather than
+/// hashed, so one hostile row cannot dominate the digest.
+pub const MAX_DIFF_ID_CHARS: usize = 512;
+
+/// Per-kind change counts in a [`ResultSetDiff`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KindDiff {
+    pub kind: Option<ResultKind>,
+    pub added: usize,
+    pub removed: usize,
+    pub kept: usize,
+    /// Kept rows whose flattened rank changed.
+    pub moved: usize,
+    /// Kept rows whose score changed.
+    pub score_changed: usize,
+}
+
+/// Counts-only difference between two rendered result sets,
+/// for a surface that refreshes under the user ("3 new, 1
+/// removed") and for regression checks that ranking did not
+/// churn. Identity is `(kind, id)`; titles, subtitles, and
+/// ids themselves are never carried into the digest, so it
+/// is safe to log. Ranks are flattened positions across
+/// groups in supplied order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResultSetDiff {
+    pub added: usize,
+    pub removed: usize,
+    pub kept: usize,
+    pub moved: usize,
+    pub score_changed: usize,
+    /// Largest absolute rank shift among kept rows.
+    pub max_rank_shift: usize,
+    /// Largest absolute score change among kept rows,
+    /// saturating (scores are host-supplied `u32`s).
+    pub max_score_delta: u32,
+    /// Whether the first flattened row's identity changed
+    /// (including appearing or disappearing).
+    pub head_changed: bool,
+    /// Duplicate `(kind, id)` rows skipped, first copy wins,
+    /// summed over both sides.
+    pub duplicates: usize,
+    /// Empty/over-long id rows skipped, summed over both sides.
+    pub invalid: usize,
+    /// Rows past [`MAX_DIFF_SCAN_ROWS`] on either side.
+    pub unscanned: usize,
+    /// Per-kind counts in [`ResultKind::ALL`] order.
+    pub by_kind: Vec<KindDiff>,
+}
+
+impl ResultSetDiff {
+    pub fn is_unchanged(&self) -> bool {
+        self.added == 0 && self.removed == 0 && self.moved == 0 && self.score_changed == 0
+    }
+    /// One bounded counts-only line; no result text or ids.
+    pub fn summary(&self) -> String {
+        if self.is_unchanged() {
+            return format!("results unchanged ({} kept)", self.kept);
+        }
+        format!(
+            "results: {} added, {} removed, {} kept, {} moved, {} rescored",
+            self.added, self.removed, self.kept, self.moved, self.score_changed
+        )
+    }
+}
+
+/// Index one side of a diff: identity -> (rank, score, kind),
+/// first copy wins. Returns the map, the head identity, and
+/// (duplicates, invalid, unscanned) tallies.
+#[allow(clippy::type_complexity)]
+fn diff_index(
+    groups: &[ResultGroup],
+) -> (
+    std::collections::HashMap<(ResultKind, String), (usize, u32)>,
+    Option<(ResultKind, String)>,
+    (usize, usize, usize),
+) {
+    let mut map = std::collections::HashMap::new();
+    let mut head = None;
+    let (mut duplicates, mut invalid, mut unscanned) = (0usize, 0usize, 0usize);
+    let mut rank = 0usize;
+    for result in groups.iter().flat_map(|g| g.results.iter()) {
+        if rank >= MAX_DIFF_SCAN_ROWS {
+            unscanned = unscanned.saturating_add(1);
+            continue;
+        }
+        let this_rank = rank;
+        rank += 1;
+        if result.id.is_empty()
+            || result.id.chars().take(MAX_DIFF_ID_CHARS + 1).count() > MAX_DIFF_ID_CHARS
+        {
+            invalid = invalid.saturating_add(1);
+            continue;
+        }
+        let key = (result.kind, result.id.clone());
+        if map.contains_key(&key) {
+            duplicates = duplicates.saturating_add(1);
+            continue;
+        }
+        if head.is_none() {
+            head = Some(key.clone());
+        }
+        map.insert(key, (this_rank, result.score));
+    }
+    (map, head, (duplicates, invalid, unscanned))
+}
+
+/// Diff two result sets (`before` -> `after`). Deterministic:
+/// counts do not depend on hash iteration order, per-kind
+/// rows follow [`ResultKind::ALL`], and duplicate identities
+/// resolve first-wins on each side. Each side scans at most
+/// [`MAX_DIFF_SCAN_ROWS`] rows, so the work is bounded and
+/// linear in the capped input — no quadratic rescans.
+pub fn diff_result_groups(before: &[ResultGroup], after: &[ResultGroup]) -> ResultSetDiff {
+    let (old, old_head, (dup_old, inv_old, unsc_old)) = diff_index(before);
+    let (new, new_head, (dup_new, inv_new, unsc_new)) = diff_index(after);
+    let mut diff = ResultSetDiff {
+        head_changed: old_head != new_head,
+        duplicates: dup_old.saturating_add(dup_new),
+        invalid: inv_old.saturating_add(inv_new),
+        unscanned: unsc_old.saturating_add(unsc_new),
+        by_kind: ResultKind::ALL
+            .iter()
+            .map(|k| KindDiff {
+                kind: Some(*k),
+                ..KindDiff::default()
+            })
+            .collect(),
+        ..ResultSetDiff::default()
+    };
+    let bump = |diff: &mut ResultSetDiff, kind: ResultKind, f: fn(&mut KindDiff)| {
+        if let Some(row) = diff.by_kind.iter_mut().find(|r| r.kind == Some(kind)) {
+            f(row);
+        }
+    };
+    for (key, (new_rank, new_score)) in &new {
+        match old.get(key) {
+            None => {
+                diff.added = diff.added.saturating_add(1);
+                bump(&mut diff, key.0, |r| r.added = r.added.saturating_add(1));
+            }
+            Some((old_rank, old_score)) => {
+                diff.kept = diff.kept.saturating_add(1);
+                bump(&mut diff, key.0, |r| r.kept = r.kept.saturating_add(1));
+                if old_rank != new_rank {
+                    diff.moved = diff.moved.saturating_add(1);
+                    diff.max_rank_shift = diff.max_rank_shift.max(old_rank.abs_diff(*new_rank));
+                    bump(&mut diff, key.0, |r| r.moved = r.moved.saturating_add(1));
+                }
+                if old_score != new_score {
+                    diff.score_changed = diff.score_changed.saturating_add(1);
+                    diff.max_score_delta = diff.max_score_delta.max(old_score.abs_diff(*new_score));
+                    bump(&mut diff, key.0, |r| {
+                        r.score_changed = r.score_changed.saturating_add(1)
+                    });
+                }
+            }
+        }
+    }
+    for key in old.keys() {
+        if !new.contains_key(key) {
+            diff.removed = diff.removed.saturating_add(1);
+            bump(&mut diff, key.0, |r| {
+                r.removed = r.removed.saturating_add(1)
+            });
+        }
+    }
+    diff
+}
+
+#[cfg(test)]
+mod notify_search_session_scope_tests {
+    use super::*;
+    fn row(kind: ResultKind, id: &str, score: u32) -> SearchResult {
+        SearchResult {
+            kind,
+            id: id.into(),
+            title: "secret-title".into(),
+            subtitle: "secret-sub".into(),
+            score,
+            highlights: Vec::new(),
+            intent: Intent::LaunchApp { id: id.into() },
+        }
+    }
+    fn group(kind: ResultKind, results: Vec<SearchResult>) -> ResultGroup {
+        let total = results.len();
+        ResultGroup {
+            kind,
+            results,
+            total,
+        }
+    }
+    #[test]
+    fn diff_counts_added_removed_moved_rescored() {
+        let before = vec![
+            group(
+                ResultKind::App,
+                vec![row(ResultKind::App, "a", 10), row(ResultKind::App, "b", 9)],
+            ),
+            group(ResultKind::Recent, vec![row(ResultKind::Recent, "r", 5)]),
+        ];
+        let after = vec![
+            group(
+                ResultKind::App,
+                vec![row(ResultKind::App, "b", 12), row(ResultKind::App, "c", 8)],
+            ),
+            group(ResultKind::Recent, vec![row(ResultKind::Recent, "r", 5)]),
+        ];
+        let diff = diff_result_groups(&before, &after);
+        assert_eq!((diff.added, diff.removed, diff.kept), (1, 1, 2));
+        assert_eq!((diff.moved, diff.score_changed), (1, 1));
+        assert_eq!(diff.max_rank_shift, 1);
+        assert_eq!(diff.max_score_delta, 3);
+        assert!(diff.head_changed);
+        assert!(!diff.is_unchanged());
+        assert!(!diff.summary().contains("secret"));
+        let apps = diff.by_kind[0];
+        assert_eq!((apps.added, apps.removed, apps.kept), (1, 1, 1));
+        assert!(diff_result_groups(&before, &before).is_unchanged());
+    }
+    #[test]
+    fn diff_duplicates_first_wins_and_invalid_counted() {
+        let before = vec![group(
+            ResultKind::App,
+            vec![
+                row(ResultKind::App, "a", 10),
+                row(ResultKind::App, "a", 99),
+                row(ResultKind::App, "", 1),
+                row(ResultKind::App, &"x".repeat(MAX_DIFF_ID_CHARS + 1), 1),
+            ],
+        )];
+        let after = vec![group(ResultKind::App, vec![row(ResultKind::App, "a", 10)])];
+        let diff = diff_result_groups(&before, &after);
+        assert_eq!((diff.duplicates, diff.invalid), (1, 2));
+        assert_eq!((diff.kept, diff.score_changed), (1, 0));
+        assert!(!diff.head_changed);
+    }
+    #[test]
+    fn diff_flood_is_bounded() {
+        let rows: Vec<SearchResult> = (0..(MAX_DIFF_SCAN_ROWS + 250))
+            .map(|i| row(ResultKind::App, &format!("app{i}"), i as u32))
+            .collect();
+        let flooded = vec![group(ResultKind::App, rows)];
+        let diff = diff_result_groups(&flooded, &[]);
+        assert_eq!(diff.removed, MAX_DIFF_SCAN_ROWS);
+        assert_eq!(diff.unscanned, 250);
+        assert!(diff_result_groups(&[], &[]).is_unchanged());
     }
 }

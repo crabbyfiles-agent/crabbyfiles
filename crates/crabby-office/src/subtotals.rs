@@ -109,6 +109,11 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
             ));
         }
     }
+    if crate::credential_shaped(text) {
+        return Err(format!(
+            "subtotals {what} carries credential-shaped material; refusing to store secrets"
+        ));
+    }
     // URL credentials, with or without a scheme: an authority
     // carrying '@' (or an encoded separator) before the path.
     for marker in ["://", "//"] {
@@ -193,6 +198,12 @@ impl DataRow {
     }
     /// Spec: `label:group:value`.
     pub fn parse_spec(spec: &str) -> Result<DataRow, String> {
+        if spec.len() > crate::MAX_SPEC_BYTES {
+            return Err(format!(
+                "spec over {} bytes; refusing, not truncating",
+                crate::MAX_SPEC_BYTES
+            ));
+        }
         let parts: Vec<&str> = spec.split(':').collect();
         if parts.len() != 3 {
             return Err(format!("row spec {spec:?} wants label:group:value"));
@@ -233,6 +244,12 @@ impl OutlineGroup {
     }
     /// Spec: `group:level:collapsed(yes|no)`.
     pub fn parse_spec(spec: &str) -> Result<OutlineGroup, String> {
+        if spec.len() > crate::MAX_SPEC_BYTES {
+            return Err(format!(
+                "spec over {} bytes; refusing, not truncating",
+                crate::MAX_SPEC_BYTES
+            ));
+        }
         let parts: Vec<&str> = spec.split(':').collect();
         if parts.len() != 3 {
             return Err(format!("outline spec {spec:?} wants group:level:collapsed"));

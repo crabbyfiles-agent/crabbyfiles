@@ -95,7 +95,8 @@ fn validate_name(what: &str, name: &str) -> Result<(), String> {
         })
     {
         return Err(format!(
-            "invalid {what}: {name:?} (non-empty, at most 64 bytes, no control characters)"
+            "invalid {what}: {name:?} (non-empty, at most 64 bytes, no control characters)",
+            name = crate::core::bounded_echo(name)
         ));
     }
     Ok(())
@@ -114,7 +115,8 @@ fn validate_app(app: Option<&str>) -> Result<(), String> {
             })
         {
             return Err(format!(
-                "invalid app: {app:?} (non-empty, at most 96 bytes, no control characters)"
+                "invalid app: {app:?} (non-empty, at most 96 bytes, no control characters)",
+                app = crate::core::bounded_echo(app)
             ));
         }
         if app.trim().eq_ignore_ascii_case("none") {
@@ -175,7 +177,10 @@ fn validate_date(date: &str) -> Result<(), String> {
     if valid {
         Ok(())
     } else {
-        Err(format!("invalid date: {date:?} (YYYY-MM-DD)"))
+        Err(format!(
+            "invalid date: {date:?} (YYYY-MM-DD)",
+            date = crate::core::bounded_echo(&date)
+        ))
     }
 }
 
@@ -190,7 +195,10 @@ fn validate_inputs(
     // serialization separators) or the reserved sentinel must
     // not publish a verdict readers would trust (proof36).
     if child.contains(['=', ':']) || child.eq_ignore_ascii_case("none") {
-        return Err(format!("invalid child: {child:?}"));
+        return Err(format!(
+            "invalid child: {child:?}",
+            child = crate::core::bounded_echo(&child)
+        ));
     }
     validate_date(date)?;
     if hour > 23 {
@@ -259,7 +267,9 @@ fn render_body_launch(
         if let Some(supplied) = category {
             if supplied != blocked {
                 return Err(format!(
-                    "category mismatch: decision blocked {blocked:?}, caller supplied {supplied:?}"
+                    "category mismatch: decision blocked {blocked:?}, caller supplied {supplied:?}",
+                    supplied = crate::core::bounded_echo(&supplied),
+                    blocked = crate::core::bounded_echo(blocked)
                 ));
             }
         }
@@ -291,7 +301,8 @@ fn render_body_launch(
             if let Some(supplied) = app {
                 if supplied != refused {
                     return Err(format!(
-                        "app identity mismatch: decision refused {refused:?}, caller supplied {supplied:?}"
+                        "app identity mismatch: decision refused {refused:?}, caller supplied {supplied:?}", supplied = crate::core::bounded_echo(&supplied),
+                        refused = crate::core::bounded_echo(refused)
                     ));
                 }
             }

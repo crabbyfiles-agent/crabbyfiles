@@ -100,6 +100,11 @@ fn valid_label_max(text: &str, what: &str, max: usize) -> Result<(), String> {
             ));
         }
     }
+    if crate::credential_shaped(text) {
+        return Err(format!(
+            "figures/index {what} carries credential-shaped material; refusing to store secrets"
+        ));
+    }
     // URL credentials, with or without a scheme: an authority
     // carrying '@' (or an encoded separator) before the path.
     for marker in ["://", "//"] {
@@ -183,6 +188,12 @@ impl Caption {
     }
     /// Spec: `kind:number:page:title` (title may hold colons).
     pub fn parse_spec(spec: &str) -> Result<Caption, String> {
+        if spec.len() > crate::MAX_SPEC_BYTES {
+            return Err(format!(
+                "spec over {} bytes; refusing, not truncating",
+                crate::MAX_SPEC_BYTES
+            ));
+        }
         let mut parts = spec.splitn(4, ':');
         let kind = CaptionKind::parse(parts.next().unwrap_or_default())?;
         let number: u64 = canonical_u64(
@@ -275,6 +286,12 @@ impl IndexEntry {
     }
     /// Spec: `term:page,page:see-also` (see-also may be empty).
     pub fn parse_spec(spec: &str) -> Result<IndexEntry, String> {
+        if spec.len() > crate::MAX_SPEC_BYTES {
+            return Err(format!(
+                "spec over {} bytes; refusing, not truncating",
+                crate::MAX_SPEC_BYTES
+            ));
+        }
         let mut parts = spec.splitn(3, ':');
         let term = parts.next().unwrap_or_default().trim().to_string();
         let pages_text = parts

@@ -560,21 +560,28 @@ impl RenameReport {
     /// One-line status for the GUI / agent audit log.
     pub fn summary(&self) -> String {
         if let Some(skip) = self.skipped {
-            return format!("Renamed to {:?} — {}.", self.new_title, skip.describe());
+            return format!(
+                "Renamed to {:?} — {}.",
+                crate::bounded::bounded_echo(&self.new_title),
+                skip.describe()
+            );
         }
         match (self.links_rewritten, self.notes_touched.len()) {
-            (0, _) => format!("Renamed to {:?}.", self.new_title),
+            (0, _) => format!(
+                "Renamed to {:?}.",
+                crate::bounded::bounded_echo(&self.new_title)
+            ),
             (1, 1) => format!(
                 "Renamed to {:?} — updated 1 link in 1 note.",
-                self.new_title
+                crate::bounded::bounded_echo(&self.new_title)
             ),
             (links, 1) => format!(
                 "Renamed to {:?} — updated {links} links in 1 note.",
-                self.new_title
+                crate::bounded::bounded_echo(&self.new_title)
             ),
             (links, notes) => format!(
                 "Renamed to {:?} — updated {links} links in {notes} notes.",
-                self.new_title
+                crate::bounded::bounded_echo(&self.new_title)
             ),
         }
     }

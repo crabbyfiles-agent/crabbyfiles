@@ -402,14 +402,30 @@ pub enum SchedulerError {
 impl std::fmt::Display for SchedulerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            SchedulerError::InvalidId(id) => write!(f, "invalid task id: {id:?}"),
+            SchedulerError::InvalidId(id) => write!(
+                f,
+                "invalid task id: {id:?}",
+                id = crate::core::bounded_echo(&id)
+            ),
             SchedulerError::InvalidName => write!(f, "task name must be 1..=80 visible chars"),
-            SchedulerError::InvalidProgram(p) => write!(f, "invalid program: {p:?}"),
+            SchedulerError::InvalidProgram(p) => write!(
+                f,
+                "invalid program: {p:?}",
+                p = crate::core::bounded_echo(&p)
+            ),
             SchedulerError::TooManyArgs => write!(f, "at most {MAX_ARGS} arguments"),
             SchedulerError::ArgTooLong => write!(f, "argument over {MAX_ARG_LEN} bytes"),
             SchedulerError::InvalidTrigger(why) => write!(f, "invalid trigger: {why}"),
-            SchedulerError::DuplicateId(id) => write!(f, "task id already exists: {id}"),
-            SchedulerError::NotFound(id) => write!(f, "no task with id {id}"),
+            SchedulerError::DuplicateId(id) => write!(
+                f,
+                "task id already exists: {id:?}",
+                id = crate::core::bounded_echo(&id)
+            ),
+            SchedulerError::NotFound(id) => write!(
+                f,
+                "no task with id {id:?}",
+                id = crate::core::bounded_echo(&id)
+            ),
             SchedulerError::Full => write!(f, "at most {MAX_TASKS} tasks"),
         }
     }

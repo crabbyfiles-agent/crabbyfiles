@@ -308,7 +308,7 @@ impl SessionServicesStatus {
             _ => {
                 return Err(format!(
                     "invalid session-services status header: {:?}",
-                    lines[0]
+                    crate::core::bounded_echo(&lines[0])
                 ));
             }
         };
@@ -331,8 +331,7 @@ impl SessionServicesStatus {
             if found_key != key {
                 return Err(format!(
                     "session-services status line {} key is {found_key:?}, expected {key:?}; refusing",
-                    index + 1
-                ));
+                    index + 1, key = crate::core::bounded_echo(key), found_key = crate::core::bounded_echo(&found_key)));
             }
             if found_value.contains('\t') {
                 return Err(format!(
@@ -342,8 +341,12 @@ impl SessionServicesStatus {
             Ok(found_value)
         };
         let state_token = value(1, "state")?;
-        let state = SessionServicesState::from_token(state_token)
-            .ok_or_else(|| format!("invalid session-services state: {state_token:?}"))?;
+        let state = SessionServicesState::from_token(state_token).ok_or_else(|| {
+            format!(
+                "invalid session-services state: {state_token:?}",
+                state_token = crate::core::bounded_echo(&state_token)
+            )
+        })?;
         let started_epoch_secs = parse_canonical_i64(value(2, "started_epoch_secs")?)
             .map_err(|e| format!("started_epoch_secs: {e}"))?;
         let updated_epoch_secs = parse_canonical_i64(value(3, "updated_epoch_secs")?)
@@ -373,7 +376,10 @@ impl SessionServicesStatus {
             match value(index, key)? {
                 "0" => Ok(false),
                 "1" => Ok(true),
-                other => Err(format!("{key}: invalid boolean {other:?} (0 or 1)")),
+                other => Err(format!(
+                    "{key}: invalid boolean {other:?} (0 or 1)",
+                    other = crate::core::bounded_echo(other)
+                )),
             }
         };
         // Version 2 only (17 lines): canonical decimal, a
@@ -535,10 +541,17 @@ fn parse_canonical_u64(raw: &str) -> Result<u64, String> {
         || !raw.bytes().all(|b| b.is_ascii_digit())
         || (raw.len() > 1 && raw.starts_with('0'))
     {
-        return Err(format!("invalid canonical decimal {raw:?}"));
+        return Err(format!(
+            "invalid canonical decimal {raw:?}",
+            raw = crate::core::bounded_echo(&raw)
+        ));
     }
-    raw.parse::<u64>()
-        .map_err(|_| format!("decimal {raw:?} overflows u64"))
+    raw.parse::<u64>().map_err(|_| {
+        format!(
+            "decimal {raw:?} overflows u64",
+            raw = crate::core::bounded_echo(&raw)
+        )
+    })
 }
 
 /// Canonical signed decimal: an optional `-` (never `+`),
@@ -550,10 +563,17 @@ fn parse_canonical_i64(raw: &str) -> Result<i64, String> {
         || (magnitude.len() > 1 && magnitude.starts_with('0'))
         || raw == "-0"
     {
-        return Err(format!("invalid canonical decimal {raw:?}"));
+        return Err(format!(
+            "invalid canonical decimal {raw:?}",
+            raw = crate::core::bounded_echo(&raw)
+        ));
     }
-    raw.parse::<i64>()
-        .map_err(|_| format!("decimal {raw:?} overflows i64"))
+    raw.parse::<i64>().map_err(|_| {
+        format!(
+            "decimal {raw:?} overflows i64",
+            raw = crate::core::bounded_echo(&raw)
+        )
+    })
 }
 
 /// Refuse when any component of `dir` is a `..`, a symlink,
@@ -569,8 +589,8 @@ fn refuse_bad_parent_components(dir: &Path) -> io::Result<()> {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
-                    "{} contains a parent-directory component; refusing",
-                    dir.display()
+                    "{:?} contains a parent-directory component; refusing",
+                    crate::core::bounded_path_echo(&dir)
                 ),
             ));
         }
@@ -579,21 +599,27 @@ fn refuse_bad_parent_components(dir: &Path) -> io::Result<()> {
             io::Error::new(
                 e.kind(),
                 format!(
-                    "status parent {} does not exist or cannot be stat'ed: {e}",
-                    cur.display()
+                    "status parent {:?} does not exist or cannot be stat'ed: {e}",
+                    crate::core::bounded_path_echo(&cur)
                 ),
             )
         })?;
         if md.file_type().is_symlink() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("{} is a symlink; refusing", cur.display()),
+                format!(
+                    "{:?} is a symlink; refusing",
+                    crate::core::bounded_path_echo(&cur)
+                ),
             ));
         }
         if !md.is_dir() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("{} is not a directory; refusing", cur.display()),
+                format!(
+                    "{:?} is not a directory; refusing",
+                    crate::core::bounded_path_echo(&cur)
+                ),
             ));
         }
     }
@@ -655,7 +681,10 @@ pub fn publish_status(path: &Path, status: &SessionServicesStatus) -> io::Result
     let Some(file_name) = path.file_name() else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("{} has no file name; refusing", path.display()),
+            format!(
+                "{:?} has no file name; refusing",
+                crate::core::bounded_path_echo(&path)
+            ),
         ));
     };
     let dir = match path.parent() {
@@ -669,15 +698,18 @@ pub fn publish_status(path: &Path, status: &SessionServicesStatus) -> io::Result
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!(
-                        "{} is a symlink; refusing to write through it",
-                        path.display()
+                        "{:?} is a symlink; refusing to write through it",
+                        crate::core::bounded_path_echo(&path)
                     ),
                 ));
             }
             if !md.is_file() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("{} is not a regular file; refusing", path.display()),
+                    format!(
+                        "{:?} is not a regular file; refusing",
+                        crate::core::bounded_path_echo(&path)
+                    ),
                 ));
             }
         }
@@ -685,7 +717,10 @@ pub fn publish_status(path: &Path, status: &SessionServicesStatus) -> io::Result
         Err(e) => {
             return Err(io::Error::new(
                 e.kind(),
-                format!("could not stat {}: {e}", path.display()),
+                format!(
+                    "could not stat {:?}: {e}",
+                    crate::core::bounded_path_echo(&path)
+                ),
             ));
         }
     }
@@ -723,14 +758,20 @@ pub fn publish_status(path: &Path, status: &SessionServicesStatus) -> io::Result
         let _ = std::fs::remove_file(&tmp);
         return Err(io::Error::new(
             e.kind(),
-            format!("could not write {}: {e}", tmp.display()),
+            format!(
+                "could not write {:?}: {e}",
+                crate::core::bounded_path_echo(&tmp)
+            ),
         ));
     }
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         io::Error::new(
             e.kind(),
-            format!("could not rename onto {}: {e}", path.display()),
+            format!(
+                "could not rename onto {:?}: {e}",
+                crate::core::bounded_path_echo(&path)
+            ),
         )
     })
 }
@@ -747,19 +788,22 @@ pub fn load_status(path: &Path) -> Result<SessionServicesStatus, String> {
         Ok(md) => {
             if md.file_type().is_symlink() {
                 return Err(format!(
-                    "{} is a symlink; refusing to read it",
-                    path.display()
+                    "{:?} is a symlink; refusing to read it",
+                    crate::core::bounded_path_echo(&path)
                 ));
             }
             if !md.is_file() {
                 return Err(format!(
-                    "{} is not a regular file; refusing",
-                    path.display()
+                    "{:?} is not a regular file; refusing",
+                    crate::core::bounded_path_echo(&path)
                 ));
             }
         }
         Err(e) => {
-            return Err(format!("could not stat {}: {e}", path.display()));
+            return Err(format!(
+                "could not stat {:?}: {e}",
+                crate::core::bounded_path_echo(&path)
+            ));
         }
     }
     // Shared no-follow non-blocking regular-only open: even
@@ -767,21 +811,34 @@ pub fn load_status(path: &Path) -> Result<SessionServicesStatus, String> {
     // the stat above, the open refuses the link and cannot
     // block. The stat keeps the steady-state wording; a
     // swapped-in non-regular file reads "could not open".
-    let mut file = crate::core::open_regular_nonblocking(path, false)
-        .map_err(|e| format!("could not open {}: {e}", path.display()))?;
+    let mut file = crate::core::open_regular_nonblocking(path, false).map_err(|e| {
+        format!(
+            "could not open {:?}: {e}",
+            crate::core::bounded_path_echo(&path)
+        )
+    })?;
     let mut buf = Vec::new();
     Read::by_ref(&mut file)
         .take(MAX_STATUS_BYTES as u64 + 1)
         .read_to_end(&mut buf)
-        .map_err(|e| format!("could not read {}: {e}", path.display()))?;
+        .map_err(|e| {
+            format!(
+                "could not read {:?}: {e}",
+                crate::core::bounded_path_echo(&path)
+            )
+        })?;
     if buf.len() > MAX_STATUS_BYTES {
         return Err(format!(
-            "{} exceeds {MAX_STATUS_BYTES} bytes; refusing whole",
-            path.display()
+            "{:?} exceeds {MAX_STATUS_BYTES} bytes; refusing whole",
+            crate::core::bounded_path_echo(&path)
         ));
     }
-    let text = String::from_utf8(buf)
-        .map_err(|_| format!("{} is not valid UTF-8; refusing", path.display()))?;
+    let text = String::from_utf8(buf).map_err(|_| {
+        format!(
+            "{:?} is not valid UTF-8; refusing",
+            crate::core::bounded_path_echo(&path)
+        )
+    })?;
     SessionServicesStatus::parse(&text)
 }
 
@@ -1539,5 +1596,30 @@ mod proof25_tests {
         assert!(SessionServicesStatus::parse(&finished.render()).is_err());
         finished.next_wake_delay_secs = None;
         assert!(SessionServicesStatus::parse(&finished.render()).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod path_echo_pin_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    fn hostile_path() -> PathBuf {
+        PathBuf::from(format!("/tmp/\n\u{1b}{}", "x".repeat(100_000)))
+    }
+
+    fn assert_bounded_row(row: &str) {
+        assert!(row.len() < 600, "row grew to {} bytes", row.len());
+        assert!(row.contains('…'), "missing truncation marker: {row}");
+        assert!(!row.contains('\u{1b}'), "raw ESC in row: {row:?}");
+        assert!(!row.contains('\n'), "raw LF in row: {row:?}");
+    }
+
+    #[test]
+    fn load_status_row_bounds_hostile_path() {
+        let row = load_status(&hostile_path()).unwrap_err();
+        assert_bounded_row(&row);
+        let row = load_status(Path::new("/tmp")).unwrap_err();
+        assert!(row.contains("\"/tmp\""), "{row}");
     }
 }

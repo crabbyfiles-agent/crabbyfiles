@@ -82,13 +82,25 @@ impl std::fmt::Display for PhoneModemError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             PhoneModemError::InvalidLocationName(n) => {
-                write!(f, "invalid dialing location name: {n:?}")
+                write!(
+                    f,
+                    "invalid dialing location name: {n:?}",
+                    n = crate::core::bounded_echo(&n)
+                )
             }
             PhoneModemError::DuplicateLocation(n) => {
-                write!(f, "dialing location {n} already exists")
+                write!(
+                    f,
+                    "dialing location {n:?} already exists",
+                    n = crate::core::bounded_echo(&n)
+                )
             }
             PhoneModemError::UnknownLocation(n) => {
-                write!(f, "no such dialing location: {n}")
+                write!(
+                    f,
+                    "no such dialing location: {n:?}",
+                    n = crate::core::bounded_echo(&n)
+                )
             }
             PhoneModemError::TooManyLocations => {
                 write!(f, "at most {MAX_LOCATIONS} dialing locations")
@@ -96,20 +108,34 @@ impl std::fmt::Display for PhoneModemError {
             PhoneModemError::InvalidCountryCode(c) => {
                 write!(
                     f,
-                    "invalid country code: {c:?} (1..={MAX_COUNTRY_CODE_LEN} digits)"
+                    "invalid country code: {c:?} (1..={MAX_COUNTRY_CODE_LEN} digits)",
+                    c = crate::core::bounded_echo(&c)
                 )
             }
             PhoneModemError::InvalidAreaCode(c) => {
                 write!(
                     f,
-                    "invalid area code: {c:?} (digits, max {MAX_AREA_CODE_LEN})"
+                    "invalid area code: {c:?} (digits, max {MAX_AREA_CODE_LEN})",
+                    c = crate::core::bounded_echo(&c)
                 )
             }
             PhoneModemError::InvalidPrefix { field, value } => {
-                write!(f, "invalid {field}: {value:?}")
+                write!(
+                    f,
+                    "invalid {field}: {value:?}",
+                    value = crate::core::bounded_echo(&value)
+                )
             }
-            PhoneModemError::InvalidModem(n) => write!(f, "invalid modem entry: {n:?}"),
-            PhoneModemError::DuplicateModem(n) => write!(f, "modem {n} is already listed"),
+            PhoneModemError::InvalidModem(n) => write!(
+                f,
+                "invalid modem entry: {n:?}",
+                n = crate::core::bounded_echo(&n)
+            ),
+            PhoneModemError::DuplicateModem(n) => write!(
+                f,
+                "modem {n:?} is already listed",
+                n = crate::core::bounded_echo(&n)
+            ),
             PhoneModemError::TooManyModems => write!(f, "at most {MAX_MODEMS} modems"),
             PhoneModemError::TextTooLong(n) => {
                 write!(f, "text is {n} bytes (max {MAX_TEXT_BYTES})")

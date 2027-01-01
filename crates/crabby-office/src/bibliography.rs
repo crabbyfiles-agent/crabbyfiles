@@ -102,6 +102,11 @@ fn valid_label_max(text: &str, what: &str, max: usize) -> Result<(), String> {
             ));
         }
     }
+    if crate::credential_shaped(text) {
+        return Err(format!(
+            "bibliography {what} carries credential-shaped material; refusing to store secrets"
+        ));
+    }
     // URL credentials, with or without a scheme: an authority
     // carrying '@' (or an encoded separator) before the path.
     for marker in ["://", "//"] {
@@ -278,6 +283,12 @@ impl Source {
     /// Spec: `key:kind:year:citations:authors:title:locator`
     /// (authors/title/locator may not contain ':' or ';').
     pub fn parse_spec(spec: &str) -> Result<Source, String> {
+        if spec.len() > crate::MAX_SPEC_BYTES {
+            return Err(format!(
+                "spec over {} bytes; refusing, not truncating",
+                crate::MAX_SPEC_BYTES
+            ));
+        }
         let parts: Vec<&str> = spec.split(':').collect();
         if parts.len() != 7 {
             return Err(format!(

@@ -1116,3 +1116,648 @@ mod proof22_tests {
         );
     }
 }
+
+// ------------------------------------------------------------ Notify request planning
+
+/// Scan bounds for the Notify planner, stricter than the
+/// live handler: past a bound is truncated, never walked.
+pub const MAX_NOTIFY_PLAN_TEXT_BYTES: usize = 16_384;
+pub const MAX_NOTIFY_PLAN_HINTS: usize = 64;
+pub const MAX_NOTIFY_PLAN_ACTION_STRINGS: usize = 128;
+pub const MAX_NOTIFY_PLAN_EXISTING_IDS: usize = 4_096;
+/// Action pairs the live handler considers before the
+/// center keeps at most three valid, deduped actions.
+const MAX_NOTIFY_PLAN_ACTION_PAIRS: usize = 16;
+
+/// What a `replaces_id` would do against the current
+/// center contents, mirroring `NotificationCenter::upsert`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplacesPlan {
+    New,
+    ReplaceExisting { id: u32 },
+    AdoptUnknownId { id: u32 },
+}
+
+/// Expiry outcome of a Notify request, mirroring the live
+/// handler's `expire_timeout` handling exactly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpirePlan {
+    Never,
+    AtMs(i64),
+}
+
+/// Why a Notify argument vector cannot be planned. Field
+/// names are static; no argument value is echoed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotifyPlanError {
+    WrongArgCount { got: usize },
+    WrongType { field: &'static str },
+}
+
+/// Read-only projection of one `Notify` call as counts
+/// and flags only: no app/summary/body/category/hint text
+/// appears, no bus or center is touched, no well-known
+/// name is requested, and it is not wired into the live
+/// handler yet. Markup is reported stripped to text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotifyPlan {
+    pub replaces: ReplacesPlan,
+    pub urgency: Urgency,
+    pub invalid_urgency_hint: bool,
+    pub expire: ExpirePlan,
+    pub nonstandard_negative_timeout: bool,
+    pub suppressed_by_dnd: bool,
+    pub app_name_fallback: bool,
+    pub summary_chars: usize,
+    pub body_chars: usize,
+    pub markup_stripped: bool,
+    pub icon_present: bool,
+    pub category_present: bool,
+    pub resident: bool,
+    pub transient: bool,
+    pub persists: bool,
+    pub valid_actions: usize,
+    pub kept_actions: usize,
+    pub dropped_actions: usize,
+    pub unknown_hints: usize,
+    pub duplicate_hints: usize,
+    pub truncated: bool,
+}
+
+fn plan_text(raw: &str, stored_cap: usize) -> (usize, bool, bool) {
+    // (chars after stripping, truncated, markup present)
+    if raw.len() > MAX_NOTIFY_PLAN_TEXT_BYTES {
+        // Byte-scan a bounded prefix for markup only; the
+        // hostile tail is never stripped or counted whole.
+        let markup = raw.as_bytes()[..MAX_NOTIFY_PLAN_TEXT_BYTES].contains(&b'<');
+        return (stored_cap, true, markup);
+    }
+    let stripped = strip_markup(raw);
+    let chars = stripped.chars().count();
+    (chars.min(stored_cap), chars > stored_cap, stripped != raw)
+}
+
+/// Plan one `Notify` argument vector against the ids
+/// currently live in the center. Pure and total.
+pub fn plan_notify_request(
+    args: &[Value],
+    existing_ids: &[u32],
+    do_not_disturb: bool,
+    now_ms: i64,
+) -> Result<NotifyPlan, NotifyPlanError> {
+    if args.len() != 8 {
+        return Err(NotifyPlanError::WrongArgCount { got: args.len() });
+    }
+    let wrong = |field: &'static str| NotifyPlanError::WrongType { field };
+    let app = as_str(&args[0]).ok_or_else(|| wrong("app_name"))?;
+    let replaces_id = match &args[1] {
+        Value::UInt32(u) => *u,
+        _ => return Err(wrong("replaces_id")),
+    };
+    let icon = as_str(&args[2]).ok_or_else(|| wrong("app_icon"))?;
+    let summary = as_str(&args[3]).ok_or_else(|| wrong("summary"))?;
+    let body = as_str(&args[4]).ok_or_else(|| wrong("body"))?;
+    let action_items = match &args[5] {
+        Value::Array { items, .. } => items,
+        _ => return Err(wrong("actions")),
+    };
+    let hint_items = match &args[6] {
+        Value::Array { items, .. } => items,
+        _ => return Err(wrong("hints")),
+    };
+    let expire_timeout = match &args[7] {
+        Value::Int32(i) => *i,
+        _ => return Err(wrong("expire_timeout")),
+    };
+
+    let mut truncated = false;
+
+    // Hints: first known key wins (as live); unknown keys
+    // are counted, never stored.
+    const KNOWN_HINTS: [&str; 7] = [
+        "urgency",
+        "category",
+        "desktop-entry",
+        "image-path",
+        "resident",
+        "transient",
+        "action-icons",
+    ];
+    let mut seen_hints = [false; KNOWN_HINTS.len()];
+    let (mut unknown_hints, mut duplicate_hints) = (0usize, 0usize);
+    let mut urgency = Urgency::Normal;
+    let mut invalid_urgency_hint = false;
+    let (mut resident, mut transient) = (false, false);
+    let mut category_present = false;
+    let mut image_path_present = false;
+    truncated |= hint_items.len() > MAX_NOTIFY_PLAN_HINTS;
+    for item in hint_items.iter().take(MAX_NOTIFY_PLAN_HINTS) {
+        let Value::DictEntry(k, val) = item else {
+            return Err(wrong("hints"));
+        };
+        let key = as_str(k).ok_or_else(|| wrong("hints"))?;
+        let value = match &**val {
+            Value::Variant { value, .. } => &**value,
+            other => other,
+        };
+        let Some(idx) = KNOWN_HINTS.iter().position(|h| *h == key) else {
+            unknown_hints = unknown_hints.saturating_add(1);
+            continue;
+        };
+        if seen_hints[idx] {
+            duplicate_hints = duplicate_hints.saturating_add(1);
+            continue;
+        }
+        seen_hints[idx] = true;
+        match key {
+            "urgency" => match value {
+                Value::Byte(0) => urgency = Urgency::Low,
+                Value::Byte(1) => urgency = Urgency::Normal,
+                Value::Byte(2) => urgency = Urgency::Critical,
+                _ => invalid_urgency_hint = true,
+            },
+            "category" => category_present = as_str(value).is_some_and(|s| !s.is_empty()),
+            "image-path" => image_path_present = as_str(value).is_some_and(|s| !s.is_empty()),
+            "resident" => resident = matches!(value, Value::Bool(true)),
+            "transient" => transient = matches!(value, Value::Bool(true)),
+            _ => {}
+        }
+    }
+
+    // Actions: (id, label) pairs, at most 16 considered as
+    // live; over-long labels drop before any stripping.
+    truncated |= action_items.len() > MAX_NOTIFY_PLAN_ACTION_STRINGS;
+    let scanned = action_items.len().min(MAX_NOTIFY_PLAN_ACTION_STRINGS);
+    let mut dropped_actions = usize::from(scanned % 2 == 1);
+    let pairs = scanned / 2;
+    let considered = pairs.min(MAX_NOTIFY_PLAN_ACTION_PAIRS);
+    dropped_actions = dropped_actions.saturating_add(pairs - considered);
+    let mut valid_ids: Vec<&str> = Vec::new();
+    let mut valid_actions = 0usize;
+    for pair in 0..considered {
+        let (Some(id), Some(label)) = (
+            as_str(&action_items[pair * 2]),
+            as_str(&action_items[pair * 2 + 1]),
+        ) else {
+            return Err(wrong("actions"));
+        };
+        let valid = label.len() <= 1_024
+            && NotificationAction::new(id, &truncate_chars(&strip_markup(label), 40)).is_some();
+        if valid {
+            valid_actions = valid_actions.saturating_add(1);
+            if valid_ids.contains(&id) {
+                dropped_actions = dropped_actions.saturating_add(1);
+            } else {
+                valid_ids.push(id);
+            }
+        } else {
+            dropped_actions = dropped_actions.saturating_add(1);
+        }
+    }
+    let kept_actions = valid_ids.len().min(3);
+    dropped_actions = dropped_actions.saturating_add(valid_ids.len() - kept_actions);
+
+    truncated |= existing_ids.len() > MAX_NOTIFY_PLAN_EXISTING_IDS;
+    let replaces = if replaces_id == 0 {
+        ReplacesPlan::New
+    } else if existing_ids
+        .iter()
+        .take(MAX_NOTIFY_PLAN_EXISTING_IDS)
+        .any(|id| *id == replaces_id)
+    {
+        ReplacesPlan::ReplaceExisting { id: replaces_id }
+    } else {
+        ReplacesPlan::AdoptUnknownId { id: replaces_id }
+    };
+
+    let expire = match expire_timeout {
+        0 => ExpirePlan::Never,
+        t if t > 0 => ExpirePlan::AtMs(now_ms.saturating_add(i64::from(t))),
+        _ => match urgency {
+            Urgency::Low => ExpirePlan::AtMs(now_ms.saturating_add(DEFAULT_TIMEOUT_LOW_MS)),
+            Urgency::Normal => ExpirePlan::AtMs(now_ms.saturating_add(DEFAULT_TIMEOUT_NORMAL_MS)),
+            Urgency::Critical => ExpirePlan::Never,
+        },
+    };
+
+    let (summary_chars, summary_trunc, summary_markup) = plan_text(summary, 512);
+    let (body_chars, body_trunc, body_markup) = plan_text(body, 4_096);
+    truncated = truncated || summary_trunc || body_trunc;
+
+    Ok(NotifyPlan {
+        replaces,
+        urgency,
+        invalid_urgency_hint,
+        expire,
+        nonstandard_negative_timeout: expire_timeout < -1,
+        suppressed_by_dnd: do_not_disturb && urgency != Urgency::Critical,
+        app_name_fallback: app.trim().is_empty(),
+        summary_chars,
+        body_chars,
+        markup_stripped: summary_markup || body_markup,
+        icon_present: !icon.is_empty() || image_path_present,
+        category_present,
+        resident,
+        transient,
+        persists: !transient,
+        valid_actions,
+        kept_actions,
+        dropped_actions,
+        unknown_hints,
+        duplicate_hints,
+        truncated,
+    })
+}
+
+#[cfg(test)]
+mod notify_plan_tests {
+    use super::*;
+    use platform::dbus::Value as V;
+
+    fn hint(key: &str, value: V) -> (V, V) {
+        (V::String(key.into()), V::variant(value).unwrap())
+    }
+    fn args(replaces: u32, body: &str, actions: Vec<V>, hints: Vec<(V, V)>, expire: i32) -> Vec<V> {
+        vec![
+            V::String("Files".into()),
+            V::UInt32(replaces),
+            V::String(String::new()),
+            V::String("Done".into()),
+            V::String(body.into()),
+            V::array("s", actions),
+            V::dict("s", "v", hints),
+            V::Int32(expire),
+        ]
+    }
+    fn s(v: &str) -> V {
+        V::String(v.into())
+    }
+
+    #[test]
+    fn benign_critical_plan_is_exact_and_text_free() {
+        let plan = plan_notify_request(
+            &args(
+                7,
+                "<b>3</b> files &amp; folders",
+                vec![s("default"), s("Open"), s("dismiss"), s("Dismiss")],
+                vec![
+                    hint("urgency", V::Byte(2)),
+                    hint("category", s("transfer.complete")),
+                    hint("resident", V::Bool(true)),
+                ],
+                -1,
+            ),
+            &[7, 9],
+            true,
+            1_000_000,
+        )
+        .unwrap();
+        assert_eq!(plan.replaces, ReplacesPlan::ReplaceExisting { id: 7 });
+        assert_eq!(plan.urgency, Urgency::Critical);
+        assert_eq!(plan.expire, ExpirePlan::Never);
+        assert!(!plan.suppressed_by_dnd);
+        assert_eq!(plan.summary_chars, 4);
+        assert_eq!(plan.body_chars, "3 files & folders".chars().count());
+        assert!(plan.markup_stripped && plan.category_present && plan.persists);
+        assert_eq!(
+            (plan.valid_actions, plan.kept_actions, plan.dropped_actions),
+            (2, 2, 0)
+        );
+        assert!(!plan.truncated);
+        let debug = format!("{plan:?}");
+        assert!(!debug.contains("Files") && !debug.contains("transfer.complete"));
+    }
+
+    #[test]
+    fn replaces_expire_and_invalid_args_match_live_semantics() {
+        let plan = |replaces, expire, urgency| {
+            plan_notify_request(
+                &args(
+                    replaces,
+                    "",
+                    vec![],
+                    vec![hint("urgency", V::Byte(urgency))],
+                    expire,
+                ),
+                &[5],
+                false,
+                i64::MAX - 10,
+            )
+            .unwrap()
+        };
+        assert_eq!(plan(0, 0, 1).replaces, ReplacesPlan::New);
+        assert_eq!(
+            plan(42, 0, 1).replaces,
+            ReplacesPlan::AdoptUnknownId { id: 42 }
+        );
+        assert_eq!(plan(5, 0, 1).expire, ExpirePlan::Never);
+        assert_eq!(plan(5, 60_000, 1).expire, ExpirePlan::AtMs(i64::MAX));
+        assert!(plan(5, -99, 1).nonstandard_negative_timeout);
+        assert_eq!(
+            plan_notify_request(&[], &[], false, 0),
+            Err(NotifyPlanError::WrongArgCount { got: 0 })
+        );
+        let mut bad = args(0, "", vec![], vec![], 0);
+        bad[1] = s("7");
+        assert_eq!(
+            plan_notify_request(&bad, &[], false, 0),
+            Err(NotifyPlanError::WrongType {
+                field: "replaces_id"
+            })
+        );
+    }
+
+    #[test]
+    fn hostile_floods_are_bounded_and_counted() {
+        let body = "<b>".repeat(400_000);
+        let actions: Vec<V> = (0..10_000).map(|i| s(&format!("a{i}"))).collect();
+        let hints: Vec<(V, V)> = (0..10_000)
+            .map(|i| hint(&format!("x-hint-{i}"), V::Bool(true)))
+            .collect();
+        let existing: Vec<u32> = (0..100_000).collect();
+        let plan = plan_notify_request(
+            &args(999_999, &body, actions, hints, -1),
+            &existing,
+            true,
+            0,
+        )
+        .unwrap();
+        assert!(plan.truncated && plan.markup_stripped);
+        assert_eq!(plan.body_chars, 4_096);
+        assert_eq!(plan.unknown_hints, MAX_NOTIFY_PLAN_HINTS);
+        assert!(plan.dropped_actions >= 48 && plan.suppressed_by_dnd);
+        assert_eq!(plan.replaces, ReplacesPlan::AdoptUnknownId { id: 999_999 });
+    }
+
+    #[test]
+    fn duplicate_and_invalid_hints_and_actions_are_counted() {
+        let plan = plan_notify_request(
+            &args(
+                0,
+                "",
+                vec![
+                    s("open"),
+                    s("Open"),
+                    s("open"),
+                    s("Again"),
+                    s("bad id!"),
+                    s("No"),
+                    s("x"),
+                ],
+                vec![
+                    hint("urgency", V::Byte(9)),
+                    hint("urgency", V::Byte(2)),
+                    hint("transient", V::Bool(true)),
+                ],
+                5_000,
+            ),
+            &[],
+            false,
+            100,
+        )
+        .unwrap();
+        assert_eq!(plan.urgency, Urgency::Normal);
+        assert!(plan.invalid_urgency_hint && plan.transient && !plan.persists);
+        assert_eq!(plan.duplicate_hints, 1);
+        assert_eq!(
+            (plan.valid_actions, plan.kept_actions, plan.dropped_actions),
+            (2, 1, 3)
+        );
+        assert_eq!(plan.expire, ExpirePlan::AtMs(5_100));
+    }
+}
+
+// ------------------------------------------------------------ notification queue digest
+
+/// Scan bound for the queue digest: the live center caps
+/// far below this, so anything past it is a forged or
+/// restored-flood slice and is truncated, not walked.
+pub const MAX_QUEUE_DIGEST_ITEMS: usize = 4_096;
+/// A live notification expiring within this window is
+/// reported as expiring soon.
+pub const QUEUE_EXPIRING_SOON_MS: i64 = 60_000;
+
+/// The one-line state of the queue, worst first: a
+/// critical unread outranks an expired-pending tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueueHeadline {
+    Empty,
+    AllRead,
+    Unread,
+    CriticalUnread,
+    ExpiredPending,
+}
+
+/// Read-only counts digest of the notification queue for
+/// a status line or tray badge. No app, title, body,
+/// category, icon, or sender text is read, let alone
+/// echoed; action lists are judged by length only, so a
+/// forged item cannot make the digest walk its strings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NotificationQueueDigest {
+    pub scanned: usize,
+    pub truncated: bool,
+    pub unread: usize,
+    pub critical_unread: usize,
+    /// Past `expires_at_ms` but still present: the next
+    /// tick owes their expiry.
+    pub expired_pending: usize,
+    pub expiring_soon: usize,
+    pub never_expires: usize,
+    pub resident: usize,
+    pub transient: usize,
+    pub with_actions: usize,
+    /// Items carrying more actions than the center keeps.
+    pub over_action_cap: usize,
+    pub duplicate_ids: usize,
+    /// Unread non-critical items Do Not Disturb is hiding.
+    pub suppressed_by_dnd: usize,
+    pub next_expiry_in_ms: Option<i64>,
+    pub oldest_unread_age_secs: Option<i64>,
+    pub headline: QueueHeadline,
+}
+
+/// Digest `items` (newest first, as the center holds
+/// them) at `now_ms` / `now_unix`. Pure and total.
+pub fn plan_notification_queue(
+    items: &[Notification],
+    now_ms: i64,
+    now_unix: i64,
+    do_not_disturb: bool,
+) -> NotificationQueueDigest {
+    let truncated = items.len() > MAX_QUEUE_DIGEST_ITEMS;
+    let scanned_items = &items[..items.len().min(MAX_QUEUE_DIGEST_ITEMS)];
+
+    let (mut unread, mut critical_unread) = (0usize, 0usize);
+    let (mut expired_pending, mut expiring_soon, mut never_expires) = (0usize, 0usize, 0usize);
+    let (mut resident, mut transient) = (0usize, 0usize);
+    let (mut with_actions, mut over_action_cap, mut suppressed_by_dnd) = (0usize, 0usize, 0usize);
+    let mut next_expiry_in_ms: Option<i64> = None;
+    let mut oldest_unread_age_secs: Option<i64> = None;
+    let mut ids: Vec<u64> = Vec::with_capacity(scanned_items.len());
+
+    for item in scanned_items {
+        ids.push(item.id);
+        if !item.read {
+            unread = unread.saturating_add(1);
+            if item.urgency == Urgency::Critical {
+                critical_unread = critical_unread.saturating_add(1);
+            } else if do_not_disturb {
+                suppressed_by_dnd = suppressed_by_dnd.saturating_add(1);
+            }
+            // A future created time is clock skew: age
+            // clamps to zero, never negative or inflated.
+            let age = now_unix.saturating_sub(item.created_unix).max(0);
+            oldest_unread_age_secs = Some(match oldest_unread_age_secs {
+                Some(cur) => cur.max(age),
+                None => age,
+            });
+        }
+        match item.expires_at_ms {
+            None => never_expires = never_expires.saturating_add(1),
+            Some(at) if at <= now_ms => {
+                expired_pending = expired_pending.saturating_add(1);
+            }
+            Some(at) => {
+                let in_ms = at.saturating_sub(now_ms);
+                if in_ms <= QUEUE_EXPIRING_SOON_MS {
+                    expiring_soon = expiring_soon.saturating_add(1);
+                }
+                next_expiry_in_ms = Some(match next_expiry_in_ms {
+                    Some(cur) => cur.min(in_ms),
+                    None => in_ms,
+                });
+            }
+        }
+        if item.resident {
+            resident = resident.saturating_add(1);
+        }
+        if item.transient {
+            transient = transient.saturating_add(1);
+        }
+        if !item.actions.is_empty() {
+            with_actions = with_actions.saturating_add(1);
+        }
+        if item.actions.len() > 3 {
+            over_action_cap = over_action_cap.saturating_add(1);
+        }
+    }
+
+    ids.sort_unstable();
+    let unique_ids = ids
+        .iter()
+        .zip(ids.iter().skip(1))
+        .filter(|(a, b)| a != b)
+        .count()
+        + usize::from(!ids.is_empty());
+    let duplicate_ids = scanned_items.len().saturating_sub(unique_ids);
+
+    let headline = if scanned_items.is_empty() {
+        QueueHeadline::Empty
+    } else if critical_unread > 0 {
+        QueueHeadline::CriticalUnread
+    } else if expired_pending > 0 {
+        QueueHeadline::ExpiredPending
+    } else if unread > 0 {
+        QueueHeadline::Unread
+    } else {
+        QueueHeadline::AllRead
+    };
+
+    NotificationQueueDigest {
+        scanned: scanned_items.len(),
+        truncated,
+        unread,
+        critical_unread,
+        expired_pending,
+        expiring_soon,
+        never_expires,
+        resident,
+        transient,
+        with_actions,
+        over_action_cap,
+        duplicate_ids,
+        suppressed_by_dnd,
+        next_expiry_in_ms,
+        oldest_unread_age_secs,
+        headline,
+    }
+}
+
+impl NotificationQueueDigest {
+    pub fn summary_lines(&self) -> Vec<String> {
+        let mut lines = Vec::with_capacity(2);
+        lines.push(format!(
+            "notifications: {:?}, {} unread ({} critical), {} expired pending, {} expiring soon",
+            self.headline,
+            self.unread,
+            self.critical_unread,
+            self.expired_pending,
+            self.expiring_soon
+        ));
+        if let Some(in_ms) = self.next_expiry_in_ms {
+            lines.push(format!("next expiry in {}ms", in_ms));
+        }
+        lines
+    }
+}
+
+#[cfg(test)]
+mod queue_digest_tests {
+    use super::*;
+
+    fn item(id: u64, urgency: Urgency, read: bool, created: i64) -> Notification {
+        let mut n = Notification::new(id, "app", "hidden-title", "hidden-body", urgency, created);
+        n.read = read;
+        n
+    }
+
+    #[test]
+    fn queue_digest_counts_without_echoing_text() {
+        let mut critical = item(1, Urgency::Critical, false, 900);
+        critical.expires_at_ms = Some(1_030_000);
+        critical.resident = true;
+        let mut expired = item(2, Urgency::Normal, false, 800);
+        expired.expires_at_ms = Some(999_000);
+        expired.transient = true;
+        let read = item(3, Urgency::Low, true, 700);
+        let d = plan_notification_queue(&[critical, expired, read], 1_000_000, 1_000, true);
+        assert_eq!(d.headline, QueueHeadline::CriticalUnread);
+        assert_eq!(
+            (d.unread, d.critical_unread, d.suppressed_by_dnd),
+            (2, 1, 1)
+        );
+        assert_eq!(
+            (d.expired_pending, d.expiring_soon, d.never_expires),
+            (1, 1, 1)
+        );
+        assert_eq!(d.next_expiry_in_ms, Some(30_000));
+        assert_eq!(d.oldest_unread_age_secs, Some(200));
+        let joined = d.summary_lines().join("\n");
+        assert!(!joined.contains("hidden-title") && !joined.contains("hidden-body"));
+    }
+
+    #[test]
+    fn empty_and_all_read_headlines() {
+        let empty = plan_notification_queue(&[], 0, 0, false);
+        assert_eq!(empty.headline, QueueHeadline::Empty);
+        assert_eq!(empty.next_expiry_in_ms, None);
+        let read = item(1, Urgency::Normal, true, 10);
+        let d = plan_notification_queue(&[read], 0, 20, false);
+        assert_eq!(d.headline, QueueHeadline::AllRead);
+        assert_eq!(d.oldest_unread_age_secs, None);
+    }
+
+    #[test]
+    fn forged_flood_is_truncated_and_duplicates_counted() {
+        let items: Vec<Notification> = (0..10_000)
+            .map(|_| item(7, Urgency::Normal, false, i64::MAX))
+            .collect();
+        let d = plan_notification_queue(&items, 1_000, 1_000, false);
+        assert!(d.truncated);
+        assert_eq!(d.scanned, MAX_QUEUE_DIGEST_ITEMS);
+        assert_eq!(d.duplicate_ids, MAX_QUEUE_DIGEST_ITEMS - 1);
+        // Future created times clamp to age zero.
+        assert_eq!(d.oldest_unread_age_secs, Some(0));
+    }
+}

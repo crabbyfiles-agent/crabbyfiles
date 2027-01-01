@@ -258,14 +258,14 @@ impl ConfigWatcher {
             Fingerprint::Missing => ConfigReload::Deleted,
             Fingerprint::Unreadable => ConfigReload::Corrupt {
                 detail: format!(
-                    "{} is present but unreadable (not a regular file, or no permission); keeping current settings",
-                    self.path.display()
+                    "{:?} is present but unreadable (not a regular file, or no permission); keeping current settings",
+                    crate::core::bounded_path_echo(&self.path)
                 ),
             },
             Fingerprint::Oversized { len, .. } => ConfigReload::Corrupt {
                 detail: format!(
-                    "{} exceeds {MAX_CONFIG_BYTES} bytes ({len}); keeping current settings",
-                    self.path.display()
+                    "{:?} exceeds {MAX_CONFIG_BYTES} bytes ({len}); keeping current settings",
+                    crate::core::bounded_path_echo(&self.path)
                 ),
             },
             Fingerprint::Present { .. } => {
@@ -273,23 +273,605 @@ impl ConfigWatcher {
                 match String::from_utf8(bytes) {
                     Err(_) => ConfigReload::Corrupt {
                         detail: format!(
-                            "{} is not valid UTF-8; keeping current settings",
-                            self.path.display()
+                            "{:?} is not valid UTF-8; keeping current settings",
+                            crate::core::bounded_path_echo(&self.path)
                         ),
                     },
                     Ok(text) => match Config::parse(&text) {
                         Ok(cfg) => ConfigReload::Changed(cfg),
                         Err(e) => ConfigReload::Corrupt {
                             detail: format!(
-                                "{} changed on disk but is corrupt ({e}); \
+                                "{:?} changed on disk but is corrupt ({e}); \
                                  keeping current settings",
-                                self.path.display()
+                                crate::core::bounded_path_echo(&self.path)
                             ),
                         },
                     },
                 }
             }
         })
+    }
+}
+
+// ---------------------------------------------------------- reload plan
+
+/// Most individual changes a [`ReloadPlan`] lists. Counts
+/// stay exact past the cap; only the listing truncates, so
+/// a whole-document rewrite cannot flood a toast or log.
+pub const MAX_RELOAD_PLAN_ENTRIES: usize = 128;
+/// Most distinct top-level sections a plan names.
+pub const MAX_RELOAD_PLAN_SECTIONS: usize = 32;
+/// Most caller-supplied restart-required prefixes honoured.
+pub const MAX_RESTART_PREFIXES: usize = 64;
+
+/// How one settings key changed between two documents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReloadChangeKind {
+    Added,
+    Removed,
+    Changed,
+}
+
+impl ReloadChangeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReloadChangeKind::Added => "added",
+            ReloadChangeKind::Removed => "removed",
+            ReloadChangeKind::Changed => "changed",
+        }
+    }
+}
+
+/// Whether a changed key can apply to the running shell or
+/// only takes effect after a restart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReloadApply {
+    Live,
+    RestartRequired,
+}
+
+/// One changed key. Values are deliberately not carried:
+/// the plan is shown in toasts/logs and settings values
+/// can be sensitive; the shell reads values from the new
+/// document itself when applying.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReloadChange {
+    /// Flattened dotted key (literal dots/backslashes in a
+    /// segment are escaped, as in [`Config::flatten`]).
+    pub key: String,
+    pub kind: ReloadChangeKind,
+    pub apply: ReloadApply,
+}
+
+/// Digest of what an external settings edit actually
+/// changed, split into live-apply vs restart-required.
+///
+/// This is the user-visible half of a reload: the watcher
+/// reports a new document, the shell diffs it against live
+/// state with [`ReloadPlan::between`], and can then stay
+/// silent for its own saves (empty plan), announce "theme
+/// changed" for a live edit, or warn that some keys need a
+/// restart instead of silently ignoring them until then.
+///
+/// Restart classification is the caller's: it passes the
+/// key prefixes its subsystems only read at startup (e.g.
+/// `shell.startup`). A prefix matches a whole segment
+/// boundary — `shell` matches `shell.theme` but not
+/// `shellx.theme`. Prefixes are matched against the
+/// flattened (escaped) key spelling.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReloadPlan {
+    /// Listed changes, sorted by key, capped at
+    /// [`MAX_RELOAD_PLAN_ENTRIES`].
+    pub changes: Vec<ReloadChange>,
+    pub added: usize,
+    pub removed: usize,
+    pub changed: usize,
+    pub live_count: usize,
+    pub restart_count: usize,
+    /// Changes counted but not listed past the cap.
+    pub truncated: usize,
+    /// Distinct top-level sections touched, sorted, capped
+    /// at [`MAX_RELOAD_PLAN_SECTIONS`].
+    pub sections: Vec<String>,
+}
+
+impl ReloadPlan {
+    /// Diff two documents. Pure and deterministic: equal
+    /// documents always yield an empty plan.
+    pub fn between(old: &Config, new: &Config, restart_prefixes: &[&str]) -> ReloadPlan {
+        let prefixes: Vec<&str> = restart_prefixes
+            .iter()
+            .take(MAX_RESTART_PREFIXES)
+            .copied()
+            .filter(|p| !p.is_empty())
+            .collect();
+        let old_flat: std::collections::BTreeMap<String, foundation::ConfigValue> =
+            old.flatten().into_iter().collect();
+        let new_flat: std::collections::BTreeMap<String, foundation::ConfigValue> =
+            new.flatten().into_iter().collect();
+        let mut plan = ReloadPlan::default();
+        let mut sections: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        // Union of both key sets, in sorted order.
+        let mut keys: Vec<&String> = old_flat.keys().chain(new_flat.keys()).collect();
+        keys.sort();
+        keys.dedup();
+        for key in keys {
+            let kind = match (old_flat.get(key), new_flat.get(key)) {
+                (None, Some(_)) => ReloadChangeKind::Added,
+                (Some(_), None) => ReloadChangeKind::Removed,
+                (Some(a), Some(b)) if a != b => ReloadChangeKind::Changed,
+                _ => continue,
+            };
+            match kind {
+                ReloadChangeKind::Added => plan.added += 1,
+                ReloadChangeKind::Removed => plan.removed += 1,
+                ReloadChangeKind::Changed => plan.changed += 1,
+            }
+            let apply = if prefixes.iter().any(|p| {
+                key == p
+                    || key
+                        .strip_prefix(p)
+                        .is_some_and(|rest| rest.starts_with('.'))
+            }) {
+                plan.restart_count += 1;
+                ReloadApply::RestartRequired
+            } else {
+                plan.live_count += 1;
+                ReloadApply::Live
+            };
+            if sections.len() < MAX_RELOAD_PLAN_SECTIONS {
+                sections.insert(top_level_section(key));
+            }
+            if plan.changes.len() < MAX_RELOAD_PLAN_ENTRIES {
+                plan.changes.push(ReloadChange {
+                    key: key.clone(),
+                    kind,
+                    apply,
+                });
+            } else {
+                plan.truncated += 1;
+            }
+        }
+        plan.sections = sections.into_iter().collect();
+        plan
+    }
+
+    /// Plan for a watcher event: only a `Changed` document
+    /// has a plan; `Corrupt`/`Deleted` keep live settings
+    /// and change nothing.
+    pub fn for_reload(
+        old: &Config,
+        reload: &ConfigReload,
+        restart_prefixes: &[&str],
+    ) -> Option<ReloadPlan> {
+        match reload {
+            ConfigReload::Changed(new) => Some(Self::between(old, new, restart_prefixes)),
+            ConfigReload::Corrupt { .. } | ConfigReload::Deleted => None,
+        }
+    }
+
+    /// Total changed keys, listed or truncated.
+    pub fn total(&self) -> usize {
+        self.added
+            .saturating_add(self.removed)
+            .saturating_add(self.changed)
+    }
+
+    /// Nothing actually changed — the shell's own save, or
+    /// a formatting-only edit. Apply silently.
+    pub fn is_empty(&self) -> bool {
+        self.total() == 0
+    }
+
+    pub fn needs_restart(&self) -> bool {
+        self.restart_count > 0
+    }
+
+    pub fn live_changes(&self) -> impl Iterator<Item = &ReloadChange> {
+        self.changes.iter().filter(|c| c.apply == ReloadApply::Live)
+    }
+
+    pub fn restart_changes(&self) -> impl Iterator<Item = &ReloadChange> {
+        self.changes
+            .iter()
+            .filter(|c| c.apply == ReloadApply::RestartRequired)
+    }
+
+    /// One-line, value-free summary for a toast or log,
+    /// e.g. `3 settings changed (2 apply now, 1 needs a
+    /// restart) in personalization, shell`.
+    pub fn summary(&self) -> String {
+        if self.is_empty() {
+            return "No settings changed".to_string();
+        }
+        let noun = if self.total() == 1 {
+            "setting"
+        } else {
+            "settings"
+        };
+        let mut out = format!(
+            "{} {noun} changed ({} apply now, {} need{} a restart)",
+            self.total(),
+            self.live_count,
+            self.restart_count,
+            if self.restart_count == 1 { "s" } else { "" }
+        );
+        if !self.sections.is_empty() {
+            let shown: Vec<&str> = self.sections.iter().take(4).map(String::as_str).collect();
+            out.push_str(" in ");
+            out.push_str(&shown.join(", "));
+            let extra = self.sections.len().saturating_sub(shown.len());
+            if extra > 0 {
+                out.push_str(&format!(" and {extra} more"));
+            }
+        }
+        out
+    }
+}
+
+/// First dotted segment of a flattened key, honouring the
+/// `\.` / `\\` escaping `flatten` emits.
+fn top_level_section(key: &str) -> String {
+    let mut out = String::new();
+    let mut chars = key.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some(next) => out.push(next),
+                None => out.push('\\'),
+            },
+            '.' => break,
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------- document digest
+
+/// Most sections a [`ConfigDigest`] lists individually.
+/// Totals stay exact past the cap; only the listing
+/// truncates, so a generated document cannot flood a
+/// support report or settings page.
+pub const MAX_DIGEST_SECTIONS: usize = 64;
+/// Longest section name a digest echoes, characters.
+pub const MAX_DIGEST_SECTION_CHARS: usize = 64;
+
+/// Per-section shape of a settings document: how many keys
+/// and of what kinds. Values are never carried.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SectionDigest {
+    /// Top-level section name, cleaned for display
+    /// (control/spoof characters stripped, capped).
+    pub section: String,
+    pub keys: usize,
+    pub strings: usize,
+    pub numbers: usize,
+    pub bools: usize,
+    pub arrays: usize,
+    /// Inline tables / nested tables flattened as leaves.
+    pub tables: usize,
+}
+
+/// Value-free shape of a whole settings document, for the
+/// settings "about this file" view and for comparing two
+/// machines' documents in a support report without sharing
+/// any setting values.
+///
+/// `structure_hash` covers only flattened key names and
+/// value *kinds* — deliberately not values, whose hash
+/// would let a reader guess low-entropy secrets offline.
+/// Two documents with the same keys and kinds hash equal
+/// even when every value differs; that is the point, and
+/// the summary says "structure" so nobody mistakes it for
+/// a content fingerprint. Use [`ReloadPlan`] to see what
+/// actually changed between two documents.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConfigDigest {
+    pub total_keys: usize,
+    pub strings: usize,
+    pub numbers: usize,
+    pub bools: usize,
+    pub arrays: usize,
+    pub tables: usize,
+    /// Deepest flattened key, in segments (1 = top-level
+    /// key with no section).
+    pub max_key_depth: usize,
+    /// Sections listed, largest first (ties by name),
+    /// capped at [`MAX_DIGEST_SECTIONS`].
+    pub sections: Vec<SectionDigest>,
+    /// Distinct sections counted but not listed.
+    pub truncated_sections: usize,
+    /// FNV-1a over sorted `key + kind` pairs. Structure
+    /// only; see the type docs.
+    pub structure_hash: u64,
+}
+
+impl ConfigDigest {
+    /// Digest one document. Pure and deterministic.
+    pub fn of(config: &Config) -> ConfigDigest {
+        use foundation::ConfigValue;
+        let mut flat = config.flatten();
+        flat.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut digest = ConfigDigest {
+            structure_hash: fnv1a(b"crabby-config-structure-v1"),
+            ..ConfigDigest::default()
+        };
+        let mut by_section: std::collections::BTreeMap<String, SectionDigest> =
+            std::collections::BTreeMap::new();
+        for (key, value) in &flat {
+            digest.total_keys += 1;
+            let kind: u8 = match value {
+                ConfigValue::String(_) => {
+                    digest.strings += 1;
+                    b's'
+                }
+                ConfigValue::Integer(_) | ConfigValue::Float(_) => {
+                    digest.numbers += 1;
+                    b'n'
+                }
+                ConfigValue::Bool(_) => {
+                    digest.bools += 1;
+                    b'b'
+                }
+                ConfigValue::Array(_) => {
+                    digest.arrays += 1;
+                    b'a'
+                }
+                ConfigValue::Table(_) => {
+                    digest.tables += 1;
+                    b't'
+                }
+            };
+            digest.max_key_depth = digest.max_key_depth.max(key_depth(key));
+            // Hash key + kind only, never the value.
+            let mut h = digest.structure_hash;
+            for byte in key.bytes().chain([0xff, kind, 0xfe]) {
+                h ^= u64::from(byte);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            digest.structure_hash = h;
+            let section =
+                by_section
+                    .entry(top_level_section(key))
+                    .or_insert_with(|| SectionDigest {
+                        section: clean_digest_section(&top_level_section(key)),
+                        ..SectionDigest::default()
+                    });
+            section.keys += 1;
+            match kind {
+                b's' => section.strings += 1,
+                b'n' => section.numbers += 1,
+                b'b' => section.bools += 1,
+                b'a' => section.arrays += 1,
+                _ => section.tables += 1,
+            }
+        }
+        let mut sections: Vec<SectionDigest> = by_section.into_values().collect();
+        sections.sort_by(|a, b| b.keys.cmp(&a.keys).then_with(|| a.section.cmp(&b.section)));
+        digest.truncated_sections = sections.len().saturating_sub(MAX_DIGEST_SECTIONS);
+        sections.truncate(MAX_DIGEST_SECTIONS);
+        digest.sections = sections;
+        digest
+    }
+
+    /// Whether two documents have identical structure
+    /// (same keys and kinds), regardless of values.
+    pub fn same_structure(&self, other: &ConfigDigest) -> bool {
+        self.structure_hash == other.structure_hash && self.total_keys == other.total_keys
+    }
+
+    /// One-line, value-free summary, e.g. `42 settings in
+    /// 5 sections (largest: shell, 18 keys), structure
+    /// 9f3c…`. The hash prefix is for eyeball comparison;
+    /// use [`ConfigDigest::same_structure`] to decide.
+    pub fn summary(&self) -> String {
+        if self.total_keys == 0 {
+            return "No settings".to_string();
+        }
+        let noun = if self.total_keys == 1 {
+            "setting"
+        } else {
+            "settings"
+        };
+        let distinct = self.sections.len() + self.truncated_sections;
+        let mut out = format!("{} {noun} in {distinct} sections", self.total_keys);
+        if let Some(largest) = self.sections.first() {
+            out.push_str(&format!(
+                " (largest: {}, {} keys)",
+                largest.section, largest.keys
+            ));
+        }
+        out.push_str(&format!(", structure {:08x}", self.structure_hash as u32));
+        out
+    }
+}
+
+/// Segments in a flattened key, honouring `\.` escaping.
+fn key_depth(key: &str) -> usize {
+    let mut depth = 1usize;
+    let mut chars = key.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                let _ = chars.next();
+            }
+            '.' => depth = depth.saturating_add(1),
+            _ => {}
+        }
+    }
+    depth
+}
+
+/// Section name safe to echo: control and bidi/format
+/// spoof characters stripped, capped, never empty.
+fn clean_digest_section(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{200b}'..='\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2060}'..='\u{206f}'
+                        | '\u{feff}'
+                )
+        })
+        .take(MAX_DIGEST_SECTION_CHARS)
+        .collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        "(unnamed)".to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+#[cfg(test)]
+mod config_digest_tests {
+    use super::*;
+
+    fn cfg(text: &str) -> Config {
+        Config::parse(text).unwrap()
+    }
+
+    #[test]
+    fn digest_counts_kinds_sections_and_depth() {
+        let doc = cfg(
+            "top = 1\n[personalization]\ntheme = \"dark\"\nscale = 1.5\n\
+             [shell.bar]\nheight = 40\npinned = [\"a\", \"b\"]\nvisible = true\n",
+        );
+        let d = ConfigDigest::of(&doc);
+        assert_eq!(d.total_keys, 6);
+        assert_eq!((d.strings, d.numbers, d.bools, d.arrays), (1, 3, 1, 1));
+        assert_eq!(d.max_key_depth, 3, "shell.bar.height");
+        // Largest section first; ties broken by name.
+        assert_eq!(d.sections[0].section, "shell");
+        assert_eq!(d.sections[0].keys, 3);
+        assert_eq!(d.sections[1].section, "personalization");
+        assert_eq!(d.truncated_sections, 0);
+        assert!(
+            d.summary().starts_with("6 settings in 3 sections"),
+            "{}",
+            d.summary()
+        );
+        // Empty document digests cleanly.
+        let empty = ConfigDigest::of(&cfg(""));
+        assert_eq!(empty.total_keys, 0);
+        assert_eq!(empty.summary(), "No settings");
+    }
+
+    #[test]
+    fn digest_is_value_free_and_structure_only() {
+        let a = cfg("[account]\nname = \"alice\"\nlevel = 1\n");
+        let b = cfg("[account]\nname = \"a-much-longer-secret-value\"\nlevel = 99\n");
+        let (da, db) = (ConfigDigest::of(&a), ConfigDigest::of(&b));
+        // Same keys/kinds: same structure, and no value text
+        // anywhere in the digest or its summary.
+        assert!(da.same_structure(&db));
+        assert!(!format!("{da:?}").contains("alice"));
+        assert!(!db.summary().contains("secret"));
+        // A kind change or an extra key changes structure.
+        let c = cfg("[account]\nname = \"alice\"\nlevel = \"one\"\n");
+        assert!(!da.same_structure(&ConfigDigest::of(&c)));
+        let e = cfg("[account]\nname = \"alice\"\nlevel = 1\nextra = true\n");
+        assert!(!da.same_structure(&ConfigDigest::of(&e)));
+    }
+
+    #[test]
+    fn digest_listing_caps_but_totals_stay_exact() {
+        let mut text = String::new();
+        for i in 0..(MAX_DIGEST_SECTIONS + 10) {
+            text.push_str(&format!("[s{i:03}]\nk = {i}\n"));
+        }
+        let d = ConfigDigest::of(&cfg(&text));
+        assert_eq!(d.total_keys, MAX_DIGEST_SECTIONS + 10);
+        assert_eq!(d.sections.len(), MAX_DIGEST_SECTIONS);
+        assert_eq!(d.truncated_sections, 10);
+        // Hostile section names are cleaned before echoing
+        // (the parser itself refuses such a section name,
+        // so exercise the cleaner directly).
+        assert_eq!(clean_digest_section("bad\u{202e}name\n"), "badname");
+        assert_eq!(clean_digest_section("\u{202e}"), "(unnamed)");
+        assert_eq!(
+            clean_digest_section(&"x".repeat(200)).chars().count(),
+            MAX_DIGEST_SECTION_CHARS
+        );
+    }
+}
+
+#[cfg(test)]
+mod reload_plan_tests {
+    use super::*;
+
+    fn cfg(text: &str) -> Config {
+        Config::parse(text).unwrap()
+    }
+
+    #[test]
+    fn plan_classifies_added_removed_changed_and_restart() {
+        let old = cfg("[personalization]\ntheme = \"dark\"\ndensity = \"cozy\"\n\
+             [shell.startup]\nmode = \"fast\"\n[shell]\nbar = \"top\"\n");
+        let new = cfg("[personalization]\ntheme = \"light\"\naccent = \"blue\"\n\
+             [shell.startup]\nmode = \"safe\"\n[shell]\nbar = \"top\"\n");
+        let plan = ReloadPlan::between(&old, &new, &["shell.startup"]);
+        assert_eq!((plan.added, plan.removed, plan.changed), (1, 1, 2));
+        assert_eq!((plan.live_count, plan.restart_count), (3, 1));
+        assert!(plan.needs_restart());
+        assert_eq!(plan.sections, vec!["personalization", "shell"]);
+        let restart: Vec<&str> = plan.restart_changes().map(|c| c.key.as_str()).collect();
+        assert_eq!(restart, vec!["shell.startup.mode"]);
+        assert_eq!(plan.live_changes().count(), 3);
+        // Sorted by key, deterministic.
+        let keys: Vec<&str> = plan.changes.iter().map(|c| c.key.as_str()).collect();
+        let mut sorted = keys.clone();
+        sorted.sort_unstable();
+        assert_eq!(keys, sorted);
+        assert_eq!(
+            plan.summary(),
+            "4 settings changed (3 apply now, 1 needs a restart) in personalization, shell"
+        );
+    }
+
+    #[test]
+    fn own_save_and_prefix_boundary() {
+        let doc = cfg("[shellx]\ntheme = \"dark\"\n[shell]\nbar = \"top\"\n");
+        // Identical document: empty plan, silent apply.
+        let plan = ReloadPlan::between(&doc, &doc, &["shell"]);
+        assert!(plan.is_empty());
+        assert_eq!(plan.summary(), "No settings changed");
+        // `shell` prefix must not match the `shellx` section.
+        let new = cfg("[shellx]\ntheme = \"light\"\n[shell]\nbar = \"bottom\"\n");
+        let plan = ReloadPlan::between(&doc, &new, &["shell", ""]);
+        assert_eq!(plan.restart_count, 1);
+        assert_eq!(plan.restart_changes().next().unwrap().key, "shell.bar");
+        // Corrupt/Deleted events have no plan.
+        assert!(ReloadPlan::for_reload(&doc, &ConfigReload::Deleted, &[]).is_none());
+        assert!(
+            ReloadPlan::for_reload(&doc, &ConfigReload::Corrupt { detail: "x".into() }, &[])
+                .is_none()
+        );
+        assert!(ReloadPlan::for_reload(&doc, &ConfigReload::Changed(new), &[]).is_some());
+    }
+
+    #[test]
+    fn plan_listing_caps_but_counts_stay_exact() {
+        let mut text = String::from("[bulk]\n");
+        for i in 0..300 {
+            text.push_str(&format!("k{i} = {i}\n"));
+        }
+        let plan = ReloadPlan::between(&cfg(""), &cfg(&text), &[]);
+        assert_eq!(plan.total(), 300);
+        assert_eq!(plan.added, 300);
+        assert_eq!(plan.changes.len(), MAX_RELOAD_PLAN_ENTRIES);
+        assert_eq!(plan.truncated, 300 - MAX_RELOAD_PLAN_ENTRIES);
+        assert_eq!(plan.sections, vec!["bulk"]);
+        // Excess restart prefixes are bounded, not scanned.
+        let many: Vec<&str> = vec!["bulk"; MAX_RESTART_PREFIXES + 50];
+        let plan = ReloadPlan::between(&cfg(""), &cfg(&text), &many);
+        assert_eq!(plan.restart_count, 300);
     }
 }
 
@@ -530,6 +1112,49 @@ mod proof20_tests {
         assert!(
             matches!(second, Some(ConfigReload::Corrupt { .. })),
             "same-length distinct oversized content never re-reported"
+        );
+    }
+}
+
+#[cfg(test)]
+mod path_echo_pin_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn hostile_path() -> PathBuf {
+        PathBuf::from(format!("/tmp/\n\u{1b}{}", "x".repeat(100_000)))
+    }
+
+    fn assert_bounded_row(row: &str) {
+        assert!(row.len() < 600, "row grew to {} bytes", row.len());
+        assert!(row.contains('…'), "missing truncation marker: {row}");
+        assert!(!row.contains('\u{1b}'), "raw ESC in row: {row:?}");
+        assert!(!row.contains('\n'), "raw LF in row: {row:?}");
+    }
+
+    #[test]
+    fn corrupt_detail_bounds_hostile_path() {
+        let mut watcher = ConfigWatcher::new(PathBuf::from("/tmp/crabby-config-watch-pin-absent"));
+        watcher.path = hostile_path();
+        assert!(watcher.poll(0, false).is_none());
+        let detail = match watcher.poll(CONFIG_DEBOUNCE_MS + 1, false) {
+            Some(ConfigReload::Corrupt { detail }) => detail,
+            other => panic!("expected corrupt detail, got {other:?}"),
+        };
+        assert_bounded_row(&detail);
+        // Fresh watcher: /tmp shares the hostile path's
+        // Unreadable fingerprint, so reusing the first watcher
+        // would (correctly) report no change.
+        let mut watcher = ConfigWatcher::new(PathBuf::from("/tmp/crabby-config-watch-pin-absent"));
+        watcher.path = PathBuf::from("/tmp");
+        assert!(watcher.poll(10_000, false).is_none());
+        let detail = match watcher.poll(10_000 + CONFIG_DEBOUNCE_MS + 1, false) {
+            Some(ConfigReload::Corrupt { detail }) => detail,
+            other => panic!("expected corrupt detail, got {other:?}"),
+        };
+        assert!(
+            detail.starts_with("\"/tmp\" is present but unreadable"),
+            "{detail}"
         );
     }
 }

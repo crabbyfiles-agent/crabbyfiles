@@ -1581,6 +1581,8 @@ impl Shell {
             self.desktop_entries
                 .iter()
                 .map(|e| search_model::RecentItem {
+                    // Intentional exact path: search-result identity
+                    // for opening the entry, not a printed row.
                     id: format!("path:{}", e.path.display()),
                     title: e.name.clone(),
                     subtitle: format!("Desktop · {}", e.detail_label()),
@@ -1966,7 +1968,10 @@ impl Shell {
         };
         let (current_flat, _) = settings_profiles::flatten_scalars(&current);
         let Some(plan) = self.profiles.apply_plan(name, &current_flat) else {
-            return format!("No settings profile named {name:?}");
+            return format!(
+                "No settings profile named {name:?}",
+                name = crabby_shell::core::bounded_echo(&name)
+            );
         };
         if plan.is_empty() {
             self.profiles.mark_active(name);
@@ -2039,10 +2044,11 @@ impl Shell {
                     report.summary()
                 )
             }
-            Err(e) => format!(
-                "Profile {name}: {} setting(s) written; system batch refused: {e}{resync_suffix}",
-                changed.len()
-            ),
+            Err(e) => {
+                format!(
+                "Profile {name:?}: {} setting(s) written; system batch refused: {e}{resync_suffix}",
+                changed.len(), name = crabby_shell::core::bounded_echo(&name))
+            }
         }
     }
 
@@ -2120,7 +2126,10 @@ impl Shell {
                     self.view = View::Control;
                 } else {
                     self.view = View::Control;
-                    self.status = format!("Settings page for {link} is unavailable");
+                    self.status = format!(
+                        "Settings page for {link:?} is unavailable",
+                        link = crabby_shell::core::bounded_echo(&link)
+                    );
                 }
             }
             SearchIntent::RunShellAction { action } => match action {
@@ -2266,7 +2275,10 @@ impl Shell {
                     return;
                 }
             }
-            self.status = format!("{} is not a valid app launcher", entry.name);
+            self.status = format!(
+                "{:?} is not a valid app launcher",
+                crabby_shell::core::bounded_echo(&entry.name)
+            );
             return;
         }
         // Folders prefer CrabbyFiles; files go to the OS opener so
@@ -2276,6 +2288,8 @@ impl Shell {
             let _ = self.taskbar.apply(
                 TaskbarPinAction::RecordRecent {
                     app_id: "crabbyfiles".into(),
+                    // Intentional exact path: recent-item identity
+                    // for reopening, not a printed row.
                     item: entry.path.display().to_string(),
                 },
                 &known,
@@ -3231,8 +3245,10 @@ impl Shell {
                         // dead-ending (Task Manager, Calculator,
                         // Clipboard).
                         if let Some(fb) = fallback {
-                            self.status =
-                                format!("{name} is not installed yet; opened the built-in view");
+                            self.status = format!(
+                                "{name:?} is not installed yet; opened the built-in view",
+                                name = crabby_shell::core::bounded_echo(&name)
+                            );
                             let fb = fb.to_string();
                             self.launch_inner(name, &fb, None);
                         } else {
@@ -3738,7 +3754,10 @@ impl Shell {
                     }
                 },
                 None => {
-                    self.status = format!("Unknown settings page {page_id}");
+                    self.status = format!(
+                        "Unknown settings page {page_id:?}",
+                        page_id = crabby_shell::core::bounded_echo(&page_id)
+                    );
                 }
             }
             return;
@@ -3873,8 +3892,11 @@ impl Shell {
                 let dir = settings::autostart_dir();
                 let _ = std::fs::create_dir_all(&dir);
                 status = match Command::new("crabbyfiles").arg(&dir).spawn() {
-                    Ok(_) => format!("Opened {}", dir.display()),
-                    Err(e) => format!("Could not open {}: {e}", dir.display()),
+                    Ok(_) => format!("Opened {:?}", crabby_shell::core::bounded_path_echo(&dir)),
+                    Err(e) => format!(
+                        "Could not open {:?}: {e}",
+                        crabby_shell::core::bounded_path_echo(&dir)
+                    ),
                 };
             }
             ("update.check", Action::Press) => {
@@ -3904,7 +3926,10 @@ impl Shell {
                         ),
                         Err(e) => format!("Could not update {file}: {e}"),
                     },
-                    None => format!("Startup entry {file} no longer exists"),
+                    None => format!(
+                        "Startup entry {file:?} no longer exists",
+                        file = crabby_shell::core::bounded_echo(&file)
+                    ),
                 };
                 self.snapshot = settings::snapshot();
             }
@@ -12828,7 +12853,10 @@ fn humanize_surface_row(row: &str) -> String {
             )
         }
         "bluetooth_adapters" => format!("Bluetooth adapters: {rest}"),
-        "bluetooth_blocked" => format!("Bluetooth radio blocked: {rest}"),
+        "bluetooth_blocked" => format!(
+            "Bluetooth radio blocked: {rest:?}",
+            rest = crabby_shell::core::bounded_echo(&rest)
+        ),
         "scan_timeout_secs" => format!("Scan timeout: {rest}s"),
         "usb_devices" => format!("USB devices: {rest}"),
         "printers" => format!("Printers: {rest}"),
@@ -13426,7 +13454,10 @@ fn hostexec_card_rows(leg: &str) -> Vec<String> {
         "logind-schedule" => crabby_shell::host_next7::logind_schedule_rows(&dir, now),
         "a11y-collection" => crabby_shell::host_next7::a11y_collection_rows(&dir, now),
         "kiosk-allowlist" => crabby_shell::host_next7::kiosk_allowlist_proof(&dir, now),
-        _ => Err(format!("unknown host leg {leg}")),
+        _ => Err(format!(
+            "unknown host leg {leg:?}",
+            leg = crabby_shell::core::bounded_echo(leg)
+        )),
     };
     match result {
         Ok(rows) => rows,
@@ -16123,7 +16154,11 @@ fn execute_menu(shell: &mut Shell, id: &str, target: CtxTarget) {
                         if path.exists() {
                             open_path(shell, &path, &item);
                         } else {
-                            shell.status = format!("{name} recent item no longer exists: {item}");
+                            shell.status = format!(
+                                "{name:?} recent item no longer exists: {item:?}",
+                                name = crabby_shell::core::bounded_echo(&name),
+                                item = crabby_shell::core::bounded_echo(&item)
+                            );
                         }
                     }
                 }
@@ -16141,6 +16176,8 @@ fn execute_menu(shell: &mut Shell, id: &str, target: CtxTarget) {
         "copy_path" => {
             if let CtxTarget::File(i) = target {
                 if let Some(entry) = shell.desktop_entries.get(i).cloned() {
+                    // Intentional exact path: copy-path puts the
+                    // entry's real path on the clipboard.
                     let path = entry.path.display().to_string();
                     shell.pending_clipboard_set = Some(path.clone());
                     shell.clipboard.push(&path);
@@ -17459,6 +17496,8 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                 let target = if i < DESKTOP_ICONS.len() {
                     format!("suite:{i}")
                 } else {
+                    // Intentional exact path: internal click-target
+                    // id for a desktop entry, never a printed row.
                     format!(
                         "file:{}",
                         shell.desktop_entries[i - DESKTOP_ICONS.len()]
@@ -20324,7 +20363,11 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                             shell.status = format!("Approved {} for {}", req.action, req.actor);
                         }
                         Ok(ApprovalDecision::Denied) => {
-                            shell.status = format!("Denied {} for {}", req.action, req.actor);
+                            shell.status = format!(
+                                "Denied {:?} for {:?}",
+                                crabby_shell::core::bounded_echo(&req.action),
+                                crabby_shell::core::bounded_echo(&req.actor)
+                            );
                         }
                         Ok(ApprovalDecision::Expired) => {
                             shell.status = "That request had expired; it was denied".into();
@@ -20526,7 +20569,8 @@ fn validate_settings_cli_args<'a>(args: &'a [String]) -> Result<(Vec<&'a str>, b
                 Some("reset") => at_most(rest, 2, "shortcuts reset [action]")?,
                 Some(other) => {
                     return Err(format!(
-                        "unknown shortcuts command: {other} (list|set|unbind|reset)"
+                        "unknown shortcuts command: {other:?} (list|set|unbind|reset)",
+                        other = crabby_shell::core::bounded_echo(&other)
                     ))
                 }
             }
@@ -20546,7 +20590,8 @@ fn validate_settings_cli_args<'a>(args: &'a [String]) -> Result<(Vec<&'a str>, b
                 Some("delete") => exact(&rest, 2, "profile delete <name> [--confirm]")?,
                 Some(other) => {
                     return Err(format!(
-                        "unknown profile command: {other} (list|capture|apply|delete)"
+                        "unknown profile command: {other:?} (list|capture|apply|delete)",
+                        other = crabby_shell::core::bounded_echo(&other)
                     ))
                 }
             }
@@ -20554,8 +20599,7 @@ fn validate_settings_cli_args<'a>(args: &'a [String]) -> Result<(Vec<&'a str>, b
         }
         other => {
             return Err(format!(
-                "unknown settings command: {other} (list|get|set|reset|export|import|history|undo|redo|journal|reset-all|applets|applet-plan|pages|search|profile|shortcuts|clear-history|--json)"
-            ));
+                "unknown settings command: {other:?} (list|get|set|reset|export|import|history|undo|redo|journal|reset-all|applets|applet-plan|pages|search|profile|shortcuts|clear-history|--json)", other = crabby_shell::core::bounded_echo(&other)));
         }
     };
     let mut cleaned = vec![cmd];
@@ -20581,7 +20625,8 @@ fn applet_plan_report(
     if !known {
         return Err(format!(
             "unknown applet module {module:?} (one of: {}, graphics_diag)",
-            backends::APPLET_BACKEND_MODULES.join(", ")
+            backends::APPLET_BACKEND_MODULES.join(", "),
+            module = crabby_shell::core::bounded_echo(module)
         ));
     }
     let state_text = backends::load_state_text(roots, module);
@@ -20927,13 +20972,19 @@ fn profile_cli(args: &[&str], confirmed: bool) -> i32 {
                 };
                 let (current_flat, _) = settings_profiles::flatten_scalars(&current);
                 let Some(plan) = store.apply_plan(name, &current_flat) else {
-                    eprintln!("no settings profile named {name:?}");
+                    eprintln!(
+                        "no settings profile named {name:?}",
+                        name = crabby_shell::core::bounded_echo(&name)
+                    );
                     return 1;
                 };
                 let merged = match settings_profiles::merged_config_for_plan(&current, &plan) {
                     Ok(m) => m,
                     Err(e) => {
-                        eprintln!("profile {name} refused: {e}");
+                        eprintln!(
+                            "profile {name:?} refused: {e}",
+                            name = crabby_shell::core::bounded_echo(&name)
+                        );
                         return 1;
                     }
                 };
@@ -21044,9 +21095,8 @@ fn profile_cli(args: &[&str], confirmed: bool) -> i32 {
                         }
                         Err(e) => {
                             eprintln!(
-                                "profile {name}: {} setting(s) written; system batch refused: {e}",
-                                changed.len()
-                            );
+                                "profile {name:?}: {} setting(s) written; system batch refused: {e}",
+                                changed.len(), name = crabby_shell::core::bounded_echo(&name));
                             1
                         }
                     }
@@ -21075,7 +21125,10 @@ fn profile_cli(args: &[&str], confirmed: bool) -> i32 {
                         }
                     }
                 } else {
-                    eprintln!("no settings profile named {name:?}");
+                    eprintln!(
+                        "no settings profile named {name:?}",
+                        name = crabby_shell::core::bounded_echo(&name)
+                    );
                     1
                 }
             }
@@ -21085,7 +21138,10 @@ fn profile_cli(args: &[&str], confirmed: bool) -> i32 {
             }
         },
         Some(other) => {
-            eprintln!("unknown profile command: {other} (list|capture|apply|delete)");
+            eprintln!(
+                "unknown profile command: {other:?} (list|capture|apply|delete)",
+                other = crabby_shell::core::bounded_echo(&other)
+            );
             2
         }
     }
@@ -21173,11 +21229,17 @@ fn settings_cli(args: &[String]) -> i32 {
                 Some("set") => match (args.get(2), args.get(3)) {
                     (Some(id), Some(chord)) => {
                         let Some(action) = ShellAction::from_id(id) else {
-                            eprintln!("unknown action: {id} (see: settings shortcuts list)");
+                            eprintln!(
+                                "unknown action: {id:?} (see: settings shortcuts list)",
+                                id = crabby_shell::core::bounded_echo(&id)
+                            );
                             return 2;
                         };
                         let Some(chord) = Chord::parse(chord) else {
-                            eprintln!("unparseable chord: {chord}");
+                            eprintln!(
+                                "unparseable chord: {chord:?}",
+                                chord = crabby_shell::core::bounded_echo(&chord)
+                            );
                             return 2;
                         };
                         let mut edit = ShortcutEditSession::new(action);
@@ -21228,7 +21290,10 @@ fn settings_cli(args: &[String]) -> i32 {
                         Some(id) => match ShellAction::from_id(id) {
                             Some(action) => reg.reset_action(action),
                             None => {
-                                eprintln!("unknown action: {id}");
+                                eprintln!(
+                                    "unknown action: {id:?}",
+                                    id = crabby_shell::core::bounded_echo(&id)
+                                );
                                 return 2;
                             }
                         },
@@ -21249,7 +21314,10 @@ fn settings_cli(args: &[String]) -> i32 {
                     }
                 }
                 Some(other) => {
-                    eprintln!("unknown shortcuts command: {other} (list|set|unbind|reset)");
+                    eprintln!(
+                        "unknown shortcuts command: {other:?} (list|set|unbind|reset)",
+                        other = crabby_shell::core::bounded_echo(&other)
+                    );
                     2
                 }
             }
@@ -21690,7 +21758,10 @@ fn settings_cli(args: &[String]) -> i32 {
                         0
                     }
                     Err(e) => {
-                        eprintln!("{op} refused: {e}");
+                        eprintln!(
+                            "{op:?} refused: {e}",
+                            op = crabby_shell::core::bounded_echo(&op)
+                        );
                         1
                     }
                 }
@@ -22081,9 +22152,12 @@ fn session_services_value(args: &[String], i: &mut usize, flag: &str) -> Result<
 }
 
 fn session_services_number<T: std::str::FromStr>(flag: &str, value: &str) -> Result<T, String> {
-    value
-        .parse::<T>()
-        .map_err(|_| format!("{flag}: {value:?} is not a valid number"))
+    value.parse::<T>().map_err(|_| {
+        format!(
+            "{flag}: {value:?} is not a valid number",
+            value = crabby_shell::core::bounded_echo(value)
+        )
+    })
 }
 
 /// Canonical `u64` decimal for `--max-age-secs`: digits
@@ -22096,11 +22170,17 @@ fn session_services_canonical_u64(flag: &str, value: &str) -> Result<u64, String
         || !value.bytes().all(|b| b.is_ascii_digit())
         || (value.len() > 1 && value.starts_with('0'))
     {
-        return Err(format!("{flag}: {value:?} is not a canonical u64 decimal"));
+        return Err(format!(
+            "{flag}: {value:?} is not a canonical u64 decimal",
+            value = crabby_shell::core::bounded_echo(value)
+        ));
     }
-    value
-        .parse::<u64>()
-        .map_err(|_| format!("{flag}: {value:?} is not a canonical u64 decimal"))
+    value.parse::<u64>().map_err(|_| {
+        format!(
+            "{flag}: {value:?} is not a canonical u64 decimal",
+            value = crabby_shell::core::bounded_echo(value)
+        )
+    })
 }
 
 /// Strict parse: every argument is optional, but unknown,
@@ -22315,13 +22395,17 @@ fn parse_session_services_args(args: &[String]) -> Result<SessionServicesArgs, S
                     _ => {
                         return Err(format!(
                             "--session-kind must be x11|wayland|unknown, \
-                             got {value:?}"
+                             got {value:?}",
+                            value = crabby_shell::core::bounded_echo(value)
                         ))
                     }
                 });
             }
             other => {
-                return Err(format!("unknown argument: {other}"));
+                return Err(format!(
+                    "unknown argument: {other:?}",
+                    other = crabby_shell::core::bounded_echo(&other)
+                ));
             }
         }
         i += 1;
@@ -22486,8 +22570,8 @@ fn touch_activity_seam(path: &std::path::Path) -> Result<(), String> {
     use std::io::Write;
     if path.file_name().is_none() {
         return Err(format!(
-            "{} does not name a file; refusing to touch it",
-            path.display()
+            "{:?} does not name a file; refusing to touch it",
+            crabby_shell::core::bounded_path_echo(&path)
         ));
     }
     let parent = path.parent().unwrap_or_else(|| std::path::Path::new(""));
@@ -22496,27 +22580,38 @@ fn touch_activity_seam(path: &std::path::Path) -> Result<(), String> {
         for comp in parent.components() {
             if comp == std::path::Component::ParentDir {
                 return Err(format!(
-                    "{} contains a parent-directory component; refusing",
-                    parent.display()
+                    "{:?} contains a parent-directory component; refusing",
+                    crabby_shell::core::bounded_path_echo(&parent)
                 ));
             }
             cur.push(comp.as_os_str());
             match std::fs::symlink_metadata(&cur) {
                 Ok(md) => {
                     if md.file_type().is_symlink() {
-                        return Err(format!("{} is a symlink; refusing", cur.display()));
+                        return Err(format!(
+                            "{:?} is a symlink; refusing",
+                            crabby_shell::core::bounded_path_echo(&cur)
+                        ));
                     }
                     if !md.is_dir() {
-                        return Err(format!("{} is not a directory; refusing", cur.display()));
+                        return Err(format!(
+                            "{:?} is not a directory; refusing",
+                            crabby_shell::core::bounded_path_echo(&cur)
+                        ));
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     return Err(format!(
-                        "parent directory {} does not exist; refusing to create it",
-                        parent.display()
+                        "parent directory {:?} does not exist; refusing to create it",
+                        crabby_shell::core::bounded_path_echo(&parent)
                     ));
                 }
-                Err(e) => return Err(format!("could not stat {}: {e}", cur.display())),
+                Err(e) => {
+                    return Err(format!(
+                        "could not stat {:?}: {e}",
+                        crabby_shell::core::bounded_path_echo(&cur)
+                    ))
+                }
             }
         }
     }
@@ -22524,19 +22619,24 @@ fn touch_activity_seam(path: &std::path::Path) -> Result<(), String> {
         Ok(md) => {
             if md.file_type().is_symlink() {
                 return Err(format!(
-                    "{} is a symlink; refusing to write through it",
-                    path.display()
+                    "{:?} is a symlink; refusing to write through it",
+                    crabby_shell::core::bounded_path_echo(&path)
                 ));
             }
             if !md.is_file() {
                 return Err(format!(
-                    "{} is not a regular file; refusing",
-                    path.display()
+                    "{:?} is not a regular file; refusing",
+                    crabby_shell::core::bounded_path_echo(&path)
                 ));
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("could not stat {}: {e}", path.display())),
+        Err(e) => {
+            return Err(format!(
+                "could not stat {:?}: {e}",
+                crabby_shell::core::bounded_path_echo(&path)
+            ))
+        }
     }
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
@@ -22553,21 +22653,32 @@ fn touch_activity_seam(path: &std::path::Path) -> Result<(), String> {
         const FLAGS: i32 = 0x0100 | 0x0004; // O_NOFOLLOW | O_NONBLOCK
         opts.custom_flags(FLAGS);
     }
-    let mut file = opts
-        .open(path)
-        .map_err(|e| format!("could not open {}: {e}", path.display()))?;
-    let md = file
-        .metadata()
-        .map_err(|e| format!("could not stat {}: {e}", path.display()))?;
+    let mut file = opts.open(path).map_err(|e| {
+        format!(
+            "could not open {:?}: {e}",
+            crabby_shell::core::bounded_path_echo(&path)
+        )
+    })?;
+    let md = file.metadata().map_err(|e| {
+        format!(
+            "could not stat {:?}: {e}",
+            crabby_shell::core::bounded_path_echo(&path)
+        )
+    })?;
     if !md.is_file() {
         return Err(format!(
-            "{} is not a regular file; refusing",
-            path.display()
+            "{:?} is not a regular file; refusing",
+            crabby_shell::core::bounded_path_echo(&path)
         ));
     }
     file.write_all(b"\n")
         .and_then(|()| file.sync_all())
-        .map_err(|e| format!("could not write {}: {e}", path.display()))
+        .map_err(|e| {
+            format!(
+                "could not write {:?}: {e}",
+                crabby_shell::core::bounded_path_echo(&path)
+            )
+        })
 }
 
 /// One-token label for a family decision (no spaces, so the
@@ -22832,8 +22943,8 @@ fn session_services_cli(args: &[String]) -> i32 {
             }
             Err(error) => {
                 eprintln!(
-                    "crabby-shell session-services: --status {}: {}",
-                    path.display(),
+                    "crabby-shell session-services: --status {:?}: {}",
+                    crabby_shell::core::bounded_path_echo(&path),
                     session_services_one_line(&error)
                 );
                 1
@@ -22851,7 +22962,10 @@ fn session_services_cli(args: &[String]) -> i32 {
         };
         return match touch_activity_seam(path) {
             Ok(()) => {
-                println!("activity seam touched: {}", path.display());
+                println!(
+                    "activity seam touched: {:?}",
+                    crabby_shell::core::bounded_path_echo(&path)
+                );
                 0
             }
             Err(error) => {
@@ -22868,8 +22982,8 @@ fn session_services_cli(args: &[String]) -> i32 {
             Ok(database) => Some(std::sync::Arc::new(database)),
             Err(error) => {
                 eprintln!(
-                    "crabby-shell session-services: --tz-file {}: {error}",
-                    path.display()
+                    "crabby-shell session-services: --tz-file {:?}: {error}",
+                    crabby_shell::core::bounded_path_echo(&path)
                 );
                 eprintln!("{SESSION_SERVICES_USAGE}");
                 return 2;
@@ -23036,7 +23150,10 @@ fn parse_family_gate_args(args: &[String]) -> Result<FamilyGateArgs, String> {
                 hour = Some(session_services_value(args, &mut i, "--hour")?);
             }
             other => {
-                return Err(format!("unknown argument: {other}"));
+                return Err(format!(
+                    "unknown argument: {other:?}",
+                    other = crabby_shell::core::bounded_echo(&other)
+                ));
             }
         }
         i += 1;
@@ -23093,15 +23210,16 @@ fn family_gate_cli(args: &[String]) -> i32 {
         crabby_shell::session_services_loop::civil_date_hour(unix_now(), tz_offset());
     let date = parsed.date.unwrap_or(today);
     let hour = match &parsed.hour {
-        Some(raw) => match parse_family_gate_hour(raw) {
-            Some(h) => h,
-            None => {
-                eprintln!(
-                    "crabby-shell family-gate: invalid hour: {raw:?} (canonical decimal 0..=23)"
-                );
-                return 1;
+        Some(raw) => {
+            match parse_family_gate_hour(raw) {
+                Some(h) => h,
+                None => {
+                    eprintln!(
+                    "crabby-shell family-gate: invalid hour: {raw:?} (canonical decimal 0..=23)", raw = crabby_shell::core::bounded_echo(&raw));
+                    return 1;
+                }
             }
-        },
+        }
         None => now_hour,
     };
     let roots = crabby_shell::settings_applet_backends::default_roots();
@@ -23109,6 +23227,8 @@ fn family_gate_cli(args: &[String]) -> i32 {
     let decision = if parsed.publish {
         match publish_family_gate(&roots, &parsed.child, hour, &date, category) {
             Ok(decision) => {
+                // Intentional exact-path CLI output: internal
+                // family-gate state file, named for the caller.
                 println!("path={}", family_gate_file(&roots).display());
                 decision
             }
@@ -23215,7 +23335,10 @@ fn parse_foreground_app_args(args: &[String]) -> Result<ForegroundAppArgs, Strin
                 file = Some(std::path::PathBuf::from(value));
             }
             other => {
-                return Err(format!("unknown argument: {other}"));
+                return Err(format!(
+                    "unknown argument: {other:?}",
+                    other = crabby_shell::core::bounded_echo(&other)
+                ));
             }
         }
         i += 1;
@@ -23259,6 +23382,8 @@ fn foreground_app_cli(args: &[String]) -> i32 {
             let now = unix_now().max(0) as u64;
             match publish_foreground_app(&path, app.as_deref(), std::process::id(), now) {
                 Ok(_) => {
+                    // Intentional exact-path CLI output: the caller
+                    // asked for this seam file path on stdout.
                     println!("path={}", path.display());
                     println!("app={}", app.as_deref().unwrap_or("none"));
                     0
@@ -23272,6 +23397,8 @@ fn foreground_app_cli(args: &[String]) -> i32 {
         ForegroundAppMode::Show => {
             let mut source = FileForegroundAppSource::new(path.clone());
             let reading = source.current_foreground_app(unix_now());
+            // Intentional exact-path CLI output: the caller
+            // asked for this seam file path on stdout.
             println!("path={}", path.display());
             println!("app={}", reading.app.as_deref().unwrap_or("none"));
             match reading.error {
@@ -23394,7 +23521,10 @@ fn parse_foreground_app_alias_args(args: &[String]) -> Result<ForegroundAppAlias
                 file = Some(std::path::PathBuf::from(value));
             }
             other => {
-                return Err(format!("unknown argument: {other}"));
+                return Err(format!(
+                    "unknown argument: {other:?}",
+                    other = crabby_shell::core::bounded_echo(&other)
+                ));
             }
         }
         i += 1;
@@ -23460,6 +23590,8 @@ fn foreground_app_alias_cli(args: &[String]) -> i32 {
     match parsed.mode {
         ForegroundAppAliasMode::List => match load_foreground_app_aliases(&path) {
             Ok(aliases) => {
+                // Intentional exact-path CLI output: the caller
+                // asked for this alias file path on stdout.
                 println!("path={}", path.display());
                 println!("present={}", u8::from(aliases.is_some()));
                 let aliases = aliases.unwrap_or_default();
@@ -23498,6 +23630,8 @@ fn print_foreground_app_alias_change(
 ) -> i32 {
     match change {
         Ok(change) => {
+            // Intentional exact-path CLI output: the caller
+            // asked for this alias file path on stdout.
             println!("path={}", change.path.display());
             println!("action={action}");
             println!("producer={producer}");
@@ -26398,7 +26532,10 @@ fn surfaces_cli(args: &[String]) -> i32 {
             let action = match parse_panel_action(op2, name, value, number) {
                 Ok(a) => a,
                 Err(e) => {
-                    eprintln!("surfaces {panel}: {e}");
+                    eprintln!(
+                        "surfaces {panel:?}: {e}",
+                        panel = crabby_shell::core::bounded_echo(&panel)
+                    );
                     return 2;
                 }
             };
@@ -27070,11 +27207,17 @@ fn main() {
                 if crabby_shell::a11y_input::voice_needs_confirmation(&intent, &a11y)
                     && !confirm =>
             {
-                println!("needs-confirmation: {intent:?}");
+                println!(
+                    "needs-confirmation: {}",
+                    crabby_shell::core::bounded_echo(format!("{intent:?}"))
+                );
                 std::process::exit(3);
             }
             Ok(Some(intent)) => {
-                println!("action: {intent:?}");
+                println!(
+                    "action: {}",
+                    crabby_shell::core::bounded_echo(format!("{intent:?}"))
+                );
                 return;
             }
             Ok(None) => {
@@ -27099,8 +27242,8 @@ fn main() {
         match capture_to_file(mode, &screenshot_dir(), unix_now(), tz_offset()) {
             Ok(out) => {
                 println!(
-                    "screenshot saved: {} ({}x{}, {:?})",
-                    out.path.display(),
+                    "screenshot saved: {:?} ({}x{}, {:?})",
+                    crabby_shell::core::bounded_path_echo(&out.path),
                     out.width,
                     out.height,
                     out.backend
@@ -27174,8 +27317,9 @@ fn main() {
             if !shell.open_settings_link(&registry_link) {
                 shell.category = link.category;
                 shell.status = format!(
-                    "Opened {}; row '{row}' was not found on that page",
-                    link.category.label()
+                    "Opened {}; row '{row:?}' was not found on that page",
+                    link.category.label(),
+                    row = crabby_shell::core::bounded_echo(&row)
                 );
             }
         }
@@ -28600,8 +28744,8 @@ fn main() {
                 match result {
                     Ok(out) => {
                         shell.status = format!(
-                            "Screenshot saved: {} ({}x{}, {:?})",
-                            out.path.display(),
+                            "Screenshot saved: {:?} ({}x{}, {:?})",
+                            crabby_shell::core::bounded_path_echo(&out.path),
                             out.width,
                             out.height,
                             out.backend
@@ -28630,8 +28774,8 @@ fn main() {
                         ) {
                             Ok(path) => {
                                 shell.status = format!(
-                                    "Screen capture unavailable ({e}); saved shell window instead: {}",
-                                    path.display()
+                                    "Screen capture unavailable ({e}); saved shell window instead: {:?}",
+                                    crabby_shell::core::bounded_path_echo(&path)
                                 );
                                 let msg = shell.status.clone();
                                 shell.notify(
@@ -31070,5 +31214,30 @@ mod session_services_cli_tests {
             session_services_status_exit_code(&StatusFreshness::Legacy, true),
             1
         );
+    }
+}
+
+#[cfg(test)]
+mod path_echo_pin_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    fn hostile_path() -> PathBuf {
+        PathBuf::from(format!("/tmp/\n\u{1b}{}", "x".repeat(100_000)))
+    }
+
+    fn assert_bounded_row(row: &str) {
+        assert!(row.len() < 600, "row grew to {} bytes", row.len());
+        assert!(row.contains('…'), "missing truncation marker: {row}");
+        assert!(!row.contains('\u{1b}'), "raw ESC in row: {row:?}");
+        assert!(!row.contains('\n'), "raw LF in row: {row:?}");
+    }
+
+    #[test]
+    fn activity_seam_row_bounds_hostile_path() {
+        let row = touch_activity_seam(&hostile_path()).unwrap_err();
+        assert_bounded_row(&row);
+        let row = touch_activity_seam(Path::new("/tmp")).unwrap_err();
+        assert!(row.contains("\"/tmp\""), "{row}");
     }
 }

@@ -2907,7 +2907,12 @@ impl std::fmt::Debug for ImportPreview {
 /// accept without clamping or falling back.
 fn validate_known_core_key(key: &str, value: &ConfigValue) -> Result<(), String> {
     use settings as s;
-    let bad = |want: &str| Err(format!("invalid value for {key}: expected {want}"));
+    let bad = |want: &str| {
+        Err(format!(
+            "invalid value for {key:?}: expected {want}",
+            key = bounded_render(key, 128)
+        ))
+    };
     let as_bool = matches!(value, ConfigValue::Bool(_));
     let int_in = |allowed: &[u16]| match value {
         ConfigValue::Integer(v) => {
@@ -3170,12 +3175,15 @@ fn validate_import(text: &str) -> Result<Config, String> {
     ) -> Result<(), String> {
         *budget = budget.saturating_sub(1);
         if *budget == 0 {
-            return Err(format!("value for {key} exceeds the import node budget"));
+            return Err(format!("value for {key:?} exceeds the import node budget", key = bounded_render(key, 128)));
         }
         match value {
             ConfigValue::String(s) => {
                 if s.chars().take(MAX_VALUE_CHARS + 1).count() > MAX_VALUE_CHARS {
-                    return Err(format!("value for {key} exceeds {MAX_VALUE_CHARS} chars"));
+                    return Err(format!(
+                        "value for {key:?} exceeds {MAX_VALUE_CHARS} chars",
+                        key = bounded_render(key, 128)
+                    ));
                 }
                 // Invisible format characters are refused in
                 // every value: they make a stored label or
@@ -3183,7 +3191,8 @@ fn validate_import(text: &str) -> Result<Config, String> {
                 // is (Trojan-Source style spoofing in the panel).
                 if s.chars().any(is_invisible_char) {
                     return Err(format!(
-                        "value for {key} contains bidi or zero-width characters"
+                        "value for {key:?} contains bidi or zero-width characters",
+                        key = bounded_render(key, 128)
                     ));
                 }
                 // Extension overrides are single-line scalars
@@ -3194,16 +3203,23 @@ fn validate_import(text: &str) -> Result<Config, String> {
                 // allowance their owners already rely on).
                 let ext = key.starts_with("ext.");
                 if s.chars().any(|c| c.is_control() && (ext || c != '\t')) {
-                    return Err(format!("value for {key} contains control characters"));
+                    return Err(format!(
+                        "value for {key:?} contains control characters",
+                        key = bounded_render(key, 128)
+                    ));
                 }
                 Ok(())
             }
-            ConfigValue::Float(f) if !f.is_finite() => {
-                Err(format!("value for {key} is not finite"))
-            }
+            ConfigValue::Float(f) if !f.is_finite() => Err(format!(
+                "value for {key:?} is not finite",
+                key = bounded_render(key, 128)
+            )),
             ConfigValue::Array(items) => {
                 if depth > 4 || items.len() > 1024 {
-                    return Err(format!("value for {key} is nested or long beyond limits"));
+                    return Err(format!(
+                        "value for {key:?} is nested or long beyond limits",
+                        key = bounded_render(key, 128)
+                    ));
                 }
                 items
                     .iter()
@@ -3215,7 +3231,10 @@ fn validate_import(text: &str) -> Result<Config, String> {
             // invisible-keyed leaf rides in unvalidated.
             ConfigValue::Table(map) => {
                 if depth > 4 || map.len() > 1024 {
-                    return Err(format!("value for {key} is nested or long beyond limits"));
+                    return Err(format!(
+                        "value for {key:?} is nested or long beyond limits",
+                        key = bounded_render(key, 128)
+                    ));
                 }
                 for (inner_key, inner) in map {
                     if inner_key.is_empty()
@@ -3223,7 +3242,7 @@ fn validate_import(text: &str) -> Result<Config, String> {
                         || !has_visible_alphanumeric(inner_key)
                         || has_forbidden_text_char(inner_key)
                     {
-                        return Err(format!("value for {key} contains an invalid table key"));
+                        return Err(format!("value for {key:?} contains an invalid table key", key = bounded_render(key, 128)));
                     }
                     validate_value(key, inner, depth + 1, budget)?;
                 }
@@ -3660,9 +3679,9 @@ pub fn resync_imported_applets_with(
                     ok: false,
                     note: bounded_detail(
                         &format!(
-                            "{}: backend resync failed: {e}; imported values are stored \
+                            "{:?}: backend resync failed: {e}; imported values are stored \
                              in settings but not applied to the applet backend{stored_only}",
-                            plan.module
+                            bounded_render(&plan.module, 128)
                         ),
                         MAX_DETAIL_CHARS,
                     ),
@@ -4436,7 +4455,8 @@ pub fn activate_applet(applet_id: &str) -> AppletActivation {
                             requires_confirmation,
                         },
                         None => AppletActivation::Unavailable(format!(
-                            "Settings page '{page}' is not in this panel yet"
+                            "Settings page '{page:?}' is not in this panel yet",
+                            page = bounded_render(&page, 128)
                         )),
                     }
                 }

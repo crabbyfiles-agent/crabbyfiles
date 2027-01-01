@@ -56,16 +56,34 @@ pub fn parent_link_plausible(child: &ProcInfo, parent: &ProcInfo) -> bool {
 /// The canonical rows of a snapshot: first row per pid, pid 0
 /// dropped, input order preserved.
 pub fn canonical_refs<'a>(rows: &[&'a ProcRow]) -> Vec<&'a ProcRow> {
+    // Capped at one sampler snapshot, like every other
+    // consumer, in both dimensions: at most
+    // `MAX_PROC_DIR_ITEMS` rows are *examined* (the bound
+    // the `/proc` scan itself uses), so a flood of
+    // duplicate/pid-0 rows cannot make the scan unbounded
+    // just because the distinct cap is never met, and at
+    // most `MAX_PROCESSES` distinct rows are kept, so the
+    // seen-set and every allocation after it stay bounded.
     let mut seen: HashSet<u32> = HashSet::new();
     rows.iter()
+        .take(crate::bounded::MAX_PROC_DIR_ITEMS)
         .copied()
         .filter(|r| r.proc.pid != 0 && seen.insert(r.proc.pid))
+        .take(crate::bounded::MAX_PROCESSES)
         .collect()
 }
 
-/// [`canonical_refs`] over owned rows.
-pub fn canonical_rows(rows: &[ProcRow]) -> Vec<&ProcRow> {
-    canonical_refs(&rows.iter().collect::<Vec<_>>())
+/// [`canonical_refs`] over owned rows. The reference vector
+/// is capped at the examined bound before it is built, so
+/// an injected owned slice cannot allocate for all of it
+/// either.
+pub fn canonical_rows<'a>(rows: &'a [ProcRow]) -> Vec<&'a ProcRow> {
+    canonical_refs(
+        &rows
+            .iter()
+            .take(crate::bounded::MAX_PROC_DIR_ITEMS)
+            .collect::<Vec<_>>(),
+    )
 }
 
 /// pid -> canonical row. Build from [`canonical_rows`] output
@@ -132,21 +150,279 @@ pub fn protected_reason(row: &ProcRow, self_pid: u32) -> Option<&'static str> {
     if p.ppid == 0 {
         return Some("kernel/system process (no parent)");
     }
-    let name = p.name.trim();
-    const CRITICAL: [&str; 8] = [
-        "System",
-        "Registry",
-        "smss.exe",
-        "csrss.exe",
-        "wininit.exe",
-        "winlogon.exe",
-        "services.exe",
-        "lsass.exe",
-    ];
-    if CRITICAL.iter().any(|c| name.eq_ignore_ascii_case(c)) {
+    // Compare the name Windows would see, generatively:
+    // the basename, with invisible format characters
+    // removed *throughout* (not only at the ends, so
+    // `lsass\u{200b}.exe` is `lsass.exe`), tag characters
+    // decoded, compatibility/fullwidth/math/small-cap/
+    // accented/homoglyph spellings folded, any
+    // alternate-data-stream suffix cut (`lsass.exe::$DATA`
+    // and `lsass::$DATA` name the same file), trailing
+    // separators/dots/spaces (stripped by Windows path
+    // rules, so `lsass.exe/` and `lsass.exe\\` name the
+    // same file) removed, and the `.exe` suffix matched
+    // case-insensitively (`lsass.Exe`, `LSASS.EXE`, or no
+    // suffix at all). A critical process under any of
+    // these spellings is still the critical process; a
+    // user process borrowing the name only protects
+    // itself, as before.
+    //
+    // The name is bounded *before* normalisation, and
+    // the examined work is capped, not merely the
+    // candidate: a hostile megabyte name must not make
+    // classification decode-scan every character of it
+    // per row, but a long *path* to a critical basename
+    // (`C:\\…\\lsass.exe`), a format-padded spelling
+    // (`lsass` + invisible padding + `.exe`), trailing
+    // separator/dot/space padding, and a long ADS stream
+    // (`lsass.exe::$DATA…`) must still classify as
+    // protected. So bounded candidates are collected
+    // without decode-scanning the whole name:
+    // - from the tail, scanning backwards over
+    //   significant characters (format/combining dropped,
+    //   tag characters decoded) until `MAX_NAME_CHARS`
+    //   are collected — where a critical basename at the
+    //   end of any long path sits, however the path or
+    //   the padding before it is spelled;
+    // - the basename itself, after the last path
+    //   separator in the padding-trimmed name — where a
+    //   critical stem sits when a long path before it, a
+    //   long ADS stream after it, and trailing padding
+    //   after that push it out of both end candidates;
+    // - from the head, the first `2 * MAX_NAME_CHARS`
+    //   significant characters — where an ADS stem sits
+    //   when a long stream name pushes it out of the
+    //   tail candidate.
+    // Pure trailing padding (separators, dots, spaces,
+    // format/combining characters) is skipped without
+    // counting against the examined/decode budget, so a
+    // long path plus `lsass.exe` plus 300k trailing dots
+    // still judges the basename and a benign
+    // `editor.exe` under the same padding still stands;
+    // padding past its own generous cap fails closed
+    // (protected) instead of expiring the judgement.
+    // Each candidate scan otherwise examines at most
+    // `MAX_EXAMINED_NAME_CHARS` characters, so per-row
+    // decode work is constant however long the hostile
+    // name is. Normalisation then runs on the bounded
+    // candidates, and the basename is taken again for
+    // encoded separators (`C:%5Clsass.exe`).
+    let (tail, tail_incomplete) = bounded_name_tail(&p.name);
+    if tail_incomplete || name_is_critical(&tail) {
+        return Some("critical system process");
+    }
+    let (basename, basename_incomplete) = bounded_name_basename(&p.name);
+    if basename_incomplete
+        || basename
+            .as_deref()
+            .is_some_and(|candidate| candidate != tail && name_is_critical(candidate))
+    {
+        return Some("critical system process");
+    }
+    let head = bounded_name_head(&p.name);
+    if head != tail && name_is_critical(&head) {
         return Some("critical system process");
     }
     None
+}
+
+/// Characters examined collecting one bounded name
+/// candidate: enough to skip the verified padding
+/// spellings (100k trailing dots/spaces, 100k format
+/// characters inside the name) with headroom, capped so
+/// a multi-megabyte hostile name costs the same per row
+/// as a short one.
+const MAX_EXAMINED_NAME_CHARS: usize = 262_144;
+
+/// Pure trailing padding skipped without counting against
+/// the examined/decode budget above: generous enough for
+/// the multi-megabyte padding spellings, capped so the
+/// skip itself is bounded per row. Past it the judgement
+/// fails closed (protected) rather than expiring.
+const MAX_TRAILING_PADDING_CHARS: usize = 2_097_152;
+
+/// Is this bounded candidate a critical process name?
+/// See [`protected_reason`].
+fn name_is_critical(candidate: &str) -> bool {
+    let normalized = crate::bounded::normalize_key(candidate);
+    // Nested encoding past the linear decode budget: the
+    // spelling a downstream decoder reads is not the one
+    // in front of us, so classification fails closed
+    // (protected) instead of expiring.
+    if crate::bounded::has_decode_residue(&normalized) {
+        return true;
+    }
+    let normalized = normalized.trim_end_matches(|c: char| {
+        matches!(c, '/' | '\\' | '.' | ' ' | '\t') || crate::bounded::is_format_char(c)
+    });
+    let base = normalized.rsplit(['\\', '/']).next().unwrap_or(normalized);
+    // Cut an ADS suffix at the first colon, but keep a
+    // drive-relative name (`C:lsass.exe`) whole.
+    let base = match base.split_once(':') {
+        Some((drive, rest))
+            if drive.len() == 1 && drive.chars().all(|c| c.is_ascii_alphabetic()) =>
+        {
+            rest.split(':').next().unwrap_or(rest)
+        }
+        Some((name, _stream)) => name,
+        None => base,
+    };
+    let base = base.trim_matches(|c: char| c.is_whitespace() || c == '.');
+    let stem = base.strip_suffix(".exe").unwrap_or(base);
+    let stem = stem.trim_matches(|c: char| c.is_whitespace() || c == '.');
+    // `services` bare is an ordinary name on Linux; only
+    // `services.exe` is the Windows critical process. The
+    // other stems are distinctive enough bare.
+    const CRITICAL: [&str; 7] = [
+        "System", "Registry", "smss", "csrss", "wininit", "winlogon", "lsass",
+    ];
+    let had_exe = stem.len() != base.len();
+    CRITICAL.iter().any(|c| stem.eq_ignore_ascii_case(c))
+        || (had_exe && stem.eq_ignore_ascii_case("services"))
+}
+
+/// The tail candidate: the last `MAX_NAME_CHARS`
+/// significant characters of `name`, collected scanning
+/// backwards so the examined work is capped (see
+/// [`protected_reason`]). Trailing separators, dots,
+/// spaces and format/combining characters are pure
+/// padding: skipped without counting against the
+/// examined budget (up to
+/// `MAX_TRAILING_PADDING_CHARS`, past which the second
+/// return value reports the judgement incomplete and the
+/// caller fails closed), so trailing padding cannot
+/// spend the budget before the basename is reached.
+/// Format/combining characters throughout are dropped
+/// and tag characters decoded, so a format-padded
+/// critical stem is collected whole.
+fn bounded_name_tail(name: &str) -> (String, bool) {
+    let mut collected: Vec<char> = Vec::new();
+    let mut started = false;
+    let mut examined = 0usize;
+    let mut padding = 0usize;
+    for c in name.chars().rev() {
+        if !started
+            && (crate::bounded::is_combining_mark(c)
+                || crate::bounded::decode_format_char(c)
+                    .is_none_or(|decoded| matches!(decoded, '/' | '\\' | '.' | ' ' | '\t')))
+        {
+            padding += 1;
+            if padding > MAX_TRAILING_PADDING_CHARS {
+                return (String::new(), true);
+            }
+            continue;
+        }
+        examined += 1;
+        if examined > MAX_EXAMINED_NAME_CHARS {
+            break;
+        }
+        if crate::bounded::is_combining_mark(c) {
+            continue;
+        }
+        let Some(decoded) = crate::bounded::decode_format_char(c) else {
+            continue;
+        };
+        started = true;
+        collected.push(decoded);
+        if collected.len() >= crate::bounded::MAX_NAME_CHARS {
+            break;
+        }
+    }
+    (collected.iter().rev().collect(), false)
+}
+
+/// The basename candidate: the first `2 * MAX_NAME_CHARS`
+/// significant characters after the last path separator
+/// in the padding-trimmed name (see [`protected_reason`]).
+/// Trailing padding is skipped under the same padding
+/// cap as the tail candidate, with the same fail-closed
+/// incomplete report past it; leading format/combining
+/// padding inside the basename is likewise skipped
+/// without counting against the examined budget. A name
+/// with no separator is its own basename, judged from
+/// its head here and from its tail by the tail
+/// candidate, so a glued long prefix (`aaaa…lsass.exe`)
+/// still stands as the ordinary name it is.
+fn bounded_name_basename(name: &str) -> (Option<String>, bool) {
+    let mut padding = 0usize;
+    let mut trimmed_end = 0usize;
+    for (at, c) in name.char_indices().rev() {
+        if crate::bounded::is_combining_mark(c)
+            || crate::bounded::decode_format_char(c)
+                .is_none_or(|decoded| matches!(decoded, '/' | '\\' | '.' | ' ' | '\t'))
+        {
+            padding += 1;
+            if padding > MAX_TRAILING_PADDING_CHARS {
+                return (None, true);
+            }
+            continue;
+        }
+        trimmed_end = at + c.len_utf8();
+        break;
+    }
+    if trimmed_end == 0 {
+        return (None, false);
+    }
+    let trimmed = &name[..trimmed_end];
+    let basename = match trimmed.rfind(['\\', '/']) {
+        Some(at) => &trimmed[at + 1..],
+        None => trimmed,
+    };
+    let mut candidate = String::new();
+    let mut candidate_chars = 0usize;
+    let mut examined = 0usize;
+    let mut padding = 0usize;
+    for c in basename.chars() {
+        if candidate_chars == 0
+            && (crate::bounded::is_combining_mark(c)
+                || crate::bounded::decode_format_char(c).is_none())
+        {
+            padding += 1;
+            if padding > MAX_TRAILING_PADDING_CHARS {
+                return (None, true);
+            }
+            continue;
+        }
+        examined += 1;
+        if examined > MAX_EXAMINED_NAME_CHARS {
+            break;
+        }
+        if crate::bounded::is_combining_mark(c) {
+            continue;
+        }
+        if let Some(decoded) = crate::bounded::decode_format_char(c) {
+            candidate.push(decoded);
+            candidate_chars += 1;
+            if candidate_chars >= crate::bounded::MAX_NAME_CHARS * 2 {
+                break;
+            }
+        }
+    }
+    (Some(candidate), false)
+}
+
+/// The head candidate: the first `2 * MAX_NAME_CHARS`
+/// significant characters of `name`, for an ADS stem
+/// (`lsass.exe::$DATA` + a long stream) that the tail
+/// candidate cannot see. Examined work is capped the
+/// same way; a long path's head is its drive/directory
+/// prefix, which is not a critical basename.
+fn bounded_name_head(name: &str) -> String {
+    let mut candidate = String::new();
+    let mut candidate_chars = 0usize;
+    for c in name.chars().take(MAX_EXAMINED_NAME_CHARS) {
+        if crate::bounded::is_combining_mark(c) {
+            continue;
+        }
+        if let Some(decoded) = crate::bounded::decode_format_char(c) {
+            candidate.push(decoded);
+            candidate_chars += 1;
+            if candidate_chars >= crate::bounded::MAX_NAME_CHARS * 2 {
+                break;
+            }
+        }
+    }
+    candidate
 }
 
 #[cfg(test)]
@@ -618,6 +894,241 @@ mod tests {
                     "{key:?} {descending} filter reordered"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn chief1041_canonical_cap_and_critical_name_spellings() {
+        let rows: Vec<ProcRow> = (0..crate::bounded::MAX_PROCESSES as u32 + 100)
+            .map(|i| row(i + 2, 1, "p"))
+            .collect();
+        assert_eq!(canonical_rows(&rows).len(), crate::bounded::MAX_PROCESSES);
+        for name in [
+            "lsass.exe",
+            "LSASS.EXE",
+            "lsass",
+            "lsass.exe.",
+            "lsass.exe ",
+            "C:\\Windows\\System32\\lsass.exe",
+            "lsass.exe\u{200b}",
+            "smss.exe",
+            "System",
+        ] {
+            assert!(
+                protected_reason(&row(4242, 1, name), 999).is_some(),
+                "{name:?} must be protected"
+            );
+        }
+        for name in ["lsass-helper", "my-lsass.exe", "systemd", "registry-editor"] {
+            assert!(
+                protected_reason(&row(4242, 1, name), 999).is_none(),
+                "{name:?} is not a critical process"
+            );
+        }
+    }
+
+    #[test]
+    fn remy_2588_canonical_examined_cap_and_protected_spellings() {
+        // (4) Examined rows are capped, not only distinct
+        // rows: a duplicate/pid-0 flood cannot make the scan
+        // unbounded, and a distinct row past the examined
+        // bound is not reached.
+        let mut rows: Vec<ProcRow> = (0..crate::bounded::MAX_PROC_DIR_ITEMS + 5)
+            .map(|_| row(2, 1, "dup"))
+            .collect();
+        rows.push(row(999_999, 1, "late"));
+        let canon = canonical_rows(&rows);
+        assert_eq!(canon.len(), 1);
+        assert_eq!(canon[0].proc.pid, 2);
+        let mut rows: Vec<ProcRow> = (0..crate::bounded::MAX_PROC_DIR_ITEMS + 5)
+            .map(|_| row(0, 0, "zero"))
+            .collect();
+        rows.push(row(999_999, 1, "late"));
+        assert!(canonical_rows(&rows).is_empty());
+        // Distinct rows inside the examined bound still land.
+        let mut rows: Vec<ProcRow> = (0..10).map(|_| row(0, 0, "zero")).collect();
+        rows.push(row(7, 1, "seven"));
+        let canon = canonical_rows(&rows);
+        assert_eq!(canon.len(), 1);
+        assert_eq!(canon[0].proc.pid, 7);
+        // (5) Protected-name spelling is generative:
+        // case-insensitive suffix, format characters stripped
+        // throughout, ADS suffix cut.
+        for name in [
+            "lsass.Exe",
+            "lsass\u{200b}.exe",
+            "lsass.exe::$DATA",
+            "lsass::$DATA",
+            "LSASS.EXE::$DATA",
+            "services.Exe",
+            "lsas\u{e0073}.exe",
+        ] {
+            assert!(
+                protected_reason(&row(4242, 1, name), 999).is_some(),
+                "{name:?} must be protected"
+            );
+        }
+        for name in [
+            "lsass-helper",
+            "my-lsass.exe",
+            "services",
+            "systemd",
+            "registry-editor",
+            "lsass.exe.txt",
+        ] {
+            assert!(
+                protected_reason(&row(4242, 1, name), 999).is_none(),
+                "{name:?} is not a critical process"
+            );
+        }
+        // Second-round must-fixes. (4) The name is bounded
+        // before normalisation, and a long path to a
+        // critical basename still classifies protected,
+        // while a long benign path/name stands.
+        let long_dir = "a".repeat(100_000);
+        for name in [
+            format!("C:\\{long_dir}\\lsass.exe"),
+            format!("/{long_dir}/lsass.exe"),
+            format!("C:%5C{long_dir}%5Clsass.exe"),
+            format!("lsass.exe{}", ".".repeat(100_000)),
+            format!("lsass.exe{}", " ".repeat(100_000)),
+            format!("lsass{}.exe", "\u{200b}".repeat(100_000)),
+            format!("lsass.exe::$DATA{}", "x".repeat(100_000)),
+        ] {
+            assert!(
+                protected_reason(&row(4242, 1, &name), 999).is_some(),
+                "long protected name must classify: {}…",
+                &name[..name.len().min(40)]
+            );
+        }
+        for name in [
+            format!("C:\\{long_dir}\\editor.exe"),
+            format!("/{long_dir}/lsass-helper.exe"),
+            "a".repeat(100_000),
+            format!("my-lsass-helper{}", "x".repeat(100_000)),
+        ] {
+            assert!(
+                protected_reason(&row(4242, 1, &name), 999).is_none(),
+                "long benign name must stand: {}…",
+                &name[..name.len().min(40)]
+            );
+        }
+        // (5) Critical-name spelling through the format/
+        // combining/fold classes, and trailing separators.
+        for name in [
+            "ls\u{600}ass.exe",
+            "ls\u{6dd}ass.exe",
+            "ls\u{70f}ass.exe",
+            "ls\u{890}ass.exe",
+            "ls\u{8e2}ass.exe",
+            "ls\u{fff9}ass.exe",
+            "ls\u{110bd}ass.exe",
+            "ls\u{13430}ass.exe",
+            "lsa\u{301}ss.exe",
+            // Mathematical bold, small-cap, accented and
+            // Cyrillic-homoglyph spellings of `lsass`.
+            "\u{1d425}\u{1d42c}\u{1d41a}\u{1d42c}\u{1d42c}.exe",
+            "\u{29f}\u{a731}\u{1d00}\u{a731}\u{a731}.exe",
+            "ls\u{e4}ss.exe",
+            "winlog\u{f6}n.exe",
+            "ls\u{430}ss.exe",
+            "lsass.exe/",
+            "lsass.exe\\",
+            "C:\\Windows\\System32\\lsass.exe\\",
+            "C:\\Windows\\System32\\lsass.exe/",
+            "services.exe/",
+        ] {
+            assert!(
+                protected_reason(&row(4242, 1, name), 999).is_some(),
+                "{name:?} must be protected"
+            );
+        }
+        for name in [
+            "lsass-helper",
+            "my-lsass.exe",
+            "services",
+            "services/",
+            "editor.exe/",
+            "editor.exe\\",
+            "lsass.exe.txt",
+            "ls\u{e4}ss-helper.exe",
+            "author.exe",
+            "tokenizer.exe",
+        ] {
+            assert!(
+                protected_reason(&row(4242, 1, name), 999).is_none(),
+                "{name:?} is not a critical process"
+            );
+        }
+        // Third-round must-fix (4b): the candidate is
+        // collected from the tail (and, for an ADS stem,
+        // the head) with examined work capped, so a
+        // multi-megabyte hostile name classifies from its
+        // bounded ends without decode-scanning the whole
+        // basename — long-path, format-padded, trailing-
+        // padding and long-stream spellings preserved.
+        let huge_dir = "a".repeat(2_000_000);
+        for name in [
+            format!("C:\\{huge_dir}\\lsass.exe"),
+            format!("/{huge_dir}/lsass.exe"),
+            format!("lsass.exe::$DATA{}", "x".repeat(2_000_000)),
+            format!("{}lsass.exe", "\u{200b}".repeat(100_000)),
+        ] {
+            assert!(
+                protected_reason(&row(4242, 1, &name), 999).is_some(),
+                "huge protected name must classify: {}…",
+                &name[..name.len().min(40)]
+            );
+        }
+        for name in [
+            "a".repeat(2_000_000),
+            format!("C:\\{huge_dir}\\editor.exe"),
+            format!("{huge_dir}lsass.exe"),
+            format!("editor.exe:{}", "x".repeat(2_000_000)),
+        ] {
+            assert!(
+                protected_reason(&row(4242, 1, &name), 999).is_none(),
+                "huge benign name must stand: {}…",
+                &name[..name.len().min(40)]
+            );
+        }
+        // Fourth-round must-fix (4): trailing padding past
+        // the examined cap does not expire the judgement.
+        // Pure padding is skipped without counting against
+        // the decode budget, so a long path plus a critical
+        // basename plus over-cap trailing padding still
+        // classifies protected (including a long ADS stream
+        // between basename and padding), and the benign
+        // huge names under the same padding stand.
+        for name in [
+            format!("C:\\{long_dir}\\lsass.exe{}", ".".repeat(300_000)),
+            format!("C:\\{long_dir}\\lsass.exe{}", ".".repeat(1_000_000)),
+            format!("/{long_dir}/lsass.exe{}", " ".repeat(300_000)),
+            format!("C:\\{long_dir}\\lsass.exe{}", "\u{200b}".repeat(300_000)),
+            format!(
+                "C:\\{long_dir}\\lsass.exe::$DATA{}{}",
+                "x".repeat(100_000),
+                ".".repeat(300_000)
+            ),
+        ] {
+            assert!(
+                protected_reason(&row(4242, 1, &name), 999).is_some(),
+                "long path plus over-cap padding must classify: {}…",
+                &name[..name.len().min(40)]
+            );
+        }
+        for name in [
+            format!("C:\\{long_dir}\\editor.exe{}", ".".repeat(300_000)),
+            format!("C:\\{long_dir}\\lsass-helper.exe{}", ".".repeat(300_000)),
+            format!("editor.exe{}", ".".repeat(300_000)),
+            "a".repeat(2_000_000),
+            format!("C:\\{huge_dir}\\editor.exe"),
+        ] {
+            assert!(
+                protected_reason(&row(4242, 1, &name), 999).is_none(),
+                "benign huge name under padding must stand: {}…",
+                &name[..name.len().min(40)]
+            );
         }
     }
 }

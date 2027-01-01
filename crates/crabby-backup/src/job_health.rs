@@ -55,6 +55,11 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
             ));
         }
     }
+    if crate::credential_shaped(text) {
+        return Err(format!(
+            "{what} carries credential-shaped material; refusing to store secrets"
+        ));
+    }
     if let Some(pos) = lower.find("://") {
         if lower[pos + 3..]
             .split('/')
@@ -174,6 +179,12 @@ impl JobHealthEntry {
     }
     /// Spec: `job|last-success-day|last-failure-day|successes-30d|failures-30d|verify-age-days|drill-age-days|target-free-pct`.
     pub fn parse_spec(spec: &str) -> Result<JobHealthEntry, String> {
+        if spec.len() > crate::MAX_SPEC_BYTES {
+            return Err(format!(
+                "spec over {} bytes; refusing, not truncating",
+                crate::MAX_SPEC_BYTES
+            ));
+        }
         let parts: Vec<&str> = spec.split('|').collect();
         if parts.len() != 8 {
             return Err(format!(

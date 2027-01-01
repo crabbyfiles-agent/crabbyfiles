@@ -1342,3 +1342,270 @@ mod chief1111_tests {
         assert_eq!(store.order, ["c", "a", "b"]);
     }
 }
+
+// ---------------------------------------------------------------- scope: digest + overflow keyboard nav
+
+/// One-glance tray summary for the clock/status flyout header:
+/// how many icons sit in each state and visibility bucket for a
+/// given taskbar capacity, the capped total badge, and the
+/// attention icons in the order the user would meet them
+/// (taskbar first, then overflow). Derived from `layout`, so it
+/// can never disagree with what renders; hidden non-attention
+/// icons count in `hidden` but appear in no id list.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrayDigest {
+    pub total: usize,
+    pub on_taskbar: usize,
+    pub in_overflow: usize,
+    pub hidden: usize,
+    pub active: usize,
+    pub needs_attention: usize,
+    /// Sum of badges, saturating at the per-icon cap so a forged
+    /// store cannot overflow the header number.
+    pub total_badge: u32,
+    /// Needs-attention icon ids, taskbar order then overflow.
+    pub attention_ids: Vec<String>,
+}
+
+impl TrayDigest {
+    pub fn of(store: &TrayStore, capacity: usize) -> TrayDigest {
+        let (bar, over) = store.layout(capacity);
+        let mut digest = TrayDigest {
+            total: store.icons.len(),
+            on_taskbar: bar.len(),
+            in_overflow: over.len(),
+            ..TrayDigest::default()
+        };
+        digest.hidden = digest
+            .total
+            .saturating_sub(digest.on_taskbar + digest.in_overflow);
+        for icon in &store.icons {
+            match icon.state {
+                TrayState::Active => digest.active += 1,
+                TrayState::NeedsAttention => digest.needs_attention += 1,
+                TrayState::Passive => {}
+            }
+            digest.total_badge = digest.total_badge.saturating_add(icon.badge).min(999_999);
+        }
+        digest.attention_ids = bar
+            .iter()
+            .chain(over.iter())
+            .filter(|i| i.state == TrayState::NeedsAttention)
+            .map(|i| i.id.clone())
+            .collect();
+        digest
+    }
+
+    /// Header line, e.g. "3 in overflow, 1 needs attention".
+    /// Empty when the tray is quiet and everything fits.
+    pub fn summary(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if self.needs_attention > 0 {
+            parts.push(format!(
+                "{} need{} attention",
+                self.needs_attention,
+                if self.needs_attention == 1 { "s" } else { "" }
+            ));
+        }
+        if self.in_overflow > 0 {
+            parts.push(format!("{} in overflow", self.in_overflow));
+        }
+        if self.active > 0 {
+            parts.push(format!("{} active", self.active));
+        }
+        parts.join(", ")
+    }
+}
+
+/// Keyboard navigation over the tray as rendered: taskbar icons
+/// first, then the overflow flyout, in `layout` order. Arrow
+/// keys wrap, Home/End jump, and type-ahead cycles through
+/// label-prefix matches (case-insensitive) starting after the
+/// cursor, matching desktop flyout behaviour. Activation reuses
+/// the store's click decision, so hidden-icon rules still hold;
+/// the nav holds only a snapshot of ids/labels, never commands.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrayNav {
+    entries: Vec<TrayIcon>,
+    cursor: Option<usize>,
+}
+
+impl TrayNav {
+    /// Snapshot the rendered tray for `capacity` taskbar slots.
+    /// The cursor starts on the first needs-attention icon when
+    /// one exists, else the first icon, else nowhere.
+    pub fn new(store: &TrayStore, capacity: usize) -> TrayNav {
+        let (bar, over) = store.layout(capacity);
+        let entries: Vec<TrayIcon> = bar.into_iter().chain(over).collect();
+        let cursor = entries
+            .iter()
+            .position(|i| i.state == TrayState::NeedsAttention)
+            .or(if entries.is_empty() { None } else { Some(0) });
+        TrayNav { entries, cursor }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+    pub fn current(&self) -> Option<&TrayIcon> {
+        self.cursor.and_then(|c| self.entries.get(c))
+    }
+    pub fn cursor(&self) -> Option<usize> {
+        self.cursor
+    }
+
+    pub fn move_next(&mut self) -> Option<&TrayIcon> {
+        if self.entries.is_empty() {
+            self.cursor = None;
+            return None;
+        }
+        let next = match self.cursor {
+            Some(c) => (c + 1) % self.entries.len(),
+            None => 0,
+        };
+        self.cursor = Some(next);
+        self.current()
+    }
+    pub fn move_prev(&mut self) -> Option<&TrayIcon> {
+        if self.entries.is_empty() {
+            self.cursor = None;
+            return None;
+        }
+        let prev = match self.cursor {
+            Some(0) | None => self.entries.len() - 1,
+            Some(c) => c - 1,
+        };
+        self.cursor = Some(prev);
+        self.current()
+    }
+    pub fn move_home(&mut self) -> Option<&TrayIcon> {
+        self.cursor = if self.entries.is_empty() {
+            None
+        } else {
+            Some(0)
+        };
+        self.current()
+    }
+    pub fn move_end(&mut self) -> Option<&TrayIcon> {
+        self.cursor = self.entries.len().checked_sub(1);
+        self.current()
+    }
+
+    /// Jump to an icon by id (canonical, like every tray lookup).
+    pub fn jump_to(&mut self, id: &str) -> bool {
+        let Some(id) = clean_id(id) else { return false };
+        match self.entries.iter().position(|i| i.id == id) {
+            Some(pos) => {
+                self.cursor = Some(pos);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Type-ahead: move to the next icon (wrapping, starting
+    /// after the cursor) whose label starts with `prefix`,
+    /// case-insensitively. Repeated calls with the same prefix
+    /// cycle through every match. No match leaves the cursor.
+    pub fn type_ahead(&mut self, prefix: &str) -> Option<&TrayIcon> {
+        let prefix = prefix.trim().to_lowercase();
+        if prefix.is_empty() || self.entries.is_empty() {
+            return self.current();
+        }
+        let start = self.cursor.map(|c| c + 1).unwrap_or(0);
+        for step in 0..self.entries.len() {
+            let idx = (start + step) % self.entries.len();
+            if self.entries[idx].label.to_lowercase().starts_with(&prefix) {
+                self.cursor = Some(idx);
+                return self.current();
+            }
+        }
+        self.current()
+    }
+
+    /// Activate the cursor icon through the store's click rules.
+    pub fn activate(&self, store: &TrayStore, click: TrayClick) -> TrayAction {
+        match self.current() {
+            Some(icon) => store.click(&icon.id, click),
+            None => TrayAction::None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    fn icon(id: &str, label: &str, state: TrayState, badge: u32) -> TrayIcon {
+        TrayIcon {
+            id: id.into(),
+            app_id: format!("app-{id}"),
+            label: label.into(),
+            tooltip: String::new(),
+            state,
+            badge,
+        }
+    }
+
+    fn store() -> TrayStore {
+        let mut s = TrayStore::new();
+        s.register(icon("sync", "Sync", TrayState::Active, 2))
+            .unwrap();
+        s.register(icon("mail", "Mail", TrayState::NeedsAttention, 5))
+            .unwrap();
+        s.register(icon("chat", "Chat", TrayState::Passive, 0))
+            .unwrap();
+        s.register(icon("music", "Music", TrayState::Passive, 0))
+            .unwrap();
+        s.set_visibility("sync", TrayVisibility::Show);
+        s.set_visibility("music", TrayVisibility::Hide);
+        s
+    }
+
+    #[test]
+    fn digest_counts_buckets_and_attention_order() {
+        let s = store();
+        let d = TrayDigest::of(&s, 2);
+        assert_eq!(d.total, 4);
+        assert_eq!(d.on_taskbar, 2); // mail (attention) + sync (show)
+        assert_eq!(d.in_overflow, 1); // chat
+        assert_eq!(d.hidden, 1); // music
+        assert_eq!(d.active, 1);
+        assert_eq!(d.needs_attention, 1);
+        assert_eq!(d.total_badge, 7);
+        assert_eq!(d.attention_ids, ["mail"]);
+        assert_eq!(d.summary(), "1 needs attention, 1 in overflow, 1 active");
+        let quiet = TrayDigest::of(&TrayStore::new(), 4);
+        assert_eq!(quiet.summary(), "");
+    }
+
+    #[test]
+    fn nav_wraps_type_ahead_and_activates() {
+        let s = store();
+        let mut nav = TrayNav::new(&s, 2);
+        // Rendered order: mail, sync, chat. Cursor starts on mail.
+        assert_eq!(nav.len(), 3);
+        assert_eq!(nav.current().unwrap().id, "mail");
+        assert_eq!(nav.move_next().unwrap().id, "sync");
+        assert_eq!(nav.move_next().unwrap().id, "chat");
+        assert_eq!(nav.move_next().unwrap().id, "mail"); // wraps
+        assert_eq!(nav.move_prev().unwrap().id, "chat");
+        assert_eq!(nav.move_home().unwrap().id, "mail");
+        assert_eq!(nav.move_end().unwrap().id, "chat");
+        assert!(nav.jump_to(" sync "));
+        assert!(!nav.jump_to("music")); // hidden: not rendered
+        assert_eq!(nav.type_ahead("c").unwrap().id, "chat");
+        assert_eq!(nav.type_ahead("zzz").unwrap().id, "chat"); // no match, stays
+        assert_eq!(
+            nav.activate(&s, TrayClick::Primary),
+            TrayAction::ActivateApp("app-chat".into())
+        );
+        let mut empty = TrayNav::new(&TrayStore::new(), 2);
+        assert!(empty.is_empty());
+        assert_eq!(empty.move_next(), None);
+        assert_eq!(empty.activate(&s, TrayClick::Primary), TrayAction::None);
+    }
+}

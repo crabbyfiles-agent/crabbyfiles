@@ -81,6 +81,12 @@ impl DownloadRecord {
     }
     /// Spec: `app|version|day|size-mb|result|verified yes/no`.
     pub fn parse_spec(spec: &str) -> Result<DownloadRecord, String> {
+        if spec.len() > crate::MAX_SPEC_BYTES {
+            return Err(format!(
+                "spec over {} bytes; refusing, not truncating",
+                crate::MAX_SPEC_BYTES
+            ));
+        }
         let parts: Vec<&str> = spec.split('|').collect();
         if parts.len() != 6 {
             return Err(format!("download_history spec {spec:?} wants app|version|day|size-mb|result|verified yes/no"));

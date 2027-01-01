@@ -78,6 +78,11 @@ fn valid_label(text: &str, what: &str) -> Result<(), String> {
     if text.chars().any(|c| c.is_control()) {
         return Err(format!("inspector {what} holds control characters"));
     }
+    if crate::credential_shaped(text) {
+        return Err(format!(
+            "inspector {what} carries credential-shaped material; refusing to store secrets"
+        ));
+    }
     Ok(())
 }
 

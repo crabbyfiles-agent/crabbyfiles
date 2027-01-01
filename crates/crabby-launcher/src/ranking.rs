@@ -576,3 +576,180 @@ mod proof61_tests {
         assert_eq!(acronym("Ärger Übung"), "äü");
     }
 }
+
+// ---- Scope: frecency digest + decay forecast (additive) ----
+
+/// Rows a frecency digest will scan; a forged usage table
+/// beyond this is reported `truncated`, never walked whole.
+pub const MAX_FRECENCY_DIGEST_ROWS: usize = 4096;
+const MAX_DIGEST_ID_CHARS: usize = 64;
+
+fn digest_id(id: &str) -> Option<String> {
+    let cleaned: String = id
+        .chars()
+        .filter(|&c| !is_spoof_or_control(c))
+        .take(MAX_DIGEST_ID_CHARS)
+        .collect();
+    (!cleaned.trim().is_empty()).then_some(cleaned)
+}
+
+/// Glance summary of a usage table at `now_unix`: recency
+/// buckets, launch total, and the current top-boosted app.
+/// Ids are sanitised and capped before they can be echoed;
+/// rows past [`MAX_FRECENCY_DIGEST_ROWS`] set `truncated`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrecencyDigest {
+    pub scanned: usize,
+    pub truncated: bool,
+    pub never_launched: usize,
+    pub today: usize,
+    pub this_week: usize,
+    pub this_month: usize,
+    pub stale: usize,
+    pub future_dated: usize,
+    pub boosted: usize,
+    pub total_launches: u64,
+    pub top_id: Option<String>,
+    pub top_boost: i32,
+    pub summary: String,
+}
+
+pub fn frecency_digest(rows: &[(String, Usage)], now_unix: i64) -> FrecencyDigest {
+    let mut d = FrecencyDigest {
+        scanned: 0,
+        truncated: rows.len() > MAX_FRECENCY_DIGEST_ROWS,
+        never_launched: 0,
+        today: 0,
+        this_week: 0,
+        this_month: 0,
+        stale: 0,
+        future_dated: 0,
+        boosted: 0,
+        total_launches: 0,
+        top_id: None,
+        top_boost: 0,
+        summary: String::new(),
+    };
+    for (id, usage) in rows.iter().take(MAX_FRECENCY_DIGEST_ROWS) {
+        d.scanned += 1;
+        d.total_launches = d.total_launches.saturating_add(u64::from(usage.launches));
+        if usage.launches == 0 {
+            d.never_launched += 1;
+        } else if usage.last_launched_unix > now_unix {
+            d.future_dated += 1;
+        } else {
+            let age = now_unix.saturating_sub(usage.last_launched_unix);
+            if age <= 86_400 {
+                d.today += 1;
+            } else if age <= 7 * 86_400 {
+                d.this_week += 1;
+            } else if age <= 30 * 86_400 {
+                d.this_month += 1;
+            } else {
+                d.stale += 1;
+            }
+        }
+        let boost = frecency_boost(usage, now_unix);
+        if boost > 0 {
+            d.boosted += 1;
+            if boost > d.top_boost {
+                if let Some(clean) = digest_id(id) {
+                    d.top_boost = boost;
+                    d.top_id = Some(clean);
+                }
+            }
+        }
+    }
+    d.summary = format!(
+        "{} apps tracked, {} launched today, {} boosted{}",
+        d.scanned,
+        d.today,
+        d.boosted,
+        if d.truncated { " (truncated)" } else { "" }
+    );
+    d
+}
+
+/// How one app's frecency boost decays if it is not launched
+/// again: `(horizon label, boost)` for now and +1/+7/+14/+30/
+/// +90 days. Planning only; nothing is recorded or launched.
+/// Horizons saturate instead of overflowing the clock.
+pub fn frecency_forecast(usage: &Usage, now_unix: i64) -> Vec<(&'static str, i32)> {
+    const HORIZONS: [(&str, i64); 6] = [
+        ("now", 0),
+        ("+1d", 86_400),
+        ("+7d", 7 * 86_400),
+        ("+14d", 14 * 86_400),
+        ("+30d", 30 * 86_400),
+        ("+90d", 90 * 86_400),
+    ];
+    HORIZONS
+        .iter()
+        .map(|(label, delta)| {
+            (
+                *label,
+                frecency_boost(usage, now_unix.saturating_add(*delta)),
+            )
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    fn usage(launches: u32, last: i64) -> Usage {
+        Usage {
+            launches,
+            last_launched_unix: last,
+        }
+    }
+
+    #[test]
+    fn digest_buckets_and_top() {
+        let now = 1_800_000_000;
+        let rows = vec![
+            ("suite:files".to_string(), usage(31, now - 3600)),
+            ("suite:clock".to_string(), usage(3, now - 3 * 86_400)),
+            ("suite:old".to_string(), usage(9, now - 90 * 86_400)),
+            ("suite:never".to_string(), usage(0, 0)),
+            ("suite:future".to_string(), usage(1, now + 86_400)),
+        ];
+        let d = frecency_digest(&rows, now);
+        assert_eq!(d.scanned, 5);
+        assert_eq!((d.today, d.this_week, d.stale), (1, 1, 1));
+        assert_eq!((d.never_launched, d.future_dated), (1, 1));
+        assert_eq!(d.total_launches, 44);
+        assert_eq!(d.top_id.as_deref(), Some("suite:files"));
+        assert!(!d.truncated);
+    }
+
+    #[test]
+    fn digest_sanitises_top_id_and_caps_scan() {
+        let now = 1_800_000_000;
+        let rows: Vec<(String, Usage)> = (0..MAX_FRECENCY_DIGEST_ROWS + 5)
+            .map(|i| (format!("app{i}\u{202e}"), usage(1, now)))
+            .collect();
+        let d = frecency_digest(&rows, now);
+        assert!(d.truncated);
+        assert_eq!(d.scanned, MAX_FRECENCY_DIGEST_ROWS);
+        assert!(!d.top_id.unwrap().contains('\u{202e}'));
+    }
+
+    #[test]
+    fn forecast_decays_and_saturates() {
+        let now = 1_800_000_000;
+        let f = frecency_forecast(&usage(255, now), now);
+        assert_eq!(f.len(), 6);
+        assert!(f.windows(2).all(|w| w[0].1 >= w[1].1));
+        assert_eq!(f[0].1, MAX_FRECENCY_BOOST);
+        assert_eq!(f[5].1, 0);
+        let extreme = frecency_forecast(&usage(1, i64::MAX), i64::MAX);
+        assert!(extreme
+            .iter()
+            .all(|(_, b)| (0..=MAX_FRECENCY_BOOST).contains(b)));
+        assert!(frecency_forecast(&usage(0, 0), now)
+            .iter()
+            .all(|(_, b)| *b == 0));
+    }
+}

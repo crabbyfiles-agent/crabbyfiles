@@ -704,6 +704,206 @@ impl ToastQueue {
     }
 }
 
+// ---------------------------------------------------------------- bulk selection
+
+pub const MAX_SELECTED: usize = 1_024;
+
+/// Bulk operation the integrator applies to a selection plan.
+/// The model never mutates the store itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BulkAction {
+    MarkRead,
+    Dismiss,
+    Snooze(SnoozePreset),
+    /// Clear, optionally sparing critical items (the safe
+    /// default a confirmation dialog offers).
+    Clear {
+        spare_critical: bool,
+    },
+}
+
+impl BulkAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            BulkAction::MarkRead => "Mark read",
+            BulkAction::Dismiss => "Dismiss",
+            BulkAction::Snooze(_) => "Snooze",
+            BulkAction::Clear { .. } => "Clear",
+        }
+    }
+    fn spares_critical(self) -> bool {
+        matches!(
+            self,
+            BulkAction::Clear {
+                spare_critical: true
+            }
+        )
+    }
+}
+
+/// What a bulk action would touch, in store order. `stale`
+/// counts selected ids no longer present; `spared_critical`
+/// counts critical ids a sparing clear leaves behind. Both
+/// are reported, never silently folded into `ids`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BulkPlan {
+    pub action: Option<BulkAction>,
+    pub ids: Vec<u64>,
+    pub unread: usize,
+    pub critical: usize,
+    pub spared_critical: usize,
+    pub stale: usize,
+}
+
+impl BulkPlan {
+    pub fn summary(&self) -> String {
+        let verb = self.action.map(BulkAction::label).unwrap_or("Apply");
+        format!(
+            "{verb} {} notification(s), {} unread, {} critical",
+            self.ids.len(),
+            self.unread,
+            self.critical
+        )
+    }
+}
+
+/// Multi-select state for the center surface (checkbox /
+/// long-press selection): toggle rows, select a whole app
+/// group or everything visible, invert, then ask for a
+/// [`BulkPlan`]. Bounded and duplicate-free; stale ids are
+/// pruned against the live store instead of acting blind.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NotificationSelection {
+    ids: Vec<u64>,
+}
+
+impl NotificationSelection {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+    pub fn contains(&self, id: u64) -> bool {
+        self.ids.contains(&id)
+    }
+    pub fn ids(&self) -> &[u64] {
+        &self.ids
+    }
+    pub fn clear(&mut self) {
+        self.ids.clear();
+    }
+
+    /// Toggle one row; returns the new selected state, or
+    /// `None` when the selection is at capacity.
+    pub fn toggle(&mut self, id: u64) -> Option<bool> {
+        if let Some(pos) = self.ids.iter().position(|x| *x == id) {
+            self.ids.remove(pos);
+            Some(false)
+        } else if self.ids.len() >= MAX_SELECTED {
+            None
+        } else {
+            self.ids.push(id);
+            Some(true)
+        }
+    }
+
+    fn extend_bounded(&mut self, ids: impl Iterator<Item = u64>) -> usize {
+        let mut added = 0;
+        for id in ids {
+            if self.ids.len() >= MAX_SELECTED {
+                break;
+            }
+            if !self.ids.contains(&id) {
+                self.ids.push(id);
+                added += 1;
+            }
+        }
+        added
+    }
+
+    /// Select every item of one app group (identity rules as
+    /// `group_by_app`: trimmed, case-insensitive, dup ids once).
+    pub fn select_app(&mut self, items: &[Notification], app: &str) -> usize {
+        let key = app.trim().to_lowercase();
+        let mut seen = HashSet::new();
+        let ids: Vec<u64> = items
+            .iter()
+            .filter(|n| n.app.trim().to_lowercase() == key && seen.insert(n.id))
+            .map(|n| n.id)
+            .collect();
+        self.extend_bounded(ids.into_iter())
+    }
+
+    pub fn select_all(&mut self, items: &[Notification]) -> usize {
+        let mut seen = HashSet::new();
+        let ids: Vec<u64> = items
+            .iter()
+            .filter(|n| seen.insert(n.id))
+            .map(|n| n.id)
+            .collect();
+        self.extend_bounded(ids.into_iter())
+    }
+
+    /// Invert against the visible items (select-all's twin).
+    pub fn invert(&mut self, items: &[Notification]) {
+        let mut seen = HashSet::new();
+        let visible: Vec<u64> = items
+            .iter()
+            .filter(|n| seen.insert(n.id))
+            .map(|n| n.id)
+            .collect();
+        let complement: Vec<u64> = visible
+            .iter()
+            .copied()
+            .filter(|id| !self.ids.contains(id))
+            .collect();
+        self.ids.retain(|id| !visible.contains(id));
+        self.extend_bounded(complement.into_iter());
+    }
+
+    /// Drop ids the store no longer holds; returns the count.
+    pub fn prune(&mut self, items: &[Notification]) -> usize {
+        let live: HashSet<u64> = items.iter().map(|n| n.id).collect();
+        let before = self.ids.len();
+        self.ids.retain(|id| live.contains(id));
+        before - self.ids.len()
+    }
+
+    /// Plan a bulk action over the selection. Ids come back
+    /// in store order (newest first), duplicates collapsed.
+    pub fn plan(&self, action: BulkAction, items: &[Notification]) -> BulkPlan {
+        let mut plan = BulkPlan {
+            action: Some(action),
+            ..BulkPlan::default()
+        };
+        let mut seen = HashSet::new();
+        let mut matched = HashSet::new();
+        for n in items {
+            if !seen.insert(n.id) || !self.ids.contains(&n.id) {
+                continue;
+            }
+            matched.insert(n.id);
+            if action.spares_critical() && n.urgency == Urgency::Critical {
+                plan.spared_critical += 1;
+                continue;
+            }
+            if !n.read {
+                plan.unread += 1;
+            }
+            if n.urgency == Urgency::Critical {
+                plan.critical += 1;
+            }
+            plan.ids.push(n.id);
+        }
+        plan.stale = self.ids.iter().filter(|id| !matched.contains(id)).count();
+        plan
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1160,5 +1360,329 @@ mod proof34_tests {
         assert_eq!(q.visible().len(), 1);
         assert_eq!(q.expire(10_000, 0), 0, "zero ttl expired toasts");
         assert_eq!(q.visible().len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+    fn n(id: u64, app: &str, urgency: Urgency, read: bool) -> Notification {
+        let mut x = Notification::new(id, app, "t", "b", urgency, id as i64);
+        x.read = read;
+        x
+    }
+    #[test]
+    fn bulk_selection_group_invert_and_plan() {
+        let items = vec![
+            n(3, "Mail", Urgency::Normal, false),
+            n(2, "mail ", Urgency::Critical, false),
+            n(1, "chat", Urgency::Low, true),
+            n(3, "Mail", Urgency::Normal, false),
+        ];
+        let mut sel = NotificationSelection::new();
+        assert_eq!(sel.select_app(&items, " MAIL"), 2);
+        assert_eq!(sel.toggle(1), Some(true));
+        assert_eq!(sel.toggle(1), Some(false));
+        let plan = sel.plan(
+            BulkAction::Clear {
+                spare_critical: true,
+            },
+            &items,
+        );
+        assert_eq!(plan.ids, [3]);
+        assert_eq!((plan.unread, plan.spared_critical, plan.stale), (1, 1, 0));
+        assert!(plan.summary().contains("Clear 1"));
+        sel.invert(&items);
+        assert_eq!(sel.ids(), [1]);
+        assert_eq!(sel.prune(&items[..1]), 1);
+        assert!(sel.is_empty());
+    }
+    #[test]
+    fn bulk_selection_bounded_and_stale_counted() {
+        let mut sel = NotificationSelection::new();
+        for id in 0..(MAX_SELECTED as u64 + 5) {
+            sel.toggle(id);
+        }
+        assert_eq!(sel.len(), MAX_SELECTED);
+        assert_eq!(sel.toggle(u64::MAX), None);
+        let plan = sel.plan(BulkAction::MarkRead, &[]);
+        assert_eq!(plan.stale, MAX_SELECTED);
+        assert!(plan.ids.is_empty());
+    }
+}
+
+// ---------------------------------------------------------------- retention triage
+
+/// Most notifications one retention plan examines. The store
+/// is app-controlled over D-Bus, so a burst must not make a
+/// housekeeping preview scan (or allocate) without limit;
+/// items past the cap are reported as unscanned, never
+/// silently judged.
+pub const MAX_RETENTION_SCAN: usize = 4_096;
+/// Most expire-candidate ids one plan carries. Counts stay
+/// exact for the scanned window even when the id list is
+/// truncated, so a confirmation surface can say how much
+/// more there is instead of acting on a partial list blind.
+pub const MAX_RETENTION_EXPIRE_IDS: usize = 1_024;
+/// Ceiling for a retention TTL: a year. Larger requests clamp
+/// here rather than overflowing age arithmetic.
+pub const MAX_RETENTION_TTL_SECS: i64 = 365 * 86_400;
+
+/// Housekeeping thresholds for [`plan_retention`]. A TTL of
+/// zero or less disables that rule outright — it never means
+/// "expire everything", mirroring the toast TTL guard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetentionPolicy {
+    /// Read items older than this are expire candidates.
+    pub read_ttl_secs: i64,
+    /// Unread *low-urgency* items older than this are expire
+    /// candidates. Normal/critical unread items never expire
+    /// on age alone.
+    pub low_unread_ttl_secs: i64,
+}
+
+impl Default for RetentionPolicy {
+    fn default() -> Self {
+        RetentionPolicy {
+            read_ttl_secs: 7 * 86_400,
+            low_unread_ttl_secs: 30 * 86_400,
+        }
+    }
+}
+
+/// Why one scanned notification was kept or made an expire
+/// candidate. Categories only: a plan never carries app,
+/// title, or body text, so it is safe to log or summarise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetentionReason {
+    /// Unread critical: kept regardless of age or expiry.
+    CriticalUnread,
+    /// `expires_at_ms` has passed.
+    Expired,
+    /// Transient item whose expiry has passed.
+    TransientExpired,
+    /// Read and past the read TTL.
+    ReadStale,
+    /// Unread low-urgency past the low-unread TTL.
+    LowUnreadStale,
+    /// A later copy of an id already seen (first copy wins).
+    Duplicate,
+    /// Timestamped in the future (clock skew): kept, counted.
+    FutureDated,
+    /// Nothing in the policy applies.
+    WithinPolicy,
+}
+
+impl RetentionReason {
+    pub const ALL: [RetentionReason; 8] = [
+        RetentionReason::CriticalUnread,
+        RetentionReason::Expired,
+        RetentionReason::TransientExpired,
+        RetentionReason::ReadStale,
+        RetentionReason::LowUnreadStale,
+        RetentionReason::Duplicate,
+        RetentionReason::FutureDated,
+        RetentionReason::WithinPolicy,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            RetentionReason::CriticalUnread => "critical unread",
+            RetentionReason::Expired => "expired",
+            RetentionReason::TransientExpired => "transient expired",
+            RetentionReason::ReadStale => "read stale",
+            RetentionReason::LowUnreadStale => "low unread stale",
+            RetentionReason::Duplicate => "duplicate",
+            RetentionReason::FutureDated => "future dated",
+            RetentionReason::WithinPolicy => "within policy",
+        }
+    }
+    fn expires(self) -> bool {
+        matches!(
+            self,
+            RetentionReason::Expired
+                | RetentionReason::TransientExpired
+                | RetentionReason::ReadStale
+                | RetentionReason::LowUnreadStale
+                | RetentionReason::Duplicate
+        )
+    }
+}
+
+/// Counts-only outcome of [`plan_retention`]. `expire_ids`
+/// are in store order (newest first, as supplied), capped at
+/// [`MAX_RETENTION_EXPIRE_IDS`]; `reason_counts` is in
+/// [`RetentionReason::ALL`] order and exact for the scanned
+/// window. The integrator applies the plan; this model never
+/// mutates the store.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RetentionPlan {
+    pub scanned: usize,
+    /// Items past [`MAX_RETENTION_SCAN`] that were not judged.
+    pub unscanned: usize,
+    pub keep: usize,
+    pub expire: usize,
+    pub expire_ids: Vec<u64>,
+    /// Expire candidates beyond the id cap (counted, not listed).
+    pub expire_ids_truncated: usize,
+    pub reason_counts: Vec<(RetentionReason, usize)>,
+}
+
+impl RetentionPlan {
+    pub fn count(&self, reason: RetentionReason) -> usize {
+        self.reason_counts
+            .iter()
+            .find(|(r, _)| *r == reason)
+            .map(|(_, n)| *n)
+            .unwrap_or(0)
+    }
+    /// One bounded counts-only line; no notification text.
+    pub fn summary(&self) -> String {
+        let mut line = format!(
+            "retention: keep {}, expire {} of {} scanned",
+            self.keep, self.expire, self.scanned
+        );
+        if self.unscanned > 0 {
+            line.push_str(&format!(", {} unscanned", self.unscanned));
+        }
+        if self.expire_ids_truncated > 0 {
+            line.push_str(&format!(
+                ", {} expire ids not listed",
+                self.expire_ids_truncated
+            ));
+        }
+        line
+    }
+}
+
+/// Plan housekeeping over `items` (store order) at
+/// `now_unix`. Precedence is fixed and total: duplicate ids
+/// first (first copy wins, later copies are candidates),
+/// then unread-critical protection, then passed expiry
+/// (transient labelled separately), then the age TTLs, then
+/// future-dated, then within-policy. Ages saturate, TTLs
+/// clamp to [`MAX_RETENTION_TTL_SECS`], and at most
+/// [`MAX_RETENTION_SCAN`] items are examined, so hostile
+/// timestamps or a flooded store cannot panic or stall it.
+pub fn plan_retention(
+    items: &[Notification],
+    now_unix: i64,
+    policy: RetentionPolicy,
+) -> RetentionPlan {
+    let read_ttl = policy.read_ttl_secs.min(MAX_RETENTION_TTL_SECS);
+    let low_ttl = policy.low_unread_ttl_secs.min(MAX_RETENTION_TTL_SECS);
+    let now_ms = now_unix.saturating_mul(1_000);
+    let mut plan = RetentionPlan {
+        scanned: items.len().min(MAX_RETENTION_SCAN),
+        unscanned: items.len().saturating_sub(MAX_RETENTION_SCAN),
+        reason_counts: RetentionReason::ALL.iter().map(|r| (*r, 0)).collect(),
+        ..RetentionPlan::default()
+    };
+    let mut seen: HashSet<u64> = HashSet::new();
+    for item in items.iter().take(MAX_RETENTION_SCAN) {
+        let age = now_unix.saturating_sub(item.created_unix);
+        let expired = item.expires_at_ms.is_some_and(|at| at <= now_ms);
+        let reason = if !seen.insert(item.id) {
+            RetentionReason::Duplicate
+        } else if !item.read && item.urgency == Urgency::Critical {
+            RetentionReason::CriticalUnread
+        } else if expired && item.transient {
+            RetentionReason::TransientExpired
+        } else if expired {
+            RetentionReason::Expired
+        } else if item.read && read_ttl > 0 && age > read_ttl {
+            RetentionReason::ReadStale
+        } else if !item.read && item.urgency == Urgency::Low && low_ttl > 0 && age > low_ttl {
+            RetentionReason::LowUnreadStale
+        } else if item.created_unix > now_unix {
+            RetentionReason::FutureDated
+        } else {
+            RetentionReason::WithinPolicy
+        };
+        if let Some(slot) = plan.reason_counts.iter_mut().find(|(r, _)| *r == reason) {
+            slot.1 = slot.1.saturating_add(1);
+        }
+        if reason.expires() {
+            plan.expire = plan.expire.saturating_add(1);
+            if plan.expire_ids.len() < MAX_RETENTION_EXPIRE_IDS {
+                plan.expire_ids.push(item.id);
+            } else {
+                plan.expire_ids_truncated = plan.expire_ids_truncated.saturating_add(1);
+            }
+        } else {
+            plan.keep = plan.keep.saturating_add(1);
+        }
+    }
+    plan
+}
+
+#[cfg(test)]
+mod notify_search_session_scope_tests {
+    use super::*;
+    fn item(id: u64, urgency: Urgency, read: bool, created: i64) -> Notification {
+        let mut n = Notification::new(id, "App", "secret-title", "secret-body", urgency, created);
+        n.read = read;
+        n
+    }
+    #[test]
+    fn retention_precedence_and_reasons() {
+        let now = 100 * 86_400;
+        let mut crit_expired = item(1, Urgency::Critical, false, 0);
+        crit_expired.expires_at_ms = Some(1);
+        let mut transient = item(2, Urgency::Normal, false, now - 10);
+        transient.transient = true;
+        transient.expires_at_ms = Some(now.saturating_mul(1_000));
+        let items = vec![
+            crit_expired,
+            transient,
+            item(3, Urgency::Normal, true, 0),
+            item(4, Urgency::Low, false, 0),
+            item(5, Urgency::Normal, false, 0),
+            item(6, Urgency::Normal, false, now + 3_600),
+        ];
+        let plan = plan_retention(&items, now, RetentionPolicy::default());
+        assert_eq!((plan.keep, plan.expire), (3, 3));
+        assert_eq!(plan.expire_ids, [2, 3, 4]);
+        assert_eq!(plan.count(RetentionReason::CriticalUnread), 1);
+        assert_eq!(plan.count(RetentionReason::TransientExpired), 1);
+        assert_eq!(plan.count(RetentionReason::ReadStale), 1);
+        assert_eq!(plan.count(RetentionReason::LowUnreadStale), 1);
+        assert_eq!(plan.count(RetentionReason::FutureDated), 1);
+        assert!(!plan.summary().contains("secret"));
+    }
+    #[test]
+    fn retention_duplicates_and_disabled_ttls() {
+        let now = 100 * 86_400;
+        let items = vec![
+            item(7, Urgency::Normal, true, 0),
+            item(7, Urgency::Normal, true, 0),
+            item(8, Urgency::Low, false, 0),
+        ];
+        let off = RetentionPolicy {
+            read_ttl_secs: 0,
+            low_unread_ttl_secs: -5,
+        };
+        let plan = plan_retention(&items, now, off);
+        assert_eq!(plan.expire_ids, [7]);
+        assert_eq!(plan.count(RetentionReason::Duplicate), 1);
+        assert_eq!(plan.count(RetentionReason::WithinPolicy), 2);
+    }
+    #[test]
+    fn retention_flood_and_extreme_times_are_bounded() {
+        let items: Vec<Notification> = (0..(MAX_RETENTION_SCAN as u64 + 500))
+            .map(|id| item(id, Urgency::Normal, true, i64::MIN))
+            .collect();
+        let plan = plan_retention(&items, i64::MAX, RetentionPolicy::default());
+        assert_eq!(plan.scanned, MAX_RETENTION_SCAN);
+        assert_eq!(plan.unscanned, 500);
+        assert_eq!(plan.expire, MAX_RETENTION_SCAN);
+        assert_eq!(plan.expire_ids.len(), MAX_RETENTION_EXPIRE_IDS);
+        assert_eq!(
+            plan.expire_ids_truncated,
+            MAX_RETENTION_SCAN - MAX_RETENTION_EXPIRE_IDS
+        );
+        assert_eq!(
+            plan_retention(&[], 0, RetentionPolicy::default()).scanned,
+            0
+        );
     }
 }

@@ -6,6 +6,72 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Notes: bounded hostile-input echoes
+
+AI-assisted. No new dependencies.
+
+- New `crabby_notes::bounded::bounded_echo` (128-char cap,
+  char-boundary, `…` marker, decided from a bounded prefix)
+  now funnels every production echo of an untrusted string
+  in Notes: agent audit details and refusals (titles, tags,
+  notebook names, template/frequency/view inputs), store
+  record parse errors, prefs value errors, sync manifest
+  and sync-state line errors, reminder-ledger line errors,
+  tag-merge and rename status lines, and CLI argument
+  errors. Short values stand verbatim inside the existing
+  Debug quotes; ENEX warnings already had their own
+  snippet bound and are unchanged. Plain-surface status
+  lines use the plain variant, which escapes every
+  character the Debug twin would (controls, separators,
+  bidi/format/invisible class) by a generative judgement,
+  exempting only apostrophe/quote/backslash so benign
+  names stand verbatim; the 128-char cap is on the input
+  and escaping expands output by a bounded constant.
+
+### Backup/Office/Store: one shared credential judgement, bounded import echoes
+
+AI-assisted. No new dependencies.
+
+- The generative credential-shape scan now lives once in
+  foundation and is layered over every finite marker list
+  in the backup/office/store record models, including the
+  catalog-search, gift-redeem, ratings-histogram, and
+  download-queue sinks that previously judged by finite
+  lists alone. Judgement is by category, not spelling
+  list: credential and identity/session stems with any
+  glued compound tail (plural/digit/suffix material in
+  any combination) except ordinary derived words
+  (`secretary:`, `author:`), any punctuation assignment
+  separator, encoded assignments in ASCII or fullwidth
+  alphabets (percent, double-percent, HTML entity
+  terminated or not, percent-encoded control separators),
+  confusable and leet stems, scheme values by word shape
+  at any length, PEM header shapes in any
+  segment/terminator spelling, and URL userinfo
+  (including backslash-authority and bare
+  `user:pass@host` with any host). Benign neighbours
+  (`basic training123456`, `bearer bonds`,
+  `bearer tokenization`, `begin private key management`,
+  `notes // see @home`, `/home/user/Documents`) stand;
+  fail-closed conflicts are pinned in tests. Assignment
+  separators judge by character class, unicode
+  punctuation of any block included, and an unterminated
+  hex entity spelling a separator byte judges like its
+  decimal twin. The stem vocabulary also covers the
+  wider credential nouns (`pin`, `mfa`, `2fa`, `seed`,
+  `recovery`, `backup`, `wallet`, `cert`, `hash`,
+  `salt`, `ssh`, `gpg`, `private`, `keypair`,
+  `keystore`, `verification`): exact, plural/digit, and
+  credential-suffix compounds refuse, while ordinary
+  compound tails stand (`CRABBY_BACKUP_HOOK_ID=show`,
+  `pine:`), and ordinary compounds of the short strong
+  stems (`passport:`, `cookiecutter:`) refuse pinned.
+- Office import errors bound attacker-controlled text at
+  construction (`BoundedText`), so stored fields, Debug,
+  and Clone never carry a whole hostile part/sheet name;
+  warning de-duplication distinguishes distinct warnings
+  that share the bounded prefix and total length.
+
 ### Search/notifications: bounded hostile echoes
 
 AI-assisted. No new dependencies.

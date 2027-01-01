@@ -79,6 +79,12 @@ impl VerificationCheck {
     }
     /// Spec: `check|evidence-label|state|expiry-day|reviewer-role`.
     pub fn parse_spec(spec: &str) -> Result<VerificationCheck, String> {
+        if spec.len() > crate::MAX_SPEC_BYTES {
+            return Err(format!(
+                "spec over {} bytes; refusing, not truncating",
+                crate::MAX_SPEC_BYTES
+            ));
+        }
         let parts: Vec<&str> = spec.split('|').collect();
         if parts.len() != 5 {
             return Err(format!("developer_verification spec {spec:?} wants check|evidence-label|state|expiry-day|reviewer-role"));

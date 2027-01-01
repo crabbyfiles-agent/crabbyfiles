@@ -182,22 +182,47 @@ pub enum PowerPlanError {
 impl std::fmt::Display for PowerPlanError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            PowerPlanError::InvalidId(id) => write!(f, "invalid power plan id: {id:?}"),
-            PowerPlanError::InvalidName(n) => write!(f, "invalid power plan name: {n:?}"),
-            PowerPlanError::DuplicatePlan(id) => write!(f, "power plan {id} already exists"),
-            PowerPlanError::UnknownPlan(id) => write!(f, "no such power plan: {id}"),
+            PowerPlanError::InvalidId(id) => write!(
+                f,
+                "invalid power plan id: {id:?}",
+                id = crate::core::bounded_echo(&id)
+            ),
+            PowerPlanError::InvalidName(n) => write!(
+                f,
+                "invalid power plan name: {n:?}",
+                n = crate::core::bounded_echo(&n)
+            ),
+            PowerPlanError::DuplicatePlan(id) => write!(
+                f,
+                "power plan {id:?} already exists",
+                id = crate::core::bounded_echo(&id)
+            ),
+            PowerPlanError::UnknownPlan(id) => write!(
+                f,
+                "no such power plan: {id:?}",
+                id = crate::core::bounded_echo(&id)
+            ),
             PowerPlanError::PlanSetFull => write!(f, "at most {MAX_PLANS} power plans"),
             PowerPlanError::NotCustom(id) => {
-                write!(f, "power plan {id} is not a custom plan")
+                write!(
+                    f,
+                    "power plan {id:?} is not a custom plan",
+                    id = crate::core::bounded_echo(&id)
+                )
             }
             PowerPlanError::RemoveActive(id) => {
                 write!(
                     f,
-                    "power plan {id} is active; switch plans before removing it"
+                    "power plan {id:?} is active; switch plans before removing it",
+                    id = crate::core::bounded_echo(&id)
                 )
             }
             PowerPlanError::RemoveBuiltIn(id) => {
-                write!(f, "power plan {id} is built in and cannot be removed")
+                write!(
+                    f,
+                    "power plan {id:?} is built in and cannot be removed",
+                    id = crate::core::bounded_echo(&id)
+                )
             }
             PowerPlanError::InvalidTimeout { field, mins } => {
                 write!(f, "invalid {field} timeout: {mins} minutes")

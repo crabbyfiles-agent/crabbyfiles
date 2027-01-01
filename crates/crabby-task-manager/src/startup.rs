@@ -475,13 +475,13 @@ fn finish_command(
             && !prev.contains('=')
             && crate::bounded::redact_cmdline(&format!("{prev} probe")) != format!("{prev} probe");
         let masked = if prev_is_secret_flag {
-            "\u{2022}\u{2022}\u{2022}".to_string()
+            "[redacted]".to_string()
         } else if arg.contains('=')
             && (crate::bounded::redact_cmdline(&arg).contains('\u{2022}')
                 || crate::bounded::redact_cmdline(&arg).contains("[redacted]"))
         {
             let key = arg.split('=').next().unwrap_or_default();
-            format!("{key}=\u{2022}\u{2022}\u{2022}")
+            format!("{key}=[redacted]")
         } else {
             let pair = crate::bounded::redact_cmdline(&format!("{prev} {arg}"));
             pair.strip_prefix(&prev)
@@ -512,7 +512,7 @@ fn finish_command(
             && marker_count(&redacted_program) > marker_count(&raw_program)
         {
             let key = raw_program.split('=').next().unwrap_or_default();
-            format!("{key}=\u{2022}\u{2022}\u{2022}")
+            format!("{key}=[redacted]")
         } else if marker_count(&redacted_program) > marker_count(&raw_program) {
             redacted_program
         } else {
@@ -4387,11 +4387,7 @@ mod tests {
         let p = parse_launch_agent(&text).unwrap();
         assert!(!p.exec.contains("secret-token-xyz"), "{}", p.exec);
         assert!(!p.exec.contains("hunter2"), "{}", p.exec);
-        assert!(
-            p.exec.contains("--token \u{2022}\u{2022}\u{2022}"),
-            "{}",
-            p.exec
-        );
+        assert!(p.exec.contains("--token [redacted]"), "{}", p.exec);
         assert!(p.label.chars().count() <= crate::bounded::MAX_NAME_CHARS + 1);
         assert!(p.exec.chars().count() <= crate::bounded::MAX_CMDLINE_CHARS + 1);
         assert!(p.comment.chars().count() <= crate::bounded::MAX_NAME_CHARS + 1);
@@ -5297,11 +5293,11 @@ mod tests {
             ("prog\\ ", "prog ", &[]),
             ("/opt/\"my app\"/run", "/opt/my app/run", &[]),
             ("prog \"a\"b\"c\"", "prog", &["abc"]),
-            ("prog --token secret123", "prog", &["--token", "•••"]),
+            ("prog --token secret123", "prog", &["--token", "[redacted]"]),
             // Shared-marker parity: a union-key assignment
             // masks in program and argument position alike.
-            ("bindpw=hunter2", "bindpw=•••", &[]),
-            ("prog bindpw=hunter2", "prog", &["bindpw=•••"]),
+            ("bindpw=hunter2", "bindpw=[redacted]", &[]),
+            ("prog bindpw=hunter2", "prog", &["bindpw=[redacted]"]),
             // Program position judges by the same
             // category as argument position, whatever
             // joined spelling carries the credential.
@@ -5310,8 +5306,8 @@ mod tests {
             ("bindpw&equals;plainsecret", "bindpw&equals;[redacted]", &[]),
             ("bindpw%3dplainsecret", "bindpw%3d[redacted]", &[]),
             ("prog bindpw-plainsecret", "prog", &["bindpw-[redacted]"]),
-            ("prog --token \"a b\"", "prog", &["--token", "•••"]),
-            ("prog --token=secret123", "prog", &["--token=•••"]),
+            ("prog --token \"a b\"", "prog", &["--token", "[redacted]"]),
+            ("prog --token=secret123", "prog", &["--token=[redacted]"]),
             (
                 "\"/opt/应用/run\" --名前 \"値 ✓\"",
                 "/opt/应用/run",
@@ -5470,7 +5466,7 @@ mod tests {
             (
                 "C:\\Tools\\app.exe --token secret123",
                 "C:\\Tools\\app.exe",
-                &["--token", "•••"],
+                &["--token", "[redacted]"],
             ),
         ];
         assert!(cases.len() >= 20);
@@ -5774,7 +5770,7 @@ mod tests {
             .unwrap();
         let command = p.command.unwrap();
         assert_eq!(command.program, "/opt/My App/run");
-        assert_eq!(command.args, ["--token", "•••", "%U"]);
+        assert_eq!(command.args, ["--token", "[redacted]", "%U"]);
         assert!(!p.exec.contains("secret123"), "{}", p.exec);
         // TryExec is surfaced; a missing executable (TryExec or
         // Exec) stays listed, existence honestly not checked.
