@@ -1,11 +1,28 @@
-# Crabby — one suite, every OS
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/banner-dark.png">
+  <img alt="CrabbyFiles — one suite, every OS" src="assets/readme/banner-light.png">
+</picture>
+
+**19 core apps, a shell, Settings and an agent-native API — identical on Windows, Linux, and Mac.**
+
+Pure Rust, own UI engine, audited pure-Rust crypto — no C, no frameworks, no webview, no telemetry.
+
+[![Download](https://img.shields.io/badge/Download-v0.2.0-f97316?style=for-the-badge)](https://crabbyfiles.com/download?utm_source=github&utm_medium=readme&utm_campaign=launch&utm_content=download)
+[![Star](https://img.shields.io/github/stars/crabbyfiles/crabbyfiles?style=for-the-badge&label=Star)](https://github.com/crabbyfiles/crabbyfiles)
+[![Website](https://img.shields.io/badge/Website-crabbyfiles.com-111827?style=for-the-badge)](https://crabbyfiles.com?utm_source=github&utm_medium=readme&utm_campaign=launch&utm_content=home)
+[![Discord](https://img.shields.io/badge/Discord-join-111827?style=for-the-badge)](https://discord.gg/wnRcmRS4hj)
+
+> **Unsigned pre-release** — SmartScreen/Gatekeeper will warn. Verify SHA-256 first. macOS beta not yet run on a real Mac by us.
+
+| Group | Apps |
+|---|---|
+| Core | [Files](https://crabbyfiles.com/apps/files?utm_source=github&utm_medium=readme&utm_campaign=app-table&utm_content=files) · [Browser](https://crabbyfiles.com/apps/browser?utm_source=github&utm_medium=readme&utm_campaign=app-table&utm_content=browser) · [Mail](https://crabbyfiles.com/apps/mail?utm_source=github&utm_medium=readme&utm_campaign=app-table&utm_content=mail) · [Editor](https://crabbyfiles.com/apps/editor?utm_source=github&utm_medium=readme&utm_campaign=app-table&utm_content=editor) · [Terminal](https://crabbyfiles.com/apps/terminal?utm_source=github&utm_medium=readme&utm_campaign=app-table&utm_content=terminal) |
+| Productivity | [Office](https://crabbyfiles.com/apps/office?utm_source=github&utm_medium=readme&utm_campaign=app-table&utm_content=office) · [Notes](https://crabbyfiles.com/apps/notes?utm_source=github&utm_medium=readme&utm_campaign=app-table&utm_content=notes) · [Calendar](https://crabbyfiles.com/apps/calendar?utm_source=github&utm_medium=readme&utm_campaign=app-table&utm_content=calendar) · [Tasks](https://crabbyfiles.com/apps/tasks?utm_source=github&utm_medium=readme&utm_campaign=app-table&utm_content=tasks) · [Calculator](https://crabbyfiles.com/apps/calculator?utm_source=github&utm_medium=readme&utm_campaign=app-table&utm_content=calculator) · [Clock](https://crabbyfiles.com/apps/clock?utm_source=github&utm_medium=readme&utm_campaign=app-table&utm_content=clock) |
+| Media & files | [Media](https://crabbyfiles.com/apps/media?utm_source=github&utm_medium=readme&utm_campaign=app-table&utm_content=media) · [Paint](https://crabbyfiles.com/apps/paint?utm_source=github&utm_medium=readme&utm_campaign=app-table&utm_content=paint) · [PDF](https://crabbyfiles.com/apps/pdf?utm_source=github&utm_medium=readme&utm_campaign=app-table&utm_content=pdf) · [Viewer](https://crabbyfiles.com/apps/viewer?utm_source=github&utm_medium=readme&utm_campaign=app-table&utm_content=viewer) · [Archive](https://crabbyfiles.com/apps/archive?utm_source=github&utm_medium=readme&utm_campaign=app-table&utm_content=archive) · [Backup](https://crabbyfiles.com/apps/backup?utm_source=github&utm_medium=readme&utm_campaign=app-table&utm_content=backup) |
+| System | [Clipboard](https://crabbyfiles.com/apps/clipboard?utm_source=github&utm_medium=readme&utm_campaign=app-table&utm_content=clipboard) · [Store](https://crabbyfiles.com/apps/store?utm_source=github&utm_medium=readme&utm_campaign=app-table&utm_content=store) |
 
 [![CI](https://github.com/crabbyfiles/crabbyfiles/actions/workflows/ci.yml/badge.svg)](https://github.com/crabbyfiles/crabbyfiles/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/github/license/crabbyfiles/crabbyfiles)](LICENSE)
-[![Discord](https://img.shields.io/badge/Discord-Join%20the%20server-5865F2?logo=discord&logoColor=white)](https://discord.gg/wnRcmRS4hj)
-
-**19 core apps, a shell, Settings and an agent-native API — identical on
-Windows, Linux, and Mac.** Switch operating systems, keep your muscle memory.
 
 [crabbyfiles.com](https://crabbyfiles.com?utm_source=github&utm_medium=readme&utm_campaign=launch&utm_content=home) ·
 [All apps](https://crabbyfiles.com/apps?utm_source=github&utm_medium=readme&utm_campaign=launch&utm_content=apps) ·
