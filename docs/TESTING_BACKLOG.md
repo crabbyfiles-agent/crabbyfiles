@@ -7071,6 +7071,13 @@ is not lost while they wait.
 
 - Chief 2011 (2026-12-26): real OpenSSH SFTP pipelined-download proof (WAN latency, short-reply server); app streaming-7z archive cross-check with external 7-Zip; real >4 GiB deflated ZIP64 expansion (metadata/offset proof only); buffered SFTP read_file short-read-as-EOF alignment decision.
 
+- [ ] Backup exclude-pattern check dialog: real screen-reader
+      + pointer proof (modal registry, Esc/Enter semantics,
+      capped semantic report label) on a real desktop.
+      Owner: chief. Owed 2026-12-31 (unit tests only).
+- [ ] Backup exclude-check core report localization: report
+      lines stay English while chrome is en/es/de/fr.
+      Owner: chief. Owed 2026-12-31.
 ## Browser appearance settings (2026-12-31, chief lane)
 - [ ] Real-pointer proof for `--page appearance` Settings
       accent swatches + rail density (Light/Dark/Glass renders
