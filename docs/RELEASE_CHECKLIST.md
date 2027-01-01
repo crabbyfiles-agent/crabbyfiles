@@ -4828,6 +4828,54 @@ and does not imply that every planned asset shipped.
       this box stays unchecked; the icon-cache
       `index.theme` gap named earlier also
       remains.)
+      (2027-01-01 real-binary
+      shelf-chip-pointer-depth partial, main
+      `985edbb34`: offline release
+      `crabbyfiles` cargo-fresh under Xvfb
+      1280x800 (window 1180x760), fresh HOME
+      with preview pane seeded off, wizard
+      suppressed, index/nearby/watch disabled,
+      scratch fixture alpha.txt 104,000 B /
+      beta.txt 84,000 B / gamma.txt 96,000 B
+      + sub/inner.txt 97,500 B, synthetic X11
+      `XSendEvent` button-1/button-3 clicks
+      and drag with pointer warp/motion and
+      key events, raw-frame SHA-256 hashes
+      (ffmpeg x11grab grayscale) and on-disk
+      assertions, run twice with identical
+      outcomes: 12/12 checks in the chip/
+      button launch and 8/8 in the drag-out
+      launch, both runs — baseline stable,
+      palette "Add Selected to Shelf" opened
+      the shelf distinct, alpha chip click
+      (311,627) toggled selection on distinct
+      and off distinct from on, right-click
+      on the beta chip (448,627) removed it
+      distinct, double-click navigated into
+      sub distinct, "Move Here" button click
+      (996,583) moved alpha into sub
+      byte-identical with the source gone and
+      beta/gamma/inner untouched, close
+      button click (1147,583) closed the
+      shelf distinct, settled stable; in the
+      separate launch, dragging the alpha
+      chip onto the sub folder row (released
+      before the 700 ms spring-load delay,
+      whose dwell cancels the drag as
+      measured earlier) copied alpha into sub
+      byte-identical with the source intact,
+      settled stable, alive at end (RSS
+      29,184 / 29,544 kB run 1, 29,496 /
+      29,988 kB run 2). Frame hashes differ
+      between runs because the scratch path
+      shown differs; outcomes are the
+      identical part. Closes the shelf chip
+      pointer gap (Copy Here/Clear buttons
+      measured earlier). Hands-on smoke in a
+      real desktop session is still owed, so
+      this box stays unchecked; the icon-cache
+      `index.theme` gap named earlier also
+      remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
