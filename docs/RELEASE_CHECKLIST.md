@@ -612,6 +612,24 @@ and does not imply that every planned asset shipped.
       end (RSS 30,588 / 30,584 kB). Hands-on smoke in a
       real desktop session is still owed, so this box
       stays unchecked.)
+      (2026-12-31 trash depth partial, main `61ec7fa85`:
+      offline release `crabbyfiles` (cargo-fresh) under Xvfb
+      1280x800, fresh HOME, wizard suppressed, index/nearby
+      disabled, two-file fixture (`alpha.txt`/`beta.txt`),
+      synthetic X11 `XSendEvent` keys, filesystem
+      assertions, run twice with identical outcomes: 6/6
+      checks both runs — typeahead-select `alpha.txt` +
+      Delete moved it to `~/.local/share/Trash/files`,
+      Escape + Ctrl+Shift+P palette "Open Trash" + Enter
+      restored it to the original path with byte-identical
+      content (SHA-256 prefix `c61262530c93` both runs)
+      and emptied its trash entry, Delete again returned
+      it to the trash, and reopening the trash browser and
+      pressing E twice (arm + confirm Empty Trash) left
+      the trash files directory empty, alive at end
+      (RSS 29,864 / 29,928 kB). Hands-on smoke in a real
+      desktop session is still owed, so this box stays
+      unchecked.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
