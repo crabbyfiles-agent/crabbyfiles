@@ -2205,6 +2205,44 @@ and does not imply that every planned asset shipped.
       this box stays unchecked; the
       icon-cache `index.theme` gap named
       earlier also remains.)
+      (2027-01-01 sort-depth proof, main
+      `8bdf55c52`: offline release
+      `crabbyfiles` (cargo-fresh) under
+      Xvfb 1280x800, fresh HOME, wizard
+      suppressed, index/nearby/watch
+      disabled, `alpha.txt`/`beta.txt`/
+      `gamma.txt` fixture with distinct
+      contents and mtimes (2020/2024/
+      2022), synthetic X11 `XSendEvent`
+      keys, raw-frame SHA-256 hashes
+      (ffmpeg x11grab, grayscale) and
+      on-disk assertions, run twice with
+      identical outcomes, 9/9 checks both
+      runs — baseline frame stable across
+      two captures, command palette
+      (Ctrl+Shift+P) opened (frame
+      changed), "Sort by Modified Date"
+      changed the frame and persisted
+      `sort_spec = "modified:desc,
+      folders=first"` in `session.toml`,
+      "Sort by Name" changed the frame
+      from the modified-sort frame,
+      restored the exact baseline frame
+      hash, and persisted `sort_spec =
+      "name:asc,folders=first"`, fixture
+      byte-identical, alive at end (RSS
+      29,048 / 28,656 kB). Frame hashes
+      differ between runs because the
+      scratch path shown in the window
+      differs; outcomes are the identical
+      part. Sort by size was measured
+      earlier; other sort keys and column-
+      header clicks were not exercised
+      here. Hands-on smoke in a real
+      desktop session is still owed, so
+      this box stays unchecked; the
+      icon-cache `index.theme` gap named
+      earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
