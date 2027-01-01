@@ -4923,6 +4923,50 @@ and does not imply that every planned asset shipped.
       stays unchecked; the icon-cache
       `index.theme` gap named earlier also
       remains.)
+      (2027-01-01 partial, main `e1b4f1b97`:
+      scrollbar-drag-pointer-depth partial:
+      offline release `crabbyfiles`
+      cargo-fresh under Xvfb 1280x800
+      (window 1180x760), fresh HOME with
+      list view seeded and preview pane
+      off, wizard suppressed, index/nearby/
+      watch disabled, scratch fixture
+      f00.txt..f59.txt 104,000 B each
+      overflowing the viewport, synthetic
+      X11 `XSendEvent` button-1 drag/click
+      and button-4/5 wheel with pointer
+      warp/motion and key events, raw-frame
+      SHA-256 hashes (ffmpeg x11grab
+      grayscale), external X CLIPBOARD
+      readback and on-disk assertions, run
+      twice with identical outcomes: 12/12
+      checks both runs — baseline stable,
+      top-row click copy-path exactly the
+      f00 path externally, drag down the
+      listing right edge (x=1160, y=200 to
+      500) distinct but top row still f00
+      by copy-path, track click at
+      (1160,650) distinct but top row still
+      f00, wheel-down x4 distinct with top
+      row f04 by copy-path, wheel-up x4
+      distinct with top row f00 again,
+      fixture intact, alive at end (RSS
+      28,976 / 29,224 kB). Frame hashes
+      differ between runs because the
+      scratch path shown differs; outcomes
+      are the identical part. Correction to
+      the claim, measured honestly: the
+      list view draws no scrollbar thumb
+      or track today, so edge drag/track
+      click select rows and do not scroll;
+      wheel and keyboard scrolling were
+      measured earlier. This names that gap
+      rather than closing it. Hands-on
+      smoke in a real desktop session is
+      still owed, so this box stays
+      unchecked; the icon-cache
+      `index.theme` gap named earlier also
+      remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
