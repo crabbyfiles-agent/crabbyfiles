@@ -3300,6 +3300,58 @@ and does not imply that every planned asset shipped.
       stays unchecked; the icon-cache
       `index.theme` gap named earlier also
       remains.)
+      (2027-01-01 valid-plugin-invoke-depth
+      proof, main `110246e0d`: offline
+      release `crabbyfiles` (cargo-fresh)
+      under Xvfb 1280x800, fresh HOME,
+      wizard suppressed, index/nearby/watch
+      disabled, scratch fixture
+      `alpha.txt`/`beta.txt` plus a scratch
+      `CRABBY_PLUGINS_DIR` holding a
+      hand-assembled minimal wasm plugin
+      (manifest permissions `ui.notify` +
+      `clipboard.write`, scratch
+      `grants.toml` pre-seeded granting
+      both, `command_hello` imports
+      `crabby.notify` and
+      `crabby.set_clipboard`), synthetic
+      X11 `XSendEvent` keys, raw-frame
+      SHA-256 hashes (ffmpeg x11grab,
+      grayscale), external X CLIPBOARD
+      readback and on-disk assertions, run
+      twice with identical outcomes, 12/12
+      checks both runs — baseline frame
+      stable, command palette opened,
+      typing the Reload Plugins filter and
+      Enter executed the reload (frame
+      changed, distinct from the baseline
+      frame as measured), palette reopened,
+      typing "Probe Plugin: Hello" and
+      Enter invoked the plugin command
+      (frame changed, distinct from both
+      baseline and reload frames), the
+      plugin's `set_clipboard` marker
+      `probe-clipboard-marker` was read
+      back externally from the X CLIPBOARD
+      selection, proving the granted host
+      call executed, a second invoke
+      reproduced the exact first invoke
+      frame hash, fixture and plugin files
+      byte-identical, alive at end (RSS
+      29,276 / 29,052 kB). This closes the
+      loading/invoking a valid plugin gap
+      named in the reload-plugins proof
+      (#3157); the consent prompt itself
+      was not exercised (the grant was
+      pre-seeded in the scratch plugins
+      dir). Frame hashes differ between
+      runs because the scratch path shown
+      in the window differs; outcomes are
+      the identical part. Hands-on smoke
+      in a real desktop session is still
+      owed, so this box stays unchecked;
+      the icon-cache `index.theme` gap
+      named earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
