@@ -21,30 +21,173 @@
 
 // ---------- small shared helpers ----------
 
+pub const TESTING_BACKLOG_OWED: &str = "owner chief/hardware: real-hardware time/language smoke on Windows/macOS/Linux (timezone/NTP/manual clock, locale/region formats, keyboard layouts/IME switching, speech voices/dictation, RTL rendering)";
+
+pub const MAX_CONFIG_BYTES: usize = 256 * 1024;
+pub const MAX_CONFIG_LINES: usize = 4096;
+pub const MAX_CONFIG_LINE_BYTES: usize = 4096;
+pub const MAX_VALIDATION_ERRORS: usize = 64;
+pub const MAX_AUDIT_ENTRIES: usize = 100_000;
+
+/// Complete Unicode format (Cf) class plus separators: format
+/// characters never render raw (matching sibling Settings applets).
+pub fn is_format_char(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{0600}'..='\u{0605}' | '\u{061c}' | '\u{06dd}'
+        | '\u{070f}' | '\u{0890}'..='\u{0891}' | '\u{08e2}' | '\u{180e}'
+        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}' | '\u{feff}'
+        | '\u{fff9}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}'
+        | '\u{13430}'..='\u{1343f}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+}
+/// Whole default-ignorable class incl. blank/filler code points
+/// (U+115F/U+1160/U+3164/U+FFA0), Braille blank, Tags, variation
+/// selectors, noncharacters and controls.
+pub fn is_invisible_char(c: char) -> bool {
+    let cp = c as u32;
+    c.is_control()
+        || is_format_char(c)
+        || (0xfdd0..=0xfdef).contains(&cp)
+        || cp & 0xfffe == 0xfffe
+        || matches!(c,
+            '\u{034f}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+            | '\u{180b}'..='\u{180f}' | '\u{2060}'..='\u{206f}'
+            | '\u{2800}' | '\u{3164}'
+            | '\u{ffa0}' | '\u{fff0}'..='\u{fffc}' | '\u{fe00}'..='\u{fe0f}'
+            | '\u{e0000}'..='\u{e0fff}')
+}
+fn fnv1a_bounded(prefix: &str, total_len: usize, tail: &str) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for b in prefix
+        .bytes()
+        .chain(total_len.to_le_bytes())
+        .chain(tail.bytes())
+    {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+/// Bounded neutralised rendering: only a head and a bounded tail
+/// are scanned; overlong/neutralised text carries length in the
+/// hash suffix. Display text, not an identity key.
+pub fn bounded_render(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut changed = false;
+    let mut n = 0usize;
+    for c in text.chars().take(max_chars.saturating_add(1)) {
+        if n >= max_chars {
+            changed = true;
+            break;
+        }
+        n += 1;
+        if c == '\t' || (c.is_whitespace() && c != ' ') || is_invisible_char(c) {
+            changed = true;
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+    }
+    if changed {
+        if max_chars < 18 {
+            return out.chars().take(max_chars).collect();
+        }
+        let keep: String = out.chars().take(max_chars.saturating_sub(18)).collect();
+        let tail: String = text
+            .chars()
+            .rev()
+            .take(64)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        format!(
+            "{}#{:016x}",
+            keep.trim_end(),
+            fnv1a_bounded(&out, text.len(), &tail)
+        )
+    } else {
+        out
+    }
+}
+fn debug_str_list(f: &mut std::fmt::Formatter<'_>, items: &[String]) -> std::fmt::Result {
+    write!(f, "[")?;
+    for (i, item) in items.iter().take(4).enumerate() {
+        if i > 0 {
+            write!(f, ", ")?;
+        }
+        write!(f, "{:?}", bounded_render(item, 64))?;
+    }
+    if items.len() > 4 {
+        write!(f, ", ... {} total", items.len())?;
+    }
+    write!(f, "]")
+}
+fn debug_list<T: std::fmt::Debug>(
+    f: &mut std::fmt::Formatter<'_>,
+    items: &[T],
+) -> std::fmt::Result {
+    write!(f, "[")?;
+    for (i, item) in items.iter().take(4).enumerate() {
+        if i > 0 {
+            write!(f, ", ")?;
+        }
+        write!(f, "{item:?}")?;
+    }
+    if items.len() > 4 {
+        write!(f, ", ... {} total", items.len())?;
+    }
+    write!(f, "]")
+}
+/// Length judged before any trim/lowercase clone: every token
+/// parser in this file refuses overlong input up front.
+fn bounded_token(s: &str, max: usize) -> Option<&str> {
+    (s.len() <= max).then_some(s.trim())
+}
+fn parse_strict_u64(v: &str) -> Option<u64> {
+    if v.is_empty()
+        || v.len() > 10
+        || !v.bytes().all(|b| b.is_ascii_digit())
+        || (v.len() > 1 && v.starts_with('0'))
+    {
+        return None;
+    }
+    v.parse().ok()
+}
+
 fn on_off(b: bool) -> &'static str {
     foundation::text::on_off(b)
 }
 
 fn parse_bool(v: &str) -> Option<bool> {
-    foundation::text::parse_bool_loose(v)
+    foundation::text::parse_bool_loose(bounded_token(v, 8)?)
 }
 
 /// Hostname per RFC 1035 labels (also accepts a bare label / IPv4-ish
 /// dotted digits). Used for NTP server validation; no DNS lookup.
 pub fn valid_hostname(s: &str) -> bool {
-    let s = s.trim();
     if s.is_empty() || s.len() > 253 || s.starts_with('.') || s.ends_with('.') {
         return false;
     }
-    s.split('.').all(|label| {
-        !label.is_empty()
-            && label.len() <= 63
-            && !label.starts_with('-')
-            && !label.ends_with('-')
-            && label
+    // All-numeric dotted forms are IP literals (with octal/hex
+    // ambiguity in some resolvers), not hostnames; refuse them so
+    // an NTP entry cannot smuggle a numeric address spelling.
+    let mut any_alpha = false;
+    for label in s.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    })
+        {
+            return false;
+        }
+        any_alpha |= label.bytes().any(|b| b.is_ascii_alphabetic());
+    }
+    any_alpha
 }
 
 // ---------- locales: the 17 supported languages ----------
@@ -141,12 +284,24 @@ impl Locale {
     /// Accepts "en-US", "en_US", "en-us", or a bare language "en"
     /// (maps to the one supported region for that language).
     pub fn from_code(s: &str) -> Option<Locale> {
-        let norm = s.trim().replace('_', "-").to_ascii_lowercase();
+        // Bounded before any clone: "en", "en-US", "en_US" only.
+        // Fullwidth/combining/invisible spellings fail closed.
+        let s = bounded_token(s, 5)?;
+        if !s
+            .bytes()
+            .all(|b| b.is_ascii_alphabetic() || b == b'-' || b == b'_')
+        {
+            return None;
+        }
+        let norm = s.replace('_', "-").to_ascii_lowercase();
         LOCALES
             .iter()
             .find(|i| {
-                let code = i.code.to_ascii_lowercase();
-                code == norm || code.split('-').next() == Some(norm.as_str())
+                i.code.eq_ignore_ascii_case(&norm)
+                    || i.code
+                        .split('-')
+                        .next()
+                        .is_some_and(|l| l.eq_ignore_ascii_case(&norm))
             })
             .map(|i| i.locale)
     }
@@ -500,10 +655,11 @@ impl Weekday {
         }
     }
     pub fn from_str(s: &str) -> Option<Weekday> {
+        let s = bounded_token(s, 16)?;
         Weekday::ALL
             .iter()
             .copied()
-            .find(|d| d.as_str().eq_ignore_ascii_case(s.trim()))
+            .find(|d| d.as_str().eq_ignore_ascii_case(s))
     }
     /// 0 = Monday .. 6 = Sunday (index into `weekday_names_short`).
     pub fn index(self) -> usize {
@@ -524,7 +680,7 @@ impl HourCycle {
         }
     }
     pub fn from_str(s: &str) -> Option<HourCycle> {
-        match s.trim().to_ascii_lowercase().as_str() {
+        match bounded_token(s, 16)?.to_ascii_lowercase().as_str() {
             "12h" | "12" | "h12" => Some(HourCycle::H12),
             "24h" | "24" | "h24" => Some(HourCycle::H24),
             _ => None,
@@ -563,10 +719,11 @@ impl DateFormat {
         }
     }
     pub fn from_str(s: &str) -> Option<DateFormat> {
+        let s = bounded_token(s, 8)?;
         DateFormat::ALL
             .iter()
             .copied()
-            .find(|f| f.as_str().eq_ignore_ascii_case(s.trim()))
+            .find(|f| f.as_str().eq_ignore_ascii_case(s))
     }
     pub fn example(self) -> &'static str {
         match self {
@@ -620,7 +777,12 @@ pub const TIMEZONES: &[TimeZoneInfo] = &[
 ];
 
 pub fn timezone_info(id: &str) -> Option<&'static TimeZoneInfo> {
-    TIMEZONES.iter().find(|t| t.id == id.trim())
+    // Exact catalog identity only: no trim/case folding, so the
+    // string validated here is byte-identical to executor argv.
+    if id.len() > 64 {
+        return None;
+    }
+    TIMEZONES.iter().find(|t| t.id == id)
 }
 
 /// Standard offset in minutes for a catalog zone or `Etc/GMT±n`
@@ -630,12 +792,25 @@ pub fn timezone_offset_min(id: &str) -> Option<i32> {
     if let Some(info) = timezone_info(id) {
         return Some(info.std_offset_min);
     }
-    let rest = id.trim().strip_prefix("Etc/GMT")?;
+    let rest = id.strip_prefix("Etc/GMT")?;
     if rest.is_empty() {
         return Some(0);
     }
-    let n: i32 = rest.parse().ok()?;
-    if !(-14..=12).contains(&n) {
+    // Canonical Etc/GMT±n only: no leading zeros, no "+0"/"-0".
+    let (sign, digits) = match rest.as_bytes().first() {
+        Some(b'+') => (1i32, &rest[1..]),
+        Some(b'-') => (-1i32, &rest[1..]),
+        _ => return None,
+    };
+    if digits.is_empty()
+        || digits.len() > 2
+        || digits.starts_with('0')
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let n = sign * digits.parse::<i32>().ok()?;
+    if !(-14..=12).contains(&n) || n == 0 {
         return None;
     }
     Some(-n * 60)
@@ -647,6 +822,8 @@ pub fn valid_timezone(id: &str) -> bool {
 
 /// "+05:30" / "-05:00" rendering of an offset in minutes.
 pub fn format_utc_offset(offset_min: i32) -> String {
+    // Clamp to real-world offsets; i32::MIN must not overflow abs.
+    let offset_min = offset_min.clamp(-720, 840);
     let sign = if offset_min < 0 { '-' } else { '+' };
     let a = offset_min.abs();
     format!("UTC{sign}{:02}:{:02}", a / 60, a % 60)
@@ -670,7 +847,7 @@ impl ClockSync {
         }
     }
     pub fn from_str(s: &str) -> Option<ClockSync> {
-        match s.trim().to_ascii_lowercase().as_str() {
+        match bounded_token(s, 16)?.to_ascii_lowercase().as_str() {
             "automatic" | "ntp" | "auto" => Some(ClockSync::Automatic),
             "manual" => Some(ClockSync::Manual),
             "off" | "none" => Some(ClockSync::Off),
@@ -715,19 +892,34 @@ impl ManualDateTime {
         )
     }
     pub fn from_text(s: &str) -> Option<ManualDateTime> {
-        let (date, time) = s.trim().split_once('T')?;
-        let d: Vec<&str> = date.split('-').collect();
-        let t: Vec<&str> = time.split(':').collect();
-        if d.len() != 3 || t.len() != 3 {
+        // Exact canonical "YYYY-MM-DDTHH:MM:SS" only: no signs,
+        // single digits, spaces, or unbounded split allocation.
+        let b = bounded_token(s, 19)?.as_bytes();
+        if b.len() != 19
+            || b[4] != b'-'
+            || b[7] != b'-'
+            || b[10] != b'T'
+            || b[13] != b':'
+            || b[16] != b':'
+            || !b
+                .iter()
+                .enumerate()
+                .all(|(i, c)| matches!(i, 4 | 7 | 10 | 13 | 16) || c.is_ascii_digit())
+        {
             return None;
         }
+        let num = |a: usize, z: usize| -> u32 {
+            b[a..z]
+                .iter()
+                .fold(0u32, |acc, c| acc * 10 + u32::from(c - b'0'))
+        };
         let dt = ManualDateTime {
-            year: d[0].parse().ok()?,
-            month: d[1].parse().ok()?,
-            day: d[2].parse().ok()?,
-            hour: t[0].parse().ok()?,
-            minute: t[1].parse().ok()?,
-            second: t[2].parse().ok()?,
+            year: num(0, 4) as i32,
+            month: num(5, 7),
+            day: num(8, 10),
+            hour: num(11, 13),
+            minute: num(14, 16),
+            second: num(17, 19),
         };
         dt.is_valid().then_some(dt)
     }
@@ -764,7 +956,7 @@ impl SyncStatus {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct TimeSettings {
     pub timezone: String,
     /// Detect zone from location/network (stored; backend pending).
@@ -808,7 +1000,11 @@ impl Default for TimeSettings {
 /// unix timestamp at an explicit offset. Civil-from-days algorithm
 /// (Howard Hinnant), same as `lib.rs::civil_from_unix`.
 pub fn civil(unix_secs: i64, offset_secs: i64) -> (i64, u32, u32, u32, u32, u32, usize) {
-    let t = unix_secs + offset_secs;
+    // Saturate into a representable civil range (years 0000..=9999)
+    // so extreme unix/offset pairs cannot overflow any step below.
+    let t = unix_secs
+        .saturating_add(offset_secs.clamp(-86_400, 86_400))
+        .clamp(-62_167_219_200, 253_402_300_799);
     let days = t.div_euclid(86_400);
     let secs = t.rem_euclid(86_400);
     // 1970-01-01 was a Thursday (Mon=0 -> 3).
@@ -892,7 +1088,7 @@ impl MeasurementUnits {
         }
     }
     pub fn from_str(s: &str) -> Option<MeasurementUnits> {
-        match s.trim().to_ascii_lowercase().as_str() {
+        match bounded_token(s, 16)?.to_ascii_lowercase().as_str() {
             "metric" => Some(MeasurementUnits::Metric),
             "imperial" => Some(MeasurementUnits::Imperial),
             _ => None,
@@ -913,13 +1109,17 @@ impl TemperatureUnit {
         }
     }
     pub fn from_str(s: &str) -> Option<TemperatureUnit> {
-        match s.trim().to_ascii_lowercase().as_str() {
+        match bounded_token(s, 16)?.to_ascii_lowercase().as_str() {
             "celsius" | "c" => Some(TemperatureUnit::Celsius),
             "fahrenheit" | "f" => Some(TemperatureUnit::Fahrenheit),
             _ => None,
         }
     }
     pub fn convert_from_celsius(self, c: f64) -> f64 {
+        if !c.is_finite() {
+            return f64::NAN;
+        }
+        let c = c.clamp(-10_000.0, 10_000.0);
         match self {
             TemperatureUnit::Celsius => c,
             TemperatureUnit::Fahrenheit => c * 9.0 / 5.0 + 32.0,
@@ -948,7 +1148,7 @@ impl PaperSize {
         }
     }
     pub fn from_str(s: &str) -> Option<PaperSize> {
-        match s.trim().to_ascii_lowercase().as_str() {
+        match bounded_token(s, 16)?.to_ascii_lowercase().as_str() {
             "a4" => Some(PaperSize::A4),
             "letter" => Some(PaperSize::Letter),
             "legal" => Some(PaperSize::Legal),
@@ -1005,9 +1205,11 @@ pub const REGIONS: &[RegionInfo] = &[
 ];
 
 pub fn region_info(code: &str) -> Option<&'static RegionInfo> {
-    REGIONS
-        .iter()
-        .find(|r| r.code.eq_ignore_ascii_case(code.trim()))
+    let code = bounded_token(code, 2)?;
+    if code.len() != 2 || !code.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    REGIONS.iter().find(|r| r.code.eq_ignore_ascii_case(code))
 }
 
 /// Currencies the picker offers (subset of ISO 4217 covering
@@ -1018,10 +1220,15 @@ pub const CURRENCIES: &[&str] = &[
 ];
 
 pub fn valid_currency(code: &str) -> bool {
-    CURRENCIES.contains(&code.trim().to_ascii_uppercase().as_str())
+    match bounded_token(code, 3) {
+        Some(code) if code.len() == 3 && code.bytes().all(|b| b.is_ascii_alphabetic()) => {
+            CURRENCIES.iter().any(|c| c.eq_ignore_ascii_case(code))
+        }
+        _ => false,
+    }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct RegionSettings {
     /// ISO alpha-2, must be in `REGIONS`.
     pub country: String,
@@ -1068,8 +1275,16 @@ impl RegionSettings {
     /// en-US "1,234.50", de-DE "1.234,50". Pure string work.
     pub fn format_number(&self, value: f64) -> String {
         let (decimal, group) = self.number_separators();
-        let neg = value < 0.0;
+        if !value.is_finite() {
+            return "\u{2014}".to_string();
+        }
+        if value.abs() >= 1e18 {
+            // Honest bounded scientific form instead of saturating
+            // the cents conversion into a fabricated integer.
+            return format!("{value:.2e}").replace('.', &decimal.to_string());
+        }
         let cents = (value.abs() * 100.0).round() as u64;
+        let neg = value < 0.0 && cents > 0;
         let int_part = (cents / 100).to_string();
         let mut grouped = String::new();
         for (i, c) in int_part.chars().enumerate() {
@@ -1085,13 +1300,19 @@ impl RegionSettings {
         )
     }
     pub fn format_currency(&self, value: f64) -> String {
-        format!("{} {}", self.format_number(value), self.currency)
+        // Forged currency strings never render raw/unbounded.
+        let currency = if valid_currency(&self.currency) {
+            self.currency.to_ascii_uppercase()
+        } else {
+            bounded_render(&self.currency, 8)
+        };
+        format!("{} {}", self.format_number(value), currency)
     }
 }
 
 // ---------- language preferences ----------
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct LanguageSettings {
     /// Ordered preference list; first entry is the display language.
     /// Never empty after normalization; English is the final fallback
@@ -1109,16 +1330,29 @@ impl Default for LanguageSettings {
     }
 }
 impl LanguageSettings {
+    /// Bound a forged preference list before any scan/clone:
+    /// judge at most 64 entries, keep at most 17 distinct.
+    fn sanitize_preferred(&mut self) {
+        self.preferred.truncate(64);
+        dedupe(&mut self.preferred);
+        self.preferred.truncate(Locale::ALL.len());
+        if self.preferred.is_empty() {
+            self.preferred.push(Locale::EnUs);
+        }
+    }
     pub fn display_language(&self) -> Locale {
         self.preferred.first().copied().unwrap_or(Locale::EnUs)
     }
     /// Move/add `locale` to the front (making it display language).
     pub fn set_display_language(&mut self, locale: Locale) {
+        self.sanitize_preferred();
         self.preferred.retain(|l| *l != locale);
         self.preferred.insert(0, locale);
+        self.preferred.truncate(Locale::ALL.len());
     }
     /// Append if absent. Returns false if already present or full.
     pub fn add(&mut self, locale: Locale) -> bool {
+        self.sanitize_preferred();
         if self.preferred.contains(&locale) || self.preferred.len() >= Locale::ALL.len() {
             return false;
         }
@@ -1128,6 +1362,7 @@ impl LanguageSettings {
     /// Remove a fallback language. The display language and the last
     /// remaining language cannot be removed (change display first).
     pub fn remove(&mut self, locale: Locale) -> bool {
+        self.sanitize_preferred();
         if self.preferred.len() <= 1 || self.display_language() == locale {
             return false;
         }
@@ -1138,13 +1373,15 @@ impl LanguageSettings {
     /// Reorder a fallback language by `delta` positions (clamped;
     /// index 0 is the display language and stays put via this path).
     pub fn move_language(&mut self, locale: Locale, delta: i32) -> bool {
+        self.sanitize_preferred();
         let Some(pos) = self.preferred.iter().position(|l| *l == locale) else {
             return false;
         };
         if pos == 0 {
             return false;
         }
-        let new = (pos as i32 + delta).clamp(1, self.preferred.len() as i32 - 1) as usize;
+        let new = (pos as i64 + i64::from(delta.clamp(-32, 32)))
+            .clamp(1, self.preferred.len() as i64 - 1) as usize;
         if new == pos {
             return false;
         }
@@ -1155,8 +1392,19 @@ impl LanguageSettings {
     /// Fallback chain for a string lookup: preferred order, then
     /// English if not already present.
     pub fn fallback_chain(&self) -> Vec<Locale> {
-        let mut chain = self.preferred.clone();
-        if !chain.contains(&Locale::EnUs) {
+        // Cap+1 judged before clone: forged lists cannot flood.
+        let mut chain: Vec<Locale> = Vec::new();
+        for locale in self.preferred.iter().take(64) {
+            if !chain.contains(locale) {
+                chain.push(*locale);
+                if chain.len() >= Locale::ALL.len() {
+                    break;
+                }
+            }
+        }
+        if chain.is_empty() {
+            chain.push(Locale::EnUs);
+        } else if !chain.contains(&Locale::EnUs) && chain.len() < Locale::ALL.len() {
             chain.push(Locale::EnUs);
         }
         chain
@@ -1201,9 +1449,10 @@ pub const KEYBOARD_LAYOUTS: &[KeyboardLayout] = &[
 ];
 
 pub fn keyboard_layout(id: &str) -> Option<&'static KeyboardLayout> {
+    let id = bounded_token(id, 16)?;
     KEYBOARD_LAYOUTS
         .iter()
-        .find(|l| l.id.eq_ignore_ascii_case(id.trim()))
+        .find(|l| l.id.eq_ignore_ascii_case(id))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1224,7 +1473,7 @@ impl ImeEngine {
         }
     }
     pub fn from_str(s: &str) -> Option<ImeEngine> {
-        match s.trim().to_ascii_lowercase().as_str() {
+        match bounded_token(s, 16)?.to_ascii_lowercase().as_str() {
             "off" | "none" => Some(ImeEngine::Off),
             "builtin" | "built-in" => Some(ImeEngine::BuiltIn),
             "external" | "ibus" | "fcitx5" => Some(ImeEngine::External),
@@ -1268,14 +1517,15 @@ impl LayoutSwitchShortcut {
         }
     }
     pub fn from_str(s: &str) -> Option<LayoutSwitchShortcut> {
+        let s = bounded_token(s, 16)?;
         LayoutSwitchShortcut::ALL
             .iter()
             .copied()
-            .find(|k| k.as_str().eq_ignore_ascii_case(s.trim()))
+            .find(|k| k.as_str().eq_ignore_ascii_case(s))
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct KeyboardSettings {
     /// Ordered layout ids; never empty after normalization.
     pub layouts: Vec<String>,
@@ -1318,6 +1568,29 @@ impl Default for KeyboardSettings {
     }
 }
 impl KeyboardSettings {
+    /// Bound forged layouts before scans: judge 32, keep 8
+    /// distinct catalog ids in canonical spelling.
+    fn sanitize_layouts(&mut self) {
+        self.layouts.truncate(32);
+        let mut kept: Vec<String> = Vec::new();
+        for id in &self.layouts {
+            if let Some(layout) = keyboard_layout(id) {
+                if !kept.iter().any(|k| k == layout.id) {
+                    kept.push(layout.id.to_string());
+                    if kept.len() >= 8 {
+                        break;
+                    }
+                }
+            }
+        }
+        if kept.is_empty() {
+            kept.push("us".into());
+        }
+        self.layouts = kept;
+        if self.active_layout >= self.layouts.len() {
+            self.active_layout = self.layouts.len() - 1;
+        }
+    }
     pub fn active(&self) -> Option<&'static KeyboardLayout> {
         self.layouts
             .get(self.active_layout)
@@ -1328,6 +1601,7 @@ impl KeyboardSettings {
         let Some(layout) = keyboard_layout(id) else {
             return false;
         };
+        self.sanitize_layouts();
         if self.layouts.iter().any(|l| l == layout.id) || self.layouts.len() >= 8 {
             return false;
         }
@@ -1337,10 +1611,14 @@ impl KeyboardSettings {
     /// Remove a layout; the last remaining layout cannot be removed,
     /// and the active index is kept pointing at the same layout.
     pub fn remove_layout(&mut self, id: &str) -> bool {
+        let Some(layout) = keyboard_layout(id) else {
+            return false;
+        };
+        self.sanitize_layouts();
         if self.layouts.len() <= 1 {
             return false;
         }
-        let Some(pos) = self.layouts.iter().position(|l| l.eq_ignore_ascii_case(id)) else {
+        let Some(pos) = self.layouts.iter().position(|l| l == layout.id) else {
             return false;
         };
         self.layouts.remove(pos);
@@ -1354,14 +1632,16 @@ impl KeyboardSettings {
     }
     /// Cycle to the next layout (the switch-shortcut action).
     pub fn cycle_layout(&mut self) -> Option<&'static KeyboardLayout> {
-        if self.layouts.is_empty() {
-            return None;
-        }
+        self.sanitize_layouts();
         self.active_layout = (self.active_layout + 1) % self.layouts.len();
         self.active()
     }
     pub fn set_active_layout(&mut self, id: &str) -> bool {
-        match self.layouts.iter().position(|l| l.eq_ignore_ascii_case(id)) {
+        let Some(layout) = keyboard_layout(id) else {
+            return false;
+        };
+        self.sanitize_layouts();
+        match self.layouts.iter().position(|l| l == layout.id) {
             Some(pos) => {
                 self.active_layout = pos;
                 true
@@ -1373,7 +1653,7 @@ impl KeyboardSettings {
 
 // ---------- speech ----------
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct SpeechSettings {
     /// Text-to-speech (screen reader / read-aloud) master switch.
     pub tts_enabled: bool,
@@ -1419,35 +1699,55 @@ impl Default for SpeechSettings {
 /// Voice ids: lowercase alnum + hyphens, 3..=64 chars, must start
 /// with the locale's language subtag (e.g. "ja-...").
 pub fn valid_voice_id(id: &str, locale: Locale) -> bool {
-    let id = id.trim();
+    // Exact canonical identity: no trim, language prefix must be
+    // a whole subtag ("en-...", not "english-...").
+    if id.len() < 3 || id.len() > 64 {
+        return false;
+    }
     let lang = locale.code().split('-').next().unwrap_or("");
-    (3..=64).contains(&id.len())
-        && id.starts_with(lang)
+    id.strip_prefix(lang)
+        .is_some_and(|rest| rest.starts_with('-') && rest.len() > 1)
         && id
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        && !id.starts_with('-')
         && !id.ends_with('-')
+        && !id.contains("--")
 }
 
 /// Shortcut chords: `mod+mod+key`, modifiers from a fixed set, final
-/// key a single alnum char or a named key. Case-insensitive.
+/// key a single alnum char or a named key. Case-insensitive,
+/// bounded before any clone, duplicate modifiers refused.
 pub fn valid_shortcut(s: &str) -> bool {
-    let parts: Vec<String> = s
-        .trim()
-        .to_ascii_lowercase()
-        .split('+')
-        .map(|p| p.trim().to_string())
-        .collect();
+    let Some(s) = bounded_token(s, 32) else {
+        return false;
+    };
+    if s.bytes().any(|b| b.is_ascii_whitespace()) {
+        return false;
+    }
+    let lower = s.to_ascii_lowercase();
+    let parts: Vec<&str> = lower.split('+').collect();
     if parts.len() < 2 || parts.len() > 4 {
         return false;
     }
     const MODS: [&str; 5] = ["ctrl", "alt", "shift", "super", "meta"];
     const KEYS: [&str; 8] = ["space", "tab", "esc", "enter", "f1", "f2", "f3", "f4"];
     let (key, mods) = parts.split_last().unwrap();
-    mods.iter().all(|m| MODS.contains(&m.as_str()))
-        && (key.len() == 1 && key.bytes().all(|b| b.is_ascii_alphanumeric())
-            || KEYS.contains(&key.as_str()))
+    mods.iter().all(|m| MODS.contains(m))
+        && (1..mods.len()).all(|i| !mods[..i].contains(&mods[i]))
+        && ((key.len() == 1 && key.bytes().all(|b| b.is_ascii_alphanumeric()))
+            || KEYS.contains(key))
+}
+fn canonical_shortcut(s: &str) -> Option<String> {
+    if !valid_shortcut(s) {
+        return None;
+    }
+    let lower = s.trim().to_ascii_lowercase();
+    let parts: Vec<&str> = lower.split('+').collect();
+    let (key, mods) = parts.split_last()?;
+    const ORDER: [&str; 5] = ["ctrl", "super", "alt", "shift", "meta"];
+    let mut out: Vec<&str> = ORDER.iter().copied().filter(|m| mods.contains(m)).collect();
+    out.push(key);
+    Some(out.join("+"))
 }
 
 // ---------- agent actions, permissions, audit ----------
@@ -1551,10 +1851,11 @@ impl AgentAction {
         }
     }
     pub fn from_str(s: &str) -> Option<AgentAction> {
+        let s = bounded_token(s, 32)?;
         AgentAction::ALL
             .iter()
             .copied()
-            .find(|a| a.as_str().eq_ignore_ascii_case(s.trim()))
+            .find(|a| a.as_str().eq_ignore_ascii_case(s))
     }
     pub fn risk(self) -> Risk {
         match self {
@@ -1605,7 +1906,7 @@ impl Permission {
         }
     }
     pub fn from_str(s: &str) -> Option<Permission> {
-        match s.trim().to_ascii_lowercase().as_str() {
+        match bounded_token(s, 16)?.to_ascii_lowercase().as_str() {
             "deny" => Some(Permission::Deny),
             "ask" => Some(Permission::Ask),
             "allow" => Some(Permission::Allow),
@@ -1621,7 +1922,7 @@ pub enum Decision {
     Denied,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct AgentPermissions {
     entries: Vec<(AgentAction, Permission)>,
 }
@@ -1647,22 +1948,30 @@ impl Default for AgentPermissions {
 }
 impl AgentPermissions {
     pub fn get(&self, action: AgentAction) -> Permission {
+        // Duplicate entries (forged/merged config) resolve to the
+        // most restrictive value, never first-wins permissive.
         let saved = self
             .entries
             .iter()
-            .find(|(a, _)| *a == action)
+            .take(64)
+            .filter(|(a, _)| *a == action)
             .map(|(_, p)| *p)
+            .min()
             .unwrap_or(Permission::Ask);
-        // Ceiling wins over whatever was persisted.
         saved.min(action.max_permission())
     }
     /// Set a permission, clamped to the action's ceiling. Returns
     /// the effective permission (differs when clamped).
     pub fn set(&mut self, action: AgentAction, permission: Permission) -> Permission {
         let effective = permission.min(action.max_permission());
-        match self.entries.iter_mut().find(|(a, _)| *a == action) {
-            Some(slot) => slot.1 = effective,
-            None => self.entries.push((action, effective)),
+        self.entries.truncate(64);
+        let mut found = false;
+        for slot in self.entries.iter_mut().filter(|(a, _)| *a == action) {
+            slot.1 = effective;
+            found = true;
+        }
+        if !found {
+            self.entries.push((action, effective));
         }
         effective
     }
@@ -1757,7 +2066,7 @@ impl AuditOutcome {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct AuditEntry {
     pub seq: u64,
     pub at_unix: i64,
@@ -1799,7 +2108,7 @@ fn audit_hash(
     h
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct AuditLog {
     entries: Vec<AuditEntry>,
     next_seq: u64,
@@ -1826,8 +2135,14 @@ impl AuditLog {
         detail: &str,
         outcome: AuditOutcome,
     ) -> u64 {
-        let seq = self.next_seq;
-        self.next_seq += 1;
+        if self.entries.len() >= MAX_AUDIT_ENTRIES {
+            // Amortised bound: drop the oldest half, anchor chain.
+            let drop = self.entries.len() / 2;
+            self.anchor_hash = self.entries[drop - 1].hash;
+            self.entries.drain(..drop);
+        }
+        let seq = self.next_seq.max(1);
+        self.next_seq = seq.saturating_add(1);
         let prev_hash = self
             .entries
             .last()
@@ -1835,17 +2150,7 @@ impl AuditLog {
             .unwrap_or(self.anchor_hash);
         // Keep details single-line and bounded; the log is a record,
         // not a place to stash payloads.
-        let detail: String = detail
-            .chars()
-            .map(|c| {
-                if c == '\n' || c == '\r' || c == '\t' {
-                    ' '
-                } else {
-                    c
-                }
-            })
-            .take(200)
-            .collect();
+        let detail = bounded_render(detail, 200);
         let hash = audit_hash(prev_hash, seq, at_unix, actor, action, &detail, outcome);
         self.entries.push(AuditEntry {
             seq,
@@ -1862,6 +2167,9 @@ impl AuditLog {
     /// Recompute the whole chain from the anchor. False means an
     /// entry was edited, removed, or reordered after the fact.
     pub fn verify_chain(&self) -> bool {
+        if self.entries.len() > MAX_AUDIT_ENTRIES {
+            return false;
+        }
         let mut prev = self.anchor_hash;
         let mut last_seq = 0;
         for e in &self.entries {
@@ -1889,11 +2197,11 @@ impl AuditLog {
     /// first). The newest entry is always kept so the chain head
     /// survives. Returns how many were pruned.
     pub fn prune(&mut self, now_unix: i64, cfg: &AuditConfig) -> usize {
-        let cutoff = now_unix - i64::from(cfg.retention_days) * 86_400;
+        let cutoff = now_unix.saturating_sub(i64::from(cfg.retention_days.clamp(7, 3650)) * 86_400);
         let mut drop = 0;
         while self.entries.len() - drop > 1
             && (self.entries[drop].at_unix < cutoff
-                || self.entries.len() - drop > cfg.max_entries.max(1))
+                || self.entries.len() - drop > cfg.max_entries.clamp(1, MAX_AUDIT_ENTRIES))
         {
             drop += 1;
         }
@@ -1905,8 +2213,15 @@ impl AuditLog {
     }
     /// Tab-separated export, one entry per line, oldest first.
     pub fn export_text(&self) -> String {
+        // Bounded aggregate: newest 10_000 entries, truncation
+        // disclosed in-band; details neutralised (no forged rows).
+        const MAX_EXPORT: usize = 10_000;
+        let start = self.entries.len().saturating_sub(MAX_EXPORT);
         let mut out = String::from("seq\tat_unix\tactor\taction\toutcome\tdetail\thash\n");
-        for e in &self.entries {
+        if start > 0 {
+            out.push_str(&format!("# truncated: {start} older entries omitted\n"));
+        }
+        for e in &self.entries[start..] {
             out.push_str(&format!(
                 "{}\t{}\t{}\t{}\t{}\t{}\t{:016x}\n",
                 e.seq,
@@ -1914,7 +2229,7 @@ impl AuditLog {
                 e.actor.as_str(),
                 e.action.as_str(),
                 e.outcome.as_str(),
-                e.detail,
+                bounded_render(&e.detail, 200),
                 e.hash
             ));
         }
@@ -1937,6 +2252,161 @@ impl AuditLog {
     }
 }
 
+// Manual Debug: derived Debug would render forged strings/vecs
+// unbounded and raw (control/Cf/default-ignorable). Every
+// string/vec-bearing type renders through bounded_render with
+// capped lists plus totals.
+impl std::fmt::Debug for TimeSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "TimeSettings {{ timezone: {:?}, auto_timezone: {:?}, sync: {:?}, ntp_servers: ",
+            bounded_render(&self.timezone, 64),
+            self.auto_timezone,
+            self.sync
+        )?;
+        debug_str_list(f, &self.ntp_servers)?;
+        write!(f, ", sync_interval_min: {:?}, drift_warn_secs: {:?}, hour_cycle: {:?}, date_format: {:?}, show_seconds: {:?}, show_weekday: {:?}, first_weekday: {:?}, manual_datetime: {:?} }}",
+            self.sync_interval_min, self.drift_warn_secs, self.hour_cycle, self.date_format,
+            self.show_seconds, self.show_weekday, self.first_weekday, self.manual_datetime)
+    }
+}
+impl std::fmt::Debug for RegionSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RegionSettings")
+            .field("country", &bounded_render(&self.country, 32))
+            .field("format_locale", &self.format_locale)
+            .field("currency", &bounded_render(&self.currency, 32))
+            .field("units", &self.units)
+            .field("temperature", &self.temperature)
+            .field("paper", &self.paper)
+            .finish()
+    }
+}
+impl std::fmt::Debug for LanguageSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "LanguageSettings {{ preferred: ")?;
+        debug_list(f, &self.preferred)?;
+        write!(f, ", apply_to_login: {:?} }}", self.apply_to_login)
+    }
+}
+impl std::fmt::Debug for KeyboardSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "KeyboardSettings {{ layouts: ")?;
+        debug_str_list(f, &self.layouts)?;
+        write!(f, ", active_layout: {:?}, per_window_layout: {:?}, switch_shortcut: {:?}, ime: {:?}, ime_candidate_page_size: {:?}, ime_prediction: {:?}, autocorrect: {:?}, spellcheck: {:?}, spellcheck_languages: ",
+            self.active_layout, self.per_window_layout, self.switch_shortcut, self.ime,
+            self.ime_candidate_page_size, self.ime_prediction, self.autocorrect, self.spellcheck)?;
+        debug_list(f, &self.spellcheck_languages)?;
+        write!(
+            f,
+            ", repeat_delay_ms: {:?}, repeat_rate_per_sec: {:?}, numlock_on_startup: {:?} }}",
+            self.repeat_delay_ms, self.repeat_rate_per_sec, self.numlock_on_startup
+        )
+    }
+}
+impl std::fmt::Debug for SpeechSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpeechSettings")
+            .field("tts_enabled", &self.tts_enabled)
+            .field("tts_locale", &self.tts_locale)
+            .field("tts_voice", &bounded_render(&self.tts_voice, 64))
+            .field("tts_rate_pct", &self.tts_rate_pct)
+            .field("tts_pitch_pct", &self.tts_pitch_pct)
+            .field("tts_volume_pct", &self.tts_volume_pct)
+            .field("dictation_enabled", &self.dictation_enabled)
+            .field("dictation_locale", &self.dictation_locale)
+            .field(
+                "dictation_shortcut",
+                &bounded_render(&self.dictation_shortcut, 32),
+            )
+            .field("offline_only", &self.offline_only)
+            .field("retain_recordings", &self.retain_recordings)
+            .finish()
+    }
+}
+impl std::fmt::Debug for AgentPermissions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "AgentPermissions {{ entries: ")?;
+        debug_list(f, &self.entries)?;
+        write!(f, " }}")
+    }
+}
+impl std::fmt::Debug for AuditEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditEntry")
+            .field("seq", &self.seq)
+            .field("at_unix", &self.at_unix)
+            .field("actor", &self.actor)
+            .field("action", &self.action)
+            .field("detail", &bounded_render(&self.detail, 200))
+            .field("outcome", &self.outcome)
+            .field("prev_hash", &self.prev_hash)
+            .field("hash", &self.hash)
+            .finish()
+    }
+}
+impl std::fmt::Debug for AuditLog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "AuditLog {{ entries: ")?;
+        debug_list(f, &self.entries)?;
+        write!(
+            f,
+            ", next_seq: {:?}, anchor_hash: {:?} }}",
+            self.next_seq, self.anchor_hash
+        )
+    }
+}
+impl std::fmt::Debug for ValidationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ValidationError")
+            .field("field", &self.field)
+            .field("message", &bounded_render(&self.message, 256))
+            .finish()
+    }
+}
+impl std::fmt::Debug for RowKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RowKind::Info(v) => write!(f, "Info({:?})", bounded_render(v, 512)),
+            RowKind::Toggle { on, locked } => f
+                .debug_struct("Toggle")
+                .field("on", on)
+                .field("locked", locked)
+                .finish(),
+            RowKind::Choice { options, selected } => {
+                write!(f, "Choice {{ options: ")?;
+                debug_str_list(f, options)?;
+                write!(f, ", selected: {selected:?} }}")
+            }
+            RowKind::Stepper { label, frac } => f
+                .debug_struct("Stepper")
+                .field("label", &bounded_render(label, 128))
+                .field("frac", frac)
+                .finish(),
+        }
+    }
+}
+impl std::fmt::Debug for Row {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Row")
+            .field("id", &self.id)
+            .field("label", &bounded_render(&self.label, 128))
+            .field("desc", &bounded_render(&self.desc, 256))
+            .field("kind", &self.kind)
+            .finish()
+    }
+}
+impl std::fmt::Debug for ApplyOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApplyOutcome")
+            .field("effect", &self.effect)
+            .field("status", &bounded_render(&self.status, 256))
+            .field("decision", &self.decision)
+            .finish()
+    }
+}
+
 // ---------- aggregate settings + validation ----------
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1949,7 +2419,7 @@ pub struct TimeLanguageSettings {
     pub agent: AgentSettings,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 pub struct ValidationError {
     /// Dotted config key, e.g. "time.timezone".
     pub field: &'static str,
@@ -1959,21 +2429,21 @@ impl ValidationError {
     fn new(field: &'static str, message: impl Into<String>) -> Self {
         Self {
             field,
-            message: message.into(),
+            message: bounded_render(&message.into(), 256),
         }
     }
 }
 
-fn dedupe<T: PartialEq + Clone>(items: &mut Vec<T>) {
-    let mut seen: Vec<T> = Vec::new();
-    items.retain(|i| {
-        if seen.contains(i) {
-            false
+fn dedupe<T: PartialEq>(items: &mut Vec<T>) {
+    // Callers cap length first; no element clones are made.
+    let mut i = 0;
+    while i < items.len() {
+        if items[..i].contains(&items[i]) {
+            items.remove(i);
         } else {
-            seen.push(i.clone());
-            true
+            i += 1;
         }
-    });
+    }
 }
 
 impl TimeLanguageSettings {
@@ -1981,32 +2451,52 @@ impl TimeLanguageSettings {
     /// section order. Empty means the config is safe to apply.
     pub fn validate(&self) -> Vec<ValidationError> {
         let mut errs = Vec::new();
-        let mut err =
-            |field: &'static str, msg: String| errs.push(ValidationError::new(field, msg));
+        // Aggregate cap: forged structs cannot flood the error list.
+        let mut err = |field: &'static str, msg: String| {
+            if errs.len() < MAX_VALIDATION_ERRORS {
+                errs.push(ValidationError::new(field, msg));
+            }
+        };
 
         // Time
         if !valid_timezone(&self.time.timezone) {
             err(
                 "time.timezone",
-                format!("unknown time zone {:?}", self.time.timezone),
+                format!(
+                    "unknown time zone {:?}",
+                    bounded_render(&self.time.timezone, 64)
+                ),
             );
         }
-        if self.time.sync == ClockSync::Automatic {
-            if self.time.ntp_servers.is_empty() {
-                err(
-                    "time.ntp_servers",
-                    "automatic sync needs at least one NTP server".into(),
-                );
-            }
-            if self.time.ntp_servers.len() > 4 {
-                err("time.ntp_servers", "at most 4 NTP servers".into());
-            }
-            for server in &self.time.ntp_servers {
+        // NTP list judged in every sync mode: a poisoned stored
+        // list must not become live when sync flips to automatic.
+        if self.time.sync == ClockSync::Automatic && self.time.ntp_servers.is_empty() {
+            err(
+                "time.ntp_servers",
+                "automatic sync needs at least one NTP server".into(),
+            );
+        }
+        if self.time.ntp_servers.len() > 4 {
+            err("time.ntp_servers", "at most 4 NTP servers".into());
+        }
+        {
+            let mut seen: Vec<String> = Vec::new();
+            for server in self.time.ntp_servers.iter().take(8) {
                 if !valid_hostname(server) {
                     err(
                         "time.ntp_servers",
-                        format!("invalid NTP server hostname {server:?}"),
+                        format!(
+                            "invalid NTP server hostname {:?}",
+                            bounded_render(server, 64)
+                        ),
                     );
+                } else {
+                    let canon = server.to_ascii_lowercase();
+                    if seen.contains(&canon) {
+                        err("time.ntp_servers", "duplicate NTP servers".into());
+                    } else {
+                        seen.push(canon);
+                    }
                 }
             }
         }
@@ -2038,13 +2528,19 @@ impl TimeLanguageSettings {
         if region_info(&self.region.country).is_none() {
             err(
                 "region.country",
-                format!("unknown region {:?}", self.region.country),
+                format!(
+                    "unknown region {:?}",
+                    bounded_render(&self.region.country, 32)
+                ),
             );
         }
         if !valid_currency(&self.region.currency) {
             err(
                 "region.currency",
-                format!("unknown currency {:?}", self.region.currency),
+                format!(
+                    "unknown currency {:?}",
+                    bounded_render(&self.region.currency, 32)
+                ),
             );
         }
 
@@ -2055,10 +2551,40 @@ impl TimeLanguageSettings {
                 "at least one preferred language is required".into(),
             );
         }
-        let mut langs = self.language.preferred.clone();
-        dedupe(&mut langs);
-        if langs.len() != self.language.preferred.len() {
-            err("language.preferred", "duplicate languages".into());
+        if self.language.preferred.len() > Locale::ALL.len() {
+            err(
+                "language.preferred",
+                "at most 17 preferred languages".into(),
+            );
+        }
+        {
+            let mut seen: Vec<Locale> = Vec::new();
+            for locale in self.language.preferred.iter().take(64) {
+                if seen.contains(locale) {
+                    err("language.preferred", "duplicate languages".into());
+                    break;
+                }
+                seen.push(*locale);
+            }
+        }
+        if self.keyboard.spellcheck_languages.len() > Locale::ALL.len() {
+            err(
+                "keyboard.spellcheck_languages",
+                "at most 17 spellcheck languages".into(),
+            );
+        }
+        {
+            let mut seen: Vec<Locale> = Vec::new();
+            for locale in self.keyboard.spellcheck_languages.iter().take(64) {
+                if seen.contains(locale) {
+                    err(
+                        "keyboard.spellcheck_languages",
+                        "duplicate spellcheck languages".into(),
+                    );
+                    break;
+                }
+                seen.push(*locale);
+            }
         }
 
         // Keyboard / IME
@@ -2071,15 +2597,24 @@ impl TimeLanguageSettings {
         if self.keyboard.layouts.len() > 8 {
             err("keyboard.layouts", "at most 8 keyboard layouts".into());
         }
-        for id in &self.keyboard.layouts {
-            if keyboard_layout(id).is_none() {
-                err("keyboard.layouts", format!("unknown layout {id:?}"));
+        {
+            // Canonical identity: "US" and "us" are one layout.
+            let mut seen: Vec<&'static str> = Vec::new();
+            for id in self.keyboard.layouts.iter().take(16) {
+                match keyboard_layout(id) {
+                    None => err(
+                        "keyboard.layouts",
+                        format!("unknown layout {:?}", bounded_render(id, 32)),
+                    ),
+                    Some(layout) => {
+                        if seen.contains(&layout.id) {
+                            err("keyboard.layouts", "duplicate layouts".into());
+                        } else {
+                            seen.push(layout.id);
+                        }
+                    }
+                }
             }
-        }
-        let mut layouts = self.keyboard.layouts.clone();
-        dedupe(&mut layouts);
-        if layouts.len() != self.keyboard.layouts.len() {
-            err("keyboard.layouts", "duplicate layouts".into());
         }
         if !self.keyboard.layouts.is_empty()
             && self.keyboard.active_layout >= self.keyboard.layouts.len()
@@ -2130,7 +2665,7 @@ impl TimeLanguageSettings {
                 "speech.tts_voice",
                 format!(
                     "voice {:?} does not match locale {}",
-                    self.speech.tts_voice,
+                    bounded_render(&self.speech.tts_voice, 64),
                     self.speech.tts_locale.code()
                 ),
             );
@@ -2147,10 +2682,13 @@ impl TimeLanguageSettings {
                 "TTS volume must be 0..=100%".into(),
             );
         }
-        if self.speech.dictation_enabled && !valid_shortcut(&self.speech.dictation_shortcut) {
+        if !valid_shortcut(&self.speech.dictation_shortcut) {
             err(
                 "speech.dictation_shortcut",
-                format!("invalid shortcut {:?}", self.speech.dictation_shortcut),
+                format!(
+                    "invalid shortcut {:?}",
+                    bounded_render(&self.speech.dictation_shortcut, 32)
+                ),
             );
         }
         if self.speech.retain_recordings {
@@ -2187,7 +2725,13 @@ impl TimeLanguageSettings {
         }
         // Raw stored values above the ceiling are a config error even
         // though `get` clamps them at decision time.
-        for (action, saved) in &self.agent.permissions.entries {
+        if self.agent.permissions.entries.len() > AgentAction::ALL.len() {
+            err(
+                "agent.permissions",
+                "duplicate agent permission entries".into(),
+            );
+        }
+        for (action, saved) in self.agent.permissions.entries.iter().take(32) {
             if *saved > action.max_permission() {
                 err(
                     "agent.permissions",
@@ -2222,7 +2766,11 @@ impl TimeLanguageSettings {
         if !valid_timezone(&self.time.timezone) {
             self.time.timezone = "UTC".into();
         }
+        self.time.ntp_servers.truncate(16);
         self.time.ntp_servers.retain(|s| valid_hostname(s));
+        for server in &mut self.time.ntp_servers {
+            *server = server.to_ascii_lowercase();
+        }
         dedupe(&mut self.time.ntp_servers);
         self.time.ntp_servers.truncate(4);
         if self.time.ntp_servers.is_empty() {
@@ -2236,41 +2784,21 @@ impl TimeLanguageSettings {
             self.time.manual_datetime = None;
         }
 
-        if region_info(&self.region.country).is_none() {
-            self.region = RegionSettings::default();
-        } else {
-            self.region.country = self.region.country.to_ascii_uppercase();
+        match region_info(&self.region.country) {
+            None => self.region = RegionSettings::default(),
+            Some(info) => self.region.country = info.code.to_string(),
         }
-        self.region.currency = self.region.currency.to_ascii_uppercase();
-        if !valid_currency(&self.region.currency) {
+        if valid_currency(&self.region.currency) {
+            self.region.currency = self.region.currency.to_ascii_uppercase();
+        } else {
             self.region.currency = region_info(&self.region.country)
                 .map(|r| r.currency.to_string())
                 .unwrap_or_else(|| "USD".into());
         }
 
-        dedupe(&mut self.language.preferred);
-        if self.language.preferred.is_empty() {
-            self.language.preferred.push(Locale::EnUs);
-        }
-        self.language.preferred.truncate(Locale::ALL.len());
+        self.language.sanitize_preferred();
 
-        self.keyboard
-            .layouts
-            .retain(|id| keyboard_layout(id).is_some());
-        // Canonicalize ids to catalog spelling.
-        for id in &mut self.keyboard.layouts {
-            if let Some(layout) = keyboard_layout(id) {
-                *id = layout.id.to_string();
-            }
-        }
-        dedupe(&mut self.keyboard.layouts);
-        self.keyboard.layouts.truncate(8);
-        if self.keyboard.layouts.is_empty() {
-            self.keyboard.layouts.push("us".into());
-        }
-        if self.keyboard.active_layout >= self.keyboard.layouts.len() {
-            self.keyboard.active_layout = 0;
-        }
+        self.keyboard.sanitize_layouts();
         if self.keyboard.layouts.len() > 1
             && self.keyboard.switch_shortcut == LayoutSwitchShortcut::None
         {
@@ -2284,7 +2812,11 @@ impl TimeLanguageSettings {
         self.keyboard.ime_candidate_page_size = self.keyboard.ime_candidate_page_size.clamp(3, 9);
         self.keyboard.repeat_delay_ms = self.keyboard.repeat_delay_ms.clamp(100, 1000);
         self.keyboard.repeat_rate_per_sec = self.keyboard.repeat_rate_per_sec.clamp(1, 50);
+        self.keyboard.spellcheck_languages.truncate(64);
         dedupe(&mut self.keyboard.spellcheck_languages);
+        self.keyboard
+            .spellcheck_languages
+            .truncate(Locale::ALL.len());
 
         if !valid_voice_id(&self.speech.tts_voice, self.speech.tts_locale) {
             let lang = self
@@ -2299,15 +2831,16 @@ impl TimeLanguageSettings {
         self.speech.tts_rate_pct = self.speech.tts_rate_pct.clamp(50, 200);
         self.speech.tts_pitch_pct = self.speech.tts_pitch_pct.clamp(50, 200);
         self.speech.tts_volume_pct = self.speech.tts_volume_pct.min(100);
-        if !valid_shortcut(&self.speech.dictation_shortcut) {
-            self.speech.dictation_shortcut = "super+alt+d".into();
-        }
+        self.speech.dictation_shortcut = canonical_shortcut(&self.speech.dictation_shortcut)
+            .unwrap_or_else(|| "super+alt+d".into());
         self.speech.retain_recordings = false;
 
-        for action in AgentAction::ALL {
-            let p = self.agent.permissions.get(action);
-            self.agent.permissions.set(action, p);
-        }
+        // Rebuild exactly one clamped entry per action (most
+        // restrictive duplicate wins via `get`).
+        self.agent.permissions.entries = AgentAction::ALL
+            .iter()
+            .map(|a| (*a, self.agent.permissions.get(*a)))
+            .collect();
         let any_high_allowed = AgentAction::ALL
             .iter()
             .any(|a| a.risk() == Risk::High && self.agent.permissions.get(*a) == Permission::Allow);
@@ -2336,6 +2869,7 @@ impl TimeLanguageSettings {
             .keyboard
             .layouts
             .iter()
+            .take(32)
             .filter_map(|id| keyboard_layout(id))
             .any(|l| l.locale == locale)
         {
@@ -2358,6 +2892,178 @@ impl TimeLanguageSettings {
 // reported (parse_with_errors) and fall back to defaults, and the
 // result is normalized so a corrupt file never breaks startup.
 
+const CONFIG_KEYS: &[&str] = &[
+    "agent.audit.enabled",
+    "agent.audit.include_denied",
+    "agent.audit.max_entries",
+    "agent.audit.redact_speech_text",
+    "agent.audit.retention_days",
+    "agent.confirm_high_risk",
+    "keyboard.active_layout",
+    "keyboard.autocorrect",
+    "keyboard.ime",
+    "keyboard.ime_candidate_page_size",
+    "keyboard.ime_prediction",
+    "keyboard.layouts",
+    "keyboard.numlock_on_startup",
+    "keyboard.per_window_layout",
+    "keyboard.repeat_delay_ms",
+    "keyboard.repeat_rate_per_sec",
+    "keyboard.spellcheck",
+    "keyboard.spellcheck_languages",
+    "keyboard.switch_shortcut",
+    "language.apply_to_login",
+    "language.preferred",
+    "region.country",
+    "region.currency",
+    "region.format_locale",
+    "region.paper",
+    "region.temperature",
+    "region.units",
+    "speech.dictation_enabled",
+    "speech.dictation_locale",
+    "speech.dictation_shortcut",
+    "speech.offline_only",
+    "speech.retain_recordings",
+    "speech.tts_enabled",
+    "speech.tts_locale",
+    "speech.tts_pitch_pct",
+    "speech.tts_rate_pct",
+    "speech.tts_voice",
+    "speech.tts_volume_pct",
+    "time.auto_timezone",
+    "time.date_format",
+    "time.drift_warn_secs",
+    "time.first_weekday",
+    "time.hour_cycle",
+    "time.manual_datetime",
+    "time.ntp_servers",
+    "time.show_seconds",
+    "time.show_weekday",
+    "time.sync",
+    "time.sync_interval_min",
+    "time.timezone",
+];
+
+/// Canonical config-key identity for duplicate/restrictive
+/// judgement: case, separators (`. _ - /` space), combining marks
+/// and the whole invisible class are dropped, fullwidth ASCII
+/// folds to ASCII, other alphanumerics are wildcard positions.
+/// A restrictive line spelled with any of those therefore
+/// collides with its exact twin instead of being skipped while a
+/// permissive spelling stands. Caller caps key length first.
+fn canonical_config_key(key: &str) -> String {
+    let mut out = String::with_capacity(key.len().min(128));
+    for c in key.chars() {
+        let c = match c {
+            '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+            _ => c,
+        };
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if c.is_alphanumeric() && !is_invisible_char(c) {
+            out.push('*');
+        }
+    }
+    out
+}
+fn folded_known_key(canon: &str) -> bool {
+    matches!(
+        canon,
+        "agentauditenabled"
+            | "agentauditincludedenied"
+            | "agentauditmaxentries"
+            | "agentauditredactspeechtext"
+            | "agentauditretentiondays"
+            | "agentconfirmhighrisk"
+            | "keyboardactivelayout"
+            | "keyboardautocorrect"
+            | "keyboardime"
+            | "keyboardimecandidatepagesize"
+            | "keyboardimeprediction"
+            | "keyboardlayouts"
+            | "keyboardnumlockonstartup"
+            | "keyboardperwindowlayout"
+            | "keyboardrepeatdelayms"
+            | "keyboardrepeatratepersec"
+            | "keyboardspellcheck"
+            | "keyboardspellchecklanguages"
+            | "keyboardswitchshortcut"
+            | "languageapplytologin"
+            | "languagepreferred"
+            | "regioncountry"
+            | "regioncurrency"
+            | "regionformatlocale"
+            | "regionpaper"
+            | "regiontemperature"
+            | "regionunits"
+            | "speechdictationenabled"
+            | "speechdictationlocale"
+            | "speechdictationshortcut"
+            | "speechofflineonly"
+            | "speechretainrecordings"
+            | "speechttsenabled"
+            | "speechttslocale"
+            | "speechttspitchpct"
+            | "speechttsratepct"
+            | "speechttsvoice"
+            | "speechttsvolumepct"
+            | "timeautotimezone"
+            | "timedateformat"
+            | "timedriftwarnsecs"
+            | "timefirstweekday"
+            | "timehourcycle"
+            | "timemanualdatetime"
+            | "timentpservers"
+            | "timeshowseconds"
+            | "timeshowweekday"
+            | "timesync"
+            | "timesyncintervalmin"
+            | "timetimezone"
+    ) || AgentAction::ALL
+        .iter()
+        .any(|a| canon == canonical_config_key(&format!("agent.permission.{}", a.as_str())))
+}
+/// A non-exact (folded) spelling of a known key is never applied
+/// permissively. Only enumerated restrictive values take effect;
+/// anything else is ignored after claiming the key, so a later
+/// exact permissive twin is a duplicate. Fail-closed both ways.
+fn apply_folded_restrictive(s: &mut TimeLanguageSettings, canon: &str, v: &str) {
+    // Non-canonical spelling is untrusted: force the restrictive
+    // state for the key (honouring only manual-vs-off / deny-vs-ask
+    // gradations), never the permissive value it carries.
+    match canon {
+        "timeautotimezone" => s.time.auto_timezone = false,
+        "timesync" => {
+            s.time.sync = match ClockSync::from_str(v) {
+                Some(x @ (ClockSync::Manual | ClockSync::Off)) => x,
+                _ => ClockSync::Off,
+            }
+        }
+        "agentconfirmhighrisk" => s.agent.confirm_high_risk = true,
+        "agentauditenabled" => s.agent.audit.enabled = true,
+        "agentauditredactspeechtext" => s.agent.audit.redact_speech_text = true,
+        "agentauditincludedenied" => s.agent.audit.include_denied = true,
+        "speechofflineonly" => s.speech.offline_only = true,
+        "speechdictationenabled" => s.speech.dictation_enabled = false,
+        "speechretainrecordings" => s.speech.retain_recordings = false,
+        "languageapplytologin" => s.language.apply_to_login = false,
+        _ => {
+            for action in AgentAction::ALL {
+                if canon == canonical_config_key(&format!("agent.permission.{}", action.as_str())) {
+                    let p = match Permission::from_str(v) {
+                        Some(p @ (Permission::Deny | Permission::Ask)) => {
+                            s.agent.permissions.get(action).min(p)
+                        }
+                        _ => Permission::Deny,
+                    };
+                    s.agent.permissions.set(action, p);
+                }
+            }
+        }
+    }
+}
+
 impl TimeLanguageSettings {
     pub fn parse(text: &str) -> TimeLanguageSettings {
         Self::parse_with_errors(text).0
@@ -2367,25 +3073,46 @@ impl TimeLanguageSettings {
         let mut s = TimeLanguageSettings::default();
         let mut pending_active: Option<String> = None;
         let mut errs: Vec<ValidationError> = Vec::new();
-        let mut bad = |field: &'static str, value: &str| {
+        // Bounded input judged before scanning: byte cap on a char
+        // boundary (no multibyte slicing), line and error caps.
+        let text = if text.len() > MAX_CONFIG_BYTES {
+            let mut end = MAX_CONFIG_BYTES;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
             errs.push(ValidationError::new(
-                field,
-                format!("invalid value {value:?}, using default"),
+                "config",
+                "config truncated at byte cap; remainder ignored",
             ));
+            &text[..end]
+        } else {
+            text
         };
-        // Duplicate keys: first value wins (proof30), so an
-        // appended duplicate cannot flip agent permissions,
-        // audit/confirm guards, speech privacy, sync/NTP, or
-        // re-seed region defaults over individual overrides.
-        // agent.permission.<action> canonicalises by action:
-        // the action parser is case-insensitive, so a case
-        // alias is the same key. A garbage first value still
-        // claims its key (fail-closed, proof29 rule).
-        // Seen-set: unknown keys inserted too (quadratic Vec).
+        // Duplicate keys: first value wins (proof30), judged on
+        // the folded canonical key, so case/separator/fullwidth/
+        // combining/invisible spellings collide with exact twins.
+        // A garbage first value still claims its key.
         let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut dup_errs: Vec<ValidationError> = Vec::new();
-        for line in text.lines() {
-            let line = line.trim();
+        for (line_no, raw_line) in text.lines().enumerate() {
+            if line_no >= MAX_CONFIG_LINES {
+                if errs.len() < MAX_VALIDATION_ERRORS {
+                    errs.push(ValidationError::new(
+                        "config",
+                        "config line cap reached; remainder ignored",
+                    ));
+                }
+                break;
+            }
+            if raw_line.len() > MAX_CONFIG_LINE_BYTES {
+                if errs.len() < MAX_VALIDATION_ERRORS {
+                    errs.push(ValidationError::new(
+                        "config",
+                        "config line too long; ignored",
+                    ));
+                }
+                continue;
+            }
+            let line = raw_line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
@@ -2393,21 +3120,60 @@ impl TimeLanguageSettings {
                 continue;
             };
             let (k, v) = (k.trim(), v.trim());
-            let canon = match k
-                .strip_prefix("agent.permission.")
-                .and_then(AgentAction::from_str)
-            {
-                Some(action) => format!("agent.permission.{}", action.as_str()),
-                None => k.to_string(),
-            };
-            if seen_keys.contains(canon.as_str()) {
-                dup_errs.push(ValidationError::new(
-                    "config.duplicate",
-                    format!("duplicate key {k:?} ignored; first value wins"),
-                ));
+            if k.len() > 128 {
+                if errs.len() < MAX_VALIDATION_ERRORS {
+                    errs.push(ValidationError::new(
+                        "config",
+                        "config key too long; ignored",
+                    ));
+                }
                 continue;
             }
-            seen_keys.insert(canon);
+            let canon = canonical_config_key(k);
+            if !seen_keys.insert(canon.clone()) {
+                if errs.len() < MAX_VALIDATION_ERRORS {
+                    errs.push(ValidationError::new(
+                        "config.duplicate",
+                        format!(
+                            "duplicate key {:?} ignored; first value wins",
+                            bounded_render(k, 64)
+                        ),
+                    ));
+                }
+                continue;
+            }
+            let exact = CONFIG_KEYS.contains(&k)
+                || k.strip_prefix("agent.permission.")
+                    .is_some_and(|a| AgentAction::from_str(a).is_some());
+            if !exact {
+                if folded_known_key(&canon) {
+                    apply_folded_restrictive(&mut s, &canon, v);
+                    if errs.len() < MAX_VALIDATION_ERRORS {
+                        errs.push(ValidationError::new(
+                            "config.key",
+                            format!(
+                                "non-canonical key spelling {:?}; only restrictive values apply",
+                                bounded_render(k, 64)
+                            ),
+                        ));
+                    }
+                }
+                // Unknown keys ignored (forward compatibility).
+                continue;
+            }
+            // `bad` defined per line so the folded branch above can
+            // also push errors without borrow conflicts.
+            let mut bad = |field: &'static str, value: &str| {
+                if errs.len() < MAX_VALIDATION_ERRORS {
+                    errs.push(ValidationError::new(
+                        field,
+                        format!(
+                            "invalid value {:?}, using default",
+                            bounded_render(value, 64)
+                        ),
+                    ));
+                }
+            };
             match k {
                 "time.timezone" => {
                     if valid_timezone(v) {
@@ -2418,26 +3184,38 @@ impl TimeLanguageSettings {
                 }
                 "time.auto_timezone" => match parse_bool(v) {
                     Some(b) => s.time.auto_timezone = b,
-                    None => bad("time.auto_timezone", v),
+                    None => {
+                        s.time.auto_timezone = false;
+                        bad("time.auto_timezone", v);
+                    }
                 },
                 "time.sync" => match ClockSync::from_str(v) {
                     Some(x) => s.time.sync = x,
-                    None => bad("time.sync", v),
+                    // Wrong-typed sync fails closed: no network time.
+                    None => {
+                        s.time.sync = ClockSync::Off;
+                        bad("time.sync", v);
+                    }
                 },
                 "time.ntp_servers" => {
                     s.time.ntp_servers = v
                         .split(',')
-                        .map(|x| x.trim().to_string())
-                        .filter(|x| !x.is_empty())
+                        .take(17)
+                        .map(str::trim)
+                        .filter(|x| !x.is_empty() && x.len() <= 253)
+                        .map(str::to_string)
                         .collect();
                 }
-                "time.sync_interval_min" => match v.parse() {
-                    Ok(n) => s.time.sync_interval_min = n,
-                    Err(_) => bad("time.sync_interval_min", v),
-                },
-                "time.drift_warn_secs" => match v.parse() {
-                    Ok(n) => s.time.drift_warn_secs = n,
-                    Err(_) => bad("time.drift_warn_secs", v),
+                "time.sync_interval_min" => {
+                    match parse_strict_u64(v).and_then(|n| n.try_into().ok()) {
+                        Some(n) => s.time.sync_interval_min = n,
+                        None => bad("time.sync_interval_min", v),
+                    }
+                }
+                "time.drift_warn_secs" => match parse_strict_u64(v).and_then(|n| n.try_into().ok())
+                {
+                    Some(n) => s.time.drift_warn_secs = n,
+                    None => bad("time.drift_warn_secs", v),
                 },
                 "time.hour_cycle" => match HourCycle::from_str(v) {
                     Some(x) => s.time.hour_cycle = x,
@@ -2500,7 +3278,12 @@ impl TimeLanguageSettings {
                 },
                 "language.preferred" => {
                     let mut langs = Vec::new();
-                    for code in v.split(',').map(str::trim).filter(|c| !c.is_empty()) {
+                    for code in v
+                        .split(',')
+                        .take(65)
+                        .map(str::trim)
+                        .filter(|c| !c.is_empty())
+                    {
                         match Locale::from_code(code) {
                             Some(l) => langs.push(l),
                             None => bad("language.preferred", code),
@@ -2512,20 +3295,25 @@ impl TimeLanguageSettings {
                 }
                 "language.apply_to_login" => match parse_bool(v) {
                     Some(b) => s.language.apply_to_login = b,
-                    None => bad("language.apply_to_login", v),
+                    None => {
+                        s.language.apply_to_login = false;
+                        bad("language.apply_to_login", v);
+                    }
                 },
                 "keyboard.layouts" => {
                     s.keyboard.layouts = v
                         .split(',')
-                        .map(|x| x.trim().to_string())
-                        .filter(|x| !x.is_empty())
+                        .take(33)
+                        .map(str::trim)
+                        .filter(|x| !x.is_empty() && x.len() <= 16)
+                        .map(str::to_string)
                         .collect();
                 }
                 "keyboard.active_layout" => {
                     // Stored as a layout id (stable across reordering);
                     // may precede `keyboard.layouts`, so resolve after
                     // the whole file is read.
-                    pending_active = Some(v.to_string());
+                    pending_active = (v.len() <= 16).then(|| v.to_string());
                 }
                 "keyboard.per_window_layout" => match parse_bool(v) {
                     Some(b) => s.keyboard.per_window_layout = b,
@@ -2539,10 +3327,12 @@ impl TimeLanguageSettings {
                     Some(x) => s.keyboard.ime = x,
                     None => bad("keyboard.ime", v),
                 },
-                "keyboard.ime_candidate_page_size" => match v.parse() {
-                    Ok(n) => s.keyboard.ime_candidate_page_size = n,
-                    Err(_) => bad("keyboard.ime_candidate_page_size", v),
-                },
+                "keyboard.ime_candidate_page_size" => {
+                    match parse_strict_u64(v).and_then(|n| n.try_into().ok()) {
+                        Some(n) => s.keyboard.ime_candidate_page_size = n,
+                        None => bad("keyboard.ime_candidate_page_size", v),
+                    }
+                }
                 "keyboard.ime_prediction" => match parse_bool(v) {
                     Some(b) => s.keyboard.ime_prediction = b,
                     None => bad("keyboard.ime_prediction", v),
@@ -2558,54 +3348,85 @@ impl TimeLanguageSettings {
                 "keyboard.spellcheck_languages" => {
                     s.keyboard.spellcheck_languages = v
                         .split(',')
+                        .take(65)
                         .filter_map(|c| Locale::from_code(c.trim()))
                         .collect();
                 }
-                "keyboard.repeat_delay_ms" => match v.parse() {
-                    Ok(n) => s.keyboard.repeat_delay_ms = n,
-                    Err(_) => bad("keyboard.repeat_delay_ms", v),
-                },
-                "keyboard.repeat_rate_per_sec" => match v.parse() {
-                    Ok(n) => s.keyboard.repeat_rate_per_sec = n,
-                    Err(_) => bad("keyboard.repeat_rate_per_sec", v),
-                },
+                "keyboard.repeat_delay_ms" => {
+                    match parse_strict_u64(v).and_then(|n| n.try_into().ok()) {
+                        Some(n) => s.keyboard.repeat_delay_ms = n,
+                        None => bad("keyboard.repeat_delay_ms", v),
+                    }
+                }
+                "keyboard.repeat_rate_per_sec" => {
+                    match parse_strict_u64(v).and_then(|n| n.try_into().ok()) {
+                        Some(n) => s.keyboard.repeat_rate_per_sec = n,
+                        None => bad("keyboard.repeat_rate_per_sec", v),
+                    }
+                }
                 "keyboard.numlock_on_startup" => match parse_bool(v) {
                     Some(b) => s.keyboard.numlock_on_startup = b,
                     None => bad("keyboard.numlock_on_startup", v),
                 },
                 "speech.tts_enabled" => match parse_bool(v) {
                     Some(b) => s.speech.tts_enabled = b,
-                    None => bad("speech.tts_enabled", v),
+                    None => {
+                        s.speech.tts_enabled = false;
+                        bad("speech.tts_enabled", v);
+                    }
                 },
                 "speech.tts_locale" => match Locale::from_code(v) {
                     Some(x) => s.speech.tts_locale = x,
                     None => bad("speech.tts_locale", v),
                 },
-                "speech.tts_voice" => s.speech.tts_voice = v.to_string(),
-                "speech.tts_rate_pct" => match v.parse() {
-                    Ok(n) => s.speech.tts_rate_pct = n,
-                    Err(_) => bad("speech.tts_rate_pct", v),
+                "speech.tts_voice" => {
+                    if v.len() <= 64 {
+                        s.speech.tts_voice = v.to_string();
+                    } else {
+                        bad("speech.tts_voice", v);
+                    }
+                }
+                "speech.tts_rate_pct" => {
+                    match parse_strict_u64(v).and_then(|n| n.try_into().ok()) {
+                        Some(n) => s.speech.tts_rate_pct = n,
+                        None => bad("speech.tts_rate_pct", v),
+                    }
+                }
+                "speech.tts_pitch_pct" => match parse_strict_u64(v).and_then(|n| n.try_into().ok())
+                {
+                    Some(n) => s.speech.tts_pitch_pct = n,
+                    None => bad("speech.tts_pitch_pct", v),
                 },
-                "speech.tts_pitch_pct" => match v.parse() {
-                    Ok(n) => s.speech.tts_pitch_pct = n,
-                    Err(_) => bad("speech.tts_pitch_pct", v),
-                },
-                "speech.tts_volume_pct" => match v.parse() {
-                    Ok(n) => s.speech.tts_volume_pct = n,
-                    Err(_) => bad("speech.tts_volume_pct", v),
-                },
+                "speech.tts_volume_pct" => {
+                    match parse_strict_u64(v).and_then(|n| n.try_into().ok()) {
+                        Some(n) => s.speech.tts_volume_pct = n,
+                        None => bad("speech.tts_volume_pct", v),
+                    }
+                }
                 "speech.dictation_enabled" => match parse_bool(v) {
                     Some(b) => s.speech.dictation_enabled = b,
-                    None => bad("speech.dictation_enabled", v),
+                    None => {
+                        s.speech.dictation_enabled = false;
+                        bad("speech.dictation_enabled", v);
+                    }
                 },
                 "speech.dictation_locale" => match Locale::from_code(v) {
                     Some(x) => s.speech.dictation_locale = x,
                     None => bad("speech.dictation_locale", v),
                 },
-                "speech.dictation_shortcut" => s.speech.dictation_shortcut = v.to_string(),
+                "speech.dictation_shortcut" => {
+                    if v.len() <= 32 {
+                        s.speech.dictation_shortcut = v.to_string();
+                    } else {
+                        bad("speech.dictation_shortcut", v);
+                    }
+                }
                 "speech.offline_only" => match parse_bool(v) {
                     Some(b) => s.speech.offline_only = b,
-                    None => bad("speech.offline_only", v),
+                    None => {
+                        s.speech.offline_only = true;
+                        bad("speech.offline_only", v);
+                    }
                 },
                 "speech.retain_recordings" => match parse_bool(v) {
                     Some(b) => {
@@ -2614,11 +3435,17 @@ impl TimeLanguageSettings {
                             bad("speech.retain_recordings", v);
                         }
                     }
-                    None => bad("speech.retain_recordings", v),
+                    None => {
+                        s.speech.retain_recordings = false;
+                        bad("speech.retain_recordings", v);
+                    }
                 },
                 "agent.confirm_high_risk" => match parse_bool(v) {
                     Some(b) => s.agent.confirm_high_risk = b,
-                    None => bad("agent.confirm_high_risk", v),
+                    None => {
+                        s.agent.confirm_high_risk = true;
+                        bad("agent.confirm_high_risk", v);
+                    }
                 },
                 "agent.audit.enabled" => match parse_bool(v) {
                     Some(b) => {
@@ -2627,19 +3454,29 @@ impl TimeLanguageSettings {
                             bad("agent.audit.enabled", v);
                         }
                     }
-                    None => bad("agent.audit.enabled", v),
+                    None => {
+                        s.agent.audit.enabled = true;
+                        bad("agent.audit.enabled", v);
+                    }
                 },
-                "agent.audit.retention_days" => match v.parse() {
-                    Ok(n) => s.agent.audit.retention_days = n,
-                    Err(_) => bad("agent.audit.retention_days", v),
-                },
-                "agent.audit.max_entries" => match v.parse() {
-                    Ok(n) => s.agent.audit.max_entries = n,
-                    Err(_) => bad("agent.audit.max_entries", v),
-                },
+                "agent.audit.retention_days" => {
+                    match parse_strict_u64(v).and_then(|n| n.try_into().ok()) {
+                        Some(n) => s.agent.audit.retention_days = n,
+                        None => bad("agent.audit.retention_days", v),
+                    }
+                }
+                "agent.audit.max_entries" => {
+                    match parse_strict_u64(v).and_then(|n| n.try_into().ok()) {
+                        Some(n) => s.agent.audit.max_entries = n,
+                        None => bad("agent.audit.max_entries", v),
+                    }
+                }
                 "agent.audit.include_denied" => match parse_bool(v) {
                     Some(b) => s.agent.audit.include_denied = b,
-                    None => bad("agent.audit.include_denied", v),
+                    None => {
+                        s.agent.audit.include_denied = true;
+                        bad("agent.audit.include_denied", v);
+                    }
                 },
                 "agent.audit.redact_speech_text" => match parse_bool(v) {
                     Some(b) => {
@@ -2648,7 +3485,10 @@ impl TimeLanguageSettings {
                             bad("agent.audit.redact_speech_text", v);
                         }
                     }
-                    None => bad("agent.audit.redact_speech_text", v),
+                    None => {
+                        s.agent.audit.redact_speech_text = true;
+                        bad("agent.audit.redact_speech_text", v);
+                    }
                 },
                 _ => {
                     // agent.permission.<action>=deny|ask|allow
@@ -2672,6 +3512,11 @@ impl TimeLanguageSettings {
                                     None => s.agent.permissions.entries.push((action, p)),
                                 }
                             }
+                            (Some(action), None) => {
+                                // Wrong-typed permission fails closed.
+                                s.agent.permissions.set(action, Permission::Deny);
+                                bad("agent.permissions", v);
+                            }
                             _ => bad("agent.permissions", v),
                         }
                     }
@@ -2682,24 +3527,47 @@ impl TimeLanguageSettings {
         if let Some(id) = pending_active {
             s.keyboard.set_active_layout(&id);
         }
-        errs.extend(dup_errs);
         (s.normalized(), errs)
     }
 
     pub fn to_text(&self) -> String {
+        // Serializer emits only canonical, bounded values: a forged
+        // struct (huge lists, newline-bearing strings) can neither
+        // flood the output nor inject config lines on reparse.
+        // Invalid fields fall back exactly as `normalized` would.
         let mut out = String::from("# Crabby Time & Language settings\n");
         let mut line = |k: &str, v: String| out.push_str(&format!("{k}={v}\n"));
-        line("time.timezone", self.time.timezone.clone());
+        let timezone = if valid_timezone(&self.time.timezone) {
+            self.time.timezone.clone()
+        } else {
+            "UTC".into()
+        };
+        line("time.timezone", timezone);
         line("time.auto_timezone", self.time.auto_timezone.to_string());
         line("time.sync", self.time.sync.as_str().into());
-        line("time.ntp_servers", self.time.ntp_servers.join(","));
+        let mut ntp: Vec<String> = Vec::new();
+        for server in self.time.ntp_servers.iter().take(16) {
+            if valid_hostname(server) {
+                let canon = server.to_ascii_lowercase();
+                if !ntp.contains(&canon) {
+                    ntp.push(canon);
+                    if ntp.len() >= 4 {
+                        break;
+                    }
+                }
+            }
+        }
+        if ntp.is_empty() {
+            ntp.push("pool.ntp.org".into());
+        }
+        line("time.ntp_servers", ntp.join(","));
         line(
             "time.sync_interval_min",
-            self.time.sync_interval_min.to_string(),
+            self.time.sync_interval_min.clamp(15, 10_080).to_string(),
         );
         line(
             "time.drift_warn_secs",
-            self.time.drift_warn_secs.to_string(),
+            self.time.drift_warn_secs.clamp(1, 3600).to_string(),
         );
         line("time.hour_cycle", self.time.hour_cycle.as_str().into());
         line("time.date_format", self.time.date_format.as_str().into());
@@ -2711,27 +3579,54 @@ impl TimeLanguageSettings {
         );
         line(
             "time.manual_datetime",
-            self.time
-                .manual_datetime
-                .map(|d| d.to_text())
-                .unwrap_or_default(),
+            match self.time.manual_datetime {
+                Some(d) if d.is_valid() && self.time.sync != ClockSync::Automatic => d.to_text(),
+                _ => String::new(),
+            },
         );
-        line("region.country", self.region.country.clone());
+        let region = region_info(&self.region.country);
+        line(
+            "region.country",
+            region
+                .map(|r| r.code.to_string())
+                .unwrap_or_else(|| "US".into()),
+        );
         line(
             "region.format_locale",
             self.region.format_locale.code().into(),
         );
-        line("region.currency", self.region.currency.clone());
+        line(
+            "region.currency",
+            if valid_currency(&self.region.currency) {
+                self.region.currency.to_ascii_uppercase()
+            } else {
+                region
+                    .map(|r| r.currency.to_string())
+                    .unwrap_or_else(|| "USD".into())
+            },
+        );
         line("region.units", self.region.units.as_str().into());
         line(
             "region.temperature",
             self.region.temperature.as_str().into(),
         );
         line("region.paper", self.region.paper.as_str().into());
+        // Serialize stored preference order (bounded/deduped).
+        let mut stored: Vec<Locale> = Vec::new();
+        for locale in self.language.preferred.iter().take(64) {
+            if !stored.contains(locale) {
+                stored.push(*locale);
+                if stored.len() >= Locale::ALL.len() {
+                    break;
+                }
+            }
+        }
+        if stored.is_empty() {
+            stored.push(Locale::EnUs);
+        }
         line(
             "language.preferred",
-            self.language
-                .preferred
+            stored
                 .iter()
                 .map(|l| l.code())
                 .collect::<Vec<_>>()
@@ -2741,14 +3636,29 @@ impl TimeLanguageSettings {
             "language.apply_to_login",
             self.language.apply_to_login.to_string(),
         );
-        line("keyboard.layouts", self.keyboard.layouts.join(","));
+        let mut layouts: Vec<&'static str> = Vec::new();
+        for id in self.keyboard.layouts.iter().take(32) {
+            if let Some(layout) = keyboard_layout(id) {
+                if !layouts.contains(&layout.id) {
+                    layouts.push(layout.id);
+                    if layouts.len() >= 8 {
+                        break;
+                    }
+                }
+            }
+        }
+        if layouts.is_empty() {
+            layouts.push("us");
+        }
+        line("keyboard.layouts", layouts.join(","));
         line(
             "keyboard.active_layout",
             self.keyboard
                 .layouts
                 .get(self.keyboard.active_layout)
-                .cloned()
-                .unwrap_or_else(|| "us".into()),
+                .and_then(|id| keyboard_layout(id))
+                .map(|l| l.id.to_string())
+                .unwrap_or_else(|| layouts[0].to_string()),
         );
         line(
             "keyboard.per_window_layout",
@@ -2756,12 +3666,32 @@ impl TimeLanguageSettings {
         );
         line(
             "keyboard.switch_shortcut",
-            self.keyboard.switch_shortcut.as_str().into(),
+            if layouts.len() > 1 && self.keyboard.switch_shortcut == LayoutSwitchShortcut::None {
+                LayoutSwitchShortcut::SuperSpace.as_str().into()
+            } else {
+                self.keyboard.switch_shortcut.as_str().into()
+            },
         );
-        line("keyboard.ime", self.keyboard.ime.as_str().into());
+        let active_ime_required = self
+            .keyboard
+            .layouts
+            .get(self.keyboard.active_layout)
+            .and_then(|id| keyboard_layout(id))
+            .is_some_and(|l| l.ime_required);
+        line(
+            "keyboard.ime",
+            if active_ime_required && self.keyboard.ime == ImeEngine::Off {
+                ImeEngine::BuiltIn.as_str().into()
+            } else {
+                self.keyboard.ime.as_str().into()
+            },
+        );
         line(
             "keyboard.ime_candidate_page_size",
-            self.keyboard.ime_candidate_page_size.to_string(),
+            self.keyboard
+                .ime_candidate_page_size
+                .clamp(3, 9)
+                .to_string(),
         );
         line(
             "keyboard.ime_prediction",
@@ -2772,22 +3702,26 @@ impl TimeLanguageSettings {
             self.keyboard.autocorrect.to_string(),
         );
         line("keyboard.spellcheck", self.keyboard.spellcheck.to_string());
+        let mut spell: Vec<Locale> = Vec::new();
+        for locale in self.keyboard.spellcheck_languages.iter().take(64) {
+            if !spell.contains(locale) {
+                spell.push(*locale);
+                if spell.len() >= Locale::ALL.len() {
+                    break;
+                }
+            }
+        }
         line(
             "keyboard.spellcheck_languages",
-            self.keyboard
-                .spellcheck_languages
-                .iter()
-                .map(|l| l.code())
-                .collect::<Vec<_>>()
-                .join(","),
+            spell.iter().map(|l| l.code()).collect::<Vec<_>>().join(","),
         );
         line(
             "keyboard.repeat_delay_ms",
-            self.keyboard.repeat_delay_ms.to_string(),
+            self.keyboard.repeat_delay_ms.clamp(100, 1000).to_string(),
         );
         line(
             "keyboard.repeat_rate_per_sec",
-            self.keyboard.repeat_rate_per_sec.to_string(),
+            self.keyboard.repeat_rate_per_sec.clamp(1, 50).to_string(),
         );
         line(
             "keyboard.numlock_on_startup",
@@ -2795,15 +3729,33 @@ impl TimeLanguageSettings {
         );
         line("speech.tts_enabled", self.speech.tts_enabled.to_string());
         line("speech.tts_locale", self.speech.tts_locale.code().into());
-        line("speech.tts_voice", self.speech.tts_voice.clone());
-        line("speech.tts_rate_pct", self.speech.tts_rate_pct.to_string());
+        line(
+            "speech.tts_voice",
+            if valid_voice_id(&self.speech.tts_voice, self.speech.tts_locale) {
+                self.speech.tts_voice.clone()
+            } else {
+                format!(
+                    "{}-default",
+                    self.speech
+                        .tts_locale
+                        .code()
+                        .split('-')
+                        .next()
+                        .unwrap_or("en")
+                )
+            },
+        );
+        line(
+            "speech.tts_rate_pct",
+            self.speech.tts_rate_pct.clamp(50, 200).to_string(),
+        );
         line(
             "speech.tts_pitch_pct",
-            self.speech.tts_pitch_pct.to_string(),
+            self.speech.tts_pitch_pct.clamp(50, 200).to_string(),
         );
         line(
             "speech.tts_volume_pct",
-            self.speech.tts_volume_pct.to_string(),
+            self.speech.tts_volume_pct.min(100).to_string(),
         );
         line(
             "speech.dictation_enabled",
@@ -2815,34 +3767,32 @@ impl TimeLanguageSettings {
         );
         line(
             "speech.dictation_shortcut",
-            self.speech.dictation_shortcut.clone(),
+            canonical_shortcut(&self.speech.dictation_shortcut)
+                .unwrap_or_else(|| "super+alt+d".into()),
         );
         line("speech.offline_only", self.speech.offline_only.to_string());
-        line(
-            "speech.retain_recordings",
-            self.speech.retain_recordings.to_string(),
-        );
+        line("speech.retain_recordings", "false".into());
+        let any_high_allowed = AgentAction::ALL
+            .iter()
+            .any(|a| a.risk() == Risk::High && self.agent.permissions.get(*a) == Permission::Allow);
         line(
             "agent.confirm_high_risk",
-            self.agent.confirm_high_risk.to_string(),
+            (self.agent.confirm_high_risk || any_high_allowed).to_string(),
         );
-        line("agent.audit.enabled", self.agent.audit.enabled.to_string());
+        line("agent.audit.enabled", "true".into());
         line(
             "agent.audit.retention_days",
-            self.agent.audit.retention_days.to_string(),
+            self.agent.audit.retention_days.clamp(7, 3650).to_string(),
         );
         line(
             "agent.audit.max_entries",
-            self.agent.audit.max_entries.to_string(),
+            self.agent.audit.max_entries.clamp(100, 100_000).to_string(),
         );
         line(
             "agent.audit.include_denied",
             self.agent.audit.include_denied.to_string(),
         );
-        line(
-            "agent.audit.redact_speech_text",
-            self.agent.audit.redact_speech_text.to_string(),
-        );
+        line("agent.audit.redact_speech_text", "true".into());
         for (action, permission) in self.agent.permissions.iter() {
             line(
                 &format!("agent.permission.{}", action.as_str()),
@@ -2885,7 +3835,7 @@ impl Section {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum RowKind {
     Info(String),
     Toggle {
@@ -2902,7 +3852,7 @@ pub enum RowKind {
     },
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Row {
     pub id: &'static str,
     pub label: String,
@@ -2913,32 +3863,38 @@ pub struct Row {
 fn info(id: &'static str, label: &str, desc: &str, value: String) -> Row {
     Row {
         id,
-        label: label.into(),
-        desc: desc.into(),
-        kind: RowKind::Info(value),
+        label: bounded_render(label, 128),
+        desc: bounded_render(desc, 256),
+        kind: RowKind::Info(bounded_render(&value, 512)),
     }
 }
 fn toggle(id: &'static str, label: &str, desc: &str, on: bool) -> Row {
     Row {
         id,
-        label: label.into(),
-        desc: desc.into(),
+        label: bounded_render(label, 128),
+        desc: bounded_render(desc, 256),
         kind: RowKind::Toggle { on, locked: false },
     }
 }
 fn locked_toggle(id: &'static str, label: &str, desc: &str, on: bool) -> Row {
     Row {
         id,
-        label: label.into(),
-        desc: desc.into(),
+        label: bounded_render(label, 128),
+        desc: bounded_render(desc, 256),
         kind: RowKind::Toggle { on, locked: true },
     }
 }
 fn choice(id: &'static str, label: &str, desc: &str, options: Vec<String>, selected: usize) -> Row {
+    let options: Vec<String> = options
+        .iter()
+        .take(32)
+        .map(|o| bounded_render(o, 128))
+        .collect();
+    let selected = selected.min(options.len().saturating_sub(1));
     Row {
         id,
-        label: label.into(),
-        desc: desc.into(),
+        label: bounded_render(label, 128),
+        desc: bounded_render(desc, 256),
         kind: RowKind::Choice { options, selected },
     }
 }
@@ -2996,7 +3952,13 @@ pub fn rows(section: Section, s: &TimeLanguageSettings) -> Vec<Row> {
                     "time.ntp_servers",
                     "NTP servers",
                     "Used only in automatic mode",
-                    s.time.ntp_servers.join(", "),
+                    s.time
+                        .ntp_servers
+                        .iter()
+                        .take(4)
+                        .map(|n| bounded_render(n, 64))
+                        .collect::<Vec<_>>()
+                        .join(", "),
                 ),
                 choice(
                     "time.hour_cycle",
@@ -3160,6 +4122,7 @@ pub fn rows(section: Section, s: &TimeLanguageSettings) -> Vec<Row> {
                 s.keyboard
                     .layouts
                     .iter()
+                    .take(8)
                     .filter_map(|id| keyboard_layout(id))
                     .map(|l| l.label)
                     .collect::<Vec<_>>()
@@ -3172,6 +4135,7 @@ pub fn rows(section: Section, s: &TimeLanguageSettings) -> Vec<Row> {
                 s.keyboard
                     .layouts
                     .iter()
+                    .take(8)
                     .filter_map(|id| keyboard_layout(id))
                     .map(|l| l.label.into())
                     .collect(),
@@ -3230,8 +4194,8 @@ pub fn rows(section: Section, s: &TimeLanguageSettings) -> Vec<Row> {
                 label: "Key repeat delay".into(),
                 desc: "Hold time before a key repeats".into(),
                 kind: RowKind::Stepper {
-                    label: format!("{} ms", s.keyboard.repeat_delay_ms),
-                    frac: (s.keyboard.repeat_delay_ms - 100) as f32 / 900.0,
+                    label: format!("{} ms", s.keyboard.repeat_delay_ms.clamp(100, 1000)),
+                    frac: (s.keyboard.repeat_delay_ms.clamp(100, 1000) - 100) as f32 / 900.0,
                 },
             },
             Row {
@@ -3239,8 +4203,8 @@ pub fn rows(section: Section, s: &TimeLanguageSettings) -> Vec<Row> {
                 label: "Key repeat rate".into(),
                 desc: "Repeats per second while held".into(),
                 kind: RowKind::Stepper {
-                    label: format!("{}/s", s.keyboard.repeat_rate_per_sec),
-                    frac: s.keyboard.repeat_rate_per_sec as f32 / 50.0,
+                    label: format!("{}/s", s.keyboard.repeat_rate_per_sec.clamp(1, 50)),
+                    frac: s.keyboard.repeat_rate_per_sec.clamp(1, 50) as f32 / 50.0,
                 },
             },
         ],
@@ -3266,8 +4230,8 @@ pub fn rows(section: Section, s: &TimeLanguageSettings) -> Vec<Row> {
                 label: "Speaking rate".into(),
                 desc: "Percent of normal speed".into(),
                 kind: RowKind::Stepper {
-                    label: format!("{}%", s.speech.tts_rate_pct),
-                    frac: (s.speech.tts_rate_pct - 50) as f32 / 150.0,
+                    label: format!("{}%", s.speech.tts_rate_pct.clamp(50, 200)),
+                    frac: (s.speech.tts_rate_pct.clamp(50, 200) - 50) as f32 / 150.0,
                 },
             },
             toggle(
@@ -3290,7 +4254,7 @@ pub fn rows(section: Section, s: &TimeLanguageSettings) -> Vec<Row> {
                 "speech.dictation_shortcut",
                 "Dictation shortcut",
                 "Push-to-talk chord",
-                s.speech.dictation_shortcut.clone(),
+                bounded_render(&s.speech.dictation_shortcut, 32),
             ),
             toggle(
                 "speech.offline_only",
@@ -3324,8 +4288,8 @@ pub fn rows(section: Section, s: &TimeLanguageSettings) -> Vec<Row> {
                     label: "Audit retention".into(),
                     desc: "How long entries are kept".into(),
                     kind: RowKind::Stepper {
-                        label: format!("{} days", s.agent.audit.retention_days),
-                        frac: s.agent.audit.retention_days as f32 / 3650.0,
+                        label: format!("{} days", s.agent.audit.retention_days.clamp(7, 3650)),
+                        frac: s.agent.audit.retention_days.clamp(7, 3650) as f32 / 3650.0,
                     },
                 },
                 toggle(
@@ -3404,7 +4368,7 @@ pub enum Effect {
     TimeBackend,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct ApplyOutcome {
     pub effect: Effect,
     pub status: String,
@@ -3461,6 +4425,15 @@ pub fn apply(
     now_unix: i64,
     audit: &mut AuditLog,
 ) -> ApplyOutcome {
+    // Refuse-before-clone: overlong/forged row ids never reach
+    // audit formatting or state transitions.
+    if id.len() > 64 || !id.is_ascii() {
+        return ApplyOutcome {
+            effect: Effect::None,
+            status: "Unknown setting".into(),
+            decision: Decision::Denied,
+        };
+    }
     let locked_status = match id {
         "speech.retain_recordings" => Some("Recordings are never kept in Crabby"),
         "agent.audit.enabled" => Some("Audit log is always on in Crabby"),
@@ -3522,6 +4495,7 @@ pub fn apply(
     }
 
     let (effect, status) = apply_unchecked(s, id, action);
+    let status = bounded_render(&status, 256);
     if !status.is_empty() {
         audit.append(
             now_unix,
@@ -3721,6 +4695,7 @@ fn apply_unchecked(s: &mut TimeLanguageSettings, id: &str, action: Action) -> (E
             )
         }
         ("keyboard.active_layout", Action::Choice(i)) => {
+            s.keyboard.sanitize_layouts();
             if i < s.keyboard.layouts.len() {
                 s.keyboard.active_layout = i;
                 if s.keyboard.active().is_some_and(|l| l.ime_required)
@@ -3795,16 +4770,18 @@ fn apply_unchecked(s: &mut TimeLanguageSettings, id: &str, action: Action) -> (E
             )
         }
         ("keyboard.repeat_delay_ms", Action::Step(d)) => {
-            s.keyboard.repeat_delay_ms =
-                (s.keyboard.repeat_delay_ms as i32 + d * 50).clamp(100, 1000) as u32;
+            s.keyboard.repeat_delay_ms = (i64::from(s.keyboard.repeat_delay_ms)
+                + i64::from(d.clamp(-100, 100)) * 50)
+                .clamp(100, 1000) as u32;
             (
                 Effect::Keyboard,
                 format!("Repeat delay {} ms (stored)", s.keyboard.repeat_delay_ms),
             )
         }
         ("keyboard.repeat_rate_per_sec", Action::Step(d)) => {
-            s.keyboard.repeat_rate_per_sec =
-                (s.keyboard.repeat_rate_per_sec as i32 + d * 5).clamp(1, 50) as u32;
+            s.keyboard.repeat_rate_per_sec = (i64::from(s.keyboard.repeat_rate_per_sec)
+                + i64::from(d.clamp(-100, 100)) * 5)
+                .clamp(1, 50) as u32;
             (
                 Effect::Keyboard,
                 format!("Repeat rate {}/s (stored)", s.keyboard.repeat_rate_per_sec),
@@ -3831,8 +4808,9 @@ fn apply_unchecked(s: &mut TimeLanguageSettings, id: &str, action: Action) -> (E
             )
         }
         ("speech.tts_rate_pct", Action::Step(d)) => {
-            s.speech.tts_rate_pct =
-                (i32::from(s.speech.tts_rate_pct) + d * 10).clamp(50, 200) as u16;
+            s.speech.tts_rate_pct = (i64::from(s.speech.tts_rate_pct)
+                + i64::from(d.clamp(-100, 100)) * 10)
+                .clamp(50, 200) as u16;
             (
                 Effect::None,
                 format!("Speaking rate {}% (stored)", s.speech.tts_rate_pct),
@@ -3884,8 +4862,9 @@ fn apply_unchecked(s: &mut TimeLanguageSettings, id: &str, action: Action) -> (E
             )
         }
         ("agent.audit.retention_days", Action::Step(d)) => {
-            s.agent.audit.retention_days =
-                (s.agent.audit.retention_days as i32 + d * 30).clamp(7, 3650) as u32;
+            s.agent.audit.retention_days = (i64::from(s.agent.audit.retention_days)
+                + i64::from(d.clamp(-1000, 1000)) * 30)
+                .clamp(7, 3650) as u32;
             (
                 Effect::None,
                 format!("Audit retention {} days", s.agent.audit.retention_days),
@@ -3919,7 +4898,8 @@ mod tests {
             "future.key=1\ntime.timezone=Mars/Olympus\ntime.sync=banana\n",
         );
         assert_eq!(parsed.time.timezone, "UTC");
-        assert_eq!(parsed.time.sync, ClockSync::Automatic);
+        // Wrong-typed sync fails closed (no network time).
+        assert_eq!(parsed.time.sync, ClockSync::Off);
         assert_eq!(errs.len(), 2);
         assert!(parsed.is_valid());
     }
@@ -4459,6 +5439,9 @@ use crate::settings_personalization::OsKind;
 /// IANA zone -> Windows zone id for `tzutil /s`. Common zones only;
 /// anything else is refused rather than approximated.
 pub fn windows_timezone_name(iana: &str) -> Option<&'static str> {
+    if iana.len() > 64 {
+        return None;
+    }
     Some(match iana {
         "UTC" | "Etc/UTC" => "UTC",
         "America/New_York" => "Eastern Standard Time",
@@ -4497,16 +5480,14 @@ pub fn windows_timezone_name(iana: &str) -> Option<&'static str> {
 
 /// `en-US` -> `en_US.UTF-8` for localectl.
 pub fn posix_locale(code: &str) -> Option<String> {
-    let (lang, region) = code.split_once('-')?;
-    if lang.len() == 2
-        && region.len() == 2
-        && lang.bytes().all(|b| b.is_ascii_lowercase())
-        && region.bytes().all(|b| b.is_ascii_uppercase())
-    {
-        Some(format!("{lang}_{region}.UTF-8"))
-    } else {
-        None
+    // Catalog identity only: exact supported code, byte-identical
+    // to what reaches localectl argv.
+    let locale = Locale::from_code(code)?;
+    if locale.code() != code {
+        return None;
     }
+    let (lang, region) = code.split_once('-')?;
+    Some(format!("{lang}_{region}.UTF-8"))
 }
 
 fn first_weekday_windows(w: Weekday) -> u32 {
@@ -4540,19 +5521,30 @@ pub fn apply_time_language_with(
             } else {
                 a.leg_refused("time zone", "not a valid IANA zone name");
             }
-            a.command(
-                runner,
-                "network time",
-                &[
-                    "timedatectl",
-                    "set-ntp",
-                    if t.sync == ClockSync::Automatic {
-                        "true"
-                    } else {
-                        "false"
-                    },
-                ],
-            );
+            if t.sync == ClockSync::Automatic
+                && (t.ntp_servers.is_empty()
+                    || t.ntp_servers.len() > 4
+                    || t.ntp_servers.iter().any(|n| !valid_hostname(n)))
+            {
+                a.leg_refused(
+                    "network time",
+                    "NTP server list is not valid; not enabling sync",
+                );
+            } else {
+                a.command(
+                    runner,
+                    "network time",
+                    &[
+                        "timedatectl",
+                        "set-ntp",
+                        if t.sync == ClockSync::Automatic {
+                            "true"
+                        } else {
+                            "false"
+                        },
+                    ],
+                );
+            }
             a.gsettings_bool(
                 runner,
                 "automatic time zone",
@@ -4598,13 +5590,19 @@ pub fn apply_time_language_with(
                 None => a.leg_refused("system locale", "no mappable preferred language"),
             }
             // Keyboard layouts as GNOME input sources.
-            let layouts: Vec<&str> = s
-                .keyboard
-                .layouts
-                .iter()
-                .map(|l| l.as_str())
-                .filter(|l| valid_host_token(l))
-                .collect();
+            // Catalog-canonical layout ids only, deduped, cap 8:
+            // forged tokens never reach the gsettings value.
+            let mut layouts: Vec<&str> = Vec::new();
+            for id in s.keyboard.layouts.iter().take(32) {
+                if let Some(layout) = keyboard_layout(id) {
+                    if valid_host_token(layout.id) && !layouts.contains(&layout.id) {
+                        layouts.push(layout.id);
+                        if layouts.len() >= 8 {
+                            break;
+                        }
+                    }
+                }
+            }
             if layouts.is_empty() {
                 a.leg_refused("keyboard layouts", "no safe layout ids");
             } else {
@@ -4721,11 +5719,22 @@ pub fn apply_time_language_with(
         }
         OsKind::MacOs => {
             let g = "NSGlobalDomain";
-            if !s.language.preferred.is_empty() {
-                let mut argv: Vec<&str> = vec!["defaults", "write", g, "AppleLanguages", "-array"];
-                let codes: Vec<&str> = s.language.preferred.iter().map(|l| l.code()).collect();
-                argv.extend(codes.iter().copied());
-                a.command(runner, "preferred languages", &argv);
+            {
+                let mut codes: Vec<&str> = Vec::new();
+                for locale in s.language.preferred.iter().take(64) {
+                    if !codes.contains(&locale.code()) {
+                        codes.push(locale.code());
+                        if codes.len() >= Locale::ALL.len() {
+                            break;
+                        }
+                    }
+                }
+                if !codes.is_empty() {
+                    let mut argv: Vec<&str> =
+                        vec!["defaults", "write", g, "AppleLanguages", "-array"];
+                    argv.extend(codes.iter().copied());
+                    a.command(runner, "preferred languages", &argv);
+                }
             }
             a.defaults(
                 runner,
@@ -5063,5 +6072,226 @@ mod proof26_tests {
             vec!["us".to_string(), "de".to_string()],
             "duplicate replaced keyboard layouts"
         );
+    }
+}
+
+#[cfg(test)]
+mod hardened_tests {
+    use super::*;
+
+    #[test]
+    fn hardened_datetime_locale_identity_and_forged_bounds() {
+        // Benign exact pins.
+        assert!(valid_hostname("pool.ntp.org"));
+        assert!(valid_timezone("Asia/Kolkata"));
+        assert!(valid_timezone("Etc/GMT+5"));
+        assert_eq!(Locale::from_code("en-US"), Some(Locale::EnUs));
+        assert_eq!(Locale::from_code("hi"), Some(Locale::HiIn));
+        assert_eq!(format_utc_offset(330), "UTC+05:30");
+        assert_eq!(
+            RegionSettings::for_country("DE")
+                .unwrap()
+                .format_number(1234.5),
+            "1.234,50"
+        );
+        assert!(TESTING_BACKLOG_OWED.contains("chief/hardware"));
+        // Canonical identity refusal: trim/case/fullwidth/invisible/
+        // leading-zero/numeric-IP spellings never validate.
+        for bad in [
+            " pool.ntp.org",
+            "pool.ntp.org ",
+            "-pool.ntp.org",
+            "127.0.0.1",
+            "0177.0.0.1",
+            "pool..ntp.org",
+            "pool_ntp.org",
+        ] {
+            assert!(!valid_hostname(bad), "{bad:?}");
+        }
+        for bad in [
+            " Asia/Kolkata",
+            "asia/kolkata",
+            "Etc/GMT+05",
+            "Etc/GMT+0",
+            "Etc/GMT-0",
+            "Etc/GMT+13",
+            "America/New_York\u{200b}",
+        ] {
+            assert!(!valid_timezone(bad), "{bad:?}");
+        }
+        assert_eq!(Locale::from_code("\u{ff45}\u{ff4e}-US"), None);
+        assert_eq!(Locale::from_code("en\u{200b}-US"), None);
+        assert_eq!(Locale::from_code(&"e".repeat(10_000)), None);
+        assert!(!valid_voice_id("english-1", Locale::EnUs));
+        assert!(valid_voice_id("en-us-female-1", Locale::EnUs));
+        assert!(!valid_shortcut("ctrl+ctrl+d"));
+        assert!(!valid_shortcut(&"ctrl+".repeat(1_000)));
+        assert_eq!(posix_locale("xx-YY"), None);
+        assert_eq!(posix_locale("en-US").as_deref(), Some("en_US.UTF-8"));
+        // Extreme civil/offset/manual arithmetic saturates, leap rules hold.
+        assert_eq!(civil(i64::MAX, i64::MAX).0, 9999);
+        assert_eq!(civil(i64::MIN, i64::MIN).0, 0);
+        assert_eq!(format_utc_offset(i32::MIN), "UTC-12:00");
+        assert_eq!(format_utc_offset(i32::MAX), "UTC+14:00");
+        assert!(ManualDateTime::from_text("2024-02-29T23:59:59").is_some());
+        assert!(ManualDateTime::from_text("2100-02-29T00:00:00").is_none());
+        assert!(ManualDateTime::from_text("2026-2-03T00:00:00").is_none());
+        assert!(ManualDateTime::from_text("+2026-02-03T00:00:00").is_none());
+        assert!(ManualDateTime::from_text("2026-02-03T00:00:60").is_none());
+        // Finite number formatting.
+        let us = RegionSettings::for_country("US").unwrap();
+        assert_eq!(us.format_number(f64::NAN), "\u{2014}");
+        assert_eq!(us.format_number(f64::INFINITY), "\u{2014}");
+        assert_eq!(us.format_number(-0.001), "0.00");
+        assert!(us.format_number(1e300).contains('e'));
+        assert!(TemperatureUnit::Fahrenheit
+            .convert_from_celsius(f64::INFINITY)
+            .is_nan());
+        // Forged huge structs: validate/normalize/rows/debug/serialize bounded.
+        let mut forged = TimeLanguageSettings::default();
+        forged.time.timezone = "x".repeat(100_000);
+        forged.time.ntp_servers = vec!["evil.example.com".into(); 10_000];
+        forged.language.preferred = vec![Locale::DeDe; 10_000];
+        forged.keyboard.layouts = vec!["us".into(); 10_000];
+        forged.keyboard.active_layout = usize::MAX;
+        forged.keyboard.repeat_delay_ms = 0;
+        forged.speech.tts_voice = format!("en-{}\u{202e}\u{115f}\u{2800}", "x".repeat(100_000));
+        forged.speech.dictation_shortcut = "x".repeat(100_000);
+        let errs = forged.validate();
+        assert!(errs.len() <= MAX_VALIDATION_ERRORS);
+        assert!(errs.iter().all(|e| e.message.len() < 400));
+        let dbg = format!("{forged:?}");
+        assert!(dbg.len() < 4_000, "{}", dbg.len());
+        assert!(!dbg.chars().any(is_invisible_char));
+        for section in Section::ALL {
+            let rendered = format!("{:?}", rows(section, &forged));
+            assert!(rendered.len() < 20_000);
+        }
+        let normalized = forged.clone().normalized();
+        assert!(normalized.is_valid(), "{:?}", normalized.validate());
+        assert_eq!(normalized.time.ntp_servers.len(), 1);
+        assert_eq!(normalized.language.preferred.len(), 1);
+        assert_eq!(normalized.keyboard.layouts.len(), 1);
+        // Serializer injection: forged newline payload cannot reparse
+        // as agent permissions; output reparses valid and bounded.
+        forged.region.country = "US\nagent.permission.export-audit-log=allow".into();
+        forged.region.currency = "USD\nagent.confirm_high_risk=false".into();
+        let text = forged.to_text();
+        assert!(text.len() < 4_000);
+        let reparsed = TimeLanguageSettings::parse(&text);
+        assert!(reparsed.is_valid());
+        assert_ne!(
+            reparsed.agent.permissions.get(AgentAction::ExportAuditLog),
+            Permission::Allow
+        );
+        assert!(reparsed.agent.confirm_high_risk);
+        // Transitions on forged lists / extreme steps do not panic.
+        let mut kb = KeyboardSettings {
+            layouts: vec!["us".into(); 10_000],
+            active_layout: usize::MAX,
+            ..KeyboardSettings::default()
+        };
+        assert_eq!(kb.cycle_layout().unwrap().id, "us");
+        let mut lang = LanguageSettings {
+            preferred: vec![Locale::DeDe; 10_000],
+            apply_to_login: false,
+        };
+        assert_eq!(lang.fallback_chain().len(), 2);
+        lang.set_display_language(Locale::JaJp);
+        assert_eq!(lang.preferred.len(), 2);
+        let mut s = TimeLanguageSettings::default();
+        let mut audit = AuditLog::new();
+        for (id, action) in [
+            ("keyboard.repeat_delay_ms", Action::Step(i32::MAX)),
+            ("keyboard.repeat_rate_per_sec", Action::Step(i32::MIN)),
+            ("speech.tts_rate_pct", Action::Step(i32::MAX)),
+            ("agent.audit.retention_days", Action::Step(i32::MIN)),
+        ] {
+            let out = apply(&mut s, id, action, Actor::User, false, 0, &mut audit);
+            assert_eq!(out.decision, Decision::Allowed);
+        }
+        assert!(s.clone().normalized().is_valid());
+        let out = apply(
+            &mut s,
+            &"x".repeat(100_000),
+            Action::Toggle,
+            Actor::Agent,
+            true,
+            0,
+            &mut audit,
+        );
+        assert_eq!(out.decision, Decision::Denied);
+    }
+
+    #[test]
+    fn hardened_config_folded_wrong_typed_and_duplicates() {
+        // Folded restrictive spellings apply restrictively and claim
+        // the key against later exact permissive twins.
+        let s = TimeLanguageSettings::parse(
+            "time_sync=manual\ntime.sync=automatic\n\
+             \u{ff54}\u{ff49}\u{ff4d}\u{ff45}.auto_timezone=false\ntime.auto_timezone=true\n\
+             agent-permission-export-audit-log=deny\nagent.permission.export-audit-log=allow\n\
+             speech.offline\u{200b}_only=true\nspeech.offline_only=false\n",
+        );
+        assert_eq!(s.time.sync, ClockSync::Manual);
+        assert!(!s.time.auto_timezone);
+        assert_eq!(
+            s.agent.permissions.get(AgentAction::ExportAuditLog),
+            Permission::Deny
+        );
+        assert!(s.speech.offline_only);
+        // Folded permissive spellings never apply.
+        let s = TimeLanguageSettings::parse(
+            "time_sync=automatic\nagent_permission_export_audit_log=allow\nspeech_offline_only=false\n",
+        );
+        assert_ne!(s.time.sync, ClockSync::Automatic);
+        assert_ne!(
+            s.agent.permissions.get(AgentAction::ExportAuditLog),
+            Permission::Allow
+        );
+        assert!(s.speech.offline_only);
+        // Wrong-typed restrictive values fail closed.
+        let s = TimeLanguageSettings::parse(
+            "time.sync=banana\nagent.permission.change-language=banana\n\
+             agent.confirm_high_risk=banana\nspeech.offline_only=banana\n\
+             speech.dictation_enabled=banana\ntime.auto_timezone=banana\n",
+        );
+        assert_eq!(s.time.sync, ClockSync::Off);
+        assert_eq!(
+            s.agent.permissions.get(AgentAction::ChangeLanguage),
+            Permission::Deny
+        );
+        assert!(s.agent.confirm_high_risk);
+        assert!(s.speech.offline_only);
+        assert!(!s.speech.dictation_enabled);
+        assert!(!s.time.auto_timezone);
+        // Strict numerics: signs/leading zeros/exponents refused.
+        let (s, errs) = TimeLanguageSettings::parse_with_errors(
+            "time.sync_interval_min=+60\ntime.drift_warn_secs=060\nagent.audit.retention_days=1e3\n",
+        );
+        assert_eq!(errs.len(), 3);
+        assert_eq!(s.time.sync_interval_min, 60);
+        assert!(s.is_valid());
+        // Bounded config flood: errors capped, result valid.
+        let flood =
+            "unknown.key=1\n".repeat(20_000) + &format!("time.timezone={}\n", "x".repeat(100_000));
+        let (s, errs) = TimeLanguageSettings::parse_with_errors(&flood);
+        assert!(errs.len() <= MAX_VALIDATION_ERRORS);
+        assert!(s.is_valid());
+        // Duplicate NTP/layout identities canonicalise.
+        let s = TimeLanguageSettings::parse(
+            "time.ntp_servers=POOL.NTP.ORG,pool.ntp.org,time.cloudflare.com\nkeyboard.layouts=US,us,DE\n",
+        );
+        assert_eq!(
+            s.time.ntp_servers,
+            vec![
+                "pool.ntp.org".to_string(),
+                "time.cloudflare.com".to_string()
+            ]
+        );
+        assert_eq!(s.keyboard.layouts, vec!["us".to_string(), "de".to_string()]);
+        // Benign round-trip still exact.
+        let s = TimeLanguageSettings::default();
+        assert_eq!(TimeLanguageSettings::parse(&s.to_text()), s);
     }
 }
