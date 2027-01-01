@@ -4746,6 +4746,46 @@ and does not imply that every planned asset shipped.
       box stays unchecked; the icon-cache
       `index.theme` gap named earlier also
       remains.)
+      (2027-01-01 gallery-pointer-step-depth
+      partial, main `47bc5b3b5`: offline
+      release `crabbyfiles` cargo-fresh under
+      Xvfb 1280x800 (window 1180x760), fresh
+      HOME with gallery view seeded in
+      scratch settings, wizard suppressed,
+      index/nearby/watch disabled, scratch
+      fixture alpha.png / beta.png /
+      gamma.png (320x240 generated PNGs,
+      distinct colors), synthetic X11
+      `XSendEvent` button-1 clicks with
+      pointer warp/motion in the gallery
+      main-area edge zones (left x=264,
+      right x=1148, y=369), raw-frame
+      SHA-256 hashes (ffmpeg x11grab
+      grayscale) and on-disk assertions, run
+      twice with identical outcomes: 10/10
+      checks both runs — baseline stable,
+      right-zone click stepped to the next
+      image distinct, second right-zone
+      click stepped again distinct, third
+      right-zone click clamped at the last
+      image with the exact frame unchanged,
+      left-zone click stepped back distinct,
+      second left-zone click stepped back
+      again distinct, third left-zone click
+      clamped at the first image with the
+      exact frame unchanged, settled stable,
+      fixture byte-identical, alive at end
+      (RSS 37,972 / 37,992 kB). Frame hashes
+      differ between runs because the
+      scratch path shown differs; outcomes
+      are the identical part. Closes the
+      gallery pointer edge-zone stepping gap
+      (keyboard stepping measured earlier).
+      Hands-on smoke in a real desktop
+      session is still owed, so this box
+      stays unchecked; the icon-cache
+      `index.theme` gap named earlier also
+      remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
