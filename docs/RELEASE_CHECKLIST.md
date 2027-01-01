@@ -2890,6 +2890,58 @@ and does not imply that every planned asset shipped.
       owed, so this box stays unchecked;
       the icon-cache `index.theme` gap
       named earlier also remains.)
+      (2027-01-01 archive multi-select
+      extract depth proof, main
+      `2285442e4`: offline release
+      `crabbyfiles` (cargo-fresh) under
+      Xvfb 1280x800, fresh HOME, wizard
+      suppressed, index/nearby/watch
+      disabled, seeded `bundle.zip`
+      scratch fixture holding
+      `alpha.txt` (124,000 B),
+      `beta.txt` (120,000 B) and
+      `gamma.txt` (124,000 B) marker
+      entries, synthetic X11
+      `XSendEvent` keys with modifier
+      state, raw-frame SHA-256 hashes
+      (ffmpeg x11grab, grayscale) and
+      on-disk assertions, run twice
+      with identical outcomes, 13/13
+      checks both runs — baseline
+      frame stable across two
+      captures, typeahead changed the
+      frame, Enter opened the archive
+      browser (frame changed), Down
+      then Up set the selection anchor
+      on alpha (frame changed),
+      Shift+Down extended the
+      selection to alpha+beta (frame
+      changed), Ctrl+E extracted
+      exactly the two selected entries
+      beside the archive,
+      byte-identical to the seeded
+      contents, gamma withheld (not
+      on disk), ZIP byte-identical,
+      frame changed after extraction,
+      Escape closed the archive
+      browser (frame changed), alive
+      at end (RSS 30,292 / 30,416
+      kB). This closes the multi-row
+      archive selection gap named in
+      the extract-selected proof
+      (#3160). Ctrl+click toggling
+      and Ctrl+A select-all in the
+      archive browser were not
+      exercised. Frame hashes differ
+      between runs because the
+      scratch path shown in the window
+      differs; outcomes are the
+      identical part. Hands-on smoke
+      in a real desktop session is
+      still owed, so this box stays
+      unchecked; the icon-cache
+      `index.theme` gap named earlier
+      also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
