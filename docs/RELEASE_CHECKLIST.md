@@ -2281,6 +2281,42 @@ and does not imply that every planned asset shipped.
       stays unchecked; the icon-cache
       `index.theme` gap named earlier
       also remains.)
+      (2027-01-01 extract-here/to-folder-depth
+      proof, main `731257011`: offline
+      release `crabbyfiles` (cargo-fresh)
+      under Xvfb 1280x800, fresh HOME,
+      wizard suppressed, index/nearby/
+      watch disabled, seeded `bundle.zip`
+      fixture with two entries
+      (`alpha.txt`, `beta.txt`, distinct
+      marker bytes), synthetic X11
+      `XSendEvent` keys, raw-frame
+      SHA-256 hashes (ffmpeg x11grab,
+      grayscale) and on-disk assertions,
+      run twice with identical outcomes,
+      12/12 checks both runs — baseline
+      frame stable across two captures,
+      typeahead selected the archive,
+      command palette Extract Archive
+      Here extracted both entries beside
+      the archive byte-identical to their
+      entries with the ZIP unchanged and
+      the frame changed, then command
+      palette Extract Archive to Folder
+      created the `bundle` folder holding
+      both entries byte-identical, ZIP
+      still byte-identical, alive at end
+      (RSS 29,988 / 30,036 kB). Frame
+      hashes differ between runs because
+      the scratch path shown in the
+      window differs; outcomes are the
+      identical part. Nested-entry paths
+      and overwrite conflicts were not
+      exercised here. Hands-on smoke in
+      a real desktop session is still
+      owed, so this box stays unchecked;
+      the icon-cache `index.theme` gap
+      named earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
