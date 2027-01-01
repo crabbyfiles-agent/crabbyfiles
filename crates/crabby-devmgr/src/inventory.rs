@@ -11,6 +11,44 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use crate::{Category, Device, Status};
 
+/// Vocabulary membership by binary search over a
+/// sorted copy built once per list: the judgement
+/// asks this per segment split, and a linear scan
+/// of a few hundred spellings per split made the
+/// flood bound miss under load. Same membership,
+/// logarithmic comparisons, no allocation per call.
+fn vocab_contains(list: &[&str], word: &str) -> bool {
+    use std::sync::OnceLock;
+    fn sorted(list: &[&'static str]) -> Vec<&'static str> {
+        let mut words: Vec<&'static str> = list.to_vec();
+        words.sort_unstable();
+        words.dedup();
+        words
+    }
+    static PERSON: OnceLock<Vec<&'static str>> = OnceLock::new();
+    static TITLE: OnceLock<Vec<&'static str>> = OnceLock::new();
+    static HEADS: OnceLock<Vec<&'static str>> = OnceLock::new();
+    static EXACT: OnceLock<Vec<&'static str>> = OnceLock::new();
+    static UNKNOWN: OnceLock<Vec<&'static str>> = OnceLock::new();
+    static MORPHEMES: OnceLock<Vec<&'static str>> = OnceLock::new();
+    let words: &[&'static str] = if std::ptr::eq(list, PERSON_STEMS) {
+        PERSON.get_or_init(|| sorted(PERSON_STEMS))
+    } else if std::ptr::eq(list, TITLE_PERSON_STEMS) {
+        TITLE.get_or_init(|| sorted(TITLE_PERSON_STEMS))
+    } else if std::ptr::eq(list, ORDINARY_HEADS) {
+        HEADS.get_or_init(|| sorted(ORDINARY_HEADS))
+    } else if std::ptr::eq(list, ORDINARY_EXACT_WORDS) {
+        EXACT.get_or_init(|| sorted(ORDINARY_EXACT_WORDS))
+    } else if std::ptr::eq(list, UNKNOWN_NOUN_HEADS) {
+        UNKNOWN.get_or_init(|| sorted(UNKNOWN_NOUN_HEADS))
+    } else if std::ptr::eq(list, RESIDUE_MORPHEMES) {
+        MORPHEMES.get_or_init(|| sorted(RESIDUE_MORPHEMES))
+    } else {
+        return list.contains(&word);
+    };
+    words.binary_search(&word).is_ok()
+}
+
 // ---------- snapshot diff ----------
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1356,6 +1394,32 @@ fn segments_of_folded(folded: &str) -> Vec<String> {
 /// Ordinary prose segments (`today`, `signal`,
 /// `keystone`, `banana`) are not.
 fn credential_segment(seg: &str) -> bool {
+    // Memoised per segment, bounded cache: a flood
+    // repeating one segment (`a%40` joined segments)
+    // judges it once, however many sinks ask.
+    thread_local! {
+        static CREDENTIAL_CACHE: std::cell::RefCell<std::collections::HashMap<String, bool>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    if seg.len() <= 64 {
+        if let Some(cached) = CREDENTIAL_CACHE.with(|cache| cache.borrow().get(seg).copied()) {
+            return cached;
+        }
+    }
+    let judged = credential_segment_uncached(seg);
+    if seg.len() <= 64 {
+        CREDENTIAL_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.len() >= 8192 {
+                cache.clear();
+            }
+            cache.insert(seg.to_string(), judged);
+        });
+    }
+    judged
+}
+
+fn credential_segment_uncached(seg: &str) -> bool {
     if seg.is_empty() || seg.bytes().all(|b| b.is_ascii_digit()) {
         return false;
     }
@@ -1418,6 +1482,33 @@ fn credential_segment(seg: &str) -> bool {
 /// (`hunter2`); as an ordinary path/email segment it
 /// stands (`/home/user/today`, `user@example.com`).
 fn alphabetic_tail_segment(seg: &str) -> bool {
+    // Memoised per segment, bounded cache: flood
+    // repeats judge once.
+    thread_local! {
+        static ALPHABETIC_TAIL_SEGMENT_CACHE: std::cell::RefCell<std::collections::HashMap<String, bool>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    if seg.len() <= 64 {
+        if let Some(cached) =
+            ALPHABETIC_TAIL_SEGMENT_CACHE.with(|cache| cache.borrow().get(seg).copied())
+        {
+            return cached;
+        }
+    }
+    let judged = alphabetic_tail_segment_uncached(seg);
+    if seg.len() <= 64 {
+        ALPHABETIC_TAIL_SEGMENT_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.len() >= 8192 {
+                cache.clear();
+            }
+            cache.insert(seg.to_string(), judged);
+        });
+    }
+    judged
+}
+
+fn alphabetic_tail_segment_uncached(seg: &str) -> bool {
     seg.len() >= 5
         && seg.chars().all(|c| c.is_ascii_alphabetic())
         && crabby_redact::supplement::generic_credential_value(seg)
@@ -1447,6 +1538,33 @@ fn alphabetic_tail_segment(seg: &str) -> bool {
 /// `orange`, `citizenship`, `university`, `hunter`,
 /// `alice`) arms.
 fn benign_topic_follower(seg: &str) -> bool {
+    // Memoised per segment, bounded cache: flood
+    // repeats judge once.
+    thread_local! {
+        static BENIGN_TOPIC_FOLLOWER_CACHE: std::cell::RefCell<std::collections::HashMap<String, bool>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    if seg.len() <= 64 {
+        if let Some(cached) =
+            BENIGN_TOPIC_FOLLOWER_CACHE.with(|cache| cache.borrow().get(seg).copied())
+        {
+            return cached;
+        }
+    }
+    let judged = benign_topic_follower_uncached(seg);
+    if seg.len() <= 64 {
+        BENIGN_TOPIC_FOLLOWER_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.len() >= 8192 {
+                cache.clear();
+            }
+            cache.insert(seg.to_string(), judged);
+        });
+    }
+    judged
+}
+
+fn benign_topic_follower_uncached(seg: &str) -> bool {
     if matches!(
         seg,
         "correcthorse"
@@ -1476,10 +1594,10 @@ fn benign_topic_follower(seg: &str) -> bool {
     ) {
         return false;
     }
-    RESIDUE_MORPHEMES.contains(&seg)
-        || ORDINARY_HEADS.contains(&seg)
+    vocab_contains(RESIDUE_MORPHEMES, seg)
+        || vocab_contains(ORDINARY_HEADS, seg)
         || DEVICE_ROLE_STEMS.contains(&seg)
-        || UNKNOWN_NOUN_HEADS.contains(&seg)
+        || vocab_contains(UNKNOWN_NOUN_HEADS, seg)
         || ordinary_exact_word(seg)
         || matches!(
             seg,
@@ -2641,13 +2759,13 @@ fn title_person_exact(seg: &str) -> bool {
     // (`wives` like `wife`, `ladies` like `lady`,
     // `enemies` like `enemy`), never singular
     // spelling alone.
-    TITLE_PERSON_STEMS.contains(&seg)
+    vocab_contains(TITLE_PERSON_STEMS, seg)
         || seg
             .strip_suffix('s')
-            .is_some_and(|stem| TITLE_PERSON_STEMS.contains(&stem))
+            .is_some_and(|stem| vocab_contains(TITLE_PERSON_STEMS, stem))
         || seg
             .strip_suffix("es")
-            .is_some_and(|stem| TITLE_PERSON_STEMS.contains(&stem))
+            .is_some_and(|stem| vocab_contains(TITLE_PERSON_STEMS, stem))
         || seg.strip_suffix("ies").is_some_and(|base| {
             TITLE_PERSON_STEMS
                 .iter()
@@ -3200,7 +3318,7 @@ fn ordinary_exact_word_uncached(seg: &str) -> bool {
     if identifier_exact_label(seg) || identifier_compound_label(seg) {
         return false;
     }
-    if ORDINARY_EXACT_WORDS.contains(&seg) {
+    if vocab_contains(ORDINARY_EXACT_WORDS, seg) {
         // Pinned agent/credential compounds spelled
         // in the list for their exact standing only
         // where the compound category already judges
@@ -3370,9 +3488,9 @@ fn known_compound_head(prefix: &str) -> bool {
         || agent_suffix(prefix)
         || exact_stem_label(prefix, IDENTITY_STEMS)
         || exact_stem_label(prefix, PERSON_STEMS)
-        || ORDINARY_HEADS.contains(&prefix)
+        || vocab_contains(ORDINARY_HEADS, prefix)
         || DEVICE_ROLE_STEMS.contains(&prefix)
-        || RESIDUE_MORPHEMES.contains(&prefix)
+        || vocab_contains(RESIDUE_MORPHEMES, prefix)
         || RESIDUE_MORPHEMES
             .iter()
             .any(|morpheme| prefix.len() > morpheme.len() && prefix.ends_with(morpheme))
@@ -3725,7 +3843,7 @@ fn fragment_compound_label(seg: &str) -> bool {
         || !seg.bytes().all(|b| b.is_ascii_lowercase())
         || ordinary_head_prefix_len(seg) > 0
         || ordinary_exact_word(seg)
-        || RESIDUE_MORPHEMES.contains(&seg)
+        || vocab_contains(RESIDUE_MORPHEMES, seg)
         || seg.strip_suffix("re").is_some_and(|stem| {
             stem.chars()
                 .last()
@@ -3817,9 +3935,9 @@ fn identifier_id_compound(seg: &str) -> bool {
 /// the pinned boundary, never an unknown-head
 /// compound arming fail-closed.
 fn pinned_topic_head(head: &str) -> bool {
-    ORDINARY_HEADS.contains(&head)
+    vocab_contains(ORDINARY_HEADS, head)
         || DEVICE_ROLE_STEMS.contains(&head)
-        || RESIDUE_MORPHEMES.contains(&head)
+        || vocab_contains(RESIDUE_MORPHEMES, head)
 }
 
 /// A head already judged identity by category
@@ -4240,7 +4358,7 @@ fn unknown_head_compound_uncached(seg: &str) -> Option<(usize, bool)> {
         head_ok(head_end)
             && (head.len() >= 3
                 || ordinary_exact_word(head)
-                || UNKNOWN_NOUN_HEADS.contains(&head)
+                || vocab_contains(UNKNOWN_NOUN_HEADS, head)
                 || matches!(
                     head,
                     "zip"
@@ -4304,7 +4422,7 @@ fn unknown_head_compound_uncached(seg: &str) -> Option<(usize, bool)> {
                     | "dom" | "ism" | "ing" | "ity" | "ary" | "ess" | "age" | "ation" | "mation"
                     | "istrator"
             ) && !(ordinary_exact_word(head)
-                || UNKNOWN_NOUN_HEADS.contains(&head)
+                || vocab_contains(UNKNOWN_NOUN_HEADS, head)
                 || category_exact_label(head)
                 || category_identity_head(head)
                 || credential_stem(head)
@@ -4349,7 +4467,7 @@ fn unknown_head_compound_uncached(seg: &str) -> Option<(usize, bool)> {
             let residue = &seg[head_end..];
             head_ok(head_end)
                 && (ordinary_exact_word(head)
-                    || UNKNOWN_NOUN_HEADS.contains(&head)
+                    || vocab_contains(UNKNOWN_NOUN_HEADS, head)
                     || category_exact_label(head))
                 && residue.len() >= 6
                 && !single_metadata_residue(residue)
@@ -4454,7 +4572,7 @@ fn address_boundary_fragment(prefix: &str) -> bool {
     let head = &prefix[..prefix.len() - boundary_len];
     residue_segment_kind(head) != 0
         || ordinary_exact_word(head)
-        || ORDINARY_HEADS.contains(&head)
+        || vocab_contains(ORDINARY_HEADS, head)
         || residue_sequence_parse(head).any
 }
 
@@ -4757,7 +4875,7 @@ fn address_identity_prefix(prefix: &str) -> bool {
         || !prefix.bytes().all(|b| b.is_ascii_lowercase())
         || ordinary_exact_word(prefix)
         || exact_stem_label(prefix, DEVICE_ROLE_STEMS)
-        || ORDINARY_HEADS.contains(&prefix)
+        || vocab_contains(ORDINARY_HEADS, prefix)
     {
         return false;
     }
@@ -5060,16 +5178,8 @@ fn topic_suffix_word(word: &str) -> bool {
     if word.len() < 2 || word.len() > 16 {
         return false;
     }
-    let singular = word
-        .strip_suffix("ies")
-        .map(|stem| format!("{stem}y"))
-        .or_else(|| word.strip_suffix("es").map(str::to_string))
-        .or_else(|| word.strip_suffix('s').map(str::to_string));
-    use std::sync::OnceLock;
-    static MORPHEMES: OnceLock<std::collections::HashSet<&'static str>> = OnceLock::new();
-    let morphemes = MORPHEMES.get_or_init(|| RESIDUE_MORPHEMES.iter().copied().collect());
     let check = |candidate: &str| {
-        morphemes.contains(candidate)
+        vocab_contains(RESIDUE_MORPHEMES, candidate)
             || matches!(
                 candidate,
                 "address"
@@ -5141,7 +5251,12 @@ fn topic_suffix_word(word: &str) -> bool {
                     | "signature"
             )
     };
-    check(word) || singular.as_deref().is_some_and(check)
+    check(word)
+        || word
+            .strip_suffix("ies")
+            .is_some_and(|stem| check(&format!("{stem}y")))
+        || word.strip_suffix("es").is_some_and(check)
+        || word.strip_suffix('s').is_some_and(check)
 }
 
 /// Fragment residue segment whole (`xyz`, `x`,
@@ -5912,7 +6027,7 @@ fn opening_fragment_topic_identity(seg: &str) -> bool {
         let pinned = pinned_ordinary_segment_sequence(prefix);
         let known = pinned
             || ordinary_exact_word(prefix)
-            || UNKNOWN_NOUN_HEADS.contains(&prefix)
+            || vocab_contains(UNKNOWN_NOUN_HEADS, prefix)
             || opening_person_word(prefix)
             || title_person_exact(prefix)
             || short_person_exact(prefix)
@@ -6075,7 +6190,7 @@ fn identifier_topic_identity(seg: &str) -> bool {
                 || head.len() <= 3
                 || pinned_ordinary_segment_sequence(head)
                 || ordinary_exact_word(head)
-                || UNKNOWN_NOUN_HEADS.contains(&head)
+                || vocab_contains(UNKNOWN_NOUN_HEADS, head)
                 || opening_person_word(head)
                 || title_person_exact(head)
                 || short_person_exact(head)
@@ -6198,7 +6313,7 @@ fn address_residue_identity(seg: &str) -> bool {
     // (`cookgeneral`, `chiefdata`, `bossprofile`,
     // `slavenotes`, `enemyinfo`) judge identity
     // exactly like their banana twin.
-    if TITLE_PERSON_STEMS.contains(&head)
+    if vocab_contains(TITLE_PERSON_STEMS, head)
         && !matches!(
             residue,
             "info"
@@ -6419,9 +6534,9 @@ fn supplement30_boundary_identity(seg: &str) -> bool {
     fn known_segment(word: &str) -> bool {
         residue_segment_kind(word) != 0
             || topic_suffix_word(word)
-            || ORDINARY_EXACT_WORDS.contains(&word)
-            || UNKNOWN_NOUN_HEADS.contains(&word)
-            || ORDINARY_HEADS.contains(&word)
+            || vocab_contains(ORDINARY_EXACT_WORDS, word)
+            || vocab_contains(UNKNOWN_NOUN_HEADS, word)
+            || vocab_contains(ORDINARY_HEADS, word)
             || DEVICE_ROLE_STEMS.contains(&word)
     }
     // Identifier opening plus id plus topic suffix,
@@ -6544,7 +6659,7 @@ fn supplement30_boundary_identity(seg: &str) -> bool {
         }) {
             let head = &prefix[..split];
             if pinned_ordinary_segment_sequence(head)
-                || ORDINARY_HEADS.contains(&head)
+                || vocab_contains(ORDINARY_HEADS, head)
                 || DEVICE_ROLE_STEMS.contains(&head)
             {
                 return false;
@@ -6595,10 +6710,10 @@ fn supplement30_boundary_identity(seg: &str) -> bool {
                             opening_person_word(base)
                                 || title_person_exact(base)
                                 || category_exact_label(base)
-                                || ORDINARY_HEADS.contains(&base.as_str())
+                                || vocab_contains(ORDINARY_HEADS, base.as_str())
                                 || DEVICE_ROLE_STEMS.contains(&base.as_str())
-                                || UNKNOWN_NOUN_HEADS.contains(&base.as_str())
-                                || ORDINARY_EXACT_WORDS.contains(&base.as_str())
+                                || vocab_contains(UNKNOWN_NOUN_HEADS, base.as_str())
+                                || vocab_contains(ORDINARY_EXACT_WORDS, base.as_str())
                         }));
                 if plural_opening {
                     return true;
@@ -6655,7 +6770,7 @@ fn supplement30_boundary_identity(seg: &str) -> bool {
                 if matches!(residue, "info" | "page")
                     && !person_plural(person)
                     && (DEVICE_ROLE_STEMS.contains(&person)
-                        || ORDINARY_HEADS.contains(&person)
+                        || vocab_contains(ORDINARY_HEADS, person)
                         || opening_person_word(person))
                     && before.is_empty()
                 {
@@ -6665,7 +6780,7 @@ fn supplement30_boundary_identity(seg: &str) -> bool {
                 // ordinary noun residue keeps its
                 // pinned standing (`cookhomeaddresses`).
                 if before.is_empty()
-                    && TITLE_PERSON_STEMS.contains(&person)
+                    && vocab_contains(TITLE_PERSON_STEMS, person)
                     && !person_plural(person)
                     && !matches!(
                         residue,
@@ -6729,7 +6844,7 @@ fn supplement30_boundary_identity(seg: &str) -> bool {
             let (head, final_segment) = prefix.split_at(split);
             if matches!(final_segment, "id" | "ids" | "sid" | "sids")
                 || pinned_ordinary_segment_sequence(final_segment)
-                || ORDINARY_HEADS.contains(&final_segment)
+                || vocab_contains(ORDINARY_HEADS, final_segment)
                 || DEVICE_ROLE_STEMS.contains(&final_segment)
                 || ordinary_fragment_word(final_segment)
             {
@@ -6882,7 +6997,7 @@ fn supplement31_category_suffix_identity(seg: &str) -> bool {
     fn known_stand(word: &str) -> bool {
         !person_override(word)
             && (pinned_ordinary_segment_sequence(word)
-                || (ORDINARY_EXACT_WORDS.contains(&word)
+                || (vocab_contains(ORDINARY_EXACT_WORDS, word)
                     && !matches!(
                         word,
                         "keyboard"
@@ -6893,8 +7008,8 @@ fn supplement31_category_suffix_identity(seg: &str) -> bool {
                             | "client"
                             | "agent"
                     ))
-                || UNKNOWN_NOUN_HEADS.contains(&word)
-                || ORDINARY_HEADS.contains(&word)
+                || vocab_contains(UNKNOWN_NOUN_HEADS, word)
+                || vocab_contains(ORDINARY_HEADS, word)
                 || DEVICE_ROLE_STEMS.contains(&word)
                 || topic_suffix_word(word)
                 || ordinary_fragment_word(word)
@@ -7134,7 +7249,7 @@ fn supplement31_category_suffix_identity(seg: &str) -> bool {
                 || title_person_exact(head)
                 || short_person_exact(head)
                 || ordinary_exact_word(head)
-                || UNKNOWN_NOUN_HEADS.contains(&head)
+                || vocab_contains(UNKNOWN_NOUN_HEADS, head)
                 || matches!(head, "keyboard" | "tokenring" | "secretmenu" | "warehouse");
             // A complete unknown head whole
             // (`wholesale`, `customs`, `depot`, and
@@ -7228,9 +7343,9 @@ fn supplement31_category_suffix_identity(seg: &str) -> bool {
                         .any(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u'))
                     && final_segment.len() >= 3
                     && (ordinary_fragment_word(final_segment)
-                        || ORDINARY_EXACT_WORDS.contains(&final_segment)
-                        || UNKNOWN_NOUN_HEADS.contains(&final_segment)
-                        || ORDINARY_HEADS.contains(&final_segment)
+                        || vocab_contains(ORDINARY_EXACT_WORDS, final_segment)
+                        || vocab_contains(UNKNOWN_NOUN_HEADS, final_segment)
+                        || vocab_contains(ORDINARY_HEADS, final_segment)
                         || DEVICE_ROLE_STEMS.contains(&final_segment)
                         || topic_suffix_word(final_segment))
                     && !person_override(final_segment)
@@ -7371,9 +7486,9 @@ fn supplement32_ordinary_boundary(seg: &str) -> bool {
     fn ordinary_word(word: &str) -> bool {
         !identity_word(word)
             && (pinned_ordinary_segment_sequence(word)
-                || ORDINARY_EXACT_WORDS.contains(&word)
-                || UNKNOWN_NOUN_HEADS.contains(&word)
-                || ORDINARY_HEADS.contains(&word)
+                || vocab_contains(ORDINARY_EXACT_WORDS, word)
+                || vocab_contains(UNKNOWN_NOUN_HEADS, word)
+                || vocab_contains(ORDINARY_HEADS, word)
                 || DEVICE_ROLE_STEMS.contains(&word)
                 || topic_suffix_word(word)
                 || ordinary_fragment_word(word)
@@ -8080,8 +8195,8 @@ fn supplement34_category_uncached(seg: &str) -> Option<bool> {
                     | "king"
                     | "lord"
                     | "lady"
-            ) || PERSON_STEMS.contains(&word)
-                || TITLE_PERSON_STEMS.contains(&word)
+            ) || vocab_contains(PERSON_STEMS, word)
+                || vocab_contains(TITLE_PERSON_STEMS, word)
             {
                 return true;
             }
@@ -8279,6 +8394,265 @@ fn supplement34_category_uncached(seg: &str) -> Option<bool> {
                         "xyz" | "foo" | "bar" | "baz" | "qux" | "abc" | "asdf" | "qwerty"
                     ))
         }
+        // Supplement37 category alike, leak shapes
+        // first: an agent opening (`proxy`,
+        // `delegate`, `beneficiary`,
+        // `representative`) carrying any complete
+        // place/topic residue (`beneficiaryportal`,
+        // `delegatezone`, `representativecastle`)
+        // judges identity whole like its person
+        // twins, never the exact-info boundary
+        // (`proxyinfo`) flipping the compound; a
+        // person opening carrying a neighbouring
+        // topic residue (`mechanicspa`,
+        // `bodyguardalmanac`, `officerspinning`,
+        // `scientistoffice`, `scientistaddresses`)
+        // judges whole, never a chopped boundary
+        // parse (`mechanics` plus `pa`) flipping
+        // it; a person final segment behind any
+        // complete head (`browserofficerinfo`,
+        // `generalofficerpage`, `marketofficerpage`)
+        // judges identity whatever the head
+        // spelling; `houses` carrying a complete
+        // residue (`housesnursery`, `housesnet`)
+        // agrees in every sink. The disclosed
+        // benign boundary stands exactly as pinned:
+        // exact-info agent forms, hobby residue,
+        // metadata residue, passphrase residue,
+        // unknown-plural address forms and the
+        // keyboard site form are followups, never
+        // silently flipped here.
+        {
+            let residue_boundary = |residue: &str| {
+                matches!(
+                    residue,
+                    "info"
+                        | "hobby"
+                        | "menu"
+                        | "correcthorse"
+                        | "name"
+                        | "nameid"
+                        | "names"
+                        | "id"
+                        | "ids"
+                        | "uuid"
+                        | "guid"
+                        | "udid"
+                        | "imei"
+                        | "meid"
+                        | "serial"
+                        | "version"
+                        | "versions"
+                        | "build"
+                        | "release"
+                        | "type"
+                        | "status"
+                        | "state"
+                        | "general"
+                        | "summary"
+                        | "bio"
+                        | "settings"
+                        | "today"
+                        | "volume"
+                ) || residue.ends_with("correcthorse")
+            };
+            for split in 3..=18.min(seg.len().saturating_sub(3)) {
+                let (opening, residue) = seg.split_at(split);
+                if residue.len() > 16 || residue_boundary(residue) {
+                    continue;
+                }
+                if matches!(
+                    opening,
+                    "proxy" | "delegate" | "beneficiary" | "representative"
+                ) {
+                    // Any bounded residue segment whole
+                    // (`gym` carries no vowel), outside
+                    // the boundary above.
+                    return Some(true);
+                }
+                if opening == "houses"
+                    && !matches!(
+                        residue,
+                        "address"
+                            | "addresses"
+                            | "meadowaddresses"
+                            | "site"
+                            | "ite"
+                            | "home"
+                            | "book"
+                            | "page"
+                            | "info"
+                            | "profile"
+                            | "details"
+                            | "record"
+                            | "contact"
+                            | "data"
+                            | "list"
+                            | "card"
+                            | "file"
+                    )
+                {
+                    return Some(true);
+                }
+                if !opening.ends_with('s')
+                    && s35_person_opening(opening)
+                    && matches!(
+                        residue,
+                        "spa" | "almanac" | "spinning" | "office" | "addresses"
+                    )
+                {
+                    return Some(true);
+                }
+            }
+            // Person final segment behind any head,
+            // topic suffix alike.
+            for suffix in [
+                "addresses",
+                "address",
+                "profile",
+                "details",
+                "record",
+                "contact",
+                "portal",
+                "compass",
+                "guide",
+                "info",
+                "page",
+                "site",
+                "home",
+                "book",
+                "data",
+                "list",
+                "card",
+                "file",
+                "hub",
+                "zone",
+                "corner",
+                "office",
+                "spinning",
+                "spa",
+                "almanac",
+                "nursery",
+                "net",
+                "web",
+            ] {
+                if let Some(stem) = seg.strip_suffix(suffix) {
+                    if stem.len() >= 6
+                        && (3..=stem.len().saturating_sub(3)).any(|split| {
+                            let (head, final_segment) = stem.split_at(split);
+                            head.len() >= 3
+                                && !s35_pinned_stand(final_segment)
+                                && (matches!(
+                                    final_segment,
+                                    "officer"
+                                        | "officers"
+                                        | "captain"
+                                        | "manager"
+                                        | "clerk"
+                                        | "colleague"
+                                        | "vendor"
+                                        | "spy"
+                                        | "nun"
+                                        | "actress"
+                                        | "partner"
+                                        | "executive"
+                                        | "deputy"
+                                        | "waitress"
+                                        | "reader"
+                                        | "editor"
+                                        | "author"
+                                        | "client"
+                                        | "agent"
+                                        | "artist"
+                                        | "companion"
+                                        | "champion"
+                                        | "customer"
+                                        | "friend"
+                                        | "manufacturer"
+                                        | "player"
+                                        | "fan"
+                                        | "viewer"
+                                        | "host"
+                                        | "candidate"
+                                        | "witness"
+                                        | "tenant"
+                                        | "migrant"
+                                        | "werewolf"
+                                        | "owner"
+                                        | "admiral"
+                                        | "scientist"
+                                        | "pianist"
+                                        | "mechanic"
+                                        | "architect"
+                                        | "knight"
+                                        | "surgeon"
+                                        | "marshal"
+                                        | "detective"
+                                        | "paramedic"
+                                        | "villain"
+                                        | "pirate"
+                                        | "viking"
+                                        | "athlete"
+                                        | "samurai"
+                                        | "entrepreneur"
+                                        | "marine"
+                                        | "recruit"
+                                        | "cadet"
+                                        | "patron"
+                                        | "coach"
+                                        | "umpire"
+                                        | "audience"
+                                        | "crowd"
+                                        | "crew"
+                                        | "staff"
+                                        | "faculty"
+                                        | "alumni"
+                                        | "graduate"
+                                        | "critic"
+                                        | "celebrity"
+                                        | "star"
+                                        | "idol"
+                                        | "legend"
+                                        | "suspect"
+                                        | "plaintiff"
+                                        | "victim"
+                                        | "criminal"
+                                        | "thief"
+                                        | "burglar"
+                                        | "assassin"
+                                        | "rebel"
+                                        | "exile"
+                                        | "motorist"
+                                        | "guardian"
+                                        | "mermaid"
+                                        | "dragon"
+                                        | "parent"
+                                        | "child"
+                                        | "husband"
+                                        | "cousin"
+                                        | "member"
+                                        | "guest"
+                                        | "queen"
+                                        | "king"
+                                        | "lord"
+                                        | "lady"
+                                ) || vocab_contains(PERSON_STEMS, final_segment)
+                                    || vocab_contains(TITLE_PERSON_STEMS, final_segment))
+                                && !matches!(
+                                    head,
+                                    "keyboard"
+                                        | "tokenring"
+                                        | "secretmenu"
+                                        | "motherboard"
+                                        | "daughterboard"
+                                )
+                        })
+                    {
+                        return Some(true);
+                    }
+                }
+            }
+        }
         // A known ordinary compound parse
         // (`generalcompass`, `bananaguide`,
         // `guardaddress`, `writerinfo`) or a
@@ -8453,8 +8827,8 @@ fn supplement34_category_uncached(seg: &str) -> Option<bool> {
                         | "opinion"
                 )
                 || ordinary_exact_word(head)
-                || UNKNOWN_NOUN_HEADS.contains(&head)
-                || ORDINARY_HEADS.contains(&head)
+                || vocab_contains(UNKNOWN_NOUN_HEADS, head)
+                || vocab_contains(ORDINARY_HEADS, head)
                 || topic_suffix_word(head)
                 || pinned_ordinary_segment_sequence(head)
                 || s35_pinned_stand(head)
@@ -8482,11 +8856,11 @@ fn supplement34_category_uncached(seg: &str) -> Option<bool> {
                         && residue.strip_prefix('s').is_some_and(|rest| {
                             ordinary_exact_word(rest)
                                 || topic_suffix_word(rest)
-                                || RESIDUE_MORPHEMES.contains(&rest)
+                                || vocab_contains(RESIDUE_MORPHEMES, rest)
                         }))
                     && (ordinary_exact_word(residue)
                         || topic_suffix_word(residue)
-                        || RESIDUE_MORPHEMES.contains(&residue)
+                        || vocab_contains(RESIDUE_MORPHEMES, residue)
                         || matches!(
                             residue,
                             "info"
@@ -8644,7 +9018,7 @@ fn supplement34_category_uncached(seg: &str) -> Option<bool> {
                                 && (known_head(first) || ordinary_fragment_word(first))
                                 && (ordinary_exact_word(rest)
                                     || topic_suffix_word(rest)
-                                    || RESIDUE_MORPHEMES.contains(&rest)
+                                    || vocab_contains(RESIDUE_MORPHEMES, rest)
                                     || matches!(
                                         rest,
                                         "info"
@@ -8699,8 +9073,8 @@ fn supplement34_category_uncached(seg: &str) -> Option<bool> {
                     ]
                     .iter()
                     .any(|stem| word.contains(stem)))
-                || PERSON_STEMS.contains(&word)
-                || TITLE_PERSON_STEMS.contains(&word)
+                || vocab_contains(PERSON_STEMS, word)
+                || vocab_contains(TITLE_PERSON_STEMS, word)
                 || matches!(
                     word,
                     "captain"
@@ -9035,7 +9409,7 @@ fn supplement34_category_uncached(seg: &str) -> Option<bool> {
             seg.strip_prefix(head)
                 .is_some_and(|residue| residue == "site" || residue.ends_with("site"))
         });
-        let known_word_whole = (ORDINARY_EXACT_WORDS.contains(&seg)
+        let known_word_whole = (vocab_contains(ORDINARY_EXACT_WORDS, seg)
             && !credential_stem(seg)
             && ![
                 "secret",
@@ -9051,8 +9425,8 @@ fn supplement34_category_uncached(seg: &str) -> Option<bool> {
             ]
             .iter()
             .any(|stem| seg.contains(stem)))
-            || PERSON_STEMS.contains(&seg)
-            || TITLE_PERSON_STEMS.contains(&seg)
+            || vocab_contains(PERSON_STEMS, seg)
+            || vocab_contains(TITLE_PERSON_STEMS, seg)
             || matches!(
                 seg,
                 "guidebooks"
@@ -9614,7 +9988,7 @@ fn supplement34_category_uncached(seg: &str) -> Option<bool> {
         }
         (pinned_ordinary_segment_sequence(word)
             && !(word.len() > 10 && ordinary_fragment_word(word)))
-            || (ORDINARY_EXACT_WORDS.contains(&word)
+            || (vocab_contains(ORDINARY_EXACT_WORDS, word)
                 && !matches!(
                     word,
                     "keyboard"
@@ -9628,8 +10002,8 @@ fn supplement34_category_uncached(seg: &str) -> Option<bool> {
                         | "patient"
                         | "artist"
                 ))
-            || UNKNOWN_NOUN_HEADS.contains(&word)
-            || (ORDINARY_HEADS.contains(&word) && !pinned_stand_opening(word))
+            || vocab_contains(UNKNOWN_NOUN_HEADS, word)
+            || (vocab_contains(ORDINARY_HEADS, word) && !pinned_stand_opening(word))
             || matches!(
                 word,
                 "adapter"
@@ -10058,8 +10432,8 @@ fn supplement34_category_uncached(seg: &str) -> Option<bool> {
     fn known_residue_word(residue: &str) -> bool {
         topic_suffix_word(residue)
             || known_ordinary_word(residue)
-            || UNKNOWN_NOUN_HEADS.contains(&residue)
-            || RESIDUE_MORPHEMES.contains(&residue)
+            || vocab_contains(UNKNOWN_NOUN_HEADS, residue)
+            || vocab_contains(RESIDUE_MORPHEMES, residue)
             || matches!(
                 residue,
                 "info"
@@ -13981,7 +14355,7 @@ fn supplement30_ordinary_final_segment(seg: &str) -> bool {
             // ordinary final segment flipping it.
             let head_complete = pinned_ordinary_segment_sequence(head)
                 || matches!(head, "keyboard" | "tokenring" | "secretmenu")
-                || ORDINARY_HEADS.contains(&head)
+                || vocab_contains(ORDINARY_HEADS, head)
                 || DEVICE_ROLE_STEMS.contains(&head);
             // Final segment whole only (`winning`,
             // `pine`, `nurse`): a compound final
@@ -14021,9 +14395,9 @@ fn supplement30_ordinary_final_segment(seg: &str) -> bool {
                 && !final_segment.ends_with("id")
                 && !final_segment.ends_with("tag")
                 && !final_segment.ends_with("mac")
-                && (ORDINARY_EXACT_WORDS.contains(&final_segment)
-                    || UNKNOWN_NOUN_HEADS.contains(&final_segment)
-                    || ORDINARY_HEADS.contains(&final_segment)
+                && (vocab_contains(ORDINARY_EXACT_WORDS, final_segment)
+                    || vocab_contains(UNKNOWN_NOUN_HEADS, final_segment)
+                    || vocab_contains(ORDINARY_HEADS, final_segment)
                     || DEVICE_ROLE_STEMS.contains(&final_segment)
                     || ordinary_exact_word(final_segment)
                     || ordinary_fragment_word(final_segment)
@@ -14546,7 +14920,7 @@ fn unknown_head_ordinary_compound_label(seg: &str) -> bool {
             // whole, never an ordinary compound
             // flipping on the split spelling.
             && !(!ordinary_exact_word(head)
-                && !UNKNOWN_NOUN_HEADS.contains(&head)
+                && !vocab_contains(UNKNOWN_NOUN_HEADS, head)
                 && (CATEGORY_EXACT_LABELS
                     .iter()
                     .chain(TITLE_PERSON_STEMS.iter())
@@ -14564,7 +14938,7 @@ fn unknown_head_ordinary_compound_label(seg: &str) -> bool {
             // `chenmanagement`) is fragment material
             // of a longer word, never an ordinary
             // residue flipping the compound.
-            && (ORDINARY_EXACT_WORDS.contains(&residue)
+            && (vocab_contains(ORDINARY_EXACT_WORDS, residue)
                 && !matches!(
                     residue,
                     "banana"
@@ -17981,7 +18355,7 @@ fn residue_sequence_compound_uncached(seg: &str) -> Option<(bool, bool, bool)> {
                     && !noun_head
                     && (ordinary_exact_word(head)
                         || compound_parse
-                        || ORDINARY_HEADS.contains(&head)
+                        || vocab_contains(ORDINARY_HEADS, head)
                         || DEVICE_ROLE_STEMS.contains(&head))
                     && head_end
                         >= *identity_stem_prefix_len
@@ -18028,7 +18402,7 @@ fn residue_sequence_compound_uncached(seg: &str) -> Option<(bool, bool, bool)> {
                 && !noun_head
                 && (ordinary_exact_word(head)
                     || compound_parse
-                    || ORDINARY_HEADS.contains(&head)
+                    || vocab_contains(ORDINARY_HEADS, head)
                     || DEVICE_ROLE_STEMS.contains(&head))
                 && head_end
                     >= *identity_stem_prefix_len
@@ -18119,6 +18493,14 @@ struct CompoundClass {
 }
 
 fn compound_class(seg: &str) -> CompoundClass {
+    // A segment past the longest compound label
+    // spelling (repeated-residue labels judge whole
+    // to a few hundred chars) is flood material,
+    // never a compound label: judging every split
+    // of a joined-segment concat was quadratic.
+    if seg.len() > 512 && seg.bytes().all(|b| b.is_ascii_lowercase()) {
+        return CompoundClass::default();
+    }
     thread_local! {
         static CLASS_CACHE: std::cell::RefCell<std::collections::HashMap<String, CompoundClass>> =
             std::cell::RefCell::new(std::collections::HashMap::new());
@@ -18832,6 +19214,33 @@ pub(crate) fn compound_label_category(seg: &str) -> bool {
 /// compound whole, and a passphrase compound
 /// (`correcthorse`) carries no benign modifier head.
 pub(crate) fn ordinary_label_whole(seg: &str) -> bool {
+    // Memoised per segment, bounded cache: flood
+    // repeats judge once.
+    thread_local! {
+        static ORDINARY_LABEL_WHOLE_CACHE: std::cell::RefCell<std::collections::HashMap<String, bool>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    if seg.len() <= 64 {
+        if let Some(cached) =
+            ORDINARY_LABEL_WHOLE_CACHE.with(|cache| cache.borrow().get(seg).copied())
+        {
+            return cached;
+        }
+    }
+    let judged = ordinary_label_whole_uncached(seg);
+    if seg.len() <= 64 {
+        ORDINARY_LABEL_WHOLE_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.len() >= 8192 {
+                cache.clear();
+            }
+            cache.insert(seg.to_string(), judged);
+        });
+    }
+    judged
+}
+
+fn ordinary_label_whole_uncached(seg: &str) -> bool {
     if seg.len() < 7
         || !seg.bytes().all(|b| b.is_ascii_lowercase())
         || identity_label_segment(seg)
@@ -18858,9 +19267,9 @@ pub(crate) fn ordinary_label_whole(seg: &str) -> bool {
             && !(category_identity_head(head)
                 && !title_person_exact(head)
                 && !ordinary_exact_word(head))
-            && (UNKNOWN_NOUN_HEADS.contains(&residue_singular.as_str())
-                || ORDINARY_EXACT_WORDS.contains(&residue_singular.as_str())
-                || RESIDUE_MORPHEMES.contains(&residue_singular.as_str()))
+            && (vocab_contains(UNKNOWN_NOUN_HEADS, residue_singular.as_str())
+                || vocab_contains(ORDINARY_EXACT_WORDS, residue_singular.as_str())
+                || vocab_contains(RESIDUE_MORPHEMES, residue_singular.as_str()))
             && !matches!(
                 residue_singular.as_str(),
                 "ship"
@@ -19054,7 +19463,7 @@ fn ordinary_label_segment(seg: &str) -> bool {
             .last()
             .is_some_and(|c| matches!(c, 'a' | 'e' | 'i' | 'o' | 'u'))
     });
-    vowel_re || RESIDUE_MORPHEMES.contains(&seg)
+    vowel_re || vocab_contains(RESIDUE_MORPHEMES, seg)
 }
 
 /// Every prefix end of a segment that spells a
@@ -19615,7 +20024,7 @@ fn glued_label_tail_split_uncached(seg: &str) -> Option<usize> {
                 || exact_stem_label(head, PERSON_STEMS)
                 || (agent_suffix(head)
                     && !ordinary_exact_word(head)
-                    && !ORDINARY_HEADS.contains(&head)
+                    && !vocab_contains(ORDINARY_HEADS, head)
                     && !DEVICE_ROLE_STEMS.contains(&head));
             if !complete_identity_head {
                 return None;
@@ -20139,8 +20548,8 @@ fn glued_digit_tail_segment_uncached(seg: &str) -> bool {
             && compound_label_category(seg);
         return !(ordinary_digit_whole
             || benign_topic_follower(alpha)
-            || RESIDUE_MORPHEMES.contains(&alpha)
-            || ORDINARY_HEADS.contains(&alpha)
+            || vocab_contains(RESIDUE_MORPHEMES, alpha)
+            || vocab_contains(ORDINARY_HEADS, alpha)
             || DEVICE_ROLE_STEMS.contains(&alpha)
             || matches!(alpha, "set" | "board" | "ring" | "menu" | "phone"));
     }
@@ -34040,6 +34449,218 @@ mod supplement_tests {
             "stateinfo",
             "cookbook",
             "cookhomeaddresses",
+            "hostnameid",
+            "mental",
+            "kingdom",
+            "hostname",
+        ] {
+            for input in [
+                format!("{label}=correcthorse"),
+                format!("{label} correcthorse"),
+                format!("{label}%20correcthorse"),
+                format!("{label}=menu"),
+                format!("{label} page"),
+                label.to_string(),
+            ] {
+                assert_eq!(redact_secret_shapes(&input), input, "{input} boundary");
+            }
+            assert!(
+                !crate::is_sensitive_property(label),
+                "{label} property boundary"
+            );
+            assert_eq!(
+                crate::redact_bare_text_capped(&format!("{label} correcthorse"), 512),
+                format!("{label} correcthorse"),
+                "{label} capped boundary"
+            );
+        }
+    }
+
+    #[test]
+    fn supplement37_agent_head_topic_sink_pins() {
+        // Agent openings, person finals behind any
+        // head, neighbouring topic residues and
+        // houses compounds judge identity whole in
+        // every sink, label preserved, benign
+        // follower exact. The disclosed benign
+        // boundary below stands whole exactly as
+        // pinned; hobby, keyboard-site and
+        // unknown-plural address residuals are
+        // followups, not flipped here.
+        let mut mask_labels: Vec<String> = Vec::new();
+        for opening in ["proxy", "delegate", "beneficiary", "representative"] {
+            for suffix in [
+                "portal",
+                "hub",
+                "zone",
+                "corner",
+                "world",
+                "desk",
+                "line",
+                "point",
+                "view",
+                "watch",
+                "link",
+                "net",
+                "web",
+                "place",
+                "room",
+                "hall",
+                "house",
+                "office",
+                "center",
+                "base",
+                "post",
+                "forum",
+                "board",
+                "panel",
+                "channel",
+                "feed",
+                "wire",
+                "gazette",
+                "tribune",
+                "chronicle",
+                "beacon",
+                "signal",
+                "atlas",
+                "almanac",
+                "register",
+                "roster",
+                "census",
+                "index",
+                "directory",
+                "guide",
+                "manual",
+                "handbook",
+                "tower",
+                "castle",
+                "fortress",
+                "mansion",
+                "spa",
+                "gym",
+                "nursery",
+                "library",
+                "gallery",
+                "bakery",
+                "garage",
+                "winery",
+                "brewery",
+                "refinery",
+                "monastery",
+                "priory",
+                "infirmary",
+                "dispensary",
+                "cemetery",
+                "cottage",
+                "pottery",
+                "tannery",
+                "address",
+                "addresses",
+                "page",
+                "site",
+                "home",
+                "book",
+                "profile",
+                "contact",
+            ] {
+                mask_labels.push(format!("{opening}{suffix}"));
+            }
+        }
+        for label in [
+            "browserofficerinfo",
+            "browserofficeraddress",
+            "browserofficerpage",
+            "browserofficersite",
+            "browserofficerhome",
+            "browserofficerbook",
+            "browserofficerprofile",
+            "browserofficercontact",
+            "archiveofficerinfo",
+            "officeofficerinfo",
+            "generalofficeraddress",
+            "generalofficerpage",
+            "portofficeraddress",
+            "serviceofficerpage",
+            "groupofficeraddress",
+            "bayofficerpage",
+            "streetofficeraddress",
+            "marketofficerpage",
+            "farmofficerpage",
+            "bookingofficerpage",
+            "deskofficerpage",
+            "committeeofficerpage",
+            "meetingofficerpage",
+            "missionofficerpage",
+            "schoolofficerpage",
+            "hospitalofficerpage",
+            "libraryofficerpage",
+            "scientistoffice",
+            "scientistaddresses",
+            "pianistoffice",
+            "pianistaddresses",
+            "mechanicalmanac",
+            "mechanicspa",
+            "bodyguardalmanac",
+            "bodyguardspa",
+            "officerspinning",
+            "housesnursery",
+            "housesnet",
+        ] {
+            mask_labels.push(label.to_string());
+        }
+        for label in &mask_labels {
+            for input in [format!("{label}=menu"), format!("{label} page")] {
+                assert_eq!(redact_secret_shapes(&input), input, "{input} benign");
+            }
+            assert_eq!(
+                redact_secret_shapes(&format!("{label}=correcthorse")),
+                format!("{label}=[redacted]"),
+                "{label} assignment"
+            );
+            assert_eq!(
+                redact_secret_shapes(&format!("{label} correcthorse")),
+                format!("{label} [redacted]"),
+                "{label} spaced"
+            );
+            assert_eq!(
+                redact_secret_shapes(&format!("{label}%20correcthorse")),
+                format!("{label}%20[redacted]"),
+                "{label} encoded"
+            );
+            assert_eq!(redact_secret_shapes(label), *label, "{label} standalone");
+            assert!(crate::is_sensitive_property(label), "{label} property");
+            assert_eq!(
+                crate::redact_bare_text_capped(&format!("{label} correcthorse"), 512),
+                format!("{label} [redacted]"),
+                "{label} capped"
+            );
+        }
+        for label in [
+            "generalcompass",
+            "bananaguide",
+            "archiveguide",
+            "keyboardsite",
+            "keyboardwritersite",
+            "guardaddress",
+            "writerinfo",
+            "captainhobby",
+            "teamhobby",
+            "candidatehobby",
+            "mechanicsaddresses",
+            "knightsaddresses",
+            "housesaddresses",
+            "mechanicsmeadowaddresses",
+            "housesmeadowaddresses",
+            "knightsmeadowaddresses",
+            "shippinginfo",
+            "guidebook",
+            "proxyinfo",
+            "delegateinfo",
+            "beneficiaryinfo",
+            "representativeinfo",
+            "representativehobby",
+            "stateinfo",
+            "cookbook",
             "hostnameid",
             "mental",
             "kingdom",
