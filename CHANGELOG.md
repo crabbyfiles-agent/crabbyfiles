@@ -19,6 +19,31 @@ AI-assisted. No new dependencies.
   the agent `list_local_search_engines` read is audited
   (counts only) on success and refusal alike.
 
+### Explorer: MP4/M4A/MOV tag editing
+
+AI-assisted. No new dependencies.
+
+- MP4, M4A and MOV files now carry editable Details fields
+  like MP3/FLAC/Ogg already did: Title, Artist, Album,
+  Year, Track, Genre, Composer and Comment read, edit,
+  batch-edit and strip through the iTunes-style
+  `meta/ilst` atoms (with album-artist, legacy genre-index
+  and QuickTime user-data read fallbacks), unknown atoms
+  and cover art preserved, and chunk offsets shifted with
+  the rebuilt `moov` so faststart files keep playing.
+  Fragmented MP4 files, files with more than one metadata
+  copy, and files whose chunk-offset boxes sit outside the
+  expected shape refuse rewrites by name instead of risking
+  stale copies or absolute offsets. All-tags strip also
+  drops non-structural user-data entries (including GPS
+  location), removes the XMP packet wherever it sits, and
+  zeroes free/skip padding so an old metadata copy left in
+  padding is not recoverable. Classic QuickTime MOV files
+  without an `ftyp` box are recognised too. Preview shows
+  the tag fields for faststart files of any size, and M4A
+  files report as audio. VM tests only;
+  real-producer and Windows/macOS proof owed
+  (docs/TESTING_BACKLOG.md).
 
 ### Browser: appearance settings (accent palette + rail density)
 
