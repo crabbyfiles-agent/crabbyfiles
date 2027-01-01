@@ -2137,6 +2137,44 @@ and does not imply that every planned asset shipped.
       this box stays unchecked; the icon-
       cache `index.theme` gap named earlier
       also remains.)
+      (2027-01-01 reload-plugins-depth
+      proof, main `ed0b451a6`: offline
+      release `crabbyfiles` (cargo-fresh)
+      under Xvfb 1280x800, fresh HOME,
+      wizard suppressed, index/nearby/watch
+      disabled, `alpha.txt`/`beta.txt`
+      fixture, bounded scratch
+      `CRABBY_PLUGINS_DIR` seeded with one
+      broken `plugin.toml` manifest,
+      synthetic X11 `XSendEvent` keys,
+      raw-frame SHA-256 hashes (ffmpeg
+      x11grab, grayscale) and on-disk
+      assertions, run twice with identical
+      outcomes, 10/10 checks both runs —
+      baseline frame stable across two
+      captures, command palette "Reload
+      Plugins" opened (frame changed) and
+      Enter reloaded with the broken
+      manifest present (status frame
+      changed from baseline), removing the
+      broken manifest externally and
+      reloading again changed the frame
+      from the broken-reload frame, a
+      second clean reload reproduced the
+      exact clean-reload frame hash
+      (idempotent), plugins dir empty,
+      fixture byte-identical, alive at end
+      (RSS 25,780 / 28,552 kB). Frame
+      hashes differ between runs because
+      the scratch path shown in the window
+      differs; outcomes are the identical
+      part. Loading or invoking a valid
+      plugin was not exercised. Hands-on
+      smoke in a real desktop session is
+      still owed, so this box stays
+      unchecked; the icon-cache
+      `index.theme` gap named earlier also
+      remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
