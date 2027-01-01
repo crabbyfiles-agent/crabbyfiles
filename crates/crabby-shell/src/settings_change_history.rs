@@ -566,7 +566,14 @@ pub(crate) fn credential_escape_at(text: &str) -> Option<(usize, char)> {
         return Some((3, char::from(value)));
     }
     if text.starts_with("&#") {
-        let end = text[..text.len().min(12)].find(';')?;
+        // Bound by bytes without slicing inside a character:
+        // a multibyte body (`&#` plus euro signs) can put byte
+        // 12 inside a char, and that malformed shape must be
+        // judged, never panic.
+        let end = text
+            .char_indices()
+            .take_while(|(index, _)| *index < 12)
+            .find_map(|(index, c)| (c == ';').then_some(index))?;
         let body = &text[2..end];
         let value = if let Some(hex) = body.strip_prefix(['x', 'X']) {
             u32::from_str_radix(hex, 16).ok()?
@@ -574,6 +581,85 @@ pub(crate) fn credential_escape_at(text: &str) -> Option<(usize, char)> {
             body.parse::<u32>().ok()?
         };
         return char::from_u32(value).map(|decoded| (end + 1, decoded));
+    }
+    None
+}
+
+/// Byte and char length of an escape-shaped shield at the
+/// head of `text`: a malformed percent/entity spelling
+/// (`%zz`, `&#zz;`, `&#` plus multibyte symbols) or a valid
+/// escape whose decoded char cannot continue a word. A
+/// shield carries no name letters of its own, so judgement
+/// drops it and the surrounding name judges as spelled:
+/// `pass&#` plus euro signs plus `=value` is the `pass`
+/// marker with an assignment, and the benign twin
+/// `passage&#` plus euro signs plus `=west` stays exact.
+/// Encoded assignment/space separators are not shields;
+/// the lookahead judges those as their decoded twin.
+pub(crate) fn credential_escape_shield_len(text: &str) -> Option<(usize, usize)> {
+    if let Some((len, decoded)) = credential_escape_at(text) {
+        if matches!(decoded, '=' | ':' | ' ') {
+            return None;
+        }
+        return Some((len, len));
+    }
+    let shield_symbol = |c: char| {
+        !c.is_alphanumeric()
+            && !c.is_whitespace()
+            && !matches!(
+                c,
+                '=' | ':' | ',' | ';' | '[' | ']' | '(' | ')' | '"' | '\''
+            )
+    };
+    if let Some(rest) = text.strip_prefix("&#") {
+        // A terminated malformed entity is one shield however
+        // its body is spelled, bounded by chars so a
+        // multibyte body never slices inside a character.
+        if let Some((index, _)) = rest
+            .char_indices()
+            .take(16)
+            .find(|(_, c)| *c == ';' || c.is_whitespace() || matches!(c, '=' | ':'))
+            .filter(|(_, c)| *c == ';')
+        {
+            let byte_len = 2 + index + 1;
+            return Some((byte_len, text[..byte_len].chars().count()));
+        }
+        let mut byte_len = 2usize;
+        let mut char_len = 2usize;
+        for c in rest.chars() {
+            if !shield_symbol(c) {
+                break;
+            }
+            byte_len += c.len_utf8();
+            char_len += 1;
+        }
+        return Some((byte_len, char_len));
+    }
+    if let Some(rest) = text.strip_prefix('%') {
+        let mut byte_len = 1usize;
+        let mut char_len = 1usize;
+        let mut chars = rest.chars().peekable();
+        if chars.peek().is_some_and(|c| shield_symbol(*c)) {
+            for c in chars {
+                if !shield_symbol(c) {
+                    break;
+                }
+                byte_len += c.len_utf8();
+                char_len += 1;
+            }
+        } else {
+            // A malformed percent body is two chars, judged
+            // as no letters (`passage%zz=west` stays exact,
+            // `pa%zzss=value` is the `pass` marker).
+            for c in chars.take(2) {
+                if c.is_whitespace() || matches!(c, '=' | ':' | ',' | ';') {
+                    break;
+                }
+                byte_len += c.len_utf8();
+                char_len += 1;
+            }
+        }
+        return Some((byte_len, char_len));
     }
     None
 }
@@ -591,6 +677,11 @@ pub(crate) fn decode_credential_escapes(text: &str) -> String {
         while !rest.is_empty() {
             if let Some((len, decoded)) = credential_escape_at(rest) {
                 out.push(decoded);
+                rest = &rest[len..];
+                changed = true;
+            } else if let Some((len, _)) = credential_escape_shield_len(rest) {
+                // Malformed escape shield: no name letters,
+                // dropped for judgement only.
                 rest = &rest[len..];
                 changed = true;
             } else {
@@ -671,7 +762,17 @@ fn redact_credentials(text: &str) -> String {
                     {
                         j += len;
                     }
-                    _ => break,
+                    // Escape-shaped shield inside or after
+                    // the name (`pass&#` plus multibyte
+                    // symbols plus `=value`): part of the
+                    // marker spelling, no name letters, so
+                    // the assignment/value after it judges
+                    // against the name as spelled and the
+                    // benign twin stays exact.
+                    _ => match credential_escape_shield_len(&text[byte_at(j)..]) {
+                        Some((_, char_len)) => j += char_len,
+                        None => break,
+                    },
                 }
             } else {
                 break;
@@ -3474,6 +3575,69 @@ mod pin_tests {
         assert_eq!(bounded_echo("passage=west"), "passage=west");
         assert_eq!(bounded_echo("cookie recipe"), "cookie recipe");
         assert_eq!(bounded_echo("session count=3"), "session count=3");
+        // Malformed multibyte entity shield: byte 12 falls
+        // inside a euro sign, so the bounded entity scan must
+        // judge by char boundary, never panic, and the shield
+        // carries no name letters in any sink or order.
+        for echo in [
+            "pass&#\u{20ac}\u{20ac}\u{20ac}\u{20ac}=hunter2secret",
+            "pa&#\u{20ac}\u{20ac}\u{20ac}\u{20ac}ss=hunter2secret",
+            "pass&#\u{20ac}\u{20ac}\u{20ac}\u{20ac} hunter2secret",
+            "pass%zz=hunter2secret",
+            "pass&#zz;=hunter2secret",
+            "pa%zzss=hunter2secret",
+            "pass&#\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}=hunter2secret",
+            "pass&#\u{1f600}\u{1f600}\u{1f600}=hunter2secret",
+            "pass%\u{20ac}\u{20ac}\u{20ac}\u{20ac}=hunter2secret",
+        ] {
+            let rendered = bounded_echo(echo);
+            assert!(
+                !rendered.contains("hunter2secret") && rendered.contains("[redacted]"),
+                "{echo:?} echoed: {rendered}"
+            );
+            for (old, new) in [(Some(echo), Some("direct")), (Some("direct"), Some(echo))] {
+                let j = journal_with("theme", old, new);
+                assert!(j.entries()[0].redacted, "{echo:?} journaled in the clear");
+                assert!(!j.to_text().contains("hunter2secret"));
+            }
+            let snap: BTreeMap<String, String> = [("theme".to_string(), echo.to_string())]
+                .into_iter()
+                .collect();
+            assert!(!export_redacted(&snap).contains("hunter2secret"));
+        }
+        let shield_key = "pass&#\u{20ac}\u{20ac}\u{20ac}\u{20ac}";
+        assert!(is_sensitive_key(shield_key));
+        // The shield key itself is refused as a journal key
+        // (never sanitized into a cleaner identity) and
+        // redacts in export.
+        let mut j = SettingsJournal::new();
+        assert!(j
+            .record(
+                shield_key,
+                Some("direct"),
+                Some("hunter2secret"),
+                ChangeSource::User,
+                1,
+            )
+            .is_err());
+        let snap: BTreeMap<String, String> =
+            [(shield_key.to_string(), "hunter2secret".to_string())]
+                .into_iter()
+                .collect();
+        assert!(!export_redacted(&snap).contains("hunter2secret"));
+        for benign in [
+            "passage&#\u{20ac}\u{20ac}\u{20ac}\u{20ac}=west",
+            "keyboard&#\u{20ac}\u{20ac}\u{20ac}\u{20ac}=layout",
+            "theme&#\u{20ac}\u{20ac}\u{20ac}\u{20ac}=dark",
+            "passage%zz=west",
+            "passage&#zz;=west",
+            "passage%\u{20ac}\u{20ac}\u{20ac}\u{20ac}=west",
+        ] {
+            assert_eq!(bounded_echo(benign), benign);
+            let j = journal_with("theme", None, Some(benign));
+            assert!(!j.entries()[0].redacted, "{benign:?} wrongly redacted");
+            assert_eq!(j.entries()[0].describe(), format!("theme set to {benign}"));
+        }
         for echo in [
             "authorization: Bearer hunter2secret",
             "authorization: Basic hunter2secret",

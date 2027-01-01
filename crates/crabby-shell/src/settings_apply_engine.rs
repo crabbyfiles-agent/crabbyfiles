@@ -293,7 +293,19 @@ fn redact_credentials(text: &str) -> String {
                     {
                         j += len;
                     }
-                    _ => break,
+                    // Escape-shaped shield inside or after
+                    // the name (`pass&#` plus multibyte
+                    // symbols plus `=value`): part of the
+                    // marker spelling, no name letters, so
+                    // the assignment/value after it judges
+                    // against the name as spelled and the
+                    // benign twin stays exact.
+                    _ => match crate::settings_change_history::credential_escape_shield_len(
+                        &text[byte_at(j)..],
+                    ) {
+                        Some((_, char_len)) => j += char_len,
+                        None => break,
+                    },
                 }
             } else {
                 break;
@@ -5750,6 +5762,59 @@ mod hardening_tests {
         assert_eq!(bounded_echo("passage=west"), "passage=west");
         assert_eq!(bounded_echo("cookie recipe"), "cookie recipe");
         assert_eq!(bounded_echo("session count=3"), "session count=3");
+        // Malformed multibyte entity shield in argv and echo:
+        // char-boundary judgement, never a panic, split and
+        // assignment forms refuse with the executor seeing
+        // nothing; benign shield twins grant and echo exact.
+        for argv in [
+            vec![
+                "tool".to_string(),
+                "--pass&#\u{20ac}\u{20ac}\u{20ac}\u{20ac}".into(),
+                "hunter2secret".into(),
+            ],
+            vec![
+                "tool".to_string(),
+                "pass&#\u{20ac}\u{20ac}\u{20ac}\u{20ac}=hunter2secret".into(),
+            ],
+            vec![
+                "tool".to_string(),
+                "--pa&#\u{20ac}\u{20ac}\u{20ac}\u{20ac}ss".into(),
+                "hunter2secret".into(),
+            ],
+        ] {
+            let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+            let steps = vec![ApplyStep::new(plan("a", &argv_refs))];
+            let runner = MockRunner::new().on(&argv_refs, CommandOutput::ok(""));
+            assert!(matches!(
+                run_batch(&runner, &steps, BatchOptions::default(), NO_VERIFY),
+                Err(BatchError::CredentialMaterial("a"))
+            ));
+            assert!(runner.calls().is_empty(), "executor saw credential argv");
+            assert!(!format!("{:?}", steps[0]).contains("hunter2secret"));
+        }
+        assert!(order_steps(&[ApplyStep::new(plan(
+            "a",
+            &[
+                "tool",
+                "--passage&#\u{20ac}\u{20ac}\u{20ac}\u{20ac}",
+                "west"
+            ],
+        ))])
+        .is_ok());
+        for echo in [
+            "pass&#\u{20ac}\u{20ac}\u{20ac}\u{20ac}=hunter2secret",
+            "pa&#\u{20ac}\u{20ac}\u{20ac}\u{20ac}ss hunter2secret",
+        ] {
+            let rendered = bounded_echo(echo);
+            assert!(
+                !rendered.contains("hunter2secret") && rendered.contains("[redacted]"),
+                "{echo:?} echoed: {rendered}"
+            );
+        }
+        assert_eq!(
+            bounded_echo("passage&#\u{20ac}\u{20ac}\u{20ac}\u{20ac}=west"),
+            "passage&#\u{20ac}\u{20ac}\u{20ac}\u{20ac}=west"
+        );
         // Benign twins: boolean password policy, label text.
         let mut benign = plan(
             "accounts.require_password_on_wake",

@@ -228,7 +228,19 @@ fn redact_credentials(text: &str) -> String {
                     {
                         j += len;
                     }
-                    _ => break,
+                    // Escape-shaped shield inside or after
+                    // the name (`pass&#` plus multibyte
+                    // symbols plus `=value`): part of the
+                    // marker spelling, no name letters, so
+                    // the assignment/value after it judges
+                    // against the name as spelled and the
+                    // benign twin stays exact.
+                    _ => match crate::settings_change_history::credential_escape_shield_len(
+                        &text[byte_at(j)..],
+                    ) {
+                        Some((_, char_len)) => j += char_len,
+                        None => break,
+                    },
                 }
             } else {
                 break;
@@ -1976,6 +1988,32 @@ mod hardened_tests {
         assert_eq!(bounded_echo("passage=west"), "passage=west");
         assert_eq!(bounded_echo("cookie recipe"), "cookie recipe");
         assert_eq!(bounded_echo("session count=3"), "session count=3");
+        // Malformed multibyte entity shield in rows and echo:
+        // char-boundary judgement, never a panic; the row
+        // refuses without echoing the value and the benign
+        // shield twin echoes exact.
+        for bad in [
+            "settings://display/pass&#\u{20ac}\u{20ac}\u{20ac}\u{20ac}:hunter2secret",
+            "pass&#\u{20ac}\u{20ac}\u{20ac}\u{20ac}:hunter2secret",
+            "settings://display/pa&#\u{20ac}\u{20ac}\u{20ac}\u{20ac}ss:hunter2secret",
+        ] {
+            let err = parse_settings_deeplink(bad).unwrap_err();
+            assert!(!err.contains("hunter2secret"), "{bad:?} leaked: {err}");
+        }
+        for echo in [
+            "pass&#\u{20ac}\u{20ac}\u{20ac}\u{20ac}=hunter2secret",
+            "pa&#\u{20ac}\u{20ac}\u{20ac}\u{20ac}ss hunter2secret",
+        ] {
+            let rendered = bounded_echo(echo);
+            assert!(
+                !rendered.contains("hunter2secret") && rendered.contains("[redacted]"),
+                "{echo:?} echoed: {rendered}"
+            );
+        }
+        assert_eq!(
+            bounded_echo("passage&#\u{20ac}\u{20ac}\u{20ac}\u{20ac}=west"),
+            "passage&#\u{20ac}\u{20ac}\u{20ac}\u{20ac}=west"
+        );
         for shielded in [
             "pass\u{200b}word=hunter2",
             "password\u{200b}=hunter2",
