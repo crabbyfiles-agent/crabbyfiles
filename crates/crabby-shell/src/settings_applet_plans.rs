@@ -978,24 +978,17 @@ fn redact_credentials_window(text: &str, window_truncated: bool) -> (String, boo
         };
         if let Some(start) = authority {
             let after = &rest[start..];
+            // Authority ends only at whitespace, slash or
+            // backslash, `?`, `#`, or a quote/angle prose
+            // delimiter. Comma, semicolon, closing
+            // paren/bracket/brace, and apostrophe are valid
+            // inside userinfo, so they never terminate it:
+            // a secret containing one is still userinfo,
+            // and a literal marker's closing bracket cannot
+            // shield the fragment after it.
             let authority_end = after
                 .find(|c: char| {
-                    c.is_whitespace()
-                        || matches!(
-                            c,
-                            '/' | '\\'
-                                | '?'
-                                | '#'
-                                | ','
-                                | ';'
-                                | ')'
-                                | ']'
-                                | '}'
-                                | '"'
-                                | '\''
-                                | '<'
-                                | '>'
-                        )
+                    c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#' | '"' | '<' | '>')
                 })
                 .unwrap_or(after.len());
             if window_truncated && authority_end == after.len() {
@@ -4541,6 +4534,42 @@ mod hardening_tests {
             );
             assert!(plan_optimize(&[drive(name, "ext4")]).is_err(), "{name:?}");
         }
+        // Authority terminators are one category: comma,
+        // semicolon, closing paren/bracket/brace,
+        // apostrophe, and pipe are valid inside userinfo
+        // and never end the authority, short or straddling
+        // the window, and a literal marker inside the
+        // authority shields nothing after it.
+        for sep in [',', ';', ')', ']', '}', '\'', '|'] {
+            for shape in [
+                format!("https://user:hunter{sep}2zz@host.example/"),
+                format!("https://u@hunter{sep}2zz@host.example/"),
+                format!("https://u@hunter{sep}2zz{}@host.example/", "x".repeat(2000)),
+            ] {
+                for shown in [
+                    redact_credentials(&shape),
+                    bounded_echo(&shape),
+                    bounded_render(&shape, 32),
+                ] {
+                    assert!(!shown.contains("hunter"), "{shape:.60} -> {shown}");
+                    assert!(!shown.contains("xxxxxxxx"), "{shape:.60} -> {shown}");
+                }
+                assert!(contains_credential_material(&shape), "{shape:.60}");
+            }
+        }
+        for shape in [
+            "https://u@[redacted]hunter2zz@host.example/",
+            "https://[redacted][redacted]hunter2zz@host.example/",
+            "https://[redacted]hunter2zz@host.example/",
+        ] {
+            assert!(!redact_credentials(shape).contains("hunter"), "{shape}");
+            assert!(!bounded_echo(shape).contains("hunter"), "{shape}");
+            assert!(contains_credential_material(shape), "{shape}");
+        }
+        assert_eq!(
+            redact_credentials("https://user:hunter,2zz@host.example/path"),
+            "https://[redacted]@host.example/path"
+        );
         // Benign twins stay byte-exact, including benign
         // URLs/paths without userinfo and email-like text.
         for benign in [
@@ -4572,6 +4601,10 @@ mod hardening_tests {
             "12:30",
             "note:/path",
             "https://host.example:8080/path",
+            "(https://host.example)",
+            "https://host.example, keyboard",
+            "https://[::1]/path",
+            "https://[::1]",
             "\\\\server\\share@alice",
             "C:\\Users\\alice@host\\file",
         ] {

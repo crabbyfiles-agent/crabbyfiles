@@ -1013,25 +1013,18 @@ fn redact_credentials_window(original: &str, truncated: bool) -> String {
         let rest = slice(i, chars.len());
         if let Some(authority_at) = authority_start(rest) {
             let after = &rest[authority_at..];
+            // Authority ends only at whitespace, slash or
+            // backslash, `?`, `#`, or a quote/angle prose
+            // delimiter. Comma, semicolon, closing
+            // paren/bracket/brace, apostrophe, and pipe are
+            // valid inside userinfo, so they never
+            // terminate it: a secret containing one is
+            // still userinfo, and a literal marker's
+            // closing bracket cannot shield the fragment
+            // after it.
             let authority_end = after
                 .find(|c: char| {
-                    c.is_whitespace()
-                        || matches!(
-                            c,
-                            '/' | '\\'
-                                | '?'
-                                | '#'
-                                | ','
-                                | ';'
-                                | ')'
-                                | ']'
-                                | '}'
-                                | '>'
-                                | '<'
-                                | '"'
-                                | '\''
-                                | '|'
-                        )
+                    c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#' | '"' | '<' | '>')
                 })
                 .unwrap_or(after.len());
             if truncated && authority_end == after.len() && !after.is_empty() {
@@ -4609,6 +4602,58 @@ mod hardening_tests {
             assert!(modem(&format!("{shape} English"), "EC25")
                 .validate()
                 .is_err());
+        }
+        // Authority terminators are one category: comma,
+        // semicolon, closing paren/bracket/brace,
+        // apostrophe, and pipe are valid inside userinfo
+        // and never end the authority, short or straddling
+        // the window, and a literal marker inside the
+        // authority shields nothing after it.
+        for sep in [',', ';', ')', ']', '}', '\'', '|'] {
+            for shape in [
+                format!("https://user:hunter{sep}2zz@host.example/"),
+                format!("https://u@hunter{sep}2zz@host.example/"),
+                format!("https://u@hunter{sep}2zz{}@host.example/", "x".repeat(2000)),
+            ] {
+                for shown in [bounded_echo(&shape), bounded_render(&shape, 64)] {
+                    assert!(!shown.contains("hunter"), "{shape:.60} -> {shown}");
+                    assert!(!shown.contains("xxxxxxxx"), "{shape:.60} -> {shown}");
+                }
+                assert!(has_credential_material(&shape), "{shape:.60}");
+                assert!(
+                    !format!("{:?}", voice(&shape)).contains("hunter"),
+                    "{shape:.60}"
+                );
+                let err = ProbeError::InvalidPhoneNumber(shape.clone());
+                assert!(!err.to_string().contains("hunter"), "{err}");
+                assert!(!format!("{err:?}").contains("hunter"));
+            }
+        }
+        for shape in [
+            "https://u@[redacted]hunter2zz@host.example/",
+            "https://[redacted][redacted]hunter2zz@host.example/",
+            "https://[redacted]hunter2zz@host.example/",
+        ] {
+            assert!(!bounded_echo(shape).contains("hunter"), "{shape}");
+            assert!(has_credential_material(shape), "{shape}");
+            assert!(!format!("{:?}", voice(shape)).contains("hunter"), "{shape}");
+        }
+        assert!(
+            bounded_echo("https://user:hunter,2zz@host.example/path")
+                .starts_with("https://[redacted]@host.example/"),
+            "terminated authority keeps its host"
+        );
+        // Benign prose around a bare host and an IPv6
+        // literal stay byte-exact.
+        for benign in [
+            "(https://host.example)",
+            "https://host.example, keyboard",
+            "https://[::1]/path",
+            "https://[::1]",
+            "https://host.example/path",
+        ] {
+            assert_eq!(bounded_echo(benign), benign, "{benign}");
+            assert!(!has_credential_material(benign), "{benign}");
         }
         // A leet key is still a key, and a value that is the
         // next field's key judges on its own assignment.

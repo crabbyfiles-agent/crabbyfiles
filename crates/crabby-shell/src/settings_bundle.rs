@@ -1976,8 +1976,14 @@ pub fn value_has_url_credentials(value: &str) -> bool {
             });
         let after = &rest[pos + run..];
         if boundary {
+            // Authority ends only at whitespace, slash
+            // (backslashes normalized above), `?`, `#`, or
+            // a quote/angle prose delimiter. Comma,
+            // semicolon, closing paren/bracket/brace, and
+            // apostrophe are valid inside userinfo and
+            // never terminate it.
             let authority = after
-                .split(['/', '?', '#', ' ', '\t', '"', '\'', ',', ';', ')', ']', '}'])
+                .split(['/', '?', '#', ' ', '\t', '"', '<', '>'])
                 .next()
                 .unwrap_or("");
             // Userinfo is everything before the last '@' in
@@ -2088,10 +2094,16 @@ fn redact_detail(text: &str) -> String {
             colon + 1 + run
         };
         let after = &rest[authority_start..];
+        // Authority ends only at whitespace, slash or
+        // backslash, `?`, `#`, or a quote/angle prose
+        // delimiter. Comma, semicolon, closing
+        // paren/bracket/brace, and apostrophe are valid
+        // inside userinfo and never terminate it, so a
+        // literal marker's closing bracket cannot shield
+        // the fragment after it.
         let authority_end = after
             .find(|c: char| {
-                c.is_whitespace()
-                    || matches!(c, '/' | '\\' | '?' | '#' | ',' | ';' | ')' | ']' | '}')
+                c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#' | '"' | '<' | '>')
             })
             .unwrap_or(after.len());
         let at = after[..authority_end].rfind('@')?;
@@ -2513,10 +2525,14 @@ fn redact_window(text: &str, max_chars: usize) -> (String, bool) {
                 let authority = judged[start..]
                     .strip_prefix("[redacted]")
                     .unwrap_or(&judged[start..]);
+                // Same terminator category as
+                // `userinfo_range`: comma, semicolon,
+                // closing paren/bracket/brace, and
+                // apostrophe inside the authority do not
+                // terminate it.
                 let unterminated = !authority.is_empty()
                     && !authority.chars().any(|c| {
-                        c.is_whitespace()
-                            || matches!(c, '/' | '\\' | '?' | '#' | ',' | ';' | ')' | ']' | '}')
+                        c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#' | '"' | '<' | '>')
                     });
                 if unterminated {
                     judged.truncate(start);
@@ -6159,6 +6175,77 @@ mod bundle_residual_tests {
                 import_preview(&Config::new(), &import_line("note.text", &shape)).unwrap();
             assert_eq!(preview.refused, vec!["note.text"], "{shape}");
             assert!(preview.changed.is_empty(), "{shape}");
+        }
+        // Authority terminators are one category: comma,
+        // semicolon, closing paren/bracket/brace, and
+        // apostrophe are valid inside userinfo and never
+        // end the authority, short or straddling the
+        // window, and a literal marker inside the
+        // authority shields nothing after it. Display,
+        // contains, history, export, and import share the
+        // judgement.
+        let mut sep_shapes: Vec<String> = Vec::new();
+        for sep in [',', ';', ')', ']', '}', '\''] {
+            sep_shapes.push(format!("https://user:hunter{sep}2zz@host.example/"));
+            sep_shapes.push(format!("https://u@hunter{sep}2zz@host.example/"));
+            sep_shapes.push(format!(
+                "https://u@hunter{sep}2zz{}@host.example/",
+                "x".repeat(2000)
+            ));
+        }
+        sep_shapes.push("https://u@[redacted]hunter2zz@host.example/".into());
+        sep_shapes.push("https://[redacted][redacted]hunter2zz@host.example/".into());
+        sep_shapes.push("https://[redacted]hunter2zz@host.example/".into());
+        for shape in &sep_shapes {
+            assert!(value_has_url_credentials(shape), "{shape:.60}");
+            assert!(value_has_credential_shape(shape), "{shape:.60}");
+            for shown in [
+                bounded_echo(shape),
+                bounded_detail(shape, 256),
+                bounded_render(shape, 64),
+                history_line(1, "note.text", shape),
+                history_line(1, shape, "west"),
+                format!(
+                    "{:?}",
+                    HistoryEntry {
+                        unix_secs: 1,
+                        id: shape.clone(),
+                        value: "west".into(),
+                    }
+                ),
+                format!(
+                    "{:?}",
+                    HistoryEntry {
+                        unix_secs: 1,
+                        id: "note.text".into(),
+                        value: shape.clone(),
+                    }
+                ),
+                export_with(shape),
+            ] {
+                assert!(!shown.contains("hunter"), "{shape:.60} -> {shown}");
+                assert!(!shown.contains("xxxxxxxx"), "{shape:.60} -> {shown}");
+            }
+            let preview = import_preview(&Config::new(), &import_line("note.text", shape)).unwrap();
+            assert_eq!(preview.refused, vec!["note.text"], "{shape:.60}");
+            assert!(preview.changed.is_empty(), "{shape:.60}");
+        }
+        assert!(
+            bounded_echo("https://user:hunter,2zz@host.example/path")
+                .starts_with("https://[redacted]@host.example/"),
+            "terminated authority keeps its host"
+        );
+        // Benign prose around a bare host and an IPv6
+        // literal stay byte-exact and judge clean.
+        for benign in [
+            "(https://host.example)",
+            "https://host.example, keyboard",
+            "https://[::1]/path",
+            "https://[::1]",
+        ] {
+            assert_eq!(bounded_echo(benign), benign, "{benign}");
+            assert!(!value_has_url_credentials(benign), "{benign}");
+            assert!(!value_has_credential_shape(benign), "{benign}");
         }
         // A terminated authority keeps its host: the visible
         // at-sign plus a slash inside the window is judged
