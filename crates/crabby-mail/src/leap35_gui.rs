@@ -409,7 +409,7 @@ fn compute_rows35(store: &MailStore, dialog: &Leap35Dialog) -> (Vec<Row35>, Stri
                 .take(6)
                 .map(|e| {
                     (
-                        e.entry.clone(),
+                        crate::leap35::clean(&e.entry, 254),
                         format!(
                             "{} {} | {} matching, {} Inbox, {} Spam, {} unread",
                             if e.allowed { "allow" } else { "block" },
@@ -448,9 +448,13 @@ fn compute_rows35(store: &MailStore, dialog: &Leap35Dialog) -> (Vec<Row35>, Stri
                 .map(|c| {
                     (
                         if c.name.is_empty() {
-                            c.email.clone()
+                            crate::leap35::clean(&c.email, 320)
                         } else {
-                            format!("{} <{}>", c.name, c.email)
+                            format!(
+                                "{} <{}>",
+                                crate::leap35::clean(&c.name, 80),
+                                crate::leap35::clean(&c.email, 320)
+                            )
                         },
                         format!(
                             "{} Inbox message(s), {} unread, currently {}",
@@ -480,9 +484,13 @@ fn compute_rows35(store: &MailStore, dialog: &Leap35Dialog) -> (Vec<Row35>, Stri
                 .map(|c| {
                     (
                         if c.name.is_empty() {
-                            c.email.clone()
+                            crate::leap35::clean(&c.email, 320)
                         } else {
-                            format!("{} <{}>", c.name, c.email)
+                            format!(
+                                "{} <{}>",
+                                crate::leap35::clean(&c.name, 80),
+                                crate::leap35::clean(&c.email, 320)
+                            )
                         },
                         format!(
                             "{} Spam message(s), {} unread, currently {}",

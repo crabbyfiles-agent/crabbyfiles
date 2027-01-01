@@ -458,7 +458,16 @@ pub struct SenderList {
 
 pub(crate) fn normalize_sender_entry(entry: &str) -> Option<String> {
     let e = entry.trim().trim_start_matches('@').to_ascii_lowercase();
-    if e.is_empty() || e.len() > 254 || e.contains([' ', '\t', '\n', '\r', '<', '>']) {
+    if e.is_empty()
+        || e.len() > 254
+        || e.contains([' ', '\t', '\n', '\r', '<', '>'])
+        // Control/format characters (ESC, bidi overrides,
+        // zero-width marks) in the local part would be
+        // stored and later echoed into dialogs, notices
+        // and the clipboard; refuse them at the door.
+        || e.chars()
+            .any(|c| c.is_control() || foundation::text::is_format_char(c))
+    {
         return None;
     }
     // Either a bare domain (has a dot, no @) or an address.
@@ -480,6 +489,32 @@ fn valid_domain(d: &str) -> bool {
         && d.chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
         && !d.contains("..")
+}
+
+/// The one sender judgement shared by plan, apply,
+/// enforcement, route-on-arrival and entry counts: does a
+/// normalized list entry (exact address or bare domain)
+/// match this sender? Allocation-free and bounded however
+/// long the sender is: an exact entry (at most 254 bytes)
+/// can only match an equally short address, and a domain
+/// entry compares only the suffix after the last '@'
+/// (a sender with no '@' is its own suffix, matching a
+/// domain entry once). An over-long local part therefore
+/// still domain-matches everywhere, never in one path
+/// only.
+pub(crate) fn sender_entry_matches(entry: &str, email: &str) -> bool {
+    let email = email.trim();
+    if entry.len() > 254 {
+        return false;
+    }
+    if entry.contains('@') {
+        entry.eq_ignore_ascii_case(email)
+    } else {
+        email
+            .rsplit('@')
+            .next()
+            .is_some_and(|d| d.eq_ignore_ascii_case(entry))
+    }
 }
 
 impl SenderList {
@@ -524,28 +559,29 @@ impl SenderList {
     }
 
     pub fn verdict(&self, email: &str) -> SenderVerdict {
-        let email = email.trim().to_ascii_lowercase();
+        // One shared, allocation-bounded judgement (see
+        // `sender_entry_matches`): an exact entry can only
+        // match an address of at most 254 bytes, and a
+        // domain entry compares only the domain suffix, so
+        // a hostile over-long sender is never lowercased
+        // whole and plan/apply/enforcement/route agree.
+        let email = email.trim();
+        let exact = (email.len() <= 254).then(|| email.to_ascii_lowercase());
         let domain = email.rsplit('@').next().unwrap_or("");
+        let domain = (domain.len() <= 254).then(|| domain.to_ascii_lowercase());
         // Sorted-list membership (see `add`).
-        let exact_allow = self.allow.binary_search(&email).is_ok();
-        let exact_block = self.block.binary_search(&email).is_ok();
-        if exact_allow {
+        let has = |list: &[String], key: &Option<String>| {
+            key.as_ref().is_some_and(|k| list.binary_search(k).is_ok())
+        };
+        if has(&self.allow, &exact) {
             return SenderVerdict::Allowed;
         }
-        if exact_block {
+        if has(&self.block, &exact) {
             return SenderVerdict::Blocked;
         }
-        let dom_allow = self
-            .allow
-            .binary_search_by(|e| e.as_str().cmp(domain))
-            .is_ok();
-        let dom_block = self
-            .block
-            .binary_search_by(|e| e.as_str().cmp(domain))
-            .is_ok();
-        if dom_allow {
+        if has(&self.allow, &domain) {
             SenderVerdict::Allowed
-        } else if dom_block {
+        } else if has(&self.block, &domain) {
             SenderVerdict::Blocked
         } else {
             SenderVerdict::Neutral

@@ -26,7 +26,7 @@
 //! Sent, Drafts, Outbox, Trash and Archive mail is never
 //! touched: the list governs incoming mail only.
 
-use crate::triage::normalize_sender_entry;
+use crate::triage::{normalize_sender_entry, sender_entry_matches};
 use crate::{FolderKind, MailStore, Message, SenderVerdict};
 use std::collections::HashMap;
 
@@ -40,8 +40,12 @@ pub const MAX_SENDER_SCAN: usize = 100_000;
 /// Hard bound on distinct senders tracked while computing
 /// candidates; senders past the bound are not counted.
 pub const MAX_TRACKED_SENDERS: usize = 16_384;
-/// Sender addresses longer than this never match an entry
-/// (entries are at most 254 bytes); bounds hostile headers.
+/// Candidate lists skip sender addresses longer than
+/// this (a display bound; the address could not be stored
+/// as an exact entry anyway). Matching itself is the
+/// shared bounded judgement in
+/// `triage::sender_entry_matches`, where an over-long
+/// local part still domain-matches.
 pub const MAX_SENDER_ADDR: usize = 320;
 
 /// True when `msg` must never be auto-moved by the sender
@@ -58,25 +62,20 @@ fn folder_kind(store: &MailStore, msg: &Message) -> Option<FolderKind> {
     store.folder(&msg.folder_id).map(|f| f.kind)
 }
 
-fn clean(s: &str, max: usize) -> String {
-    foundation::text::clean_line(s, max)
+/// Display sink cleaning: control and bidi/format
+/// characters stripped (stronger than clean_line, which
+/// keeps format characters), length capped.
+pub fn clean(s: &str, max: usize) -> String {
+    crate::sanitize_display_text(s, max)
 }
 
 /// Does a normalized list entry (exact address or bare
-/// domain) match this sender address?
+/// domain) match this sender address? Delegates to the
+/// one shared judgement so plan, apply, enforcement,
+/// route-on-arrival and entry counts never disagree,
+/// including for over-long and no-'@' senders.
 pub fn entry_matches(entry: &str, email: &str) -> bool {
-    let email = email.trim();
-    if email.len() > MAX_SENDER_ADDR || entry.len() > 254 {
-        return false;
-    }
-    if entry.contains('@') {
-        entry.eq_ignore_ascii_case(email)
-    } else {
-        email
-            .rsplit('@')
-            .next()
-            .is_some_and(|d| d.eq_ignore_ascii_case(entry))
-    }
+    sender_entry_matches(entry, email)
 }
 
 /// Folder-kind lookup built once per computation instead of
@@ -139,7 +138,7 @@ impl SenderEntryRow {
         format!(
             "{} {} ({}) - {} matching, {} in Inbox, {} in Spam",
             if self.allowed { "allow" } else { "block" },
-            self.entry,
+            clean(&self.entry, 254),
             self.scope,
             self.matching,
             self.inbox,
@@ -189,14 +188,16 @@ pub fn sender_entries(store: &MailStore) -> Vec<SenderEntryRow> {
     let kinds = folder_kinds(store);
     for msg in store.messages.iter().take(MAX_SENDER_SCAN) {
         let email = msg.from.email.trim();
-        if email.len() > MAX_SENDER_ADDR {
-            continue;
-        }
-        let lower = email.to_ascii_lowercase();
-        let domain = lower.rsplit('@').next().unwrap_or("");
-        // Exact-address row(s) and domain row(s); the two
-        // keys differ (one has '@', the other does not).
-        for key in [lower.as_str(), domain] {
+        // Bounded keys only, matching the shared judgement:
+        // an exact entry needs an address of at most 254
+        // bytes; a domain entry needs only the suffix, so
+        // an over-long local part still counts. A no-'@'
+        // sender is its own domain suffix and must count
+        // once, not under both keys.
+        let exact = (email.len() <= 254 && email.contains('@')).then(|| email.to_ascii_lowercase());
+        let domain_raw = email.rsplit('@').next().unwrap_or("");
+        let domain = (domain_raw.len() <= 254).then(|| domain_raw.to_ascii_lowercase());
+        for key in [exact.as_deref(), domain.as_deref()].into_iter().flatten() {
             let Some(indices) = by_entry.get(key) else {
                 continue;
             };
@@ -239,7 +240,10 @@ impl SenderCandidate {
     pub fn summary(&self) -> String {
         format!(
             "{} - {} message(s), {} unread ({})",
-            self.email, self.messages, self.unread, self.verdict
+            clean(&self.email, MAX_SENDER_ADDR),
+            self.messages,
+            self.unread,
+            self.verdict
         )
     }
 }
@@ -378,7 +382,7 @@ impl SenderPlan {
         let mut out = format!(
             "{} {}: {} to Spam, {} rescued to Inbox, {} exempt, {} protected, {} unmovable (no destination folder)",
             self.action.as_str(),
-            self.entry,
+            clean(&self.entry, 254),
             self.would_move_to_spam,
             self.would_rescue_to_inbox,
             self.exempt,
@@ -452,14 +456,31 @@ pub fn plan_sender_action(
         }
         warnings.push("a domain block covers every sender at the domain".to_string());
     }
-    if action != SenderAction::Remove
-        && !already
-        && store.sender_list.len() >= crate::triage::MAX_SENDER_RULES
-        && !in_allow
-        && !in_block
-    {
+    // Destination-side capacity: the per-side cap is what
+    // `SenderList::add` enforces, so the plan must refuse
+    // when the side the entry would join is full, even if
+    // the entry currently sits on the opposite side.
+    // Otherwise apply would remove the opposite-side entry
+    // first, fail to add, and silently strip its
+    // protection. An entry already on the destination
+    // side needs no new slot (remove + re-add nets zero).
+    let dest_full = match action {
+        SenderAction::Block => {
+            !in_block && store.sender_list.blocked().len() >= crate::triage::MAX_SENDER_RULES
+        }
+        SenderAction::Allow => {
+            !in_allow && store.sender_list.allowed().len() >= crate::triage::MAX_SENDER_RULES
+        }
+        SenderAction::Remove => false,
+    };
+    if dest_full {
         return Err(format!(
-            "sender list is full ({} entries); remove one first",
+            "sender list is full on the {} side ({} entries); remove one first",
+            if action == SenderAction::Block {
+                "block"
+            } else {
+                "allow"
+            },
             crate::triage::MAX_SENDER_RULES
         ));
     }
@@ -558,7 +579,7 @@ impl SenderApplyReport {
         format!(
             "{} {}: list {}, {} moved to Spam, {} rescued to Inbox, {} exempt left in place, {} unmovable left in place",
             self.action.as_str(),
-            self.entry,
+            clean(&self.entry, 254),
             if self.list_changed {
                 "updated"
             } else {
@@ -619,16 +640,22 @@ pub fn apply_sender_action(
     let plan = plan_sender_action(store, action, entry)?;
     let entry = plan.entry.clone();
     let before = store.sender_list.serialize();
+    // A failed apply must change nothing: restore the
+    // whole list if the add is refused after the
+    // opposite-side removal, never strip protection.
+    let saved = store.sender_list.clone();
     match action {
         SenderAction::Block => {
             store.sender_list.remove(&entry);
             if !store.sender_list.block(&entry) {
+                store.sender_list = saved;
                 return Err("sender list refused the block entry".to_string());
             }
         }
         SenderAction::Allow => {
             store.sender_list.remove(&entry);
             if !store.sender_list.allow(&entry) {
+                store.sender_list = saved;
                 return Err("sender list refused the allow entry".to_string());
             }
         }
@@ -1097,16 +1124,160 @@ mod tests {
         let candidates = block_candidates(&store, 6);
         assert!(candidates.len() <= 6);
         assert!(candidates[0].messages >= candidates[1].messages);
-        // Hostile over-long sender never matches.
-        assert!(!entry_matches(
-            "junk.example",
-            &format!("{}@junk.example", "x".repeat(400))
-        ));
+        // Hostile over-long sender: domain entry still
+        // matches (shared judgement), exact cannot.
+        let overlong = format!("{}@junk.example", "x".repeat(400));
+        assert!(entry_matches("junk.example", &overlong));
+        assert!(!entry_matches("x@junk.example", &overlong));
         // Errors never echo untrusted input.
         let err = plan_sender_action(&store, SenderAction::Block, "bad entry !!").unwrap_err();
         assert!(!err.contains("bad entry"));
         assert!(!SenderAction::parse("delete-me-please")
             .unwrap_err()
             .contains("delete-me-please"));
+    }
+    #[test]
+    fn full_destination_side_refuses_and_keeps_opposite_protection() {
+        // Block side full, victim allowed: plan and apply
+        // refuse by name and the allow protection survives.
+        let (mut store, ..) = store_with();
+        for i in 0..crate::triage::MAX_SENDER_RULES {
+            assert!(store.sender_list.block(&format!("d{i}.example")));
+        }
+        assert!(store.sender_list.allow("victim@example.com"));
+        let err =
+            plan_sender_action(&store, SenderAction::Block, "victim@example.com").unwrap_err();
+        assert!(err.contains("full on the block side"), "{err}");
+        assert!(
+            apply_sender_action(&mut store, SenderAction::Block, "victim@example.com", true)
+                .is_err()
+        );
+        assert_eq!(
+            store.sender_list.verdict("victim@example.com"),
+            SenderVerdict::Allowed,
+            "failed apply must not strip allow protection"
+        );
+        // Already on the full destination side: no new slot
+        // needed, plan still works.
+        assert!(plan_sender_action(&store, SenderAction::Block, "d0.example").is_ok());
+        // Reverse: allow side full, victim blocked.
+        let (mut store, ..) = store_with();
+        for i in 0..crate::triage::MAX_SENDER_RULES {
+            assert!(store.sender_list.allow(&format!("d{i}.example")));
+        }
+        assert!(store.sender_list.block("victim@example.com"));
+        let err =
+            plan_sender_action(&store, SenderAction::Allow, "victim@example.com").unwrap_err();
+        assert!(err.contains("full on the allow side"), "{err}");
+        assert!(
+            apply_sender_action(&mut store, SenderAction::Allow, "victim@example.com", true)
+                .is_err()
+        );
+        assert_eq!(
+            store.sender_list.verdict("victim@example.com"),
+            SenderVerdict::Blocked,
+            "failed apply must not strip block protection"
+        );
+    }
+
+    #[test]
+    fn overlong_and_no_at_senders_judged_the_same_everywhere() {
+        let (mut store, inbox, _spam, _sent) = store_with();
+        let overlong = format!("{}@junk.example", "x".repeat(400));
+        let base = store.messages[0].clone();
+        let mut mk = |id: &str, from: &str| {
+            let mut m = base.clone();
+            m.id = id.into();
+            m.folder_id = inbox.clone();
+            m.from = Address::new(None, from);
+            m.flags = Flags::default();
+            m.labels.clear();
+            m
+        };
+        store.messages.push(mk("overlong", &overlong));
+        store.messages.push(mk("noat", "junk.example"));
+        // Plan, verdict, entry counts agree before applying.
+        let plan = plan_sender_action(&store, SenderAction::Block, "junk.example").unwrap();
+        assert_eq!(
+            plan.would_move_to_spam,
+            5,
+            "a, b, friend, overlong, no-at: {}",
+            plan.summary()
+        );
+        assert_eq!(plan.exempt, 2);
+        let report =
+            apply_sender_action(&mut store, SenderAction::Block, "junk.example", true).unwrap();
+        assert_eq!(report.moved_to_spam, 5, "apply delivers the previewed plan");
+        assert_eq!(kind_of(&store, "overlong"), Some(FolderKind::Spam));
+        assert_eq!(kind_of(&store, "noat"), Some(FolderKind::Spam));
+        assert_eq!(store.sender_list.verdict(&overlong), SenderVerdict::Blocked);
+        assert_eq!(
+            store.sender_list.verdict("junk.example"),
+            SenderVerdict::Blocked
+        );
+        // Entry counts: 7 original junk-domain messages plus
+        // overlong and no-at, the no-at sender counted once.
+        let rows = sender_entries(&store);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].matching, 9);
+        // Enforcement and route-on-arrival agree: nothing
+        // left for the sweep, a fresh over-long arrival
+        // routes to Spam.
+        assert!(enforcement_plan(&store).move_to_spam_ids.is_empty());
+        store.messages.push(mk("overlong2", &overlong));
+        let log = crate::apply_rules(&mut store, "overlong2");
+        assert_eq!(log, ["sender list: blocked sender moved to Spam"]);
+        assert_eq!(kind_of(&store, "overlong2"), Some(FolderKind::Spam));
+    }
+
+    #[test]
+    fn control_and_format_characters_refused_and_cleaned_at_sinks() {
+        let (mut store, inbox, ..) = store_with();
+        for hostile in [
+            "a\u{1b}[31m@junk.example",
+            "a\u{202e}b@junk.example",
+            "a\u{200b}b@junk.example",
+            "a\u{feff}b@junk.example",
+        ] {
+            assert!(
+                plan_sender_action(&store, SenderAction::Block, hostile).is_err(),
+                "entry with control/format chars must be refused"
+            );
+            assert!(apply_sender_action(&mut store, SenderAction::Block, hostile, true).is_err());
+        }
+        assert!(store.sender_list.is_empty(), "nothing hostile stored");
+        // Candidate from a hostile sender: name and summary
+        // carry no ESC/bidi/zero-width characters.
+        let mut m = store.messages[0].clone();
+        m.id = "hostile".into();
+        m.folder_id = inbox;
+        m.from = Address::new(None, "evil\u{202e}@junk.example");
+        m.from.name = Some("Evil\u{202e}Name\u{1b}[31m\u{200b}".into());
+        m.flags = Flags::default();
+        m.labels.clear();
+        store.messages = vec![m];
+        let candidates = block_candidates(&store, 6);
+        assert_eq!(candidates.len(), 1);
+        for sink in [candidates[0].name.clone(), candidates[0].summary()] {
+            assert!(
+                !sink
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '\u{202e}' | '\u{200b}' | '\u{feff}')),
+                "hostile chars leaked into display sink: {sink:?}"
+            );
+        }
+        // Entry-row summary (clipboard sink) cleans even a
+        // hand-built row.
+        let row = SenderEntryRow {
+            entry: "a\u{202e}b@junk.example".into(),
+            allowed: false,
+            scope: "address",
+            matching: 1,
+            inbox: 1,
+            spam: 0,
+            unread: 0,
+            latest_unix: 0,
+        };
+        assert!(!row.summary().contains('\u{202e}'));
     }
 }

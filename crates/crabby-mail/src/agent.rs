@@ -3785,7 +3785,11 @@ impl AgentApi {
             );
             return Err(e);
         }
-        let out = crate::leap35::sender_entries(&self.store);
+        let mut out = crate::leap35::sender_entries(&self.store);
+        // Display sink: never hand back raw hostile strings.
+        for row in &mut out {
+            row.entry = crate::leap35::clean(&row.entry, 254);
+        }
         self.log(
             now,
             "sender_list",
@@ -3815,12 +3819,16 @@ impl AgentApi {
             );
             return Err(e);
         }
-        let out = match kind.trim().to_ascii_lowercase().as_str() {
+        let mut out = match kind.trim().to_ascii_lowercase().as_str() {
             "block" => crate::leap35::block_candidates(&self.store, limit),
             "rescue" => crate::leap35::rescue_candidates(&self.store, limit),
             // Never echo the untrusted input back.
             _ => return Err("unknown sender candidate kind (block|rescue)".to_string()),
         };
+        for cand in &mut out {
+            cand.email = crate::leap35::clean(&cand.email, 320);
+            cand.name = crate::leap35::clean(&cand.name, 80);
+        }
         self.log(
             now,
             "sender_candidates",

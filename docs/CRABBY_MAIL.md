@@ -763,4 +763,13 @@ JMAP: `crates/crabby-mail/src/jmap.rs` is a bounded RFC 8620/8621 client plannin
   `sender_apply`, `sender_enforce_apply` (sensitive,
   always-confirm; never delete/report). Bus catalog
   wiring outside this crate is owed, as with earlier
-  facade additions.
+  facade additions (owner: chief, tracked in
+  TESTING_BACKLOG). One shared allocation-bounded
+  judgement serves plan/apply/enforcement/route/entry
+  counts (over-long local parts still domain-match;
+  exact entries need at most 254 bytes), a full
+  destination side refuses in the plan and a failed
+  apply restores the list unchanged, and entries with
+  control/format characters are refused while candidate
+  and entry strings are cleaned at every display sink
+  (dialog, notice, clipboard, agent return).

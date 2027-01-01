@@ -6981,3 +6981,8 @@ is not lost while they wait.
       Rescue/Enforce (confirm binding, cached rows) and
       real-server routing proof. Owner: chief. Owed
       2026-12-31 (unit tests only so far).
+- [ ] Mail Leap-35 sender-list agent verbs
+      (sender_list/sender_candidates/sender_plan/
+      sender_apply/sender_enforce_apply): bus-catalog
+      wiring outside crabby-mail. Owner: chief. Owed
+      2026-12-31.
