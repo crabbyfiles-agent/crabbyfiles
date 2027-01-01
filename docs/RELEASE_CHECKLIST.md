@@ -2751,6 +2751,49 @@ and does not imply that every planned asset shipped.
       stays unchecked; the icon-cache
       `index.theme` gap named earlier
       also remains.)
+      (2027-01-01 file-tools split/join-
+      depth proof, main `bbc737c92`:
+      offline release `crabbyfiles`
+      (cargo-fresh) under Xvfb 1280x800,
+      fresh HOME, wizard suppressed,
+      index/nearby/watch disabled,
+      patterned `payload.bin` fixture
+      (26,226,745 B), synthetic X11
+      `XSendEvent` keys and button
+      clicks, raw-frame SHA-256 hashes
+      (ffmpeg x11grab, grayscale) and
+      on-disk assertions, run twice with
+      identical outcomes, 11/11 checks
+      both runs — baseline frame stable
+      across two captures, context menu
+      opened, File tools dialog opened
+      on the Split tab, the 10 MB chip
+      click changed the frame, Enter
+      split the file into
+      `payload.bin.001`/`002` (10 MiB
+      each) and `payload.bin.003`
+      (5,255,225 B) plus the
+      `payload.bin.crabby-split` hash
+      manifest, part concatenation
+      byte-identical to the original
+      pattern and the original untouched;
+      then, with the original renamed
+      aside in the scratch fixture and
+      the listing refreshed, File tools
+      on a part landed on the Join tab
+      and Enter rejoined `payload.bin`
+      byte-identical to the original
+      pattern, alive at end (RSS 30,644 /
+      31,176 kB). Secure-erase and
+      attributes tabs were not exercised.
+      Frame hashes differ between runs
+      because the scratch path shown in
+      the window differs; outcomes are
+      the identical part. Hands-on smoke
+      in a real desktop session is still
+      owed, so this box stays unchecked;
+      the icon-cache `index.theme` gap
+      named earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
