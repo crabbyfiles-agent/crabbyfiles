@@ -738,6 +738,29 @@ and does not imply that every planned asset shipped.
       desktop session is still owed, so this box
       stays unchecked; the icon-cache `index.theme`
       gap named earlier also remains.)
+      (2026-12-31 properties-depth partial, main
+      `8fe765629`: offline release `crabbyfiles`
+      (cargo-fresh) under Xvfb 1280x800, fresh HOME,
+      wizard suppressed, index/nearby disabled,
+      alpha/beta fixture (`alpha.txt` mode 0644),
+      synthetic X11 `XSendEvent` keys and button
+      events, raw-frame SHA-256 hashes and on-disk
+      assertions, run twice: 8/8 checks both runs —
+      Alt+Enter opened the Properties dialog (frame
+      changed), Ctrl+2..Ctrl+6 rendered the
+      Permissions/Hashes/Details/Metadata/Customize
+      tabs as five distinct frames, Ctrl+1 returned
+      to General, Ctrl+A plus a typed name and Enter
+      renamed `alpha.txt` to `renamed.txt` on disk,
+      clicking the others-write permission checkbox
+      and pressing Enter applied mode 0644 -> 0646
+      (verified via stat), and reopening, toggling
+      the same checkbox, then Escape discarded the
+      pending edit (mode stayed 0646), alive at end
+      (RSS 29,880 / 29,752 kB). Hands-on smoke in a
+      real desktop session is still owed, so this
+      box stays unchecked; the icon-cache
+      `index.theme` gap named earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
