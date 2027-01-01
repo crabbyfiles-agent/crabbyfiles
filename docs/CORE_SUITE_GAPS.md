@@ -36,6 +36,31 @@ nothing here claims real-Windows/Mac proof.
   no real encoder corpus (ffmpeg/iTunes/QuickTime files),
   Windows Explorer/Finder, or live-UI proof yet
   (TESTING_BACKLOG).
+## Files/WAV RIFF INFO tag editing (2026-12-31, chief lane)
+
+- Closed: WAV files had no editable metadata — `read_tags`/
+  `edit_tags`/`strip_metadata` refused RIFF/WAVE outright and
+  preview showed only codec facts, while ID3/FLAC/Ogg were
+  fully editable. Core `properties` now reads/edits/batch-edits/
+  strips the `LIST INFO` tags (INAM/IART/IPRD/ICRD/ITRK/IGNR/
+  IMUS/ICMT, with IPRT and ICMP/ICOM as read aliases removed
+  on edit) through the existing dispatch (Properties dialog +
+  agent `files.properties`, no catalog change), and preview
+  `wav_metadata` surfaces Title/Artist/Album/Year/Track/Genre/
+  Composer/Comment. Every embedded `id3 ` chunk is read as
+  fallback for fields INFO lacks and kept in sync on edit
+  (never created when absent); unknown INFO entries and
+  every other chunk are preserved byte-exact, bytes past a
+  sane declared RIFF end are carried verbatim outside the
+  container, INFO is created before `data` when absent,
+  multiple INFO lists consolidate, RIFX big-endian sizes
+  round-trip and preview, and INFO text reads as UTF-8 with
+  a Windows-1252 fallback. VM tests only.
+- Still open: RF64/BW64 rewrites refuse by name, a `CSET`
+  codepage chunk is preserved but not honoured, streaming
+  WAVs with a `data` size past the file refuse rewrites
+  (reads lenient), no real recorder/DAW corpus, Windows
+  Explorer/Finder, or live-UI proof yet (TESTING_BACKLOG).
 
 ## Office/Sheets text + information functions (2026-12-23, chief lane 4)
 

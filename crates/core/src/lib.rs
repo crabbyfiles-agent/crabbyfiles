@@ -95,8 +95,8 @@
 //!   metadata, text + hex preview
 //! - [`properties`]: Explorer Properties service (general-tab
 //!   snapshots + selection aggregates, attributes editor with undo,
-//!   embedded-metadata editors ID3v2/FLAC/PNG/JPEG/PDF/Ogg/MP4 +
-//!   privacy strip)
+//!   embedded-metadata editors ID3v2/FLAC/Ogg/PNG/JPEG/PDF/WAV/MP4
+//!   + privacy strip)
 //! - [`mp4_tags`]: MP4/M4A/MOV iTunes-style `meta/ilst` atom
 //!   editing behind the Properties dispatch (chunk-offset-safe
 //!   `moov` rebuilds, QuickTime user-data read fallback)

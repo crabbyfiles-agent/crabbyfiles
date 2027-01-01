@@ -31,6 +31,24 @@ AI-assisted. No new dependencies.
   files report as audio. VM tests only;
   real-producer and Windows/macOS proof owed
   (docs/TESTING_BACKLOG.md).
+### Explorer: WAV RIFF INFO tag editing
+
+AI-assisted. No new dependencies.
+
+- WAV files gain editable Details-tab metadata through the
+  existing core properties dispatch: `LIST INFO` tags
+  (INAM/IART/IPRD/ICRD/ITRK/IGNR/IMUS/ICMT, IPRT and
+  ICMP/ICOM read as Track/Composer aliases) read, edited,
+  batch-edited and stripped, with preview surfacing the same
+  fields. Unknown INFO entries and all other chunks are
+  preserved byte-exact, and bytes past the declared RIFF end
+  (an ID3v1 trailer, appended junk) are carried verbatim
+  outside the RIFF container instead of being walked or
+  swallowed; INFO is created before the audio data when
+  absent; embedded `id3 ` chunks (every copy) are read as
+  fallback and kept in sync on edit; RIFX round-trips and
+  previews; INFO entry floods are capped; RF64/BW64 and
+  truncated/streaming chunks refuse rewrites by name.
 
 ### Browser: appearance settings (accent palette + rail density)
 

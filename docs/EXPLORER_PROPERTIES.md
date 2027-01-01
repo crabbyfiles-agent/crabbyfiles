@@ -44,6 +44,7 @@ dispatched by magic bytes:
 | FLAC | Vorbis TITLE/ARTIST/ALBUM/DATE/TRACKNUMBER/GENRE/COMPOSER/COMMENT | Unknown keys, vendor, all other blocks and audio frames preserved; padding rebuilt to keep file size stable when it fits |
 | MP4 / M4A / MOV (incl. classic QuickTime MOV with no `ftyp`) | iTunes `meta/ilst` atoms ©nam/©ART/©alb/©day/trkn/©gen/©wrt/©cmt (aART + gnre ID3v1-index + desc read fallbacks; QuickTime `udta` direct entries and bare `udta/ilst` read as fallback) | Unknown atoms/boxes byte-exact on edit; only `moov` rebuilt (udta/meta/hdlr/ilst created when absent), `stco`/`co64` chunk offsets past the old `moov` shifted by the size delta so faststart files stay playable; fragmented (`moof`/`mfra`/`sidx`), `iloc`-carrying, chunk-offset-inside-`moov`, chunk-offset boxes outside the `moov/.../stbl` shape, over-deep nesting, and files with more than one candidate metadata copy (second `meta`/`ilst`, direct `moov/meta` beside `udta/meta`, bare `udta/ilst` beside `meta/ilst`) refuse rewrites by name (reads still work, primary copy); AVIF/HEIC image brands not claimed; track-level `trak/udta` entries and a direct `moov/ilst` (no `udta`/`meta`) not claimed |
 | Ogg Vorbis / Opus | Vorbis-comment TITLE/ARTIST/ALBUM/DATE/TRACKNUMBER/GENRE/COMPOSER/COMMENT (DESCRIPTION read as Comment) in the comment header packet (`\x03vorbis` / `OpusTags`) | Packet-preserving repagination: packet bytes/order, serial, BOS/EOS and observable granule positions kept; unknown entries (incl. Opus `METADATA_BLOCK_PICTURE`), vendor and OpusTags trailing padding byte-exact; multiplexed/chained/sequence-gap/bad-CRC streams refuse rewrites |
+| WAV (RIFF/RIFX) | RIFF INFO INAM/IART/IPRD/ICRD/ITRK/IGNR/IMUS/ICMT (IPRT and ICMP/ICOM read as Track/Composer aliases, removed on edit) | Unknown INFO entries and every other chunk (`fmt `/`data`/`fact`/`cue `/`LIST adtl`) preserved byte-exact (pad bytes normalize to zero); when the declared RIFF size is sane the walk is bounded by it and bytes past the RIFF end (ID3v1 `TAG` trailer, chunk-shaped trailer, appended junk) are carried verbatim outside the recomputed RIFF size, never walked or surfaced as tags (placeholder/overshoot RIFF sizes keep the whole-file streaming walk); INFO created before `data` when absent, multiple INFO lists consolidated, INFO entries capped at 100,000 (strict refuse, lenient stop); every embedded `id3 ` chunk is read as fallback for fields INFO lacks, kept in sync on edit, and checked on comments strip (never created; a garbage copy refuses rewrites); INFO text is NUL-terminated, written UTF-8, read as UTF-8 with Windows-1252 fallback; RF64/BW64 and truncated/streaming chunks refuse rewrites |
 | PNG | iTXt Title/Author/Album/Creation Time/Track/Genre/Composer/Comment (reads tEXt/zTXt too) | CRC-validated chunk walk; IDAT untouched; bad CRC refuses the rewrite |
 | JPEG | COM comment only | Scan data verbatim; other fields refused honestly |
 | PDF | Info-dict Title/Author/Subject/Keywords/CreationDate (Title/Artist/Comment/Genre/Year) + XMP `xmpDM:album`/`trackNumber`/`composer` (Album/Track/Composer) | Incremental update appended — original bytes untouched, unknown info keys and unknown RDF preserved, `/ID` carried, `/ModDate` stamped; info object and XMP packet created when absent; classic-xref and xref-stream trailers; PDFDocEncoding + UTF-16BE strings |
@@ -71,6 +72,10 @@ metadata copy in padding is unrecoverable (MP4 comments
 strip drops `©cmt`/`desc`/`ldes`; MP4 EXIF strip drops the
 XMP `uuid` and the `©xyz` location entry; a custom `----` location atom goes only on all-tags strip), PNG text chunks, JPEG APP1/APP2/APP13/COM,
 PDF info dictionary emptied + XMP reference removed),
+packet itself must remain, vendor kept), PNG text chunks, JPEG APP1/APP2/APP13/COM,
+PDF info dictionary emptied + XMP reference removed, WAV INFO
+list + embedded ID3 chunk + `bext` broadcast chunk; WAV
+comments-only strip removes ICMT and the ID3 comment),
 reporting exactly what was removed. PDF strip is also an appended
 incremental update, so earlier revisions still contain the old
 values until the file is rewritten/linearized by another tool —
@@ -164,6 +169,19 @@ for operations, sort, search, and rename.
   pagination did not expose keep riding with their page. No
   real-world encoder corpus (libvorbis/opusenc/ffmpeg) or
   Windows Explorer / Finder proof yet.
+- WAV: RIFF/RIFX `LIST INFO` is writable (above) and preview
+  surfaces the same fields beside channels/rate/duration for
+  both RIFF and RIFX. Preview reads a bounded 4 MiB head, so
+  INFO appended after a large `data` chunk is not reached
+  there (Properties reads the whole file and does see it).
+  Composer has no canonical INFO code, so IMUS is written and
+  ICMP/ICOM are read aliases; Track likewise ITRK over IPRT.
+  A `CSET` codepage chunk is preserved but not honoured (text
+  is UTF-8 with a Windows-1252 read fallback), RF64/BW64
+  rewrites refuse, and a streaming WAV whose `data` chunk
+  declares bytes past the file refuses rewrites (reads stay
+  lenient). No real recorder/DAW corpus or Windows Explorer /
+  Finder proof yet (TESTING_BACKLOG).
 - Properties dialog and agent `files.properties` call these APIs;
   real-Windows/Mac proof is still owed (VM tests only).
 - Folder customization: resource strings unresolved; custom

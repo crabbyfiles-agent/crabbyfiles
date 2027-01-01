@@ -1887,21 +1887,57 @@ fn jpeg_dimensions(data: &[u8]) -> Option<(u32, u32)> {
 
 /// WAV (RIFF) fmt/data chunk summary.
 pub fn wav_metadata(data: &[u8]) -> Option<Metadata> {
-    if data.len() < 44 || &data[0..4] != b"RIFF" || &data[8..12] != b"WAVE" {
+    // RIFF and RIFX (big-endian chunk sizes and fmt fields)
+    // both preview; tag fields come from the same lenient
+    // parse Properties uses.
+    let big_endian = if data.len() >= 44 && &data[0..4] == b"RIFX" && &data[8..12] == b"WAVE" {
+        true
+    } else if data.len() >= 44 && &data[0..4] == b"RIFF" && &data[8..12] == b"WAVE" {
+        false
+    } else {
         return None;
-    }
+    };
+    let size = |bytes: &[u8]| -> usize {
+        let raw: [u8; 4] = bytes.try_into().unwrap_or([0; 4]);
+        if big_endian {
+            u32::from_be_bytes(raw) as usize
+        } else {
+            u32::from_le_bytes(raw) as usize
+        }
+    };
+    let u16_at = |body: &[u8], at: usize| -> Option<u16> {
+        let raw: [u8; 2] = body.get(at..at + 2)?.try_into().ok()?;
+        Some(if big_endian {
+            u16::from_be_bytes(raw)
+        } else {
+            u16::from_le_bytes(raw)
+        })
+    };
+    let u32_at = |body: &[u8], at: usize| -> Option<u32> {
+        let raw: [u8; 4] = body.get(at..at + 4)?.try_into().ok()?;
+        Some(if big_endian {
+            u32::from_be_bytes(raw)
+        } else {
+            u32::from_le_bytes(raw)
+        })
+    };
     let mut meta = Metadata::new("WAV audio");
     let mut pos = 12usize;
     let mut byte_rate = 0u32;
     while pos + 8 <= data.len() {
         let id = &data[pos..pos + 4];
-        let len = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().ok()?) as usize;
-        let body = data.get(pos + 8..pos + 8 + len.min(data.len().saturating_sub(pos + 8)))?;
+        let len = size(&data[pos + 4..pos + 8]);
+        let body_start = pos + 8;
+        let body_end = body_start
+            .checked_add(len)
+            .map(|end| end.min(data.len()))
+            .unwrap_or(data.len());
+        let body = &data[body_start..body_end];
         if id == b"fmt " && body.len() >= 16 {
-            let channels = u16::from_le_bytes(body[2..4].try_into().ok()?);
-            let rate = u32::from_le_bytes(body[4..8].try_into().ok()?);
-            byte_rate = u32::from_le_bytes(body[8..12].try_into().ok()?);
-            let bits = u16::from_le_bytes(body[14..16].try_into().ok()?);
+            let channels = u16_at(body, 2)?;
+            let rate = u32_at(body, 4)?;
+            byte_rate = u32_at(body, 8)?;
+            let bits = u16_at(body, 14)?;
             meta.push("Channels", channels.to_string());
             meta.push("Sample rate", format!("{rate} Hz"));
             if bits > 0 {
@@ -1912,7 +1948,34 @@ pub fn wav_metadata(data: &[u8]) -> Option<Metadata> {
             let secs = len as f64 / byte_rate as f64;
             meta.push("Duration", format!("{secs:.1} s"));
         }
-        pos += 8 + len + (len % 2);
+        // Checked advance: a near-u32::MAX declared length
+        // ends the walk instead of overflowing.
+        let Some(next) = body_start
+            .checked_add(len)
+            .and_then(|end| end.checked_add(len % 2))
+        else {
+            break;
+        };
+        if next <= pos {
+            break;
+        }
+        pos = next;
+    }
+    // RIFF INFO / embedded ID3 tag fields, in field order.
+    let tag_fields = crate::properties::wav_info_fields(data);
+    for field in [
+        crate::properties::TagField::Title,
+        crate::properties::TagField::Artist,
+        crate::properties::TagField::Album,
+        crate::properties::TagField::Year,
+        crate::properties::TagField::Track,
+        crate::properties::TagField::Genre,
+        crate::properties::TagField::Composer,
+        crate::properties::TagField::Comment,
+    ] {
+        if let Some((_, value)) = tag_fields.iter().find(|(f, _)| *f == field) {
+            meta.push(field.label(), value.clone());
+        }
     }
     Some(meta)
 }

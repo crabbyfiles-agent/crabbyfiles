@@ -37,7 +37,7 @@
 //!   buttons, and a verify field that checks a pasted digest.
 //! - Details: embedded metadata from the core preview parsers
 //!   (EXIF/ID3/FLAC/PDF), MIME guess, and library tags/rating/label.
-//! - Metadata: editable embedded tags (ID3v2/FLAC/PNG/JPEG via the
+//! - Metadata: editable embedded tags (ID3v2/FLAC/Ogg/PNG/JPEG/PDF/WAV via the
 //!   core properties model), batch edits with counted failures,
 //!   preserve-modified toggle, confirmation-gated personal-info
 //!   strip, and copy-properties-as-text. Only fields the user
