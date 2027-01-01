@@ -35,10 +35,13 @@
 //!   (`APP2`) segments, and PDF document-information dictionaries
 //!   (incremental-update append: original bytes are never touched,
 //!   unknown info keys preserved, encrypted/signed PDFs refused),
-//!   and Ogg Vorbis / Opus comment headers (packet-preserving
+//!   Ogg Vorbis / Opus comment headers (packet-preserving
 //!   repagination with granule positions kept, unknown entries and
 //!   vendor byte-exact, multiplexed/chained/corrupt streams
-//!   refused).
+//!   refused), and MP4/M4A/MOV iTunes-style `meta/ilst` atoms
+//!   ([`crate::mp4_tags`]: unknown atoms and boxes byte-exact,
+//!   `stco`/`co64` chunk offsets shifted with the rebuilt
+//!   `moov`, fragmented files refused for rewrites).
 //!   Rewrites are atomic (temp file in the same folder + rename),
 //!   preserve permissions, and can preserve the modification time.
 //!   Unsupported shapes (ID3v2.2 whole-tag compression or frames
@@ -958,6 +961,8 @@ pub enum TagFormat {
     OggVorbis,
     /// Ogg OpusTags header (second packet).
     OggOpus,
+    /// MP4/M4A/MOV iTunes-style `meta/ilst` atoms.
+    Mp4,
 }
 
 impl TagFormat {
@@ -971,6 +976,7 @@ impl TagFormat {
             TagFormat::Pdf => "PDF info dictionary",
             TagFormat::OggVorbis => "Ogg Vorbis comment",
             TagFormat::OggOpus => "Ogg Opus tags",
+            TagFormat::Mp4 => "MP4/M4A iTunes atoms",
         }
     }
 }
@@ -1134,6 +1140,8 @@ fn detect_tag_format(data: &[u8]) -> Option<TagFormat> {
         // the first page's segment table.
         let payload = 27 + data[26] as usize;
         data.get(payload..).and_then(ogg_codec)
+    } else if crate::mp4_tags::is_mp4(data) {
+        Some(TagFormat::Mp4)
     } else if data.len() >= 2 && data[0] == 0xFF && data[1] & 0xE0 == 0xE0 {
         // MPEG audio frame sync.
         Some(TagFormat::Mp3NoTag)
@@ -6774,8 +6782,9 @@ pub fn read_tags_from_bytes(data: &[u8]) -> PropertiesResult<TagSet> {
         Some(TagFormat::Jpeg) => read_jpeg_tags(data),
         Some(TagFormat::Pdf) => read_pdf_tags(data),
         Some(TagFormat::OggVorbis) | Some(TagFormat::OggOpus) => read_ogg_tags(data),
+        Some(TagFormat::Mp4) => crate::mp4_tags::read_mp4_tags(data),
         None => Err(PropertiesError::Unsupported(
-            "no editable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF/Ogg Vorbis/Ogg Opus only)"
+            "no editable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF/Ogg Vorbis/Ogg Opus/MP4 only)"
                 .to_string(),
         )),
     }
@@ -6792,7 +6801,7 @@ pub fn edit_tags(
     let (data, meta) = read_for_tag_edit(path)?;
     let format = detect_tag_format(&data).ok_or_else(|| {
         PropertiesError::Unsupported(
-            "no editable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF/Ogg Vorbis/Ogg Opus only)"
+            "no editable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF/Ogg Vorbis/Ogg Opus/MP4 only)"
                 .to_string(),
         )
     })?;
@@ -6803,6 +6812,7 @@ pub fn edit_tags(
         TagFormat::Jpeg => edit_jpeg(&data, &edits)?,
         TagFormat::Pdf => edit_pdf(&data, &edits)?,
         TagFormat::OggVorbis | TagFormat::OggOpus => edit_ogg(&data, &edits)?,
+        TagFormat::Mp4 => crate::mp4_tags::edit_mp4(&data, &edits)?,
     };
     let bytes_before = data.len() as u64;
     let bytes_after = new_data.len() as u64;
@@ -6871,7 +6881,7 @@ pub fn strip_metadata(
     let (data, meta) = read_for_tag_edit(path)?;
     let format = detect_tag_format(&data).ok_or_else(|| {
         PropertiesError::Unsupported(
-            "no strippable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF/Ogg Vorbis/Ogg Opus only)"
+            "no strippable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF/Ogg Vorbis/Ogg Opus/MP4 only)"
                 .to_string(),
         )
     })?;
@@ -7015,6 +7025,7 @@ pub fn strip_metadata(
         }
         TagFormat::Pdf => strip_pdf(&data, options, &mut removed)?,
         TagFormat::OggVorbis | TagFormat::OggOpus => strip_ogg(&data, options, &mut removed)?,
+        TagFormat::Mp4 => crate::mp4_tags::strip_mp4(&data, options, &mut removed)?,
     };
     let bytes_before = data.len() as u64;
     let bytes_after = new_data.len() as u64;

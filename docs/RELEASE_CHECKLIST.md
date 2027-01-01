@@ -560,6 +560,923 @@ and does not imply that every planned asset shipped.
       hands-on smoke in a real desktop session plus a real
       LAN transfer are still owed, so this box stays
       unchecked.)
+      (2026-12-31 file-ops depth partial, main `e87f2202e`:
+      offline release `crabbyfiles` under Xvfb 1280x800,
+      fresh HOME, wizard suppressed, index/nearby disabled,
+      fixture `alpha.txt`/`beta.txt`/`sub`, synthetic X11
+      `XSendEvent` keys, filesystem assertions, run twice
+      with identical outcomes: 6/6 checks both runs —
+      launch alive, typeahead-select `alpha.txt` + Ctrl+X,
+      typeahead-select `sub` + Enter + Ctrl+V moved
+      `alpha.txt` into `sub` (content SHA-256 prefix
+      `c2856279ecf3` both runs), Ctrl+Z undid the move
+      (`alpha.txt` back at the fixture root), Ctrl+Y redid
+      it (`alpha.txt` back in `sub`), and Ctrl+Z +
+      BackSpace + Ctrl+Shift+N created `New Folder` at the
+      root, alive at end (RSS 29,760 / 29,728 kB).
+      Hands-on smoke in a real desktop session is still
+      owed, so this box stays unchecked.)
+      (2026-12-31 search-box depth partial, main `d5b3de9a9`:
+      offline release `crabbyfiles` (cargo-fresh) under Xvfb
+      1280x800, fresh HOME, wizard suppressed, index/nearby
+      disabled, three-file fixture
+      (`alpha.txt`/`beta.txt`/`gamma.txt`), synthetic X11
+      `XSendEvent` keys, raw-frame SHA-256 hashes, run twice:
+      5/5 checks both runs — Ctrl+F focused the search field
+      (frame changed), typing `beta` filtered the listing
+      (frame changed again; distinct from the #3088
+      typeahead Find chip), Ctrl+A + `zzz` showed the
+      no-match state, three Backspaces cleared the query and
+      restored the exact focused-field frame hash, and
+      Escape cleared/refiltered back to the exact baseline
+      frame hash, alive at end (RSS 28,812 / 29,004 kB).
+      Hands-on smoke in a real desktop session is still
+      owed, so this box stays unchecked.)
+      (2026-12-31 paste-conflict depth partial, main
+      `eb094e303`: offline release `crabbyfiles`
+      (cargo-fresh) under Xvfb 1280x800, fresh HOME, wizard
+      suppressed, index/nearby disabled, fixture
+      `alpha.txt` (SOURCE-v1) plus `sub/alpha.txt`
+      (DEST-OLD), synthetic X11 `XSendEvent` keys,
+      filesystem assertions, run twice with identical
+      outcomes: 5/5 checks both runs — Ctrl+C, navigate
+      into `sub`, Ctrl+V raised the conflict dialog and
+      K (Keep both) created `alpha (1).txt` with SOURCE-v1
+      while `alpha.txt` stayed DEST-OLD; repeating the
+      paste and answering R (Replace) made
+      `sub/alpha.txt` SOURCE-v1 with the replaced
+      DEST-OLD retained in a `.crabby-replaced-*` undo
+      backup directory; after editing the source to
+      SOURCE-v2, repeating the paste and answering S
+      (Skip) left `sub/alpha.txt` at SOURCE-v1, alive at
+      end (RSS 30,588 / 30,584 kB). Hands-on smoke in a
+      real desktop session is still owed, so this box
+      stays unchecked.)
+      (2026-12-31 trash depth partial, main `61ec7fa85`:
+      offline release `crabbyfiles` (cargo-fresh) under Xvfb
+      1280x800, fresh HOME, wizard suppressed, index/nearby
+      disabled, two-file fixture (`alpha.txt`/`beta.txt`),
+      synthetic X11 `XSendEvent` keys, filesystem
+      assertions, run twice with identical outcomes: 6/6
+      checks both runs — typeahead-select `alpha.txt` +
+      Delete moved it to `~/.local/share/Trash/files`,
+      Escape + Ctrl+Shift+P palette "Open Trash" + Enter
+      restored it to the original path with byte-identical
+      content (SHA-256 prefix `c61262530c93` both runs)
+      and emptied its trash entry, Delete again returned
+      it to the trash, and reopening the trash browser and
+      pressing E twice (arm + confirm Empty Trash) left
+      the trash files directory empty, alive at end
+      (RSS 29,864 / 29,928 kB). Hands-on smoke in a real
+      desktop session is still owed, so this box stays
+      unchecked.)
+      (2026-12-31 archive round-trip partial, main
+      `31fed9497`: offline release `crabbyfiles`
+      (cargo-fresh) under Xvfb 1280x800, fresh HOME,
+      wizard suppressed, index/nearby disabled, two-file
+      fixture (`alpha.txt` 146,240 bytes / `beta.txt`),
+      synthetic X11 `XSendEvent` keys and button events,
+      filesystem assertions, run twice with identical
+      outcomes: 7/7 checks both runs — typeahead-select
+      `alpha.txt` + Ctrl+Shift+P palette "Compress to
+      ZIP" created `alpha.zip` whose single `alpha.txt`
+      entry was byte-identical to the source (SHA-256
+      match), Delete removed the original, double-click
+      opened the archive browser and Ctrl+Shift+E
+      (Extract All Here) restored `alpha.txt`
+      byte-identical, alive at end (RSS 31,220 /
+      31,404 kB). Hands-on smoke in a real desktop
+      session is still owed, so this box stays
+      unchecked.)
+      (2026-12-31 first-run wizard partial, main
+      `e0ef240e2`: offline release `crabbyfiles`
+      (cargo-fresh) under Xvfb 1280x800, fresh HOME with
+      the wizard NOT suppressed, index/nearby disabled,
+      seeded GTK bookmark (`~/.config/gtk-3.0/bookmarks`)
+      pointing at a fixture folder, synthetic X11
+      `XSendEvent` keys, filesystem assertions plus
+      screenshot-hash frame changes. Finish path run
+      twice, 6/6 checks both runs: wizard frame shown on
+      first launch, Enter through all 4 steps finished
+      and changed the frame, `wizard_done = true`
+      persisted in `~/.config/crabbyfiles/settings.toml`,
+      the bookmarked folder was imported into
+      `~/.local/share/crabbyfiles/library.toml` pinned
+      favorites, and relaunch came up alive with no
+      wizard frame (RSS 30,664 / 30,528 kB). Skip path
+      once: Escape closed the wizard, `wizard_done =
+      true` persisted, nothing was pinned, relaunch
+      showed no wizard (RSS 28,960 kB). Hands-on smoke
+      in a real desktop session is still owed, so this
+      box stays unchecked.)
+      (2026-12-31 view depth partial, main `617a13dc3`:
+      offline release `crabbyfiles` (cargo-fresh) under
+      Xvfb 1280x800, fresh HOME, wizard suppressed,
+      index/nearby disabled, fixture `alpha.txt`
+      (300,000 bytes) / `beta.txt` / `.hidden.txt`,
+      synthetic X11 `XSendEvent` keys, raw-frame
+      SHA-256 hashes, run twice with identical hashes:
+      9/9 checks both runs — Ctrl+H showed the hidden
+      file (frame changed) and Ctrl+H again restored
+      the exact baseline hash, palette "Toggle Preview
+      Pane" changed the frame in both directions,
+      palette "Grid View" changed the frame and
+      "List View" changed it back (`view = "list"`
+      persisted in `settings.toml`), and palette
+      "Sort by Size" changed the frame with
+      `sort_spec = "size:desc,folders=first"` persisted
+      in `folder-views.toml`, alive at end (RSS
+      29,632 / 29,436 kB). Gap named, not fixed here:
+      the advertised Ctrl+Shift+V preview shortcut is
+      shadowed by the earlier Ctrl+V paste arm in the
+      key handler, so it pastes instead of toggling;
+      the palette path works. Hands-on smoke in a
+      real desktop session is still owed, so this box
+      stays unchecked.)
+      (2026-12-31 Ctrl+Shift+V fix partial, main
+      `5e745278f`: the shadowing gap above is fixed —
+      the Ctrl+Shift+V preview arm now precedes the
+      plain Ctrl+V paste arm in `crates/app/src/main.rs`
+      (Alt+V paste-as-file precedence preserved), with a
+      key-routing regression test
+      (`ctrl_shift_v_toggles_preview_not_paste`, passed).
+      Real-binary proof: offline release `crabbyfiles`
+      under Xvfb 1280x800, fresh HOME, wizard
+      suppressed, alpha/beta fixture, synthetic X11
+      `XSendEvent` keys, raw-frame SHA-256 hashes plus
+      `settings.toml` assertions, run twice: 7/7 checks
+      both runs — Ctrl+Shift+V closed the preview pane
+      (frame changed, `preview_pane = false`
+      persisted), Ctrl+Shift+V again reopened it (exact
+      baseline frame hash restored, `preview_pane =
+      true` persisted), plain Ctrl+V did not toggle
+      the pane, alive at end (RSS 29,860 / 29,804 kB).
+      Hands-on smoke in a real desktop session is
+      still owed, so this box stays unchecked.)
+      (2026-12-31 navigation-depth partial, main
+      `bf52bb623`: offline release `crabbyfiles`
+      (cargo-fresh) under Xvfb 1280x800, fresh HOME,
+      wizard suppressed, index/nearby disabled,
+      alpha/beta/sub fixture, synthetic X11
+      `XSendEvent` keys, raw-frame SHA-256 hashes
+      (whole frame plus an address-field crop) and
+      on-disk assertions, run twice with identical
+      hashes: 10/10 checks both runs — Ctrl+L focused
+      the address field and Escape restored the exact
+      root frame, Ctrl+L plus a typed subdir path and
+      Enter navigated (frame changed) with the subdir
+      persisted in `address-history.txt`, Alt+Left
+      landed back on the root (address-field crop
+      hash matched the initial root address; the
+      whole frame differs only by the now-enabled
+      forward affordance), Alt+Right returned the
+      exact subdir frame, Alt+Up returned the exact
+      root frame, a typed nonexistent path was
+      refused (alive, no history entry) and Escape
+      restored the root address, alive at end (RSS
+      28,864 / 28,920 kB). Hands-on smoke in a real
+      desktop session is still owed, so this box
+      stays unchecked; the icon-cache `index.theme`
+      gap named earlier also remains.)
+      (2026-12-31 properties-depth partial, main
+      `8fe765629`: offline release `crabbyfiles`
+      (cargo-fresh) under Xvfb 1280x800, fresh HOME,
+      wizard suppressed, index/nearby disabled,
+      alpha/beta fixture (`alpha.txt` mode 0644),
+      synthetic X11 `XSendEvent` keys and button
+      events, raw-frame SHA-256 hashes and on-disk
+      assertions, run twice: 8/8 checks both runs —
+      Alt+Enter opened the Properties dialog (frame
+      changed), Ctrl+2..Ctrl+6 rendered the
+      Permissions/Hashes/Details/Metadata/Customize
+      tabs as five distinct frames, Ctrl+1 returned
+      to General, Ctrl+A plus a typed name and Enter
+      renamed `alpha.txt` to `renamed.txt` on disk,
+      clicking the others-write permission checkbox
+      and pressing Enter applied mode 0644 -> 0646
+      (verified via stat), and reopening, toggling
+      the same checkbox, then Escape discarded the
+      pending edit (mode stayed 0646), alive at end
+      (RSS 29,880 / 29,752 kB). Hands-on smoke in a
+      real desktop session is still owed, so this
+      box stays unchecked; the icon-cache
+      `index.theme` gap named earlier also remains.)
+      (2026-12-31 real-binary pins/favorites-depth
+      partial, main `0949c9662`: offline release
+      `crabbyfiles` (cargo-fresh) under Xvfb
+      1280x800, fresh HOME, wizard suppressed,
+      index/nearby disabled, alpha/beta/sub fixture,
+      synthetic X11 `XSendEvent` keys, raw-frame
+      SHA-256 hashes and on-disk assertions, run
+      twice with identical outcomes, 7/7 checks
+      both runs — typeahead-selected `sub`, command
+      palette "Pin / Unpin Folder in Sidebar"
+      persisted a `[[favorite]]` entry for the
+      subdir in `~/.local/share/crabbyfiles/
+      library.toml` and changed the frame (pinned
+      sidebar row), WM_DELETE close exited cleanly
+      (rc 0, no restore prompt on relaunch),
+      relaunch with `--select` retained the favorite
+      on disk, repeating the palette command
+      removed the `[[favorite]]` entry, alive at
+      end (RSS 28,884 / 28,856 kB pinned,
+      28,740 / 28,808 kB after relaunch). Hands-on
+      smoke in a real desktop session is still
+      owed, so this box stays unchecked; the
+      icon-cache `index.theme` gap named earlier
+      also remains.)
+      (2026-12-31 real-binary session-restore-depth
+      partial, main `5dfaa174c`: offline release
+      `crabbyfiles` (cargo-fresh) under Xvfb
+      1280x800, fresh HOME, wizard suppressed,
+      index/nearby disabled, alpha/beta/sub fixture,
+      synthetic X11 `XSendEvent` keys, raw-frame
+      SHA-256 hashes and on-disk assertions, run
+      twice with identical outcomes, 8/8 checks
+      both runs — typeahead into `sub` plus Ctrl+T
+      second tab persisted the subdir path in
+      `~/.local/share/crabbyfiles/session.toml`,
+      kill -9 left the `session.running` marker,
+      relaunch raised the crash-restore prompt
+      (frame distinct from pre-kill), Enter
+      restored the session and cleared the prompt
+      (RSS 28,820 / 28,880 kB), a second kill -9
+      reproduced the identical prompt frame hash
+      within each run, and Escape started fresh
+      with the prompt gone, alive at end. Hands-on
+      smoke in a real desktop session is still
+      owed, so this box stays unchecked; the
+      icon-cache `index.theme` gap named earlier
+      also remains.)
+      (2026-12-31 real-binary batch-rename-depth
+      partial, main `02223b911`: offline release
+      `crabbyfiles` (cargo-fresh) under Xvfb
+      1280x800, fresh HOME, wizard suppressed,
+      index/nearby disabled, alpha/beta/gamma
+      fixture with distinct contents, synthetic
+      X11 `XSendEvent` keys, raw-frame SHA-256
+      hashes and on-disk assertions, run twice
+      with identical outcomes, 8/8 checks both
+      runs — Ctrl+A select-all changed the frame,
+      command palette "Batch Rename Selected"
+      opened the dialog, typing the pattern
+      `item-{n}.{ext}` changed the preview frame,
+      Enter renamed the three files to
+      `item-1.txt`/`item-2.txt`/`item-3.txt` on
+      disk with contents preserved in order,
+      Ctrl+Z undid the batch as one step restoring
+      the original names, reopening the dialog and
+      pressing Escape left every name unchanged,
+      alive at end (RSS 27,344 / 29,300 kB).
+      Hands-on smoke in a real desktop session is
+      still owed, so this box stays unchecked; the
+      icon-cache `index.theme` gap named earlier
+      also remains.)
+      (2026-12-31 real-binary duplicates-depth
+      partial, main `9fdea9be9`: offline release
+      `crabbyfiles` (cargo-fresh) under Xvfb
+      1280x800, fresh HOME, wizard suppressed,
+      index/nearby disabled, fixture with two
+      byte-identical 100,000-byte files (older
+      `alpha.txt`, newer `alpha-copy.txt`) plus a
+      different `beta.txt`, synthetic X11
+      `XSendEvent` keys, raw-frame SHA-256 hashes
+      and on-disk assertions, run twice with
+      identical outcomes, 11/11 checks both runs
+      — command palette "Find Duplicates in
+      Folder" scanned and showed the results
+      frame with nothing trashed, first Enter
+      armed the cleanup confirmation (frame
+      changed, still nothing trashed), Escape
+      disarmed back to the exact scan frame,
+      Enter twice executed: the older copy moved
+      to `~/.local/share/Trash/files` with
+      contents byte-identical, the newer keeper
+      and `beta.txt` stayed in place with keeper
+      contents byte-identical, alive at end
+      (RSS 27,908 / 28,564 kB). Hands-on smoke
+      in a real desktop session is still owed,
+      so this box stays unchecked; the icon-cache
+      `index.theme` gap named earlier also
+      remains.)
+      (2026-12-31 real-binary auto-organize-depth
+      partial, main `b7e2de453`: offline release
+      `crabbyfiles` (cargo-fresh) under Xvfb
+      1280x800, fresh HOME, wizard suppressed,
+      index/nearby disabled, fixture with
+      `photo.png`, `notes.txt`, and `song.mp3`
+      (mtime set to 2024-06-01) plus an unmatched
+      `keep.xyz`, synthetic X11 `XSendEvent`
+      keys, raw-frame SHA-256 hashes and on-disk
+      assertions, run twice with identical
+      outcomes, 12/12 checks both runs
+      — command palette "Auto-Organize Folder"
+      opened the dialog (frame changed), Enter
+      previewed the plan (frame changed, nothing
+      moved), Enter armed the execute
+      confirmation (frame changed, still nothing
+      moved), Escape disarmed (frame changed,
+      nothing moved), Enter re-armed and Enter
+      executed: `photo.png` moved to
+      `Pictures/2024/`, `notes.txt` to
+      `Documents/`, and `song.mp3` to `Music/`,
+      all byte-identical with originals gone,
+      while unmatched `keep.xyz` stayed in place
+      byte-identical; Escape closed the dialog
+      and Ctrl+Z undid the organize, restoring
+      every original in place byte-identical,
+      alive at end (RSS 29,676 / 29,900 kB).
+      Hands-on smoke in a real desktop session
+      is still owed, so this box stays
+      unchecked; the icon-cache `index.theme`
+      gap named earlier also remains.)
+      (2026-12-31 real-binary tags/rating-depth
+      partial, main `4e4f1fd35`: offline release
+      `crabbyfiles` (cargo-fresh) under Xvfb
+      1280x800, fresh HOME, wizard suppressed,
+      index/nearby/watch disabled, alpha/beta
+      fixture, synthetic X11 `XSendEvent` keys
+      and button events, raw-frame SHA-256
+      hashes and on-disk assertions, run twice
+      with identical outcomes, 10/10 checks both
+      runs — typeahead-selected `alpha.txt`,
+      command palette "Tags & Rating for
+      Selected" opened the dialog, typed tags
+      `work, urgent`, Ctrl+4 set the star
+      rating, clicking the green color-label
+      swatch changed the frame, Enter applied
+      and `~/.local/share/crabbyfiles/library.toml`
+      persisted `tags = ["work", "urgent"]`,
+      `rating = 4`, and `color = "green"` for
+      the file; reopening the dialog and typing
+      then pressing Escape left the file on disk
+      unchanged; reopening again, clearing the
+      field with Ctrl+A + Delete, toggling the
+      fourth star off, clicking the none swatch,
+      and pressing Enter pruned the item from
+      `library.toml` entirely, alive at end
+      (RSS 29,404 / 29,604 kB). Hands-on smoke
+      in a real desktop session is still owed,
+      so this box stays unchecked; the
+      icon-cache `index.theme` gap named
+      earlier also remains.)
+      (2026-12-31 real-binary shelf-depth
+      partial, main `7a08a94c9`: offline release
+      `crabbyfiles` (cargo-fresh) under Xvfb
+      1280x800, fresh HOME, wizard suppressed,
+      index/nearby/watch disabled, preview pane
+      off, alpha/beta/sub fixture, synthetic
+      X11 `XSendEvent` keys and button events,
+      raw-frame SHA-256 hashes (whole frame
+      plus shelf-region crop) and on-disk
+      assertions, run twice with identical
+      outcomes, 10/10 checks both runs
+      — typeahead-selected `alpha.txt` plus
+      Shift+Down included `beta.txt`, command
+      palette "Add Selected to Shelf" opened
+      the shelf (frame changed), re-adding the
+      same selection left the shelf-region crop
+      hash unchanged (dedupe), navigating into
+      `sub` copied nothing yet, clicking
+      "Copy Here" copied both files into `sub`
+      byte-identical with originals intact,
+      clicking "Clear" emptied the shelf
+      (crop hash changed), and Ctrl+Shift+D
+      toggled the shelf closed and back open,
+      alive at end (RSS 29,684 / 29,352 kB).
+      Hands-on smoke in a real desktop session
+      is still owed, so this box stays
+      unchecked; the icon-cache `index.theme`
+      gap named earlier also remains.)
+      (2026-12-31 real-binary
+      checksum-manifest-depth partial, main
+      `13a0bbac2`: offline release `crabbyfiles`
+      (cargo-fresh) under Xvfb 1280x800, fresh
+      HOME, wizard suppressed,
+      index/nearby/watch disabled, fixture with
+      `alpha.txt` (100,000 bytes), `beta.txt`,
+      `sub/gamma.txt`, a hidden file, and a
+      symlink, synthetic X11 `XSendEvent` keys,
+      raw-frame SHA-256 hashes and on-disk
+      assertions, run twice with identical
+      outcomes, 11/11 checks both runs
+      — command palette "Create SHA256SUMS for
+      Folder" wrote `SHA256SUMS` whose entries
+      were exactly `alpha.txt`, `beta.txt`, and
+      `sub/gamma.txt` with hashes matching the
+      file bytes (hidden file and symlink
+      skipped), external `sha256sum -c` passed,
+      "Verify Folder Checksums" reported clean
+      (frame changed), re-running create was
+      refused with the manifest byte-unchanged,
+      flipping one byte of `alpha.txt` made
+      external `sha256sum -c` fail and verify
+      report failure (frame distinct from both
+      clean and refused frames), and restoring
+      the byte made verify return the exact
+      clean frame hash, alive at end (RSS
+      28,028 / 29,040 kB). Hands-on smoke in a
+      real desktop session is still owed, so
+      this box stays unchecked; the icon-cache
+      `index.theme` gap named earlier also
+      remains.)
+      (2026-12-31 real-binary
+      archive-formats-depth partial, main
+      `9e8d0915f`: offline release `crabbyfiles`
+      (cargo-fresh) under Xvfb 1280x800, fresh
+      HOME, wizard suppressed,
+      index/nearby/watch disabled, fixture with
+      `zalpha.txt` (140,000 bytes) and
+      `zbeta.txt` (15,000 bytes), synthetic X11
+      `XSendEvent` keys, raw-frame SHA-256
+      hashes and on-disk assertions, run twice
+      with identical outcomes, 11/11 checks
+      both runs — Ctrl+A plus command palette
+      "Compress Selected to TAR.GZ" wrote
+      `Archive.tar.gz` whose entries were
+      exactly `zalpha.txt` and `zbeta.txt` by
+      external `tar -tzf`, and external
+      `tar -xzf` extraction was byte-identical
+      to the originals (SHA-256 match); with
+      the TAR.GZ moved aside by the probe and
+      the listing refreshed (F5), selecting
+      both files and palette "Compress
+      Selected to 7Z" wrote `Archive.7z` with
+      the 7Z magic header, the originals were
+      moved to Trash, palette "Open Selected
+      Archive" opened the archive browser
+      (frame changed), and palette "Extract
+      All from Archive" restored both files
+      byte-identical (SHA-256 match), alive at
+      end (RSS 32,144 / 31,976 kB). Hands-on
+      smoke in a real desktop session is still
+      owed, so this box stays unchecked; the
+      icon-cache `index.theme` gap named
+      earlier also remains.)
+      (2026-12-31 real-binary
+      compare-sync-depth partial, main
+      `c22f91731`: offline release `crabbyfiles`
+      (cargo-fresh) under Xvfb 1280x800, fresh
+      HOME, wizard suppressed,
+      index/nearby/watch disabled, fixture with
+      `left/` and `right/` folders each holding
+      an identical `shared.txt`, a `changed.txt`
+      (newer/larger on the left, older on the
+      right), and a one-sided file
+      (`leftonly.txt` / `rightonly.txt`),
+      synthetic X11 `XSendEvent` keys and button
+      events, raw-frame SHA-256 hashes and
+      on-disk assertions, run twice with
+      identical outcomes, 12/12 checks both
+      runs — typeahead-selected `left` plus
+      Shift+Down included `right`, command
+      palette "Compare / Sync Folders" opened
+      the dialog (frame changed), Enter ran the
+      compare (frame changed again), clicking
+      Dry Run changed the frame and changed
+      nothing on disk (every fixture file
+      SHA-256-identical to before), clicking
+      Execute in the default update
+      left-to-right mode copied `changed.txt`
+      and `leftonly.txt` to the right
+      byte-identical (SHA-256 match) while
+      `rightonly.txt` was preserved untouched
+      (no deletes in update mode) and
+      `shared.txt` stayed identical on both
+      sides, Escape closed the dialog, alive at
+      end (RSS 24,236 / 29,468 kB). Mirror
+      delete confirmation and two-way mode
+      were not exercised this run. Hands-on
+      smoke in a real desktop session is still
+      owed, so this box stays unchecked; the
+      icon-cache `index.theme` gap named
+      earlier also remains.)
+      (2026-12-31 real-binary
+      global-search/saved-collection-depth
+      partial, main `e88e48110`: offline
+      release `crabbyfiles` (cargo-fresh)
+      under Xvfb 1280x800, fresh HOME, wizard
+      suppressed, nearby/watch disabled,
+      `CRABBY_INDEX_ROOT` at a fixture folder
+      (`alpha.txt`, `alpha-notes.txt`,
+      `beta.txt`, `sub/gamma.txt`), index
+      build allowed to finish, synthetic X11
+      `XSendEvent` keys, raw-frame SHA-256
+      hashes and on-disk assertions, run
+      twice with identical outcomes, 11/11
+      checks both runs — Ctrl+Shift+F opened
+      global search (frame changed), typing
+      `alpha` showed the results surface
+      (frame changed), Ctrl+A plus `zzzz`
+      showed a distinct no-match frame,
+      Ctrl+A plus `alpha` restored the exact
+      results frame hash, Ctrl+S plus typing
+      `AlphaDocs` plus Enter persisted a
+      `[[collection]]` named `AlphaDocs` with
+      query `alpha` and the fixture root in
+      `~/.local/share/crabbyfiles/library.toml`
+      (alongside the three seeded preset
+      collections), Escape closed search,
+      command palette "Saved Searches /
+      Collections" opened the manager, Down
+      three times to `AlphaDocs` plus Enter
+      reopened its results (frame changed),
+      Escape, reopening the manager and
+      Delete armed the confirmation with the
+      collection still on disk, Delete again
+      removed `AlphaDocs` from `library.toml`
+      while the seeded presets remained,
+      alive at end (RSS 29,100 / 29,420 kB).
+      Hands-on smoke in a real desktop
+      session is still owed, so this box
+      stays unchecked; the icon-cache
+      `index.theme` gap named earlier also
+      remains.)
+      (2026-12-31 real-binary
+      copy-path/paste-as-file-depth partial,
+      main `10eece5b5`: offline release
+      `crabbyfiles` (cargo-fresh) under Xvfb
+      1280x800, fresh HOME, wizard
+      suppressed, index/nearby/watch
+      disabled, `alpha.txt`/`beta.txt`
+      fixture, synthetic X11 `XSendEvent`
+      keys, external X CLIPBOARD selection
+      read/write by the probe, raw-frame
+      SHA-256 hashes and on-disk
+      assertions, run twice with identical
+      outcomes, 11/11 checks both runs —
+      typeahead-selected `alpha.txt` plus
+      Ctrl+Shift+C put the exact absolute
+      path on the X CLIPBOARD selection
+      (read back externally), Ctrl+A plus
+      Ctrl+Shift+C put both absolute paths
+      newline-joined on the selection, an
+      externally owned prose clipboard plus
+      Ctrl+Alt+V created `Clipboard.txt`
+      with the exact prose bytes, pasting
+      again created `Clipboard (1).txt`
+      with the same exact bytes and left
+      the first file unchanged, the fixture
+      files stayed byte-identical, the
+      frame changed, alive at end (RSS
+      29,580 / 29,896 kB). Hands-on smoke
+      in a real desktop session is still
+      owed, so this box stays unchecked;
+      the icon-cache `index.theme` gap
+      named earlier also remains.)
+      (2026-12-31 real-binary
+      storage-analyzer/treemap-depth
+      partial, main `e8a81a069`: offline
+      release `crabbyfiles` (cargo-fresh)
+      under Xvfb 1280x800, fresh HOME,
+      wizard suppressed,
+      index/nearby/watch disabled, sized
+      fixture (`big.bin` 300,000 bytes,
+      `small.txt` 2,000 bytes,
+      `sub/mid.bin` 50,000 bytes),
+      synthetic X11 `XSendEvent` keys,
+      raw-frame SHA-256 hashes and
+      on-disk assertions, run twice with
+      identical outcomes, 11/11 checks
+      both runs — command palette
+      "Storage analyzer" opened the
+      dialog (frame changed), Enter ran
+      the scan (results frame changed),
+      S saved a snapshot under
+      `~/.config/crabbyfiles/storage-snapshots/`
+      whose root line named the fixture
+      and whose totals recorded 3 files
+      and at least 352,000 logical bytes,
+      Right cycled the dialog tab (frame
+      changed), Escape closed back to
+      the exact baseline frame hash,
+      command palette "Disk Usage
+      Treemap" opened the treemap (frame
+      changed), Escape restored the
+      exact baseline frame hash again,
+      alive at end (RSS 29,644 / 29,816
+      kB). Hands-on smoke in a real
+      desktop session is still owed, so
+      this box stays unchecked; the
+      icon-cache `index.theme` gap named
+      earlier also remains.)
+      (2026-12-31 real-binary
+      operation-journal-depth partial,
+      main `ccd62ad02`: offline release
+      `crabbyfiles` (cargo-fresh) under
+      Xvfb 1280x800, fresh HOME, wizard
+      suppressed, index/nearby/watch
+      disabled, alpha/beta fixture,
+      synthetic X11 `XSendEvent` keys,
+      raw-frame SHA-256 hashes and
+      on-disk assertions, run twice with
+      identical outcomes, 12/12 checks
+      both runs — typeahead-selected
+      `alpha.txt` plus F2 renamed it to
+      `renamed.txt` byte-identical, and
+      `~/.local/share/crabbyfiles/operation-journal.txt`
+      recorded the committed rename
+      transaction (hex-encoded paths),
+      command palette "Operation journal"
+      opened the dialog (frame changed),
+      Right cycled the All/Recovery/
+      Undoable filters through three
+      distinct frames back to the exact
+      dialog frame, U armed the undo
+      confirmation (frame changed, disk
+      unchanged) and Escape disarmed it
+      back to the exact dialog frame,
+      U U executed the journal undo
+      restoring `alpha.txt`
+      byte-identical with the journal
+      state recorded undone, Y Y
+      executed the journal redo
+      reapplying the rename with the
+      journal state recorded redone,
+      Escape closed, alive at end (RSS
+      29,844 / 29,912 kB). Hands-on
+      smoke in a real desktop session
+      is still owed, so this box stays
+      unchecked; the icon-cache
+      `index.theme` gap named earlier
+      also remains.)
+      (2026-12-31 real-binary
+      embedded-terminal-depth partial,
+      main `300ec91b5`: offline release
+      `crabbyfiles` (cargo-fresh) under
+      Xvfb 1280x800, fresh HOME, wizard
+      suppressed, index/nearby/watch
+      disabled, `SHELL=/bin/sh`,
+      alpha/beta fixture, synthetic X11
+      `XSendEvent` keys, raw-frame
+      SHA-256 hashes (ffmpeg x11grab)
+      and on-disk assertions, run twice
+      with identical outcomes, 10/10
+      checks both runs — Ctrl+`
+      opened the embedded terminal
+      panel (frame changed), typing
+      `touch made57.txt` in the PTY
+      shell created the file in the
+      fixture folder (terminal cwd is
+      the browsed folder), `echo
+      crabby57marker` changed the
+      frame, `mkdir sub57` created the
+      directory in the fixture,
+      Ctrl+` closed the panel (frame
+      changed), Ctrl+` reopened it
+      (frame changed) and `touch
+      made57b.txt` created that file
+      too, alive at end (RSS 28,992 /
+      28,828 kB). Frame hashes differ
+      between runs (shell prompt), so
+      outcomes, not hashes, are the
+      identical part. Hands-on smoke
+      in a real desktop session is
+      still owed, so this box stays
+      unchecked; the icon-cache
+      `index.theme` gap named earlier
+      also remains.)
+      (2026-12-31 real-binary
+      links-depth partial, main
+      `0d935fcd1`: offline release
+      `crabbyfiles` (cargo-fresh) under
+      Xvfb 1280x800, fresh HOME, wizard
+      suppressed, index/nearby/watch
+      disabled, alpha/beta fixture plus
+      a seeded broken symlink,
+      synthetic X11 `XSendEvent` keys,
+      raw-frame SHA-256 hashes and
+      on-disk assertions, run twice
+      with identical outcomes, 12/12
+      checks both runs — typeahead
+      selected `alpha.txt`, command
+      palette "Links and shortcuts"
+      opened the dialog (frame
+      changed), clearing the suggested
+      name and typing `link58.txt`
+      plus Enter created a symlink
+      whose stored target is the
+      relative `alpha.txt` and whose
+      content read through the link
+      matched the source bytes,
+      pressing Enter again with the
+      same name created the
+      unique-name `link58 (1).txt`
+      link without replacing the
+      first, Tab switched to Inspect
+      (frame changed), Tab to Scan
+      plus Enter ran the folder scan
+      (frame changed) with the seeded
+      broken link left in place,
+      Escape closed the dialog, alive
+      at end (RSS 29,608 / 30,020
+      kB). Repair/repoint of the
+      broken link was not exercised.
+      Hands-on smoke in a real desktop
+      session is still owed, so this
+      box stays unchecked; the
+      icon-cache `index.theme` gap
+      named earlier also remains.)
+      (2026-12-31 real-binary
+      cleanup-recommendations-depth
+      partial, main `7bd8e2673`:
+      offline release `crabbyfiles`
+      (cargo-fresh) under Xvfb
+      1280x800, fresh HOME, wizard
+      suppressed, index/nearby/watch
+      disabled, fixture with keeper,
+      `scratch.tmp`, `old.log`
+      (mtime 2024-06-01), `empty.txt`,
+      `empty-dir`, broken symlink,
+      `Downloads/setup.msi`, and
+      sparse 100 MiB `oldbig.bin`
+      (mtime 2023-01-01), synthetic
+      X11 `XSendEvent` keys, raw-frame
+      SHA-256 hashes (ffmpeg x11grab)
+      and on-disk assertions, run
+      twice with identical outcomes,
+      15/15 checks both runs —
+      command palette "Cleanup
+      recommendations" scanned to a
+      stable results frame and changed
+      nothing on disk, Space toggled
+      the Temporary category off and
+      back on, N cleared all checks,
+      A restored the preselected set,
+      Enter armed the trash
+      confirmation with nothing moved,
+      Space disarmed by toggling the
+      category off, Space rechecked
+      it, Enter rearmed, and Enter
+      executed: exactly the five
+      preselected items (`scratch.tmp`,
+      `old.log`, `empty.txt`,
+      `empty-dir`, broken symlink)
+      moved to Trash byte-identical
+      (symlink target preserved),
+      while the review-first Downloads
+      installer and old-large file and
+      the keeper remained in place and
+      out of Trash, Escape closed,
+      alive at end (RSS 29,632 /
+      29,456 kB). Frame hashes differ
+      between runs because the scratch
+      path shown in the dialog
+      differs; outcomes are the
+      identical part. Hands-on smoke
+      in a real desktop session is
+      still owed, so this box stays
+      unchecked; the icon-cache
+      `index.theme` gap named earlier
+      also remains.)
+      (2026-12-31 real-binary
+      clipboard-inspector-depth
+      partial, main `e5e1fdc1e`:
+      offline release `crabbyfiles`
+      (cargo-fresh) under Xvfb
+      1280x800, fresh HOME, wizard
+      suppressed, index/nearby/watch
+      disabled, `alpha one.txt` /
+      `beta.txt` / `sub` fixture,
+      synthetic X11 `XSendEvent` keys,
+      external X CLIPBOARD selection
+      reads, raw-frame SHA-256 hashes
+      (ffmpeg x11grab) and on-disk
+      assertions, run twice with
+      identical outcomes, 10/10
+      checks both runs —
+      typeahead-selected
+      `alpha one.txt` plus Shift+Down
+      included `beta.txt`, Ctrl+C
+      copied both, command palette
+      "Clipboard Inspector" opened
+      the dialog (frame changed),
+      C put the exact two absolute
+      paths newline-joined on the
+      X CLIPBOARD selection (read
+      back externally), U replaced it
+      with percent-encoded file URIs
+      (`alpha%20one.txt`, CRLF
+      joined, read back externally),
+      X armed the clear confirmation
+      (frame changed, selection
+      unchanged), X again cleared
+      the selection to empty and the
+      offer with it, Escape closed,
+      reopening showed the distinct
+      empty state, Escape closed,
+      fixture files byte-identical,
+      alive at end (RSS 29,296 /
+      29,336 kB). Frame hashes differ
+      between runs because the
+      scratch path shown in the
+      dialog differs; outcomes are
+      the identical part. This closes
+      the Clipboard Inspector surface
+      the copy-path partial named not
+      exercised. Hands-on smoke in a
+      real desktop session is still
+      owed, so this box stays
+      unchecked; the icon-cache
+      `index.theme` gap named earlier
+      also remains.)
+      (2026-12-31 real-binary
+      quick-look-depth partial, main
+      `4bc83639d`: offline release
+      `crabbyfiles` (cargo-fresh)
+      under Xvfb 1280x800, fresh
+      HOME, wizard suppressed,
+      index/nearby/watch disabled,
+      `alpha.txt` / `beta.png`
+      (320x240 generated PNG) /
+      `gamma.txt` fixture, synthetic
+      X11 `XSendEvent` keys,
+      raw-frame SHA-256 hashes
+      (ffmpeg x11grab, grayscale)
+      and on-disk assertions, run
+      twice with identical outcomes,
+      13/13 checks both runs —
+      baseline frame stable across
+      two captures, typeahead-
+      selected `alpha.txt` plus
+      Space opened the Quick Look
+      overlay (frame changed, mean
+      luminance 186.6 to 150.5 from
+      the dark scrim), Right moved
+      to the `beta.png` image
+      preview (distinct frame),
+      Right again to the
+      `gamma.txt` text preview
+      (distinct frame), Left
+      returned the exact `beta.png`
+      frame hash, Left again the
+      exact `alpha.txt` Quick Look
+      frame hash, Escape closed
+      restoring the exact baseline
+      frame hash, Space reopened the
+      exact Quick Look frame, Space
+      closed it with luminance back
+      at baseline (the closing frame
+      itself differs from baseline,
+      and a following Escape
+      restored the exact baseline
+      hash), fixture files
+      byte-identical, alive at end
+      (RSS 32,024 / 31,532 kB).
+      Frame hashes differ between
+      runs because the scratch path
+      shown in the window differs;
+      outcomes are the identical
+      part. Hands-on smoke in a
+      real desktop session is still
+      owed, so this box stays
+      unchecked; the icon-cache
+      `index.theme` gap named earlier
+      also remains.)
+      (2026-12-31 real-binary
+      column-view-depth partial, main
+      `ac4169268`: offline release
+      `crabbyfiles` (cargo-fresh)
+      under Xvfb 1280x800, fresh
+      HOME, wizard suppressed,
+      index/nearby/watch disabled,
+      `alpha.txt` / `beta.txt` /
+      `sub/inner.txt` fixture,
+      synthetic X11 `XSendEvent`
+      keys, raw-frame SHA-256
+      hashes (ffmpeg x11grab,
+      grayscale) and on-disk
+      assertions, run twice with
+      identical outcomes, 10/10
+      checks both runs — command
+      palette "Column View (Miller)"
+      switched the listing (frame
+      changed from baseline) and
+      persisted `view = "columns"`
+      in `settings.toml`,
+      typeahead-selected `sub`
+      (frame changed), Right moved
+      into the subdir column
+      (distinct frame; a following
+      Enter left that exact frame
+      unchanged), Left moved back
+      (distinct frame), command
+      palette "List View" restored
+      the list listing (distinct
+      frame) and persisted
+      `view = "list"`, fixture
+      files byte-identical, alive
+      at end (RSS 28,780 /
+      28,812 kB). Frame hashes
+      differ between runs because
+      the scratch path shown in the
+      window differs; outcomes are
+      the identical part. Hands-on
+      smoke in a real desktop
+      session is still owed, so
+      this box stays unchecked; the
+      icon-cache `index.theme` gap
+      named earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
@@ -652,6 +1569,46 @@ and does not imply that every planned asset shipped.
       evidence only; PIN match and file + folder transfer
       between a real Windows and a real Linux machine on a
       LAN are still owed, so this box stays unchecked.)
+      (2026-12-31 partial, main `dd703daa2`, workflows
+      disabled: two-process nearby loopback transfer on the
+      real release binary, run twice with identical
+      outcomes — two crabbyfiles processes under Xvfb
+      1280x800, separate fresh HOMEs, wizard suppressed,
+      index disabled; receiver listening on
+      127.0.0.1:47811 via the nearby env hooks, sender
+      device seeded via `CRABBY_NEARBY_FAKE_DEVICE`,
+      Down-selected a 1 MiB payload, opened Share Nearby
+      from the command palette, typed the PIN, clicked
+      Send, receiver Enter-accepted the incoming prompt.
+      Payload arrived byte-identical both runs (1,048,576
+      bytes, SHA-256 match; receiver RSS 29,376 / 29,596
+      kB, sender 30,596 / 30,364 kB). Wrong-PIN runs x2:
+      no payload in the receiver folder, both processes
+      alive. Loopback only, one file, no folder transfer;
+      real Windows + Linux LAN transfer is still owed, so
+      this box stays unchecked.)
+      (2026-12-31 partial, main `f00cf6e36`, workflows
+      disabled: nearby multi-file loopback transfer on the
+      real release binary, run twice with identical
+      outcomes — two crabbyfiles processes under Xvfb
+      1280x800, separate fresh HOMEs, wizard suppressed,
+      index disabled; receiver listening on
+      127.0.0.1:47812 via the nearby env hooks, sender
+      device seeded via `CRABBY_NEARBY_FAKE_DEVICE`,
+      Ctrl+A selected three files (300,000 + 1,300 +
+      700,000 bytes) plus a subdir, opened Share Nearby
+      from the command palette, Tabbed to the PIN field,
+      typed the PIN, Enter sent, receiver Enter-accepted
+      the incoming prompt. All three files arrived
+      byte-identical both runs (SHA-256 match per file;
+      receiver RSS 29,676 / 29,328 kB, sender 29,988 /
+      30,064 kB). The selected folder and its inner file
+      did not transfer — `open_nearby` filters out
+      directories, so folder transfer is an unimplemented
+      gap, named here and not fixed in this bundle.
+      Loopback only; real Windows + Linux LAN transfer
+      and folder transfer are still owed, so this box
+      stays unchecked.)
 - [ ] Settings persist across restarts on both OSes.
       (2026-12-31 partial, main `13f9620ed`, workflows
       disabled, offline: settings-filtered crabbyfiles bin
@@ -714,6 +1671,24 @@ and does not imply that every planned asset shipped.
       stage dir, exe SHA-256 unchanged, frame hash unchanged.
       Real seed ceremony/backup and HTTPS serving of manifest
       + artifacts still owed, so this box stays unchecked.)
+      (2026-12-31 partial, main `25b5e4635`: update refusal
+      depth on the real binary, each case run twice with
+      identical outcomes — debug build (env update overrides
+      are debug-only by design), Xvfb 1280x800, fresh HOME,
+      wizard suppressed, index/nearby disabled, loopback HTTP
+      manifest server, test seed only, manual check via
+      `CRABBY_UPDATE_CHECK`. Corrupt artifact: signed manifest
+      v0.2.1, 1 MiB artifact served with one byte flipped at
+      the same size; manifest fetched at 0.11–0.13s, dialog
+      Enter fetched the artifact at 2.41s, then hash-mismatch
+      refusal both runs — stage dir empty, exe SHA-256
+      unchanged, process alive, frame changed to the refusal
+      surface, RSS 45,824 / 46,140 kB debug. Downgrade
+      (signed v0.1.9) and equal-version (signed v0.2.0)
+      manifests: manifest fetched only, no artifact request,
+      stage empty, exe unchanged, frame stable, RSS
+      44,732–45,132 kB debug. Real seed ceremony/backup and
+      HTTPS serving still owed, so this box stays unchecked.)
 - [x] `docs/PRIVACY.md` still accurate (no new data leaves the machine
       without an opt-in documented there first).
       (2026-12-31, main `768d041a6`: audited against network
