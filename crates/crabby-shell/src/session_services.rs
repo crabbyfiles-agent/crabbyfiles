@@ -824,6 +824,436 @@ fn idle_audit_policy_id(action: IdleAction) -> Option<&'static str> {
     }
 }
 
+/// Most detail lines a [`TickHealthDigest`] carries. A tick
+/// report is normally a handful of outcomes; the cap keeps
+/// a hostile or pathological report (thousands of refusal
+/// strings) from turning a status surface into a log dump.
+/// Counts in the digest still reflect the whole report.
+pub const MAX_TICK_DIGEST_LINES: usize = 8;
+/// Most characters of any one reason/description a digest
+/// line carries, cut on a character boundary.
+pub const MAX_TICK_DIGEST_REASON_CHARS: usize = 96;
+
+/// Overall health of one tick, for a status surface.
+/// `Degraded` means an actuator the tick asked to run
+/// failed (a failed lock above all: the session may be
+/// unlocked past its idle timeout). `Attention` means
+/// nothing failed to run, but something was refused,
+/// unaudited, unpublished, or unreadable. A family block
+/// is policy working as configured, not ill health, so it
+/// is reported separately and never raises the level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TickHealth {
+    Healthy,
+    Attention,
+    Degraded,
+}
+
+impl TickHealth {
+    pub fn label(self) -> &'static str {
+        match self {
+            TickHealth::Healthy => "Healthy",
+            TickHealth::Attention => "Needs attention",
+            TickHealth::Degraded => "Degraded",
+        }
+    }
+}
+
+/// A bounded, display-ready summary of one
+/// [`SessionTickReport`]: health, outcome counts, which
+/// idle actions still owe a successful run, the family
+/// state in one label, and a headline plus capped detail
+/// lines a panel can render verbatim.
+///
+/// Honest limits: the digest summarises the tick that
+/// produced the report; it is not live state. Between
+/// ticks the session can lock, unlock, or change power
+/// source without the digest knowing, and a `Healthy`
+/// digest proves only that this tick's dispatches reported
+/// success — not that a real lock/sleep took effect in a
+/// running session (see the module docs). Reasons are
+/// truncated for display; the full strings stay in the
+/// report for logs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TickHealthDigest {
+    pub health: TickHealth,
+    pub executed_count: u64,
+    pub failure_count: u64,
+    pub refusal_count: u64,
+    pub coalesced_count: u64,
+    pub audit_error_count: u64,
+    /// Idle actions whose dispatch failed or was refused
+    /// this tick, deduplicated in action order: what a
+    /// surface should show as still owed. A failed lock is
+    /// also rearmed by the tick for retry after backoff;
+    /// a refusal (for example Wayland display-off) may
+    /// never succeed on this session kind, so "owed" here
+    /// means unresolved, not guaranteed to land.
+    pub unresolved_actions: Vec<IdleAction>,
+    /// One-label family state (`Allowed, 42m left`,
+    /// `Bedtime`, `App not allowed: …`), or `None` when no
+    /// family child ticked.
+    pub family_label: Option<String>,
+    /// The family decision is a block (bedtime, screen
+    /// time exhausted, category/app refusal, or corrupt
+    /// state failing closed).
+    pub family_blocked: bool,
+    /// Next wake delay from the report, negative clamped
+    /// to 0; `None` when nothing is pending.
+    pub next_wake_delay_secs: Option<i64>,
+    /// One bounded line: health, the dominant problem if
+    /// any, and when the loop next wakes.
+    pub headline: String,
+    /// Capped, sanitised detail lines (failures first,
+    /// then refusals, family/gate/audit problems, then
+    /// what ran), with a final `+N more` line when the
+    /// cap cut anything.
+    pub detail_lines: Vec<String>,
+}
+
+/// Make an untrusted reason string display-safe and
+/// bounded: control characters become spaces (a reason
+/// must not smuggle newlines or terminal escapes into a
+/// panel or log line) and the result is cut to
+/// [`MAX_TICK_DIGEST_REASON_CHARS`] characters on a
+/// character boundary, with an ellipsis when cut.
+fn digest_reason(reason: &str) -> String {
+    let mut out = String::new();
+    let mut chars = reason.chars();
+    for _ in 0..MAX_TICK_DIGEST_REASON_CHARS {
+        match chars.next() {
+            Some(ch) if ch.is_control() => out.push(' '),
+            Some(ch) => out.push(ch),
+            None => return out.trim().to_string(),
+        }
+    }
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    out.trim().to_string()
+}
+
+/// One-label rendering of the family state, preferring the
+/// full launch decision when present (it distinguishes app
+/// refusals and corrupt state the legacy decision cannot).
+fn family_digest_label(report: &SessionTickReport) -> (Option<String>, bool) {
+    if let Some(decision) = &report.family_launch_decision {
+        return match decision {
+            FamilyLaunchDecision::NoProfile => (Some("No family profile".to_string()), false),
+            FamilyLaunchDecision::Allowed { remaining_mins } => (
+                Some(match remaining_mins {
+                    Some(mins) => format!("Allowed, {mins}m left"),
+                    None => "Allowed".to_string(),
+                }),
+                false,
+            ),
+            FamilyLaunchDecision::Bedtime => (Some("Bedtime".to_string()), true),
+            FamilyLaunchDecision::ScreenTimeExhausted => {
+                (Some("Screen time exhausted".to_string()), true)
+            }
+            FamilyLaunchDecision::CategoryBlocked(category) => (
+                Some(format!("Category blocked: {}", digest_reason(category))),
+                true,
+            ),
+            FamilyLaunchDecision::AppNotAllowed(app) => (
+                Some(format!("App not allowed: {}", digest_reason(app))),
+                true,
+            ),
+            FamilyLaunchDecision::CorruptState(reason) => (
+                Some(format!(
+                    "Family state unreadable (blocked): {}",
+                    digest_reason(reason)
+                )),
+                true,
+            ),
+        };
+    }
+    match &report.family_decision {
+        None => (None, false),
+        Some(FamilyDecision::NoProfile) => (Some("No family profile".to_string()), false),
+        Some(FamilyDecision::Allowed { remaining_mins }) => (
+            Some(match remaining_mins {
+                Some(mins) => format!("Allowed, {mins}m left"),
+                None => "Allowed".to_string(),
+            }),
+            false,
+        ),
+        Some(FamilyDecision::Bedtime) => (Some("Bedtime".to_string()), true),
+        Some(FamilyDecision::ScreenTimeExhausted) => {
+            (Some("Screen time exhausted".to_string()), true)
+        }
+        Some(FamilyDecision::CategoryBlocked(category)) => (
+            Some(format!("Category blocked: {}", digest_reason(category))),
+            true,
+        ),
+    }
+}
+
+impl SessionTickReport {
+    /// Summarise this tick for a status surface. Pure and
+    /// bounded: counts cover the whole report, but detail
+    /// lines and reason strings are capped however large
+    /// the report's vectors or strings are, and nothing
+    /// here re-runs, retries, or audits anything.
+    pub fn health_digest(&self) -> TickHealthDigest {
+        let failure_count = self.execution_failures.len() as u64;
+        let refusal_count = self.refusals.len() as u64;
+        let audit_error_count = self.audit_errors.len() as u64;
+        let attention = refusal_count > 0
+            || audit_error_count > 0
+            || self.family_error.is_some()
+            || self.family_gate_error.is_some()
+            || self.family_foreground_error.is_some();
+        let health = if failure_count > 0 {
+            TickHealth::Degraded
+        } else if attention {
+            TickHealth::Attention
+        } else {
+            TickHealth::Healthy
+        };
+        // Unresolved actions, deduplicated in declaration
+        // order. Only the four known actions can appear, so
+        // this scan is over the report's pairs but the
+        // result is at most four long; stop early once all
+        // four are known.
+        let mut unresolved_actions: Vec<IdleAction> = Vec::new();
+        for (action, _) in self.execution_failures.iter().chain(self.refusals.iter()) {
+            if !unresolved_actions.contains(action) {
+                unresolved_actions.push(*action);
+                if unresolved_actions.len() == 4 {
+                    break;
+                }
+            }
+        }
+        unresolved_actions.sort();
+        let (family_label, family_blocked) = family_digest_label(self);
+        let next_wake_delay_secs = self.next_wake_delay_secs.map(|delay| delay.max(0));
+
+        let mut lines: Vec<String> = Vec::new();
+        let mut omitted: u64 = 0;
+        let mut push_line = |lines: &mut Vec<String>, line: String| {
+            if lines.len() < MAX_TICK_DIGEST_LINES {
+                lines.push(line);
+            } else {
+                omitted = omitted.saturating_add(1);
+            }
+        };
+        for (action, reason) in &self.execution_failures {
+            push_line(
+                &mut lines,
+                format!("{} failed: {}", action.label(), digest_reason(reason)),
+            );
+        }
+        for (action, reason) in &self.refusals {
+            push_line(
+                &mut lines,
+                format!("{} refused: {}", action.label(), digest_reason(reason)),
+            );
+        }
+        if let Some(error) = &self.family_error {
+            push_line(
+                &mut lines,
+                format!("Family watcher: {}", digest_reason(error)),
+            );
+        }
+        if let Some(error) = &self.family_gate_error {
+            push_line(
+                &mut lines,
+                format!("Family gate not published: {}", digest_reason(error)),
+            );
+        }
+        if let Some(error) = &self.family_foreground_error {
+            push_line(
+                &mut lines,
+                format!("Foreground app unknown: {}", digest_reason(error)),
+            );
+        }
+        for error in &self.audit_errors {
+            push_line(
+                &mut lines,
+                format!("Audit write failed: {}", digest_reason(error)),
+            );
+        }
+        for plan in &self.executed {
+            push_line(
+                &mut lines,
+                format!("Ran: {}", digest_reason(&plan.description)),
+            );
+        }
+        if omitted > 0 {
+            // The "+N more" line itself respects the cap by
+            // replacing nothing: it is the one line allowed
+            // past it, so truncation is never silent.
+            lines.push(format!("+{omitted} more"));
+        }
+
+        let mut headline = health.label().to_string();
+        if failure_count > 0 {
+            let lock_failed = self
+                .execution_failures
+                .iter()
+                .any(|(action, _)| action.is_security_relevant());
+            headline.push_str(&format!(
+                " · {failure_count} actuator failure{}",
+                if failure_count == 1 { "" } else { "s" }
+            ));
+            if lock_failed {
+                headline.push_str(" · lock still owed");
+            }
+        } else if refusal_count > 0 {
+            headline.push_str(&format!(
+                " · {refusal_count} refusal{}",
+                if refusal_count == 1 { "" } else { "s" }
+            ));
+        } else if !self.executed.is_empty() {
+            headline.push_str(&format!(" · {} action(s) ran", self.executed.len()));
+        }
+        if family_blocked {
+            if let Some(label) = &family_label {
+                headline.push_str(&format!(" · family: {label}"));
+            }
+        }
+        match next_wake_delay_secs {
+            Some(delay) => headline.push_str(&format!(
+                " · next wake {}",
+                crate::idle_watcher::format_idle_delay(delay)
+            )),
+            None => headline.push_str(" · nothing pending"),
+        }
+
+        TickHealthDigest {
+            health,
+            executed_count: self.executed.len() as u64,
+            failure_count,
+            refusal_count,
+            coalesced_count: self.coalesced.len() as u64,
+            audit_error_count,
+            unresolved_actions,
+            family_label,
+            family_blocked,
+            next_wake_delay_secs,
+            headline,
+            detail_lines: lines,
+        }
+    }
+}
+
+#[cfg(test)]
+mod digest_tests {
+    use super::*;
+
+    fn report() -> SessionTickReport {
+        SessionTickReport {
+            idle_actions: Vec::new(),
+            executed: Vec::new(),
+            execution_failures: Vec::new(),
+            refusals: Vec::new(),
+            coalesced: Vec::new(),
+            family_decision: None,
+            family_launch_decision: None,
+            family_app: None,
+            family_foreground_error: None,
+            family_recorded_mins: 0,
+            family_events: Vec::new(),
+            family_error: None,
+            family_gate_published: false,
+            family_gate_error: None,
+            audit_errors: Vec::new(),
+            next_wake_delay_secs: Some(60),
+        }
+    }
+
+    #[test]
+    fn digest_healthy_tick_headline_and_counts() {
+        let mut report = report();
+        report.executed.push(ActuatorPlan {
+            action: IdleAction::DisplayOff,
+            argv: Vec::new(),
+            description: "blank display".to_string(),
+        });
+        let digest = report.health_digest();
+        assert_eq!(digest.health, TickHealth::Healthy);
+        assert_eq!(digest.executed_count, 1);
+        assert!(digest.unresolved_actions.is_empty());
+        assert_eq!(digest.family_label, None);
+        assert!(!digest.family_blocked);
+        assert!(digest.headline.starts_with("Healthy"));
+        assert!(digest.headline.contains("next wake in 1m"));
+        assert_eq!(digest.detail_lines, vec!["Ran: blank display".to_string()]);
+    }
+
+    #[test]
+    fn digest_lock_failure_is_degraded_and_still_owed() {
+        let mut report = report();
+        report.execution_failures = vec![
+            (IdleAction::SleepRequest, "systemctl failed".to_string()),
+            (IdleAction::Lock, "loginctl failed".to_string()),
+            (IdleAction::Lock, "again".to_string()),
+        ];
+        report.refusals = vec![(IdleAction::DisplayOff, "Wayland".to_string())];
+        let digest = report.health_digest();
+        assert_eq!(digest.health, TickHealth::Degraded);
+        assert_eq!(digest.failure_count, 3);
+        assert_eq!(
+            digest.unresolved_actions,
+            vec![
+                IdleAction::DisplayOff,
+                IdleAction::Lock,
+                IdleAction::SleepRequest
+            ],
+            "deduplicated, declaration order"
+        );
+        assert!(digest.headline.contains("lock still owed"));
+        assert!(digest.detail_lines[0].starts_with("Sleep failed:"));
+    }
+
+    #[test]
+    fn digest_family_block_is_policy_not_ill_health() {
+        let mut report = report();
+        report.family_decision = Some(FamilyDecision::Bedtime);
+        report.family_launch_decision = Some(FamilyLaunchDecision::AppNotAllowed(
+            "games\nrm -rf".to_string(),
+        ));
+        let digest = report.health_digest();
+        assert_eq!(digest.health, TickHealth::Healthy);
+        assert!(digest.family_blocked);
+        let label = digest.family_label.unwrap();
+        assert!(label.starts_with("App not allowed: games rm"), "{label}");
+        assert!(!label.contains('\n'), "control chars sanitised");
+
+        // Corrupt state fails closed and reads as blocked.
+        report.family_launch_decision =
+            Some(FamilyLaunchDecision::CorruptState("bad record".to_string()));
+        let digest = report.health_digest();
+        assert!(digest.family_blocked);
+        assert!(digest.family_label.unwrap().contains("unreadable"));
+    }
+
+    #[test]
+    fn digest_hostile_report_stays_bounded() {
+        let mut report = report();
+        report.next_wake_delay_secs = Some(-9_999);
+        report.execution_failures = (0..10_000)
+            .map(|_| (IdleAction::Lock, "é".repeat(5_000)))
+            .collect();
+        report.audit_errors = vec!["x".repeat(10_000); 500];
+        let digest = report.health_digest();
+        assert_eq!(digest.failure_count, 10_000);
+        assert_eq!(digest.audit_error_count, 500);
+        assert_eq!(digest.next_wake_delay_secs, Some(0), "negative clamped");
+        assert_eq!(digest.detail_lines.len(), MAX_TICK_DIGEST_LINES + 1);
+        assert!(digest.detail_lines.last().unwrap().starts_with('+'));
+        for line in &digest.detail_lines {
+            assert!(
+                line.chars().count() <= MAX_TICK_DIGEST_REASON_CHARS + 24,
+                "{line}"
+            );
+            assert!(!line.contains('\u{1b}'));
+        }
+        assert!(digest.headline.len() < 200);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
