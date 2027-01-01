@@ -2587,6 +2587,49 @@ and does not imply that every planned asset shipped.
       stays unchecked; the icon-cache
       `index.theme` gap named earlier also
       remains.)
+      (2027-01-01 compare-mirror-delete-
+      depth proof, main `1dae8d97a`:
+      offline release `crabbyfiles`
+      (cargo-fresh) under Xvfb 1280x800,
+      fresh HOME, wizard suppressed,
+      index/nearby/watch disabled,
+      left/right scratch fixture (shared
+      identical, changed newer-left,
+      leftonly, rightonly extra),
+      synthetic X11 `XSendEvent`
+      keys+button, raw-frame SHA-256
+      hashes (ffmpeg x11grab, grayscale)
+      and on-disk assertions, run twice
+      with identical outcomes, 11/11
+      checks both runs — baseline frame
+      stable across two captures,
+      command palette Compare / Sync
+      Folders dialog opened, Enter ran
+      the compare (frame changed),
+      Mirror L>R mode segment click
+      changed the frame with disk
+      unchanged, Ctrl+Enter armed the
+      delete confirmation with nothing
+      applied yet (extra still present,
+      changed still old, leftonly not
+      copied), Ctrl+Enter again
+      confirmed: rightonly extra
+      deleted, changed and leftonly
+      copied byte-identical, shared and
+      the whole left side unchanged,
+      Escape closed the dialog, alive at
+      end (RSS 29,496 / 29,448 kB).
+      This closes the mirror-delete gap
+      named in #3123; two-way mode was
+      not exercised here. Frame hashes
+      differ between runs because the
+      scratch path shown in the window
+      differs; outcomes are the
+      identical part. Hands-on smoke in
+      a real desktop session is still
+      owed, so this box stays unchecked;
+      the icon-cache `index.theme` gap
+      named earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
