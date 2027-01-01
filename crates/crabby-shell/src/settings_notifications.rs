@@ -27,6 +27,307 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+/// Owed verification, named in every bundle report: real-hardware
+/// notifications smoke (banner/sound/badge/lock-screen preview and
+/// Focus/DND on Windows/macOS/Linux). Owner: chief/hardware.
+/// Not claimed done.
+pub const TESTING_BACKLOG_OWED: &str =
+    "real-hardware notifications smoke on Windows/macOS/Linux; owner chief/hardware";
+pub const MAX_ALLOWED_APP_IDS: usize = 512;
+pub const MAX_CONFIG_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_CONFIG_LINES: usize = 32_768;
+pub const MAX_CONFIG_LINE_BYTES: usize = 128 * 1024;
+const MAX_VALIDATION_ISSUES: usize = 256;
+const MAX_ID_BYTES: usize = 128;
+
+/// Unicode general category Cf (format) characters, by range.
+pub fn is_format_char(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}'
+        | '\u{0600}'..='\u{0605}'
+        | '\u{061c}'
+        | '\u{06dd}'
+        | '\u{070f}'
+        | '\u{0890}'..='\u{0891}'
+        | '\u{08e2}'
+        | '\u{180e}'
+        | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{206f}'
+        | '\u{feff}'
+        | '\u{fff9}'..='\u{fffb}'
+        | '\u{110bd}'
+        | '\u{110cd}'
+        | '\u{13430}'..='\u{1343f}'
+        | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d182}'
+        | '\u{e0001}'
+        | '\u{e0020}'..='\u{e007f}'
+    )
+}
+
+/// Whole invisible/default-ignorable class: Cf, variation
+/// selectors, tags (whole U+E0000..=U+E0FFF block), alphanumeric
+/// fillers (incl. U+115F/U+1160/U+3164/U+FFA0), Braille blank,
+/// Khmer inherent, grapheme joiner, unassigned Specials, Zl/Zp.
+pub fn is_invisible_char(c: char) -> bool {
+    is_format_char(c)
+        || matches!(c,
+            '\u{034f}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180d}'
+            | '\u{2028}'..='\u{2029}'
+            | '\u{2065}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fff8}'
+            | '\u{e0000}'..='\u{e0fff}'
+        )
+}
+
+fn tail_hash(text: &str) -> u64 {
+    // Hash only bounded head/tail material plus length is folded
+    // in by the caller-visible byte count.
+    let bytes = text.as_bytes();
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in bytes
+        .iter()
+        .take(256)
+        .chain(bytes[bytes.len().saturating_sub(256)..].iter())
+    {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// Render at most `max_chars` clean chars; overflow keeps head,
+/// true length, and a tail hash so distinct floods stay distinct
+/// without unbounded output. Control/Cf/default-ignorable chars
+/// are neutralised to U+FFFD. Benign in-cap clean text is exact.
+pub fn bounded_render(text: &str, max_chars: usize) -> String {
+    let mut head = String::new();
+    let mut chars = text.chars();
+    for c in chars.by_ref().take(max_chars) {
+        if c.is_control() || is_invisible_char(c) {
+            head.push('\u{fffd}');
+        } else {
+            head.push(c);
+        }
+    }
+    if chars.next().is_none() {
+        head
+    } else {
+        format!("{head}...({} bytes, {:016x})", text.len(), tail_hash(text))
+    }
+}
+
+/// Like `bounded_render` but keeps raw chars (serializer values:
+/// a control/invisible char must still fail reparse, not be
+/// silently cleaned into a valid value).
+fn bounded_raw(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_none() {
+        head
+    } else {
+        format!("{head}...({} bytes, {:016x})", text.len(), tail_hash(text))
+    }
+}
+
+/// Quoted bounded echo for error messages: benign short text is
+/// exactly `{:?}`, floods and invisibles are bounded/neutralised.
+fn q(text: &str) -> String {
+    format!("{:?}", bounded_render(text, 48))
+}
+
+/// Redact credential material in audit/executor detail: a
+/// credential-key segment (password/token/secret/api-key/
+/// authorization/cookie/session/otp/pin/...) followed by an
+/// assignment eats the value to a real delimiter or end of
+/// detail (multi-word passphrases fail closed); bearer/basic
+/// markers eat the following token; URL userinfo is eaten.
+/// Benign prose ("password policy updated", "tokenizer ready")
+/// has no assignment/marker and stays exact.
+fn redact_detail(text: &str) -> String {
+    const NEEDLES: [&str; 24] = [
+        "password",
+        "passwd",
+        "passcode",
+        "passkey",
+        "pwd",
+        "secret",
+        "token",
+        "apikey",
+        "api",
+        "authorization",
+        "auth",
+        "cookie",
+        "session",
+        "otp",
+        "pin",
+        "credential",
+        "private",
+        "seed",
+        "mnemonic",
+        "bearer",
+        "basic",
+        "key",
+        "code",
+        "phrase",
+    ];
+    // URL userinfo first: scheme://user:pass@host
+    let mut work = text.to_string();
+    if let Some(scheme) = work.find("://") {
+        let rest = &work[scheme + 3..];
+        if let Some(at) = rest.find('@') {
+            let authority = &rest[..at];
+            if !authority.contains('/') && !authority.is_empty() {
+                let start = scheme + 3;
+                work.replace_range(start..start + at, "[redacted]");
+            }
+        }
+    }
+    let bytes = work.as_bytes();
+    let mut out = String::with_capacity(work.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        // Word run (ascii alnum plus _- so api-key is one word).
+        if bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'-') {
+            let start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'-'))
+            {
+                i += 1;
+            }
+            let word = &work[start..i];
+            let lower = word.to_ascii_lowercase();
+            let segments: Vec<&str> = lower.split(['_', '-']).collect();
+            let is_marker = matches!(lower.as_str(), "bearer" | "basic");
+            // Credential judgement: a needle segment that is not
+            // merely a topic prefix ("password-policy", "api" alone
+            // only with key: api-key). Strong needles judge in any
+            // segment except when a topic word follows.
+            let topic_follows = segments
+                .last()
+                .is_some_and(|s| matches!(*s, "policy" | "count" | "recipe" | "ready"));
+            let credential = !topic_follows
+                && segments.iter().any(|seg| {
+                    NEEDLES.contains(seg)
+                        && !matches!(*seg, "api" | "key" | "code" | "phrase" | "private")
+                })
+                || matches!(
+                    lower.as_str(),
+                    "api-key" | "api_key" | "private-key" | "seed-phrase"
+                );
+            if is_marker {
+                out.push_str(word);
+                // Eat following whitespace + token.
+                let mut j = i;
+                while j < bytes.len() && bytes[j] == b' ' {
+                    j += 1;
+                }
+                if j > i && j < bytes.len() && !matches!(bytes[j], b',' | b';' | b')') {
+                    out.push_str(" [redacted]");
+                    while j < bytes.len() && !matches!(bytes[j], b' ' | b',' | b';' | b')' | b']') {
+                        j += 1;
+                    }
+                    i = j;
+                }
+                continue;
+            }
+            if credential {
+                // Assignment ahead? spaces then = or :
+                let mut j = i;
+                while j < bytes.len() && bytes[j] == b' ' {
+                    j += 1;
+                }
+                if j < bytes.len() && matches!(bytes[j], b'=' | b':') {
+                    out.push_str(word);
+                    out.push_str("=[redacted]");
+                    j += 1;
+                    while j < bytes.len() && !matches!(bytes[j], b',' | b';' | b')' | b']') {
+                        j += 1;
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+            out.push_str(word);
+        } else {
+            // Push one full char (input is bounded before this).
+            let ch_len = work[i..].chars().next().map_or(1, |c| c.len_utf8());
+            out.push_str(&work[i..i + ch_len]);
+            i += ch_len;
+        }
+    }
+    out
+}
+
+/// Bounded, neutralised, credential-redacted detail for audit
+/// entries and executor messages. Benign short detail is exact.
+fn bounded_detail(text: &str) -> String {
+    redact_detail(&bounded_render(text, 256))
+}
+
+/// Debug helper: string rendered bounded (quoted).
+struct DbgStr<'a>(&'a str, usize);
+impl fmt::Debug for DbgStr<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", bounded_render(self.0, self.1))
+    }
+}
+struct DbgOptStr<'a>(&'a Option<String>, usize);
+impl fmt::Debug for DbgOptStr<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(s) => write!(f, "Some({:?})", bounded_render(s, self.1)),
+            None => write!(f, "None"),
+        }
+    }
+}
+/// Debug helper: at most `cap` items plus the true total.
+struct DbgList<'a, T>(&'a [T], usize);
+impl<T: fmt::Debug> fmt::Debug for DbgList<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut list = f.debug_list();
+        for item in self.0.iter().take(self.1) {
+            list.entry(item);
+        }
+        if self.0.len() > self.1 {
+            list.entry(&format_args!("...({} total)", self.0.len()));
+        }
+        list.finish()
+    }
+}
+struct DbgStrList<'a>(&'a [String], usize);
+impl fmt::Debug for DbgStrList<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut list = f.debug_list();
+        for item in self.0.iter().take(self.1) {
+            list.entry(&DbgStr(item, 64));
+        }
+        if self.0.len() > self.1 {
+            list.entry(&format_args!("...({} total)", self.0.len()));
+        }
+        list.finish()
+    }
+}
+
+/// Judge an identity query before scanning: valid ids are at
+/// most 128 bytes, so an over-long query matches nothing.
+fn id_query(id: &str) -> Option<&str> {
+    let trimmed = id.trim();
+    (trimmed.len() <= MAX_ID_BYTES).then_some(trimmed)
+}
+fn id_eq(stored: &str, query_trimmed: &str) -> bool {
+    stored.len() <= MAX_ID_BYTES + 16 && stored.eq_ignore_ascii_case(query_trimmed)
+}
+
 // ---------- small value types ----------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -75,6 +376,9 @@ impl Weekday {
         }
     }
     pub fn from_name(name: &str) -> Option<Weekday> {
+        if name.len() > 16 {
+            return None;
+        }
         Weekday::ALL
             .iter()
             .copied()
@@ -123,6 +427,9 @@ impl TimeOfDay {
         (minutes < 1440).then_some(TimeOfDay { minutes })
     }
     pub fn parse(text: &str) -> Option<TimeOfDay> {
+        if text.len() > 16 {
+            return None;
+        }
         let (h, m) = text.trim().split_once(':')?;
         if h.len() != 2 || m.len() != 2 {
             return None;
@@ -161,6 +468,9 @@ impl Priority {
         }
     }
     pub fn from_name(name: &str) -> Option<Priority> {
+        if name.len() > 64 {
+            return None;
+        }
         match name.trim().to_ascii_lowercase().as_str() {
             "low" => Some(Priority::Low),
             "normal" => Some(Priority::Normal),
@@ -190,6 +500,9 @@ impl BannerStyle {
         }
     }
     pub fn from_name(name: &str) -> Option<BannerStyle> {
+        if name.len() > 64 {
+            return None;
+        }
         match name.trim().to_ascii_lowercase().as_str() {
             "none" => Some(BannerStyle::None),
             "temporary" => Some(BannerStyle::Temporary),
@@ -219,6 +532,9 @@ impl BannerPosition {
         }
     }
     pub fn from_name(name: &str) -> Option<BannerPosition> {
+        if name.len() > 64 {
+            return None;
+        }
         match name.trim().to_ascii_lowercase().as_str() {
             "top-right" => Some(BannerPosition::TopRight),
             "top-left" => Some(BannerPosition::TopLeft),
@@ -230,7 +546,7 @@ impl BannerPosition {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub enum SoundChoice {
     Silent,
     Default,
@@ -248,10 +564,13 @@ impl SoundChoice {
             SoundChoice::Default => "default".into(),
             SoundChoice::Chime => "chime".into(),
             SoundChoice::Alert => "alert".into(),
-            SoundChoice::Custom(name) => format!("custom:{name}"),
+            SoundChoice::Custom(name) => format!("custom:{}", bounded_raw(name, 80)),
         }
     }
     pub fn from_name(name: &str) -> Option<SoundChoice> {
+        if name.len() > 256 {
+            return None;
+        }
         let name = name.trim();
         match name.to_ascii_lowercase().as_str() {
             "silent" => Some(SoundChoice::Silent),
@@ -260,7 +579,7 @@ impl SoundChoice {
             "alert" => Some(SoundChoice::Alert),
             _ => name
                 .strip_prefix("custom:")
-                .map(|n| SoundChoice::Custom(n.trim().to_string())),
+                .map(|n| SoundChoice::Custom(bounded_raw(n.trim(), 80))),
         }
     }
 }
@@ -281,6 +600,9 @@ impl BadgeStyle {
         }
     }
     pub fn from_name(name: &str) -> Option<BadgeStyle> {
+        if name.len() > 64 {
+            return None;
+        }
         match name.trim().to_ascii_lowercase().as_str() {
             "none" => Some(BadgeStyle::None),
             "dot" => Some(BadgeStyle::Dot),
@@ -309,6 +631,9 @@ impl PreviewVisibility {
         }
     }
     pub fn from_name(name: &str) -> Option<PreviewVisibility> {
+        if name.len() > 64 {
+            return None;
+        }
         match name.trim().to_ascii_lowercase().as_str() {
             "always" => Some(PreviewVisibility::Always),
             "when-unlocked" => Some(PreviewVisibility::WhenUnlocked),
@@ -334,6 +659,9 @@ impl NewAppPolicy {
         }
     }
     pub fn from_name(name: &str) -> Option<NewAppPolicy> {
+        if name.len() > 64 {
+            return None;
+        }
         match name.trim().to_ascii_lowercase().as_str() {
             "allow" => Some(NewAppPolicy::AllowWithDefaults),
             "deny" => Some(NewAppPolicy::DenyUntilConfigured),
@@ -344,7 +672,7 @@ impl NewAppPolicy {
 
 // ---------- validation ----------
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ConfigError {
     /// Dotted field path, e.g. `app.org.example.mail.sound`.
     pub field: String,
@@ -362,7 +690,12 @@ impl ConfigError {
 
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.field, self.message)
+        write!(
+            f,
+            "{}: {}",
+            bounded_render(&self.field, 128),
+            bounded_detail(&self.message)
+        )
     }
 }
 impl std::error::Error for ConfigError {}
@@ -372,9 +705,13 @@ impl std::error::Error for ConfigError {}
 /// letter or digit, no empty dot segments. Compared case-insensitively
 /// everywhere; [`NotificationsSettings::normalized`] lowercases them.
 pub fn is_valid_id(id: &str) -> bool {
+    // Judge length before trimming/scanning a forged flood.
+    if id.len() > MAX_ID_BYTES + 16 {
+        return false;
+    }
     let id = id.trim();
     !id.is_empty()
-        && id.len() <= 128
+        && id.len() <= MAX_ID_BYTES
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
@@ -384,19 +721,31 @@ pub fn is_valid_id(id: &str) -> bool {
 }
 
 fn check_name(errors: &mut Vec<ConfigError>, field: &str, name: &str, what: &str) {
-    let name = name.trim();
+    // Bounded scan: cap+1 chars decide length, never the flood.
+    let trimmed_len_ok = name.len() <= 80 * 4 + 16;
+    let name = if trimmed_len_ok { name.trim() } else { name };
     if name.is_empty() {
         errors.push(ConfigError::new(field, format!("{what} name is empty")));
-    } else if name.chars().count() > 80 {
+    } else if !trimmed_len_ok || name.chars().take(81).count() > 80 {
         errors.push(ConfigError::new(
             field,
             format!("{what} name is longer than 80 characters"),
         ));
-    } else if name.chars().any(|c| c.is_control()) {
+    } else if name.chars().any(|c| c.is_control() || is_invisible_char(c)) {
         errors.push(ConfigError::new(
             field,
-            format!("{what} name contains control characters"),
+            format!("{what} name contains control or invisible characters"),
         ));
+    }
+}
+
+/// Field-path base with a bounded id, so a forged id cannot
+/// flood every error field that names it.
+fn field_base(prefix: &str, id: &str) -> String {
+    if id.len() <= MAX_ID_BYTES + 16 {
+        format!("{prefix}.{}", id.trim().to_ascii_lowercase())
+    } else {
+        format!("{prefix}.{}", bounded_render(id, 64))
     }
 }
 
@@ -424,11 +773,16 @@ fn check_unique_ids<'a>(
 ) {
     let mut seen: BTreeSet<String> = BTreeSet::new();
     for id in ids {
-        let key = id.trim().to_ascii_lowercase();
+        // Judge length before the lowercase clone.
+        let key = if id.len() <= MAX_ID_BYTES + 16 {
+            id.trim().to_ascii_lowercase()
+        } else {
+            bounded_render(id, 64)
+        };
         if !seen.insert(key) {
             errors.push(ConfigError::new(
                 field,
-                format!("duplicate {what} id {id:?} (ids are case-insensitive)"),
+                format!("duplicate {what} id {} (ids are case-insensitive)", q(id)),
             ));
         }
     }
@@ -436,7 +790,7 @@ fn check_unique_ids<'a>(
 
 // ---------- per-app and global settings ----------
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct AppNotificationSettings {
     pub app_id: String,
     pub display_name: String,
@@ -466,8 +820,11 @@ pub struct AppNotificationSettings {
 impl AppNotificationSettings {
     pub fn new(app_id: &str, display_name: &str) -> Self {
         Self {
-            app_id: app_id.trim().to_ascii_lowercase(),
-            display_name: display_name.trim().to_string(),
+            // Bounded constructors: benign ids/names exact, a
+            // forged flood stays over its valid limit so
+            // validate() still refuses it.
+            app_id: bounded_render(app_id.trim(), 160).to_ascii_lowercase(),
+            display_name: bounded_raw(display_name.trim(), 96),
             enabled: true,
             banner_style: BannerStyle::Temporary,
             banner_timeout_secs: 0,
@@ -486,11 +843,11 @@ impl AppNotificationSettings {
     }
 
     fn validate(&self, errors: &mut Vec<ConfigError>) {
-        let base = format!("app.{}", self.app_id.trim().to_ascii_lowercase());
+        let base = field_base("app", &self.app_id);
         if !is_valid_id(&self.app_id) {
             errors.push(ConfigError::new(
                 format!("{base}.id"),
-                format!("invalid app id {:?}", self.app_id),
+                format!("invalid app id {}", q(&self.app_id)),
             ));
         }
         check_name(
@@ -530,12 +887,13 @@ impl AppNotificationSettings {
             ));
         }
         if let SoundChoice::Custom(name) = &self.sound {
-            let ok = !name.trim().is_empty()
-                && name.chars().count() <= 64
-                && !name.starts_with('.')
-                && name
-                    .chars()
-                    .all(|c| !c.is_control() && !matches!(c, '/' | '\\' | ':'));
+            let ok = name.len() <= 64 * 4 + 16
+                && !name.trim().is_empty()
+                && name.chars().take(65).count() <= 64
+                && !name.trim_start().starts_with('.')
+                && name.chars().all(|c| {
+                    !c.is_control() && !is_invisible_char(c) && !matches!(c, '/' | '\\' | ':')
+                });
             if !ok {
                 errors.push(ConfigError::new(
                     format!("{base}.sound"),
@@ -638,6 +996,9 @@ impl FocusKind {
         }
     }
     pub fn from_name(name: &str) -> Option<FocusKind> {
+        if name.len() > 64 {
+            return None;
+        }
         match name.trim().to_ascii_lowercase().as_str() {
             "do-not-disturb" => Some(FocusKind::DoNotDisturb),
             "work" => Some(FocusKind::Work),
@@ -655,7 +1016,7 @@ impl FocusKind {
 /// priority) and, if `allow_critical`, critical notifications from
 /// apps whose own `breakthrough` flag is on. Silenced notifications
 /// still land in the notification center unless history is off.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct FocusProfile {
     pub id: String,
     pub name: String,
@@ -673,8 +1034,8 @@ pub struct FocusProfile {
 impl FocusProfile {
     pub fn new(id: &str, name: &str, kind: FocusKind) -> Self {
         Self {
-            id: id.trim().to_ascii_lowercase(),
-            name: name.trim().to_string(),
+            id: bounded_render(id.trim(), 160).to_ascii_lowercase(),
+            name: bounded_raw(name.trim(), 96),
             kind,
             enabled: true,
             allowed_app_ids: Vec::new(),
@@ -694,16 +1055,69 @@ impl FocusProfile {
     }
 
     fn allows_app(&self, app_id: &str) -> bool {
+        let Some(query) = id_query(app_id) else {
+            return false;
+        };
         self.allowed_app_ids
             .iter()
-            .any(|a| a.eq_ignore_ascii_case(app_id.trim()))
+            .take(MAX_ALLOWED_APP_IDS + 1)
+            .any(|a| id_eq(a.trim(), query))
+    }
+
+    /// Bounded clone: valid profiles exact, forged floods capped
+    /// at cap+1 entries with bounded strings.
+    fn bounded_clone(&self) -> FocusProfile {
+        FocusProfile {
+            id: bounded_render(&self.id, 160),
+            name: bounded_raw(&self.name, 96),
+            kind: self.kind,
+            enabled: self.enabled,
+            allowed_app_ids: self
+                .allowed_app_ids
+                .iter()
+                .take(MAX_ALLOWED_APP_IDS + 1)
+                .map(|a| bounded_render(a, 160))
+                .collect(),
+            allow_critical: self.allow_critical,
+            silence_banners: self.silence_banners,
+            silence_sounds: self.silence_sounds,
+            silence_badges: self.silence_badges,
+            lock_preview: self.lock_preview,
+        }
+    }
+
+    /// Most-restrictive merge of duplicate profiles sharing an
+    /// id: silences union, breakthroughs intersect.
+    fn merge_restrictive(&mut self, other: &FocusProfile) {
+        self.enabled = self.enabled || other.enabled;
+        self.allow_critical = self.allow_critical && other.allow_critical;
+        self.silence_banners = self.silence_banners || other.silence_banners;
+        self.silence_sounds = self.silence_sounds || other.silence_sounds;
+        self.silence_badges = self.silence_badges || other.silence_badges;
+        self.lock_preview = match (self.lock_preview, other.lock_preview) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, b) => b,
+        };
+        let other_allowed: Vec<String> = other
+            .allowed_app_ids
+            .iter()
+            .take(MAX_ALLOWED_APP_IDS + 1)
+            .map(|a| bounded_render(a.trim(), 160).to_ascii_lowercase())
+            .collect();
+        self.allowed_app_ids.retain(|a| {
+            a.len() <= MAX_ID_BYTES + 16
+                && other_allowed
+                    .iter()
+                    .any(|b| b.eq_ignore_ascii_case(a.trim()))
+        });
     }
 }
 
 /// A recurring weekly window that activates a focus profile.
 /// `end <= start` means the window crosses midnight: `22:00-07:00`
 /// on Friday covers Friday evening *and* Saturday morning.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct FocusSchedule {
     pub id: String,
     pub profile_id: String,
@@ -775,7 +1189,7 @@ impl FocusSchedule {
 
 /// A focus session started manually (or by an agent) rather than by
 /// schedule. `ends_unix: None` runs until explicitly ended.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct FocusSession {
     pub profile_id: String,
     pub started_unix: i64,
@@ -787,11 +1201,12 @@ impl FocusSession {
         now_unix >= self.started_unix && self.ends_unix.is_none_or(|end| now_unix < end)
     }
     pub fn remaining_secs(&self, now_unix: i64) -> Option<i64> {
-        self.ends_unix.map(|end| (end - now_unix).max(0))
+        self.ends_unix
+            .map(|end| end.saturating_sub(now_unix).max(0))
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct FocusSettings {
     pub profiles: Vec<FocusProfile>,
     pub schedules: Vec<FocusSchedule>,
@@ -809,14 +1224,34 @@ pub struct FocusSettings {
 
 impl FocusSettings {
     pub fn profile(&self, id: &str) -> Option<&FocusProfile> {
+        let query = id_query(id)?;
         self.profiles
             .iter()
-            .find(|p| p.id.eq_ignore_ascii_case(id.trim()))
+            .take(MAX_FOCUS_PROFILES + 1)
+            .find(|p| id_eq(p.id.trim(), query))
     }
     pub fn profile_mut(&mut self, id: &str) -> Option<&mut FocusProfile> {
+        let query = id_query(id)?.to_string();
         self.profiles
             .iter_mut()
-            .find(|p| p.id.eq_ignore_ascii_case(id.trim()))
+            .take(MAX_FOCUS_PROFILES + 1)
+            .find(|p| id_eq(p.id.trim(), &query))
+    }
+    /// Duplicate ids merge most-restrictively (validate() refuses
+    /// duplicates, but a forged struct must not fail open by
+    /// first-match). Bounded clone, never the raw flood.
+    fn merged_profile(&self, id: &str) -> Option<FocusProfile> {
+        let query = id_query(id)?;
+        let mut merged: Option<FocusProfile> = None;
+        for profile in self.profiles.iter().take(MAX_FOCUS_PROFILES + 1) {
+            if id_eq(profile.id.trim(), query) {
+                match &mut merged {
+                    None => merged = Some(profile.bounded_clone()),
+                    Some(existing) => existing.merge_restrictive(profile),
+                }
+            }
+        }
+        merged
     }
 }
 
@@ -837,7 +1272,7 @@ impl FocusSource {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct ActiveFocus {
     pub profile: FocusProfile,
     pub source: FocusSource,
@@ -864,6 +1299,9 @@ impl Permission {
         }
     }
     pub fn from_name(name: &str) -> Option<Permission> {
+        if name.len() > 64 {
+            return None;
+        }
         match name.trim().to_ascii_lowercase().as_str() {
             "read-only" | "readonly" => Some(Permission::ReadOnly),
             "operator" => Some(Permission::Operator),
@@ -941,7 +1379,7 @@ pub const MAX_NOTIFICATION_APPS: usize = 512;
 pub const MAX_FOCUS_PROFILES: usize = 64;
 pub const MAX_FOCUS_SCHEDULES: usize = 64;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct NotificationsSettings {
     pub global: GlobalNotificationSettings,
     pub apps: Vec<AppNotificationSettings>,
@@ -966,28 +1404,106 @@ impl Default for NotificationsSettings {
 
 impl NotificationsSettings {
     pub fn app(&self, app_id: &str) -> Option<&AppNotificationSettings> {
+        let query = id_query(app_id)?;
         self.apps
             .iter()
-            .find(|a| a.app_id.eq_ignore_ascii_case(app_id.trim()))
+            .take(MAX_NOTIFICATION_APPS + 1)
+            .find(|a| id_eq(a.app_id.trim(), query))
     }
     pub fn app_mut(&mut self, app_id: &str) -> Option<&mut AppNotificationSettings> {
+        let query = id_query(app_id)?.to_string();
         self.apps
             .iter_mut()
-            .find(|a| a.app_id.eq_ignore_ascii_case(app_id.trim()))
+            .take(MAX_NOTIFICATION_APPS + 1)
+            .find(|a| id_eq(a.app_id.trim(), &query))
     }
     /// Insert or replace one app's settings (matched by id).
+    /// A new app past the collection cap is refused (not pushed),
+    /// so the list cannot grow unbounded through this API.
     pub fn upsert_app(&mut self, app: AppNotificationSettings) {
-        if let Some(existing) = self.app_mut(&app.app_id) {
+        if let Some(existing) = self.app_mut(&bounded_render(&app.app_id, 160)) {
             *existing = app;
-        } else {
+        } else if self.apps.len() < MAX_NOTIFICATION_APPS {
             self.apps.push(app);
         }
     }
     pub fn remove_app(&mut self, app_id: &str) -> bool {
+        let Some(query) = id_query(app_id) else {
+            return false;
+        };
+        let query = query.to_string();
         let before = self.apps.len();
-        self.apps
-            .retain(|a| !a.app_id.eq_ignore_ascii_case(app_id.trim()));
+        self.apps.retain(|a| !id_eq(a.app_id.trim(), &query));
         self.apps.len() != before
+    }
+
+    /// Duplicate app ids merge most-restrictively for delivery
+    /// decisions; bounded clone, never the raw flood.
+    fn merged_app(&self, app_id: &str) -> Option<AppNotificationSettings> {
+        let query = id_query(app_id)?;
+        let mut merged: Option<AppNotificationSettings> = None;
+        for app in self.apps.iter().take(MAX_NOTIFICATION_APPS + 1) {
+            if !id_eq(app.app_id.trim(), query) {
+                continue;
+            }
+            match &mut merged {
+                None => {
+                    // Bounded construction, not clone-then-bound:
+                    // a forged display name is never copied whole.
+                    merged = Some(AppNotificationSettings {
+                        app_id: bounded_render(&app.app_id, 160),
+                        display_name: bounded_raw(&app.display_name, 96),
+                        enabled: app.enabled,
+                        banner_style: app.banner_style,
+                        banner_timeout_secs: app.banner_timeout_secs,
+                        sound_enabled: app.sound_enabled,
+                        sound: match &app.sound {
+                            SoundChoice::Custom(name) => SoundChoice::Custom(bounded_raw(name, 80)),
+                            other => other.clone(),
+                        },
+                        sound_volume_pct: app.sound_volume_pct,
+                        badges_enabled: app.badges_enabled,
+                        badge_style: app.badge_style,
+                        badge_max: app.badge_max,
+                        show_in_center: app.show_in_center,
+                        show_on_lock_screen: app.show_on_lock_screen,
+                        lock_preview: app.lock_preview,
+                        breakthrough: app.breakthrough,
+                        min_priority: app.min_priority,
+                    });
+                }
+                Some(m) => {
+                    m.enabled = m.enabled && app.enabled;
+                    m.banner_style = match (m.banner_style, app.banner_style) {
+                        (BannerStyle::None, _) | (_, BannerStyle::None) => BannerStyle::None,
+                        (BannerStyle::Temporary, _) | (_, BannerStyle::Temporary) => {
+                            BannerStyle::Temporary
+                        }
+                        _ => BannerStyle::Persistent,
+                    };
+                    m.banner_timeout_secs = match (m.banner_timeout_secs, app.banner_timeout_secs) {
+                        (0, t) | (t, 0) => t,
+                        (a, b) => a.min(b),
+                    };
+                    m.sound_enabled = m.sound_enabled && app.sound_enabled;
+                    if app.sound == SoundChoice::Silent {
+                        m.sound = SoundChoice::Silent;
+                    }
+                    m.sound_volume_pct = m.sound_volume_pct.min(app.sound_volume_pct);
+                    m.badges_enabled = m.badges_enabled && app.badges_enabled;
+                    if app.badge_style == BadgeStyle::None {
+                        m.badge_style = BadgeStyle::None;
+                    }
+                    m.badge_max = m.badge_max.min(app.badge_max);
+                    m.show_in_center = m.show_in_center && app.show_in_center;
+                    m.show_on_lock_screen = m.show_on_lock_screen && app.show_on_lock_screen;
+                    m.lock_preview = m.lock_preview.max(app.lock_preview);
+                    m.breakthrough = m.breakthrough && app.breakthrough;
+                    m.min_priority = m.min_priority.max(app.min_priority);
+                }
+            }
+        }
+        merged
     }
 
     /// Which focus profile (if any) is active right now.
@@ -1005,11 +1521,11 @@ impl NotificationsSettings {
                     .focus
                     .manual_profile_id
                     .as_deref()
-                    .and_then(|id| self.focus.profile(id));
+                    .and_then(|id| self.focus.merged_profile(id));
                 // A disabled profile never activates (proof26),
                 // on any path — disabling it must disable it.
-                if named.is_none_or(|p| p.enabled) {
-                    let profile = named.cloned().unwrap_or_else(|| {
+                if named.as_ref().is_none_or(|p| p.enabled) {
+                    let profile = named.unwrap_or_else(|| {
                         FocusProfile::implicit_dnd(self.global.allow_critical_in_dnd)
                     });
                     return Some(ActiveFocus {
@@ -1024,37 +1540,46 @@ impl NotificationsSettings {
             if session.is_active(now_unix) {
                 if let Some(profile) = self
                     .focus
-                    .profile(&session.profile_id)
+                    .merged_profile(&session.profile_id)
                     .filter(|p| p.enabled)
                 {
                     return Some(ActiveFocus {
-                        profile: profile.clone(),
+                        profile,
                         source: FocusSource::Session,
                         ends_unix: session.ends_unix,
                     });
                 }
             }
         }
-        for schedule in &self.focus.schedules {
+        // Overlapping active schedules merge most-restrictively
+        // (validate() flags different-profile overlaps, but a
+        // forged struct must not fail open by list order).
+        let mut merged: Option<FocusProfile> = None;
+        let mut ends_unix: Option<i64> = None;
+        for schedule in self.focus.schedules.iter().take(MAX_FOCUS_SCHEDULES + 1) {
             if !schedule.enabled || !schedule.contains(weekday, time) {
                 continue;
             }
-            let Some(profile) = self.focus.profile(&schedule.profile_id) else {
+            let Some(profile) = self.focus.merged_profile(&schedule.profile_id) else {
                 continue;
             };
             if !profile.enabled {
                 continue;
             }
-            let ends_unix = schedule
-                .minutes_until_end(weekday, time)
-                .map(|mins| now_unix + mins as i64 * 60);
-            return Some(ActiveFocus {
-                profile: profile.clone(),
-                source: FocusSource::Schedule,
-                ends_unix,
-            });
+            if let Some(mins) = schedule.minutes_until_end(weekday, time) {
+                let end = now_unix.saturating_add(i64::from(mins) * 60);
+                ends_unix = Some(ends_unix.map_or(end, |e: i64| e.max(end)));
+            }
+            match &mut merged {
+                None => merged = Some(profile),
+                Some(existing) => existing.merge_restrictive(&profile),
+            }
         }
-        None
+        merged.map(|profile| ActiveFocus {
+            profile,
+            source: FocusSource::Schedule,
+            ends_unix,
+        })
     }
 
     /// Collect every configuration problem. An empty result means
@@ -1165,33 +1690,48 @@ impl NotificationsSettings {
             if profiles_over_cap {
                 break;
             }
-            let base = format!("focus.{}", profile.id.trim().to_ascii_lowercase());
+            let base = field_base("focus", &profile.id);
             if !is_valid_id(&profile.id) {
                 errors.push(ConfigError::new(
                     format!("{base}.id"),
-                    format!("invalid focus profile id {:?}", profile.id),
+                    format!("invalid focus profile id {}", q(&profile.id)),
                 ));
             }
             check_name(&mut errors, &format!("{base}.name"), &profile.name, "focus");
-            let name_key = profile.name.trim().to_ascii_lowercase();
+            // Judge name length before the lowercase clone.
+            let name_key = if profile.name.len() <= 80 * 4 + 16 {
+                profile.name.trim().to_ascii_lowercase()
+            } else {
+                bounded_render(&profile.name, 64)
+            };
             if !profile_names.insert(name_key) {
                 errors.push(ConfigError::new(
                     format!("{base}.name"),
-                    format!("duplicate focus profile name {:?}", profile.name),
+                    format!("duplicate focus profile name {}", q(&profile.name)),
                 ));
             }
-            check_unique_ids(
-                &mut errors,
-                &format!("{base}.allowed_apps"),
-                profile.allowed_app_ids.iter().map(|a| a.as_str()),
-                "allowed app",
-            );
-            for app_id in &profile.allowed_app_ids {
-                if !is_valid_id(app_id) {
-                    errors.push(ConfigError::new(
-                        format!("{base}.allowed_apps"),
-                        format!("invalid allowed app id {app_id:?}"),
-                    ));
+            if profile.allowed_app_ids.len() > MAX_ALLOWED_APP_IDS {
+                errors.push(ConfigError::new(
+                    format!("{base}.allowed_apps"),
+                    format!(
+                        "too many allowed apps: {} (max {MAX_ALLOWED_APP_IDS})",
+                        profile.allowed_app_ids.len()
+                    ),
+                ));
+            } else {
+                check_unique_ids(
+                    &mut errors,
+                    &format!("{base}.allowed_apps"),
+                    profile.allowed_app_ids.iter().map(|a| a.as_str()),
+                    "allowed app",
+                );
+                for app_id in &profile.allowed_app_ids {
+                    if !is_valid_id(app_id) {
+                        errors.push(ConfigError::new(
+                            format!("{base}.allowed_apps"),
+                            format!("invalid allowed app id {}", q(app_id)),
+                        ));
+                    }
                 }
             }
         }
@@ -1220,30 +1760,41 @@ impl NotificationsSettings {
         // even though the profile loop itself breaks.
         // eq_ignore_ascii_case against the trimmed query is
         // exactly folded-set membership.
+        // Capped index with length judged before each clone: an
+        // over-cap forged profile list must not be cloned whole.
         let profile_ids: std::collections::HashSet<String> = self
             .focus
             .profiles
             .iter()
-            .map(|p| p.id.to_ascii_lowercase())
+            .take(MAX_FOCUS_PROFILES + 1)
+            .map(|p| {
+                if p.id.len() <= MAX_ID_BYTES + 16 {
+                    p.id.to_ascii_lowercase()
+                } else {
+                    bounded_render(&p.id, 64)
+                }
+            })
             .collect();
-        let known_profile = |id: &str| profile_ids.contains(&id.trim().to_ascii_lowercase());
+        let known_profile = |id: &str| {
+            id_query(id).is_some_and(|query| profile_ids.contains(&query.to_ascii_lowercase()))
+        };
         for schedule in &self.focus.schedules {
             if schedules_over_cap {
                 break;
             }
-            let base = format!("schedule.{}", schedule.id.trim().to_ascii_lowercase());
+            let base = field_base("schedule", &schedule.id);
             if !is_valid_id(&schedule.id) {
                 errors.push(ConfigError::new(
                     format!("{base}.id"),
-                    format!("invalid schedule id {:?}", schedule.id),
+                    format!("invalid schedule id {}", q(&schedule.id)),
                 ));
             }
             if !known_profile(&schedule.profile_id) {
                 errors.push(ConfigError::new(
                     format!("{base}.profile"),
                     format!(
-                        "schedule references unknown focus profile {:?}",
-                        schedule.profile_id
+                        "schedule references unknown focus profile {}",
+                        q(&schedule.profile_id)
                     ),
                 ));
             }
@@ -1287,7 +1838,10 @@ impl NotificationsSettings {
         for i in 0..enabled.len() {
             for j in (i + 1)..enabled.len() {
                 let (a, b) = (enabled[i], enabled[j]);
-                if a.profile_id.eq_ignore_ascii_case(&b.profile_id) {
+                if a.profile_id.len() <= MAX_ID_BYTES + 16
+                    && b.profile_id.len() <= MAX_ID_BYTES + 16
+                    && a.profile_id.eq_ignore_ascii_case(&b.profile_id)
+                {
                     continue;
                 }
                 let overlap = segments[i].iter().any(|(day, start, end)| {
@@ -1297,10 +1851,12 @@ impl NotificationsSettings {
                 });
                 if overlap {
                     errors.push(ConfigError::new(
-                        format!("schedule.{}", b.id.trim().to_ascii_lowercase()),
+                        field_base("schedule", &b.id),
                         format!(
-                            "overlaps schedule {:?} but activates a different focus profile ({:?} vs {:?})",
-                            a.id, b.profile_id, a.profile_id
+                            "overlaps schedule {} but activates a different focus profile ({} vs {})",
+                            q(&a.id),
+                            q(&b.profile_id),
+                            q(&a.profile_id)
                         ),
                     ));
                 }
@@ -1326,7 +1882,7 @@ impl NotificationsSettings {
                 if !known_profile(id) {
                     errors.push(ConfigError::new(
                         "focus.manual_profile",
-                        format!("manual do not disturb references unknown profile {id:?}"),
+                        format!("manual do not disturb references unknown profile {}", q(id)),
                     ));
                 }
             }
@@ -1336,8 +1892,8 @@ impl NotificationsSettings {
                 errors.push(ConfigError::new(
                     "focus.session.profile",
                     format!(
-                        "active session references unknown profile {:?}",
-                        session.profile_id
+                        "active session references unknown profile {}",
+                        q(&session.profile_id)
                     ),
                 ));
             }
@@ -1353,7 +1909,7 @@ impl NotificationsSettings {
                         "focus.session.ends_unix",
                         "session ends at or before it starts",
                     ));
-                } else if end - session.started_unix > 31 * 24 * 3600 {
+                } else if end.saturating_sub(session.started_unix) > 31 * 24 * 3600 {
                     errors.push(ConfigError::new(
                         "focus.session.ends_unix",
                         "session is longer than 31 days",
@@ -1378,6 +1934,17 @@ impl NotificationsSettings {
             3650,
             "audit retention days",
         );
+        if self
+            .focus
+            .manual_profile_id
+            .as_deref()
+            .is_some_and(|id| id.trim().eq_ignore_ascii_case("none"))
+        {
+            errors.push(ConfigError::new(
+                "focus.manual_profile",
+                "manual profile id \"none\" is reserved for the implicit profile",
+            ));
+        }
         if self.agent.enabled
             && self.agent.max_permission > Permission::ReadOnly
             && !self.audit.enabled
@@ -1386,6 +1953,17 @@ impl NotificationsSettings {
                 "audit.enabled",
                 "agents may change settings but the audit log is disabled; \
                  enable auditing or limit agents to read-only",
+            ));
+        }
+        if errors.len() > MAX_VALIDATION_ISSUES {
+            let total = errors.len();
+            errors.truncate(MAX_VALIDATION_ISSUES - 1);
+            errors.push(ConfigError::new(
+                "settings",
+                format!(
+                    "...and {} more problems",
+                    total - (MAX_VALIDATION_ISSUES - 1)
+                ),
             ));
         }
         errors
@@ -1400,36 +1978,46 @@ impl NotificationsSettings {
     /// profiles / schedules by id. Does not fix contradictions or
     /// duplicate ids; [`Self::validate`] still reports those.
     pub fn normalized(mut self) -> Self {
+        // Bound forged collections at cap+1 before any clone or
+        // sort: the +1 marker keeps validate() refusing the
+        // result, so truncation can never silently drop a
+        // restrictive entry and turn an invalid config valid.
+        self.apps.truncate(MAX_NOTIFICATION_APPS + 1);
+        self.focus.profiles.truncate(MAX_FOCUS_PROFILES + 1);
+        self.focus.schedules.truncate(MAX_FOCUS_SCHEDULES + 1);
         let g = &mut self.global;
         g.banner_timeout_secs = g.banner_timeout_secs.clamp(1, 60);
         g.max_visible_banners = g.max_visible_banners.clamp(1, 10);
         g.sound_volume_pct = g.sound_volume_pct.min(100);
         g.history_retention_days = g.history_retention_days.clamp(1, 365);
         for app in &mut self.apps {
-            app.app_id = app.app_id.trim().to_ascii_lowercase();
-            app.display_name = app.display_name.trim().to_string();
+            app.app_id = bounded_render(app.app_id.trim(), 160).to_ascii_lowercase();
+            app.display_name = bounded_raw(app.display_name.trim(), 96);
             app.banner_timeout_secs = app.banner_timeout_secs.min(60);
             app.sound_volume_pct = app.sound_volume_pct.min(100);
             app.badge_max = app.badge_max.clamp(1, 999);
             if let SoundChoice::Custom(name) = &mut app.sound {
-                *name = name.trim().to_string();
+                *name = bounded_raw(name.trim(), 80);
             }
         }
         self.apps.sort_by(|a, b| a.app_id.cmp(&b.app_id));
         for profile in &mut self.focus.profiles {
-            profile.id = profile.id.trim().to_ascii_lowercase();
-            profile.name = profile.name.trim().to_string();
-            // Set membership (chief1111): allowed lists are
-            // uncapped per profile, so the Vec contains scan
-            // was quadratic; output is sorted below either
-            // way, first spelling kept.
+            profile.id = bounded_render(profile.id.trim(), 160).to_ascii_lowercase();
+            profile.name = bounded_raw(profile.name.trim(), 96);
+            // Set membership (chief1111): the Vec contains scan
+            // was quadratic. Bounded scan: dropping allowed apps
+            // past the bound is restrictive, never permissive,
+            // and >cap unique survivors still fail validate().
             let mut seen_allowed: std::collections::HashSet<String> =
                 std::collections::HashSet::new();
             let mut allowed: Vec<String> = Vec::new();
-            for app_id in &profile.allowed_app_ids {
-                let key = app_id.trim().to_ascii_lowercase();
+            for app_id in profile.allowed_app_ids.iter().take(MAX_ALLOWED_APP_IDS * 4) {
+                let key = bounded_render(app_id.trim(), 160).to_ascii_lowercase();
                 if seen_allowed.insert(key.clone()) {
                     allowed.push(key);
+                    if allowed.len() > MAX_ALLOWED_APP_IDS {
+                        break;
+                    }
                 }
             }
             allowed.sort();
@@ -1437,13 +2025,14 @@ impl NotificationsSettings {
         }
         self.focus.profiles.sort_by(|a, b| a.id.cmp(&b.id));
         for schedule in &mut self.focus.schedules {
-            schedule.id = schedule.id.trim().to_ascii_lowercase();
-            schedule.profile_id = schedule.profile_id.trim().to_ascii_lowercase();
+            schedule.id = bounded_render(schedule.id.trim(), 160).to_ascii_lowercase();
+            schedule.profile_id =
+                bounded_render(schedule.profile_id.trim(), 160).to_ascii_lowercase();
             schedule.weekdays_mask &= EVERY_DAY_MASK;
         }
         self.focus.schedules.sort_by(|a, b| a.id.cmp(&b.id));
         if let Some(id) = &mut self.focus.manual_profile_id {
-            *id = id.trim().to_ascii_lowercase();
+            *id = bounded_render(id.trim(), 160).to_ascii_lowercase();
             if id.is_empty() {
                 // An empty id names no profile; it is the
                 // implicit-profile default, not a reference.
@@ -1451,7 +2040,8 @@ impl NotificationsSettings {
             }
         }
         if let Some(session) = &mut self.focus.active_session {
-            session.profile_id = session.profile_id.trim().to_ascii_lowercase();
+            session.profile_id =
+                bounded_render(session.profile_id.trim(), 160).to_ascii_lowercase();
         }
         self.audit.max_entries = self.audit.max_entries.clamp(10, 100_000);
         self.audit.retention_days = self.audit.retention_days.clamp(1, 3650);
@@ -1461,7 +2051,7 @@ impl NotificationsSettings {
 
 // ---------- delivery decision ----------
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct NotificationRequest {
     pub app_id: String,
     pub priority: Priority,
@@ -1519,7 +2109,7 @@ impl SuppressionReason {
 /// is the unlocked surface; `show_on_lock_screen` only fires while
 /// locked. A silenced notification usually still lands in the
 /// center (`store_in_center`) so nothing is silently lost.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct DeliveryDecision {
     pub store_in_center: bool,
     pub show_banner: bool,
@@ -1571,7 +2161,7 @@ pub fn badge_label(style: BadgeStyle, unread_count: u32, badge_max: u16) -> Opti
         BadgeStyle::None => None,
         BadgeStyle::Dot => Some("•".into()),
         BadgeStyle::Count => {
-            let max = badge_max.max(1) as u32;
+            let max = badge_max.clamp(1, 999) as u32;
             if unread_count > max {
                 Some(format!("{max}+"))
             } else {
@@ -1584,14 +2174,15 @@ pub fn badge_label(style: BadgeStyle, unread_count: u32, badge_max: u16) -> Opti
 impl NotificationsSettings {
     pub fn evaluate(&self, request: &NotificationRequest) -> DeliveryDecision {
         let focus = self.active_focus(request.now_unix, request.weekday, request.time);
-        let focus_id = focus.as_ref().map(|f| f.profile.id.clone());
+        let focus_id = focus.as_ref().map(|f| bounded_render(&f.profile.id, 160));
 
         if !self.global.enabled {
             return DeliveryDecision::suppressed_all(SuppressionReason::MasterDisabled, focus_id);
         }
-        let configured = self.app(&request.app_id);
-        let app = match configured {
-            Some(app) => app.clone(),
+        // Duplicate ids merge most-restrictively; the clone is
+        // bounded, and an over-long request id matches nothing.
+        let app = match self.merged_app(&request.app_id) {
+            Some(app) => app,
             None => match self.global.new_app_policy {
                 NewAppPolicy::AllowWithDefaults => {
                     AppNotificationSettings::new(&request.app_id, &request.app_id)
@@ -1695,10 +2286,11 @@ impl NotificationsSettings {
             match app.banner_style {
                 BannerStyle::Persistent => None,
                 BannerStyle::Temporary => Some(if app.banner_timeout_secs == 0 {
-                    self.global.banner_timeout_secs
+                    self.global.banner_timeout_secs.clamp(1, 60)
                 } else {
                     app.banner_timeout_secs
-                        .min(self.global.banner_timeout_secs.max(1))
+                        .min(60)
+                        .min(self.global.banner_timeout_secs.clamp(1, 60))
                 }),
                 BannerStyle::None => None,
             }
@@ -1713,7 +2305,11 @@ impl NotificationsSettings {
             play_sound: sound,
             sound: sound.then(|| app.sound.clone()),
             sound_volume_pct: if sound {
-                ((self.global.sound_volume_pct as u16 * app.sound_volume_pct as u16) / 100) as u8
+                // Clamp forged percents before multiplying so the
+                // product cannot wrap past 100.
+                ((self.global.sound_volume_pct.min(100) as u16
+                    * app.sound_volume_pct.min(100) as u16)
+                    / 100) as u8
             } else {
                 0
             },
@@ -1727,7 +2323,7 @@ impl NotificationsSettings {
             wake_screen,
             preview,
             group_key: (store_in_center && self.global.group_by_app)
-                .then(|| app.app_id.to_ascii_lowercase()),
+                .then(|| bounded_render(&app.app_id, 160).to_ascii_lowercase()),
             active_focus_profile_id: focus_id,
             focus_breakthrough: breakthrough,
             suppressed,
@@ -1738,13 +2334,32 @@ impl NotificationsSettings {
 // ---------- config text ----------
 
 fn escape_value(value: &str) -> String {
-    value
-        .replace('\\', "\\\\")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
+    // Single pass; callers bound the value first.
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Serializer key id: bounded and control/invisible-neutralised
+/// so a forged id cannot inject extra config lines. Valid ids
+/// are exact; invalid ones stay invalid on reparse.
+fn config_key_id(id: &str) -> String {
+    // '=' neutralised too: a forged id must not split the line
+    // into a different key/value pair on reparse.
+    bounded_render(id, 160).replace('=', "\u{fffd}")
 }
 
 fn unescape_value(value: &str) -> Option<String> {
+    if value.len() > MAX_CONFIG_LINE_BYTES {
+        return None;
+    }
     let mut out = String::with_capacity(value.len());
     let mut chars = value.chars();
     while let Some(c) = chars.next() {
@@ -1791,6 +2406,125 @@ const FOCUS_KEYS: [&str; 9] = [
     "lock_preview",
 ];
 const SCHEDULE_KEYS: [&str; 5] = ["profile", "enabled", "weekdays", "start", "end"];
+const SCALAR_KEYS: [&str; 35] = [
+    "version",
+    "global.enabled",
+    "global.new_app_policy",
+    "global.banners_enabled",
+    "global.banner_position",
+    "global.banner_timeout_secs",
+    "global.max_visible_banners",
+    "global.sounds_enabled",
+    "global.sound_volume_pct",
+    "global.badges_enabled",
+    "global.history_enabled",
+    "global.history_retention_days",
+    "global.group_by_app",
+    "global.allow_critical_in_dnd",
+    "lock.show_notifications",
+    "lock.preview",
+    "lock.show_app_name",
+    "lock.wake_screen",
+    "lock.show_badges",
+    "focus.manual_dnd_until",
+    "focus.manual_profile",
+    "session.profile",
+    "session.started_unix",
+    "session.ends_unix",
+    "agent.enabled",
+    "agent.max_permission",
+    "agent.allow_focus_control",
+    "agent.allow_lock_screen_changes",
+    "agent.require_confirmation",
+    "audit.enabled",
+    "audit.max_entries",
+    "audit.retention_days",
+    "audit.include_denied",
+    "audit.include_reads",
+    "audit.redact_targets",
+];
+
+/// Dynamic record id without allocating a `.{suffix}` probe
+/// string per suffix (a key flood made that quadratic-ish).
+fn dynamic_id<'a>(key: &'a str, prefix: &str, suffixes: &[&str]) -> Option<&'a str> {
+    let rest = key.strip_prefix(prefix)?;
+    suffixes.iter().find_map(|suffix| {
+        let id = rest.strip_suffix(suffix)?;
+        let id = id.strip_suffix('.')?;
+        (!id.is_empty()).then_some(id)
+    })
+}
+
+fn is_known_config_key(key: &str) -> bool {
+    SCALAR_KEYS.contains(&key)
+        || dynamic_id(key, "app.", &APP_KEYS).is_some()
+        || dynamic_id(key, "schedule.", &SCHEDULE_KEYS).is_some()
+        || dynamic_id(key, "focus.", &FOCUS_KEYS).is_some()
+}
+
+/// Recognition fold for confusable keys: fullwidth ASCII,
+/// alternate separators, and separator spellings (`_`, `-`,
+/// space) fold to `.`; invisible/default-ignorable and
+/// combining marks are stripped; case folds. A key that only
+/// matches a known key after this fold is a variant spelling:
+/// it is reported and judged as the known key, so a restrictive
+/// variant (`lock_preview=never`, fullwidth DND, invisible-
+/// joined focus key) can never be silently dropped while a
+/// permissive exact twin applies. Benign exact keys (including
+/// `-`/`_` inside dynamic ids) are recognised before folding.
+fn fold_recognition_key(key: &str) -> String {
+    let mut out = String::new();
+    for c in key.chars().take(256) {
+        let c = match c {
+            '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+            '\u{3000}' | '\u{3002}' | '\u{00b7}' | '\u{2022}' | '\u{2024}' => '.',
+            _ => c,
+        };
+        if is_invisible_char(c)
+            || matches!(c,
+                '\u{0300}'..='\u{036f}'
+                | '\u{1ab0}'..='\u{1aff}'
+                | '\u{1dc0}'..='\u{1dff}'
+                | '\u{20d0}'..='\u{20ff}'
+                | '\u{fe20}'..='\u{fe2f}')
+        {
+            continue;
+        }
+        match c {
+            '_' | '-' | ' ' | '\t' => out.push('.'),
+            c => out.push(c.to_ascii_lowercase()),
+        }
+    }
+    out
+}
+
+fn has_variant_char(key: &str) -> bool {
+    key.chars().take(256).any(|c| {
+        is_invisible_char(c)
+            || matches!(c,
+                '\u{ff01}'..='\u{ff5e}'
+                | '\u{3000}'
+                | '\u{3002}'
+                | '\u{00b7}'
+                | '\u{2022}'
+                | '\u{2024}'
+                | '\u{0300}'..='\u{036f}'
+                | '\u{1ab0}'..='\u{1aff}'
+                | '\u{1dc0}'..='\u{1dff}'
+                | '\u{20d0}'..='\u{20ff}'
+                | '\u{fe20}'..='\u{fe2f}')
+    })
+}
+
+/// Restrictive value tokens: on a duplicate key the restrictive
+/// spelling wins in the (rejected) parse result, never the
+/// permissive first spelling.
+fn is_restrictive_value(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "false" | "never" | "deny" | "none" | "silent" | "critical" | "when-unlocked"
+    )
+}
 
 impl NotificationsSettings {
     /// Deterministic `key=value` text. Lists are written in stored
@@ -1838,9 +2572,16 @@ impl NotificationsSettings {
         put("lock.show_app_name", &lock.show_app_name.to_string());
         put("lock.wake_screen", &lock.wake_screen.to_string());
         put("lock.show_badges", &lock.show_badges.to_string());
-        for app in &self.apps {
-            let base = format!("app.{}", app.app_id);
-            put(&format!("{base}.display_name"), &app.display_name);
+        // Bounded serializer: cap+1 records so an over-cap
+        // forged struct reparses as an error, never as a
+        // silently truncated valid config. Valid settings
+        // serialize exactly and reparse exactly.
+        for app in self.apps.iter().take(MAX_NOTIFICATION_APPS + 1) {
+            let base = format!("app.{}", config_key_id(&app.app_id));
+            put(
+                &format!("{base}.display_name"),
+                &bounded_raw(&app.display_name, 96),
+            );
             put(&format!("{base}.enabled"), &app.enabled.to_string());
             put(&format!("{base}.banner_style"), app.banner_style.label());
             put(
@@ -1887,16 +2628,33 @@ impl NotificationsSettings {
         );
         put(
             "focus.manual_profile",
-            self.focus.manual_profile_id.as_deref().unwrap_or("none"),
+            &self
+                .focus
+                .manual_profile_id
+                .as_deref()
+                .map(|id| bounded_raw(id, 160))
+                .unwrap_or_else(|| "none".into()),
         );
-        for profile in &self.focus.profiles {
-            let base = format!("focus.{}", profile.id);
-            put(&format!("{base}.name"), &profile.name);
+        for profile in self.focus.profiles.iter().take(MAX_FOCUS_PROFILES + 1) {
+            let base = format!("focus.{}", config_key_id(&profile.id));
+            put(&format!("{base}.name"), &bounded_raw(&profile.name, 96));
             put(&format!("{base}.kind"), profile.kind.label());
             put(&format!("{base}.enabled"), &profile.enabled.to_string());
             put(
                 &format!("{base}.allowed_apps"),
-                &profile.allowed_app_ids.join(","),
+                &profile
+                    .allowed_app_ids
+                    .iter()
+                    .take(MAX_ALLOWED_APP_IDS + 1)
+                    // A comma inside one forged id must not split
+                    // into extra allowed apps on reparse.
+                    .map(|a| {
+                        bounded_render(a, 160)
+                            .replace(',', "\u{fffd}")
+                            .replace('=', "\u{fffd}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(","),
             );
             put(
                 &format!("{base}.allow_critical"),
@@ -1919,9 +2677,12 @@ impl NotificationsSettings {
                 profile.lock_preview.map(|p| p.label()).unwrap_or("inherit"),
             );
         }
-        for schedule in &self.focus.schedules {
-            let base = format!("schedule.{}", schedule.id);
-            put(&format!("{base}.profile"), &schedule.profile_id);
+        for schedule in self.focus.schedules.iter().take(MAX_FOCUS_SCHEDULES + 1) {
+            let base = format!("schedule.{}", config_key_id(&schedule.id));
+            put(
+                &format!("{base}.profile"),
+                &bounded_raw(&schedule.profile_id, 160),
+            );
             put(&format!("{base}.enabled"), &schedule.enabled.to_string());
             let days = Weekday::ALL
                 .iter()
@@ -1934,7 +2695,7 @@ impl NotificationsSettings {
             put(&format!("{base}.end"), &schedule.end.to_string());
         }
         if let Some(session) = &self.focus.active_session {
-            put("session.profile", &session.profile_id);
+            put("session.profile", &bounded_raw(&session.profile_id, 160));
             put("session.started_unix", &session.started_unix.to_string());
             put(
                 "session.ends_unix",
@@ -1981,10 +2742,37 @@ impl NotificationsSettings {
     /// Missing keys keep their defaults, so old config files keep
     /// working when new settings are added.
     pub fn from_config_text(text: &str) -> Result<Self, Vec<ConfigError>> {
+        // Judge total size before scanning: an over-cap config
+        // is one bounded refusal, never a partial apply, so a
+        // restrictive line past the cap cannot be dropped while
+        // permissive lines before it take effect.
+        if text.len() > MAX_CONFIG_BYTES {
+            return Err(vec![ConfigError::new(
+                "config",
+                format!("config over {MAX_CONFIG_BYTES} byte bound"),
+            )]);
+        }
         let mut errors: Vec<ConfigError> = Vec::new();
         let mut entries: BTreeMap<String, (String, usize)> = BTreeMap::new();
         for (index, raw_line) in text.lines().enumerate() {
+            if errors.len() >= MAX_VALIDATION_ISSUES {
+                break;
+            }
             let line_no = index + 1;
+            if index >= MAX_CONFIG_LINES {
+                errors.push(ConfigError::new(
+                    "config",
+                    format!("config over {MAX_CONFIG_LINES} line bound"),
+                ));
+                break;
+            }
+            if raw_line.len() > MAX_CONFIG_LINE_BYTES {
+                errors.push(ConfigError::new(
+                    format!("line {line_no}"),
+                    format!("line over {MAX_CONFIG_LINE_BYTES} byte bound"),
+                ));
+                continue;
+            }
             let line = raw_line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -1996,19 +2784,22 @@ impl NotificationsSettings {
                 ));
                 continue;
             };
+            let raw_key = key.trim();
+            if raw_key.len() > 256 {
+                errors.push(ConfigError::new(
+                    bounded_render(raw_key, 64),
+                    "config key over 256 byte bound",
+                ));
+                continue;
+            }
             // Dynamic ids are case-insensitive identities:
             // canonicalize the whole dynamic key so
             // `app.Foo.enabled=false` cannot be accepted as
             // known and then discarded when the lowercase
             // record is built (and case-alias duplicates are
             // caught as duplicates).
-            let raw_key = key.trim();
-            // Fold once per line (chief0211): the prefix test
-            // re-folded the whole key per prefix (up to three
-            // allocations for a hostile long key) and folded
-            // a fourth time on a match.
             let folded_key = raw_key.to_ascii_lowercase();
-            let key = if ["app.", "focus.", "schedule."]
+            let canonical = if ["app.", "focus.", "schedule."]
                 .iter()
                 .any(|p| folded_key.starts_with(p))
             {
@@ -2016,30 +2807,65 @@ impl NotificationsSettings {
             } else {
                 raw_key.to_string()
             };
+            // Confusable variant spellings of a known key are
+            // reported and judged as that key (restrictive
+            // values land, permissive twins cannot win by the
+            // variant being dropped as unknown).
+            let key = if is_known_config_key(&canonical) && !has_variant_char(raw_key) {
+                canonical
+            } else {
+                let recognition = fold_recognition_key(raw_key);
+                if recognition != canonical && is_known_config_key(&recognition) {
+                    errors.push(ConfigError::new(
+                        bounded_render(raw_key, 64),
+                        format!(
+                            "non-canonical key spelling; judged as {}",
+                            bounded_render(&recognition, 64)
+                        ),
+                    ));
+                    recognition
+                } else {
+                    canonical
+                }
+            };
             let Some(value) = unescape_value(value.trim()) else {
                 errors.push(ConfigError::new(key, "invalid backslash escape in value"));
                 continue;
             };
-            if entries.contains_key(&key) {
-                errors.push(ConfigError::new(key, "duplicate key"));
-            } else {
-                entries.insert(key, (value, line_no));
+            match entries.get_mut(&key) {
+                Some(existing) => {
+                    errors.push(ConfigError::new(key.clone(), "duplicate key"));
+                    // Most-restrictive duplicate wins.
+                    if is_restrictive_value(&value) && !is_restrictive_value(&existing.0) {
+                        *existing = (value, line_no);
+                    }
+                }
+                None => {
+                    entries.insert(key, (value, line_no));
+                }
             }
         }
 
         let mut settings = NotificationsSettings::default();
-        // Typed getters record an error and yield None on bad input.
+        // Typed getters record an error on bad input. A
+        // wrong-typed restrictive value fails closed: the
+        // caller-supplied restrictive polarity is yielded, so
+        // `lock.show_notifications=banana` never leaves the
+        // permissive default standing (the parse still errors).
         macro_rules! get_bool {
             ($key:expr) => {
+                get_bool!($key, false)
+            };
+            ($key:expr, $restrictive:expr) => {
                 entries.get($key).and_then(|(v, _)| match v.as_str() {
                     "true" => Some(true),
                     "false" => Some(false),
                     _ => {
                         errors.push(ConfigError::new(
                             $key,
-                            format!("expected true or false, got {v:?}"),
+                            format!("expected true or false, got {}", q(&v)),
                         ));
-                        None
+                        Some($restrictive)
                     }
                 })
             };
@@ -2050,7 +2876,7 @@ impl NotificationsSettings {
                     v.parse::<i64>().ok().or_else(|| {
                         errors.push(ConfigError::new(
                             $key,
-                            format!("expected an integer, got {v:?}"),
+                            format!("expected an integer, got {}", q(&v)),
                         ));
                         None
                     })
@@ -2068,7 +2894,7 @@ impl NotificationsSettings {
             Some("1") => {}
             Some(other) => errors.push(ConfigError::new(
                 "version",
-                format!("unsupported config version {other:?} (expected 1)"),
+                format!("unsupported config version {} (expected 1)", q(other)),
             )),
         }
 
@@ -2079,10 +2905,13 @@ impl NotificationsSettings {
         if let Some(v) = get_str!("global.new_app_policy") {
             match NewAppPolicy::from_name(&v) {
                 Some(p) => g.new_app_policy = p,
-                None => errors.push(ConfigError::new(
-                    "global.new_app_policy",
-                    format!("expected allow or deny, got {v:?}"),
-                )),
+                None => {
+                    g.new_app_policy = NewAppPolicy::DenyUntilConfigured;
+                    errors.push(ConfigError::new(
+                        "global.new_app_policy",
+                        format!("expected allow or deny, got {}", q(&v)),
+                    ))
+                }
             }
         }
         if let Some(v) = get_bool!("global.banners_enabled") {
@@ -2093,7 +2922,7 @@ impl NotificationsSettings {
                 Some(p) => g.banner_position = p,
                 None => errors.push(ConfigError::new(
                     "global.banner_position",
-                    format!("unknown banner position {v:?}"),
+                    format!("unknown banner position {}", q(&v)),
                 )),
             }
         }
@@ -2132,10 +2961,13 @@ impl NotificationsSettings {
         if let Some(v) = get_str!("lock.preview") {
             match PreviewVisibility::from_name(&v) {
                 Some(p) => lock.preview = p,
-                None => errors.push(ConfigError::new(
-                    "lock.preview",
-                    format!("unknown preview visibility {v:?}"),
-                )),
+                None => {
+                    lock.preview = PreviewVisibility::Never;
+                    errors.push(ConfigError::new(
+                        "lock.preview",
+                        format!("unknown preview visibility {}", q(&v)),
+                    ))
+                }
             }
         }
         if let Some(v) = get_bool!("lock.show_app_name") {
@@ -2162,38 +2994,50 @@ impl NotificationsSettings {
         let mut seen_profile: BTreeSet<String> = BTreeSet::new();
         let mut seen_schedule: BTreeSet<String> = BTreeSet::new();
         for key in entries.keys() {
+            // No probe-string allocation per suffix; ids are
+            // collected only to cap+1 per collection (the +1
+            // keeps validate() refusing an over-cap flood, and
+            // building records past it is wasted work).
             let classify = |prefix: &str,
                             suffixes: &[&str],
+                            cap: usize,
                             ids: &mut Vec<String>,
                             seen: &mut BTreeSet<String>| {
-                if let Some(rest) = key.strip_prefix(prefix) {
-                    for suffix in suffixes {
-                        if let Some(id) = rest.strip_suffix(&format!(".{suffix}")) {
-                            if !id.is_empty() {
-                                let id = id.to_ascii_lowercase();
-                                if seen.insert(id.clone()) {
-                                    ids.push(id);
-                                }
-                            }
-                            return true;
+                if let Some(id) = dynamic_id(key, prefix, suffixes) {
+                    if ids.len() <= cap {
+                        let id = id.to_ascii_lowercase();
+                        if seen.insert(id.clone()) {
+                            ids.push(id);
                         }
                     }
+                    return true;
                 }
                 false
             };
-            if classify("app.", &APP_KEYS, &mut app_ids, &mut seen_app)
-                || classify(
-                    "schedule.",
-                    &SCHEDULE_KEYS,
-                    &mut schedule_ids,
-                    &mut seen_schedule,
-                )
-            {
+            if classify(
+                "app.",
+                &APP_KEYS,
+                MAX_NOTIFICATION_APPS,
+                &mut app_ids,
+                &mut seen_app,
+            ) || classify(
+                "schedule.",
+                &SCHEDULE_KEYS,
+                MAX_FOCUS_SCHEDULES,
+                &mut schedule_ids,
+                &mut seen_schedule,
+            ) {
                 continue;
             }
             // focus.manual_* are scalars, not profiles.
             if key != "focus.manual_dnd_until" && key != "focus.manual_profile" {
-                classify("focus.", &FOCUS_KEYS, &mut profile_ids, &mut seen_profile);
+                classify(
+                    "focus.",
+                    &FOCUS_KEYS,
+                    MAX_FOCUS_PROFILES,
+                    &mut profile_ids,
+                    &mut seen_profile,
+                );
             }
         }
 
@@ -2201,7 +3045,7 @@ impl NotificationsSettings {
             let base = format!("app.{id}");
             let mut app = AppNotificationSettings::new(id, id);
             if let Some(v) = get_str!(&format!("{base}.display_name")) {
-                app.display_name = v;
+                app.display_name = bounded_raw(&v, 96);
             }
             if let Some(v) = get_bool!(&format!("{base}.enabled")) {
                 app.enabled = v;
@@ -2209,10 +3053,13 @@ impl NotificationsSettings {
             if let Some(v) = get_str!(&format!("{base}.banner_style")) {
                 match BannerStyle::from_name(&v) {
                     Some(s) => app.banner_style = s,
-                    None => errors.push(ConfigError::new(
-                        format!("{base}.banner_style"),
-                        format!("unknown banner style {v:?}"),
-                    )),
+                    None => {
+                        app.banner_style = BannerStyle::None;
+                        errors.push(ConfigError::new(
+                            format!("{base}.banner_style"),
+                            format!("unknown banner style {}", q(&v)),
+                        ))
+                    }
                 }
             }
             if let Some(v) = get_int!(&format!("{base}.banner_timeout_secs")) {
@@ -2224,10 +3071,13 @@ impl NotificationsSettings {
             if let Some(v) = get_str!(&format!("{base}.sound")) {
                 match SoundChoice::from_name(&v) {
                     Some(s) => app.sound = s,
-                    None => errors.push(ConfigError::new(
-                        format!("{base}.sound"),
-                        format!("unknown sound {v:?}"),
-                    )),
+                    None => {
+                        app.sound = SoundChoice::Silent;
+                        errors.push(ConfigError::new(
+                            format!("{base}.sound"),
+                            format!("unknown sound {}", q(&v)),
+                        ))
+                    }
                 }
             }
             if let Some(v) = get_int!(&format!("{base}.sound_volume_pct")) {
@@ -2239,10 +3089,13 @@ impl NotificationsSettings {
             if let Some(v) = get_str!(&format!("{base}.badge_style")) {
                 match BadgeStyle::from_name(&v) {
                     Some(s) => app.badge_style = s,
-                    None => errors.push(ConfigError::new(
-                        format!("{base}.badge_style"),
-                        format!("unknown badge style {v:?}"),
-                    )),
+                    None => {
+                        app.badge_style = BadgeStyle::None;
+                        errors.push(ConfigError::new(
+                            format!("{base}.badge_style"),
+                            format!("unknown badge style {}", q(&v)),
+                        ))
+                    }
                 }
             }
             if let Some(v) = get_int!(&format!("{base}.badge_max")) {
@@ -2257,10 +3110,13 @@ impl NotificationsSettings {
             if let Some(v) = get_str!(&format!("{base}.lock_preview")) {
                 match PreviewVisibility::from_name(&v) {
                     Some(p) => app.lock_preview = p,
-                    None => errors.push(ConfigError::new(
-                        format!("{base}.lock_preview"),
-                        format!("unknown preview visibility {v:?}"),
-                    )),
+                    None => {
+                        app.lock_preview = PreviewVisibility::Never;
+                        errors.push(ConfigError::new(
+                            format!("{base}.lock_preview"),
+                            format!("unknown preview visibility {}", q(&v)),
+                        ))
+                    }
                 }
             }
             if let Some(v) = get_bool!(&format!("{base}.breakthrough")) {
@@ -2269,10 +3125,13 @@ impl NotificationsSettings {
             if let Some(v) = get_str!(&format!("{base}.min_priority")) {
                 match Priority::from_name(&v) {
                     Some(p) => app.min_priority = p,
-                    None => errors.push(ConfigError::new(
-                        format!("{base}.min_priority"),
-                        format!("unknown priority {v:?}"),
-                    )),
+                    None => {
+                        app.min_priority = Priority::Critical;
+                        errors.push(ConfigError::new(
+                            format!("{base}.min_priority"),
+                            format!("unknown priority {}", q(&v)),
+                        ))
+                    }
                 }
             }
             settings.apps.push(app);
@@ -2282,52 +3141,62 @@ impl NotificationsSettings {
             None | Some("none") => {}
             Some(v) => match v.parse::<i64>() {
                 Ok(until) => settings.focus.manual_dnd_until_unix = Some(until),
-                Err(_) => errors.push(ConfigError::new(
-                    "focus.manual_dnd_until",
-                    format!("expected a Unix time or none, got {v:?}"),
-                )),
+                Err(_) => {
+                    settings.focus.manual_dnd_until_unix = Some(i64::MAX);
+                    errors.push(ConfigError::new(
+                        "focus.manual_dnd_until",
+                        format!("expected a Unix time or none, got {}", q(&v)),
+                    ))
+                }
             },
         }
         match get_str!("focus.manual_profile").as_deref() {
             None | Some("none") => {}
-            Some(v) => settings.focus.manual_profile_id = Some(v.to_ascii_lowercase()),
+            Some(v) => {
+                settings.focus.manual_profile_id =
+                    Some(bounded_render(&v, 160).to_ascii_lowercase())
+            }
         }
 
         for id in &profile_ids {
             let base = format!("focus.{id}");
             let mut profile = FocusProfile::new(id, id, FocusKind::Custom);
             if let Some(v) = get_str!(&format!("{base}.name")) {
-                profile.name = v;
+                profile.name = bounded_raw(&v, 96);
             }
             if let Some(v) = get_str!(&format!("{base}.kind")) {
                 match FocusKind::from_name(&v) {
                     Some(k) => profile.kind = k,
-                    None => errors.push(ConfigError::new(
-                        format!("{base}.kind"),
-                        format!("unknown focus kind {v:?}"),
-                    )),
+                    None => {
+                        profile.kind = FocusKind::DoNotDisturb;
+                        errors.push(ConfigError::new(
+                            format!("{base}.kind"),
+                            format!("unknown focus kind {}", q(&v)),
+                        ))
+                    }
                 }
             }
-            if let Some(v) = get_bool!(&format!("{base}.enabled")) {
+            if let Some(v) = get_bool!(&format!("{base}.enabled"), true) {
                 profile.enabled = v;
             }
             if let Some(v) = get_str!(&format!("{base}.allowed_apps")) {
                 profile.allowed_app_ids = v
                     .split(',')
-                    .map(|a| a.trim().to_ascii_lowercase())
+                    .map(|a| bounded_render(a.trim(), 160).to_ascii_lowercase())
                     .filter(|a| !a.is_empty())
+                    .take(MAX_ALLOWED_APP_IDS + 1)
                     .collect();
             }
             if let Some(v) = get_bool!(&format!("{base}.allow_critical")) {
                 profile.allow_critical = v;
             }
-            if let Some(v) = get_bool!(&format!("{base}.silence_banners")) {
+            if let Some(v) = get_bool!(&format!("{base}.silence_banners"), true) {
                 profile.silence_banners = v;
             }
-            if let Some(v) = get_bool!(&format!("{base}.silence_sounds")) {
+            if let Some(v) = get_bool!(&format!("{base}.silence_sounds"), true) {
                 profile.silence_sounds = v;
             }
-            if let Some(v) = get_bool!(&format!("{base}.silence_badges")) {
+            if let Some(v) = get_bool!(&format!("{base}.silence_badges"), true) {
                 profile.silence_badges = v;
             }
             if let Some(v) = get_str!(&format!("{base}.lock_preview")) {
@@ -2336,10 +3205,13 @@ impl NotificationsSettings {
                 } else {
                     match PreviewVisibility::from_name(&v) {
                         Some(p) => profile.lock_preview = Some(p),
-                        None => errors.push(ConfigError::new(
-                            format!("{base}.lock_preview"),
-                            format!("unknown preview visibility {v:?}"),
-                        )),
+                        None => {
+                            profile.lock_preview = Some(PreviewVisibility::Never);
+                            errors.push(ConfigError::new(
+                                format!("{base}.lock_preview"),
+                                format!("unknown preview visibility {}", q(&v)),
+                            ))
+                        }
                     }
                 }
             }
@@ -2357,18 +3229,26 @@ impl NotificationsSettings {
                 end: TimeOfDay { minutes: 0 },
             };
             if let Some(v) = get_str!(&format!("{base}.profile")) {
-                schedule.profile_id = v.to_ascii_lowercase();
+                schedule.profile_id = bounded_render(&v, 160).to_ascii_lowercase();
             }
-            if let Some(v) = get_bool!(&format!("{base}.enabled")) {
+            if let Some(v) = get_bool!(&format!("{base}.enabled"), true) {
                 schedule.enabled = v;
             }
             if let Some(v) = get_str!(&format!("{base}.weekdays")) {
-                for day in v.split(',').map(str::trim).filter(|d| !d.is_empty()) {
+                for day in v
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|d| !d.is_empty())
+                    .take(16)
+                {
                     match Weekday::from_name(day) {
                         Some(d) => schedule.weekdays_mask |= d.bit(),
                         None => errors.push(ConfigError::new(
                             format!("{base}.weekdays"),
-                            format!("unknown weekday {day:?} (use mon,tue,wed,thu,fri,sat,sun)"),
+                            format!(
+                                "unknown weekday {} (use mon,tue,wed,thu,fri,sat,sun)",
+                                q(day)
+                            ),
                         )),
                     }
                 }
@@ -2379,7 +3259,7 @@ impl NotificationsSettings {
                         Some(t) => *slot = t,
                         None => errors.push(ConfigError::new(
                             format!("{base}.{suffix}"),
-                            format!("expected HH:MM, got {v:?}"),
+                            format!("expected HH:MM, got {}", q(&v)),
                         )),
                     }
                 }
@@ -2396,14 +3276,14 @@ impl NotificationsSettings {
                     Err(_) => {
                         errors.push(ConfigError::new(
                             "session.ends_unix",
-                            format!("expected a Unix time or none, got {v:?}"),
+                            format!("expected a Unix time or none, got {}", q(&v)),
                         ));
                         None
                     }
                 },
             };
             settings.focus.active_session = Some(FocusSession {
-                profile_id: profile_id.to_ascii_lowercase(),
+                profile_id: bounded_render(&profile_id, 160).to_ascii_lowercase(),
                 started_unix: started,
                 ends_unix: ends,
             });
@@ -2415,10 +3295,13 @@ impl NotificationsSettings {
         if let Some(v) = get_str!("agent.max_permission") {
             match Permission::from_name(&v) {
                 Some(p) => settings.agent.max_permission = p,
-                None => errors.push(ConfigError::new(
-                    "agent.max_permission",
-                    format!("unknown permission {v:?}"),
-                )),
+                None => {
+                    settings.agent.max_permission = Permission::ReadOnly;
+                    errors.push(ConfigError::new(
+                        "agent.max_permission",
+                        format!("unknown permission {}", q(&v)),
+                    ))
+                }
             }
         }
         if let Some(v) = get_bool!("agent.allow_focus_control") {
@@ -2427,10 +3310,10 @@ impl NotificationsSettings {
         if let Some(v) = get_bool!("agent.allow_lock_screen_changes") {
             settings.agent.allow_lock_screen_changes = v;
         }
-        if let Some(v) = get_bool!("agent.require_confirmation") {
+        if let Some(v) = get_bool!("agent.require_confirmation", true) {
             settings.agent.require_confirmation_for_mutations = v;
         }
-        if let Some(v) = get_bool!("audit.enabled") {
+        if let Some(v) = get_bool!("audit.enabled", true) {
             settings.audit.enabled = v;
         }
         if let Some(v) = get_int!("audit.max_entries") {
@@ -2441,80 +3324,38 @@ impl NotificationsSettings {
         if let Some(v) = get_int!("audit.retention_days") {
             settings.audit.retention_days = v.clamp(0, u16::MAX as i64) as u16;
         }
-        if let Some(v) = get_bool!("audit.include_denied") {
+        if let Some(v) = get_bool!("audit.include_denied", true) {
             settings.audit.include_denied = v;
         }
         if let Some(v) = get_bool!("audit.include_reads") {
             settings.audit.include_reads = v;
         }
-        if let Some(v) = get_bool!("audit.redact_targets") {
+        if let Some(v) = get_bool!("audit.redact_targets", true) {
             settings.audit.redact_targets = v;
         }
 
         // Anything not consumed above is an unknown key.
-        const SCALARS: [&str; 35] = [
-            "version",
-            "global.enabled",
-            "global.new_app_policy",
-            "global.banners_enabled",
-            "global.banner_position",
-            "global.banner_timeout_secs",
-            "global.max_visible_banners",
-            "global.sounds_enabled",
-            "global.sound_volume_pct",
-            "global.badges_enabled",
-            "global.history_enabled",
-            "global.history_retention_days",
-            "global.group_by_app",
-            "global.allow_critical_in_dnd",
-            "lock.show_notifications",
-            "lock.preview",
-            "lock.show_app_name",
-            "lock.wake_screen",
-            "lock.show_badges",
-            "focus.manual_dnd_until",
-            "focus.manual_profile",
-            "session.profile",
-            "session.started_unix",
-            "session.ends_unix",
-            "agent.enabled",
-            "agent.max_permission",
-            "agent.allow_focus_control",
-            "agent.allow_lock_screen_changes",
-            "agent.require_confirmation",
-            "audit.enabled",
-            "audit.max_entries",
-            "audit.retention_days",
-            "audit.include_denied",
-            "audit.include_reads",
-            "audit.redact_targets",
-        ];
         for key in entries.keys() {
-            if SCALARS.contains(&key.as_str()) {
-                continue;
+            if errors.len() >= MAX_VALIDATION_ISSUES {
+                break;
             }
-            let dynamic = [("app.", &APP_KEYS[..]), ("schedule.", &SCHEDULE_KEYS[..])]
-                .iter()
-                .any(|(prefix, suffixes)| {
-                    key.strip_prefix(prefix).is_some_and(|rest| {
-                        suffixes.iter().any(|s| {
-                            rest.strip_suffix(&format!(".{s}"))
-                                .is_some_and(|id| !id.is_empty())
-                        })
-                    })
-                })
-                || key.strip_prefix("focus.").is_some_and(|rest| {
-                    FOCUS_KEYS.iter().any(|s| {
-                        rest.strip_suffix(&format!(".{s}"))
-                            .is_some_and(|id| !id.is_empty())
-                    })
-                });
-            if !dynamic {
-                errors.push(ConfigError::new(key.clone(), "unknown key"));
+            if !is_known_config_key(key) {
+                errors.push(ConfigError::new(bounded_render(key, 64), "unknown key"));
             }
         }
 
         errors.extend(settings.validate());
+        if errors.len() > MAX_VALIDATION_ISSUES {
+            let total = errors.len();
+            errors.truncate(MAX_VALIDATION_ISSUES - 1);
+            errors.push(ConfigError::new(
+                "config",
+                format!(
+                    "...and {} more problems",
+                    total - (MAX_VALIDATION_ISSUES - 1)
+                ),
+            ));
+        }
         if errors.is_empty() {
             Ok(settings)
         } else {
@@ -2540,7 +3381,7 @@ impl Actor {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum AgentAction {
     ListApps,
     GetSettings,
@@ -2647,8 +3488,8 @@ impl AgentAction {
             | AgentAction::SetAppBannerStyle { app_id, .. }
             | AgentAction::SetAppSoundEnabled { app_id, .. }
             | AgentAction::SetAppBadgesEnabled { app_id, .. }
-            | AgentAction::ResetApp { app_id } => Some(app_id.clone()),
-            AgentAction::StartFocus { profile_id, .. } => Some(profile_id.clone()),
+            | AgentAction::ResetApp { app_id } => Some(bounded_render(app_id, 160)),
+            AgentAction::StartFocus { profile_id, .. } => Some(bounded_render(profile_id, 160)),
             _ => None,
         }
     }
@@ -2662,7 +3503,7 @@ impl AgentAction {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum ActionError {
     AgentsDisabled,
     PermissionDenied {
@@ -2687,18 +3528,20 @@ impl fmt::Display for ActionError {
                 needed.label(),
                 have.label()
             ),
-            ActionError::NotPermitted(m) => write!(f, "not permitted: {m}"),
+            ActionError::NotPermitted(m) => {
+                write!(f, "not permitted: {}", bounded_detail(m))
+            }
             ActionError::ConfirmationRequired(label) => {
                 write!(f, "{label} requires explicit confirmation")
             }
-            ActionError::NotFound(m) => write!(f, "{m}"),
-            ActionError::Invalid(m) => write!(f, "invalid: {m}"),
+            ActionError::NotFound(m) => write!(f, "{}", bounded_detail(m)),
+            ActionError::Invalid(m) => write!(f, "invalid: {}", bounded_detail(m)),
         }
     }
 }
 impl std::error::Error for ActionError {}
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct ActionOutcome {
     pub action_label: &'static str,
     pub message: String,
@@ -2729,7 +3572,7 @@ impl AuditOutcome {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct AuditEntry {
     pub seq: u64,
     pub at_unix: i64,
@@ -2743,7 +3586,7 @@ pub struct AuditEntry {
 
 /// Append-only audit log bounded by [`AuditConfig`]. There is
 /// deliberately no agent action that clears or edits it.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AuditLog {
     entries: Vec<AuditEntry>,
     next_seq: u64,
@@ -2793,11 +3636,11 @@ impl AuditLog {
             if config.redact_targets {
                 "[redacted]".to_string()
             } else {
-                t
+                bounded_detail(&t)
             }
         });
         let seq = self.next_seq;
-        self.next_seq += 1;
+        self.next_seq = self.next_seq.saturating_add(1);
         self.entries.push(AuditEntry {
             seq,
             at_unix,
@@ -2806,20 +3649,340 @@ impl AuditLog {
             action_label: action.label(),
             target,
             outcome,
-            detail,
+            detail: bounded_detail(&detail),
         });
-        let max = config.max_entries.max(1);
-        while self.entries.len() > max {
-            self.entries.remove(0);
+        // One drain, not remove(0) per excess entry (quadratic
+        // on a forged max_entries / pre-filled log).
+        let max = config.max_entries.clamp(1, 100_000);
+        if self.entries.len() > max {
+            let excess = self.entries.len() - max;
+            self.entries.drain(..excess);
         }
     }
 
     /// Drop entries older than the configured retention.
     pub fn prune(&mut self, config: &AuditConfig, now_unix: i64) -> usize {
-        let cutoff = now_unix - config.retention_days as i64 * 24 * 3600;
+        let cutoff = now_unix.saturating_sub(config.retention_days as i64 * 24 * 3600);
         let before = self.entries.len();
         self.entries.retain(|e| e.at_unix >= cutoff);
         before - self.entries.len()
+    }
+}
+
+// ---------- bounded Debug ----------
+// Derived Debug on string-bearing types leaked whole forged
+// strings (an ImportConfig text, a display name, audit detail)
+// and flooded on collections. These impls keep the derived
+// shape for benign values but render every string through
+// bounded_render (head + length + tail hash, control/Cf/
+// default-ignorable neutralised) and cap every list.
+
+impl fmt::Debug for SoundChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SoundChoice::Silent => write!(f, "Silent"),
+            SoundChoice::Default => write!(f, "Default"),
+            SoundChoice::Chime => write!(f, "Chime"),
+            SoundChoice::Alert => write!(f, "Alert"),
+            SoundChoice::Custom(name) => f.debug_tuple("Custom").field(&DbgStr(name, 64)).finish(),
+        }
+    }
+}
+
+impl fmt::Debug for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConfigError")
+            .field("field", &DbgStr(&self.field, 128))
+            .field("message", &DbgStr(&bounded_detail(&self.message), 256))
+            .finish()
+    }
+}
+
+impl fmt::Debug for AppNotificationSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppNotificationSettings")
+            .field("app_id", &DbgStr(&self.app_id, 160))
+            .field("display_name", &DbgStr(&self.display_name, 96))
+            .field("enabled", &self.enabled)
+            .field("banner_style", &self.banner_style)
+            .field("banner_timeout_secs", &self.banner_timeout_secs)
+            .field("sound_enabled", &self.sound_enabled)
+            .field("sound", &self.sound)
+            .field("sound_volume_pct", &self.sound_volume_pct)
+            .field("badges_enabled", &self.badges_enabled)
+            .field("badge_style", &self.badge_style)
+            .field("badge_max", &self.badge_max)
+            .field("show_in_center", &self.show_in_center)
+            .field("show_on_lock_screen", &self.show_on_lock_screen)
+            .field("lock_preview", &self.lock_preview)
+            .field("breakthrough", &self.breakthrough)
+            .field("min_priority", &self.min_priority)
+            .finish()
+    }
+}
+
+impl fmt::Debug for FocusProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FocusProfile")
+            .field("id", &DbgStr(&self.id, 160))
+            .field("name", &DbgStr(&self.name, 96))
+            .field("kind", &self.kind)
+            .field("enabled", &self.enabled)
+            .field("allowed_app_ids", &DbgStrList(&self.allowed_app_ids, 32))
+            .field("allow_critical", &self.allow_critical)
+            .field("silence_banners", &self.silence_banners)
+            .field("silence_sounds", &self.silence_sounds)
+            .field("silence_badges", &self.silence_badges)
+            .field("lock_preview", &self.lock_preview)
+            .finish()
+    }
+}
+
+impl fmt::Debug for FocusSchedule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FocusSchedule")
+            .field("id", &DbgStr(&self.id, 160))
+            .field("profile_id", &DbgStr(&self.profile_id, 160))
+            .field("enabled", &self.enabled)
+            .field("weekdays_mask", &self.weekdays_mask)
+            .field("start", &self.start)
+            .field("end", &self.end)
+            .finish()
+    }
+}
+
+impl fmt::Debug for FocusSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FocusSession")
+            .field("profile_id", &DbgStr(&self.profile_id, 160))
+            .field("started_unix", &self.started_unix)
+            .field("ends_unix", &self.ends_unix)
+            .finish()
+    }
+}
+
+impl fmt::Debug for FocusSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FocusSettings")
+            .field("profiles", &DbgList(&self.profiles, 16))
+            .field("schedules", &DbgList(&self.schedules, 16))
+            .field("manual_dnd_until_unix", &self.manual_dnd_until_unix)
+            .field(
+                "manual_profile_id",
+                &DbgOptStr(&self.manual_profile_id, 160),
+            )
+            .field("active_session", &self.active_session)
+            .finish()
+    }
+}
+
+impl fmt::Debug for ActiveFocus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ActiveFocus")
+            .field("profile", &self.profile)
+            .field("source", &self.source)
+            .field("ends_unix", &self.ends_unix)
+            .finish()
+    }
+}
+
+impl fmt::Debug for NotificationsSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NotificationsSettings")
+            .field("global", &self.global)
+            .field("apps", &DbgList(&self.apps, 16))
+            .field("lock_screen", &self.lock_screen)
+            .field("focus", &self.focus)
+            .field("agent", &self.agent)
+            .field("audit", &self.audit)
+            .finish()
+    }
+}
+
+impl fmt::Debug for NotificationRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NotificationRequest")
+            .field("app_id", &DbgStr(&self.app_id, 160))
+            .field("priority", &self.priority)
+            .field("unread_count", &self.unread_count)
+            .field("locked", &self.locked)
+            .field("now_unix", &self.now_unix)
+            .field("weekday", &self.weekday)
+            .field("time", &self.time)
+            .finish()
+    }
+}
+
+impl fmt::Debug for DeliveryDecision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeliveryDecision")
+            .field("store_in_center", &self.store_in_center)
+            .field("show_banner", &self.show_banner)
+            .field("banner_timeout_secs", &self.banner_timeout_secs)
+            .field("play_sound", &self.play_sound)
+            .field("sound", &self.sound)
+            .field("sound_volume_pct", &self.sound_volume_pct)
+            .field("update_badge", &self.update_badge)
+            .field("badge_label", &DbgOptStr(&self.badge_label, 32))
+            .field("show_on_lock_screen", &self.show_on_lock_screen)
+            .field("wake_screen", &self.wake_screen)
+            .field("preview", &self.preview)
+            .field("group_key", &DbgOptStr(&self.group_key, 160))
+            .field(
+                "active_focus_profile_id",
+                &DbgOptStr(&self.active_focus_profile_id, 160),
+            )
+            .field("focus_breakthrough", &self.focus_breakthrough)
+            .field("suppressed", &DbgList(&self.suppressed, 16))
+            .finish()
+    }
+}
+
+impl fmt::Debug for AgentAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AgentAction::ListApps => write!(f, "ListApps"),
+            AgentAction::GetSettings => write!(f, "GetSettings"),
+            AgentAction::GetFocusState => write!(f, "GetFocusState"),
+            AgentAction::ExportConfig => write!(f, "ExportConfig"),
+            AgentAction::SetGlobalEnabled { enabled } => f
+                .debug_struct("SetGlobalEnabled")
+                .field("enabled", enabled)
+                .finish(),
+            AgentAction::SetAppEnabled { app_id, enabled } => f
+                .debug_struct("SetAppEnabled")
+                .field("app_id", &DbgStr(app_id, 160))
+                .field("enabled", enabled)
+                .finish(),
+            AgentAction::SetAppBannerStyle { app_id, style } => f
+                .debug_struct("SetAppBannerStyle")
+                .field("app_id", &DbgStr(app_id, 160))
+                .field("style", style)
+                .finish(),
+            AgentAction::SetAppSoundEnabled { app_id, enabled } => f
+                .debug_struct("SetAppSoundEnabled")
+                .field("app_id", &DbgStr(app_id, 160))
+                .field("enabled", enabled)
+                .finish(),
+            AgentAction::SetAppBadgesEnabled { app_id, enabled } => f
+                .debug_struct("SetAppBadgesEnabled")
+                .field("app_id", &DbgStr(app_id, 160))
+                .field("enabled", enabled)
+                .finish(),
+            AgentAction::SetLockScreenPreview { preview } => f
+                .debug_struct("SetLockScreenPreview")
+                .field("preview", preview)
+                .finish(),
+            AgentAction::StartFocus {
+                profile_id,
+                duration_mins,
+            } => f
+                .debug_struct("StartFocus")
+                .field("profile_id", &DbgStr(profile_id, 160))
+                .field("duration_mins", duration_mins)
+                .finish(),
+            AgentAction::EndFocus => write!(f, "EndFocus"),
+            AgentAction::SetManualDnd { until_unix } => f
+                .debug_struct("SetManualDnd")
+                .field("until_unix", until_unix)
+                .finish(),
+            AgentAction::ResetApp { app_id } => f
+                .debug_struct("ResetApp")
+                .field("app_id", &DbgStr(app_id, 160))
+                .finish(),
+            AgentAction::ResetAll => write!(f, "ResetAll"),
+            // Import text is a whole config: length/hash only.
+            AgentAction::ImportConfig { text } => f
+                .debug_struct("ImportConfig")
+                .field("text", &DbgStr(text, 0))
+                .finish(),
+        }
+    }
+}
+
+impl fmt::Debug for ActionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ActionError::AgentsDisabled => write!(f, "AgentsDisabled"),
+            ActionError::PermissionDenied { needed, have } => f
+                .debug_struct("PermissionDenied")
+                .field("needed", needed)
+                .field("have", have)
+                .finish(),
+            ActionError::NotPermitted(m) => f
+                .debug_tuple("NotPermitted")
+                .field(&DbgStr(&bounded_detail(m), 256))
+                .finish(),
+            ActionError::ConfirmationRequired(label) => {
+                f.debug_tuple("ConfirmationRequired").field(label).finish()
+            }
+            ActionError::NotFound(m) => f
+                .debug_tuple("NotFound")
+                .field(&DbgStr(&bounded_detail(m), 256))
+                .finish(),
+            ActionError::Invalid(m) => f
+                .debug_tuple("Invalid")
+                .field(&DbgStr(&bounded_detail(m), 256))
+                .finish(),
+        }
+    }
+}
+
+impl fmt::Debug for ActionOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ActionOutcome")
+            .field("action_label", &self.action_label)
+            .field("message", &DbgStr(&bounded_detail(&self.message), 256))
+            .field("config_text", &DbgOptStr(&self.config_text, 0))
+            .field("focus_profile_id", &DbgOptStr(&self.focus_profile_id, 160))
+            .finish()
+    }
+}
+
+impl fmt::Debug for AuditEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuditEntry")
+            .field("seq", &self.seq)
+            .field("at_unix", &self.at_unix)
+            .field("actor", &self.actor)
+            .field("permission", &self.permission)
+            .field("action_label", &self.action_label)
+            .field("target", &DbgOptStr(&self.target, 160))
+            .field("outcome", &self.outcome)
+            .field("detail", &DbgStr(&bounded_detail(&self.detail), 256))
+            .finish()
+    }
+}
+
+impl fmt::Debug for AuditLog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuditLog")
+            .field("entries", &DbgList(&self.entries, 16))
+            .field("next_seq", &self.next_seq)
+            .finish()
+    }
+}
+
+impl fmt::Debug for ExecOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Attempted argv may carry preview text: bound each arg.
+        let attempted: Vec<Vec<String>> = self
+            .attempted
+            .iter()
+            .take(8)
+            .map(|argv| {
+                argv.iter()
+                    .take(16)
+                    .map(|arg| bounded_render(arg, 128))
+                    .collect()
+            })
+            .collect();
+        f.debug_struct("ExecOutcome")
+            .field("status", &self.status)
+            .field("message", &DbgStr(&bounded_detail(&self.message), 256))
+            .field("attempted", &attempted)
+            .field("attempted_total", &self.attempted.len())
+            .finish()
     }
 }
 
@@ -2853,7 +4016,7 @@ pub fn dispatch(
             } else {
                 AuditOutcome::Read
             },
-            out.message.clone(),
+            bounded_detail(&out.message),
         ),
         Err(ActionError::ConfirmationRequired(_)) => (
             AuditOutcome::ConfirmationRequired,
@@ -2922,7 +4085,55 @@ fn dispatch_inner(
         return Err(ActionError::ConfirmationRequired(action.label()));
     }
 
-    let backup = settings.clone();
+    // Refuse-before-clone: permission and confirmation above,
+    // then size/shape preflight, and only then the backup
+    // clone. Reads never clone the settings at all.
+    match action {
+        AgentAction::ImportConfig { text } if text.len() > MAX_CONFIG_BYTES => {
+            return Err(ActionError::Invalid(format!(
+                "import config over {MAX_CONFIG_BYTES} byte bound"
+            )));
+        }
+        AgentAction::SetAppEnabled { app_id, .. }
+        | AgentAction::SetAppBannerStyle { app_id, .. }
+        | AgentAction::SetAppSoundEnabled { app_id, .. }
+        | AgentAction::SetAppBadgesEnabled { app_id, .. }
+        | AgentAction::ResetApp { app_id }
+            if id_query(app_id).is_none() =>
+        {
+            return Err(ActionError::Invalid(format!(
+                "app id over {MAX_ID_BYTES} byte bound: {}",
+                q(app_id)
+            )));
+        }
+        AgentAction::StartFocus { profile_id, .. } if id_query(profile_id).is_none() => {
+            return Err(ActionError::Invalid(format!(
+                "profile id over {MAX_ID_BYTES} byte bound: {}",
+                q(profile_id)
+            )));
+        }
+        _ => {}
+    }
+    if action.is_mutating()
+        && !matches!(
+            action,
+            AgentAction::ResetAll | AgentAction::ImportConfig { .. }
+        )
+        && (settings.apps.len() > MAX_NOTIFICATION_APPS
+            || settings.focus.profiles.len() > MAX_FOCUS_PROFILES
+            || settings.focus.schedules.len() > MAX_FOCUS_SCHEDULES)
+    {
+        return Err(ActionError::Invalid(
+            "settings collections over cap; reset or import a valid config first".into(),
+        ));
+    }
+    // ImportConfig replaces settings only after a successful
+    // parse, so it needs no backup clone either.
+    let backup = if action.is_mutating() && !matches!(action, AgentAction::ImportConfig { .. }) {
+        Some(settings.clone())
+    } else {
+        None
+    };
     let outcome = apply(settings, action, now_unix, weekday, time);
     match outcome {
         Ok(out) => {
@@ -2930,18 +4141,23 @@ fn dispatch_inner(
             if errors.is_empty() {
                 Ok(out)
             } else {
-                *settings = backup;
-                Err(ActionError::Invalid(
-                    errors
+                if let Some(backup) = backup {
+                    *settings = backup;
+                }
+                Err(ActionError::Invalid(bounded_detail(
+                    &errors
                         .iter()
+                        .take(16)
                         .map(|e| e.to_string())
                         .collect::<Vec<_>>()
                         .join("; "),
-                ))
+                )))
             }
         }
         Err(e) => {
-            *settings = backup;
+            if let Some(backup) = backup {
+                *settings = backup;
+            }
             Err(e)
         }
     }
@@ -2967,14 +4183,20 @@ fn apply(
     match action {
         AgentAction::ListApps => Ok(outcome(
             format!(
-                "{} app(s) configured: {}",
+                "{} app(s) configured: {}{}",
                 settings.apps.len(),
                 settings
                     .apps
                     .iter()
-                    .map(|a| a.app_id.as_str())
+                    .take(32)
+                    .map(|a| bounded_render(&a.app_id, 160))
                     .collect::<Vec<_>>()
-                    .join(", ")
+                    .join(", "),
+                if settings.apps.len() > 32 {
+                    ", ..."
+                } else {
+                    ""
+                }
             ),
             settings,
         )),
@@ -2991,8 +4213,8 @@ fn apply(
         AgentAction::GetFocusState => Ok(outcome(
             match settings.active_focus(now_unix, weekday, time) {
                 Some(active) => format!(
-                    "focus {:?} active via {}",
-                    active.profile.name,
+                    "focus {} active via {}",
+                    q(&active.profile.name),
                     active.source.label()
                 ),
                 None => "no focus mode active".into(),
@@ -3015,9 +4237,9 @@ fn apply(
             ))
         }
         AgentAction::SetAppEnabled { app_id, enabled } => {
-            let app = settings
-                .app_mut(app_id)
-                .ok_or_else(|| ActionError::NotFound(format!("no settings for app {app_id:?}")))?;
+            let app = settings.app_mut(app_id).ok_or_else(|| {
+                ActionError::NotFound(format!("no settings for app {}", q(app_id)))
+            })?;
             app.enabled = *enabled;
             Ok(outcome(
                 format!(
@@ -3028,9 +4250,9 @@ fn apply(
             ))
         }
         AgentAction::SetAppBannerStyle { app_id, style } => {
-            let app = settings
-                .app_mut(app_id)
-                .ok_or_else(|| ActionError::NotFound(format!("no settings for app {app_id:?}")))?;
+            let app = settings.app_mut(app_id).ok_or_else(|| {
+                ActionError::NotFound(format!("no settings for app {}", q(app_id)))
+            })?;
             app.banner_style = *style;
             Ok(outcome(
                 format!("{app_id} banner style set to {}", style.label()),
@@ -3038,9 +4260,9 @@ fn apply(
             ))
         }
         AgentAction::SetAppSoundEnabled { app_id, enabled } => {
-            let app = settings
-                .app_mut(app_id)
-                .ok_or_else(|| ActionError::NotFound(format!("no settings for app {app_id:?}")))?;
+            let app = settings.app_mut(app_id).ok_or_else(|| {
+                ActionError::NotFound(format!("no settings for app {}", q(app_id)))
+            })?;
             app.sound_enabled = *enabled;
             if *enabled && app.sound == SoundChoice::Silent {
                 app.sound = SoundChoice::Default;
@@ -3054,9 +4276,9 @@ fn apply(
             ))
         }
         AgentAction::SetAppBadgesEnabled { app_id, enabled } => {
-            let app = settings
-                .app_mut(app_id)
-                .ok_or_else(|| ActionError::NotFound(format!("no settings for app {app_id:?}")))?;
+            let app = settings.app_mut(app_id).ok_or_else(|| {
+                ActionError::NotFound(format!("no settings for app {}", q(app_id)))
+            })?;
             app.badges_enabled = *enabled;
             if *enabled && app.badge_style == BadgeStyle::None {
                 app.badge_style = BadgeStyle::Count;
@@ -3085,23 +4307,23 @@ fn apply(
                     "focus duration must be 1 minute to 7 days".into(),
                 ));
             }
-            let profile = settings
-                .focus
-                .profile(profile_id)
-                .ok_or_else(|| ActionError::NotFound(format!("no focus profile {profile_id:?}")))?;
+            let profile = settings.focus.profile(profile_id).ok_or_else(|| {
+                ActionError::NotFound(format!("no focus profile {}", q(profile_id)))
+            })?;
             if !profile.enabled {
                 return Err(ActionError::Invalid(format!(
-                    "focus profile {profile_id:?} is disabled"
+                    "focus profile {} is disabled",
+                    q(profile_id)
                 )));
             }
-            let name = profile.name.clone();
+            let name = bounded_raw(&profile.name, 96);
             settings.focus.active_session = Some(FocusSession {
                 profile_id: profile_id.trim().to_ascii_lowercase(),
                 started_unix: now_unix,
-                ends_unix: Some(now_unix + *duration_mins as i64 * 60),
+                ends_unix: Some(now_unix.saturating_add(*duration_mins as i64 * 60)),
             });
             Ok(outcome(
-                format!("focus {name:?} started for {duration_mins} minute(s)"),
+                format!("focus {} started for {duration_mins} minute(s)", q(&name)),
                 settings,
             ))
         }
@@ -3124,7 +4346,7 @@ fn apply(
                         "do not disturb end must be in the future".into(),
                     ));
                 }
-                if *until - now_unix > 7 * 24 * 3600 {
+                if until.saturating_sub(now_unix) > 7 * 24 * 3600 {
                     return Err(ActionError::Invalid(
                         "manual do not disturb is capped at 7 days".into(),
                     ));
@@ -3140,14 +4362,16 @@ fn apply(
             ))
         }
         AgentAction::ResetApp { app_id } => {
-            let existing = settings
-                .app(app_id)
-                .ok_or_else(|| ActionError::NotFound(format!("no settings for app {app_id:?}")))?
-                .clone();
-            settings.upsert_app(AppNotificationSettings::new(
-                &existing.app_id,
-                &existing.display_name,
-            ));
+            let (existing_id, existing_name) = {
+                let existing = settings.app(app_id).ok_or_else(|| {
+                    ActionError::NotFound(format!("no settings for app {}", q(app_id)))
+                })?;
+                (
+                    bounded_render(&existing.app_id, 160),
+                    bounded_raw(&existing.display_name, 96),
+                )
+            };
+            settings.upsert_app(AppNotificationSettings::new(&existing_id, &existing_name));
             Ok(outcome(format!("{app_id} settings reset"), settings))
         }
         AgentAction::ResetAll => {
@@ -3164,13 +4388,14 @@ fn apply(
         }
         AgentAction::ImportConfig { text } => {
             let imported = NotificationsSettings::from_config_text(text).map_err(|errors| {
-                ActionError::Invalid(
-                    errors
+                ActionError::Invalid(bounded_detail(
+                    &errors
                         .iter()
+                        .take(16)
                         .map(|e| e.to_string())
                         .collect::<Vec<_>>()
                         .join("; "),
-                )
+                ))
             })?;
             *settings = imported;
             Ok(outcome("notification config imported".into(), settings))
@@ -3205,7 +4430,7 @@ pub enum ExecStatus {
     Refused,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ExecOutcome {
     pub status: ExecStatus,
     pub message: String,
@@ -3216,8 +4441,20 @@ impl ExecOutcome {
     fn new(status: ExecStatus, message: String, attempted: Vec<Vec<String>>) -> Self {
         Self {
             status,
-            message,
-            attempted,
+            // Executor detail is bounded and credential-redacted
+            // (runner stderr may echo secrets); attempted argv is
+            // capped so a forged decision cannot flood it.
+            message: bounded_detail(&message),
+            attempted: attempted
+                .into_iter()
+                .take(32)
+                .map(|argv| {
+                    argv.into_iter()
+                        .take(16)
+                        .map(|arg| bounded_render(&arg, 1024))
+                        .collect()
+                })
+                .collect(),
         }
     }
     pub fn applied(&self) -> bool {
@@ -3246,22 +4483,47 @@ fn run_argv(
     attempted: &mut Vec<Vec<String>>,
     argv: &[&str],
 ) -> Result<crate::settings_backends::CommandOutput, String> {
-    debug_assert!(NOTIFICATION_BACKEND_PROGRAMS.contains(&argv[0]));
-    let owned: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
-    attempted.push(owned.clone());
+    debug_assert!(argv
+        .first()
+        .is_some_and(|p| NOTIFICATION_BACKEND_PROGRAMS.contains(p)));
+    let owned: Vec<String> = argv
+        .iter()
+        .take(16)
+        .map(|s| bounded_render(s, 4096))
+        .collect();
+    if attempted.len() < 32 {
+        attempted.push(owned.clone());
+    }
     runner.run(&owned)
 }
 
 fn last_line(text: &str) -> String {
-    foundation::text::last_line_or_no_output(text)
+    // Judge from a bounded tail only; runner output floods do
+    // not get scanned/cloned whole for one detail line.
+    let tail = if text.len() > 8192 {
+        let mut start = text.len() - 8192;
+        while !text.is_char_boundary(start) {
+            start += 1;
+        }
+        &text[start..]
+    } else {
+        text
+    };
+    bounded_detail(&foundation::text::last_line_or_no_output(tail))
 }
 
 /// Notification text hygiene: strip control characters, cap length.
 /// The text is user/app content, so it is data in argv / escaped
 /// template slots only, never a command.
 pub fn clean_notification_text(text: &str, max_chars: usize) -> String {
+    // Bounded scan (a flood of controls/invisibles cannot make
+    // the filter hunt unboundedly for clean chars) and the
+    // whole invisible class is stripped, not just controls, so
+    // preview text cannot spoof with fillers/tags/Braille blank.
+    let scan_cap = max_chars.saturating_mul(8).saturating_add(1024);
     text.chars()
-        .filter(|c| !c.is_control())
+        .take(scan_cap)
+        .filter(|c| !c.is_control() && !is_invisible_char(*c))
         .take(max_chars)
         .collect::<String>()
         .trim()
@@ -3276,8 +4538,8 @@ pub fn xml_escape(text: &str) -> String {
     // reject the whole toast, and as character references
     // they are still invalid. Tab/LF/CR are valid XML and
     // pass through, unlike the fontconfig escaper.
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
+    let mut out = String::with_capacity(text.len().min(8192));
+    for c in text.chars().take(8192) {
         match c {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
@@ -3285,6 +4547,7 @@ pub fn xml_escape(text: &str) -> String {
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
             c if (c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+                || is_invisible_char(c)
                 || matches!(c, '\u{fffe}' | '\u{ffff}') =>
             {
                 out.push('\u{fffd}')
@@ -3296,13 +4559,34 @@ pub fn xml_escape(text: &str) -> String {
 }
 
 /// Escape for a PowerShell single-quoted string literal.
+/// Bounded scan; benign text exact.
 pub fn powershell_single_quote_escape(text: &str) -> String {
-    text.replace('\'', "''")
+    let mut out = String::new();
+    for c in text.chars().take(8192) {
+        if c == '\'' {
+            out.push_str("''");
+        } else if c.is_control() || is_invisible_char(c) {
+            out.push('\u{fffd}');
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Escape for an AppleScript double-quoted string literal.
+/// Bounded scan; benign text exact.
 pub fn applescript_escape(text: &str) -> String {
-    text.replace('\\', "\\\\").replace('"', "\\\"")
+    let mut out = String::new();
+    for c in text.chars().take(8192) {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            c if c.is_control() || is_invisible_char(c) => out.push('\u{fffd}'),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Fixed Windows toast template; title/body arrive XML-escaped and
@@ -3310,10 +4594,14 @@ pub fn applescript_escape(text: &str) -> String {
 /// stock identity a toast can be raised under without installing
 /// a Start-menu shortcut first), and the outcome says so.
 pub fn windows_toast_script(app: &str, title: &str, body: &str) -> String {
+    // Bound here too, not only in deliver_with; xml_escape
+    // neutralises controls/invisibles to U+FFFD.
+    let title = bounded_raw(title, 128);
+    let body = bounded_raw(body, 512);
     let xml = format!(
         "<toast><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>",
-        xml_escape(title),
-        xml_escape(body)
+        xml_escape(&title),
+        xml_escape(&body)
     );
     format!(
         "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; \
@@ -3698,7 +4986,11 @@ pub fn play_notification_sound_with(
             attempted,
         );
     }
-    let choice = decision.sound.clone().unwrap_or(SoundChoice::Default);
+    let choice = match &decision.sound {
+        Some(SoundChoice::Custom(name)) => SoundChoice::Custom(bounded_raw(name, 80)),
+        Some(other) => other.clone(),
+        None => SoundChoice::Default,
+    };
     if choice == SoundChoice::Silent {
         return ExecOutcome::new(
             ExecStatus::Suppressed,
@@ -3828,6 +5120,9 @@ use crate::settings_personalization::OsKind;
 /// GNOME relocatable-schema path segment for an app id: GNOME uses
 /// the desktop id with `.`/`_` kept and other chars folded to `-`.
 pub fn gnome_notification_app_path(app_id: &str) -> Option<String> {
+    if app_id.len() > MAX_ID_BYTES + 16 {
+        return None;
+    }
     let stem = app_id.strip_suffix(".desktop").unwrap_or(app_id);
     if !valid_host_token(stem) {
         return None;
@@ -3869,33 +5164,33 @@ pub fn apply_notifications_host_with(
                 "event-sounds",
                 g.enabled && g.sounds_enabled,
             );
-            for app in &s.apps {
+            for app in s.apps.iter().take(MAX_NOTIFICATION_APPS + 1) {
                 match gnome_notification_app_path(&app.app_id) {
                     Some(schema) => {
                         a.gsettings_bool(
                             runner,
-                            &format!("app {} enabled", app.app_id),
+                            &format!("app {} enabled", bounded_render(&app.app_id, 64)),
                             &schema,
                             "enable",
                             app.enabled,
                         );
                         a.gsettings_bool(
                             runner,
-                            &format!("app {} banners", app.app_id),
+                            &format!("app {} banners", bounded_render(&app.app_id, 64)),
                             &schema,
                             "show-banners",
                             app.enabled && app.banner_style != BannerStyle::None,
                         );
                         a.gsettings_bool(
                             runner,
-                            &format!("app {} lock screen", app.app_id),
+                            &format!("app {} lock screen", bounded_render(&app.app_id, 64)),
                             &schema,
                             "show-in-lock-screen",
                             app.enabled && app.show_on_lock_screen,
                         );
                     }
                     None => a.leg_refused(
-                        &format!("app {}", app.app_id),
+                        &format!("app {}", bounded_render(&app.app_id, 64)),
                         "app id is not a safe desktop-id token",
                     ),
                 }
@@ -3938,33 +5233,33 @@ pub fn apply_notifications_host_with(
                 "NOC_GLOBAL_SETTING_ALLOW_CRITICAL_TOASTS_ABOVE_LOCK",
                 u32::from(g.allow_critical_in_dnd),
             );
-            for app in &s.apps {
-                if valid_host_token(&app.app_id) {
+            for app in s.apps.iter().take(MAX_NOTIFICATION_APPS + 1) {
+                if app.app_id.len() <= MAX_ID_BYTES && valid_host_token(&app.app_id) {
                     let key = format!(r"{global}\{}", app.app_id);
                     a.reg_dword(
                         runner,
-                        &format!("app {} enabled", app.app_id),
+                        &format!("app {} enabled", bounded_render(&app.app_id, 64)),
                         &key,
                         "Enabled",
                         u32::from(app.enabled),
                     );
                     a.reg_dword(
                         runner,
-                        &format!("app {} banner", app.app_id),
+                        &format!("app {} banner", bounded_render(&app.app_id, 64)),
                         &key,
                         "ShowBanner",
                         u32::from(app.enabled && app.banner_style != BannerStyle::None),
                     );
                     a.reg_dword(
                         runner,
-                        &format!("app {} sound", app.app_id),
+                        &format!("app {} sound", bounded_render(&app.app_id, 64)),
                         &key,
                         "ShowInActionCenter",
                         u32::from(app.enabled && app.show_in_center),
                     );
                 } else {
                     a.leg_refused(
-                        &format!("app {}", app.app_id),
+                        &format!("app {}", bounded_render(&app.app_id, 64)),
                         "app id is not a safe registry token",
                     );
                 }
@@ -5528,5 +6823,164 @@ mod chief1541_lane5b_tests {
             "{script}"
         );
         assert!(script.contains("Hi\u{fffd}there"), "{script}");
+    }
+}
+
+#[cfg(test)]
+mod notifications_hardening_tests {
+    use super::*;
+
+    const NOW: i64 = 1_700_000_000;
+
+    fn request(app_id: &str, locked: bool) -> NotificationRequest {
+        NotificationRequest {
+            app_id: app_id.into(),
+            priority: Priority::Normal,
+            unread_count: 3,
+            locked,
+            now_unix: NOW,
+            weekday: Weekday::Wednesday,
+            time: TimeOfDay::new(10, 0).unwrap(),
+        }
+    }
+
+    #[test]
+    fn folded_restrictive_keys_duplicates_and_wrong_types_fail_closed() {
+        // Benign exact config still applies exactly.
+        let benign = "version=1\napp.org.example.mail.display_name=Mail\n\
+                      app.org.example.mail.lock_preview=when-unlocked\n\
+                      lock.preview=when-unlocked\n";
+        let s = NotificationsSettings::from_config_text(benign).unwrap();
+        assert_eq!(s.apps[0].display_name, "Mail");
+        assert_eq!(s.lock_screen.preview, PreviewVisibility::WhenUnlocked);
+        let reparsed =
+            NotificationsSettings::from_config_text(&s.normalized().to_config_text()).unwrap();
+        assert_eq!(reparsed.apps[0].display_name, "Mail");
+
+        // Separator/fullwidth/invisible variants of restrictive
+        // keys are judged as the known key and reported, never
+        // dropped while a permissive exact twin applies.
+        for variant in [
+            "lock_preview=never",
+            "lock\u{FF0E}preview=never",
+            "lock\u{200B}.preview=never",
+            "lock.pre\u{0301}view=never",
+            "LOCK.PREVIEW=never",
+        ] {
+            let text = format!("version=1\nlock.preview=always\n{variant}\n");
+            assert!(
+                NotificationsSettings::from_config_text(&text).is_err(),
+                "variant {variant:?} silently dropped"
+            );
+        }
+        // Duplicate exact keys: restrictive spelling is not lost.
+        assert!(NotificationsSettings::from_config_text(
+            "version=1\nglobal.enabled=true\nglobal.enabled=false\n"
+        )
+        .is_err());
+        // Wrong-typed restrictive values fail closed (parse error,
+        // never a permissive apply).
+        for text in [
+            "version=1\nlock.show_notifications=banana\n",
+            "version=1\nlock.preview=banana\n",
+            "version=1\nglobal.new_app_policy=banana\n",
+            "version=1\napp.org.example.mail.enabled=banana\n",
+            "version=1\nfocus.work.silence_banners=banana\nfocus.work.name=Work\n",
+            "version=1\nfocus.manual_dnd_until=banana\n",
+        ] {
+            assert!(
+                NotificationsSettings::from_config_text(text).is_err(),
+                "{text:?} applied"
+            );
+        }
+        // Cross-midnight schedule still contains both legs;
+        // start == end is refused.
+        let mut s = NotificationsSettings::default();
+        s.focus
+            .profiles
+            .push(FocusProfile::new("sleep", "Sleep", FocusKind::Sleep));
+        s.focus.schedules.push(FocusSchedule {
+            id: "night".into(),
+            profile_id: "sleep".into(),
+            enabled: true,
+            weekdays_mask: Weekday::Friday.bit(),
+            start: TimeOfDay::new(22, 0).unwrap(),
+            end: TimeOfDay::new(7, 0).unwrap(),
+        });
+        assert!(s.focus.schedules[0].contains(Weekday::Friday, TimeOfDay::new(23, 0).unwrap()));
+        assert!(s.focus.schedules[0].contains(Weekday::Saturday, TimeOfDay::new(6, 0).unwrap()));
+        assert!(!s.focus.schedules[0].contains(Weekday::Saturday, TimeOfDay::new(23, 0).unwrap()));
+        s.focus.schedules[0].end = s.focus.schedules[0].start;
+        assert!(!s.is_valid());
+        assert!(TESTING_BACKLOG_OWED.contains("chief/hardware"));
+    }
+
+    #[test]
+    fn floods_debug_redaction_and_duplicate_merge_are_bounded() {
+        let flood = "x".repeat(100_000);
+        // Derived-Debug leaks are bounded and neutralised,
+        // including the invisible filler class.
+        let mut app = AppNotificationSettings::new("org.example.mail", "Mail");
+        app.display_name = format!("{flood}\u{115F}\u{1160}\u{3164}\u{FFA0}\u{2800}\u{E0041}");
+        let dbg = format!("{app:?}");
+        assert!(dbg.len() < 1024, "debug flood: {}", dbg.len());
+        assert!(!dbg.contains('\u{115F}') && !dbg.contains('\u{2800}'));
+        let action = AgentAction::ImportConfig {
+            text: format!("version=1\n# password=hunter2 {flood}"),
+        };
+        let dbg = format!("{action:?}");
+        assert!(dbg.len() < 256 && !dbg.contains("hunter2"), "{dbg}");
+        // Benign names/preview text stay exact.
+        assert_eq!(
+            clean_notification_text("Mail 📬 subject", 128),
+            "Mail 📬 subject"
+        );
+        assert_eq!(
+            clean_notification_text("a\u{200B}b\u{115F}c\u{2800}d", 128),
+            "abcd"
+        );
+        // Audit/executor detail redaction, benign prose exact.
+        assert_eq!(
+            bounded_detail("password policy updated"),
+            "password policy updated"
+        );
+        assert!(!bounded_detail("token=hunter2, done").contains("hunter2"));
+        assert!(!bounded_detail("Authorization: Bearer hunter2").contains("hunter2"));
+        assert!(!bounded_detail("see https://user:hunter2@example.test/x").contains("hunter2"));
+
+        // Duplicate app/profile identities merge most-restrictively.
+        let mut s = NotificationsSettings::default();
+        s.apps
+            .push(AppNotificationSettings::new("org.example.mail", "Mail"));
+        let mut restrictive = AppNotificationSettings::new("ORG.EXAMPLE.MAIL", "Mail");
+        restrictive.enabled = false;
+        restrictive.lock_preview = PreviewVisibility::Never;
+        s.apps.push(restrictive);
+        let d = s.evaluate(&request("org.example.mail", true));
+        assert!(!d.show_banner && !d.show_on_lock_screen);
+        assert_eq!(d.preview, PreviewLevel::Hidden);
+
+        // Serializer is bounded and reparses as an error, never
+        // as a silently truncated valid config; key injection
+        // through a forged id cannot add config lines.
+        let mut forged = NotificationsSettings::default();
+        for i in 0..(MAX_NOTIFICATION_APPS + 50) {
+            let mut a = AppNotificationSettings::new(&format!("app{i}.example"), "App");
+            a.display_name = flood.clone();
+            forged.apps.push(a);
+        }
+        forged.apps[0].app_id = "x\nglobal.enabled=true\napp.evil".into();
+        let text = forged.to_config_text();
+        assert!(text.len() < 1024 * 1024, "serializer flood {}", text.len());
+        assert!(NotificationsSettings::from_config_text(&text).is_err());
+        // Over-cap parse input is one bounded refusal.
+        let big = format!("version=1\n# {}\n", "y".repeat(MAX_CONFIG_BYTES));
+        let errors = NotificationsSettings::from_config_text(&big).unwrap_err();
+        assert_eq!(errors.len(), 1);
+        // Validate/normalize floods stay bounded and invalid.
+        let normalized = forged.normalized();
+        assert_eq!(normalized.apps.len(), MAX_NOTIFICATION_APPS + 1);
+        assert!(!normalized.is_valid());
+        assert!(normalized.validate().len() <= MAX_VALIDATION_ISSUES);
     }
 }

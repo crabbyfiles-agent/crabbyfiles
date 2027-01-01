@@ -24,6 +24,181 @@
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
+/// Owed verification, named in every bundle report: real-hardware
+/// storage smoke on Windows/macOS/Linux (volume readout, cleanup
+/// and Storage Sense apply/read-back, save-location relocation,
+/// eject/format links, screen-reader announcement).
+/// Owner: chief/hardware. Not claimed done; offline model tests
+/// only here.
+pub const TESTING_BACKLOG_OWED: &str =
+    "real-hardware storage smoke on Windows/macOS/Linux; owner chief/hardware";
+
+/// Hostile-input caps: forged structs and parsed text are judged
+/// by length/count before scanning, cloning, or allocating, so no
+/// sink here is unbounded. Benign values sit far below every cap.
+pub const MAX_MOUNTS: usize = 1024;
+pub const MAX_TEMP_PLAN_ENTRIES: usize = 4096;
+pub const MAX_AUDIT_ENTRIES: usize = 4096;
+pub const MAX_STORAGE_ROWS: usize = 1024;
+const MAX_PATH_BYTES: usize = 4096;
+const MAX_FIELD_BYTES: usize = 4096;
+const MAX_OPTIONS: usize = 128;
+const MAX_OPTION_BYTES: usize = 256;
+const MAX_CONFIG_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CONFIG_KEY_BYTES: usize = 4096;
+const MAX_CONFIG_KEY_ORDINARY_BYTES: usize = 128;
+const MAX_CONFIG_KEY_EXCESS_SCAN_BYTES: usize = 256 * 1024;
+const MAX_LINE_BYTES: usize = 8192;
+const MAX_SCAN_BYTES: usize = 1024 * 1024;
+
+/// Unicode general category Cf (format) characters, by range.
+pub fn is_format_char(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{0600}'..='\u{0605}' | '\u{061c}'
+        | '\u{06dd}' | '\u{070f}' | '\u{0890}'..='\u{0891}'
+        | '\u{08e2}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{206f}' | '\u{feff}'
+        | '\u{fff9}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}'
+        | '\u{13430}'..='\u{1343f}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d182}' | '\u{e0001}'
+        | '\u{e0020}'..='\u{e007f}')
+}
+
+/// Whole invisible/default-ignorable class: Cf, variation
+/// selectors, tags (whole U+E0000..=U+E0FFF block), alphanumeric
+/// fillers (U+115F/U+1160/U+3164/U+FFA0), Braille blank, Khmer
+/// inherent, grapheme joiner, unassigned Specials, Zl/Zp.
+pub fn is_invisible_char(c: char) -> bool {
+    is_format_char(c)
+        || matches!(c,
+            '\u{034f}' | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180d}'
+            | '\u{2028}'..='\u{2029}' | '\u{2065}' | '\u{2800}'
+            | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fff8}' | '\u{e0000}'..='\u{e0fff}')
+}
+
+fn has_forbidden_text_char(text: &str) -> bool {
+    text.chars().any(|c| c.is_control() || is_invisible_char(c))
+}
+
+fn tail_hash(bytes: &[u8]) -> u64 {
+    // Hash only bounded head/tail material plus true length, so
+    // distinct floods stay distinct without scanning them whole.
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let head = &bytes[..bytes.len().min(256)];
+    let tail = &bytes[bytes.len().saturating_sub(256)..];
+    for b in head.iter().chain(tail).copied() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash ^= bytes.len() as u64;
+    hash.wrapping_mul(0x100000001b3)
+}
+
+/// Render at most `max_chars` clean chars; overflow or forbidden
+/// characters keep a neutralised head, the true byte length, and
+/// a tail hash. Benign in-cap text is exact. Judged from a
+/// bounded prefix plus byte length, never a whole flood.
+fn bounded_render(text: &str, max_chars: usize) -> String {
+    let mut count = 0usize;
+    let mut clean = true;
+    for c in text.chars().take(max_chars.saturating_add(1)) {
+        count += 1;
+        if c.is_control() || is_invisible_char(c) {
+            clean = false;
+        }
+    }
+    if clean && count <= max_chars {
+        return text.to_string();
+    }
+    let head_chars = (max_chars / 2).max(8);
+    let mut head = String::new();
+    for c in text.chars().take(head_chars) {
+        if c.is_control() || is_invisible_char(c) {
+            head.push('\u{fffd}');
+        } else {
+            head.push(c);
+        }
+    }
+    format!(
+        "{head}...({} bytes, {:016x})",
+        text.len(),
+        tail_hash(text.as_bytes())
+    )
+}
+
+/// Bounded path rendering judged by byte length before any
+/// lossy conversion clones it.
+fn bounded_render_path(path: &Path, max_chars: usize) -> String {
+    let len = path.as_os_str().len();
+    if len > MAX_PATH_BYTES {
+        #[cfg(unix)]
+        let hash = {
+            use std::os::unix::ffi::OsStrExt;
+            tail_hash(path.as_os_str().as_bytes())
+        };
+        #[cfg(not(unix))]
+        let hash = len as u64;
+        return format!("...({len} bytes, {hash:016x})");
+    }
+    bounded_render(&path.to_string_lossy(), max_chars)
+}
+
+/// Identity tokens (filesystem types, command names): visible
+/// alphanumeric start, then alphanumerics and `._-+`, bounded.
+fn valid_identity(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 64
+        && text
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
+        && !text.contains("..")
+}
+
+/// A mount point we will display, clone, or hand to an executor:
+/// absolute, bounded, no control/invisible spoofing, no `..`.
+fn valid_mount_point(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= MAX_PATH_BYTES
+        && text.starts_with('/')
+        && !has_forbidden_text_char(text)
+        && (text == "/" || text.chars().any(|c| c.is_alphanumeric()))
+        && !text.split('/').any(|seg| seg == "..")
+}
+
+fn valid_source(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= MAX_FIELD_BYTES
+        && !has_forbidden_text_char(text)
+        && text
+            .chars()
+            .any(|c| c.is_alphanumeric() && !is_invisible_char(c))
+}
+
+fn valid_options(options: &[String]) -> bool {
+    options.len() <= MAX_OPTIONS
+        && options
+            .iter()
+            .all(|o| o.len() <= MAX_OPTION_BYTES && !has_forbidden_text_char(o))
+}
+
+fn valid_mount(m: &MountEntry) -> bool {
+    valid_source(&m.source)
+        && valid_mount_point(&m.mount_point)
+        && valid_identity(&m.fs_type)
+        && valid_options(&m.options)
+}
+
+fn path_len_ok(path: &Path) -> bool {
+    path.as_os_str().len() <= MAX_PATH_BYTES
+}
+
 /// Binary units, labelled honestly (GiB, not GB).
 pub fn human_bytes(bytes: u64) -> String {
     const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
@@ -53,7 +228,7 @@ fn pct_of(part: u64, whole: u64) -> f32 {
 
 // ---------- /proc/mounts parsing ----------
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct MountEntry {
     pub source: String,
     pub mount_point: String,
@@ -98,15 +273,56 @@ const NETWORK_FS: [&str; 8] = [
     "ceph",
 ];
 
+impl std::fmt::Debug for MountEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MountEntry")
+            .field("source", &bounded_render(&self.source, 256))
+            .field("mount_point", &bounded_render(&self.mount_point, 256))
+            .field("fs_type", &bounded_render(&self.fs_type, 64))
+            .field("options_len", &self.options.len())
+            .field(
+                "options",
+                &self
+                    .options
+                    .iter()
+                    .take(16)
+                    .map(|o| bounded_render(o, 64))
+                    .collect::<Vec<_>>(),
+            )
+            .field("dump", &self.dump)
+            .field("pass", &self.pass)
+            .finish()
+    }
+}
+
 impl MountEntry {
     pub fn read_only(&self) -> bool {
-        self.options.iter().any(|o| o == "ro")
+        // Restrictive on flood/forgery: an options list too large
+        // to judge, a read-only segment in any spelling the
+        // kernel or a forger might use, or a forbidden character
+        // all read as read-only rather than writable.
+        if self.options.len() > MAX_OPTIONS {
+            return true;
+        }
+        self.options.iter().any(|o| {
+            o.len() > MAX_OPTION_BYTES
+                || has_forbidden_text_char(o)
+                || o.split(',').any(|seg| {
+                    seg.eq_ignore_ascii_case("ro")
+                        || seg
+                            .chars()
+                            .filter(|c| !is_invisible_char(*c) && !c.is_control())
+                            .collect::<String>()
+                            .eq_ignore_ascii_case("ro")
+                })
+        })
     }
     pub fn is_pseudo(&self) -> bool {
-        PSEUDO_FS.contains(&self.fs_type.as_str())
+        // An identity we cannot validate is not a user volume.
+        !valid_identity(&self.fs_type) || PSEUDO_FS.contains(&self.fs_type.as_str())
     }
     pub fn is_network(&self) -> bool {
-        NETWORK_FS.contains(&self.fs_type.as_str())
+        !valid_identity(&self.fs_type) || NETWORK_FS.contains(&self.fs_type.as_str())
     }
     /// tmpfs is real (RAM-backed) storage but not a disk volume.
     pub fn is_tmpfs(&self) -> bool {
@@ -119,7 +335,8 @@ impl MountEntry {
             .any(|p| self.mount_point.starts_with(p))
     }
     pub fn is_system_mount(&self) -> bool {
-        self.is_pseudo()
+        !valid_mount_point(&self.mount_point)
+            || self.is_pseudo()
             || matches!(
                 self.mount_point.as_str(),
                 "/dev" | "/proc" | "/sys" | "/run" | "/dev/pts" | "/dev/shm"
@@ -127,15 +344,18 @@ impl MountEntry {
     }
     pub fn display_name(&self) -> String {
         if self.mount_point == "/" {
-            format!("System ({})", self.source)
-        } else if let Some(name) = Path::new(&self.mount_point)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .filter(|n| !n.is_empty())
-        {
-            name.to_string()
+            format!("System ({})", bounded_render(&self.source, 128))
+        } else if self.mount_point.len() <= MAX_PATH_BYTES {
+            match Path::new(&self.mount_point)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| !n.is_empty())
+            {
+                Some(name) => bounded_render(name, 128),
+                None => bounded_render(&self.mount_point, 128),
+            }
         } else {
-            self.mount_point.clone()
+            bounded_render(&self.mount_point, 128)
         }
     }
 }
@@ -143,6 +363,11 @@ impl MountEntry {
 /// `/proc/mounts` escapes space/tab/newline/backslash as octal
 /// (`\040` etc.). Invalid escapes are left as-is.
 pub fn unescape_mount_field(s: &str) -> String {
+    if s.len() > MAX_FIELD_BYTES {
+        // Refuse before allocating: an over-long field is not a
+        // mount identity, and truncating it could invent one.
+        return String::new();
+    }
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -169,20 +394,52 @@ pub fn unescape_mount_field(s: &str) -> String {
 /// Parse `/proc/mounts`: `source target fstype options dump pass`.
 /// Malformed lines are skipped, never a panic.
 pub fn parse_proc_mounts(text: &str) -> Vec<MountEntry> {
-    let mut out = Vec::new();
+    let mut out: Vec<MountEntry> = Vec::new();
     for line in text.lines() {
-        let f: Vec<&str> = line.split_whitespace().collect();
-        if f.len() < 4 {
+        if out.len() >= MAX_MOUNTS {
+            break;
+        }
+        // Judge length before splitting/cloning any field.
+        if line.len() > MAX_LINE_BYTES {
             continue;
         }
-        out.push(MountEntry {
-            source: unescape_mount_field(f[0]),
-            mount_point: unescape_mount_field(f[1]),
-            fs_type: f[2].to_string(),
-            options: f[3].split(',').map(str::to_string).collect(),
-            dump: f.get(4).and_then(|v| v.parse().ok()).unwrap_or(0),
-            pass: f.get(5).and_then(|v| v.parse().ok()).unwrap_or(0),
-        });
+        let mut f = line.split_whitespace();
+        let (Some(source), Some(mount_point), Some(fs_type), Some(options)) =
+            (f.next(), f.next(), f.next(), f.next())
+        else {
+            continue;
+        };
+        if source.len() > MAX_FIELD_BYTES
+            || mount_point.len() > MAX_FIELD_BYTES
+            || !valid_identity(fs_type)
+        {
+            continue;
+        }
+        let mut opts: Vec<String> = Vec::new();
+        let mut opts_ok = true;
+        for o in options.split(',') {
+            if opts.len() >= MAX_OPTIONS || o.len() > MAX_OPTION_BYTES {
+                opts_ok = false;
+                break;
+            }
+            opts.push(o.to_string());
+        }
+        if !opts_ok {
+            continue;
+        }
+        let entry = MountEntry {
+            source: unescape_mount_field(source),
+            mount_point: unescape_mount_field(mount_point),
+            fs_type: fs_type.to_string(),
+            options: opts,
+            dump: f.next().and_then(|v| v.parse().ok()).unwrap_or(0),
+            pass: f.next().and_then(|v| v.parse().ok()).unwrap_or(0),
+        };
+        // Decoded control/invisible identities never enter the
+        // model, however they were octal-escaped.
+        if valid_mount(&entry) {
+            out.push(entry);
+        }
     }
     out
 }
@@ -195,7 +452,13 @@ pub fn parse_proc_mounts(text: &str) -> Vec<MountEntry> {
 pub fn visible_volumes(mounts: &[MountEntry], include_tmpfs: bool) -> Vec<MountEntry> {
     let mut by_point: BTreeMap<&str, &MountEntry> = BTreeMap::new();
     for m in mounts {
-        if m.is_pseudo() || (m.is_tmpfs() && !include_tmpfs) {
+        // Length/identity judged before any clone; the map is
+        // capped, while an overmount of a known point still
+        // updates it (last wins) past the cap.
+        if !valid_mount(m) || m.is_pseudo() || (m.is_tmpfs() && !include_tmpfs) {
+            continue;
+        }
+        if by_point.len() >= MAX_MOUNTS && !by_point.contains_key(m.mount_point.as_str()) {
             continue;
         }
         by_point.insert(m.mount_point.as_str(), m); // last wins
@@ -212,10 +475,20 @@ pub fn visible_volumes(mounts: &[MountEntry], include_tmpfs: bool) -> Vec<MountE
 /// Longest-prefix mount containing `path` (component-wise, so
 /// `/home2` is not under `/home`).
 pub fn mount_for_path<'a>(mounts: &'a [MountEntry], path: &Path) -> Option<&'a MountEntry> {
-    mounts
-        .iter()
-        .filter(|m| path.starts_with(&m.mount_point))
-        .max_by_key(|m| m.mount_point.len())
+    if !path_len_ok(path) {
+        return None;
+    }
+    let mut best: Option<&MountEntry> = None;
+    for m in mounts {
+        if !valid_mount_point(&m.mount_point) || !path.starts_with(&m.mount_point) {
+            continue;
+        }
+        // Longest prefix; ties keep the last (visible overmount).
+        if best.is_none_or(|b| m.mount_point.len() >= b.mount_point.len()) {
+            best = Some(m);
+        }
+    }
+    best
 }
 
 // ---------- statvfs-like usage ----------
@@ -342,6 +615,9 @@ impl VolumeUsage {
 /// Live `statvfs(2)` for a path. Linux/64-bit only; `None`
 /// elsewhere or on error, so callers show "unknown".
 pub fn probe_statvfs(path: &Path) -> Option<StatVfsRaw> {
+    if !path_len_ok(path) {
+        return None;
+    }
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     {
         use std::ffi::CString;
@@ -387,10 +663,19 @@ pub fn probe_statvfs(path: &Path) -> Option<StatVfsRaw> {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Volume {
     pub mount: MountEntry,
     pub usage: Option<VolumeUsage>,
+}
+
+impl std::fmt::Debug for Volume {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Volume")
+            .field("mount", &self.mount)
+            .field("usage", &self.usage)
+            .finish()
+    }
 }
 
 impl Volume {
@@ -398,8 +683,8 @@ impl Volume {
         format!(
             "{} · {} · {}",
             self.mount.display_name(),
-            self.mount.mount_point,
-            self.mount.fs_type
+            bounded_render(&self.mount.mount_point, 256),
+            bounded_render(&self.mount.fs_type, 64)
         )
     }
 }
@@ -493,13 +778,24 @@ impl Default for UsageCategory {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct CategoryBreakdown {
     /// Non-zero categories, largest first.
     pub entries: Vec<CategoryUsage>,
     pub accounted_bytes: u64,
     /// Volume used bytes no category claimed (may be 0).
     pub unaccounted_bytes: u64,
+}
+
+impl std::fmt::Debug for CategoryBreakdown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CategoryBreakdown")
+            .field("entries_len", &self.entries.len())
+            .field("entries", &self.entries.iter().take(16).collect::<Vec<_>>())
+            .field("accounted_bytes", &self.accounted_bytes)
+            .field("unaccounted_bytes", &self.unaccounted_bytes)
+            .finish()
+    }
 }
 
 pub fn summarize_categories(
@@ -584,13 +880,27 @@ impl TempKind {
 /// Classify a path as a known temp/cache/trash location, or `None`
 /// (not ours to clean). `home` enables the per-user locations.
 pub fn classify_temp_path(path: &Path, home: Option<&Path>) -> Option<TempKind> {
-    let p = path.to_string_lossy().replace('\\', "/");
+    // Judge lengths before any lossy conversion or clone.
+    if !path_len_ok(path) || home.is_some_and(|h| !path_len_ok(h)) {
+        return None;
+    }
+    let owned;
+    let raw = path.to_string_lossy();
+    let p: &str = if raw.contains('\\') {
+        owned = raw.replace('\\', "/");
+        &owned
+    } else {
+        &raw
+    };
     // Parent traversal is never a temp location (proof29):
     // `/tmp/../home/...` must not classify as regenerable.
     if p.split('/').any(|seg| seg == "..") {
         return None;
     }
-    let under = |root: &str| p == root || p.starts_with(&format!("{root}/"));
+    let under = |root: &str| {
+        p == root
+            || (p.len() > root.len() && p.starts_with(root) && p.as_bytes()[root.len()] == b'/')
+    };
     if under("/var/cache/apt") || under("/var/cache/pacman") || under("/var/cache/dnf") {
         return Some(TempKind::PackageCache);
     }
@@ -604,16 +914,29 @@ pub fn classify_temp_path(path: &Path, home: Option<&Path>) -> Option<TempKind> 
         return Some(TempKind::SystemTemp);
     }
     if let Some(home) = home {
-        let h = home.to_string_lossy().replace('\\', "/");
+        if !home.is_absolute() {
+            return None;
+        }
+        let h_owned;
+        let h_raw = home.to_string_lossy();
+        let h: &str = if h_raw.contains('\\') {
+            h_owned = h_raw.replace('\\', "/");
+            &h_owned
+        } else {
+            &h_raw
+        };
         let h = h.trim_end_matches('/');
+        if h.is_empty() || h.split('/').any(|seg| seg == "..") {
+            return None;
+        }
         let rel = p.strip_prefix(h)?.strip_prefix('/')?;
-        let seg: Vec<&str> = rel.split('/').collect();
-        return match seg.as_slice() {
-            [".local", "share", "Trash", ..] => Some(TempKind::Trash),
-            [".cache", "thumbnails", ..] => Some(TempKind::ThumbnailCache),
-            [".cache", app, ..]
+        let mut seg = rel.split('/');
+        return match (seg.next(), seg.next(), seg.next(), seg.next()) {
+            (Some(".local"), Some("share"), Some("Trash"), _) => Some(TempKind::Trash),
+            (Some(".cache"), Some("thumbnails"), _, _) => Some(TempKind::ThumbnailCache),
+            (Some(".cache"), Some(app), _, _)
                 if matches!(
-                    *app,
+                    app,
                     "mozilla"
                         | "chromium"
                         | "google-chrome"
@@ -624,18 +947,20 @@ pub fn classify_temp_path(path: &Path, home: Option<&Path>) -> Option<TempKind> 
             {
                 Some(TempKind::BrowserCache)
             }
-            [".cache", app, ..] if matches!(*app, "pip" | "yarn" | "pnpm" | "cargo") => {
+            (Some(".cache"), Some(app), _, _)
+                if matches!(app, "pip" | "yarn" | "pnpm" | "cargo") =>
+            {
                 Some(TempKind::PackageCache)
             }
-            [".cache", ..] => Some(TempKind::UserCache),
-            [".local", "state", _, "log", ..] => Some(TempKind::Logs),
+            (Some(".cache"), _, _, _) => Some(TempKind::UserCache),
+            (Some(".local"), Some("state"), Some(_), Some("log")) => Some(TempKind::Logs),
             _ => None,
         };
     }
     None
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct TempEntry {
     pub path: PathBuf,
     pub bytes: u64,
@@ -644,6 +969,19 @@ pub struct TempEntry {
     pub is_symlink: bool,
     pub is_dir: bool,
     pub kind: TempKind,
+}
+
+impl std::fmt::Debug for TempEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TempEntry")
+            .field("path", &bounded_render_path(&self.path, 256))
+            .field("bytes", &self.bytes)
+            .field("modified_unix", &self.modified_unix)
+            .field("is_symlink", &self.is_symlink)
+            .field("is_dir", &self.is_dir)
+            .field("kind", &self.kind)
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -690,17 +1028,55 @@ impl SkipReason {
 }
 
 fn is_temp_root(path: &Path, home: Option<&Path>) -> bool {
+    if !path_len_ok(path) {
+        return true;
+    }
     let p = path.to_string_lossy();
     if matches!(
         p.as_ref(),
-        "/" | "/tmp" | "/var/tmp" | "/var/log" | "/var/cache"
+        "/" | "/tmp"
+            | "/var/tmp"
+            | "/var/log"
+            | "/var/cache"
+            | "/var/cache/apt"
+            | "/var/cache/pacman"
+            | "/var/cache/dnf"
+            | "/var/crash"
+            | "/var/lib/systemd/coredump"
     ) {
         return true;
     }
     if let Some(h) = home {
-        return [".cache", ".local/share/Trash", ".cache/thumbnails"]
-            .iter()
-            .any(|r| path == h.join(r));
+        if !path_len_ok(h) {
+            return true;
+        }
+        // Fixed roots plus per-app cache/log roots: deleting the
+        // root itself is never part of a cleanup plan, even when
+        // directories are vouched for.
+        let fixed = [
+            ".cache",
+            ".local/share/Trash",
+            ".local/share/Trash/files",
+            ".local/share/Trash/info",
+            ".cache/thumbnails",
+        ];
+        if fixed.iter().any(|r| path == h.join(r)) {
+            return true;
+        }
+        if let Ok(rel) = path.strip_prefix(h) {
+            let seg: Vec<&str> = rel
+                .components()
+                .filter_map(|c| match c {
+                    Component::Normal(os) => os.to_str(),
+                    _ => None,
+                })
+                .collect();
+            if matches!(seg.as_slice(), [".cache", _])
+                || matches!(seg.as_slice(), [".local", "state", _, "log"])
+            {
+                return true;
+            }
+        }
     }
     false
 }
@@ -714,7 +1090,7 @@ pub fn temp_eligible(
     policy: &TempPolicy,
     home: Option<&Path>,
 ) -> Result<(), SkipReason> {
-    if e.path.components().count() <= 1 || is_temp_root(&e.path, home) {
+    if !path_len_ok(&e.path) || e.path.components().count() <= 1 || is_temp_root(&e.path, home) {
         return Err(SkipReason::RootItself);
     }
     if classify_temp_path(&e.path, home).is_none() {
@@ -729,18 +1105,35 @@ pub fn temp_eligible(
     match e.modified_unix {
         None => Err(SkipReason::UnknownAge),
         Some(m) if m > now_unix => Err(SkipReason::FutureTimestamp),
-        Some(m) if now_unix - m < policy.min_age_secs.max(0) => Err(SkipReason::TooRecent),
+        Some(m) if now_unix.saturating_sub(m) < policy.min_age_secs.max(0) => {
+            Err(SkipReason::TooRecent)
+        }
         Some(_) => Ok(()),
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct TempPlan {
     pub eligible: Vec<TempEntry>,
     pub reclaimable_bytes: u64,
     /// (reason, count, bytes) for everything held back.
     pub skipped: Vec<(SkipReason, u64, u64)>,
     pub by_kind: Vec<(TempKind, u64, u64)>, // kind, count, bytes (eligible)
+}
+
+impl std::fmt::Debug for TempPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TempPlan")
+            .field("eligible_len", &self.eligible.len())
+            .field(
+                "eligible",
+                &self.eligible.iter().take(16).collect::<Vec<_>>(),
+            )
+            .field("reclaimable_bytes", &self.reclaimable_bytes)
+            .field("skipped", &self.skipped)
+            .field("by_kind", &self.by_kind)
+            .finish()
+    }
 }
 
 pub fn plan_temp_cleanup(
@@ -752,22 +1145,46 @@ pub fn plan_temp_cleanup(
     let mut plan = TempPlan::default();
     let mut skipped: BTreeMap<&'static str, (SkipReason, u64, u64)> = BTreeMap::new();
     let mut kinds: BTreeMap<&'static str, (TempKind, u64, u64)> = BTreeMap::new();
-    for e in entries {
+    // Bounded top-K selection judged over every entry before
+    // cloning any of them: a flood of small entries cannot drop
+    // a larger valid tail, and clones never exceed the cap.
+    // (bytes, reverse index, entry) in a min-heap by bytes.
+    let mut heap: std::collections::BinaryHeap<
+        std::cmp::Reverse<(u64, std::cmp::Reverse<usize>, usize)>,
+    > = std::collections::BinaryHeap::new();
+    for (idx, e) in entries.iter().enumerate() {
         match temp_eligible(e, now_unix, policy, home) {
             Ok(()) => {
+                // Kind is re-derived from the path, never trusted
+                // from a forged entry.
+                let kind = classify_temp_path(&e.path, home).unwrap_or(TempKind::Other);
                 plan.reclaimable_bytes = plan.reclaimable_bytes.saturating_add(e.bytes);
-                let k = kinds.entry(e.kind.label()).or_insert((e.kind, 0, 0));
-                k.1 += 1;
+                let k = kinds.entry(kind.label()).or_insert((kind, 0, 0));
+                k.1 = k.1.saturating_add(1);
                 k.2 = k.2.saturating_add(e.bytes);
-                plan.eligible.push(e.clone());
+                if heap.len() < MAX_TEMP_PLAN_ENTRIES {
+                    heap.push(std::cmp::Reverse((e.bytes, std::cmp::Reverse(idx), idx)));
+                } else if heap
+                    .peek()
+                    .is_some_and(|std::cmp::Reverse((min_bytes, _, _))| e.bytes > *min_bytes)
+                {
+                    heap.pop();
+                    heap.push(std::cmp::Reverse((e.bytes, std::cmp::Reverse(idx), idx)));
+                }
             }
             Err(reason) => {
                 let s = skipped.entry(reason.label()).or_insert((reason, 0, 0));
-                s.1 += 1;
+                s.1 = s.1.saturating_add(1);
                 s.2 = s.2.saturating_add(e.bytes);
             }
         }
     }
+    let mut chosen: Vec<usize> = heap
+        .into_iter()
+        .map(|std::cmp::Reverse((_, _, idx))| idx)
+        .collect();
+    chosen.sort_unstable();
+    plan.eligible = chosen.into_iter().map(|i| entries[i].clone()).collect();
     plan.eligible.sort_by(|a, b| b.bytes.cmp(&a.bytes));
     plan.skipped = skipped.into_values().collect();
     plan.by_kind = kinds.into_values().collect();
@@ -817,7 +1234,7 @@ pub struct CleanupScan {
     pub volume: Option<VolumeUsage>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Recommendation {
     pub id: &'static str,
     pub title: String,
@@ -827,6 +1244,20 @@ pub struct Recommendation {
     pub action: AgentAction,
     /// Higher = do first (bytes, boosted when space is critical).
     pub priority: u64,
+}
+
+impl std::fmt::Debug for Recommendation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Recommendation")
+            .field("id", &bounded_render(self.id, 64))
+            .field("title", &bounded_render(&self.title, 128))
+            .field("detail", &bounded_render(&self.detail, 256))
+            .field("reclaimable_bytes", &self.reclaimable_bytes)
+            .field("risk", &self.risk)
+            .field("action", &self.action)
+            .field("priority", &self.priority)
+            .finish()
+    }
 }
 
 impl Recommendation {
@@ -1003,6 +1434,9 @@ impl Cadence {
         }
     }
     pub fn from_str(s: &str) -> Option<Cadence> {
+        if s.len() > 32 {
+            return None;
+        }
         match s.trim().to_ascii_lowercase().as_str() {
             "daily" => Some(Cadence::Daily),
             "weekly" => Some(Cadence::Weekly),
@@ -1052,11 +1486,16 @@ impl Default for StorageSense {
     }
 }
 
+fn valid_days(d: Option<u32>) -> Option<u32> {
+    // Forged 0 / absurd ages are "never", never "delete now".
+    d.filter(|n| (1..=3650).contains(n))
+}
+
 impl StorageSense {
     pub fn any_action_enabled(&self) -> bool {
-        self.delete_temp_after_days.is_some()
-            || self.empty_trash_after_days.is_some()
-            || self.delete_downloads_after_days.is_some()
+        valid_days(self.delete_temp_after_days).is_some()
+            || valid_days(self.empty_trash_after_days).is_some()
+            || valid_days(self.delete_downloads_after_days).is_some()
             || self.clean_package_cache
     }
     /// Due? Low space overrides the schedule; a clock that went
@@ -1071,18 +1510,25 @@ impl StorageSense {
             return false;
         }
         if let Some(p) = available_pct {
-            if p <= self.low_space_threshold_pct as f32 {
+            // Non-finite / out-of-range percentages never trigger
+            // a deletion run; the threshold is judged in range.
+            if p.is_finite()
+                && (0.0..=100.0).contains(&p)
+                && p <= self.low_space_threshold_pct.clamp(1, 50) as f32
+            {
                 return true;
             }
         }
         match (self.cadence.interval_secs(), last_run_unix) {
             (None, _) => false, // low-space only, and space is fine
             (Some(_), None) => true,
-            (Some(interval), Some(last)) => now_unix >= last && now_unix - last >= interval,
+            (Some(interval), Some(last)) => {
+                now_unix >= last && now_unix.saturating_sub(last) >= interval
+            }
         }
     }
     pub fn temp_policy(&self) -> Option<TempPolicy> {
-        self.delete_temp_after_days.map(|d| TempPolicy {
+        valid_days(self.delete_temp_after_days).map(|d| TempPolicy {
             min_age_secs: d as i64 * 86_400,
             allow_dirs: false,
         })
@@ -1104,7 +1550,7 @@ pub fn storage_sense_plan(sense: &StorageSense, scan: &CleanupScan) -> Vec<Plann
         return out;
     }
     let confirm = sense.notify_before;
-    if sense.delete_temp_after_days.is_some() {
+    if valid_days(sense.delete_temp_after_days).is_some() {
         let bytes = scan
             .temp_bytes
             .saturating_add(scan.cache_bytes)
@@ -1118,11 +1564,13 @@ pub fn storage_sense_plan(sense: &StorageSense, scan: &CleanupScan) -> Vec<Plann
             });
         }
     }
-    if sense.empty_trash_after_days.is_some() && scan.trash_bytes > 0 {
+    if valid_days(sense.empty_trash_after_days).is_some() && scan.trash_bytes > 0 {
         out.push(PlannedAction {
             action: AgentAction::EmptyTrash,
             bytes: scan.trash_bytes,
-            requires_confirmation: confirm,
+            // Destructive cleanup is never auto-allowed, whatever
+            // notify_before says.
+            requires_confirmation: true,
         });
     }
     if sense.clean_package_cache && scan.package_cache_bytes > 0 {
@@ -1132,7 +1580,7 @@ pub fn storage_sense_plan(sense: &StorageSense, scan: &CleanupScan) -> Vec<Plann
             requires_confirmation: confirm,
         });
     }
-    if sense.delete_downloads_after_days.is_some() && scan.old_downloads_bytes > 0 {
+    if valid_days(sense.delete_downloads_after_days).is_some() && scan.old_downloads_bytes > 0 {
         out.push(PlannedAction {
             action: AgentAction::DeleteDownloads,
             bytes: scan.old_downloads_bytes,
@@ -1192,6 +1640,9 @@ impl SaveKind {
         }
     }
     pub fn from_key(s: &str) -> Option<SaveKind> {
+        if s.len() > 32 {
+            return None;
+        }
         SaveKind::ALL.iter().copied().find(|k| k.key() == s.trim())
     }
     fn default_subdir(self) -> &'static str {
@@ -1208,17 +1659,34 @@ impl SaveKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct SaveLocations {
     assignments: BTreeMap<SaveKind, PathBuf>,
 }
 
+impl std::fmt::Debug for SaveLocations {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut map = f.debug_map();
+        for (kind, path) in self.assignments.iter().take(16) {
+            map.entry(kind, &bounded_render_path(path, 256));
+        }
+        map.finish()
+    }
+}
+
 impl SaveLocations {
     pub fn defaults_for_home(home: &Path) -> SaveLocations {
+        // A forged home is judged before it is cloned per kind.
+        let base: &Path = if path_len_ok(home) && !has_forbidden_text_char(&home.to_string_lossy())
+        {
+            home
+        } else {
+            Path::new("")
+        };
         SaveLocations {
             assignments: SaveKind::ALL
                 .iter()
-                .map(|k| (*k, home.join(k.default_subdir())))
+                .map(|k| (*k, base.join(k.default_subdir())))
                 .collect(),
         }
     }
@@ -1245,37 +1713,60 @@ const SYSTEM_DIRS: [&str; 10] = [
 /// least some space available. (Existence/creatability is checked
 /// by the caller at apply time; this is the model-level gate.)
 pub fn validate_save_path(base: &Path, volumes: &[Volume]) -> Result<(), String> {
+    // Refuse before cloning or formatting anything: length and
+    // identity first, bounded rendering in every message.
+    if !path_len_ok(base) {
+        return Err(format!(
+            "{} is too long to be a save location",
+            bounded_render_path(base, 128)
+        ));
+    }
+    let shown = bounded_render_path(base, 256);
+    if has_forbidden_text_char(&base.to_string_lossy()) {
+        return Err(format!("{shown} contains invisible or control characters"));
+    }
     if !base.is_absolute() {
-        return Err(format!("{} is not an absolute path", base.display()));
+        return Err(format!("{shown} is not an absolute path"));
+    }
+    if base.components().count() <= 1 {
+        return Err(format!("{shown} is a filesystem root"));
     }
     if base.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err(format!("{} contains '..'", base.display()));
+        return Err(format!("{shown} contains '..'"));
     }
     if SYSTEM_DIRS.iter().any(|d| base.starts_with(d)) {
-        return Err(format!("{} is a system directory", base.display()));
+        return Err(format!("{shown} is a system directory"));
     }
-    let mounts: Vec<MountEntry> = volumes.iter().map(|v| v.mount.clone()).collect();
-    let Some(mount) = mount_for_path(&mounts, base) else {
-        return Err(format!("no known volume contains {}", base.display()));
+    // Longest-prefix volume by reference (no mount clones);
+    // ties keep the last, matching visible overmounts.
+    let mut best: Option<&Volume> = None;
+    for v in volumes {
+        if !valid_mount_point(&v.mount.mount_point) || !base.starts_with(&v.mount.mount_point) {
+            continue;
+        }
+        if best.is_none_or(|b| v.mount.mount_point.len() >= b.mount.mount_point.len()) {
+            best = Some(v);
+        }
+    }
+    let Some(volume) = best else {
+        return Err(format!("no known volume contains {shown}"));
     };
+    let mount = &volume.mount;
     if mount.is_pseudo() {
-        return Err(format!("{} is on a system filesystem", base.display()));
+        return Err(format!("{shown} is on a system filesystem"));
     }
     if mount.read_only() {
         return Err(format!(
-            "{} is on read-only volume {}",
-            base.display(),
-            mount.mount_point
+            "{shown} is on read-only volume {}",
+            bounded_render(&mount.mount_point, 128)
         ));
     }
-    if let Some(v) = volumes
-        .iter()
-        .find(|v| v.mount.mount_point == mount.mount_point)
-    {
-        if let Some(u) = &v.usage {
-            if u.available_bytes == 0 {
-                return Err(format!("volume {} is full", mount.mount_point));
-            }
+    if let Some(u) = &volume.usage {
+        if u.available_bytes == 0 {
+            return Err(format!(
+                "volume {} is full",
+                bounded_render(&mount.mount_point, 128)
+            ));
         }
     }
     Ok(())
@@ -1293,7 +1784,7 @@ pub enum DiskLinkKind {
     Eject,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct DiskLink {
     pub kind: DiskLinkKind,
     pub label: String,
@@ -1307,12 +1798,27 @@ pub struct DiskLink {
 
 /// Command names we will ever suggest launching: bare names only,
 /// no paths, flags, or shell metacharacters.
+impl std::fmt::Debug for DiskLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiskLink")
+            .field("kind", &self.kind)
+            .field("label", &bounded_render(&self.label, 128))
+            .field("description", &bounded_render(&self.description, 256))
+            .field(
+                "command",
+                &self.command.as_deref().map(|c| bounded_render(c, 64)),
+            )
+            .field("mount_point", &bounded_render(&self.mount_point, 256))
+            .field("requires_admin", &self.requires_admin)
+            .field("destructive", &self.destructive)
+            .finish()
+    }
+}
+
 pub fn is_safe_command_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+'))
+    // Bare identity only: no leading flag/dot, no `..`, bounded
+    // before scanning.
+    valid_identity(name)
 }
 
 /// Links for one volume, given which external tools are installed.
@@ -1320,12 +1826,35 @@ pub fn is_safe_command_name(name: &str) -> bool {
 /// destructive flags for the UI to warn on); Crabby never builds a
 /// `mkfs` command itself.
 pub fn disk_links(volume: &Volume, available_tools: &[&str]) -> Vec<DiskLink> {
+    // Refuse before cloning a forged mount point into links an
+    // executor might turn into argv.
+    if !valid_mount(&volume.mount) {
+        return Vec::new();
+    }
     let mp = volume.mount.mount_point.clone();
-    let has = |t: &str| available_tools.contains(&t) && is_safe_command_name(t);
+    // One pass over the tool list, exact known names only.
+    let (mut gnome_disks, mut partitionmanager, mut smartctl, mut udisksctl) =
+        (false, false, false, false);
+    for t in available_tools {
+        match *t {
+            "gnome-disks" => gnome_disks = true,
+            "partitionmanager" => partitionmanager = true,
+            "smartctl" => smartctl = true,
+            "udisksctl" => udisksctl = true,
+            _ => {}
+        }
+    }
+    let has = |t: &str| match t {
+        "gnome-disks" => gnome_disks,
+        "partitionmanager" => partitionmanager,
+        "smartctl" => smartctl,
+        "udisksctl" => udisksctl,
+        _ => false,
+    };
     let mut out = vec![DiskLink {
         kind: DiskLinkKind::OpenInFiles,
         label: "Open in Files".into(),
-        description: format!("Browse {mp}"),
+        description: format!("Browse {}", bounded_render(&mp, 256)),
         command: Some("crabbyfiles".into()),
         mount_point: mp.clone(),
         requires_admin: false,
@@ -1418,7 +1947,16 @@ pub enum SmartStatus {
 /// Parse the health line of `smartctl -H` output. Anything
 /// unrecognised is `Unknown`, never assumed healthy.
 pub fn parse_smart_health(text: &str) -> SmartStatus {
+    let mut scanned = 0usize;
     for line in text.lines() {
+        scanned = scanned.saturating_add(line.len());
+        if scanned > MAX_SCAN_BYTES {
+            return SmartStatus::Unknown;
+        }
+        // Judge length before lowercasing/cloning the line.
+        if line.len() > MAX_LINE_BYTES {
+            continue;
+        }
         let l = line.to_ascii_lowercase();
         if l.contains("overall-health") || l.contains("smart health status") {
             // Whole-word result tokens only, failure first: a
@@ -1509,6 +2047,9 @@ impl AgentAction {
         }
     }
     pub fn from_key(s: &str) -> Option<AgentAction> {
+        if s.len() > 32 {
+            return None;
+        }
         AgentAction::ALL
             .iter()
             .copied()
@@ -1581,6 +2122,9 @@ impl Permission {
         }
     }
     pub fn from_str(s: &str) -> Option<Permission> {
+        if s.len() > 16 {
+            return None;
+        }
         match s.trim().to_ascii_lowercase().as_str() {
             "deny" => Some(Permission::Deny),
             "ask" => Some(Permission::Ask),
@@ -1590,12 +2134,22 @@ impl Permission {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct AgentPolicy {
     permissions: BTreeMap<AgentAction, Permission>,
     /// Cap on bytes one unattended (Allow) deletion may reclaim.
     pub max_auto_delete_bytes: u64,
     pub require_audit: bool,
+}
+
+impl std::fmt::Debug for AgentPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentPolicy")
+            .field("permissions", &self.permissions)
+            .field("max_auto_delete_bytes", &self.max_auto_delete_bytes)
+            .field("require_audit", &self.require_audit)
+            .finish()
+    }
 }
 
 impl Default for AgentPolicy {
@@ -1641,10 +2195,19 @@ pub enum DecisionOutcome {
     Denied,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Decision {
     pub outcome: DecisionOutcome,
     pub reason: String,
+}
+
+impl std::fmt::Debug for Decision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Decision")
+            .field("outcome", &self.outcome)
+            .field("reason", &bounded_render(&self.reason, 256))
+            .finish()
+    }
 }
 
 /// Gate one agent action. `user_confirmed` means the user approved
@@ -1709,7 +2272,7 @@ pub fn authorize(
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct AuditEntry {
     pub unix: i64,
     pub actor: String,
@@ -1720,14 +2283,89 @@ pub struct AuditEntry {
     pub detail: String,
 }
 
+impl std::fmt::Debug for AuditEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditEntry")
+            .field("unix", &self.unix)
+            .field("actor", &bounded_render(&self.actor, 128))
+            .field("action", &self.action)
+            .field("target", &bounded_render(&self.target, 256))
+            .field("bytes", &self.bytes)
+            .field("outcome", &self.outcome)
+            .field("detail", &bounded_render(&self.detail, 256))
+            .finish()
+    }
+}
+
+/// Neutralise and bound one audit field judged from a bounded
+/// prefix: control/invisible characters (including bidi, tags,
+/// fillers, Braille blank) become spaces so a crafted path
+/// cannot forge lines or spoof the reader, credential-shaped
+/// assignments are redacted whole, and at most 256 chars are
+/// kept with true length + tail hash on overflow.
 fn audit_clean(s: &str) -> String {
-    s.chars()
-        .map(|c| if c.is_control() || c == '\t' { ' ' } else { c })
-        .collect::<String>()
-        .trim()
+    // Credential judgement on the bounded folded prefix: a
+    // credential key segment followed by an assignment marker.
+    // Benign prose naming the topic without assigning a value
+    // (password policy, token count) stays exact.
+    let prefix: String = s.chars().take(512).collect();
+    let folded: String = prefix
         .chars()
-        .take(256)
-        .collect()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let has_assignment = prefix.contains('=') || prefix.contains(':');
+    if has_assignment {
+        const NEEDLES: [&str; 16] = [
+            "password",
+            "passwd",
+            "passphrase",
+            "passcode",
+            "secret",
+            "token",
+            "apikey",
+            "api key",
+            "authorization",
+            "cookie",
+            "session",
+            "credential",
+            "privatekey",
+            "private key",
+            "accesskey",
+            "authkey",
+        ];
+        if NEEDLES.iter().any(|n| folded.contains(n)) {
+            return "[redacted]".to_string();
+        }
+    }
+    let mut out = String::new();
+    let mut truncated = false;
+    for (i, c) in s.chars().enumerate() {
+        if i >= 256 {
+            truncated = true;
+            break;
+        }
+        if c.is_control() || is_invisible_char(c) {
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+    }
+    let out = out.trim().to_string();
+    if truncated {
+        format!(
+            "{out}...({} bytes, {:016x})",
+            s.len(),
+            tail_hash(s.as_bytes())
+        )
+    } else {
+        out
+    }
 }
 
 impl AuditEntry {
@@ -1752,8 +2390,17 @@ impl AuditEntry {
         )
     }
     pub fn parse_line(line: &str) -> Option<AuditEntry> {
+        // Judge length before splitting/cloning any field.
+        if line.len() > MAX_LINE_BYTES {
+            return None;
+        }
         let f: Vec<&str> = line.trim_end_matches(['\n', '\r']).split('\t').collect();
-        if f.len() != 7 {
+        if f.len() != 7
+            || f.iter().any(|field| field.len() > 2048)
+            || [f[1], f[3], f[6]]
+                .iter()
+                .any(|field| has_forbidden_text_char(field))
+        {
             return None;
         }
         Some(AuditEntry {
@@ -1773,10 +2420,20 @@ impl AuditEntry {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AuditLog {
     entries: Vec<AuditEntry>,
     pub max: usize,
+}
+
+impl std::fmt::Debug for AuditLog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditLog")
+            .field("entries_len", &self.entries.len())
+            .field("entries", &self.entries.iter().take(16).collect::<Vec<_>>())
+            .field("max", &self.max)
+            .finish()
+    }
 }
 
 impl Default for AuditLog {
@@ -1789,9 +2446,14 @@ impl Default for AuditLog {
 }
 
 impl AuditLog {
-    pub fn record(&mut self, entry: AuditEntry) {
+    pub fn record(&mut self, mut entry: AuditEntry) {
+        // Stored entries are bounded/redacted at the gate, so no
+        // later sink (text, Debug, summary) can flood or leak.
+        entry.actor = audit_clean(&entry.actor);
+        entry.target = audit_clean(&entry.target);
+        entry.detail = audit_clean(&entry.detail);
         self.entries.push(entry);
-        let max = self.max.max(1);
+        let max = self.max.clamp(1, MAX_AUDIT_ENTRIES);
         if self.entries.len() > max {
             self.entries.drain(..self.entries.len() - max);
         }
@@ -1824,8 +2486,21 @@ impl AuditLog {
             .join("\n")
     }
     pub fn parse_text(text: &str) -> AuditLog {
-        let mut log = AuditLog::default();
+        // Keep only the last bounded window of line references
+        // before parsing/cloning any of them, so a flood cannot
+        // make recording quadratic and the valid tail survives.
+        let mut window: std::collections::VecDeque<&str> = std::collections::VecDeque::new();
         for line in text.lines() {
+            if line.len() > MAX_LINE_BYTES {
+                continue;
+            }
+            if window.len() >= MAX_AUDIT_ENTRIES {
+                window.pop_front();
+            }
+            window.push_back(line);
+        }
+        let mut log = AuditLog::default();
+        for line in window {
             if let Some(e) = AuditEntry::parse_line(line) {
                 log.record(e);
             }
@@ -1836,7 +2511,7 @@ impl AuditLog {
 
 // ---------- persisted config + validation ----------
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct StorageSettings {
     pub sense: StorageSense,
     pub save_locations: SaveLocations,
@@ -1844,6 +2519,356 @@ pub struct StorageSettings {
     pub low_space_warn_pct: u8,
     pub cleanup_min_recommend_bytes: u64,
     pub show_system_volumes: bool,
+}
+
+impl std::fmt::Debug for StorageSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StorageSettings")
+            .field("sense", &self.sense)
+            .field("save_locations", &self.save_locations)
+            .field("agent", &self.agent)
+            .field("low_space_warn_pct", &self.low_space_warn_pct)
+            .field(
+                "cleanup_min_recommend_bytes",
+                &self.cleanup_min_recommend_bytes,
+            )
+            .field("show_system_volumes", &self.show_system_volumes)
+            .finish()
+    }
+}
+
+/// Fold a config key to its identity: case, separators,
+/// fullwidth/circled forms, common confusables, combining
+/// marks, and invisible/default-ignorable characters are all
+/// dropped or mapped, so a respelled restrictive key judges as
+/// itself and cannot bypass first-wins duplicate protection.
+/// Caller bounds the input length before folding.
+fn fold_config_key(key: &str) -> String {
+    let mut out = String::new();
+    for c in key.chars() {
+        if c.is_control() || is_invisible_char(c) {
+            continue;
+        }
+        // Combining marks: a mark on a visible base folds to the
+        // base; a combining-only spelling folds to nothing.
+        if matches!(c,
+            '\u{0300}'..='\u{036f}' | '\u{0483}'..='\u{0489}'
+            | '\u{0591}'..='\u{05bd}' | '\u{0610}'..='\u{061a}'
+            | '\u{064b}'..='\u{065f}' | '\u{0670}'
+            | '\u{06d6}'..='\u{06dc}' | '\u{0e31}'
+            | '\u{0e34}'..='\u{0e3a}' | '\u{0e47}'..='\u{0e4e}'
+            | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}'
+            | '\u{20d0}'..='\u{20ff}' | '\u{fe20}'..='\u{fe2f}')
+        {
+            continue;
+        }
+        let mapped = match c {
+            '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+            '\u{24b6}'..='\u{24cf}' => {
+                char::from_u32(c as u32 - 0x24b6 + u32::from(b'a')).unwrap_or(c)
+            }
+            '\u{24d0}'..='\u{24e9}' => {
+                char::from_u32(c as u32 - 0x24d0 + u32::from(b'a')).unwrap_or(c)
+            }
+            // Cyrillic / Greek lookalikes of Latin letters.
+            '\u{0430}' | '\u{03b1}' => 'a',
+            '\u{0435}' | '\u{03b5}' => 'e',
+            '\u{043e}' | '\u{03bf}' => 'o',
+            '\u{0440}' | '\u{03c1}' => 'p',
+            '\u{0441}' => 'c',
+            '\u{0445}' | '\u{03c7}' => 'x',
+            '\u{0443}' => 'y',
+            '\u{0456}' | '\u{0458}' => 'i',
+            '\u{0455}' => 's',
+            '\u{04bb}' => 'h',
+            '\u{043a}' => 'k',
+            '\u{043c}' => 'm',
+            '\u{043d}' => 'h',
+            '\u{0442}' => 't',
+            '\u{0432}' => 'b',
+            '\u{0433}' => 'r',
+            '\u{0434}' => 'd',
+            '\u{0437}' => '3',
+            '\u{043b}' => 'n',
+            '\u{043f}' => 'n',
+            '\u{0444}' => 'o',
+            '\u{0446}' => 'u',
+            '\u{0447}' => '4',
+            '\u{0448}' => 'w',
+            '\u{0449}' => 'w',
+            '\u{044a}' => 'b',
+            '\u{044b}' => 'b',
+            '\u{044c}' => 'b',
+            '\u{044d}' => 'e',
+            '\u{044e}' => 'o',
+            '\u{044f}' => 'r',
+            '\u{0410}' => 'a',
+            '\u{0412}' => 'b',
+            '\u{0415}' => 'e',
+            '\u{041a}' => 'k',
+            '\u{041c}' => 'm',
+            '\u{041d}' => 'h',
+            '\u{041e}' => 'o',
+            '\u{0420}' => 'p',
+            '\u{0421}' => 'c',
+            '\u{0422}' => 't',
+            '\u{0425}' => 'x',
+            // Accented Latin folds to its base letter.
+            '\u{00e0}'..='\u{00e5}' | '\u{00c0}'..='\u{00c5}' => 'a',
+            '\u{00e8}'..='\u{00eb}' | '\u{00c8}'..='\u{00cb}' => 'e',
+            '\u{00ec}'..='\u{00ef}' | '\u{00cc}'..='\u{00cf}' => 'i',
+            '\u{00f2}'..='\u{00f6}' | '\u{00d2}'..='\u{00d6}' => 'o',
+            '\u{00f9}'..='\u{00fc}' | '\u{00d9}'..='\u{00dc}' => 'u',
+            '\u{00fd}' | '\u{00ff}' | '\u{00dd}' => 'y',
+            '\u{00f1}' | '\u{00d1}' => 'n',
+            '\u{00e7}' | '\u{00c7}' => 'c',
+            _ => c,
+        };
+        if mapped.is_ascii_alphanumeric() {
+            out.push(mapped.to_ascii_lowercase());
+        }
+        // Every separator / punctuation spelling is dropped.
+    }
+    out
+}
+
+/// Folded identity -> canonical key, including save/agent keys.
+fn canonical_storage_key(folded: &str) -> Option<&'static str> {
+    Some(match folded {
+        "storagesenseenabled" => "storage_sense.enabled",
+        "storagesensecadence" => "storage_sense.cadence",
+        "storagesensetempdays" => "storage_sense.temp_days",
+        "storagesensetrashdays" => "storage_sense.trash_days",
+        "storagesensedownloadsdays" => "storage_sense.downloads_days",
+        "storagesensepackagecache" => "storage_sense.package_cache",
+        "storagesensenotifybefore" => "storage_sense.notify_before",
+        "storagesenselowspacepct" => "storage_sense.low_space_pct",
+        "storagelowspacewarnpct" => "storage.low_space_warn_pct",
+        "cleanupminrecommendbytes" => "cleanup.min_recommend_bytes",
+        "uishowsystemvolumes" => "ui.show_system_volumes",
+        "agentmaxautodeletebytes" => "agent.max_auto_delete_bytes",
+        "agentrequireaudit" => "agent.require_audit",
+        "saveapps" => "save.apps",
+        "savedocuments" => "save.documents",
+        "savepictures" => "save.pictures",
+        "savemusic" => "save.music",
+        "savevideos" => "save.videos",
+        "savedownloads" => "save.downloads",
+        "savescreenshots" => "save.screenshots",
+        "saveoffline" => "save.offline",
+        "agentscan" => "agent.scan",
+        "agentrecommend" => "agent.recommend",
+        "agentdeletetemp" => "agent.delete_temp",
+        "agentemptytrash" => "agent.empty_trash",
+        "agentclearpackagecache" => "agent.clear_package_cache",
+        "agentdeletedownloads" => "agent.delete_downloads",
+        "agentdeletelarge" => "agent.delete_large",
+        "agentdeleteduplicates" => "agent.delete_duplicates",
+        "agentchangesavelocation" => "agent.change_save_location",
+        "agenteject" => "agent.eject",
+        "agentformat" => "agent.format",
+        "agentpartition" => "agent.partition",
+        _ => return None,
+    })
+}
+
+/// Apply one judged config key. `exact` is the canonical
+/// spelling; a respelled key or a wrong-typed/flooded value
+/// (`value: None`) yields the restrictive candidate. First
+/// occurrence sets, duplicates merge most-restrictive, and
+/// save locations keep the first exact valid value.
+fn apply_storage_key(
+    s: &mut StorageSettings,
+    seen: &mut std::collections::HashSet<&'static str>,
+    canon: &'static str,
+    exact: bool,
+    value: Option<&str>,
+) {
+    let first = seen.insert(canon);
+    let boolean = |v: Option<&str>| -> Option<bool> {
+        let v = v?;
+        if v.len() > 16 {
+            return None;
+        }
+        match v.to_ascii_lowercase().as_str() {
+            "true" | "yes" | "on" => Some(true),
+            "false" | "no" | "off" => Some(false),
+            _ => None,
+        }
+    };
+    let days = |v: Option<&str>| -> Option<Option<u32>> {
+        let v = v?;
+        if v.len() > 16 {
+            return None;
+        }
+        if v.eq_ignore_ascii_case("never") {
+            return Some(None);
+        }
+        if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        v.parse::<u32>().ok().map(|n| (n > 0).then_some(n))
+    };
+    let uint = |v: Option<&str>| -> Option<u64> {
+        let v = v?;
+        if v.is_empty() || v.len() > 20 || !v.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        v.parse::<u64>().ok()
+    };
+    // Boolean keys: restrictive value + merge direction.
+    let bool_key = |restrictive: bool| -> bool {
+        if exact {
+            boolean(value).unwrap_or(restrictive)
+        } else {
+            restrictive
+        }
+    };
+    match canon {
+        "storage_sense.enabled" => {
+            let c = bool_key(false);
+            s.sense.enabled = if first { c } else { s.sense.enabled && c };
+        }
+        "storage_sense.package_cache" => {
+            let c = bool_key(false);
+            s.sense.clean_package_cache = if first {
+                c
+            } else {
+                s.sense.clean_package_cache && c
+            };
+        }
+        "ui.show_system_volumes" => {
+            let c = bool_key(false);
+            s.show_system_volumes = if first { c } else { s.show_system_volumes && c };
+        }
+        "storage_sense.notify_before" => {
+            let c = bool_key(true);
+            s.sense.notify_before = if first { c } else { s.sense.notify_before || c };
+        }
+        "agent.require_audit" => {
+            let c = bool_key(true);
+            s.agent.require_audit = if first { c } else { s.agent.require_audit || c };
+        }
+        "storage_sense.cadence" => {
+            let rank = |c: Cadence| match c {
+                Cadence::Daily => 0,
+                Cadence::Weekly => 1,
+                Cadence::Monthly => 2,
+                Cadence::LowSpaceOnly => 3,
+            };
+            let candidate = if exact {
+                value.and_then(Cadence::from_str).unwrap_or(Cadence::Weekly)
+            } else {
+                Cadence::LowSpaceOnly
+            };
+            if first || rank(candidate) > rank(s.sense.cadence) {
+                s.sense.cadence = candidate;
+            }
+        }
+        "storage_sense.temp_days" | "storage_sense.trash_days" | "storage_sense.downloads_days" => {
+            let candidate = if exact {
+                days(value).unwrap_or(None)
+            } else {
+                None
+            };
+            let slot = match canon {
+                "storage_sense.temp_days" => &mut s.sense.delete_temp_after_days,
+                "storage_sense.trash_days" => &mut s.sense.empty_trash_after_days,
+                _ => &mut s.sense.delete_downloads_after_days,
+            };
+            *slot = if first {
+                candidate
+            } else {
+                match (*slot, candidate) {
+                    (None, _) | (_, None) => None,
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                }
+            };
+        }
+        "storage_sense.low_space_pct" => {
+            let candidate = if exact {
+                uint(value).and_then(|n| u8::try_from(n).ok()).unwrap_or(1)
+            } else {
+                1
+            };
+            s.sense.low_space_threshold_pct = if first {
+                candidate
+            } else {
+                s.sense.low_space_threshold_pct.min(candidate)
+            };
+        }
+        "storage.low_space_warn_pct" => {
+            let candidate = if exact {
+                uint(value).and_then(|n| u8::try_from(n).ok()).unwrap_or(50)
+            } else {
+                50
+            };
+            // Warning threshold is not a deletion gate; first
+            // value wins (proof29 pin).
+            if first {
+                s.low_space_warn_pct = candidate;
+            }
+        }
+        "cleanup.min_recommend_bytes" => {
+            let candidate = if exact {
+                uint(value).unwrap_or(u64::MAX)
+            } else {
+                u64::MAX
+            };
+            s.cleanup_min_recommend_bytes = if first {
+                candidate
+            } else {
+                s.cleanup_min_recommend_bytes.max(candidate)
+            };
+        }
+        "agent.max_auto_delete_bytes" => {
+            let candidate = if exact { uint(value).unwrap_or(0) } else { 0 };
+            s.agent.max_auto_delete_bytes = if first {
+                candidate
+            } else {
+                s.agent.max_auto_delete_bytes.min(candidate)
+            };
+        }
+        _ if canon.starts_with("save.") => {
+            if first && exact {
+                if let (Some(kind), Some(v)) = (SaveKind::from_key(&canon[5..]), value) {
+                    // Stored as-is when bounded and clean;
+                    // validate() reports bad paths instead of
+                    // dropping them. Flooded/invisible values
+                    // keep the default and block duplicates.
+                    if !v.is_empty() && v.len() <= MAX_PATH_BYTES && !has_forbidden_text_char(v) {
+                        s.save_locations.assignments.insert(kind, PathBuf::from(v));
+                    }
+                }
+            }
+        }
+        _ if canon.starts_with("agent.") => {
+            if let Some(action) = AgentAction::from_key(&canon[6..]) {
+                let rank = |p: Permission| match p {
+                    Permission::Deny => 0,
+                    Permission::Ask => 1,
+                    Permission::Allow => 2,
+                };
+                let parsed = value.and_then(Permission::from_str);
+                let candidate = if exact {
+                    parsed.unwrap_or(Permission::Deny)
+                } else {
+                    // Respelled permission keys can restrict but
+                    // never grant unattended allow.
+                    match parsed {
+                        Some(Permission::Allow) => Permission::Ask,
+                        Some(p) => p,
+                        None => Permission::Deny,
+                    }
+                };
+                let current = s.agent.permission(action);
+                if first || rank(candidate) < rank(current) {
+                    s.agent.set_permission(action, candidate);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 impl StorageSettings {
@@ -1858,122 +2883,75 @@ impl StorageSettings {
         }
     }
 
-    /// Plain `key=value` text (same style as ShellConfig). Unknown
-    /// keys and invalid values are ignored/fall back, never fatal.
-    /// Day counts: `0` or `never` means never. Duplicate keys:
-    /// first value wins (proof29), so an appended duplicate cannot
-    /// flip agent permissions, audit, sense, or save locations.
+    /// Plain `key=value` text (same style as ShellConfig).
+    /// Unknown keys are inert. Restrictive keys judge by folded
+    /// identity (case/separator/fullwidth/combining/invisible/
+    /// confusable respellings are the same key), a respelled or
+    /// wrong-typed restrictive value fails closed, and duplicate
+    /// keys merge most-restrictive (proof29: an appended
+    /// duplicate can never loosen agent permissions, audit,
+    /// Storage Sense, or save locations; save locations keep
+    /// the first value). Day counts: `0` or `never` means never.
+    /// Floods are judged by length/aggregate budget before
+    /// folding or cloning; exhausting a budget resets to the
+    /// restrictive defaults rather than shielding a later key.
     pub fn parse(text: &str, home: &Path) -> StorageSettings {
         let mut s = StorageSettings::defaults_for_home(home);
-        let days = |v: &str| -> Option<Option<u32>> {
-            if v.eq_ignore_ascii_case("never") {
-                return Some(None);
-            }
-            v.parse::<u32>().ok().map(|n| (n > 0).then_some(n))
-        };
-        let boolean = |v: &str| match v.to_ascii_lowercase().as_str() {
-            "true" | "yes" | "on" => Some(true),
-            "false" | "no" | "off" => Some(false),
-            _ => None,
-        };
-        // Seen-set: unknown keys inserted too (quadratic Vec).
-        let mut seen_keys: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        if text.len() > MAX_CONFIG_BYTES {
+            return s;
+        }
+        let mut seen: std::collections::HashSet<&'static str> = std::collections::HashSet::new();
+        let mut excess_key_bytes = 0usize;
         for line in text.lines() {
+            // Judge length before trimming/splitting a flood line.
+            if line.len() > MAX_LINE_BYTES {
+                // A known restrictive key with a flooded value
+                // still judges (fail-closed); anything else is
+                // inert. The key candidate is bounded first.
+                let mut head_end = MAX_CONFIG_KEY_BYTES.min(line.len());
+                while head_end > 0 && !line.is_char_boundary(head_end) {
+                    head_end -= 1;
+                }
+                let head = &line[..head_end];
+                if let Some(eq) = head.find('=') {
+                    let raw_key = head[..eq].trim();
+                    if raw_key.len() <= MAX_CONFIG_KEY_BYTES {
+                        let folded = fold_config_key(raw_key);
+                        if let Some(canon) = canonical_storage_key(&folded) {
+                            apply_storage_key(&mut s, &mut seen, canon, raw_key == canon, None);
+                        }
+                    }
+                }
+                continue;
+            }
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let Some((k, v)) = line.split_once('=') else {
+            let Some((raw_key, raw_value)) = line.split_once('=') else {
                 continue;
             };
-            let (k, v) = (k.trim(), v.trim());
-            if !seen_keys.insert(k) {
-                continue;
+            let (raw_key, value) = (raw_key.trim(), raw_value.trim());
+            if raw_key.len() > MAX_CONFIG_KEY_BYTES {
+                // Identity cannot be judged within bound: reset
+                // restrictive rather than let dropped material
+                // shield or smuggle a restrictive key.
+                return StorageSettings::defaults_for_home(home);
             }
-            match k {
-                "storage_sense.enabled" => {
-                    if let Some(b) = boolean(v) {
-                        s.sense.enabled = b;
-                    }
-                }
-                "storage_sense.cadence" => {
-                    if let Some(c) = Cadence::from_str(v) {
-                        s.sense.cadence = c;
-                    }
-                }
-                "storage_sense.temp_days" => {
-                    if let Some(d) = days(v) {
-                        s.sense.delete_temp_after_days = d;
-                    }
-                }
-                "storage_sense.trash_days" => {
-                    if let Some(d) = days(v) {
-                        s.sense.empty_trash_after_days = d;
-                    }
-                }
-                "storage_sense.downloads_days" => {
-                    if let Some(d) = days(v) {
-                        s.sense.delete_downloads_after_days = d;
-                    }
-                }
-                "storage_sense.package_cache" => {
-                    if let Some(b) = boolean(v) {
-                        s.sense.clean_package_cache = b;
-                    }
-                }
-                "storage_sense.notify_before" => {
-                    if let Some(b) = boolean(v) {
-                        s.sense.notify_before = b;
-                    }
-                }
-                "storage_sense.low_space_pct" => {
-                    if let Ok(n) = v.parse::<u8>() {
-                        s.sense.low_space_threshold_pct = n;
-                    }
-                }
-                "storage.low_space_warn_pct" => {
-                    if let Ok(n) = v.parse::<u8>() {
-                        s.low_space_warn_pct = n;
-                    }
-                }
-                "cleanup.min_recommend_bytes" => {
-                    if let Ok(n) = v.parse::<u64>() {
-                        s.cleanup_min_recommend_bytes = n;
-                    }
-                }
-                "ui.show_system_volumes" => {
-                    if let Some(b) = boolean(v) {
-                        s.show_system_volumes = b;
-                    }
-                }
-                "agent.max_auto_delete_bytes" => {
-                    if let Ok(n) = v.parse::<u64>() {
-                        s.agent.max_auto_delete_bytes = n;
-                    }
-                }
-                "agent.require_audit" => {
-                    if let Some(b) = boolean(v) {
-                        s.agent.require_audit = b;
-                    }
-                }
-                _ => {
-                    if let Some(key) = k.strip_prefix("save.") {
-                        if let Some(kind) = SaveKind::from_key(key) {
-                            if !v.is_empty() {
-                                // Stored as-is; validate() reports
-                                // bad paths instead of dropping them.
-                                s.save_locations.assignments.insert(kind, PathBuf::from(v));
-                            }
-                        }
-                    } else if let Some(key) = k.strip_prefix("agent.") {
-                        if let (Some(action), Some(p)) =
-                            (AgentAction::from_key(key), Permission::from_str(v))
-                        {
-                            s.agent.set_permission(action, p);
-                        }
-                    }
+            if raw_key.len() > MAX_CONFIG_KEY_ORDINARY_BYTES {
+                excess_key_bytes = excess_key_bytes.saturating_add(raw_key.len());
+                if excess_key_bytes > MAX_CONFIG_KEY_EXCESS_SCAN_BYTES {
+                    return StorageSettings::defaults_for_home(home);
                 }
             }
+            let folded = fold_config_key(raw_key);
+            let Some(canon) = canonical_storage_key(&folded) else {
+                continue; // unknown keys are inert, never stored
+            };
+            let exact = raw_key == canon;
+            // Value judged by length before parsing/cloning.
+            let value = (value.len() <= MAX_FIELD_BYTES).then_some(value);
+            apply_storage_key(&mut s, &mut seen, canon, exact, value);
         }
         s
     }
@@ -2010,7 +2988,19 @@ impl StorageSettings {
             self.agent.require_audit,
         );
         for (kind, path) in self.save_locations.iter() {
-            out.push_str(&format!("save.{}={}\n", kind.key(), path.display()));
+            // Serializer output is bounded and reparses to the
+            // same settings: a forged path that is over-long or
+            // carries control/invisible characters (which could
+            // smuggle a second config line) is omitted, so the
+            // reparse keeps the default for that kind.
+            if !path_len_ok(path) {
+                continue;
+            }
+            let text = path.to_string_lossy();
+            if text.is_empty() || text.trim() != text || has_forbidden_text_char(&text) {
+                continue;
+            }
+            out.push_str(&format!("save.{}={text}\n", kind.key()));
         }
         for (action, p) in self.agent.iter() {
             out.push_str(&format!("agent.{}={}\n", action.key(), p.as_str()));
@@ -2154,7 +3144,12 @@ impl StorageSettings {
         }
         self.sense.low_space_threshold_pct = self.sense.low_space_threshold_pct.clamp(1, 50);
         self.low_space_warn_pct = self.low_space_warn_pct.clamp(1, 50);
-        let clamp_days = |d: Option<u32>| d.map(|n| n.clamp(1, 3650));
+        // Forged 0 is "never", not "delete after a day".
+        let clamp_days = |d: Option<u32>| d.and_then(|n| (n > 0).then(|| n.min(3650)));
+        self.agent.max_auto_delete_bytes = self
+            .agent
+            .max_auto_delete_bytes
+            .min(100 * 1024 * 1024 * 1024);
         self.sense.delete_temp_after_days = clamp_days(self.sense.delete_temp_after_days);
         self.sense.empty_trash_after_days = clamp_days(self.sense.empty_trash_after_days);
         self.sense.delete_downloads_after_days = clamp_days(self.sense.delete_downloads_after_days);
@@ -2168,7 +3163,7 @@ pub enum Severity {
     Warning,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct ConfigIssue {
     pub key: String,
     pub severity: Severity,
@@ -2177,7 +3172,7 @@ pub struct ConfigIssue {
 
 // ---------- row model the shell renders ----------
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct StorageRow {
     pub id: String,
     pub label: String,
@@ -2187,6 +3182,28 @@ pub struct StorageRow {
     pub frac: Option<f32>,
 }
 
+impl std::fmt::Debug for ConfigIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConfigIssue")
+            .field("key", &bounded_render(&self.key, 128))
+            .field("severity", &self.severity)
+            .field("message", &bounded_render(&self.message, 256))
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for StorageRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StorageRow")
+            .field("id", &bounded_render(&self.id, 128))
+            .field("label", &bounded_render(&self.label, 128))
+            .field("desc", &bounded_render(&self.desc, 256))
+            .field("value", &bounded_render(&self.value, 256))
+            .field("frac", &self.frac)
+            .finish()
+    }
+}
+
 pub fn storage_rows(
     volumes: &[Volume],
     settings: &StorageSettings,
@@ -2194,6 +3211,14 @@ pub fn storage_rows(
 ) -> Vec<StorageRow> {
     let mut rows = Vec::new();
     for v in volumes {
+        if rows.len() >= MAX_STORAGE_ROWS {
+            break;
+        }
+        // Forged volume identities are judged before formatting
+        // a row id/label from them.
+        if !valid_mount(&v.mount) {
+            continue;
+        }
         let (value, frac) = match &v.usage {
             Some(u) => (
                 format!("{} · {}", u.summary(), u.pressure().label()),
@@ -2202,7 +3227,10 @@ pub fn storage_rows(
             None => ("Usage unknown".to_string(), None),
         };
         rows.push(StorageRow {
-            id: format!("storage.volume.{}", v.mount.mount_point),
+            id: format!(
+                "storage.volume.{}",
+                bounded_render(&v.mount.mount_point, 128)
+            ),
             label: v.label(),
             desc: if v.mount.read_only() {
                 "Read-only volume".into()
@@ -2278,7 +3306,7 @@ pub fn storage_rows(
             id: format!("storage.save.{}", kind.key()),
             label: kind.label().into(),
             desc: "Where new content is saved".into(),
-            value: path.display().to_string(),
+            value: bounded_render_path(path, 256),
             frac: None,
         });
     }
@@ -2842,25 +3870,28 @@ pub fn apply_storage_with(
     match os {
         OsKind::Linux => {
             let priv_ = "org.gnome.desktop.privacy";
+            // Forged ages (0 / absurd) never reach the host:
+            // they read as "never", not "delete now".
+            let trash_days = valid_days(s.sense.empty_trash_after_days);
+            let temp_days = valid_days(s.sense.delete_temp_after_days);
             a.gsettings_bool(
                 runner,
                 "remove old trash files",
                 priv_,
                 "remove-old-trash-files",
-                s.sense.enabled && s.sense.empty_trash_after_days.is_some(),
+                s.sense.enabled && trash_days.is_some(),
             );
             a.gsettings_bool(
                 runner,
                 "remove old temp files",
                 priv_,
                 "remove-old-temp-files",
-                s.sense.enabled && s.sense.delete_temp_after_days.is_some(),
+                s.sense.enabled && temp_days.is_some(),
             );
-            if let Some(days) = s
-                .sense
-                .empty_trash_after_days
-                .or(s.sense.delete_temp_after_days)
-            {
+            // GNOME has one shared age; use the longer (more
+            // restrictive) so neither class deletes earlier
+            // than configured.
+            if let Some(days) = trash_days.max(temp_days) {
                 a.gsettings(
                     runner,
                     "old files age (days)",
@@ -2873,8 +3904,21 @@ pub fn apply_storage_with(
                 let label = format!("save location {kind:?}");
                 match xdg_user_dir(kind) {
                     Some(dir) => {
-                        let p = path.to_string_lossy().into_owned();
-                        if valid_host_path(&p) {
+                        // Judge length/identity before cloning
+                        // into argv; system/root/traversal paths
+                        // are refused here, not just by the host
+                        // path check.
+                        let p = if path_len_ok(path) {
+                            path.to_string_lossy().into_owned()
+                        } else {
+                            String::new()
+                        };
+                        let safe = valid_host_path(&p)
+                            && !has_forbidden_text_char(&p)
+                            && !p.split('/').any(|seg| seg == "..")
+                            && path.components().count() > 1
+                            && !SYSTEM_DIRS.iter().any(|d| path.starts_with(d));
+                        if safe {
                             a.command(runner, &label, &["xdg-user-dirs-update", "--set", dir, &p]);
                         } else {
                             a.leg_refused(&label, "path is not absolute/safe");
@@ -2890,7 +3934,7 @@ pub fn apply_storage_with(
                 "storage sense cadence / package cache",
                 "GNOME cleanup is age-based only; cadence/cache are Crabby scheduler features",
             );
-            if s.sense.delete_downloads_after_days.is_some() {
+            if valid_days(s.sense.delete_downloads_after_days).is_some() {
                 a.leg_refused(
                     "delete downloads after days",
                     "GNOME has no downloads-age cleanup; Crabby scheduler feature",
@@ -2944,7 +3988,7 @@ pub fn apply_storage_with(
     a.finish("Storage")
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct HostVolume {
     pub filesystem: String,
     pub mount_point: String,
@@ -2952,23 +3996,52 @@ pub struct HostVolume {
     pub available_bytes: u64,
 }
 
+impl std::fmt::Debug for HostVolume {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostVolume")
+            .field("filesystem", &bounded_render(&self.filesystem, 256))
+            .field("mount_point", &bounded_render(&self.mount_point, 256))
+            .field("total_bytes", &self.total_bytes)
+            .field("available_bytes", &self.available_bytes)
+            .finish()
+    }
+}
+
 /// Parse `df -kP` (POSIX, 1K blocks, one line per filesystem).
 pub fn parse_df_kp(text: &str) -> Vec<HostVolume> {
-    let mut out = Vec::new();
+    let mut out: Vec<HostVolume> = Vec::new();
+    let mut scanned = 0usize;
     for line in text.lines().skip(1) {
-        let cols: Vec<&str> = line.split_whitespace().collect();
+        if out.len() >= MAX_MOUNTS {
+            break;
+        }
+        scanned = scanned.saturating_add(line.len());
+        if scanned > MAX_SCAN_BYTES {
+            break;
+        }
+        // Judge length before splitting/joining/cloning fields.
+        if line.len() > MAX_LINE_BYTES {
+            continue;
+        }
+        let cols: Vec<&str> = line.split_whitespace().take(64).collect();
         if cols.len() < 6 {
             continue;
         }
         let (Ok(total_k), Ok(avail_k)) = (cols[1].parse::<u64>(), cols[3].parse::<u64>()) else {
             continue;
         };
+        // Mount point may contain spaces: everything from col 5,
+        // bounded by the judged line length.
+        let mount_point = cols[5..].join(" ");
+        if !valid_source(cols[0]) || !valid_mount_point(&mount_point) {
+            continue;
+        }
+        let total_bytes = total_k.saturating_mul(1024);
         out.push(HostVolume {
             filesystem: cols[0].to_string(),
-            // Mount point may contain spaces: everything from col 5.
-            mount_point: cols[5..].join(" "),
-            total_bytes: total_k.saturating_mul(1024),
-            available_bytes: avail_k.saturating_mul(1024),
+            mount_point,
+            total_bytes,
+            available_bytes: avail_k.saturating_mul(1024).min(total_bytes),
         });
     }
     out
@@ -2976,21 +4049,48 @@ pub fn parse_df_kp(text: &str) -> Vec<HostVolume> {
 
 /// Parse `fsutil volume diskfree C:` output (labelled byte counts).
 pub fn parse_fsutil_diskfree(text: &str, drive: &str) -> Option<HostVolume> {
+    // Drive identity judged before cloning it into the result.
+    if drive.is_empty()
+        || drive.len() > 16
+        || has_forbidden_text_char(drive)
+        || !drive.chars().any(|c| c.is_alphanumeric())
+    {
+        return None;
+    }
+    // Duplicate labels merge most-restrictive (smallest counts)
+    // so a repeated line cannot inflate free space.
     let grab = |label: &str| -> Option<u64> {
-        text.lines().find_map(|l| {
-            let (k, v) = l.split_once(':')?;
-            if k.trim().eq_ignore_ascii_case(label) {
-                v.trim().replace(',', "").parse().ok()
-            } else {
-                None
+        let mut best: Option<u64> = None;
+        let mut scanned = 0usize;
+        for l in text.lines() {
+            scanned = scanned.saturating_add(l.len());
+            if scanned > MAX_SCAN_BYTES {
+                break;
             }
-        })
+            if l.len() > MAX_LINE_BYTES {
+                continue;
+            }
+            let Some((k, v)) = l.split_once(':') else {
+                continue;
+            };
+            if k.trim().eq_ignore_ascii_case(label) {
+                let v = v.trim();
+                if v.len() > 32 {
+                    continue;
+                }
+                if let Ok(n) = v.replace(',', "").parse::<u64>() {
+                    best = Some(best.map_or(n, |b: u64| b.min(n)));
+                }
+            }
+        }
+        best
     };
+    let total_bytes = grab("Total # of bytes")?;
     Some(HostVolume {
         filesystem: drive.to_string(),
         mount_point: drive.to_string(),
-        total_bytes: grab("Total # of bytes")?,
-        available_bytes: grab("Total # of free bytes")?,
+        total_bytes,
+        available_bytes: grab("Total # of free bytes")?.min(total_bytes),
     })
 }
 
@@ -3220,6 +4320,367 @@ mod proof29_tests {
         assert_eq!(
             classify_temp_path(Path::new("/tmp/build/out.o"), Some(&home)),
             Some(TempKind::SystemTemp)
+        );
+    }
+}
+
+#[cfg(test)]
+mod storage_hardening_tests {
+    use super::*;
+    use crate::settings_backends::MockRunner;
+    use crate::settings_personalization::OsKind;
+
+    #[test]
+    fn storage_folded_keys_wrong_typed_and_serializer_pins() {
+        assert!(TESTING_BACKLOG_OWED.contains("chief/hardware"));
+        let home = Path::new("/home/u");
+        // Respelled restrictive keys judge as themselves and can
+        // restrict but never grant: fullwidth, Cyrillic
+        // confusable, invisible, combining, separator spellings.
+        for text in [
+            "\u{ff41}gent.delete_temp=allow\n",
+            "\u{0430}gent.delete_temp=allow\n",
+            "agent.delete\u{200b}_temp=allow\n",
+            "agent.dele\u{0301}te_temp=allow\n",
+            "agent-delete-temp=allow\n",
+            "AGENT.DELETE_TEMP=allow\n",
+        ] {
+            let s = StorageSettings::parse(text, home);
+            assert_eq!(
+                s.agent.permission(AgentAction::DeleteTempFiles),
+                Permission::Ask,
+                "respelled key granted allow: {text:?}"
+            );
+        }
+        // Folded deny blocks a later exact allow; exact allow
+        // then folded deny merges most-restrictive.
+        let s = StorageSettings::parse(
+            "\u{0430}gent.delete_temp=deny\nagent.delete_temp=allow\n",
+            home,
+        );
+        assert_eq!(
+            s.agent.permission(AgentAction::DeleteTempFiles),
+            Permission::Deny
+        );
+        let s = StorageSettings::parse("agent.delete_temp=allow\nagent-delete-temp=deny\n", home);
+        assert_eq!(
+            s.agent.permission(AgentAction::DeleteTempFiles),
+            Permission::Deny
+        );
+        // Wrong-typed restrictive values fail closed.
+        let s = StorageSettings::parse(
+            "storage_sense.enabled=1\n\
+             storage_sense.notify_before=banana\n\
+             storage_sense.package_cache=\u{ff54}rue\n\
+             storage_sense.temp_days=banana\n\
+             storage_sense.downloads_days=\u{ff11}\n\
+             agent.require_audit=0\n\
+             agent.max_auto_delete_bytes=1_000\n\
+             agent.empty_trash=allowed\n\
+             ui.show_system_volumes=yesno\n",
+            home,
+        );
+        assert!(!s.sense.enabled);
+        assert!(s.sense.notify_before);
+        assert!(!s.sense.clean_package_cache);
+        assert_eq!(s.sense.delete_temp_after_days, None);
+        assert_eq!(s.sense.delete_downloads_after_days, None);
+        assert!(s.agent.require_audit);
+        assert_eq!(s.agent.max_auto_delete_bytes, 0);
+        assert_eq!(
+            s.agent.permission(AgentAction::EmptyTrash),
+            Permission::Deny
+        );
+        assert!(!s.show_system_volumes);
+        // Duplicates merge most-restrictive; benign exact values
+        // still apply on first occurrence.
+        let s = StorageSettings::parse(
+            "storage_sense.enabled=true\nstorage_sense.enabled=false\n\
+             storage_sense.temp_days=7\nstorage_sense.temp_days=30\n\
+             agent.max_auto_delete_bytes=100\nagent.max_auto_delete_bytes=1000\n\
+             agent.delete_temp=allow\nagent.delete_temp=ask\n",
+            home,
+        );
+        assert!(!s.sense.enabled);
+        assert_eq!(s.sense.delete_temp_after_days, Some(30));
+        assert_eq!(s.agent.max_auto_delete_bytes, 100);
+        assert_eq!(
+            s.agent.permission(AgentAction::DeleteTempFiles),
+            Permission::Ask
+        );
+        // Folded save key cannot redirect; exact first wins.
+        let s = StorageSettings::parse("save-documents=/etc\nsave.documents=/home/u/Docs\n", home);
+        assert_eq!(
+            s.save_locations.get(SaveKind::Documents),
+            Some(Path::new("/home/u/Documents"))
+        );
+        // Serializer: forged newline/huge save paths are omitted,
+        // output is bounded, and reparse cannot smuggle allow.
+        let mut forged = StorageSettings::defaults_for_home(home);
+        forged.save_locations.assignments.insert(
+            SaveKind::Documents,
+            PathBuf::from("/home/u/Docs\nagent.format=allow"),
+        );
+        forged.save_locations.assignments.insert(
+            SaveKind::Downloads,
+            PathBuf::from(format!("/{}", "x".repeat(100_000))),
+        );
+        let text = forged.to_text();
+        assert!(text.len() < 4096, "serializer flood: {}", text.len());
+        let back = StorageSettings::parse(&text, home);
+        assert_ne!(
+            back.agent.permission(AgentAction::FormatVolume),
+            Permission::Allow
+        );
+        assert_eq!(
+            back.save_locations.get(SaveKind::Documents),
+            Some(Path::new("/home/u/Documents"))
+        );
+        // Audit: credential assignments redacted, benign topic
+        // prose exact, invisible/control neutralised, bounded.
+        let mut log = AuditLog::default();
+        log.record(AuditEntry {
+            unix: 1,
+            actor: "agent\u{202e}\u{115f}".into(),
+            action: AgentAction::DeleteTempFiles,
+            target: "/tmp/x".into(),
+            bytes: 1,
+            outcome: DecisionOutcome::Allowed,
+            detail: "password=hunter2".into(),
+        });
+        log.record(AuditEntry {
+            unix: 2,
+            actor: "agent".into(),
+            action: AgentAction::RecommendCleanup,
+            target: "/tmp".into(),
+            bytes: 0,
+            outcome: DecisionOutcome::Allowed,
+            detail: "password policy reviewed".into(),
+        });
+        let text = log.to_text();
+        assert!(!text.contains("hunter2"), "credential leaked: {text}");
+        assert!(text.contains("[redacted]"));
+        assert!(text.contains("password policy reviewed"));
+        assert!(!text.chars().any(is_invisible_char));
+        assert!(AuditEntry::parse_line(&"x".repeat(100_000)).is_none());
+        // Forged Storage Sense ages never auto-delete; trash
+        // plan always confirms even with notify off.
+        let sense = StorageSense {
+            enabled: true,
+            delete_temp_after_days: Some(0),
+            empty_trash_after_days: Some(0),
+            delete_downloads_after_days: None,
+            clean_package_cache: false,
+            notify_before: false,
+            ..Default::default()
+        };
+        assert!(!sense.any_action_enabled());
+        assert!(sense.temp_policy().is_none());
+        assert!(!sense.should_run(1_000_000, None, Some(-5.0)));
+        let scan = CleanupScan {
+            temp_bytes: 100,
+            trash_bytes: 100,
+            ..Default::default()
+        };
+        assert!(storage_sense_plan(&sense, &scan).is_empty());
+        let sense = StorageSense {
+            empty_trash_after_days: Some(30),
+            ..sense
+        };
+        let plan = storage_sense_plan(&sense, &scan);
+        assert_eq!(plan.len(), 1);
+        assert!(plan[0].requires_confirmation);
+        let low = StorageSense {
+            cadence: Cadence::LowSpaceOnly,
+            ..sense
+        };
+        assert!(!low.should_run(1_000_000, None, Some(f32::NAN)));
+        assert!(!low.should_run(1_000_000, None, Some(f32::INFINITY)));
+    }
+
+    #[test]
+    fn storage_floods_bounded_sinks_and_executor_pins() {
+        let home = Path::new("/home/u");
+        // Mount parse/visible/rows/df floods stay capped, and a
+        // valid tail after garbage still judges.
+        let mut mounts_text = String::new();
+        for i in 0..5000 {
+            mounts_text.push_str(&format!("/dev/sd{i} /mnt/v{i} ext4 rw 0 0\n"));
+        }
+        assert!(parse_proc_mounts(&mounts_text).len() <= MAX_MOUNTS);
+        let forged = MountEntry {
+            source: "x".repeat(100_000),
+            mount_point: format!("/{}", "y".repeat(100_000)),
+            fs_type: "ext4\u{200b}".into(),
+            options: vec!["rw".into(); 5000],
+            dump: 0,
+            pass: 0,
+        };
+        assert!(forged.is_pseudo());
+        assert!(forged.read_only());
+        assert!(visible_volumes(&[forged.clone()], false).is_empty());
+        assert!(disk_links(
+            &Volume {
+                mount: forged.clone(),
+                usage: None
+            },
+            &["gnome-disks"]
+        )
+        .is_empty());
+        let dbg = format!("{forged:?}");
+        assert!(dbg.len() < 2048, "Debug flood: {}", dbg.len());
+        assert!(!dbg.chars().any(is_invisible_char));
+        assert!(!is_safe_command_name("-rf"));
+        assert!(!is_safe_command_name(".."));
+        assert!(is_safe_command_name("gnome-disks"));
+        // Temp plan: top-K judged before cloning, valid large
+        // tail survives a small-entry flood, kind re-derived.
+        let now = 1_000_000_000;
+        let mut entries: Vec<TempEntry> = (0..5000)
+            .map(|i| TempEntry {
+                path: PathBuf::from(format!("/tmp/f{i}")),
+                bytes: 1,
+                modified_unix: Some(now - 30 * 86_400),
+                is_symlink: false,
+                is_dir: false,
+                kind: TempKind::Trash,
+            })
+            .collect();
+        entries.push(TempEntry {
+            path: PathBuf::from("/tmp/big-tail"),
+            bytes: 999_999,
+            modified_unix: Some(now - 30 * 86_400),
+            is_symlink: false,
+            is_dir: false,
+            kind: TempKind::Trash,
+        });
+        let plan = plan_temp_cleanup(&entries, now, &TempPolicy::default(), Some(home));
+        assert!(plan.eligible.len() <= MAX_TEMP_PLAN_ENTRIES);
+        assert_eq!(plan.eligible[0].bytes, 999_999);
+        assert_eq!(plan.reclaimable_bytes, 5000 + 999_999);
+        assert!(plan
+            .by_kind
+            .iter()
+            .any(|(k, _, _)| *k == TempKind::SystemTemp));
+        // Root-itself and timestamp overflow never panic/delete.
+        let root = TempEntry {
+            path: PathBuf::from("/home/u/.cache/mozilla"),
+            bytes: 10,
+            modified_unix: Some(0),
+            is_symlink: false,
+            is_dir: true,
+            kind: TempKind::BrowserCache,
+        };
+        let dirs = TempPolicy {
+            min_age_secs: 0,
+            allow_dirs: true,
+        };
+        assert_eq!(
+            temp_eligible(&root, now, &dirs, Some(home)),
+            Err(SkipReason::RootItself)
+        );
+        let ancient = TempEntry {
+            path: PathBuf::from("/tmp/ancient"),
+            modified_unix: Some(i64::MIN),
+            is_dir: false,
+            ..root.clone()
+        };
+        assert!(temp_eligible(&ancient, i64::MAX, &TempPolicy::default(), Some(home)).is_ok());
+        // Audit flood: bounded window, valid tail survives.
+        let mut audit_text = String::new();
+        for i in 0..5000 {
+            audit_text.push_str(&format!("{i}\tagent\tscan\t/tmp\t0\tallowed\tok\n"));
+        }
+        audit_text.push_str("9999\tagent\tscan\t/tail\t0\tdenied\tlast\n");
+        let log = AuditLog::parse_text(&audit_text);
+        assert!(log.entries().len() <= 500);
+        assert_eq!(log.entries().last().unwrap().target, "/tail");
+        // Config unknown-key flood cannot shield a restrictive
+        // tail; an invisible-padded key cannot grant allow.
+        let mut cfg = String::new();
+        for i in 0..20_000 {
+            cfg.push_str(&format!("bogus{i}=1\n"));
+        }
+        cfg.push_str("agent.delete_temp=deny\n");
+        let s = StorageSettings::parse(&cfg, home);
+        assert_eq!(
+            s.agent.permission(AgentAction::DeleteTempFiles),
+            Permission::Deny
+        );
+        let padded = format!("agent.delete_temp{}=allow\n", "\u{200b}".repeat(5000));
+        let s = StorageSettings::parse(&padded, home);
+        assert_ne!(
+            s.agent.permission(AgentAction::DeleteTempFiles),
+            Permission::Allow
+        );
+        // SMART/df forged floods and inconsistent counts.
+        let smart = format!("{}\nSMART overall-health: PASSED\n", "x".repeat(100_000));
+        assert_eq!(parse_smart_health(&smart), SmartStatus::Passed);
+        let df = "Filesystem 1024-blocks Used Available Capacity Mounted on\n\
+                  /dev/sda1 100 0 999999 0% /\n";
+        let vols = parse_df_kp(df);
+        assert_eq!(vols[0].available_bytes, vols[0].total_bytes);
+        // Executor: forged ages and system save paths never
+        // reach argv; shared GNOME age is the longer one.
+        let mut s = StorageSettings::defaults_for_home(home);
+        s.sense.enabled = true;
+        s.sense.empty_trash_after_days = Some(7);
+        s.sense.delete_temp_after_days = Some(30);
+        s.save_locations
+            .assignments
+            .insert(SaveKind::Documents, PathBuf::from("/etc/docs"));
+        let out = apply_storage_with(&MockRunner::new(), OsKind::Linux, &s);
+        assert!(
+            out.attempted
+                .iter()
+                .any(|a| a.last().is_some_and(|v| v == "30")
+                    && a.iter().any(|v| v == "old-files-age"))
+        );
+        assert!(!out
+            .attempted
+            .iter()
+            .flatten()
+            .any(|a| a == "/etc/docs" || a == "7"));
+        s.sense.empty_trash_after_days = Some(0);
+        s.sense.delete_temp_after_days = Some(0);
+        let out = apply_storage_with(&MockRunner::new(), OsKind::Linux, &s);
+        assert!(!out.attempted.iter().flatten().any(|a| a == "old-files-age"));
+        assert!(out.attempted.iter().any(|a| {
+            a.iter().any(|v| v == "remove-old-trash-files")
+                && a.last().is_some_and(|v| v == "false")
+        }));
+        // Bounded error rendering for a forged save path.
+        let volumes = vec![Volume {
+            mount: MountEntry {
+                source: "/dev/sda1".into(),
+                mount_point: "/".into(),
+                fs_type: "ext4".into(),
+                options: vec!["rw".into()],
+                dump: 0,
+                pass: 0,
+            },
+            usage: None,
+        }];
+        let err = validate_save_path(
+            &PathBuf::from(format!("/{}", "z".repeat(100_000))),
+            &volumes,
+        )
+        .unwrap_err();
+        assert!(err.len() < 512, "error flood: {}", err.len());
+        assert!(validate_save_path(Path::new("/"), &volumes).is_err());
+        // Benign twins stay exact.
+        assert_eq!(
+            classify_temp_path(Path::new("/tmp/build/out.o"), Some(home)),
+            Some(TempKind::SystemTemp)
+        );
+        let benign = StorageSettings::parse(
+            "storage_sense.enabled=true\nagent.delete_temp=allow\n",
+            home,
+        );
+        assert!(benign.sense.enabled);
+        assert_eq!(
+            benign.agent.permission(AgentAction::DeleteTempFiles),
+            Permission::Allow
         );
     }
 }
