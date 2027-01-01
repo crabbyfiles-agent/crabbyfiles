@@ -560,6 +560,115 @@ and does not imply that every planned asset shipped.
       hands-on smoke in a real desktop session plus a real
       LAN transfer are still owed, so this box stays
       unchecked.)
+      (2026-12-31 file-ops depth partial, main `e87f2202e`:
+      offline release `crabbyfiles` under Xvfb 1280x800,
+      fresh HOME, wizard suppressed, index/nearby disabled,
+      fixture `alpha.txt`/`beta.txt`/`sub`, synthetic X11
+      `XSendEvent` keys, filesystem assertions, run twice
+      with identical outcomes: 6/6 checks both runs —
+      launch alive, typeahead-select `alpha.txt` + Ctrl+X,
+      typeahead-select `sub` + Enter + Ctrl+V moved
+      `alpha.txt` into `sub` (content SHA-256 prefix
+      `c2856279ecf3` both runs), Ctrl+Z undid the move
+      (`alpha.txt` back at the fixture root), Ctrl+Y redid
+      it (`alpha.txt` back in `sub`), and Ctrl+Z +
+      BackSpace + Ctrl+Shift+N created `New Folder` at the
+      root, alive at end (RSS 29,760 / 29,728 kB).
+      Hands-on smoke in a real desktop session is still
+      owed, so this box stays unchecked.)
+      (2026-12-31 search-box depth partial, main `d5b3de9a9`:
+      offline release `crabbyfiles` (cargo-fresh) under Xvfb
+      1280x800, fresh HOME, wizard suppressed, index/nearby
+      disabled, three-file fixture
+      (`alpha.txt`/`beta.txt`/`gamma.txt`), synthetic X11
+      `XSendEvent` keys, raw-frame SHA-256 hashes, run twice:
+      5/5 checks both runs — Ctrl+F focused the search field
+      (frame changed), typing `beta` filtered the listing
+      (frame changed again; distinct from the #3088
+      typeahead Find chip), Ctrl+A + `zzz` showed the
+      no-match state, three Backspaces cleared the query and
+      restored the exact focused-field frame hash, and
+      Escape cleared/refiltered back to the exact baseline
+      frame hash, alive at end (RSS 28,812 / 29,004 kB).
+      Hands-on smoke in a real desktop session is still
+      owed, so this box stays unchecked.)
+      (2026-12-31 paste-conflict depth partial, main
+      `eb094e303`: offline release `crabbyfiles`
+      (cargo-fresh) under Xvfb 1280x800, fresh HOME, wizard
+      suppressed, index/nearby disabled, fixture
+      `alpha.txt` (SOURCE-v1) plus `sub/alpha.txt`
+      (DEST-OLD), synthetic X11 `XSendEvent` keys,
+      filesystem assertions, run twice with identical
+      outcomes: 5/5 checks both runs — Ctrl+C, navigate
+      into `sub`, Ctrl+V raised the conflict dialog and
+      K (Keep both) created `alpha (1).txt` with SOURCE-v1
+      while `alpha.txt` stayed DEST-OLD; repeating the
+      paste and answering R (Replace) made
+      `sub/alpha.txt` SOURCE-v1 with the replaced
+      DEST-OLD retained in a `.crabby-replaced-*` undo
+      backup directory; after editing the source to
+      SOURCE-v2, repeating the paste and answering S
+      (Skip) left `sub/alpha.txt` at SOURCE-v1, alive at
+      end (RSS 30,588 / 30,584 kB). Hands-on smoke in a
+      real desktop session is still owed, so this box
+      stays unchecked.)
+      (2026-12-31 trash depth partial, main `61ec7fa85`:
+      offline release `crabbyfiles` (cargo-fresh) under Xvfb
+      1280x800, fresh HOME, wizard suppressed, index/nearby
+      disabled, two-file fixture (`alpha.txt`/`beta.txt`),
+      synthetic X11 `XSendEvent` keys, filesystem
+      assertions, run twice with identical outcomes: 6/6
+      checks both runs — typeahead-select `alpha.txt` +
+      Delete moved it to `~/.local/share/Trash/files`,
+      Escape + Ctrl+Shift+P palette "Open Trash" + Enter
+      restored it to the original path with byte-identical
+      content (SHA-256 prefix `c61262530c93` both runs)
+      and emptied its trash entry, Delete again returned
+      it to the trash, and reopening the trash browser and
+      pressing E twice (arm + confirm Empty Trash) left
+      the trash files directory empty, alive at end
+      (RSS 29,864 / 29,928 kB). Hands-on smoke in a real
+      desktop session is still owed, so this box stays
+      unchecked.)
+      (2026-12-31 archive round-trip partial, main
+      `31fed9497`: offline release `crabbyfiles`
+      (cargo-fresh) under Xvfb 1280x800, fresh HOME,
+      wizard suppressed, index/nearby disabled, two-file
+      fixture (`alpha.txt` 146,240 bytes / `beta.txt`),
+      synthetic X11 `XSendEvent` keys and button events,
+      filesystem assertions, run twice with identical
+      outcomes: 7/7 checks both runs — typeahead-select
+      `alpha.txt` + Ctrl+Shift+P palette "Compress to
+      ZIP" created `alpha.zip` whose single `alpha.txt`
+      entry was byte-identical to the source (SHA-256
+      match), Delete removed the original, double-click
+      opened the archive browser and Ctrl+Shift+E
+      (Extract All Here) restored `alpha.txt`
+      byte-identical, alive at end (RSS 31,220 /
+      31,404 kB). Hands-on smoke in a real desktop
+      session is still owed, so this box stays
+      unchecked.)
+      (2026-12-31 first-run wizard partial, main
+      `e0ef240e2`: offline release `crabbyfiles`
+      (cargo-fresh) under Xvfb 1280x800, fresh HOME with
+      the wizard NOT suppressed, index/nearby disabled,
+      seeded GTK bookmark (`~/.config/gtk-3.0/bookmarks`)
+      pointing at a fixture folder, synthetic X11
+      `XSendEvent` keys, filesystem assertions plus
+      screenshot-hash frame changes. Finish path run
+      twice, 6/6 checks both runs: wizard frame shown on
+      first launch, Enter through all 4 steps finished
+      and changed the frame, `wizard_done = true`
+      persisted in `~/.config/crabbyfiles/settings.toml`,
+      the bookmarked folder was imported into
+      `~/.local/share/crabbyfiles/library.toml` pinned
+      favorites, and relaunch came up alive with no
+      wizard frame (RSS 30,664 / 30,528 kB). Skip path
+      once: Escape closed the wizard, `wizard_done =
+      true` persisted, nothing was pinned, relaunch
+      showed no wizard (RSS 28,960 kB). Hands-on smoke
+      in a real desktop session is still owed, so this
+      box stays unchecked.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
@@ -754,6 +863,24 @@ and does not imply that every planned asset shipped.
       stage dir, exe SHA-256 unchanged, frame hash unchanged.
       Real seed ceremony/backup and HTTPS serving of manifest
       + artifacts still owed, so this box stays unchecked.)
+      (2026-12-31 partial, main `25b5e4635`: update refusal
+      depth on the real binary, each case run twice with
+      identical outcomes — debug build (env update overrides
+      are debug-only by design), Xvfb 1280x800, fresh HOME,
+      wizard suppressed, index/nearby disabled, loopback HTTP
+      manifest server, test seed only, manual check via
+      `CRABBY_UPDATE_CHECK`. Corrupt artifact: signed manifest
+      v0.2.1, 1 MiB artifact served with one byte flipped at
+      the same size; manifest fetched at 0.11–0.13s, dialog
+      Enter fetched the artifact at 2.41s, then hash-mismatch
+      refusal both runs — stage dir empty, exe SHA-256
+      unchanged, process alive, frame changed to the refusal
+      surface, RSS 45,824 / 46,140 kB debug. Downgrade
+      (signed v0.1.9) and equal-version (signed v0.2.0)
+      manifests: manifest fetched only, no artifact request,
+      stage empty, exe unchanged, frame stable, RSS
+      44,732–45,132 kB debug. Real seed ceremony/backup and
+      HTTPS serving still owed, so this box stays unchecked.)
 - [x] `docs/PRIVACY.md` still accurate (no new data leaves the machine
       without an opt-in documented there first).
       (2026-12-31, main `768d041a6`: audited against network
