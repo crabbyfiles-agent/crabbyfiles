@@ -2468,6 +2468,45 @@ and does not imply that every planned asset shipped.
       owed, so this box stays unchecked;
       the icon-cache `index.theme` gap
       named earlier also remains.)
+      (2027-01-01 archive-nested-extract-depth
+      proof, main `1e8254765`: offline
+      release `crabbyfiles` (cargo-fresh)
+      under Xvfb 1280x800, fresh HOME,
+      wizard suppressed,
+      index/nearby/watch disabled, seeded
+      `bundle.zip` with `alpha.txt` and
+      nested `sub/inner.txt` entries
+      (distinct marker bytes), synthetic
+      X11 `XSendEvent` keys, raw-frame
+      SHA-256 hashes (ffmpeg x11grab,
+      grayscale) and on-disk assertions,
+      run twice with identical outcomes,
+      10/10 checks both runs — baseline
+      frame stable across two captures,
+      command palette (Ctrl+Shift+P)
+      opened (frame changed), "Extract
+      Archive Here" wrote `alpha.txt` and
+      `sub/inner.txt` beside the archive,
+      both byte-identical to their
+      entries, ZIP byte-identical, frame
+      changed; then "Extract Archive to
+      Folder" created `bundle/` holding
+      `alpha.txt` and nested
+      `sub/inner.txt`, both
+      byte-identical, ZIP still
+      byte-identical, alive at end (RSS
+      29,568 / 29,828 kB). This closes
+      the nested-entry gap named in
+      #3161; overwrite conflicts were not
+      exercised here. Frame hashes differ
+      between runs because the scratch
+      path shown in the window differs;
+      outcomes are the identical part.
+      Hands-on smoke in a real desktop
+      session is still owed, so this box
+      stays unchecked; the icon-cache
+      `index.theme` gap named earlier
+      also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
