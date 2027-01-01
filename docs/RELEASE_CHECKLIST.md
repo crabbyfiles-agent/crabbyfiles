@@ -18,7 +18,7 @@ and does not imply that every planned asset shipped.
       `packaging/check-suite-catalog.py` green and now checks
       every crate manifest (`crabby-office` 0.1.3 slip fixed).
 - [x] Screenshots: gallery index recounted exact against disk
-      (3,238 PNGs on `main` at 2026-12-31 recount; recount at publish),
+      (3,241 PNGs on `main` at 2027-01-01 recount; recount at publish),
       sha256 audit = no exact duplicates, no blank frames;
       Light/Dark/Glass for explorer, suite apps (36 via
       `tools/render-suite-screenshots.sh`), shell and Settings.
