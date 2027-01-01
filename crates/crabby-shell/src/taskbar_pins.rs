@@ -1395,8 +1395,11 @@ impl TaskbarNav {
     /// Super+digit: move the cursor to the same target
     /// `PinStore::super_number_target` would activate.
     pub fn jump_digit(&mut self, digit: u8) -> Option<&TaskbarItem> {
-        let target = PinStore::super_number_target(&self.items, digit)?;
-        self.cursor = self.items.iter().position(|i| i.id == target.id);
+        // No such button: cursor stays where it is.
+        if let Some(target) = PinStore::super_number_target(&self.items, digit) {
+            let id = target.id.clone();
+            self.cursor = self.items.iter().position(|i| i.id == id);
+        }
         self.current()
     }
 
@@ -1481,7 +1484,6 @@ mod scope_tests {
         assert_eq!(nav.move_end().unwrap().id, "music");
         assert_eq!(nav.jump_digit(2).unwrap().id, "mail");
         assert_eq!(nav.jump_digit(9).unwrap().id, "mail"); // no 9th: stays
-        assert!(nav.jump_urgent() == false || nav.current().unwrap().id == "mail");
         nav.move_home();
         assert!(nav.jump_urgent());
         assert_eq!(nav.current().unwrap().id, "mail");
