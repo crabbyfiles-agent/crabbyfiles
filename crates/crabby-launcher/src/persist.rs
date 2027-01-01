@@ -1484,3 +1484,286 @@ mod depth_tests {
         assert_eq!(prefs.layout.groups[0].app_ids, vec!["suite:files"]);
     }
 }
+
+// ---- Scope: prefs digest, diff, store inspection (additive) ----
+
+/// Glance summary of a prefs value, judged by the same
+/// validity rules `serialize` applies: invalid or duplicate
+/// rows are counted, never quoted, and scans stay inside the
+/// writer's caps (`truncated` when a hand-built value holds
+/// more rows than the writer would walk).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrefsDigest {
+    pub style: &'static str,
+    pub pins: usize,
+    pub invalid_pins: usize,
+    pub duplicate_pins: usize,
+    pub usage_rows: usize,
+    pub invalid_usage: usize,
+    pub duplicate_usage: usize,
+    pub groups: usize,
+    pub grouped_ids: usize,
+    pub total_launches: u64,
+    pub most_recent_unix: Option<i64>,
+    pub truncated: bool,
+    pub summary: String,
+}
+
+pub fn prefs_digest(prefs: &LauncherPrefs) -> PrefsDigest {
+    let mut seen_pins: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let (mut invalid_pins, mut duplicate_pins) = (0usize, 0usize);
+    for id in prefs.pinned.iter().take(MAX_PIN_SCAN) {
+        match clean_app_id(id) {
+            Some(clean) if seen_pins.len() < MAX_PINS => {
+                if !seen_pins.insert(clean) {
+                    duplicate_pins += 1;
+                }
+            }
+            Some(_) => duplicate_pins += 1,
+            None => invalid_pins += 1,
+        }
+    }
+    let mut seen_usage: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let (mut invalid_usage, mut duplicate_usage) = (0usize, 0usize);
+    let mut total_launches = 0u64;
+    let mut most_recent_unix: Option<i64> = None;
+    for (id, usage) in prefs.usage.iter().take(MAX_USAGE_SCAN) {
+        match clean_app_id(id).filter(|_| valid_usage(*usage)) {
+            Some(clean) if seen_usage.len() < MAX_USAGE_ROWS => {
+                if seen_usage.insert(clean) {
+                    total_launches = total_launches.saturating_add(u64::from(usage.launches));
+                    most_recent_unix =
+                        Some(most_recent_unix.map_or(usage.last_launched_unix, |m| {
+                            m.max(usage.last_launched_unix)
+                        }));
+                } else {
+                    duplicate_usage += 1;
+                }
+            }
+            Some(_) => duplicate_usage += 1,
+            None => invalid_usage += 1,
+        }
+    }
+    let layout = cleaned_layout(&prefs.layout);
+    let truncated = prefs.pinned.len() > MAX_PIN_SCAN || prefs.usage.len() > MAX_USAGE_SCAN;
+    let summary = format!(
+        "{} style, {} pins, {} usage rows, {} groups{}",
+        prefs.style.label(),
+        seen_pins.len(),
+        seen_usage.len(),
+        layout.groups.len(),
+        if truncated { " (truncated)" } else { "" }
+    );
+    PrefsDigest {
+        style: prefs.style.label(),
+        pins: seen_pins.len(),
+        invalid_pins,
+        duplicate_pins,
+        usage_rows: seen_usage.len(),
+        invalid_usage,
+        duplicate_usage,
+        groups: layout.groups.len(),
+        grouped_ids: layout.groups.iter().map(|g| g.app_ids.len()).sum(),
+        total_launches,
+        most_recent_unix,
+        truncated,
+        summary,
+    }
+}
+
+/// What changed between two prefs values, as counts only:
+/// app ids and group names are never echoed into a diff.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrefsDiff {
+    pub style_changed: bool,
+    pub pins_added: usize,
+    pub pins_removed: usize,
+    pub usage_added: usize,
+    pub usage_removed: usize,
+    pub usage_changed: usize,
+    pub groups_changed: bool,
+    pub summary: String,
+}
+
+fn valid_pin_set(prefs: &LauncherPrefs) -> std::collections::HashSet<String> {
+    prefs
+        .pinned
+        .iter()
+        .take(MAX_PIN_SCAN)
+        .filter_map(|id| clean_app_id(id))
+        .take(MAX_PINS)
+        .collect()
+}
+
+fn valid_usage_map(prefs: &LauncherPrefs) -> std::collections::HashMap<String, Usage> {
+    let mut map = std::collections::HashMap::new();
+    for (id, usage) in prefs.usage.iter().take(MAX_USAGE_SCAN) {
+        if map.len() >= MAX_USAGE_ROWS {
+            break;
+        }
+        if let Some(clean) = clean_app_id(id).filter(|_| valid_usage(*usage)) {
+            map.entry(clean).or_insert(*usage);
+        }
+    }
+    map
+}
+
+pub fn diff_prefs(before: &LauncherPrefs, after: &LauncherPrefs) -> PrefsDiff {
+    let (pins_before, pins_after) = (valid_pin_set(before), valid_pin_set(after));
+    let (usage_before, usage_after) = (valid_usage_map(before), valid_usage_map(after));
+    let mut d = PrefsDiff {
+        style_changed: before.style != after.style,
+        pins_added: pins_after.difference(&pins_before).count(),
+        pins_removed: pins_before.difference(&pins_after).count(),
+        usage_added: usage_after
+            .keys()
+            .filter(|k| !usage_before.contains_key(*k))
+            .count(),
+        usage_removed: usage_before
+            .keys()
+            .filter(|k| !usage_after.contains_key(*k))
+            .count(),
+        usage_changed: usage_after
+            .iter()
+            .filter(|(k, v)| usage_before.get(*k).is_some_and(|old| old != *v))
+            .count(),
+        groups_changed: cleaned_layout(&before.layout) != cleaned_layout(&after.layout),
+        summary: String::new(),
+    };
+    d.summary = format!(
+        "style {}, pins +{}/-{}, usage +{}/-{}/~{}, groups {}",
+        if d.style_changed { "changed" } else { "same" },
+        d.pins_added,
+        d.pins_removed,
+        d.usage_added,
+        d.usage_removed,
+        d.usage_changed,
+        if d.groups_changed { "changed" } else { "same" }
+    );
+    d
+}
+
+/// Inspection of store text without loading it into a
+/// registry: does it parse, and is it already in the exact
+/// canonical form the writer emits (so a save would be a
+/// no-op rewrite)? The text itself is never quoted; a parse
+/// failure is reported as a static category only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoreInspection {
+    pub bytes: usize,
+    pub parses: bool,
+    pub canonical: bool,
+    pub pins: usize,
+    pub usage_rows: usize,
+    pub error: Option<&'static str>,
+}
+
+pub fn inspect_store_text(text: &str) -> StoreInspection {
+    match LauncherPrefs::deserialize(text) {
+        Ok(prefs) => StoreInspection {
+            bytes: text.len(),
+            parses: true,
+            canonical: prefs.serialize() == text,
+            pins: prefs.pinned.len(),
+            usage_rows: prefs.usage.len(),
+            error: None,
+        },
+        Err(e) => StoreInspection {
+            bytes: text.len(),
+            parses: false,
+            canonical: false,
+            pins: 0,
+            usage_rows: 0,
+            error: Some(if e.contains("too large") {
+                "too_large"
+            } else if e.contains("too many lines") {
+                "too_many_lines"
+            } else if e.contains("duplicate") {
+                "duplicate_header"
+            } else if e.contains("blank line") {
+                "blank_line"
+            } else {
+                "bad_header"
+            }),
+        },
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    fn prefs() -> LauncherPrefs {
+        LauncherPrefs {
+            style: StartStyle::Crabby,
+            pinned: vec!["suite:files".into(), "suite:files".into(), "bad id".into()],
+            usage: vec![
+                (
+                    "suite:files".into(),
+                    Usage {
+                        launches: 5,
+                        last_launched_unix: 1_800_000_000,
+                    },
+                ),
+                (
+                    "suite:files".into(),
+                    Usage {
+                        launches: 99,
+                        last_launched_unix: 1_800_000_100,
+                    },
+                ),
+                (
+                    "../escape".into(),
+                    Usage {
+                        launches: 1,
+                        last_launched_unix: 1,
+                    },
+                ),
+            ],
+            layout: StartLayout::new(),
+        }
+    }
+
+    #[test]
+    fn digest_counts_valid_invalid_duplicate() {
+        let d = prefs_digest(&prefs());
+        assert_eq!(d.style, "Crabby");
+        assert_eq!((d.pins, d.duplicate_pins, d.invalid_pins), (1, 1, 1));
+        assert_eq!(
+            (d.usage_rows, d.duplicate_usage, d.invalid_usage),
+            (1, 1, 1)
+        );
+        assert_eq!(d.total_launches, 5);
+        assert_eq!(d.most_recent_unix, Some(1_800_000_000));
+        assert!(!d.truncated);
+    }
+
+    #[test]
+    fn diff_counts_only_never_echoes_ids() {
+        let before = prefs();
+        let mut after = prefs();
+        after.style = StartStyle::Linux;
+        after.pinned = vec!["suite:clock".into()];
+        after.usage[0].1.launches = 6;
+        let d = diff_prefs(&before, &after);
+        assert!(d.style_changed);
+        assert_eq!((d.pins_added, d.pins_removed), (1, 1));
+        assert_eq!(d.usage_changed, 1);
+        assert!(!d.summary.contains("suite:"));
+        assert_eq!(diff_prefs(&before, &before).pins_added, 0);
+    }
+
+    #[test]
+    fn inspect_canonical_and_refusals() {
+        let canonical = prefs().serialize();
+        let ok = inspect_store_text(&canonical);
+        assert!(ok.parses && ok.canonical && ok.error.is_none());
+        assert_eq!((ok.pins, ok.usage_rows), (1, 1));
+        let commented = format!("{canonical}# note\n");
+        let nc = inspect_store_text(&commented);
+        assert!(nc.parses && !nc.canonical);
+        assert_eq!(inspect_store_text("hello\n").error, Some("bad_header"));
+        let huge = "x".repeat(MAX_STORE_BYTES + 1);
+        assert_eq!(inspect_store_text(&huge).error, Some("too_large"));
+    }
+}

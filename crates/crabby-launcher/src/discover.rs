@@ -2866,3 +2866,198 @@ mod chief1141_tests {
         assert!(unresolved);
     }
 }
+
+// ---- Scope: discovery digest + duplicate groups (additive) ----
+
+/// Rows a discovery digest will scan; a forged entry list
+/// beyond this is reported `truncated`, never walked whole.
+pub const MAX_DISCOVERY_DIGEST_ROWS: usize = MAX_DISCOVERED_ENTRIES;
+const MAX_DIGEST_NAME_CHARS: usize = 128;
+
+fn digest_name(name: &str) -> Option<String> {
+    let cleaned: String = name
+        .chars()
+        .filter(|c| !c.is_control() && !crate::is_format_spoof(*c))
+        .take(64)
+        .collect();
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Glance summary of discovered entries: launchable split,
+/// source and category mix, missing metadata, and duplicate
+/// id/name counts. Entry text is never quoted except a
+/// sanitised, capped duplicate name in
+/// [`duplicate_name_groups`]; argv is never touched.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DiscoveryDigest {
+    pub scanned: usize,
+    pub truncated: bool,
+    pub launchable: usize,
+    pub not_launchable: usize,
+    pub terminal: usize,
+    pub suite: usize,
+    pub desktop_file: usize,
+    pub start_menu: usize,
+    pub demo_fixture: usize,
+    pub missing_description: usize,
+    pub missing_icon_name: usize,
+    pub duplicate_ids: usize,
+    pub duplicate_names: usize,
+    pub oversized_names: usize,
+    /// Non-zero `(category label, count)` in `Category::ALL`
+    /// order.
+    pub categories: Vec<(&'static str, usize)>,
+    pub summary: String,
+}
+
+pub fn discovery_digest(entries: &[AppEntry]) -> DiscoveryDigest {
+    let mut d = DiscoveryDigest {
+        scanned: 0,
+        truncated: entries.len() > MAX_DISCOVERY_DIGEST_ROWS,
+        launchable: 0,
+        not_launchable: 0,
+        terminal: 0,
+        suite: 0,
+        desktop_file: 0,
+        start_menu: 0,
+        demo_fixture: 0,
+        missing_description: 0,
+        missing_icon_name: 0,
+        duplicate_ids: 0,
+        duplicate_names: 0,
+        oversized_names: 0,
+        categories: Vec::new(),
+        summary: String::new(),
+    };
+    let mut category_counts = [0usize; Category::ALL.len()];
+    let mut seen_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for entry in entries.iter().take(MAX_DISCOVERY_DIGEST_ROWS) {
+        d.scanned += 1;
+        if entry.launchable {
+            d.launchable += 1;
+        } else {
+            d.not_launchable += 1;
+        }
+        if entry.terminal {
+            d.terminal += 1;
+        }
+        match entry.source {
+            AppSource::Suite => d.suite += 1,
+            AppSource::DesktopFile => d.desktop_file += 1,
+            AppSource::StartMenu => d.start_menu += 1,
+            AppSource::DemoFixture => d.demo_fixture += 1,
+        }
+        if entry.description.trim().is_empty() {
+            d.missing_description += 1;
+        }
+        if entry.icon_name.trim().is_empty() {
+            d.missing_icon_name += 1;
+        }
+        if entry.id.chars().take(257).count() <= 256 && !seen_ids.insert(entry.id.as_str()) {
+            d.duplicate_ids += 1;
+        }
+        if entry.name.chars().take(MAX_DIGEST_NAME_CHARS + 1).count() > MAX_DIGEST_NAME_CHARS {
+            d.oversized_names += 1;
+        } else if !seen_names.insert(entry.name.trim().to_lowercase()) {
+            d.duplicate_names += 1;
+        }
+        if let Some(i) = Category::ALL.iter().position(|c| *c == entry.category) {
+            category_counts[i] += 1;
+        }
+    }
+    d.categories = Category::ALL
+        .iter()
+        .zip(category_counts)
+        .filter(|(_, n)| *n > 0)
+        .map(|(c, n)| (c.label(), n))
+        .collect();
+    d.summary = format!(
+        "{} apps discovered, {} launchable, {} duplicate names{}",
+        d.scanned,
+        d.launchable,
+        d.duplicate_names,
+        if d.truncated { " (truncated)" } else { "" }
+    );
+    d
+}
+
+/// Names carried by more than one entry (case-insensitive,
+/// trimmed), largest group first, capped at `limit` groups
+/// (clamped to 1..=64). Names are sanitised and capped
+/// before echo; oversized names are counted by
+/// [`discovery_digest`] instead of grouped here.
+pub fn duplicate_name_groups(entries: &[AppEntry], limit: usize) -> Vec<(String, usize)> {
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for entry in entries.iter().take(MAX_DISCOVERY_DIGEST_ROWS) {
+        if entry.name.chars().take(MAX_DIGEST_NAME_CHARS + 1).count() > MAX_DIGEST_NAME_CHARS {
+            continue;
+        }
+        if let Some(name) = digest_name(&entry.name) {
+            *counts.entry(name.to_lowercase()).or_insert(0) += 1;
+        }
+    }
+    let mut groups: Vec<(String, usize)> = counts.into_iter().filter(|(_, n)| *n > 1).collect();
+    groups.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    groups.truncate(limit.clamp(1, 64));
+    groups
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    fn entry(id: &str, name: &str) -> AppEntry {
+        let mut e = lnk_placeholder(name, "Programs");
+        e.id = id.to_string();
+        e.name = name.to_string();
+        e
+    }
+
+    #[test]
+    fn digest_counts_sources_and_duplicates() {
+        let mut a = entry("desktop:files", "Files");
+        a.launchable = true;
+        a.source = AppSource::DesktopFile;
+        a.category = Category::Files;
+        a.description = "Browse".into();
+        a.icon_name = "folder".into();
+        let mut b = entry("desktop:files", "files");
+        b.source = AppSource::Suite;
+        let entries = vec![a, b, entry("startmenu:clock", "Clock")];
+        let d = discovery_digest(&entries);
+        assert_eq!(d.scanned, 3);
+        assert_eq!((d.launchable, d.not_launchable), (1, 2));
+        assert_eq!((d.desktop_file, d.suite, d.start_menu), (1, 1, 1));
+        assert_eq!((d.duplicate_ids, d.duplicate_names), (1, 1));
+        assert!(d.categories.contains(&("Files", 1)));
+        assert_eq!(
+            duplicate_name_groups(&entries, 8),
+            vec![("files".into(), 2)]
+        );
+    }
+
+    #[test]
+    fn digest_caps_scan_and_sanitises_names() {
+        let entries: Vec<AppEntry> = (0..MAX_DISCOVERY_DIGEST_ROWS + 3)
+            .map(|i| entry(&format!("desktop:a{i}"), "Same\u{202e}"))
+            .collect();
+        let d = discovery_digest(&entries);
+        assert!(d.truncated);
+        assert_eq!(d.scanned, MAX_DISCOVERY_DIGEST_ROWS);
+        let groups = duplicate_name_groups(&entries, 0);
+        assert_eq!(groups.len(), 1);
+        assert!(!groups[0].0.contains('\u{202e}'));
+    }
+
+    #[test]
+    fn oversized_names_counted_not_grouped() {
+        let long = "x".repeat(MAX_DIGEST_NAME_CHARS + 10);
+        let entries = vec![entry("desktop:a", &long), entry("desktop:b", &long)];
+        let d = discovery_digest(&entries);
+        assert_eq!(d.oversized_names, 2);
+        assert_eq!(d.duplicate_names, 0);
+        assert!(duplicate_name_groups(&entries, 8).is_empty());
+    }
+}
