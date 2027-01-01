@@ -761,6 +761,30 @@ and does not imply that every planned asset shipped.
       real desktop session is still owed, so this
       box stays unchecked; the icon-cache
       `index.theme` gap named earlier also remains.)
+      (2026-12-31 real-binary pins/favorites-depth
+      partial, main `0949c9662`: offline release
+      `crabbyfiles` (cargo-fresh) under Xvfb
+      1280x800, fresh HOME, wizard suppressed,
+      index/nearby disabled, alpha/beta/sub fixture,
+      synthetic X11 `XSendEvent` keys, raw-frame
+      SHA-256 hashes and on-disk assertions, run
+      twice with identical outcomes, 7/7 checks
+      both runs — typeahead-selected `sub`, command
+      palette "Pin / Unpin Folder in Sidebar"
+      persisted a `[[favorite]]` entry for the
+      subdir in `~/.local/share/crabbyfiles/
+      library.toml` and changed the frame (pinned
+      sidebar row), WM_DELETE close exited cleanly
+      (rc 0, no restore prompt on relaunch),
+      relaunch with `--select` retained the favorite
+      on disk, repeating the palette command
+      removed the `[[favorite]]` entry, alive at
+      end (RSS 28,884 / 28,856 kB pinned,
+      28,740 / 28,808 kB after relaunch). Hands-on
+      smoke in a real desktop session is still
+      owed, so this box stays unchecked; the
+      icon-cache `index.theme` gap named earlier
+      also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
