@@ -2022,6 +2022,44 @@ and does not imply that every planned asset shipped.
       so this box stays unchecked; the
       icon-cache `index.theme` gap
       named earlier also remains.)
+      (2026-12-31 settings-dialog-depth
+      proof, main `efe4dd8a1`: offline
+      release `crabbyfiles` (cargo-fresh)
+      under Xvfb 1280x800, fresh HOME,
+      wizard suppressed, index/nearby/watch
+      disabled, `alpha.txt`/`beta.txt`
+      fixture, synthetic X11 `XSendEvent`
+      keys, raw-frame SHA-256 hashes (ffmpeg
+      x11grab, grayscale) and on-disk
+      assertions, run twice with identical
+      outcomes, 14/14 checks both runs —
+      baseline frame stable across two
+      captures, no `settings.toml` in the
+      scratch HOME before opening, command
+      palette "Settings" opened the dialog
+      (frame changed), Tab and Down
+      navigation each changed the frame,
+      Escape closed restoring the exact
+      baseline frame hash, reopening
+      reproduced the exact first dialog
+      frame hash, Escape again restored the
+      exact baseline, fixture byte-
+      identical, alive at end (RSS 28,892 /
+      28,788 kB). Correction to the claim:
+      opening the dialog writes a default
+      `settings.toml` (theme = "system",
+      view = "list"); no setting was changed
+      by the probe and the file was byte-
+      unchanged across the reopen. Frame
+      hashes differ between runs because the
+      scratch path shown in the window
+      differs; outcomes are the identical
+      part. Changing any setting value was
+      not exercised. Hands-on smoke in a
+      real desktop session is still owed, so
+      this box stays unchecked; the icon-
+      cache `index.theme` gap named earlier
+      also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
