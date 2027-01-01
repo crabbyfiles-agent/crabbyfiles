@@ -980,6 +980,39 @@ and does not imply that every planned asset shipped.
       this box stays unchecked; the icon-cache
       `index.theme` gap named earlier also
       remains.)
+      (2026-12-31 real-binary
+      archive-formats-depth partial, main
+      `9e8d0915f`: offline release `crabbyfiles`
+      (cargo-fresh) under Xvfb 1280x800, fresh
+      HOME, wizard suppressed,
+      index/nearby/watch disabled, fixture with
+      `zalpha.txt` (140,000 bytes) and
+      `zbeta.txt` (15,000 bytes), synthetic X11
+      `XSendEvent` keys, raw-frame SHA-256
+      hashes and on-disk assertions, run twice
+      with identical outcomes, 11/11 checks
+      both runs — Ctrl+A plus command palette
+      "Compress Selected to TAR.GZ" wrote
+      `Archive.tar.gz` whose entries were
+      exactly `zalpha.txt` and `zbeta.txt` by
+      external `tar -tzf`, and external
+      `tar -xzf` extraction was byte-identical
+      to the originals (SHA-256 match); with
+      the TAR.GZ moved aside by the probe and
+      the listing refreshed (F5), selecting
+      both files and palette "Compress
+      Selected to 7Z" wrote `Archive.7z` with
+      the 7Z magic header, the originals were
+      moved to Trash, palette "Open Selected
+      Archive" opened the archive browser
+      (frame changed), and palette "Extract
+      All from Archive" restored both files
+      byte-identical (SHA-256 match), alive at
+      end (RSS 32,144 / 31,976 kB). Hands-on
+      smoke in a real desktop session is still
+      owed, so this box stays unchecked; the
+      icon-cache `index.theme` gap named
+      earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
