@@ -4202,6 +4202,38 @@ and does not imply that every planned asset shipped.
       is still owed, so this box stays unchecked; the
       icon-cache `index.theme` gap named earlier also
       remains.)
+      (2027-01-01 dual-pane-divider-drag-pointer-depth
+      partial, main `9dade7f41`: offline release
+      `crabbyfiles` cargo-fresh under Xvfb 1280x800
+      (window 1180x760), fresh HOME, wizard suppressed,
+      index/nearby/watch disabled, dual pane seeded on
+      in a scratch settings file, scratch fixture
+      alpha.txt 104,000 B / beta.txt 84,000 B +
+      sub/inner.txt 97,500 B, synthetic X11
+      `XSendEvent` button-1 press/motion/release drags
+      of the pane divider (content 232..876 with the
+      232px sidebar and 304px preview pane, divider
+      x=554 at the default 0.5 split), raw-frame
+      SHA-256 hashes (ffmpeg x11grab grayscale),
+      external session-file readback of
+      `dual_split_permille`, and on-disk assertions,
+      run twice with identical outcomes: 11/11 checks
+      both runs — baseline stable, drag 554->683
+      frame distinct with `dual_split_permille = 700`
+      persisted, drag 683->425 frame distinct from
+      both wider and baseline with permille 300
+      persisted, drag 425->554 frame distinct from
+      narrower with permille 500 persisted, settled
+      stable, fixture byte-identical, alive at end
+      (RSS 19,844 / 20,028 kB). Frame hashes differ
+      between runs because the scratch path shown
+      differs; outcomes are the identical part. This
+      closes the dual-pane divider drag pointer gap
+      (dual-pane toggle/F6/copy-across measured
+      earlier). Hands-on smoke in a real desktop
+      session is still owed, so this box stays
+      unchecked; the icon-cache `index.theme` gap
+      named earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
