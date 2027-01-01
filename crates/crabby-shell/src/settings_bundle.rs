@@ -2388,8 +2388,10 @@ fn redact_detail(text: &str) -> String {
 /// copied. Returns the redacted window and whether more
 /// input exists past it. An authority still unterminated at
 /// the window end with more input past it fails closed: it
-/// may be userinfo whose `@` sits past the window
-/// (`https://<2000-char token>@host`), so no fragment of it
+/// may be userinfo whose closing `@` sits past the window,
+/// whether or not an earlier `@` is already visible
+/// (`https://<2000-char token>@host`,
+/// `https://u@<long secret>@host`), so no fragment of it
 /// renders. Benign in-cap detail is exact.
 fn redact_window(text: &str, max_chars: usize) -> (String, bool) {
     let window: String = text
@@ -2454,13 +2456,19 @@ fn redact_window(text: &str, max_chars: usize) -> (String, bool) {
             rest = &rest[pos + c.len_utf8()..];
         }
     }
-    let mut redacted = redact_detail(&judged);
     if truncated {
         // Fail closed on an unterminated authority at the
-        // window end (see above): scan for an authority
-        // introducer whose authority runs to the end of the
-        // window with no terminator and no `@` yet judged.
-        let bytes = redacted.as_bytes();
+        // window end (see above): scan the judged window,
+        // before redaction, for an authority introducer
+        // whose authority runs to the end of the window
+        // with no terminator. A visible `@` does not
+        // terminate it: the fragment after it is still
+        // userinfo when the closing at-sign sits past the
+        // window, so the whole authority redacts. Scanning
+        // before `redact_detail` also keeps an inserted
+        // marker's closing bracket from posing as the
+        // authority terminator.
+        let bytes = judged.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
             let authority_start = if bytes[i] == b':'
@@ -2498,16 +2506,21 @@ fn redact_window(text: &str, max_chars: usize) -> (String, bool) {
                 None
             };
             if let Some(start) = authority_start {
-                let authority = &redacted[start..];
-                if !authority.is_empty()
-                    && !authority.contains('@')
+                // A literal marker at the authority head is
+                // not a terminator either: its closing
+                // bracket must not shield the fragment after
+                // a visible at-sign.
+                let authority = judged[start..]
+                    .strip_prefix("[redacted]")
+                    .unwrap_or(&judged[start..]);
+                let unterminated = !authority.is_empty()
                     && !authority.chars().any(|c| {
                         c.is_whitespace()
                             || matches!(c, '/' | '\\' | '?' | '#' | ',' | ';' | ')' | ']' | '}')
-                    })
-                {
-                    redacted.truncate(start);
-                    redacted.push_str("[redacted]");
+                    });
+                if unterminated {
+                    judged.truncate(start);
+                    judged.push_str("[redacted]");
                     break;
                 }
                 i = start;
@@ -2516,7 +2529,7 @@ fn redact_window(text: &str, max_chars: usize) -> (String, bool) {
             }
         }
     }
-    (redacted, truncated)
+    (redact_detail(&judged), truncated)
 }
 
 /// Overflow hash over redacted material only, never the raw
@@ -6100,6 +6113,59 @@ mod bundle_residual_tests {
             format!("https://{}@host.example/", "a".repeat(2000)).replacen('h', "\u{04bb}", 1);
         let shown = bounded_detail(&confusable, 256);
         assert!(!shown.contains("aaaaaaaa"), "{shown}");
+        // Visible-at-sign straddle: a short user, then a long
+        // secret whose closing at-sign sits past the judged
+        // window. The fragment after the visible at-sign is
+        // still userinfo in the full text, so every sink
+        // fails closed whole instead of rendering it.
+        let secret = format!("hunter2zz{}", "x".repeat(2000));
+        for shape in [
+            format!("https://u@{secret}@host.example/"),
+            format!("https:\\u@{secret}@host.example"),
+            format!("https:\\\\u@{secret}@host.example"),
+            format!("//u@{secret}@host.example/"),
+            format!("\\\\u@{secret}@host.example"),
+            format!("https%3A%2F%2Fu%40{secret}%40host.example%2F"),
+            format!("https&#58;&#47;&#47;u&#64;{secret}&#64;host.example"),
+        ] {
+            for shown in [
+                bounded_echo(&shape),
+                bounded_detail(&shape, 256),
+                bounded_render(&shape, 64),
+                history_line(1, "note.text", &shape),
+                history_line(1, &shape, "west"),
+                format!(
+                    "{:?}",
+                    HistoryEntry {
+                        unix_secs: 1,
+                        id: shape.clone(),
+                        value: "west".into(),
+                    }
+                ),
+                format!(
+                    "{:?}",
+                    HistoryEntry {
+                        unix_secs: 1,
+                        id: "note.text".into(),
+                        value: shape.clone(),
+                    }
+                ),
+                export_with(&shape),
+            ] {
+                assert!(!shown.contains("hunter2zz"), "{shape} -> {shown}");
+                assert!(!shown.contains("xxxxxxxx"), "{shape} -> {shown}");
+            }
+            let preview =
+                import_preview(&Config::new(), &import_line("note.text", &shape)).unwrap();
+            assert_eq!(preview.refused, vec!["note.text"], "{shape}");
+            assert!(preview.changed.is_empty(), "{shape}");
+        }
+        // A terminated authority keeps its host: the visible
+        // at-sign plus a slash inside the window is judged
+        // userinfo, not an unterminated straddle.
+        let terminated = format!("https://u@host.example/{}", "a".repeat(2000));
+        let shown = bounded_detail(&terminated, 256);
+        assert!(shown.contains("[redacted]@host.example"), "{shown}");
         // Benign twins: bare host, path `@`, long terminated
         // authority with a long path.
         assert_eq!(
@@ -6109,6 +6175,9 @@ mod bundle_residual_tests {
         assert!(!value_has_url_credentials("https://host.example/"));
         let long_path = format!("https://host.example/{}", "a".repeat(2000));
         assert!(bounded_detail(&long_path, 256).contains("host.example"));
+        let shown = bounded_echo(&long_path);
+        assert!(shown.contains("host.example"), "{shown}");
+        assert!(!shown.contains("[redacted]"), "{shown}");
     }
 
     #[test]
