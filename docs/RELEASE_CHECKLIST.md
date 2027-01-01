@@ -3835,6 +3835,40 @@ and does not imply that every planned asset shipped.
       desktop session is still owed, so this box stays
       unchecked; the icon-cache `index.theme` gap named
       earlier also remains.)
+      (2027-01-01 empty-area-selection-depth partial, main
+      `6d22453cf`: offline release `crabbyfiles` cargo-fresh
+      under Xvfb 1280x800, fresh HOME, wizard suppressed,
+      index/nearby/watch disabled, scratch fixture
+      `alpha.txt` 104,000 B / `beta.txt` 84,000 B /
+      `gamma.txt` 96,000 B / `delta.txt` 88,000 B +
+      `sub/inner.txt`, synthetic X11 `XSendEvent` button-1
+      clicks and press/motion/release drags at
+      layout-derived coordinates (content top 134, row
+      height 40, folders first; empty area x=900, y=520),
+      raw-frame SHA-256 hashes (ffmpeg x11grab grayscale),
+      external X CLIPBOARD readback of Ctrl+Shift+C
+      copy-path and on-disk assertions, run twice with
+      identical outcomes: 12/12 checks both runs — baseline
+      stable, click alpha selected (frame distinct) and
+      clipboard externally read exactly the alpha path,
+      press in the empty listing area cleared the selection
+      (frame distinct) and copy-path then read back empty,
+      drag from the empty area across the rows and release
+      selected nothing (copy-path empty), click beta
+      selected and clipboard read exactly the beta path,
+      a second empty-area drag across all rows cleared and
+      did not reselect (copy-path empty), settled stable,
+      fixture byte-identical, alive at end (RSS 29,968 /
+      30,004 kB). Correction to the original claim:
+      rubber-band/marquee selection does not exist — drag
+      starts only from an entry row, and an empty-area
+      press clears instead; that absence is the named gap,
+      not a measured marquee. Frame hashes differ between
+      runs because the scratch path shown differs; outcomes
+      are the identical part. Hands-on smoke in a real
+      desktop session is still owed, so this box stays
+      unchecked; the icon-cache `index.theme` gap named
+      earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
