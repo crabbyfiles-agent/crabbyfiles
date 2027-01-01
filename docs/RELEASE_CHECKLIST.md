@@ -3535,6 +3535,64 @@ and does not imply that every planned asset shipped.
       owed, so this box stays unchecked;
       the icon-cache `index.theme` gap
       named earlier also remains.)
+      (2027-01-01 open-with-handler-depth
+      proof, main `97cef7fd4`: offline
+      release `crabbyfiles` (cargo-fresh)
+      under Xvfb 1280x800, fresh HOME,
+      wizard suppressed,
+      index/nearby/watch disabled, scratch
+      fixture `alpha.txt` 104,000 B /
+      `beta.txt` 84,000 B plus one scratch
+      `.desktop` handler (MimeType
+      `text/plain`, Exec a scratch
+      recorder script) isolated via
+      scratch `XDG_DATA_HOME` /
+      `XDG_DATA_DIRS` / `XDG_CONFIG_HOME`
+      / `XDG_CONFIG_DIRS`, synthetic X11
+      `XSendEvent` keys, raw-frame
+      SHA-256 hashes (ffmpeg x11grab,
+      grayscale) and on-disk assertions,
+      run twice with identical outcomes,
+      16/16 checks both runs — no
+      `associations.txt` before,
+      typeahead-selected `alpha.txt`,
+      baseline frame stable, command
+      palette opened, typing "open with"
+      changed the frame, Enter opened the
+      Open with dialog (frame distinct
+      from baseline, palette and typed
+      frames), Down moved to the
+      system-default row (frame changed),
+      Up restored the exact dialog frame
+      on the recorder row, Space toggled
+      always-use on (frame changed), off
+      (exact dialog frame) and on again
+      (exact always-on frame), the
+      handler had not launched before
+      Enter, Enter launched the scratch
+      recorder with exactly the alpha
+      path in its externally read log
+      (nothing outside scratch
+      launched), `associations.txt` in
+      scratch HOME persisted the
+      `override "text/plain"
+      "probe-recorder"` line, settled
+      frame stable and distinct from the
+      dialog, fixture byte-identical,
+      alive at end (RSS 28,244 / 29,724
+      kB). This closes the open-with
+      depth left uncompleted earlier;
+      plain text file only, so no
+      warning or masquerade path was
+      exercised. Frame hashes differ
+      between runs because the scratch
+      path shown in the window differs;
+      outcomes are the identical part.
+      Hands-on smoke in a real desktop
+      session is still owed, so this box
+      stays unchecked; the icon-cache
+      `index.theme` gap named earlier
+      also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
