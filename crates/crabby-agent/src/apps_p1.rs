@@ -14516,32 +14516,29 @@ impl SemanticApp for NotesApp {
             }
             Some("restore_saved_search") => {
                 // Exact inverse of delete: same id, name, query,
-                // timestamps and display position.
+                // timestamps and display position — through the
+                // gated, audited, fully validated facade, never
+                // a direct insert: the token is caller-supplied
+                // and may be forged or stale.
                 let name = opt_str(&token.payload, "name")?.unwrap_or("");
                 let query = opt_str(&token.payload, "query")?.unwrap_or("");
                 let created_at = opt_i64(&token.payload, "created_at")?.unwrap_or(now);
                 let updated_at = opt_i64(&token.payload, "updated_at")?.unwrap_or(now);
                 let index = opt_u64(&token.payload, "index")?.unwrap_or(0) as usize;
-                if self.api.store.saved_search(id).is_some()
-                    || self.api.store.saved_search_by_name(name).is_some()
-                {
-                    return Err(BusError::Failed {
-                        reason: format!(
-                            "saved search {id} or its name is back in use; not restoring"
-                        ),
-                    });
-                }
-                let at = index.min(self.api.store.saved_searches.len());
-                self.api.store.saved_searches.insert(
-                    at,
-                    crabby_notes::SavedSearch {
-                        id,
-                        name: name.to_string(),
-                        query: query.to_string(),
-                        created_at,
-                        updated_at,
-                    },
-                );
+                self.api
+                    .restore_saved_search(
+                        crabby_notes::SavedSearch {
+                            id,
+                            name: name.to_string(),
+                            query: query.to_string(),
+                            created_at,
+                            updated_at,
+                        },
+                        index,
+                        true,
+                        now,
+                    )
+                    .map_err(classify)?;
             }
             _ => {
                 return Err(BusError::Failed {
@@ -23250,6 +23247,34 @@ mod notes_saved_search_bus_tests {
         // Create undo deletes.
         app.undo(&created.undo.unwrap(), now).unwrap();
         assert!(app.api.store.saved_search(id).is_none());
+
+        // Forged restore tokens refuse through the validated
+        // facade and plant nothing: control/over-cap name,
+        // clauseless query, reversed timestamps, and an id
+        // colliding with a live note.
+        let forged = |name: String, query: &str, rid: u64, created: i64, updated: i64| UndoToken {
+            description: "forged".into(),
+            payload: Json::obj(vec![
+                ("op", Json::s("restore_saved_search")),
+                ("id", Json::Num(rid as f64)),
+                ("name", Json::s(name)),
+                ("query", Json::s(query)),
+                ("created_at", Json::Num(created as f64)),
+                ("updated_at", Json::Num(updated as f64)),
+                ("index", Json::Num(0.0)),
+            ]),
+        };
+        let before = app.api.store.saved_searches.len();
+        for token in [
+            forged("a\tb".into(), "#wip", id, now, now),
+            forged("n".repeat(513), "#wip", id, now, now),
+            forged("Fine".into(), "-", id, now, now),
+            forged("Fine".into(), "#wip", id, now + 1, now),
+            forged("Fine".into(), "#wip", a, now, now),
+        ] {
+            assert!(app.undo(&token, now).is_err(), "forged token refuses");
+            assert_eq!(app.api.store.saved_searches.len(), before);
+        }
     }
 }
 

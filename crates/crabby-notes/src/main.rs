@@ -1334,12 +1334,21 @@ impl App {
     fn confirm_saved_name(&mut self) {
         let now = now_unix();
         let name = self.saved_name_input.clone();
-        if let Some(id) = self.saved_rename.take() {
+        // On refusal keep the rename target, the typed name
+        // and focus, so Enter retries the same operation
+        // instead of silently turning a failed rename into a
+        // create (or discarding a refused create's name).
+        // Clear only on success.
+        let succeeded = if let Some(id) = self.saved_rename {
             match self.store.rename_saved_search(id, &name, now) {
                 Ok(()) => {
                     self.after_change(format!("Saved search renamed to {}.", name.trim()));
+                    true
                 }
-                Err(e) => self.status = format!("Not renamed: {e}."),
+                Err(e) => {
+                    self.status = format!("Not renamed: {e}.");
+                    false
+                }
             }
         } else {
             match self.store.create_saved_search(&name, &self.query, now) {
@@ -1350,13 +1359,22 @@ impl App {
                         name.trim()
                     ));
                     self.active_saved = Some(id);
+                    true
                 }
-                Err(e) => self.status = format!("Not saved: {e}."),
+                Err(e) => {
+                    self.status = format!("Not saved: {e}.");
+                    false
+                }
             }
-        }
-        self.saved_name_input.clear();
-        self.focus = Focus::None;
+        };
         self.panel = Some(Panel::Saved);
+        if succeeded {
+            self.saved_rename = None;
+            self.saved_name_input.clear();
+            self.focus = Focus::None;
+        } else {
+            self.focus = Focus::SavedSearchName;
+        }
     }
 
     fn after_change(&mut self, msg: impl Into<String>) {
@@ -6532,9 +6550,9 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
                 // never truncate at panel width.
                 let bw = (inner_w - 16.0) / 3.0;
                 for (i, (label, verb)) in [
-                    ("Open", "open"),
+                    (app.tr(ChromeKey::Open), "open"),
                     (app.tr(ChromeKey::Rename), "rename"),
-                    ("Update", "update"),
+                    (app.tr(ChromeKey::UpdateToCurrent), "update"),
                     (
                         if app.confirm_delete_saved == Some(saved.id) {
                             app.tr(ChromeKey::ConfirmDelete)
@@ -6543,8 +6561,8 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
                         },
                         "delete",
                     ),
-                    ("Up", "up"),
-                    ("Down", "down"),
+                    (app.tr(ChromeKey::MoveUp), "up"),
+                    (app.tr(ChromeKey::MoveDown), "down"),
                 ]
                 .iter()
                 .enumerate()
@@ -6574,7 +6592,7 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
                     text,
                     p,
                     Rect::new(x, y, bw, 30.0),
-                    "Previous",
+                    app.tr(ChromeKey::Previous),
                     "saved-page:prev".into(),
                     pal,
                     false,
@@ -6582,10 +6600,11 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
                 text.draw(
                     p,
                     &format!(
-                        "{} / {} ({} saved searches)",
+                        "{} / {} ({} {})",
                         app.saved_page + 1,
                         saved_pages,
-                        saved_list.len()
+                        saved_list.len(),
+                        app.tr(ChromeKey::SavedSearchesCount)
                     ),
                     x + bw + 8.0,
                     y + 20.0,
@@ -6597,7 +6616,7 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
                     text,
                     p,
                     Rect::new(x + inner_w - bw, y, bw, 30.0),
-                    "Next",
+                    app.tr(ChromeKey::Next),
                     "saved-page:next".into(),
                     pal,
                     false,
@@ -8797,11 +8816,20 @@ mod gui_wiring_tests {
         let id = app.store.saved_search_by_name("Release work").unwrap().id;
         assert_eq!(app.active_saved, Some(id));
         assert_eq!(app.visible_ids().len(), 1);
-        // Duplicate name is refused with a status, not a crash.
+        // Duplicate name is refused with a status, not a crash,
+        // and the typed name + focus survive so Enter retries
+        // the create instead of discarding it.
         app.begin_save_search();
         app.saved_name_input = "release work".into();
         app.confirm_field();
         assert!(app.status.starts_with("Not saved"), "{}", app.status);
+        assert_eq!(app.saved_name_input, "release work", "name kept on error");
+        assert_eq!(app.saved_rename, None);
+        assert_eq!(app.focus, Focus::SavedSearchName);
+        app.saved_name_input = "Release retry".into();
+        app.confirm_field();
+        assert!(app.store.saved_search_by_name("Release retry").is_some());
+        assert_eq!(app.saved_name_input, "", "cleared only on success");
         app.panel = None;
         // Opening from the sidebar id re-runs the query live.
         app.query.clear();
@@ -8825,6 +8853,30 @@ mod gui_wiring_tests {
         app.saved_name_input = "Checklist notes".into();
         app.confirm_field();
         assert_eq!(app.store.saved_search(id).unwrap().name, "Checklist notes");
+        // A refused rename keeps its target and typed name:
+        // retrying renames the same saved search, it does not
+        // create a new one from the current query.
+        let other_name = app
+            .store
+            .saved_searches
+            .iter()
+            .find(|s| s.id != id)
+            .unwrap()
+            .name
+            .clone();
+        let count_before = app.store.saved_searches.len();
+        app.panel_action(&format!("saved:rename:{id}"));
+        app.saved_name_input = other_name.clone();
+        app.confirm_field();
+        assert!(app.status.starts_with("Not renamed"), "{}", app.status);
+        assert_eq!(app.saved_rename, Some(id), "rename target kept on error");
+        assert_eq!(app.saved_name_input, other_name, "typed name kept");
+        assert_eq!(app.focus, Focus::SavedSearchName);
+        app.saved_name_input = "Checklist queue".into();
+        app.confirm_field();
+        assert_eq!(app.store.saved_search(id).unwrap().name, "Checklist queue");
+        assert_eq!(app.store.saved_searches.len(), count_before, "no create");
+        assert_eq!(app.saved_rename, None);
         let order_before: Vec<Id> = app.store.saved_searches.iter().map(|s| s.id).collect();
         app.panel_action(&format!("saved:up:{id}"));
         assert_ne!(

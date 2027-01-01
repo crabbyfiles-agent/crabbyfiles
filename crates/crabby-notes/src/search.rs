@@ -33,6 +33,7 @@
 //! but flagged so the UI can show them separately.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Mutex;
 
 use crate::markdown;
 use crate::model::{Id, Note, Store};
@@ -62,7 +63,18 @@ pub struct SearchIndex {
     /// Note metadata needed for ranking/snippets without borrowing
     /// the store during a query.
     meta: HashMap<Id, Meta>,
+    /// Cached `count` results by exact query text. Saved-search
+    /// rows ask for a live count every frame; the cache makes
+    /// repeat asks O(1) and is cleared by every index mutation
+    /// (`upsert`/`remove`), so a cached count is never stale
+    /// against this index. Bounded: cleared whole past
+    /// `MAX_CACHED_COUNTS` entries rather than growing forever.
+    count_cache: Mutex<HashMap<String, usize>>,
 }
+
+/// Cap on cached count queries (the saved-search library cap
+/// is 200; a little headroom for ad-hoc count callers).
+const MAX_CACHED_COUNTS: usize = 256;
 
 #[derive(Clone)]
 struct Meta {
@@ -647,6 +659,7 @@ impl SearchIndex {
     /// note to another notebook clears it until the next build,
     /// since `upsert` alone cannot know the new name.
     pub fn upsert(&mut self, note: &Note) {
+        self.clear_count_cache();
         let kept_notebook_name = self
             .meta
             .get(&note.id)
@@ -720,6 +733,7 @@ impl SearchIndex {
     }
 
     pub fn remove(&mut self, note_id: Id) {
+        self.clear_count_cache();
         let Some(meta) = self.meta.remove(&note_id) else {
             return;
         };
@@ -762,6 +776,179 @@ impl SearchIndex {
 
     pub fn is_empty(&self) -> bool {
         self.meta.is_empty()
+    }
+
+    fn clear_count_cache(&self) {
+        if let Ok(mut cache) = self.count_cache.lock() {
+            cache.clear();
+        }
+    }
+
+    /// Exact match count for `query`: exactly
+    /// `search(query).len()`, but with no scoring, no snippet
+    /// allocation, no hit vector and no sort — and cached
+    /// until the index next changes, so per-frame saved-search
+    /// rows and a 200-row agent list never re-run a
+    /// whole-library search per row. Trashed notes are never
+    /// indexed (never counted); archived matches count, as in
+    /// `search`.
+    pub fn count(&self, query: &str) -> usize {
+        if query.len() <= MAX_QUERY_BYTES {
+            if let Ok(cache) = self.count_cache.lock() {
+                if let Some(n) = cache.get(query) {
+                    return *n;
+                }
+            }
+        }
+        let n = self.count_uncached(query);
+        if query.len() <= MAX_QUERY_BYTES {
+            if let Ok(mut cache) = self.count_cache.lock() {
+                if cache.len() >= MAX_CACHED_COUNTS {
+                    cache.clear();
+                }
+                cache.insert(query.to_string(), n);
+            }
+        }
+        n
+    }
+
+    fn count_uncached(&self, query: &str) -> usize {
+        let parsed = parse_query(query);
+        if parsed.is_empty() {
+            return 0;
+        }
+        let excluded_terms = dedupe_unique(&parsed.excluded_terms);
+        let excluded_phrases = dedupe_unique(&parsed.excluded_phrases);
+        let tag_filters = dedupe_unique(&parsed.tag_filters);
+        let excluded_tags = dedupe_unique(&parsed.excluded_tags);
+        let field_filters = dedupe_unique(&parsed.field_filters);
+        let excluded_field_filters = dedupe_unique(&parsed.excluded_field_filters);
+
+        let mut excluded_ids: HashSet<Id> = Default::default();
+        for term in &excluded_terms {
+            for (_, notes) in self.prefix_postings(term) {
+                excluded_ids.extend(notes.keys().copied());
+            }
+        }
+
+        // Candidate ids, mirroring `search`: term queries
+        // intersect the per-term prefix-posting unions,
+        // phrase-only queries intersect the first phrase's
+        // token postings, everything else starts from every
+        // indexed note. `None` means "every indexed note" so
+        // a broad field/tag-only count allocates no id set.
+        let candidates: Option<HashSet<Id>> = if !parsed.terms.is_empty() {
+            let mut sets: Vec<HashSet<Id>> = Vec::new();
+            for term in dedupe_unique(&parsed.terms) {
+                let mut ids: HashSet<Id> = Default::default();
+                for (_, notes) in self.prefix_postings(term) {
+                    ids.extend(notes.keys().copied());
+                }
+                sets.push(ids);
+            }
+            sets.sort_by_key(|ids| ids.len());
+            let mut iter = sets.into_iter();
+            let mut acc = iter.next().unwrap_or_default();
+            for ids in iter {
+                acc.retain(|id| ids.contains(id));
+                if acc.is_empty() {
+                    break;
+                }
+            }
+            Some(acc)
+        } else if !parsed.phrases.is_empty() {
+            let phrase = &parsed.phrases[0];
+            let mut sets: Vec<&HashMap<Id, FieldCounts>> = Vec::with_capacity(phrase.len());
+            for token in phrase {
+                match self.postings.get(token) {
+                    Some(notes) => sets.push(notes),
+                    None => {
+                        sets.clear();
+                        break;
+                    }
+                }
+            }
+            if sets.len() < phrase.len() {
+                Some(HashSet::new())
+            } else {
+                sets.sort_by_key(|notes| notes.len());
+                let (smallest, rest) = sets.split_first().expect("phrase is non-empty");
+                Some(
+                    smallest
+                        .keys()
+                        .copied()
+                        .filter(|id| rest.iter().all(|notes| notes.contains_key(id)))
+                        .collect(),
+                )
+            }
+        } else {
+            None
+        };
+
+        let matches = |id: Id| -> bool {
+            if excluded_ids.contains(&id) {
+                return false;
+            }
+            let Some(meta) = self.meta.get(&id) else {
+                return false;
+            };
+            if !tag_filters
+                .iter()
+                .all(|t| meta.tags.binary_search(t).is_ok())
+            {
+                return false;
+            }
+            if excluded_tags
+                .iter()
+                .any(|t| meta.tags.binary_search(t).is_ok())
+            {
+                return false;
+            }
+            let ctx = FilterContext {
+                pinned: meta.pinned,
+                archived: meta.archived,
+                notebook_id: meta.notebook_id,
+                notebook_name: meta.notebook_name.as_deref(),
+                has_attachment: meta.has_attachment,
+                has_image: meta.has_image,
+                has_checklist: meta.has_checklist,
+                has_incomplete_checklist: meta.has_incomplete_checklist,
+                has_link: meta.has_link,
+                created_at: meta.created_at,
+                updated_at: meta.updated_at,
+                word_count: meta.word_count,
+                reminder_at: meta.reminder_at,
+                reminder_done: meta.reminder_done,
+                reminder_repeating: meta.reminder_repeating,
+            };
+            if !field_filters.iter().all(|f| f.matches(&ctx))
+                || excluded_field_filters.iter().any(|f| f.matches(&ctx))
+            {
+                return false;
+            }
+            // Phrase adjacency, boolean only (no scoring).
+            for phrase in dedupe_unique(&parsed.phrases) {
+                if phrase_occurrences(&meta.title_tokens, phrase)
+                    + phrase_occurrences(&meta.body_tokens, phrase)
+                    == 0
+                {
+                    return false;
+                }
+            }
+            for phrase in &excluded_phrases {
+                if phrase_occurrences(&meta.title_tokens, phrase)
+                    + phrase_occurrences(&meta.body_tokens, phrase)
+                    > 0
+                {
+                    return false;
+                }
+            }
+            true
+        };
+        match candidates {
+            Some(ids) => ids.into_iter().filter(|id| matches(*id)).count(),
+            None => self.meta.keys().copied().filter(|id| matches(*id)).count(),
+        }
     }
 
     /// Run a query. Empty query returns no hits (the UI shows the
@@ -1036,6 +1223,56 @@ mod tests {
         s.add_tag(a, "docs", 100);
         s.add_tag(b, "home", 200);
         (s, a, b, c)
+    }
+
+    #[test]
+    fn count_matches_search_and_cache_invalidates_on_mutation() {
+        let (mut store, a, b, _c) = seeded();
+        store.set_pinned(a, true);
+        store.set_archived(b, true, 400);
+        let mut index = SearchIndex::build(&store);
+        // Every query shape: count is exactly search().len(),
+        // archived included, on first (uncached) and repeat
+        // (cached) asks alike.
+        for query in [
+            "markdown",
+            "mark",
+            "markdown -cookies",
+            "#docs",
+            "#docs -#home",
+            "is:pinned",
+            "is:archived",
+            "-is:archived",
+            "\"plain text\"",
+            "-\"plain text\"",
+            "markdown \"plain text\"",
+            "has:checklist",
+            "words:>3",
+            "notebook:missing",
+            "nothingmatches",
+            "",
+            "-",
+        ] {
+            assert_eq!(index.count(query), index.search(query).len(), "{query:?}");
+            assert_eq!(index.count(query), index.count(query), "cached {query:?}");
+        }
+        assert_eq!(index.count("is:archived"), 1, "archived counts");
+        // Cache never goes stale against the index: upsert
+        // and remove both invalidate.
+        assert_eq!(index.count("markdown"), 2);
+        let mut edited = store.note(b).unwrap().clone();
+        edited.body = "no match here".into();
+        edited.title = "Shopping".into();
+        index.upsert(&edited);
+        assert_eq!(index.count("markdown"), 1, "upsert invalidates");
+        index.remove(a);
+        assert_eq!(index.count("markdown"), 0, "remove invalidates");
+        // Trashing via upsert removes from the index/count.
+        let mut index = SearchIndex::build(&store);
+        assert_eq!(index.count("markdown"), 2);
+        store.trash(a, 500);
+        index.upsert(store.note(a).unwrap());
+        assert_eq!(index.count("markdown"), 1, "trashed never counts");
     }
 
     #[test]

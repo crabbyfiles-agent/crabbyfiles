@@ -965,6 +965,7 @@ fn validate_revision_attachment_ids(store: &Store) -> Result<()> {
     record_ids.extend(store.notebooks.iter().map(|n| n.id));
     record_ids.extend(store.notes.iter().map(|n| n.id));
     record_ids.extend(store.revisions.iter().map(|r| r.id));
+    record_ids.extend(store.saved_searches.iter().map(|s| s.id));
     let mut note_att_owner: HashMap<Id, Id> = HashMap::new();
     for note in &store.notes {
         for att in &note.attachments {

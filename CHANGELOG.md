@@ -29,8 +29,12 @@ AI-assisted. No new dependencies.
   `notes.delete_saved_search`,
   `notes.duplicate_saved_search` and
   `notes.move_saved_search` (catalog 1305 -> 1313), with
-  confirmation, audit (never the query text), undo tokens,
-  and match counts gated behind the body grant.
+  confirmation, audit (never the query text), undo tokens
+  (restore is gated, audited and fully validated against
+  forged/stale tokens), and match counts gated behind the
+  body grant. Live counts are count-only and cached in the
+  search index until it changes, never a full scored search
+  per sidebar row per frame.
 ### Notifications: focus-schedule manager dialog
 
 AI-assisted. No new dependencies.

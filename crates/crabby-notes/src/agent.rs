@@ -2245,6 +2245,10 @@ impl AgentApi {
     /// search. The saved-search run itself is also audited
     /// (id + name + result count, never the query text).
     pub fn run_saved_search(&mut self, id: Id, now: i64) -> Result<Vec<SearchHit>, String> {
+        // Read gate first, identically for known and unknown
+        // ids: looking the id up first would be an existence
+        // oracle (and audited a caller with no read grant).
+        self.read_gate()?;
         let Some(saved) = self.store.saved_search(id).cloned() else {
             self.log(
                 now,
@@ -2504,6 +2508,59 @@ impl AgentApi {
             "move it back to undo",
         );
         Ok(moved)
+    }
+
+    /// Restore a deleted saved search exactly (undo path).
+    /// Gated and audited like every other control verb, and
+    /// the record is fully validated by the store: a forged
+    /// or stale undo token cannot plant a record the loader
+    /// would refuse or collide with another record's id.
+    pub fn restore_saved_search(
+        &mut self,
+        record: SavedSearch,
+        index: usize,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        self.gate("restore_saved_search", confirmed, now)?;
+        self.check_input(
+            "restore_saved_search",
+            now,
+            "saved search name",
+            &record.name,
+            MAX_SAVED_SEARCH_NAME_BYTES,
+        )?;
+        self.check_input(
+            "restore_saved_search",
+            now,
+            "saved search query",
+            &record.query,
+            MAX_SAVED_SEARCH_QUERY_BYTES,
+        )?;
+        let id = record.id;
+        let name = record.name.clone();
+        match self.store.restore_saved_search(record, index) {
+            Ok(()) => {
+                self.log(
+                    now,
+                    "restore_saved_search",
+                    format!("restored saved search {id} {name:?}"),
+                    true,
+                    "delete the saved search to undo",
+                );
+                Ok(())
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "restore_saved_search",
+                    format!("refused: {e}"),
+                    false,
+                    "no state changed",
+                );
+                Err(e.to_string())
+            }
+        }
     }
 
     pub fn audit(&self) -> &[AuditEntry] {
@@ -3304,5 +3361,99 @@ mod tests {
         ] {
             assert!(names.contains(&v), "{v} in catalog");
         }
+    }
+
+    #[test]
+    fn saved_search_run_and_restore_gates_refuse_hostile_callers() {
+        let now = 1_700_000_100;
+        // No read grant: known and unknown ids refuse
+        // identically, with no audit entry either way (no
+        // existence oracle).
+        let mut api = demo_api(AgentPermissions {
+            can_read: false,
+            can_read_sensitive: false,
+            can_control: false,
+            require_confirmation: true,
+        });
+        let known = api.store.saved_searches[0].id;
+        let audit_before = api.audit().len();
+        let known_err = api.run_saved_search(known, now).unwrap_err();
+        let unknown_err = api.run_saved_search(999_999, now).unwrap_err();
+        assert_eq!(known_err, unknown_err);
+        assert_eq!(api.audit().len(), audit_before, "no audit without read");
+
+        // Restore is gated (read-only, then confirmation) and
+        // validated: hostile records refuse, audited, with
+        // nothing inserted.
+        let freed = api
+            .store
+            .create_saved_search("Restored", "#demo", now)
+            .unwrap();
+        let good = api.store.saved_search(freed).unwrap().clone();
+        assert!(api.store.delete_saved_search(freed));
+        assert!(
+            api.restore_saved_search(good.clone(), 0, true, now)
+                .is_err(),
+            "read-only refuses restore"
+        );
+        assert!(api.store.saved_search(freed).is_none());
+
+        let mut api = demo_api(AgentPermissions {
+            can_read: true,
+            can_read_sensitive: true,
+            can_control: true,
+            require_confirmation: true,
+        });
+        let freed = api
+            .store
+            .create_saved_search("Restored", "#demo", now)
+            .unwrap();
+        let good = api.store.saved_search(freed).unwrap().clone();
+        assert!(api.store.delete_saved_search(freed));
+        assert!(
+            api.restore_saved_search(good.clone(), 0, false, now)
+                .is_err(),
+            "confirmation required"
+        );
+        let note_id = api.store.notes[0].id;
+        for hostile in [
+            SavedSearch {
+                name: "a\tb".into(),
+                ..good.clone()
+            },
+            SavedSearch {
+                name: "n".repeat(513),
+                ..good.clone()
+            },
+            SavedSearch {
+                query: "-".into(),
+                ..good.clone()
+            },
+            SavedSearch {
+                query: "x ".repeat(5000),
+                ..good.clone()
+            },
+            SavedSearch {
+                created_at: now + 1,
+                ..good.clone()
+            },
+            SavedSearch {
+                id: note_id,
+                ..good.clone()
+            },
+        ] {
+            assert!(api.restore_saved_search(hostile, 0, true, now).is_err());
+            assert!(api.store.saved_search(freed).is_none(), "nothing planted");
+        }
+        api.restore_saved_search(good, 0, true, now).unwrap();
+        assert_eq!(api.store.saved_searches[0].id, freed);
+        assert!(api
+            .audit()
+            .iter()
+            .any(|e| e.action == "restore_saved_search" && e.ok));
+        assert!(api
+            .audit()
+            .iter()
+            .any(|e| e.action == "restore_saved_search" && !e.ok));
     }
 }

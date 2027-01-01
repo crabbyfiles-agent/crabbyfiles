@@ -154,6 +154,12 @@ pub enum Key {
     SaveCurrentSearch,
     UpdateToCurrent,
     SavedSearchName,
+    Open,
+    MoveUp,
+    MoveDown,
+    Previous,
+    Next,
+    SavedSearchesCount,
 }
 
 const EN: &[(Key, &str)] = &[
@@ -258,8 +264,14 @@ const EN: &[(Key, &str)] = &[
     (Key::SaveSearch, "+ Save"),
     (Key::NoSavedSearches, "No saved searches yet"),
     (Key::SaveCurrentSearch, "Save current search"),
-    (Key::UpdateToCurrent, "Use current query"),
+    (Key::UpdateToCurrent, "Update"),
     (Key::SavedSearchName, "Name for this saved search"),
+    (Key::Open, "Open"),
+    (Key::MoveUp, "Up"),
+    (Key::MoveDown, "Down"),
+    (Key::Previous, "Previous"),
+    (Key::Next, "Next"),
+    (Key::SavedSearchesCount, "saved searches"),
 ];
 const FR: &[(Key, &str)] = &[
     (Key::NewNote, "Nouvelle note"),
@@ -360,8 +372,14 @@ const FR: &[(Key, &str)] = &[
     (Key::SaveSearch, "+ Enregistrer"),
     (Key::NoSavedSearches, "Aucune recherche enregistrée"),
     (Key::SaveCurrentSearch, "Enregistrer la recherche"),
-    (Key::UpdateToCurrent, "Utiliser la requête actuelle"),
+    (Key::UpdateToCurrent, "Actualiser"),
     (Key::SavedSearchName, "Nom de cette recherche"),
+    (Key::Open, "Ouvrir"),
+    (Key::MoveUp, "Haut"),
+    (Key::MoveDown, "Bas"),
+    (Key::Previous, "Précédent"),
+    (Key::Next, "Suivant"),
+    (Key::SavedSearchesCount, "recherches enregistrées"),
 ];
 const DE: &[(Key, &str)] = &[
     (Key::NewNote, "Neue Notiz"),
@@ -462,8 +480,14 @@ const DE: &[(Key, &str)] = &[
     (Key::SaveSearch, "+ Speichern"),
     (Key::NoSavedSearches, "Noch keine gespeicherten Suchen"),
     (Key::SaveCurrentSearch, "Aktuelle Suche speichern"),
-    (Key::UpdateToCurrent, "Aktuelle Suche übernehmen"),
+    (Key::UpdateToCurrent, "Aktualisieren"),
     (Key::SavedSearchName, "Name für diese Suche"),
+    (Key::Open, "Öffnen"),
+    (Key::MoveUp, "Hoch"),
+    (Key::MoveDown, "Runter"),
+    (Key::Previous, "Zurück"),
+    (Key::Next, "Weiter"),
+    (Key::SavedSearchesCount, "gespeicherte Suchen"),
 ];
 const ES: &[(Key, &str)] = &[
     (Key::NewNote, "Nueva nota"),
@@ -564,8 +588,14 @@ const ES: &[(Key, &str)] = &[
     (Key::SaveSearch, "+ Guardar"),
     (Key::NoSavedSearches, "Sin búsquedas guardadas"),
     (Key::SaveCurrentSearch, "Guardar búsqueda actual"),
-    (Key::UpdateToCurrent, "Usar consulta actual"),
+    (Key::UpdateToCurrent, "Actualizar"),
     (Key::SavedSearchName, "Nombre para esta búsqueda"),
+    (Key::Open, "Abrir"),
+    (Key::MoveUp, "Subir"),
+    (Key::MoveDown, "Bajar"),
+    (Key::Previous, "Anterior"),
+    (Key::Next, "Siguiente"),
+    (Key::SavedSearchesCount, "búsquedas guardadas"),
 ];
 
 pub fn tr(locale: Locale, key: Key) -> &'static str {

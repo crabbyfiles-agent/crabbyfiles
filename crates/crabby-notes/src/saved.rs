@@ -68,6 +68,13 @@ pub enum SavedSearchError {
     TooMany,
     NotFound,
     BadTimestamp,
+    /// Restore-only: the record is not in canonical stored
+    /// form (padded name/query), so the loader would refuse it.
+    NonCanonical,
+    /// Restore-only: the id is zero, out of range, at/past
+    /// `next_id`, or already used by another record (note,
+    /// notebook, revision, attachment or saved search).
+    IdInUse,
 }
 
 impl fmt::Display for SavedSearchError {
@@ -101,6 +108,12 @@ impl fmt::Display for SavedSearchError {
             SavedSearchError::NotFound => write!(f, "no such saved search"),
             SavedSearchError::BadTimestamp => {
                 write!(f, "saved search timestamp out of range")
+            }
+            SavedSearchError::NonCanonical => {
+                write!(f, "saved search record is not in canonical form")
+            }
+            SavedSearchError::IdInUse => {
+                write!(f, "saved search id is already in use or out of range")
             }
         }
     }
@@ -240,6 +253,51 @@ impl Store {
         let before = self.saved_searches.len();
         self.saved_searches.retain(|s| s.id != id);
         self.saved_searches.len() != before
+    }
+
+    /// Restore a previously deleted saved search exactly
+    /// (same id, name, query, timestamps and display
+    /// position) — the undo path. The record is caller
+    /// supplied (an undo token can be forged or stale), so
+    /// it is judged by every rule the loader and save-side
+    /// validation apply, plus id uniqueness across the whole
+    /// shared id space: inserting anything less would wedge
+    /// later saves or collide with a live record.
+    pub fn restore_saved_search(&mut self, record: SavedSearch, index: usize) -> Result<()> {
+        if self.saved_searches.len() >= MAX_SAVED_SEARCHES {
+            return Err(SavedSearchError::TooMany);
+        }
+        if validate_saved_search_name(&record.name)? != record.name
+            || validate_saved_search_query(&record.query)? != record.query
+        {
+            return Err(SavedSearchError::NonCanonical);
+        }
+        if !valid_reminder_at(record.created_at)
+            || !valid_reminder_at(record.updated_at)
+            || record.updated_at < record.created_at
+        {
+            return Err(SavedSearchError::BadTimestamp);
+        }
+        if record.id == 0 || record.id > u64::MAX - 1_000_000 || record.id >= self.next_id {
+            return Err(SavedSearchError::IdInUse);
+        }
+        let id_taken = self.saved_searches.iter().any(|s| s.id == record.id)
+            || self.notebooks.iter().any(|n| n.id == record.id)
+            || self
+                .notes
+                .iter()
+                .any(|n| n.id == record.id || n.attachments.iter().any(|a| a.id == record.id))
+            || self
+                .revisions
+                .iter()
+                .any(|r| r.id == record.id || r.attachments.iter().any(|a| a.id == record.id));
+        if id_taken {
+            return Err(SavedSearchError::IdInUse);
+        }
+        self.check_name_free(&record.name, None)?;
+        let at = index.min(self.saved_searches.len());
+        self.saved_searches.insert(at, record);
+        Ok(())
     }
 
     /// Copy a saved search under a fresh unique name
@@ -405,7 +463,10 @@ pub fn suggested_saved_search_name(query: &str) -> String {
 /// notes are never indexed, so they never count; archived
 /// matches do, matching ordinary search.
 pub fn saved_search_match_count(index: &SearchIndex, saved: &SavedSearch) -> usize {
-    index.search(&saved.query).len()
+    // Count-only, cached in the index until it changes: the
+    // sidebar/panel ask every frame, so this must never run
+    // a full scored/snippet search per row.
+    index.count(&saved.query)
 }
 
 #[cfg(test)]
@@ -539,6 +600,126 @@ mod tests {
     }
 
     #[test]
+    fn restore_saved_search_refuses_hostile_records() {
+        let mut store = demo_store(NOW);
+        let note_id = store.notes[0].id;
+        let notebook_id = store.notebooks[0].id;
+        // A genuine deleted record: allocated id, now free.
+        let freed = store.create_saved_search("Restored", "#demo", NOW).unwrap();
+        let good = store.saved_search(freed).unwrap().clone();
+        assert!(store.delete_saved_search(freed));
+        // A genuine deleted record restores at its position.
+        store.restore_saved_search(good.clone(), 0).unwrap();
+        assert_eq!(store.saved_searches[0].id, good.id);
+        assert!(store.delete_saved_search(good.id));
+
+        let hostile = [
+            // Control / empty / over-cap / padded name.
+            SavedSearch {
+                name: "a\tb".into(),
+                ..good.clone()
+            },
+            SavedSearch {
+                name: "  ".into(),
+                ..good.clone()
+            },
+            SavedSearch {
+                name: "n".repeat(513),
+                ..good.clone()
+            },
+            SavedSearch {
+                name: " Padded ".into(),
+                ..good.clone()
+            },
+            // Empty / clauseless / over-cap / control query.
+            SavedSearch {
+                query: "  ".into(),
+                ..good.clone()
+            },
+            SavedSearch {
+                query: "-".into(),
+                ..good.clone()
+            },
+            SavedSearch {
+                query: "x ".repeat(5000),
+                ..good.clone()
+            },
+            SavedSearch {
+                query: "a\nb".into(),
+                ..good.clone()
+            },
+            // Reversed / out-of-range timestamps.
+            SavedSearch {
+                created_at: NOW + 1,
+                ..good.clone()
+            },
+            SavedSearch {
+                created_at: -1,
+                updated_at: -1,
+                ..good.clone()
+            },
+            // Id collisions across the shared id space, and
+            // ids the allocator has not issued yet.
+            SavedSearch {
+                id: note_id,
+                ..good.clone()
+            },
+            SavedSearch {
+                id: notebook_id,
+                ..good.clone()
+            },
+            SavedSearch {
+                id: store.saved_searches[0].id,
+                ..good.clone()
+            },
+            SavedSearch {
+                id: 0,
+                ..good.clone()
+            },
+            SavedSearch {
+                id: store.next_id,
+                ..good.clone()
+            },
+            SavedSearch {
+                id: store.next_id + 100,
+                ..good.clone()
+            },
+            // Duplicate name (case-insensitive).
+            SavedSearch {
+                name: store.saved_searches[0].name.to_uppercase(),
+                ..good.clone()
+            },
+        ];
+        for record in hostile {
+            let before = store.saved_searches.len();
+            assert!(
+                store.restore_saved_search(record, 0).is_err(),
+                "hostile restore must refuse"
+            );
+            assert_eq!(store.saved_searches.len(), before, "nothing inserted");
+        }
+        // Cap-full library refuses even a valid record.
+        let mut full = Store::new();
+        let freed = full.create_saved_search("Freed", "x", NOW).unwrap();
+        assert!(full.delete_saved_search(freed));
+        for i in 0..MAX_SAVED_SEARCHES {
+            full.create_saved_search(&format!("s{i}"), "x", NOW)
+                .unwrap();
+        }
+        let extra = SavedSearch {
+            id: freed,
+            name: "One more".into(),
+            query: "x".into(),
+            created_at: NOW,
+            updated_at: NOW,
+        };
+        assert_eq!(
+            full.restore_saved_search(extra, 0),
+            Err(SavedSearchError::TooMany)
+        );
+    }
+
+    #[test]
     fn match_count_is_live_and_excludes_trash() {
         let mut store = demo_store(NOW);
         let id = store.create_saved_search("Demo", "#demo", NOW).unwrap();
@@ -552,5 +733,17 @@ mod tests {
         store.trash(victim, NOW);
         let index = SearchIndex::build(&store);
         assert_eq!(saved_search_match_count(&index, &saved), before - 1);
+        // Archived matches still count (ordinary search
+        // includes them); only trash is excluded.
+        let mut store = demo_store(NOW);
+        let id = store.create_saved_search("Demo", "#demo", NOW).unwrap();
+        let saved = store.saved_search(id).unwrap().clone();
+        let index = SearchIndex::build(&store);
+        let before = saved_search_match_count(&index, &saved);
+        let victim = index.search("#demo")[0].note_id;
+        store.set_archived(victim, true, NOW);
+        let index = SearchIndex::build(&store);
+        assert_eq!(saved_search_match_count(&index, &saved), before);
+        assert_eq!(before, index.search("#demo").len());
     }
 }
