@@ -592,6 +592,26 @@ and does not imply that every planned asset shipped.
       frame hash, alive at end (RSS 28,812 / 29,004 kB).
       Hands-on smoke in a real desktop session is still
       owed, so this box stays unchecked.)
+      (2026-12-31 paste-conflict depth partial, main
+      `eb094e303`: offline release `crabbyfiles`
+      (cargo-fresh) under Xvfb 1280x800, fresh HOME, wizard
+      suppressed, index/nearby disabled, fixture
+      `alpha.txt` (SOURCE-v1) plus `sub/alpha.txt`
+      (DEST-OLD), synthetic X11 `XSendEvent` keys,
+      filesystem assertions, run twice with identical
+      outcomes: 5/5 checks both runs — Ctrl+C, navigate
+      into `sub`, Ctrl+V raised the conflict dialog and
+      K (Keep both) created `alpha (1).txt` with SOURCE-v1
+      while `alpha.txt` stayed DEST-OLD; repeating the
+      paste and answering R (Replace) made
+      `sub/alpha.txt` SOURCE-v1 with the replaced
+      DEST-OLD retained in a `.crabby-replaced-*` undo
+      backup directory; after editing the source to
+      SOURCE-v2, repeating the paste and answering S
+      (Skip) left `sub/alpha.txt` at SOURCE-v1, alive at
+      end (RSS 30,588 / 30,584 kB). Hands-on smoke in a
+      real desktop session is still owed, so this box
+      stays unchecked.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
