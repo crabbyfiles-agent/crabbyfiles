@@ -1200,6 +1200,42 @@ and does not imply that every planned asset shipped.
       unchecked; the icon-cache
       `index.theme` gap named earlier
       also remains.)
+      (2026-12-31 real-binary
+      embedded-terminal-depth partial,
+      main `300ec91b5`: offline release
+      `crabbyfiles` (cargo-fresh) under
+      Xvfb 1280x800, fresh HOME, wizard
+      suppressed, index/nearby/watch
+      disabled, `SHELL=/bin/sh`,
+      alpha/beta fixture, synthetic X11
+      `XSendEvent` keys, raw-frame
+      SHA-256 hashes (ffmpeg x11grab)
+      and on-disk assertions, run twice
+      with identical outcomes, 10/10
+      checks both runs — Ctrl+`
+      opened the embedded terminal
+      panel (frame changed), typing
+      `touch made57.txt` in the PTY
+      shell created the file in the
+      fixture folder (terminal cwd is
+      the browsed folder), `echo
+      crabby57marker` changed the
+      frame, `mkdir sub57` created the
+      directory in the fixture,
+      Ctrl+` closed the panel (frame
+      changed), Ctrl+` reopened it
+      (frame changed) and `touch
+      made57b.txt` created that file
+      too, alive at end (RSS 28,992 /
+      28,828 kB). Frame hashes differ
+      between runs (shell prompt), so
+      outcomes, not hashes, are the
+      identical part. Hands-on smoke
+      in a real desktop session is
+      still owed, so this box stays
+      unchecked; the icon-cache
+      `index.theme` gap named earlier
+      also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
