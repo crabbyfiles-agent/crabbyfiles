@@ -3677,6 +3677,37 @@ and does not imply that every planned asset shipped.
       part. Hands-on smoke in a real desktop session is still
       owed, so this box stays unchecked; the icon-cache
       `index.theme` gap named earlier also remains.)
+      (2027-01-01 context-menu-item-pointer-execution-depth
+      partial, main `ee1879584`: offline release `crabbyfiles`
+      cargo-fresh under Xvfb 1280x800, fresh HOME, wizard
+      suppressed, index/nearby/watch disabled, scratch fixture
+      `alpha.txt` 104,000 B / `beta.txt` 84,000 B +
+      `sub/inner.txt` 97,500 B, synthetic X11 `XSendEvent`
+      button-3 + button-1 clicks at layout-derived row/menu
+      coordinates (content top 134, row height 40, folders
+      first; menu clamped to y=8, Copy Path row center y=212,
+      Copy Name row center y=244), raw-frame SHA-256 hashes
+      (ffmpeg x11grab grayscale), external X CLIPBOARD readback
+      and on-disk assertions, run twice with identical
+      outcomes: 10/10 checks both runs — baseline stable,
+      right-click on `alpha.txt` opened the context menu
+      (frame distinct from baseline), pointer click on the
+      Copy Path row closed the menu (frame distinct from
+      menu) and the X CLIPBOARD selection externally read
+      back the exact alpha path, right-click on `beta.txt`
+      reopened the menu (frame distinct from the closed
+      frame), pointer click on the Copy Name row closed the
+      menu (frame distinct from menu) and the clipboard
+      externally read back exactly `beta.txt`, settled
+      stable, fixture byte-identical, alive at end (RSS
+      25,812 / 29,484 kB). Executing context-menu items by
+      pointer click is now measured, closing the gap named
+      in the right-click entry above. Frame hashes differ
+      between runs because the scratch path shown in the
+      window differs; outcomes are the identical part.
+      Hands-on smoke in a real desktop session is still
+      owed, so this box stays unchecked; the icon-cache
+      `index.theme` gap named earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
