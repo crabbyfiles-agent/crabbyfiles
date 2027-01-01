@@ -3493,6 +3493,48 @@ and does not imply that every planned asset shipped.
       owed, so this box stays unchecked;
       the icon-cache `index.theme` gap
       named earlier also remains.)
+      (2027-01-01 alt-drag-link-depth
+      proof, main `1d11150a2`: offline
+      release `crabbyfiles` (cargo-fresh)
+      under Xvfb 1280x800, fresh HOME,
+      wizard suppressed,
+      index/nearby/watch disabled, scratch
+      fixture `alpha.txt` 104,000 B /
+      `beta.txt` 84,000 B plus
+      `sub/keeper.txt`, synthetic X11
+      `XSendEvent` button press, motion
+      steps and release with Alt held in
+      the press, motion and release state
+      (layout-derived row coordinates),
+      raw-frame SHA-256 hashes (ffmpeg
+      x11grab, grayscale) and on-disk
+      assertions, run twice with
+      identical outcomes, 12/12 checks
+      both runs — baseline frame stable,
+      press on the alpha row and motion
+      onto the `sub` folder row changed
+      the frame (drag hover), release
+      created `sub/alpha.txt` as a
+      symlink with the relative target
+      `../alpha.txt` (read back
+      externally) resolving to the source
+      bytes, source intact and not a
+      link, beta and keeper untouched,
+      settled frame stable and distinct
+      from baseline, alive at end (RSS
+      29,724 / 29,840 kB). This closes
+      the Alt-drag link gap named in the
+      pointer-drag proof (#3190); a
+      second in-session drag remains
+      unexercised under synthetic events.
+      Frame hashes differ between runs
+      because the scratch path shown in
+      the window differs; outcomes are
+      the identical part. Hands-on smoke
+      in a real desktop session is still
+      owed, so this box stays unchecked;
+      the icon-cache `index.theme` gap
+      named earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
