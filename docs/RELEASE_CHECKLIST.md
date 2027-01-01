@@ -4032,6 +4032,38 @@ and does not imply that every planned asset shipped.
       Hands-on smoke in a real desktop session is still
       owed, so this box stays unchecked; the icon-cache
       `index.theme` gap named earlier also remains.)
+      (2027-01-01 topbar-toggle-pointer-depth partial,
+      main `82f23c981`: offline release `crabbyfiles`
+      cargo-fresh under Xvfb 1280x800 (window 1180x760),
+      fresh HOME, wizard suppressed, index/nearby/watch
+      disabled, scratch fixture alpha 104,000 B / beta
+      84,000 B + sub/inner 97,500 B, synthetic X11
+      `XSendEvent` button-1 clicks on the top-bar toggle
+      buttons (centers offset from the view-button
+      centers measured in the entry above and verified
+      by the persisted state each click produced: Theme
+      x=845, Preview x=931, Dual x=1013, y=21), raw-frame
+      SHA-256 hashes (ffmpeg x11grab grayscale),
+      external settings.toml readback, and on-disk
+      assertions, run twice with identical outcomes:
+      10/10 checks both runs — baseline stable, Theme
+      click frame distinct with `theme = "dark"`
+      persisted (no theme key before, seeded HOME),
+      Preview click distinct with `preview_pane` true
+      to false, Dual click distinct with `dual_pane`
+      false to true, Dual click again distinct back to
+      false, Preview click again distinct back to true,
+      Theme click again distinct with `theme = "light"`
+      persisted, settled stable, fixture byte-identical,
+      alive at end (RSS 28,732 / 28,300 kB). Frame
+      hashes differ between runs because the scratch
+      path shown differs; outcomes are the identical
+      part. This closes the top-bar Theme/Preview/Dual
+      toggle pointer gap (view buttons measured in the
+      entry above). Hands-on smoke in a real desktop
+      session is still owed, so this box stays
+      unchecked; the icon-cache `index.theme` gap named
+      earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
