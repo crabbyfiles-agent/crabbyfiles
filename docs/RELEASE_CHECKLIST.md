@@ -3593,6 +3593,60 @@ and does not imply that every planned asset shipped.
       stays unchecked; the icon-cache
       `index.theme` gap named earlier
       also remains.)
+      (2027-01-01 double-click-depth
+      proof, main `bc5a34393`: offline
+      release `crabbyfiles` (cargo-
+      fresh) under Xvfb 1280x800,
+      fresh HOME, wizard suppressed,
+      index/nearby/watch disabled,
+      scratch fixture `alpha.txt`
+      117,000 B / `beta.txt` 96,000 B
+      plus `sub/inner.txt` 99,000 B,
+      synthetic X11 `XSendEvent`
+      button clicks at layout-derived
+      row coordinates (content top
+      134, row height 40, folders
+      first) and Alt+Left keys, raw-
+      frame SHA-256 hashes (ffmpeg
+      x11grab, grayscale) and on-disk
+      assertions, run twice with
+      identical outcomes, 10/10 checks
+      both runs — baseline frame
+      stable across two captures,
+      single click on the alpha row
+      selected it (frame changed), a
+      second click on alpha after a
+      0.9 s wait past the 650 ms
+      double-click window did not open
+      it (exact select frame), double-
+      click on the `sub` folder row
+      navigated in (frame distinct
+      from baseline and select), in-
+      sub frame settled stable,
+      Alt+Left returned (frame
+      distinct from in-sub), double-
+      click on `sub` again navigated
+      in again (frame distinct from
+      the back frame), Alt+Left
+      returned again, fixture byte-
+      identical, alive at end (RSS
+      29,520 / 29,456 kB). Pointer
+      double-click folder navigation
+      and the slow-click no-open guard
+      are now measured; double-
+      clicking a file was not
+      exercised, since that would
+      launch a handler and nothing
+      outside scratch may launch.
+      Frame hashes differ between runs
+      because the scratch path shown
+      in the window differs; outcomes
+      are the identical part. Hands-on
+      smoke in a real desktop session
+      is still owed, so this box stays
+      unchecked; the icon-cache
+      `index.theme` gap named earlier
+      also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
