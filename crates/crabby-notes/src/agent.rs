@@ -425,7 +425,7 @@ impl AgentApi {
                     "read_note",
                     format!(
                         "read body of note {id} {:?} ({} words)",
-                        note.display_title(),
+                        crate::bounded::bounded_echo(note.display_title()),
                         note.word_count()
                     ),
                     true,
@@ -574,7 +574,11 @@ impl AgentApi {
         self.log(
             now,
             "tag_merge_apply",
-            format!("#{from_tag} merged into #{to_tag} on {changed} note(s)"),
+            format!(
+                "#{from_tag:?} merged into #{to_tag:?} on {changed} note(s)",
+                from_tag = crate::bounded::bounded_echo(from_tag),
+                to_tag = crate::bounded::bounded_echo(to_tag)
+            ),
             true,
             "retag back to undo; trashed notes untouched",
         );
@@ -1059,7 +1063,10 @@ impl AgentApi {
         self.log(
             now,
             "create_note",
-            format!("note {id} {title:?} created"),
+            format!(
+                "note {id} {title:?} created",
+                title = crate::bounded::bounded_echo(title)
+            ),
             true,
             "trash the note to undo",
         );
@@ -1125,9 +1132,9 @@ impl AgentApi {
             "update_note",
             format!(
                 "note {id} {:?} ({} words) -> {:?} ({} words){link_note}",
-                before.display_title(),
+                crate::bounded::bounded_echo(before.display_title()),
                 before.word_count(),
-                title.unwrap_or_else(|| before.display_title()),
+                crate::bounded::bounded_echo(title.unwrap_or_else(|| before.display_title())),
                 body.map(crate::markdown::word_count)
                     .unwrap_or_else(|| before.word_count())
             ),
@@ -1159,7 +1166,11 @@ impl AgentApi {
             self.log(
                 now,
                 "add_tag",
-                format!("note {id} {title:?} tagged {tag:?}"),
+                format!(
+                    "note {id} {title:?} tagged {tag:?}",
+                    title = crate::bounded::bounded_echo(title),
+                    tag = crate::bounded::bounded_echo(tag)
+                ),
                 true,
                 "remove the tag to undo",
             );
@@ -1168,11 +1179,17 @@ impl AgentApi {
             self.log(
                 now,
                 "add_tag",
-                format!("cannot tag note {id} with {tag:?}"),
+                format!(
+                    "cannot tag note {id} with {tag:?}",
+                    tag = crate::bounded::bounded_echo(tag)
+                ),
                 false,
                 "no state changed",
             );
-            Err(format!("cannot tag note {id} with {tag:?}"))
+            Err(format!(
+                "cannot tag note {id} with {tag:?}",
+                tag = crate::bounded::bounded_echo(tag)
+            ))
         }
     }
 
@@ -1190,7 +1207,11 @@ impl AgentApi {
             self.log(
                 now,
                 "remove_tag",
-                format!("note {id} {title:?} untagged {tag:?}"),
+                format!(
+                    "note {id} {title:?} untagged {tag:?}",
+                    title = crate::bounded::bounded_echo(title),
+                    tag = crate::bounded::bounded_echo(tag)
+                ),
                 true,
                 "add the tag back to undo",
             );
@@ -1199,11 +1220,17 @@ impl AgentApi {
             self.log(
                 now,
                 "remove_tag",
-                format!("note {id} has no tag {tag:?}"),
+                format!(
+                    "note {id} has no tag {tag:?}",
+                    tag = crate::bounded::bounded_echo(tag)
+                ),
                 false,
                 "no state changed",
             );
-            Err(format!("note {id} has no tag {tag:?}"))
+            Err(format!(
+                "note {id} has no tag {tag:?}",
+                tag = crate::bounded::bounded_echo(tag)
+            ))
         }
     }
 
@@ -1220,7 +1247,10 @@ impl AgentApi {
             self.log(
                 now,
                 "set_pinned",
-                format!("note {id} {title:?} pinned={pinned}"),
+                format!(
+                    "note {id} {title:?} pinned={pinned}",
+                    title = crate::bounded::bounded_echo(title)
+                ),
                 true,
                 "set pinned back to undo",
             );
@@ -1250,7 +1280,10 @@ impl AgentApi {
             self.log(
                 now,
                 "set_archived",
-                format!("note {id} {title:?} archived={archived}"),
+                format!(
+                    "note {id} {title:?} archived={archived}",
+                    title = crate::bounded::bounded_echo(title)
+                ),
                 true,
                 "set archived back to undo",
             );
@@ -1284,7 +1317,10 @@ impl AgentApi {
         self.log(
             now,
             "trash_note",
-            format!("note {id} {title:?} moved to Trash"),
+            format!(
+                "note {id} {title:?} moved to Trash",
+                title = crate::bounded::bounded_echo(title)
+            ),
             true,
             "restore the note to undo",
         );
@@ -1298,7 +1334,10 @@ impl AgentApi {
             self.log(
                 now,
                 "restore_note",
-                format!("note {id} {title:?} restored"),
+                format!(
+                    "note {id} {title:?} restored",
+                    title = crate::bounded::bounded_echo(title)
+                ),
                 true,
                 "trash or archive it again to undo",
             );
@@ -1338,7 +1377,10 @@ impl AgentApi {
         self.log(
             now,
             "create_notebook",
-            format!("notebook {id} {name:?} created"),
+            format!(
+                "notebook {id} {name:?} created",
+                name = crate::bounded::bounded_echo(name)
+            ),
             true,
             "delete the notebook (notes unfile) to undo",
         );
@@ -1369,7 +1411,11 @@ impl AgentApi {
             self.log(
                 now,
                 "rename_notebook",
-                format!("notebook {id} {before:?} -> {name:?}"),
+                format!(
+                    "notebook {id} {before:?} -> {name:?}",
+                    before = crate::bounded::bounded_echo(before),
+                    name = crate::bounded::bounded_echo(name)
+                ),
                 true,
                 "rename it back to undo",
             );
@@ -1378,11 +1424,17 @@ impl AgentApi {
             self.log(
                 now,
                 "rename_notebook",
-                format!("cannot rename notebook {id} to {name:?}"),
+                format!(
+                    "cannot rename notebook {id} to {name:?}",
+                    name = crate::bounded::bounded_echo(name)
+                ),
                 false,
                 "no state changed",
             );
-            Err(format!("cannot rename notebook {id} to {name:?}"))
+            Err(format!(
+                "cannot rename notebook {id} to {name:?}",
+                name = crate::bounded::bounded_echo(name)
+            ))
         }
     }
 
@@ -1475,7 +1527,7 @@ impl AgentApi {
             "read_revision",
             format!(
                 "read revision {revision_id} of note {note_id} {:?} ({} words)",
-                revision.title,
+                crate::bounded::bounded_echo(&revision.title),
                 revision.word_count()
             ),
             true,
@@ -1571,14 +1623,14 @@ impl AgentApi {
             match id {
                 Some(rev) => format!(
                     "note {note_id} {:?} snapshotted as revision {rev}{}",
-                    note.display_title(),
+                    crate::bounded::bounded_echo(note.display_title()),
                     label
-                        .map(|l| format!(" labelled {l:?}"))
+                        .map(|l| format!(" labelled {l:?}", l = crate::bounded::bounded_echo(l)))
                         .unwrap_or_default()
                 ),
                 None => format!(
                     "note {note_id} {:?} unchanged since newest revision; no snapshot taken",
-                    note.display_title()
+                    crate::bounded::bounded_echo(note.display_title())
                 ),
             },
             true,
@@ -1639,9 +1691,9 @@ impl AgentApi {
             "restore_revision",
             format!(
                 "note {note_id} {:?} ({} words) restored from revision {revision_id} {:?} ({} words){link_note}",
-                old_title,
+                crate::bounded::bounded_echo(old_title),
                 note.word_count(),
-                revision.title,
+                crate::bounded::bounded_echo(&revision.title),
                 revision.word_count()
             ),
             true,
@@ -1684,7 +1736,7 @@ impl AgentApi {
                     "restore_revision_as_new_note",
                     format!(
                         "revision {revision_id} of note {note_id} {:?} restored as new note {new_id} ({} words)",
-                        revision.title,
+                        crate::bounded::bounded_echo(&revision.title),
                         revision.word_count()
                     ),
                     true,
@@ -1796,7 +1848,10 @@ impl AgentApi {
             "rename_tag",
             format!(
                 "tag {old:?} -> {new:?}: {} notes changed, {} merged",
-                report.notes_changed, report.merged
+                report.notes_changed,
+                report.merged,
+                old = crate::bounded::bounded_echo(old),
+                new = crate::bounded::bounded_echo(new)
             ),
             ok,
             if report.merged == 0 {
@@ -1808,7 +1863,10 @@ impl AgentApi {
         if ok {
             Ok(report)
         } else {
-            Err(format!("no notes carry tag {old:?} (or rename is a no-op)"))
+            Err(format!(
+                "no notes carry tag {old:?} (or rename is a no-op)",
+                old = crate::bounded::bounded_echo(old)
+            ))
         }
     }
 
@@ -1825,14 +1883,21 @@ impl AgentApi {
         self.log(
             now,
             "delete_tag",
-            format!("tag {tag:?} removed from {} notes", report.notes_changed),
+            format!(
+                "tag {tag:?} removed from {} notes",
+                report.notes_changed,
+                tag = crate::bounded::bounded_echo(tag)
+            ),
             ok,
             "re-add the tag to the affected notes to undo",
         );
         if ok {
             Ok(report)
         } else {
-            Err(format!("no notes carry tag {tag:?}"))
+            Err(format!(
+                "no notes carry tag {tag:?}",
+                tag = crate::bounded::bounded_echo(tag)
+            ))
         }
     }
 
@@ -1853,7 +1918,7 @@ impl AgentApi {
                 "delete_notebook",
                 format!(
                     "notebook {id} {:?} deleted; {unfiled} notes unfiled",
-                    name.unwrap_or_default()
+                    crate::bounded::bounded_echo(name.unwrap_or_default())
                 ),
                 true,
                 "recreate the notebook and move notes back to undo",
@@ -1895,7 +1960,7 @@ impl AgentApi {
                 "move_note",
                 format!(
                     "note {id} {:?} moved to notebook {notebook_id:?}",
-                    self.title_of(id)
+                    crate::bounded::bounded_echo(self.title_of(id))
                 ),
                 true,
                 "move it back to undo",
@@ -1969,12 +2034,16 @@ impl AgentApi {
             self.log(
                 now,
                 "create_from_template",
-                format!("unknown template {template:?}"),
+                format!(
+                    "unknown template {template:?}",
+                    template = crate::bounded::bounded_echo(template)
+                ),
                 false,
                 "no state changed",
             );
             return Err(format!(
-                "unknown template {template:?}; use meeting|daily-journal|project|reading"
+                "unknown template {template:?}; use meeting|daily-journal|project|reading",
+                template = crate::bounded::bounded_echo(template)
             ));
         };
         if let Some(nb) = notebook_id {
@@ -2087,7 +2156,7 @@ impl AgentApi {
             "set_reminder",
             format!(
                 "note {id} {:?} reminder set to {at} (was {before:?})",
-                self.title_of(id)
+                crate::bounded::bounded_echo(self.title_of(id))
             ),
             true,
             "set the previous reminder (or clear it) to undo",
@@ -2116,12 +2185,16 @@ impl AgentApi {
             self.log(
                 now,
                 "set_recurring_reminder",
-                format!("bad freq {freq:?}"),
+                format!(
+                    "bad freq {freq:?}",
+                    freq = crate::bounded::bounded_echo(freq)
+                ),
                 false,
                 "no state changed",
             );
             return Err(format!(
-                "unknown reminder frequency {freq:?}; use daily|weekly|monthly|yearly"
+                "unknown reminder frequency {freq:?}; use daily|weekly|monthly|yearly",
+                freq = crate::bounded::bounded_echo(freq)
             ));
         };
         let mut repeat = ReminderRepeat::new(freq, interval, at);
@@ -2142,7 +2215,7 @@ impl AgentApi {
             "set_recurring_reminder",
             format!(
                 "note {id} {:?} reminder {at} repeats {} (was {before:?})",
-                self.title_of(id),
+                crate::bounded::bounded_echo(self.title_of(id)),
                 repeat.label()
             ),
             true,
@@ -2160,7 +2233,7 @@ impl AgentApi {
                 "clear_reminder",
                 format!(
                     "note {id} {:?} reminder cleared (was {before:?})",
-                    self.title_of(id)
+                    crate::bounded::bounded_echo(self.title_of(id))
                 ),
                 true,
                 "set the reminder again to undo",
@@ -2193,7 +2266,7 @@ impl AgentApi {
                 "set_reminder_done",
                 format!(
                     "note {id} {:?} reminder done={done} -> {:?}",
-                    self.title_of(id),
+                    crate::bounded::bounded_echo(self.title_of(id)),
                     self.store.note(id).and_then(|n| n.reminder)
                 ),
                 true,
@@ -2578,16 +2651,17 @@ fn parse_view(view: &str) -> Result<View, String> {
         "trash" => View::Trash,
         other => {
             if let Some(id) = other.strip_prefix("notebook:") {
-                View::Notebook(
-                    id.parse()
-                        .map_err(|_| format!("bad notebook id in view {view:?}"))?,
-                )
+                View::Notebook(id.parse().map_err(|_| {
+                    format!(
+                        "bad notebook id in view {view:?}",
+                        view = crate::bounded::bounded_echo(view)
+                    )
+                })?)
             } else if let Some(tag) = other.strip_prefix("tag:") {
                 View::Tag(crate::model::normalize_tag(tag))
             } else {
                 return Err(format!(
-                    "unknown view {view:?}; use all|pinned|reminders|unfiled|archived|trash|notebook:<id>|tag:<tag>"
-                ));
+                    "unknown view {view:?}; use all|pinned|reminders|unfiled|archived|trash|notebook:<id>|tag:<tag>", view = crate::bounded::bounded_echo(view)));
             }
         }
     })
@@ -2600,6 +2674,40 @@ mod tests {
 
     fn demo_api(perms: AgentPermissions) -> AgentApi {
         AgentApi::new(demo_store(1_700_000_000), perms)
+    }
+
+    #[test]
+    fn tag_merge_audit_detail_escapes_controls() {
+        let now = 1_700_000_100;
+        let mut api = demo_api(AgentPermissions {
+            can_read: true,
+            can_read_sensitive: true,
+            can_control: true,
+            require_confirmation: true,
+        });
+        let from = "evil\nforged\u{1b}[31m";
+        if let Some(note) = api.store.notes.iter_mut().find(|n| !n.trashed) {
+            note.tags = vec![from.to_string()];
+        }
+        assert_eq!(api.tag_merge_apply(from, "ok\nnext", true, now).unwrap(), 1);
+        let detail = &api.audit().last().unwrap().detail;
+        assert!(!detail.contains('\n'), "{detail}");
+        assert!(!detail.contains('\u{1b}'), "{detail}");
+        assert!(detail.contains("\\n"), "{detail}");
+        assert!(detail.contains("#\"evil"), "{detail}");
+        // Short values stand verbatim inside the Debug quotes.
+        if let Some(note) = api.store.notes.iter_mut().find(|n| !n.trashed) {
+            note.tags = vec!["projects".into()];
+        }
+        assert_eq!(
+            api.tag_merge_apply("projects", "project", true, now)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            api.audit().last().unwrap().detail,
+            "#\"projects\" merged into #\"project\" on 1 note(s)"
+        );
     }
 
     #[test]
@@ -2698,6 +2806,38 @@ mod tests {
             .all(|e| e.detail.chars().count() <= MAX_AUDIT_DETAIL_CHARS + 16));
         // Search audit carries length, never the query text.
         assert!(api.audit().iter().all(|e| !e.detail.contains("zebra")));
+    }
+
+    #[test]
+    fn hostile_echoes_are_bounded_in_errors_and_audit() {
+        let mut api = demo_api(AgentPermissions {
+            can_read: true,
+            can_read_sensitive: true,
+            can_control: true,
+            require_confirmation: false,
+        });
+        let now = 1_700_000_100;
+        let huge = "x".repeat(100_000);
+        // Uncapped agent inputs echoed in refusals stay bounded.
+        let err = api
+            .create_from_template(&huge, None, "today", true, now)
+            .unwrap_err();
+        assert!(err.chars().count() < 220, "bounded: {}", err.len());
+        assert!(err.contains('…'));
+        let err = parse_view(&huge).unwrap_err();
+        assert!(err.chars().count() < 260);
+        assert!(err.contains('…'));
+        // Audit details carry the bounded echo, not the input.
+        assert!(api
+            .audit()
+            .iter()
+            .all(|e| e.detail.chars().count() <= MAX_AUDIT_DETAIL_CHARS + 16));
+        assert!(api.audit().iter().all(|e| !e.detail.contains(&huge)));
+        // Short values stand verbatim inside the Debug quotes.
+        let err = api
+            .create_from_template("nope", None, "today", true, now)
+            .unwrap_err();
+        assert!(err.contains("\"nope\""), "{err}");
     }
 
     #[test]

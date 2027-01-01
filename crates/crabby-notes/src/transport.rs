@@ -236,7 +236,12 @@ pub fn parse_state(text: &str) -> Result<SyncState> {
                 }
                 base_text = Some(String::new());
             }
-            _ => return Err(err(format!("malformed sync-state line: {line:?}"))),
+            _ => {
+                return Err(err(format!(
+                    "malformed sync-state line: {line:?}",
+                    line = crate::bounded::bounded_echo(line)
+                )))
+            }
         }
     }
     if base_text.is_some() {

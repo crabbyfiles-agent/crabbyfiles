@@ -482,7 +482,10 @@ pub fn apply_tag_merge(store: &mut Store, from_tag: &str, to_tag: &str) -> Resul
         }
     }
     if changed == 0 {
-        return Err(format!("no live note carries #{from}"));
+        return Err(format!(
+            "no live note carries #{from:?}",
+            from = crate::bounded::bounded_echo(from)
+        ));
     }
     Ok(changed)
 }
@@ -665,6 +668,21 @@ mod tests {
         assert!(store.notes[1].tags.contains(&"project".to_string()));
         assert!(apply_tag_merge(&mut store, "project", "project").is_err());
         assert!(apply_tag_merge(&mut store, "nope", "project").is_err());
+    }
+
+    #[test]
+    fn tag_merge_error_escapes_controls_and_bounds() {
+        let mut store = demo_store(1_800_000_000);
+        let err = apply_tag_merge(&mut store, "evil\nforged\u{1b}[31m", "ok").unwrap_err();
+        assert!(!err.contains('\n'), "{err}");
+        assert!(!err.contains('\u{1b}'), "{err}");
+        assert!(err.contains("\\n"), "{err}");
+        let err = apply_tag_merge(&mut store, &"x".repeat(5_000), "ok").unwrap_err();
+        assert!(err.contains(&format!("{}…", "x".repeat(128))), "{err}");
+        assert!(!err.contains(&"x".repeat(129)), "{err}");
+        // Short values stand verbatim inside the Debug quotes.
+        let err = apply_tag_merge(&mut store, "nope", "ok").unwrap_err();
+        assert_eq!(err, "no live note carries #\"nope\"");
     }
 
     #[test]

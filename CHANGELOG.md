@@ -6,6 +6,28 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Notes: bounded hostile-input echoes
+
+AI-assisted. No new dependencies.
+
+- New `crabby_notes::bounded::bounded_echo` (128-char cap,
+  char-boundary, `…` marker, decided from a bounded prefix)
+  now funnels every production echo of an untrusted string
+  in Notes: agent audit details and refusals (titles, tags,
+  notebook names, template/frequency/view inputs), store
+  record parse errors, prefs value errors, sync manifest
+  and sync-state line errors, reminder-ledger line errors,
+  tag-merge and rename status lines, and CLI argument
+  errors. Short values stand verbatim inside the existing
+  Debug quotes; ENEX warnings already had their own
+  snippet bound and are unchanged. Plain-surface status
+  lines use the plain variant, which escapes every
+  character the Debug twin would (controls, separators,
+  bidi/format/invisible class) by a generative judgement,
+  exempting only apostrophe/quote/backslash so benign
+  names stand verbatim; the 128-char cap is on the input
+  and escaping expands output by a bounded constant.
+
 ### Backup/Office/Store: one shared credential judgement, bounded import echoes
 
 AI-assisted. No new dependencies.
@@ -49,6 +71,7 @@ AI-assisted. No new dependencies.
   and Clone never carry a whole hostile part/sheet name;
   warning de-duplication distinguishes distinct warnings
   that share the bounded prefix and total length.
+
 ### Search/notifications: bounded hostile echoes
 
 AI-assisted. No new dependencies.

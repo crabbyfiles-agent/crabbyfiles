@@ -980,6 +980,282 @@ impl SchedulePlan {
     }
 }
 
+// ---------------------------------------------------------- sign-in readiness
+
+/// Whether the user can actually get back in, assessed
+/// before they need to: Settings shows this next to the
+/// sign-in options, and the lock screen uses it to pick
+/// which method to offer first instead of presenting a
+/// method whose hardware is gone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadinessVerdict {
+    /// A configured method is available, with a knowledge
+    /// fallback behind any hardware method.
+    Ready,
+    /// Sign-in works, but every usable method needs
+    /// hardware that can vanish; add a password/PIN.
+    HardwareOnly,
+    /// Nothing is configured: unlocking is impossible.
+    NoMethodConfigured,
+    /// Methods are configured but none is available now
+    /// (hardware absent, backend down).
+    NoMethodAvailable,
+    /// Attempts are refused until the lockout expires,
+    /// whatever methods exist.
+    LockedOut { until_unix: i64 },
+}
+
+impl ReadinessVerdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReadinessVerdict::Ready => "ready",
+            ReadinessVerdict::HardwareOnly => "hardware-only",
+            ReadinessVerdict::NoMethodConfigured => "no-method-configured",
+            ReadinessVerdict::NoMethodAvailable => "no-method-available",
+            ReadinessVerdict::LockedOut { .. } => "locked-out",
+        }
+    }
+}
+
+/// One readiness assessment. Method names only — never
+/// credential material, which this module never holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignInReadiness {
+    pub verdict: ReadinessVerdict,
+    pub already_unlocked: bool,
+    /// Configured and available now, in offer order
+    /// (fastest first: biometric, security key, PIN,
+    /// password, picture password).
+    pub usable_methods: Vec<AuthMethod>,
+    /// Configured but not available now, same order.
+    pub unavailable_methods: Vec<AuthMethod>,
+    /// The method to offer first, if any is usable.
+    pub recommended: Option<AuthMethod>,
+    /// A usable password/PIN/picture password exists, so
+    /// losing hardware cannot lock the user out.
+    pub has_knowledge_fallback: bool,
+    /// Failures left before the next lockout (0 while
+    /// locked out).
+    pub attempts_remaining: u32,
+    /// Seconds until attempts are accepted again; 0 when
+    /// not locked out.
+    pub lockout_remaining_secs: i64,
+}
+
+impl SignInReadiness {
+    pub fn can_sign_in(&self) -> bool {
+        matches!(
+            self.verdict,
+            ReadinessVerdict::Ready | ReadinessVerdict::HardwareOnly
+        )
+    }
+
+    /// One-line summary for Settings / the lock screen,
+    /// e.g. `Ready: sign in with biometric (password
+    /// fallback available)`.
+    pub fn summary(&self) -> String {
+        match self.verdict {
+            ReadinessVerdict::Ready => {
+                let first = self.recommended.map(|m| m.as_str()).unwrap_or("password");
+                if self.usable_methods.len() > 1 {
+                    format!(
+                        "Ready: sign in with {first} ({} methods available)",
+                        self.usable_methods.len()
+                    )
+                } else {
+                    format!("Ready: sign in with {first}")
+                }
+            }
+            ReadinessVerdict::HardwareOnly => {
+                let first = self
+                    .recommended
+                    .map(|m| m.as_str())
+                    .unwrap_or("security-key");
+                format!("Sign-in works with {first}, but no password or PIN fallback is available")
+            }
+            ReadinessVerdict::NoMethodConfigured => {
+                "No sign-in method is configured; unlocking will be impossible".to_string()
+            }
+            ReadinessVerdict::NoMethodAvailable => {
+                let names: Vec<&str> = self
+                    .unavailable_methods
+                    .iter()
+                    .map(|m| m.as_str())
+                    .collect();
+                format!(
+                    "Configured sign-in ({}) is not available right now",
+                    names.join(", ")
+                )
+            }
+            ReadinessVerdict::LockedOut { .. } => format!(
+                "Too many failed attempts; try again in {}s",
+                self.lockout_remaining_secs.max(0)
+            ),
+        }
+    }
+}
+
+/// Offer order, fastest first. A fixed table over the
+/// closed method enum — every method appears exactly once.
+const OFFER_ORDER: [AuthMethod; 5] = [
+    AuthMethod::Biometric,
+    AuthMethod::SecurityKey,
+    AuthMethod::Pin,
+    AuthMethod::Password,
+    AuthMethod::PicturePassword,
+];
+
+impl LockSession {
+    /// Assess sign-in readiness against what the platform
+    /// says can run right now. Pure: reads state, changes
+    /// nothing, and never consults an authenticator, so it
+    /// is safe to call on every Settings/lock-screen paint.
+    /// An expired lockout reads as locked-and-ready, the
+    /// same way [`LockSession::attempt`] treats it.
+    pub fn readiness(&self, available: &BTreeSet<AuthMethod>, now_unix: i64) -> SignInReadiness {
+        let usable_methods: Vec<AuthMethod> = OFFER_ORDER
+            .into_iter()
+            .filter(|m| self.policy.configured_methods.contains(m) && available.contains(m))
+            .collect();
+        let unavailable_methods: Vec<AuthMethod> = OFFER_ORDER
+            .into_iter()
+            .filter(|m| self.policy.configured_methods.contains(m) && !available.contains(m))
+            .collect();
+        let has_knowledge_fallback = usable_methods.iter().any(|m| !m.needs_fallback());
+        let lockout_until = match self.state {
+            LockState::Lockout { until_unix } if now_unix < until_unix => Some(until_unix),
+            _ => None,
+        };
+        let verdict = if let Some(until_unix) = lockout_until {
+            ReadinessVerdict::LockedOut { until_unix }
+        } else if self.policy.configured_methods.is_empty() {
+            ReadinessVerdict::NoMethodConfigured
+        } else if usable_methods.is_empty() {
+            ReadinessVerdict::NoMethodAvailable
+        } else if !has_knowledge_fallback {
+            ReadinessVerdict::HardwareOnly
+        } else {
+            ReadinessVerdict::Ready
+        };
+        SignInReadiness {
+            verdict,
+            already_unlocked: self.state == LockState::Unlocked,
+            recommended: usable_methods.first().copied(),
+            usable_methods,
+            unavailable_methods,
+            has_knowledge_fallback,
+            attempts_remaining: if lockout_until.is_some() {
+                0
+            } else {
+                self.policy
+                    .max_attempts
+                    .max(1)
+                    .saturating_sub(self.consecutive_failures)
+            },
+            // Saturating: a forged clock at i64::MIN against
+            // a lockout near i64::MAX must not overflow.
+            lockout_remaining_secs: lockout_until
+                .map(|until| until.saturating_sub(now_unix).max(0))
+                .unwrap_or(0),
+        }
+    }
+}
+
+#[cfg(test)]
+mod sign_in_readiness_tests {
+    use super::*;
+
+    fn session_with(methods: &[AuthMethod]) -> LockSession {
+        let mut p = LockPolicy::default();
+        p.configured_methods = methods.iter().copied().collect();
+        LockSession::new(p, 0)
+    }
+
+    fn avail(methods: &[AuthMethod]) -> BTreeSet<AuthMethod> {
+        methods.iter().copied().collect()
+    }
+
+    #[test]
+    fn ready_recommends_fastest_with_fallback() {
+        let s = session_with(&[AuthMethod::Password, AuthMethod::Biometric]);
+        let r = s.readiness(&avail(&[AuthMethod::Password, AuthMethod::Biometric]), 100);
+        assert_eq!(r.verdict, ReadinessVerdict::Ready);
+        assert!(r.can_sign_in());
+        assert_eq!(r.recommended, Some(AuthMethod::Biometric));
+        assert_eq!(
+            r.usable_methods,
+            vec![AuthMethod::Biometric, AuthMethod::Password]
+        );
+        assert!(r.unavailable_methods.is_empty());
+        assert!(r.has_knowledge_fallback);
+        assert_eq!(r.attempts_remaining, DEFAULT_MAX_ATTEMPTS);
+        assert!(r.summary().contains("biometric"), "{}", r.summary());
+    }
+
+    #[test]
+    fn hardware_only_and_unavailable_are_distinct() {
+        // Biometric usable, password configured but its
+        // backend is down: works now, no fallback.
+        let s = session_with(&[AuthMethod::Password, AuthMethod::Biometric]);
+        let r = s.readiness(&avail(&[AuthMethod::Biometric]), 100);
+        assert_eq!(r.verdict, ReadinessVerdict::HardwareOnly);
+        assert!(r.can_sign_in());
+        assert!(!r.has_knowledge_fallback);
+        assert_eq!(r.unavailable_methods, vec![AuthMethod::Password]);
+        // Nothing usable at all.
+        let r = s.readiness(&avail(&[]), 100);
+        assert_eq!(r.verdict, ReadinessVerdict::NoMethodAvailable);
+        assert!(!r.can_sign_in());
+        assert_eq!(r.recommended, None);
+        assert!(r.summary().contains("biometric"), "{}", r.summary());
+        // Nothing configured, whatever is available.
+        let s = session_with(&[]);
+        let r = s.readiness(&avail(&[AuthMethod::Password]), 100);
+        assert_eq!(r.verdict, ReadinessVerdict::NoMethodConfigured);
+        assert_eq!(r.verdict.as_str(), "no-method-configured");
+    }
+
+    #[test]
+    fn lockout_dominates_and_expires_cleanly() {
+        let mut s = session_with(&[AuthMethod::Password]);
+        s.policy.max_attempts = 2;
+        let available = avail(&[AuthMethod::Password]);
+        let r = s.readiness(&available, 10);
+        assert_eq!(r.attempts_remaining, 2);
+        s.attempt(
+            AuthMethod::Password,
+            AuthOutcome::WrongCredential,
+            &available,
+            10,
+        );
+        let r = s.readiness(&available, 11);
+        assert_eq!(r.attempts_remaining, 1);
+        s.attempt(
+            AuthMethod::Password,
+            AuthOutcome::WrongCredential,
+            &available,
+            12,
+        );
+        // Locked out until 12 + 30; readiness says so even
+        // though the password method is available.
+        let r = s.readiness(&available, 20);
+        assert_eq!(r.verdict, ReadinessVerdict::LockedOut { until_unix: 42 });
+        assert_eq!(r.lockout_remaining_secs, 22);
+        assert_eq!(r.attempts_remaining, 0);
+        assert!(!r.can_sign_in());
+        assert!(r.summary().contains("22s"), "{}", r.summary());
+        // At expiry it reads ready again, attempts restored.
+        let r = s.readiness(&available, 42);
+        assert_eq!(r.verdict, ReadinessVerdict::Ready);
+        assert_eq!(r.lockout_remaining_secs, 0);
+        // Hostile clocks never panic or wrap negative.
+        let r = s.readiness(&available, i64::MIN);
+        assert!(r.lockout_remaining_secs >= 0);
+        let r = s.readiness(&available, i64::MAX);
+        assert_eq!(r.verdict, ReadinessVerdict::Ready);
+    }
+}
+
 #[cfg(test)]
 mod lock_schedule_tests {
     use super::*;
