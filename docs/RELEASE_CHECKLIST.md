@@ -3212,6 +3212,51 @@ and does not imply that every planned asset shipped.
       box stays unchecked; the icon-cache
       `index.theme` gap named earlier also
       remains.)
+      (2027-01-01 pointer-drag-depth proof,
+      main `1e7404609`: offline release
+      `crabbyfiles` (cargo-fresh) under Xvfb
+      1280x800, fresh HOME, wizard suppressed,
+      index/nearby/watch disabled, scratch
+      fixture `alpha.txt` 104,000 B /
+      `beta.txt` 84,000 B plus
+      `sub/keeper.txt`, synthetic X11
+      `XSendEvent` button press, motion steps
+      and release (layout-derived row
+      coordinates), raw-frame SHA-256 hashes
+      (ffmpeg x11grab, grayscale) and on-disk
+      assertions, two launches per run (move
+      and copy), run twice with identical
+      outcomes, 20/20 checks both runs —
+      baseline frame stable, press on the
+      alpha row and motion onto the `sub`
+      folder row changed the frame (drag
+      hover), release moved alpha into `sub`
+      byte-identical with the source gone,
+      beta and keeper untouched, settled
+      frame stable; in the copy launch the
+      same drag with Ctrl held in the motion
+      and release state copied alpha into
+      `sub` byte-identical with the source
+      intact, alive at end (RSS 29,344 /
+      29,556 kB run 1, 29,360 / 29,340 kB
+      run 2). Measured correction to the
+      claim: a second drag in the same
+      session did not activate under
+      synthetic events in either order, so
+      move and copy were measured in
+      separate fresh launches; a second
+      in-session drag and Alt-drag link were
+      not exercised. This closes the
+      pointer-drag gap named in the
+      keyboard-drag proof (#3145). Frame
+      hashes differ between runs because the
+      scratch path shown in the window
+      differs; outcomes are the identical
+      part. Hands-on smoke in a real desktop
+      session is still owed, so this box
+      stays unchecked; the icon-cache
+      `index.theme` gap named earlier also
+      remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
