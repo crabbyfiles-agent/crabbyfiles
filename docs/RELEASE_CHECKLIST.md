@@ -4299,6 +4299,39 @@ and does not imply that every planned asset shipped.
       still owed, so this box stays unchecked;
       the icon-cache `index.theme` gap named
       earlier also remains.)
+      (2027-01-01 grid-view-keyboard-navigation-depth
+      partial, main `b9fdf5c0c`: offline release
+      `crabbyfiles` cargo-fresh under Xvfb 1280x800
+      (window 1180x760), fresh HOME, wizard
+      suppressed, index/nearby/watch disabled, grid
+      view seeded in a scratch settings file,
+      scratch fixture of 12 marker files
+      f00.txt..f11.txt (104,000 B each), synthetic
+      X11 `XSendEvent` key events, raw-frame
+      SHA-256 hashes (ffmpeg x11grab grayscale),
+      external X CLIPBOARD readback of Ctrl+Shift+C
+      copy-path after every key, and on-disk
+      assertions, run twice with identical
+      outcomes: 14/14 checks both runs — baseline
+      stable, Home selected f00.txt, Right f01.txt,
+      Right f02.txt, Down jumped one grid row
+      (5 columns at this width) to f07.txt, Down
+      clamped to f11.txt, Up back one row to
+      f06.txt, Left f05.txt, End f11.txt, Right at
+      the end clamped on f11.txt with an unchanged
+      frame, Home f00.txt, Left at the start
+      clamped on f00.txt with an unchanged frame,
+      fixture byte-identical, alive at end
+      (RSS 21,140 / 21,428 kB). Frame hashes differ
+      between runs because the scratch path shown
+      differs; outcomes are the identical part.
+      This closes the grid-view 2D keyboard
+      navigation gap (list/gallery/column arrows
+      measured earlier). Hands-on smoke in a real
+      desktop session is still owed, so this box
+      stays unchecked; the icon-cache
+      `index.theme` gap named earlier also
+      remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
