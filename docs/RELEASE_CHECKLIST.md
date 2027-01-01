@@ -4967,6 +4967,53 @@ and does not imply that every planned asset shipped.
       unchecked; the icon-cache
       `index.theme` gap named earlier also
       remains.)
+      (2027-01-01 partial, main `98b0aed3e`:
+      column-view-pointer-depth partial:
+      offline release `crabbyfiles`
+      cargo-fresh under Xvfb 1280x800
+      (window 1180x760), fresh HOME with
+      columns view seeded and preview
+      pane off, wizard suppressed, index/
+      nearby/watch disabled, scratch
+      fixture alpha.txt 104,000 B /
+      beta.txt 84,000 B + sub/inner.txt
+      97,500 B, synthetic X11
+      `XSendEvent` button-1 clicks with
+      pointer warp/motion and key events,
+      raw-frame SHA-256 hashes (ffmpeg
+      x11grab grayscale), external X
+      CLIPBOARD readback and on-disk
+      assertions, run twice with
+      identical outcomes: 14/14 checks
+      both runs — baseline stable, alpha
+      file click in the deepest column
+      distinct with copy-path exactly
+      the alpha path externally, single
+      click on the sub folder row drilled
+      in distinct, inner file click
+      distinct with copy-path exactly
+      the sub/inner.txt path, parent-
+      column alpha click distinct with
+      copy-path exactly alpha again,
+      beta click distinct with copy-path
+      exactly beta, sub folder re-click
+      drilled in distinct, inner
+      copy-path exact again, fixture
+      byte-identical, alive at end (RSS
+      29,376 / 30,048 kB). Frame hashes
+      differ between runs because the
+      scratch path shown differs;
+      outcomes are the identical part.
+      Correction to the claim, measured
+      honestly: folder drill-in is a
+      single click, not double-click,
+      and selecting a file in a parent
+      column navigates back to that
+      parent folder. Hands-on smoke in
+      a real desktop session is still
+      owed, so this box stays unchecked;
+      the icon-cache `index.theme` gap
+      named earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
