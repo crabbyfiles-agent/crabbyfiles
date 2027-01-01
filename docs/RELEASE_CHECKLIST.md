@@ -2355,6 +2355,44 @@ and does not imply that every planned asset shipped.
       owed, so this box stays unchecked;
       the icon-cache `index.theme` gap
       named earlier also remains.)
+      (2027-01-01 checksum-algorithms-depth
+      proof, main `7172ae23c`: offline
+      release `crabbyfiles` (cargo-fresh)
+      under Xvfb 1280x800, fresh HOME,
+      wizard suppressed, index/nearby/watch
+      disabled, `alpha.txt`/`beta.txt`
+      fixture with distinct marker bytes,
+      synthetic X11 `XSendEvent` keys,
+      raw-frame SHA-256 hashes (ffmpeg
+      x11grab, grayscale) and on-disk
+      assertions, run twice with identical
+      outcomes, 12/12 checks both runs —
+      baseline frame stable across two
+      captures, command palette "Create
+      SHA512SUMS for Folder (SHA-512)"
+      wrote `SHA512SUMS` with exactly 2
+      entries and external `sha512sum -c`
+      passed both, "Create MD5SUMS for
+      Folder (MD5)" (weak-algorithm note
+      shown) wrote `MD5SUMS` with
+      exactly 2 entries and external
+      `md5sum -c` passed both, "Create
+      B2SUMS for Folder (BLAKE2b-512)"
+      wrote `B2SUMS` with exactly 2
+      entries and external `b2sum -c`
+      passed both, fixture byte-identical,
+      alive at end (RSS 28,884 / 28,916
+      kB). Frame hashes differ between
+      runs because the scratch path shown
+      in the window differs; outcomes are
+      the identical part. SHA-384,
+      BLAKE2s-256, SHA-224, SHA-1 and
+      CRC-32/SFV manifest creation were
+      not exercised here. Hands-on smoke
+      in a real desktop session is still
+      owed, so this box stays unchecked;
+      the icon-cache `index.theme` gap
+      named earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
