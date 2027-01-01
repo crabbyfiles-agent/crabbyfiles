@@ -7121,6 +7121,25 @@ is not lost while they wait.
       wiring outside crabby-mail. Owner: chief. Owed
       2026-12-31.
 
+
+## Browser local meta-search (2026-12-31, chief lane)
+- [ ] Live-engine proof owed: run `crabby://search` against
+      the real Mojeek/Brave/DuckDuckGo/Marginalia result
+      pages on a real host/network and confirm generic
+      anchor extraction still yields sane merged results
+      (unit tests use local fixtures only; engine redesigns
+      degrade extraction gracefully by design).
+- [ ] Cookie/cache-free fetch proof owed on a real host:
+      the engine fetch now omits credentials and bypasses
+      the HTTP cache (local-server test pins no Cookie
+      sent/stored and no cache read/write); confirm against
+      a real engine that no session cookie is sent and the
+      query URL does not appear in the profile cache.
+- [ ] Real-host GUI proof owed: engine toggles persist,
+      result paging reaches every merged result,
+      across restart, result rows open, Enter in the query
+      box searches, Light/Dark/Glass on Windows/macOS
+      (headless renders verified on the VM only).
 ## Browser appearance settings (2026-12-31, chief lane)
 - [ ] Real-pointer proof for `--page appearance` Settings
       accent swatches + rail density (Light/Dark/Glass renders

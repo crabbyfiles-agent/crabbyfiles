@@ -300,6 +300,10 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // Service-worker scopes/script URLs name visited
                 // origins: history-class (facade history grant).
                 | "list_service_workers"
+                // Local-search rules name user-configured hosts;
+                // a plan's URLs embed the caller's query.
+                | "list_local_search_engines"
+                | "plan_local_search"
         ) | (
             "mail",
             "read_message"
@@ -945,10 +949,42 @@ impl BrowserApp {
         self
     }
 
+    /// Seed the facade local-search settings from the loaded
+    /// profile so agent verbs see (and persist) the user's
+    /// engine choices and host rules.
+    pub fn with_local_search(
+        mut self,
+        local_search: crabby_browser::LocalSearchSettings,
+    ) -> BrowserApp {
+        self.api.local_search = local_search;
+        self
+    }
+
     pub fn with_profile_dir(mut self, dir: PathBuf) -> BrowserApp {
         self.store = Some(dir);
         self
     }
+}
+
+fn local_search_json(v: &crabby_browser::LocalSearchView) -> Json {
+    Json::obj(vec![
+        (
+            "engines",
+            Json::Arr(
+                v.engines
+                    .iter()
+                    .map(|e| {
+                        Json::obj(vec![
+                            ("name", Json::s(&e.name)),
+                            ("enabled", Json::Bool(e.enabled)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        ("blocked_hosts", strs_json(&v.blocked_hosts)),
+        ("boosted_hosts", strs_json(&v.boosted_hosts)),
+    ])
 }
 
 fn site_permission_json(v: &crabby_browser::SitePermissionView) -> Json {
@@ -1368,6 +1404,22 @@ impl SemanticApp for BrowserApp {
                 // (facade confirmation gate).
                 verb("list_service_workers", false, &[]),
                 destructive("unregister_service_worker", &[("scope", "string", true)]),
+                // Local meta-search: reads are sensitive (rules
+                // name hosts, plan URLs embed the query);
+                // toggles/rules are confirmed control. Planning
+                // fetches nothing.
+                verb("list_local_search_engines", false, &[]),
+                verb("plan_local_search", false, &[("query", "string", true)]),
+                verb(
+                    "set_local_search_engine",
+                    true,
+                    &[("engine", "string", true), ("enabled", "boolean", true)],
+                ),
+                verb(
+                    "set_local_search_rule",
+                    true,
+                    &[("host", "string", true), ("kind", "string", true)],
+                ),
                 destructive("enable_memory_saver", &[]),
                 destructive("remove_discard_exception", &[("site", "string", true)]),
                 destructive("set_default_permission", &[]),
@@ -2880,6 +2932,54 @@ impl SemanticApp for BrowserApp {
                 action,
                 "never delegable: removing a protection is user-only",
             )),
+            "list_local_search_engines" => {
+                let v = self.api.list_local_search_engines(now).map_err(classify)?;
+                ok_read(local_search_json(&v))
+            }
+            "plan_local_search" => {
+                let query = arg_str(args, "query")?;
+                let plan = self.api.plan_local_search(query, now).map_err(classify)?;
+                let requests: Vec<Json> = plan
+                    .iter()
+                    .map(|(engine, url)| {
+                        Json::obj(vec![
+                            ("engine", Json::s(engine)),
+                            ("url", Json::s(url)),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![
+                    ("requests", Json::Arr(requests)),
+                    (
+                        "note",
+                        Json::s("plan only; nothing was fetched"),
+                    ),
+                ]))
+            }
+            "set_local_search_engine" => {
+                let engine = arg_str(args, "engine")?.to_string();
+                let enabled = arg_bool(args, "enabled")?;
+                let v = self
+                    .api
+                    .set_local_search_engine(&engine, enabled, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    local_search_json(&v),
+                    "toggle it back in the GUI or with this verb",
+                )
+            }
+            "set_local_search_rule" => {
+                let host = arg_str(args, "host")?.to_string();
+                let kind = arg_str(args, "kind")?.to_string();
+                let v = self
+                    .api
+                    .set_local_search_rule(&host, &kind, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    local_search_json(&v),
+                    "clear the rule in the GUI or with this verb",
+                )
+            }
             "set_default_permission" => Err(unavailable(
                 "browser",
                 action,
@@ -2918,6 +3018,7 @@ impl SemanticApp for BrowserApp {
                     site_zoom: existing.site_zoom,
                     reading_list: self.api.reading_list.clone(),
                     site_permissions: self.api.site_permissions.clone(),
+                    local_search: self.api.local_search.clone(),
                     skipped_lines: 0,
                 }
                 .save_to(dir)

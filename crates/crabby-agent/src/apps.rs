@@ -8113,13 +8113,19 @@ mod catalog_pin_tests {
             "shell.hostlegs10_assess",
             // Explorer Send-to verb (1305 + 1 = 1306).
             "files.send_to",
+            // Browser local meta-search wiring (+4 = 1318 with
+            // the notes saved-search verbs below/above).
+            "browser.list_local_search_engines",
+            "browser.plan_local_search",
+            "browser.set_local_search_engine",
+            "browser.set_local_search_rule",
         ] {
             assert!(ids.contains(&verb), "missing {verb}");
         }
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 1314; // 1305 +1 files.send_to (Explorer Send-to) + 8 notes saved-search verbs (smart folders); 1305 was 1295 +10 facade descriptor drift measured 2026-12-26 (agent compile-drift fix #1691; providers count unchanged manual→facade)
+    const CATALOG_PIN: usize = 1318; // 1305 +1 files.send_to (Explorer Send-to) + 8 notes saved-search verbs (smart folders) +4 browser local-search verbs; 1305 was 1295 +10 facade descriptor drift measured 2026-12-26 (agent compile-drift fix #1691; providers count unchanged manual→facade)
 }
 
 #[cfg(test)]
