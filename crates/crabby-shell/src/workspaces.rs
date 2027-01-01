@@ -333,6 +333,271 @@ impl WorkspaceManager {
     }
 }
 
+/// Most workspace digests one call builds. The shell creates
+/// at most 9 workspaces; a restored/forged model with more is
+/// reported truncated rather than scanned without bound.
+pub const MAX_WORKSPACE_DIGESTS: usize = 64;
+/// Most windows (or MRU entries) a digest/prune scan reads.
+/// Past this, digests say `truncated` and prune plans fail
+/// closed (empty) instead of guessing a workspace is empty.
+pub const MAX_WORKSPACE_SCAN: usize = 4_096;
+/// Most distinct app labels kept per workspace digest.
+pub const MAX_DIGEST_APPS: usize = 16;
+/// App/workspace labels in a digest are capped to this many
+/// chars; the model sanitises titles, but a forged model must
+/// not make a chip label (or its clone) unbounded.
+pub const MAX_DIGEST_LABEL_CHARS: usize = 64;
+
+fn capped_label(text: &str) -> String {
+    text.chars().take(MAX_DIGEST_LABEL_CHARS).collect()
+}
+
+/// Per-workspace summary for chips/overview: what lives here,
+/// what needs attention, and which window represents the
+/// workspace. Resident counts exclude sticky windows (they
+/// live everywhere and are counted once in `sticky_count`),
+/// except `urgent_count`, which counts urgent windows visible
+/// here (resident + sticky) to match the chip badge
+/// [`WorkspaceManager::urgent_count`] already shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceDigest {
+    pub index: usize,
+    /// Workspace name, capped to [`MAX_DIGEST_LABEL_CHARS`].
+    pub name: String,
+    /// Shown on the primary monitor (the shell's current).
+    pub is_current: bool,
+    /// Shown on any monitor.
+    pub is_shown: bool,
+    /// Non-sticky windows resident here (duplicate window ids
+    /// in a forged model count once, first report wins).
+    pub window_count: usize,
+    /// Sticky windows, visible here as everywhere.
+    pub sticky_count: usize,
+    /// Resident minimized windows.
+    pub minimized_count: usize,
+    /// Urgent windows visible here (resident + sticky).
+    pub urgent_count: usize,
+    /// The focused window is resident here (a focused sticky
+    /// window belongs to no single workspace).
+    pub focused_here: bool,
+    /// Most recently focused resident window, else the first
+    /// resident in snapshot order; `None` when empty.
+    pub representative: Option<u64>,
+    /// Distinct resident app labels, sorted, capped at
+    /// [`MAX_DIGEST_APPS`] labels of [`MAX_DIGEST_LABEL_CHARS`]
+    /// chars each.
+    pub apps: Vec<String>,
+    /// A scan/app cap was hit: counts may omit windows or
+    /// apps past the cap. Never set for a model the shell
+    /// itself built.
+    pub truncated: bool,
+}
+
+impl WorkspaceDigest {
+    pub fn is_empty(&self) -> bool {
+        self.window_count == 0
+    }
+    /// Chip badge text: urgent count wins, else the resident
+    /// window count, else nothing for an empty workspace.
+    pub fn badge(&self) -> Option<String> {
+        if self.urgent_count > 0 {
+            Some(format!("!{}", self.urgent_count))
+        } else if self.window_count > 0 {
+            Some(self.window_count.to_string())
+        } else {
+            None
+        }
+    }
+}
+
+impl WorkspaceManager {
+    /// One digest per workspace, in chip order, capped at
+    /// [`MAX_WORKSPACE_DIGESTS`]. A resident window whose
+    /// workspace id is duplicated in a forged model counts
+    /// toward the first workspace with that id, matching
+    /// [`WorkspaceManager::windows`]; orphans (unknown id)
+    /// count nowhere and never masquerade as sticky.
+    pub fn digests(&self) -> Vec<WorkspaceDigest> {
+        let current = self.current();
+        let shown: std::collections::BTreeSet<u64> = self
+            .wm
+            .monitors
+            .iter()
+            .take(256)
+            .map(|m| m.workspace)
+            .collect();
+        let scan_truncated = self.wm.windows.len() > MAX_WORKSPACE_SCAN
+            || self.wm.workspaces.len() > MAX_WORKSPACE_DIGESTS;
+        let mut digests: Vec<WorkspaceDigest> = self
+            .wm
+            .workspaces
+            .iter()
+            .take(MAX_WORKSPACE_DIGESTS)
+            .enumerate()
+            .map(|(index, ws)| WorkspaceDigest {
+                index,
+                name: capped_label(&ws.name),
+                is_current: index == current,
+                is_shown: shown.contains(&ws.id),
+                window_count: 0,
+                sticky_count: 0,
+                minimized_count: 0,
+                urgent_count: 0,
+                focused_here: false,
+                representative: None,
+                apps: Vec::new(),
+                truncated: scan_truncated,
+            })
+            .collect();
+        let mut sticky_count = 0usize;
+        let mut sticky_urgent = 0usize;
+        let mut seen_ids: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+        // Resident index per window id, for the MRU pass.
+        let mut resident_of: std::collections::HashMap<u64, usize> = Default::default();
+        for w in self.wm.windows.iter().take(MAX_WORKSPACE_SCAN) {
+            if !seen_ids.insert(w.id) {
+                continue;
+            }
+            if w.sticky {
+                sticky_count = sticky_count.saturating_add(1);
+                if w.urgent {
+                    sticky_urgent = sticky_urgent.saturating_add(1);
+                }
+                continue;
+            }
+            let Some(index) = self.workspace_index(w.workspace) else {
+                continue; // orphan: shown nowhere
+            };
+            resident_of.insert(w.id, index);
+            let Some(digest) = digests.get_mut(index) else {
+                continue; // past the digest cap
+            };
+            digest.window_count = digest.window_count.saturating_add(1);
+            if w.state == WindowState::Minimized {
+                digest.minimized_count = digest.minimized_count.saturating_add(1);
+            }
+            if w.urgent {
+                digest.urgent_count = digest.urgent_count.saturating_add(1);
+            }
+            if self.wm.focused == Some(w.id) {
+                digest.focused_here = true;
+            }
+            if digest.representative.is_none() {
+                digest.representative = Some(w.id);
+            }
+            let label = capped_label(&w.app);
+            if !label.is_empty() && !digest.apps.contains(&label) {
+                if digest.apps.len() < MAX_DIGEST_APPS {
+                    digest.apps.push(label);
+                } else {
+                    digest.truncated = true;
+                }
+            }
+        }
+        // Representative: most recent resident in MRU order
+        // replaces the snapshot-order fallback where the MRU
+        // knows one. First MRU hit per workspace wins.
+        let mut mru_seen: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+        let mut mru_claimed: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+        for id in self.wm.mru.iter().take(MAX_WORKSPACE_SCAN) {
+            if !mru_seen.insert(*id) {
+                continue;
+            }
+            if let Some(&index) = resident_of.get(id) {
+                if mru_claimed.insert(index) {
+                    if let Some(digest) = digests.get_mut(index) {
+                        digest.representative = Some(*id);
+                    }
+                }
+            }
+        }
+        for digest in &mut digests {
+            digest.sticky_count = sticky_count;
+            digest.urgent_count = digest.urgent_count.saturating_add(sticky_urgent);
+            digest.apps.sort();
+        }
+        digests
+    }
+
+    /// Indices of empty workspaces that may be pruned, highest
+    /// index first (trailing empties go before middle ones, so
+    /// kept chips keep their numbers), keeping at least
+    /// `keep_at_least` workspaces (clamped to `1..=count`).
+    ///
+    /// Never planned: the current workspace, a workspace shown
+    /// on any monitor, one holding resident windows (sticky
+    /// windows do not block; the model re-homes them), or one
+    /// whose id is duplicated in a forged model (deletion
+    /// would refuse as ambiguous). Fails closed with an empty
+    /// plan when the model is too large to scan exactly, so a
+    /// workspace is never called empty on a partial scan.
+    pub fn empty_workspace_prune_plan(&self, keep_at_least: usize) -> Vec<usize> {
+        let count = self.count();
+        if count <= 1
+            || count > 256
+            || self.wm.windows.len() > MAX_WORKSPACE_SCAN
+            || self.wm.monitors.len() > 256
+        {
+            return Vec::new();
+        }
+        let max_remove = count.saturating_sub(keep_at_least.clamp(1, count));
+        if max_remove == 0 {
+            return Vec::new();
+        }
+        let current = self.current();
+        let shown: std::collections::BTreeSet<u64> =
+            self.wm.monitors.iter().map(|m| m.workspace).collect();
+        let occupied: std::collections::BTreeSet<u64> = self
+            .wm
+            .windows
+            .iter()
+            .filter(|w| !w.sticky)
+            .map(|w| w.workspace)
+            .collect();
+        let mut id_counts: std::collections::HashMap<u64, usize> = Default::default();
+        for ws in &self.wm.workspaces {
+            *id_counts.entry(ws.id).or_insert(0) += 1;
+        }
+        let mut plan: Vec<usize> = self
+            .wm
+            .workspaces
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(index, ws)| {
+                *index != current
+                    && !shown.contains(&ws.id)
+                    && !occupied.contains(&ws.id)
+                    && id_counts.get(&ws.id) == Some(&1)
+            })
+            .map(|(index, _)| index)
+            .take(max_remove)
+            .collect();
+        plan.sort_unstable_by(|a, b| b.cmp(a));
+        plan
+    }
+
+    /// Prune per [`WorkspaceManager::empty_workspace_prune_plan`]
+    /// through the WM model (which re-homes sticky windows and
+    /// monitors and refuses anything unsafe). Returns how many
+    /// workspaces were actually removed; a refusal skips that
+    /// workspace and does not stop the rest.
+    pub fn prune_empty_workspaces(&mut self, keep_at_least: usize) -> usize {
+        let ids: Vec<u64> = self
+            .empty_workspace_prune_plan(keep_at_least)
+            .into_iter()
+            .filter_map(|index| self.workspace_id(index))
+            .collect();
+        let mut removed = 0usize;
+        for id in ids {
+            if self.wm.delete_workspace(id).is_ok() {
+                removed = removed.saturating_add(1);
+            }
+        }
+        removed
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -491,5 +756,141 @@ mod proof21_tests {
             "retitle uncapped: {} chars",
             title.chars().count()
         );
+    }
+}
+
+#[cfg(test)]
+mod digest_prune_tests {
+    use super::*;
+
+    fn manager() -> WorkspaceManager {
+        let mut m = WorkspaceManager::new(4);
+        m.add_window(101, "Files", "files", Some(0));
+        m.add_window(102, "Terminal", "term", Some(0));
+        m.add_window(103, "Browser", "browser", Some(1));
+        m.add_window(104, "Notes", "notes", None); // sticky
+        m.focus(102);
+        m.set_minimized(102, true);
+        m.set_urgent(103);
+        m.set_urgent(104);
+        m
+    }
+
+    #[test]
+    fn digests_count_resident_sticky_and_urgent() {
+        let m = manager();
+        let digests = m.digests();
+        assert_eq!(digests.len(), 4);
+        let d0 = &digests[0];
+        assert!(d0.is_current && d0.is_shown);
+        assert_eq!(d0.window_count, 2);
+        assert_eq!(d0.sticky_count, 1);
+        assert_eq!(d0.minimized_count, 1);
+        // Sticky urgent 104 is visible here, so it badges.
+        assert_eq!(d0.urgent_count, 1);
+        assert_eq!(d0.urgent_count, m.urgent_count(0));
+        assert!(d0.focused_here);
+        // MRU representative: 102 was focused last on ws 0,
+        // ahead of snapshot-first 101.
+        assert_eq!(d0.representative, Some(102));
+        assert_eq!(d0.apps, ["files", "term"]);
+        assert_eq!(d0.badge().as_deref(), Some("!1"));
+        assert!(!d0.truncated && !d0.is_empty());
+
+        let d1 = &digests[1];
+        assert_eq!(d1.window_count, 1);
+        assert_eq!(d1.urgent_count, 2, "resident 103 + sticky 104");
+        assert_eq!(d1.representative, Some(103));
+        assert!(!d1.focused_here && !d1.is_current);
+
+        let d2 = &digests[2];
+        assert!(d2.is_empty());
+        assert_eq!(d2.representative, None);
+        assert_eq!(d2.sticky_count, 1);
+        assert_eq!(d2.badge().as_deref(), Some("!1"), "sticky urgent badges");
+    }
+
+    #[test]
+    fn prune_plan_keeps_current_occupied_and_floor() {
+        let m = manager();
+        // Trailing empties first; keep_at_least clamps.
+        assert_eq!(m.empty_workspace_prune_plan(1), [3, 2]);
+        assert_eq!(m.empty_workspace_prune_plan(0), [3, 2]);
+        assert_eq!(m.empty_workspace_prune_plan(3), [3]);
+        assert!(m.empty_workspace_prune_plan(4).is_empty());
+        assert!(m.empty_workspace_prune_plan(usize::MAX).is_empty());
+
+        // The current workspace is never pruned, even empty.
+        let mut m = manager();
+        assert!(m.switch_workspace(2));
+        assert_eq!(m.empty_workspace_prune_plan(1), [3]);
+        assert_eq!(m.prune_empty_workspaces(1), 1);
+        assert_eq!(m.count(), 3);
+        assert_eq!(m.current(), 2, "still on the kept empty workspace");
+    }
+
+    #[test]
+    fn prune_apply_removes_empties_and_keeps_windows() {
+        let mut m = manager();
+        assert_eq!(m.prune_empty_workspaces(2), 2);
+        assert_eq!(m.count(), 2);
+        assert_eq!(m.windows_on(0).len(), 3, "residents + sticky intact");
+        assert_eq!(m.windows_on(1).len(), 2);
+        assert!(m.get(104).unwrap().sticky, "sticky survives pruning");
+        // Nothing left to prune above the floor.
+        assert_eq!(m.prune_empty_workspaces(2), 0);
+        // A single workspace is never pruned.
+        let mut single = WorkspaceManager::new(1);
+        assert!(single.empty_workspace_prune_plan(1).is_empty());
+        assert_eq!(single.prune_empty_workspaces(1), 0);
+        assert_eq!(single.count(), 1);
+    }
+
+    #[test]
+    fn prune_plan_excludes_shown_and_duplicate_id_workspaces() {
+        // Empty workspace shown on a second monitor is kept.
+        let mut m = manager();
+        let mut second = m.wm().monitors[0].clone();
+        second.id = second.id.saturating_add(100);
+        second.primary = false;
+        second.workspace = m.wm().workspaces[3].id;
+        m.wm_mut().monitors.push(second);
+        assert_eq!(m.empty_workspace_prune_plan(1), [2]);
+        assert!(m.digests()[3].is_shown);
+        assert!(!m.digests()[3].is_current);
+
+        // Forged duplicate workspace ids: deletion would
+        // refuse as ambiguous, so the plan excludes both.
+        let mut m = manager();
+        let dup = m.wm().workspaces[2].id;
+        m.wm_mut().workspaces[3].id = dup;
+        assert!(m.empty_workspace_prune_plan(1).is_empty());
+        assert_eq!(m.prune_empty_workspaces(1), 0);
+        assert_eq!(m.count(), 4);
+    }
+
+    #[test]
+    fn digests_cap_labels_apps_and_dedupe_forged_windows() {
+        let mut m = WorkspaceManager::new(2);
+        for i in 0..20u64 {
+            m.add_window(200 + i, "W", &format!("app{i:02}"), Some(0));
+        }
+        m.add_window(300, "Long", &"a".repeat(500), Some(1));
+        let digests = m.digests();
+        assert_eq!(digests[0].apps.len(), MAX_DIGEST_APPS);
+        assert!(digests[0].truncated, "app cap reported, not silent");
+        assert_eq!(digests[0].window_count, 20);
+        assert!(digests[1].apps[0].chars().count() <= MAX_DIGEST_LABEL_CHARS);
+
+        // A duplicated window report in a forged model counts
+        // once; an orphan counts nowhere.
+        let mut m = manager();
+        let dup = m.wm().window(101).unwrap().clone();
+        m.wm_mut().windows.push(dup);
+        m.wm_mut().window_mut(103).unwrap().workspace = 999_999;
+        let digests = m.digests();
+        assert_eq!(digests[0].window_count, 2, "duplicate id counted once");
+        assert_eq!(digests[1].window_count, 0, "orphan is not resident");
+        assert_eq!(digests[1].sticky_count, 1, "orphan is not sticky");
     }
 }

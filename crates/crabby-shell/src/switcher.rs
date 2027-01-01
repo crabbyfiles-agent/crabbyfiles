@@ -1360,6 +1360,200 @@ impl SwitcherSession {
     }
 }
 
+/// Most preview requests one [`PreviewPlan`] may carry, however
+/// large a budget the caller asks for: a strip never shows more
+/// than a few rows, and prefetching hundreds of thumbnails for
+/// tiles nobody will reach is compositor work spent for nothing.
+pub const MAX_PREVIEW_REQUESTS: usize = 64;
+/// Most already-cached ids a preview plan honours from the
+/// caller's list. Beyond this the list is ignored (those tiles
+/// are simply requested again), so a hostile or stale cache
+/// listing cannot turn planning into an unbounded scan.
+pub const MAX_CACHED_PREVIEW_IDS: usize = 1_024;
+
+/// Why a tile's preview is wanted, most urgent first. The
+/// renderer/compositor channel fetches in plan order and may
+/// stop at any point; everything after the stop point is
+/// [`PreviewPlan::deferred`], not lost.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewPriority {
+    /// The tile the user is about to commit to.
+    Selected,
+    /// On screen in the strip right now.
+    Visible,
+    /// Just outside the visible window: the tiles one more
+    /// Tab/scroll step would reveal.
+    Adjacent,
+    /// Off-screen but asking for attention.
+    Urgent,
+    /// Everything else, in tile (MRU) order.
+    Background,
+}
+
+/// One thumbnail the shell should ask the compositor channel
+/// for. A grouped tile requests only its representative window
+/// (the one painted); `group_count` says how many windows the
+/// tile stands for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreviewRequest {
+    pub window_id: u64,
+    pub tile_index: usize,
+    pub priority: PreviewPriority,
+    pub group_count: usize,
+    pub minimized: bool,
+    pub urgent: bool,
+}
+
+/// A bounded, ordered thumbnail-prefetch plan for one session
+/// state. Recompute it when the selection, visible window or
+/// cache changes; it is a snapshot, not a subscription.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreviewPlan {
+    pub requests: Vec<PreviewRequest>,
+    /// Eligible tiles left out only because the budget ran
+    /// out. Zero when thumbnails are off (nothing is owed).
+    pub deferred: usize,
+    /// Tiles skipped because the caller already holds their
+    /// preview.
+    pub skipped_cached: usize,
+    /// False when the thumbnail preference is off: the plan
+    /// is empty by design, not by failure.
+    pub thumbnails_enabled: bool,
+}
+
+impl PreviewPlan {
+    pub fn window_ids(&self) -> Vec<u64> {
+        self.requests.iter().map(|r| r.window_id).collect()
+    }
+    pub fn contains(&self, window_id: u64) -> bool {
+        self.requests.iter().any(|r| r.window_id == window_id)
+    }
+    /// Every eligible, uncached tile fits in the budget.
+    pub fn is_complete(&self) -> bool {
+        self.deferred == 0
+    }
+}
+
+impl SwitcherSession {
+    /// Plan thumbnail prefetch for this session.
+    ///
+    /// `visible` is the tile range `[start, end)` the strip is
+    /// painting (see [`SwitcherSession::visible_window`]); it is
+    /// clamped to the tile list, and an empty or inverted range
+    /// simply means "nothing is on screen", with adjacency then
+    /// measured from the selection. `budget` caps how many
+    /// requests to issue now (further capped at
+    /// [`MAX_PREVIEW_REQUESTS`]); `already_cached` lists window
+    /// ids whose previews the caller holds (only the first
+    /// [`MAX_CACHED_PREVIEW_IDS`] entries are honoured).
+    ///
+    /// Order: the selected tile, then visible tiles by distance
+    /// from the selection (forward first, the Tab direction),
+    /// then tiles just outside the visible window by distance
+    /// from its edge (the after-edge first), then urgent
+    /// off-screen tiles, then the rest in tile order. Within a
+    /// tier, minimized tiles go last: their preview is the most
+    /// likely to be a stale frame or an icon.
+    pub fn preview_plan(
+        &self,
+        visible: (usize, usize),
+        budget: usize,
+        already_cached: &[u64],
+    ) -> PreviewPlan {
+        if !self.prefs.show_thumbnails {
+            return PreviewPlan {
+                requests: Vec::new(),
+                deferred: 0,
+                skipped_cached: 0,
+                thumbnails_enabled: false,
+            };
+        }
+        let budget = budget.min(MAX_PREVIEW_REQUESTS);
+        let cached: std::collections::BTreeSet<u64> = already_cached
+            .iter()
+            .take(MAX_CACHED_PREVIEW_IDS)
+            .copied()
+            .collect();
+        let len = self.tiles.len();
+        let (start, end) = (visible.0.min(len), visible.1.min(len));
+        let visible = (start < end).then_some((start, end));
+        let selected = (self.selected < len).then_some(self.selected);
+        // Sort key: (tier, minimized, distance, side, index).
+        // `side` breaks distance ties toward the direction the
+        // user is travelling (forward / after the window).
+        let mut candidates: Vec<((u8, bool, usize, u8, usize), PreviewRequest)> = Vec::new();
+        let mut skipped_cached = 0usize;
+        for (index, tile) in self.tiles.iter().enumerate() {
+            if cached.contains(&tile.window_id) {
+                skipped_cached = skipped_cached.saturating_add(1);
+                continue;
+            }
+            let (tier, priority, distance, side) = if Some(index) == selected {
+                (0, PreviewPriority::Selected, 0, 0)
+            } else if visible.is_some_and(|(s, e)| (s..e).contains(&index)) {
+                let anchor = selected.unwrap_or(start);
+                (
+                    1,
+                    PreviewPriority::Visible,
+                    index.abs_diff(anchor),
+                    u8::from(index < anchor),
+                )
+            } else if visible.is_some_and(|(s, e)| {
+                // Within one window-length past either edge:
+                // the next page in each direction. Further out
+                // is urgent/background, not adjacent.
+                let page = (e - s).max(1);
+                (index >= e && index - e < page) || (index < s && s - index <= page)
+            }) {
+                let (s, e) = visible.unwrap_or((0, 0));
+                // Distance past the nearer window edge; the
+                // after-edge (Tab direction) wins ties.
+                if index >= e {
+                    (2, PreviewPriority::Adjacent, index - e + 1, 0)
+                } else {
+                    (2, PreviewPriority::Adjacent, s - index, 1)
+                }
+            } else if visible.is_none() && selected.is_some_and(|sel| index.abs_diff(sel) == 1) {
+                // Nothing on screen: neighbours of the
+                // selection are the adjacent ring.
+                (
+                    2,
+                    PreviewPriority::Adjacent,
+                    1,
+                    u8::from(index < selected.unwrap_or(0)),
+                )
+            } else if tile.urgent {
+                (3, PreviewPriority::Urgent, index, 0)
+            } else {
+                (4, PreviewPriority::Background, index, 0)
+            };
+            // An urgent tile just outside the window is still
+            // adjacent first (it is one step away); urgency
+            // only promotes tiles further out, handled above.
+            candidates.push((
+                (tier, tile.minimized, distance, side, index),
+                PreviewRequest {
+                    window_id: tile.window_id,
+                    tile_index: index,
+                    priority,
+                    group_count: tile.group_count(),
+                    minimized: tile.minimized,
+                    urgent: tile.urgent,
+                },
+            ));
+        }
+        candidates.sort_by_key(|(key, _)| *key);
+        let deferred = candidates.len().saturating_sub(budget);
+        candidates.truncate(budget);
+        PreviewPlan {
+            requests: candidates.into_iter().map(|(_, r)| r).collect(),
+            deferred,
+            skipped_cached,
+            thumbnails_enabled: true,
+        }
+    }
+}
+
 /// Tile geometry derived from the multitasking thumbnail
 /// preferences. This is the single source the strip layout,
 /// renderer, arrow navigation (via column count) and
@@ -2463,5 +2657,184 @@ mod chief2141_lane3_tests {
         assert_eq!(s.tiles()[0].group_ids, [1, 2, 5]);
         assert!(!s.tiles()[0].urgent);
         assert_eq!(tile_ids(&s), [1, 3, 4]);
+    }
+}
+
+#[cfg(test)]
+mod preview_plan_tests {
+    use super::*;
+
+    fn win(id: u64, app: &str) -> WindowEntry {
+        WindowEntry {
+            id,
+            title: format!("Window {id}"),
+            app: app.into(),
+            workspace: Some(0),
+            sticky: false,
+            minimized: false,
+            urgent: false,
+        }
+    }
+
+    fn ten_tiles() -> SwitcherSession {
+        let mut windows: Vec<WindowEntry> = (1..=10).map(|id| win(id, "app")).collect();
+        windows[9].urgent = true; // id 10, far off-screen
+                                  // Tiles 1..=10 in MRU order, selection on id 2.
+        SwitcherSession::begin(
+            windows,
+            (1..=10).collect(),
+            0,
+            Some(1),
+            SwitcherPrefs::default(),
+            false,
+            1_000,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn preview_plan_orders_selected_visible_adjacent_urgent_background() {
+        let s = ten_tiles();
+        let plan = s.preview_plan((0, 4), 64, &[]);
+        assert!(plan.thumbnails_enabled);
+        assert!(plan.is_complete());
+        assert_eq!(plan.skipped_cached, 0);
+        // Selected 2; visible by distance, forward first
+        // (3 before 1); adjacent next page 5..=8; urgent 10
+        // promoted over background 9.
+        assert_eq!(plan.window_ids(), [2, 3, 1, 4, 5, 6, 7, 8, 10, 9]);
+        let priorities: Vec<PreviewPriority> = plan.requests.iter().map(|r| r.priority).collect();
+        assert_eq!(
+            priorities,
+            [
+                PreviewPriority::Selected,
+                PreviewPriority::Visible,
+                PreviewPriority::Visible,
+                PreviewPriority::Visible,
+                PreviewPriority::Adjacent,
+                PreviewPriority::Adjacent,
+                PreviewPriority::Adjacent,
+                PreviewPriority::Adjacent,
+                PreviewPriority::Urgent,
+                PreviewPriority::Background,
+            ]
+        );
+        assert!(plan.contains(10));
+        assert!(!plan.contains(99));
+    }
+
+    #[test]
+    fn preview_plan_budget_and_cache_skip() {
+        let s = ten_tiles();
+        let plan = s.preview_plan((0, 4), 3, &[2, 2, 99]);
+        // Selected already cached: skipped once (duplicates
+        // and unknown ids do not inflate the count).
+        assert_eq!(plan.skipped_cached, 1);
+        assert_eq!(plan.window_ids(), [3, 1, 4]);
+        assert_eq!(plan.deferred, 6);
+        assert!(!plan.is_complete());
+        // Zero budget defers everything eligible.
+        let plan = s.preview_plan((0, 4), 0, &[]);
+        assert!(plan.requests.is_empty());
+        assert_eq!(plan.deferred, 10);
+    }
+
+    #[test]
+    fn preview_plan_minimized_last_within_tier_but_selected_first() {
+        let mut windows: Vec<WindowEntry> = (1..=4).map(|id| win(id, "app")).collect();
+        windows[2].minimized = true; // id 3, visible and near
+        let s = SwitcherSession::begin(
+            windows,
+            vec![1, 2, 3, 4],
+            0,
+            Some(1),
+            SwitcherPrefs::default(),
+            false,
+            1_000,
+        )
+        .unwrap();
+        // Visible non-minimized 1 (behind) and 4 (ahead) both
+        // precede minimized 3 despite its smaller distance.
+        assert_eq!(s.preview_plan((0, 4), 64, &[]).window_ids(), [2, 1, 4, 3]);
+        // A minimized selected tile is still requested first.
+        let mut windows: Vec<WindowEntry> = (1..=3).map(|id| win(id, "app")).collect();
+        windows[1].minimized = true;
+        let s = SwitcherSession::begin(
+            windows,
+            vec![1, 2, 3],
+            0,
+            Some(1),
+            SwitcherPrefs::default(),
+            false,
+            1_000,
+        )
+        .unwrap();
+        let plan = s.preview_plan((0, 3), 64, &[]);
+        assert_eq!(plan.requests[0].window_id, 2);
+        assert!(plan.requests[0].minimized);
+    }
+
+    #[test]
+    fn preview_plan_thumbnails_off_and_grouped_tile() {
+        let prefs = SwitcherPrefs {
+            show_thumbnails: false,
+            ..SwitcherPrefs::default()
+        };
+        let windows: Vec<WindowEntry> = (1..=3).map(|id| win(id, "app")).collect();
+        let s = SwitcherSession::begin(windows, vec![1, 2, 3], 0, Some(1), prefs, false, 1_000)
+            .unwrap();
+        let plan = s.preview_plan((0, 3), 64, &[]);
+        assert!(!plan.thumbnails_enabled);
+        assert!(plan.requests.is_empty());
+        assert_eq!(plan.deferred, 0, "nothing owed when thumbnails are off");
+
+        // Grouped: one request for the representative, with
+        // the group size carried, never one per window.
+        let prefs = SwitcherPrefs {
+            grouping: SwitcherGrouping::ByApp,
+            ..SwitcherPrefs::default()
+        };
+        let windows = vec![
+            win(1, "mail"),
+            win(2, "mail"),
+            win(3, "mail"),
+            win(4, "term"),
+        ];
+        let s = SwitcherSession::begin(windows, vec![1, 2, 3, 4], 0, Some(4), prefs, false, 1_000)
+            .unwrap();
+        let plan = s.preview_plan((0, 2), 64, &[]);
+        assert_eq!(plan.requests.len(), 2);
+        let mail = plan.requests.iter().find(|r| r.window_id == 1).unwrap();
+        assert_eq!(mail.group_count, 3);
+        assert!(!plan.contains(2) && !plan.contains(3));
+    }
+
+    #[test]
+    fn preview_plan_hostile_ranges_budgets_and_cache_lists() {
+        let s = ten_tiles();
+        // Inverted/huge range: nothing visible, adjacency is
+        // the selection's neighbours (forward first), then
+        // urgent, then the rest in tile order. Budget is
+        // capped, never an unbounded allocation request.
+        let plan = s.preview_plan((usize::MAX, 0), usize::MAX, &[]);
+        assert_eq!(plan.window_ids(), [2, 3, 1, 10, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(
+            plan.requests[1].priority,
+            PreviewPriority::Adjacent,
+            "neighbour of selection is adjacent when nothing is visible"
+        );
+        // A cache list past the honoured cap does not hide
+        // the selected tile behind junk entries.
+        let mut cached = vec![999u64; MAX_CACHED_PREVIEW_IDS];
+        cached.push(2);
+        let plan = s.preview_plan((0, 4), 64, &cached);
+        assert_eq!(plan.skipped_cached, 0);
+        assert_eq!(plan.requests[0].window_id, 2);
+        // Filtering to nothing plans nothing, completely.
+        let mut s = ten_tiles();
+        s.handle_key(SwitcherKey::Char('z'), 1_100);
+        assert!(s.tiles().is_empty());
+        let plan = s.preview_plan((0, 4), 64, &[]);
+        assert!(plan.requests.is_empty() && plan.is_complete());
     }
 }
