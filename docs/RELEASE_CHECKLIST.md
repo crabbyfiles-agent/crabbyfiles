@@ -4267,6 +4267,38 @@ and does not imply that every planned asset shipped.
       session is still owed, so this box stays
       unchecked; the icon-cache `index.theme` gap
       named earlier also remains.)
+      (2027-01-01 listing-keyboard-navigation-depth
+      partial, main `ae88a627c`: offline release
+      `crabbyfiles` cargo-fresh under Xvfb 1280x800
+      (window 1180x760), fresh HOME, wizard
+      suppressed, index/nearby/watch disabled,
+      scratch fixture of 60 marker files
+      f00.txt..f59.txt (104,000 B each), synthetic
+      X11 `XSendEvent` button-1 row click and key
+      events, raw-frame SHA-256 hashes (ffmpeg
+      x11grab grayscale), external X CLIPBOARD
+      readback of Ctrl+Shift+C copy-path, and
+      on-disk assertions, run twice with identical
+      outcomes: 12/12 checks both runs — baseline
+      stable, click selected f00.txt (copy-path
+      exactly its path), PageDown jumped to
+      f10.txt, PageDown again to f20.txt, PageUp
+      back to f10.txt, End to f59.txt, Home back
+      to f00.txt, Shift+PageDown extended the
+      selection to exactly the 11 paths
+      f00.txt..f10.txt, Shift+End extended to
+      exactly all 60 paths, plain Home reset to
+      f00.txt alone, fixture byte-identical, alive
+      at end (RSS 29,928 / 30,296 kB). Frame
+      hashes differ between runs because the
+      scratch path shown differs; outcomes are the
+      identical part. This closes the listing
+      Page/Home/End keyboard-navigation gap
+      (arrow/typeahead measured earlier).
+      Hands-on smoke in a real desktop session is
+      still owed, so this box stays unchecked;
+      the icon-cache `index.theme` gap named
+      earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
