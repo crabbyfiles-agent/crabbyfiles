@@ -3094,6 +3094,42 @@ and does not imply that every planned asset shipped.
       the icon-cache `index.theme`
       gap named earlier also
       remains.)
+      (2027-01-01 index-delete-depth proof, main
+      `93528e7f9`: offline release `crabbyfiles`
+      (cargo-fresh) under Xvfb 1280x800, fresh
+      HOME, wizard suppressed, nearby/watch
+      disabled, index bounded to the scratch
+      fixture via `CRABBY_INDEX_ROOT` with
+      `CRABBY_INDEX_FILE` in scratch,
+      `alpha.txt`/`beta.txt`/`sub/inner.txt`
+      marker fixture, synthetic X11 `XSendEvent`
+      keys and button clicks, raw-frame SHA-256
+      hashes (ffmpeg x11grab, grayscale) and
+      on-disk assertions, run twice with identical
+      outcomes, 12/12 checks both runs —
+      background index built the scratch index
+      file (3,897 bytes both runs), baseline frame
+      stable across two captures, command palette
+      "Search Index" opened the Search Index &
+      Thumbnail Cache dialog (frame changed), a
+      layout-derived click on the Delete index
+      button armed the confirmation (frame
+      changed) with the scratch index file still
+      on disk, a second click deleted the scratch
+      index file (externally asserted gone, frame
+      changed again), Escape closed the dialog,
+      fixture byte-identical, alive at end (RSS
+      41,280 / 41,136 kB, index resident). This
+      closes the delete-index gap named in the
+      index-cache-depth proof (#3148); cancel of a
+      long build was not exercised. Frame hashes
+      differ between runs because the scratch path
+      shown in the window differs; outcomes are
+      the identical part. Hands-on smoke in a real
+      desktop session is still owed, so this box
+      stays unchecked; the icon-cache
+      `index.theme` gap named earlier also
+      remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
