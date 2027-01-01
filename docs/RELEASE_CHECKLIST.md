@@ -3042,6 +3042,58 @@ and does not imply that every planned asset shipped.
       the icon-cache `index.theme`
       gap named earlier also
       remains.)
+      (2027-01-01 settings-value-
+      change-depth proof, main
+      `45a4a4beb`: offline release
+      `crabbyfiles` (cargo-fresh)
+      under Xvfb 1280x800, fresh
+      HOME, wizard suppressed,
+      index/nearby/watch disabled,
+      `alpha.txt` 104,000 B /
+      `beta.txt` 84,000 B marker
+      scratch fixture, synthetic
+      X11 `XSendEvent` keys and
+      button click, raw-frame
+      SHA-256 hashes (ffmpeg
+      x11grab, grayscale) and
+      on-disk assertions, run twice
+      with identical outcomes, 14/14
+      checks both runs — baseline
+      frame stable across two
+      captures, command palette
+      "Settings" opened the dialog
+      (frame changed), Down moved
+      Appearance to Behavior (frame
+      changed), no `settings.toml`
+      existed in the scratch HOME
+      before the first toggle, a
+      layout-derived click on the
+      Confirm-delete toggle changed
+      the frame and wrote
+      `settings.toml` with
+      `[behavior] confirm_delete =
+      true`, clicking again changed
+      the frame back, restored the
+      exact Behavior-section frame
+      hash and persisted
+      `confirm_delete = false`,
+      Escape closed the dialog,
+      fixture byte-identical, alive
+      at end (RSS 28,996 / 28,904
+      kB). This closes the
+      changing-any-setting-value gap
+      named in the settings-dialog-
+      depth proof (#3153). Frame
+      hashes differ between runs
+      because the scratch path shown
+      in the window differs;
+      outcomes are the identical
+      part. Hands-on smoke in a real
+      desktop session is still owed,
+      so this box stays unchecked;
+      the icon-cache `index.theme`
+      gap named earlier also
+      remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
