@@ -709,3 +709,78 @@ JMAP: `crates/crabby-mail/src/jmap.rs` is a bounded RFC 8620/8621 client plannin
   `waiting_on_list`, `attachment_audit`, `folder_forecast`
   (sensitive reads) and `focus_batch_apply` (sensitive,
   always-confirm, never delete).
+
+## Leap-35: sender allow/block completion
+
+- **Sender list** (`src/leap35.rs` + `src/leap35_gui.rs`,
+  `--view senders|senderblock|senderrescue|senderenforce`):
+  the Leap-3 allow/block model, store persistence and
+  chrome strings existed, but nothing called the verdict
+  outside tests. It is now a working surface: entry list
+  with live matching/Inbox/Spam/unread counts, frequent
+  Inbox senders as block candidates, Spam senders as
+  rescue candidates, and an enforcement-sweep preview.
+  Every mutation shows the exact plan first and needs a
+  confirming second click bound to that exact action and
+  entry (clicking the other action re-arms and shows its
+  own plan); applying block moves existing
+  Inbox/Custom mail from that sender to Spam, applying
+  allow rescues their Spam mail to the Inbox, and removing
+  an entry never moves mail. Exact-address allow beats a
+  domain block (and the reverse), own account addresses
+  cannot be blocked, and domain blocks warn that they
+  cover every sender at the domain.
+- **Routing new mail**: `apply_rules` now routes by the
+  sender list first (`triage::route_by_sender_list`), so
+  newly imported IMAP/POP3 mail from a blocked sender
+  lands in Spam and rules cannot file it back out, while
+  allowed mail rescued from Spam still runs filing rules.
+  The guard is by verdict/exemption, not move success:
+  blocked mail already in Spam, blocked mail whose account
+  has no Spam folder, and flagged/legal-hold mail never
+  fall through to filing rules that move, trash, archive
+  or unflag it (non-moving label/read/flag actions still
+  run). Plans, apply reports and the sweep count
+  "unmovable" mail whose destination Spam/Inbox folder
+  does not exist instead of silently under-delivering.
+  Entry/candidate computation is a bounded single pass
+  (100,000 stored messages, 16,384 tracked senders,
+  500 rows) cached outside the draw path.
+  JMAP sync routes newly imported mail the same way (the
+  move queues its usual `Email/set` edit).
+  Flagged and `legal-hold` mail is exempt from automatic
+  moves and counted in every plan/report. Sent, Drafts,
+  Outbox, Trash and Archive mail is never touched.
+- **Honesty**: local list only. Blocking never deletes,
+  reports or bounces mail and contacts no server; moves
+  use the normal filing path (JMAP mail queues its usual
+  `Email/set` move). File import (`.eml`/mbox) does not
+  route on arrival, matching local rules; the manual
+  sweep covers imported mail. Real-desktop and
+  real-server proof are owed.
+- **Agent facade**: `sender_list`, `sender_candidates`,
+  `sender_plan` (sensitive reads; audit counts only) and
+  `sender_apply`, `sender_enforce_apply` (sensitive,
+  always-confirm; never delete/report). Bus catalog
+  wiring outside this crate is owed, as with earlier
+  facade additions (owner: chief, tracked in
+  TESTING_BACKLOG). One shared allocation-bounded
+  judgement serves plan/apply/enforcement/route/entry
+  counts (over-long local parts still domain-match;
+  exact entries need at most 254 bytes), a full
+  destination side refuses in the plan and a failed
+  apply restores the list unchanged, and entries with
+  control, format or unicode-whitespace characters are
+  refused. Candidate/entry identity round-trips exactly:
+  only senders that normalize as an entry are ever listed
+  as candidates (a hostile sender is never handed back
+  cleaned as its benign twin; dotless/multi-@ senders
+  are unlisted, a no-@ candidate is labelled
+  scope "domain"), the agent returns entry/candidate
+  identity verbatim for plan/apply/remove, and cleaning
+  is confined to display sinks (dialog, notice,
+  clipboard, summaries, candidate display name).
+  Entry/action/kind length is capped before any
+  lowercasing and display cleaning scans only a bounded
+  prefix, so hostile over-long strings and
+  invisible-flood names cannot force unbounded work.

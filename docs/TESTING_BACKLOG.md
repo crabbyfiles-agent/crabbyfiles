@@ -7110,6 +7110,17 @@ is not lost while they wait.
 - [ ] Backup exclude-check core report localization: report
       lines stay English while chrome is en/es/de/fr.
       Owner: chief. Owed 2026-12-31.
+- [ ] Mail Leap-35 sender-list dialogs: real-desktop
+      pointer + screen-reader proof of Senders/Block/
+      Rescue/Enforce (confirm binding, cached rows) and
+      real-server routing proof. Owner: chief. Owed
+      2026-12-31 (unit tests only so far).
+- [ ] Mail Leap-35 sender-list agent verbs
+      (sender_list/sender_candidates/sender_plan/
+      sender_apply/sender_enforce_apply): bus-catalog
+      wiring outside crabby-mail. Owner: chief. Owed
+      2026-12-31.
+
 ## Browser appearance settings (2026-12-31, chief lane)
 - [ ] Real-pointer proof for `--page appearance` Settings
       accent swatches + rail density (Light/Dark/Glass renders

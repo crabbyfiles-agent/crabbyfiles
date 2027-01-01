@@ -126,6 +126,20 @@ AI-assisted. No new dependencies.
   body grant. Live counts are count-only and cached in the
   search index until it changes, never a full scored search
   per sidebar row per frame.
+### Mail: sender allow/block list identity round-trip
+
+AI-assisted. No new dependencies.
+
+- Sender-list candidates now list only senders that
+  normalize as an entry, so a hostile sender is never
+  handed back display-cleaned as its benign twin to
+  block instead; entries with unicode whitespace are
+  refused alongside control/format characters, and the
+  agent facade returns entry/candidate identity verbatim
+  so it round-trips into plan/apply/remove (cleaning is
+  confined to display sinks). Entry/action/kind length
+  is capped before lowercasing and display cleaning
+  scans only a bounded prefix.
 
 ### Browser: appearance settings (accent palette + rail density)
 
