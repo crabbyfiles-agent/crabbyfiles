@@ -468,8 +468,24 @@ pub fn is_format_char(c: char) -> bool {
 /// in tests rather than silent: a glued slug phrase
 /// (`token_count:`), prose punctuation carrying a word
 /// (`password; policy`), an unterminated-entity lookalike
-/// (`token&colonial`), and a word-shaped scheme value with
-/// a digit tail (`bearer token123456` stands as a word).
+/// (`token&colonial`), ordinary compounds of a short stem
+/// (`passport:`, `passbook:`, `cookiecutter:`, `userland:`,
+/// `passerby:` — the short strong stems `pass`, `cookie`,
+/// `user` judge any non-derivational glued tail as a
+/// compound key; wider-vocabulary stems such as `pin` and
+/// `backup` refuse exact/plural/digit/credential-suffix
+/// compounds but ordinary compound tails stand, so
+/// `pine:`, `pink:` and `CRABBY_BACKUP_HOOK_ID=show` are
+/// not credential material), ordinary labels of the wider
+/// stem vocabulary (`backup:`, `hash:`, `salt:`,
+/// `private:`, `recovery:`, `verification:` carrying a
+/// value refuse like `otp:`), and a word-shaped scheme
+/// value with a digit tail (`bearer token123456` stands
+/// as a word). Assignment separators judge by character
+/// class: unicode punctuation of any block carrying a
+/// value refuses like its ASCII twin, and an unterminated
+/// hex entity spelling a separator byte (`&#x3dabc`)
+/// judges like the decimal twin (`&#61abc`).
 /// Callers keep their finite lists, so nothing previously
 /// refused is loosened; a site whose list is stricter (a
 /// bare `bearer` marker, say) stays stricter.
@@ -665,6 +681,22 @@ fn credential_entity(s: &str) -> Option<(char, usize)> {
         if digits == 0 {
             return None;
         }
+        // An unterminated hex entity whose first two digits
+        // spell an ASCII punctuation/control byte is that
+        // separator carrying the rest as its value, like the
+        // decimal twin (`password&#x3dabc` is `password=abc`,
+        // as `password&#61abc` already judged): greedy hex
+        // consumption would otherwise swallow a value made
+        // of hex letters into a far-plane codepoint and
+        // judge the assignment as prose. A byte spelling a
+        // letter or digit keeps the greedy reading.
+        if digits > 2 {
+            if let Ok(byte) = u8::from_str_radix(&hex[..2], 16) {
+                if byte.is_ascii_punctuation() || byte.is_ascii_control() {
+                    return Some((byte as char, 3 + 2));
+                }
+            }
+        }
         let ch = char::from_u32(u32::from_str_radix(&hex[..digits], 16).ok()?)?;
         Some((ch, 3 + digits))
     } else {
@@ -686,7 +718,15 @@ fn credential_entity(s: &str) -> Option<(char, usize)> {
 /// letters around them, as a reader sees one word),
 /// confusable/fullwidth/math/circled letters folded to
 /// ASCII preserving case, control and whitespace (including
-/// percent-decoded controls) turned into word boundaries.
+/// percent-decoded controls) turned into word boundaries,
+/// and every remaining non-ASCII character that is not
+/// alphanumeric (unicode punctuation and symbols of every
+/// block: em dash, middle dot, bullet, ellipsis, guillemet,
+/// section sign, ratio/small colon, interrobang, small
+/// comma, and their kin) folded to one separator sentinel,
+/// so the assignment-separator category is judged by
+/// character class, not by which punctuation block spelled
+/// it. Non-ASCII letters and digits stay themselves.
 fn credential_fold(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
@@ -696,6 +736,8 @@ fn credential_fold(text: &str) -> String {
         let ch = credential_confusable(ch);
         if ch.is_control() || ch.is_whitespace() {
             out.push(' ');
+        } else if !ch.is_ascii() && !ch.is_alphanumeric() {
+            out.push('\u{2022}');
         } else {
             out.push(ch);
         }
@@ -900,6 +942,22 @@ const CREDENTIAL_STEMS: &[&str] = &[
     "verificationcode",
     "otp",
     "cvv",
+    "pin",
+    "mfa",
+    "2fa",
+    "seed",
+    "recovery",
+    "backup",
+    "wallet",
+    "cert",
+    "hash",
+    "salt",
+    "ssh",
+    "gpg",
+    "private",
+    "keypair",
+    "keystore",
+    "verification",
     "auth",
     "session",
     "login",
@@ -996,8 +1054,8 @@ const CREDENTIAL_DERIVATIONS: &[&str] = &[
     "ising", "ize", "ise", "ism", "istic", "ist", "less", "ness", "fully", "ful", "ively", "ive",
     "ities", "ity", "or", "er", "est", "ed", "ing", "ally", "al", "ically", "ical", "ic", "age",
     "ence", "ency", "ent", "ance", "ancy", "ant", "ably", "able", "ibly", "ible", "ously", "ous",
-    "eous", "ious", "ation", "tion", "sion", "ment", "enger", "friendly", "proof", "way", "ly",
-    "y",
+    "eous", "ious", "ation", "tion", "sion", "ment", "enger", "friendly", "proof", "way",
+    "ificate", "ified", "ifying", "ling", "ly", "y",
 ];
 
 /// Whether `tail` is only plural/digit material in any
@@ -1088,6 +1146,43 @@ fn credential_tail(tail: &str, glued: bool) -> bool {
     }
 }
 
+/// Wider-vocabulary stems that are also ordinary nouns
+/// (`backup`, `hash`, `salt`, `private`, `seed`, ...): the
+/// exact stem, a plural/digit tail, and a compound tail
+/// segmenting into the credential-suffix category refuse
+/// (`backup=`, `backup_key=`, `walletseed=`, `pin123=`),
+/// but an ordinary compound tail stands, so ordinary
+/// identifiers carrying the word as one segment
+/// (`CRABBY_BACKUP_HOOK_ID=show`, `hashbrown=`) are not
+/// credential material. Strong stems (`password`,
+/// `secret`, `token`, ...) keep the any-glued-tail rule.
+const CREDENTIAL_WIDE_STEMS: &[&str] = &[
+    "pin",
+    "mfa",
+    "2fa",
+    "seed",
+    "recovery",
+    "backup",
+    "wallet",
+    "cert",
+    "hash",
+    "salt",
+    "ssh",
+    "gpg",
+    "private",
+    "keypair",
+    "keystore",
+    "verification",
+];
+
+fn credential_stem_tail(stem: &str, tail: &str, glued: bool) -> bool {
+    if CREDENTIAL_WIDE_STEMS.contains(&stem) {
+        tail.is_empty() || credential_phrase_tail(tail)
+    } else {
+        credential_tail(tail, glued)
+    }
+}
+
 /// Leet equivalence for one stem letter against a candidate
 /// character: the digit/symbol spellings readers substitute.
 fn credential_leet_eq(stem: char, cand: char) -> bool {
@@ -1130,27 +1225,27 @@ fn credential_key_candidate(cand: &str, glued: bool) -> bool {
         let head = &cand[..head_end];
         let tail = &cand[tail_start..];
         return CREDENTIAL_STEMS.iter().any(|stem| {
-            head.starts_with(stem) && credential_tail(&head[stem.len()..], glued)
+            head.starts_with(stem) && credential_stem_tail(stem, &head[stem.len()..], glued)
                 || tail.ends_with(stem)
         });
     }
     let chars: Vec<char> = cand.chars().collect();
-    // (start, stem length, tail) of the governing occurrence.
-    let mut governing: Option<(usize, usize, String)> = None;
-    let mut consider = |start: usize, stem_len: usize, tail: String| {
+    // (start, stem, tail) of the governing occurrence.
+    let mut governing: Option<(usize, &'static str, String)> = None;
+    let mut consider = |start: usize, stem: &'static str, tail: String| {
         let better = match &governing {
             None => true,
-            Some((s, l, _)) => start < *s || (start == *s && stem_len > *l),
+            Some((s, l, _)) => start < *s || (start == *s && stem.len() > l.len()),
         };
         if better {
-            governing = Some((start, stem_len, tail));
+            governing = Some((start, stem, tail));
         }
     };
     for stem in CREDENTIAL_STEMS {
         if let Some(pos) = cand.find(stem) {
             consider(
                 cand[..pos].chars().count(),
-                stem.len(),
+                stem,
                 cand[pos + stem.len()..].to_string(),
             );
         }
@@ -1162,13 +1257,13 @@ fn credential_key_candidate(cand: &str, glued: bool) -> bool {
                     .all(|(k, sc)| credential_leet_eq(sc, chars[i + k]))
                 {
                     let tail: String = chars[i + stem.len()..].iter().collect();
-                    consider(i, stem.len(), tail);
+                    consider(i, stem, tail);
                 }
             }
         }
     }
     match governing {
-        Some((_, _, tail)) => credential_tail(&tail, glued),
+        Some((_, stem, tail)) => credential_stem_tail(stem, &tail, glued),
         None => false,
     }
 }
@@ -1198,7 +1293,7 @@ fn credential_join_key(
             || !sep.chars().all(|c| {
                 matches!(
                     c,
-                    ' ' | '-' | '_' | '.' | '+' | ',' | '/' | '\\' | '@' | '$' | '!'
+                    ' ' | '-' | '_' | '.' | '+' | ',' | '/' | '\\' | '@' | '$' | '!' | '\u{2022}'
                 )
             })
         {
@@ -1242,11 +1337,15 @@ fn credential_assignment_after(spaced: &str, word_start: usize, word_end: usize)
     let after_spaces = rest.trim_start_matches(' ');
     let had_space = after_spaces.len() != rest.len();
     // Punctuation run directly after the word (allowing
-    // leading spaces): maximal run of ASCII punctuation.
-    let run_len = after_spaces
-        .bytes()
-        .take_while(|b| b.is_ascii_punctuation())
-        .count();
+    // leading spaces): maximal run of ASCII punctuation
+    // plus the unicode-separator sentinel the fold emits,
+    // so a unicode punctuation separator carrying a value
+    // judges like its ASCII twin.
+    let run_len: usize = after_spaces
+        .chars()
+        .take_while(|c| c.is_ascii_punctuation() || *c == '\u{2022}')
+        .map(|c| c.len_utf8())
+        .sum();
     if run_len == 0 {
         return false;
     }
@@ -3196,6 +3295,55 @@ mod tests {
             "user:pass@[::1]",
             "https:user:pass@host",
             "//user@host",
+            // Unicode punctuation separators carry a value
+            // like their ASCII twins, whatever block spells
+            // them; the unterminated hex entity spelling a
+            // separator byte judges like the decimal twin.
+            "password\u{2014}abc",
+            "password\u{b7}abc",
+            "password\u{2022}abc",
+            "password\u{2026}abc",
+            "password\u{ab}abc",
+            "password\u{a7}abc",
+            "password\u{2236}abc",
+            "password\u{fe55}abc",
+            "password\u{203d}abc",
+            "password\u{205a}abc",
+            "password\u{3001}abc",
+            "password&#x3dabc",
+            "password&#x3aabc",
+            "token&#x2fabc",
+            // The wider credential stem vocabulary refuses
+            // with an assignment, glued and digit-tailed
+            // forms included, like otp/cvv/auth/session.
+            "pin=abc",
+            "mfa=abc",
+            "2fa=abc",
+            "seed=abc",
+            "recovery=abc",
+            "backup=abc",
+            "wallet=abc",
+            "cert=abc",
+            "hash=abc",
+            "salt=abc",
+            "ssh=abc",
+            "gpg=abc",
+            "private=abc",
+            "keypair=abc",
+            "keystore=abc",
+            "verification=abc",
+            "walletseed=abc",
+            "mypin=abc",
+            "pin123=abc",
+            "seed123=abc",
+            "--pin abc",
+            "--seed abc",
+            "backup_key=abc",
+            "hash_value=abc",
+            "private_key=abc",
+            "recovery_code=abc",
+            "verification_code=abc",
+            "pin_code=abc",
         ] {
             assert!(credential_shaped(bad), "{bad:?} must refuse");
         }
@@ -3265,6 +3413,20 @@ mod tests {
             "user@example.com",
             "token-count",
             "token_count",
+            // Derived words and ordinary phrases of the
+            // wider stem vocabulary stand.
+            "hashing: fast",
+            "salted: yes",
+            "certified: yes",
+            "certificate: framed",
+            "backup policy: nightly",
+            "recovery ceremony notes",
+            "private key management",
+            "seedling: planted",
+            "CRABBY_BACKUP_HOOK_ID=show",
+            "CRABBY_BACKUP_HOOK_PHASE=pre",
+            "hashbrown=abc",
+            "backup_hook_id=show",
         ] {
             assert!(!credential_shaped(ok), "{ok:?} must stand");
         }
@@ -3301,6 +3463,22 @@ mod tests {
         assert!(credential_shaped("token + count"));
         assert!(credential_shaped("token&colonial history"));
         assert!(credential_shaped("passes: 2"));
+        // Ordinary compounds of a short stem and ordinary
+        // labels of the wider stem vocabulary refuse
+        // fail-closed, pinned and flagged rather than
+        // silent; their derived-word and phrase neighbours
+        // stand in the benign list.
+        assert!(credential_shaped("passport: x"));
+        assert!(credential_shaped("passbook: x"));
+        assert!(credential_shaped("cookiecutter: x"));
+        assert!(credential_shaped("userland: x"));
+        assert!(credential_shaped("passerby: x"));
+        assert!(credential_shaped("backup: nightly"));
+        assert!(credential_shaped("hash: browns"));
+        assert!(credential_shaped("salt: 1 tsp"));
+        assert!(credential_shaped("private: yes"));
+        assert!(credential_shaped("recovery: mode"));
+        assert!(credential_shaped("verification: enabled"));
         // Word-shape boundary in the other direction: a
         // scheme value that is an ordinary word with a
         // digit tail stands as a word for either scheme.

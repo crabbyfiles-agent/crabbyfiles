@@ -31,12 +31,25 @@ AI-assisted. No new dependencies.
   (`basic training123456`, `bearer bonds`,
   `bearer tokenization`, `begin private key management`,
   `notes // see @home`, `/home/user/Documents`) stand;
-  fail-closed conflicts are pinned in tests.
+  fail-closed conflicts are pinned in tests. Assignment
+  separators judge by character class, unicode
+  punctuation of any block included, and an unterminated
+  hex entity spelling a separator byte judges like its
+  decimal twin. The stem vocabulary also covers the
+  wider credential nouns (`pin`, `mfa`, `2fa`, `seed`,
+  `recovery`, `backup`, `wallet`, `cert`, `hash`,
+  `salt`, `ssh`, `gpg`, `private`, `keypair`,
+  `keystore`, `verification`): exact, plural/digit, and
+  credential-suffix compounds refuse, while ordinary
+  compound tails stand (`CRABBY_BACKUP_HOOK_ID=show`,
+  `pine:`), and ordinary compounds of the short strong
+  stems (`passport:`, `cookiecutter:`) refuse pinned.
 - Office import errors bound attacker-controlled text at
   construction (`BoundedText`), so stored fields, Debug,
   and Clone never carry a whole hostile part/sheet name;
   warning de-duplication distinguishes distinct warnings
   that share the bounded prefix and total length.
+
 ### Docs: campaign-tagged README app links, pinned by the manifest checker
 
 AI-assisted. No new dependencies.
