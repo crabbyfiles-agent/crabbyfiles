@@ -190,30 +190,6 @@ fn redact_credentials(text: &str) -> String {
             }
         }
     }
-    const EXACT_MARKERS: &[&str] = &[
-        "password",
-        "passwd",
-        "passphrase",
-        "secret",
-        "token",
-        "apikey",
-        "credential",
-        "credentials",
-        "bearer",
-        "otp",
-        "privatekey",
-        "accesskey",
-    ];
-    const ASSIGNMENT_MARKERS: &[&str] = &[
-        "password",
-        "passwd",
-        "passphrase",
-        "apikey",
-        "credential",
-        "secret",
-        "privatekey",
-        "accesskey",
-    ];
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let byte_at = |i: usize| chars.get(i).map(|(b, _)| *b).unwrap_or(text.len());
     let mut out = String::new();
@@ -226,7 +202,10 @@ fn redact_credentials(text: &str) -> String {
             continue;
         }
         // One word, with internal `-`/`_`/`.` between letters
-        // (`api-key`, `user_password`).
+        // (`api-key`, `user_password`) and encoded letters or
+        // separators inside it (`pass%77ord`, `pass&#119;ord`
+        // judge as `password`; an encoded assignment separator
+        // ends the word and is judged in the lookahead below).
         let word_start = i;
         let mut j = i;
         while j < chars.len() {
@@ -238,12 +217,26 @@ fn redact_credentials(text: &str) -> String {
                 && chars[j + 1].1.is_alphanumeric()
             {
                 j += 1;
+            } else if matches!(wc, '%' | '&') {
+                match crate::settings_change_history::credential_escape_at(&text[byte_at(j)..]) {
+                    Some((len, decoded))
+                        if (decoded.is_alphanumeric()
+                            || matches!(decoded, '-' | '_' | '.' | '%' | '&'))
+                            && j + len < chars.len()
+                            && (chars[j + len].1.is_alphanumeric()
+                                || matches!(chars[j + len].1, '%' | '&')) =>
+                    {
+                        j += len;
+                    }
+                    _ => break,
+                }
             } else {
                 break;
             }
         }
         let word = &text[byte_at(word_start)..byte_at(j)];
-        let components: Vec<String> = word
+        let decoded_word = crate::settings_change_history::decode_credential_escapes(word);
+        let components: Vec<String> = decoded_word
             .split(['-', '_', '.'])
             .map(|part| {
                 part.chars()
@@ -256,44 +249,60 @@ fn redact_credentials(text: &str) -> String {
                     .collect()
             })
             .collect();
-        let exact_marker = components
-            .iter()
-            .any(|part| EXACT_MARKERS.contains(&part.as_str()));
-        let joined: String = components.concat();
-        let assignment_marker = exact_marker
-            || ASSIGNMENT_MARKERS
-                .iter()
-                .any(|marker| joined.contains(marker));
+        let marker_name = crate::settings_change_history::credential_name_judgement(&components);
         // Look ahead for `=value`, `: value`, `%3Dvalue`, or a
         // space-separated value.
         let mut k = j;
         while k < chars.len() && chars[k].1 == ' ' {
             k += 1;
         }
-        let had_space = k > j;
+        let mut had_space = k > j;
         let mut assignment = false;
         let mut value_at = k;
         if k < chars.len() && matches!(chars[k].1, '=' | ':' | '\u{ff1d}' | '\u{ff1a}') {
             assignment = true;
             value_at = k + 1;
-        } else if text[byte_at(k)..].len() >= 3
-            && text[byte_at(k)..].as_bytes()[0] == b'%'
-            && (text[byte_at(k)..].as_bytes()[1..3].eq_ignore_ascii_case(b"3d")
-                || text[byte_at(k)..].as_bytes()[1..3].eq_ignore_ascii_case(b"3a"))
-        {
-            assignment = true;
-            value_at = k + 3;
+        } else if k < chars.len() {
+            // Encoded assignment/space separator (`%3D`, `%3A`,
+            // `&#61;`, `%20`) judges as its decoded twin.
+            if let Some((len, decoded)) =
+                crate::settings_change_history::credential_escape_at(&text[byte_at(k)..])
+            {
+                if matches!(decoded, '=' | ':') {
+                    assignment = true;
+                    value_at = k + len;
+                } else if decoded == ' ' {
+                    had_space = true;
+                    value_at = k + len;
+                }
+            }
         }
         if assignment {
             while value_at < chars.len() && chars[value_at].1 == ' ' {
                 value_at += 1;
             }
         }
-        let marker = if assignment {
-            assignment_marker
-        } else {
-            had_space && exact_marker
+        // The value word, folded, for the benign exemption:
+        // boolean/policy values (`password=true`) and policy
+        // nouns (`password manager`, `password on wake`) are
+        // not credential material and stay exact.
+        let value_word: String = {
+            let mut v = String::new();
+            let mut vi = value_at;
+            if vi < chars.len() && matches!(chars[vi].1, '"' | '\'') {
+                vi += 1;
+            }
+            while vi < chars.len() && chars[vi].1.is_alphanumeric() && v.len() < 24 {
+                if let Some(m) = fold_key_char(chars[vi].1) {
+                    v.push(m);
+                }
+                vi += 1;
+            }
+            v
         };
+        let marker = marker_name
+            && (assignment || had_space)
+            && !crate::settings_change_history::credential_benign_value(&value_word, assignment);
         let value_present = value_at < chars.len()
             && !matches!(
                 chars[value_at].1,
@@ -312,15 +321,17 @@ fn redact_credentials(text: &str) -> String {
             value_at += 1;
         }
         out.push_str("[redacted]");
+        // The value is the whole phrase to the next delimiter,
+        // not one token: a multi-word passphrase, a header
+        // scheme plus blob (`authorization: Bearer <blob>`),
+        // and a nested marker (`session cookie <blob>`) must
+        // not leak past the first word.
         let mut end = value_at;
         while end < chars.len() {
             let vc = chars[end].1;
             let stop = match quote {
                 Some(q) => vc == q,
-                None => {
-                    vc.is_whitespace()
-                        || matches!(vc, ',' | ';' | ')' | ']' | '}' | '>' | '&' | '"' | '\'')
-                }
+                None => matches!(vc, ',' | ';' | ')' | ']' | '}' | '>' | '&' | '"' | '\''),
             };
             if stop {
                 break;
@@ -869,45 +880,30 @@ pub fn category_for_slug(slug: &str) -> Option<Category> {
 }
 
 /// A row id that is credential-shaped (`password:<value>`,
-/// `api-key:<value>`, any marker component before the colon)
-/// is refused, never carried, echoed, or serialized: a row id
-/// is an identifier, and `marker:value` in an identifier slot
-/// is a secret looking for a log. Benign twins stay exact:
-/// `password` alone, `accounts.signin.password`,
-/// `accounts.require_password_on_wake`, `tokenizer`, and the
-/// colon form `startup.entry:foo.desktop` (no marker before
-/// the colon) all remain valid rows.
+/// `api-key:<value>`, `session-id:<value>`, any judged
+/// credential name before the colon) is refused, never
+/// carried, echoed, or serialized: a row id is an identifier,
+/// and `marker:value` in an identifier slot is a secret
+/// looking for a log. The name judgement is the shared one.
+/// Benign twins stay exact: `password` alone,
+/// `accounts.signin.password`,
+/// `accounts.require_password_on_wake`, `tokenizer`,
+/// `session.timeout`, and the colon form
+/// `startup.entry:foo.desktop` (no judged name before the
+/// colon) all remain valid rows.
 fn credential_shaped_row(row: &str) -> bool {
-    const MARKERS: &[&str] = &[
-        "password",
-        "passwd",
-        "passphrase",
-        "secret",
-        "token",
-        "apikey",
-        "credential",
-        "credentials",
-        "bearer",
-        "otp",
-        "privatekey",
-        "accesskey",
-    ];
     let Some((before, value)) = row.split_once(':') else {
         return false;
     };
     if value.is_empty() {
         return false;
     }
-    // Marker as a whole component of the part before the colon,
-    // or joined across separators (`api-key`, `api_key`).
-    let components: Vec<String> = before
+    let decoded = crate::settings_change_history::decode_credential_escapes(before);
+    let components: Vec<String> = decoded
         .split(['-', '_', '.'])
         .map(|part| part.to_ascii_lowercase())
         .collect();
-    components
-        .iter()
-        .any(|part| MARKERS.contains(&part.as_str()))
-        || MARKERS.contains(&components.concat().as_str())
+    crate::settings_change_history::credential_name_judgement(&components)
 }
 
 fn valid_row_id(row: &str) -> bool {
@@ -1840,6 +1836,24 @@ mod hardened_tests {
             "settings://display?password=hunter2",
             "settings://user:hunter2@display",
             "password=hunter2",
+            "settings://display/pin:hunter2",
+            "settings://display/pass:hunter2",
+            "settings://display/pwd:hunter2",
+            "settings://display/auth:hunter2",
+            "settings://display/session:hunter2",
+            "settings://display/session-id:hunter2",
+            "settings://display/sessionid:hunter2",
+            "settings://display/cookie:hunter2",
+            "settings://display/passwords:hunter2",
+            "settings://display/pass2:hunter2",
+            "settings://display/verification-code:hunter2",
+            "settings://display/seed-phrase:hunter2",
+            "settings://display/mnemonic:hunter2",
+            "settings://display/2fa:hunter2",
+            "settings://display/ssh-key:hunter2",
+            "settings://display/key-store:hunter2",
+            "settings://display/userpwd:hunter2",
+            "settings://display/basic:hunter2",
         ] {
             let err = parse_settings_deeplink(bad).unwrap_err();
             assert!(!err.contains("hunter2"), "{bad:?} leaked: {err}");
@@ -1866,6 +1880,14 @@ mod hardened_tests {
                 "settings://startup/startup.entry:foo.desktop",
                 "startup.entry:foo.desktop",
             ),
+            ("settings://display/keyboard.layout", "keyboard.layout"),
+            ("settings://display/author.name", "author.name"),
+            ("settings://display/session.timeout", "session.timeout"),
+            ("settings://display/cookie.banner", "cookie.banner"),
+            ("settings://display/auth.settings", "auth.settings"),
+            ("settings://display/key.feature", "key.feature"),
+            ("settings://display/pass.through", "pass.through"),
+            ("settings://display/pin.drop", "pin.drop"),
         ] {
             let parsed = parse_settings_deeplink(link).unwrap();
             assert_eq!(parsed.row.as_deref(), Some(row), "{link}");
@@ -1882,10 +1904,78 @@ mod hardened_tests {
         assert_eq!(bounded_echo("password"), "password");
         assert_eq!(bounded_echo("password=hunter2"), "password=[redacted]");
         assert_eq!(bounded_echo("token abc123"), "token [redacted]");
+        for name in [
+            "pin",
+            "pass",
+            "pwd",
+            "auth",
+            "session",
+            "session-id",
+            "cookie",
+        ] {
+            for echo in [format!("{name}=hunter2"), format!("{name} hunter2")] {
+                let rendered = bounded_echo(&echo);
+                assert!(
+                    !rendered.contains("hunter2") && rendered.contains("[redacted]"),
+                    "{echo:?} echoed: {rendered}"
+                );
+            }
+        }
+        for benign in [
+            "keyboard.layout",
+            "author.name",
+            "secretary",
+            "session timeout",
+            "cookie banner",
+            "auth settings",
+            "key feature",
+            "pass through",
+            "pin drop",
+            "require-password true",
+        ] {
+            assert_eq!(bounded_echo(benign), benign);
+        }
         assert_eq!(
             bounded_render("https://alice:hunter2@example.invalid", 64),
             "https://alice:[redacted]@example.invalid"
         );
+        for echo in [
+            "authorization: Bearer hunter2secret",
+            "authorization: Basic hunter2secret",
+            "cookie: session hunter2secret",
+            "session cookie hunter2secret",
+            "password correct horse hunter2secret",
+            "basic hunter2secret",
+            "basic settings",
+        ] {
+            let rendered = bounded_echo(echo);
+            if echo == "basic settings" {
+                assert_eq!(rendered, echo);
+            } else {
+                assert!(
+                    !rendered.contains("hunter2secret") && rendered.contains("[redacted]"),
+                    "{echo:?} echoed: {rendered}"
+                );
+            }
+        }
+        for echo in [
+            "pass%77ord=hunter2secret",
+            "pass%2577ord=hunter2secret",
+            "pass&#119;ord=hunter2secret",
+            "password%20hunter2secret",
+            "password&#61;hunter2secret",
+            "pin%3Dhunter2secret",
+            "session%2Did=hunter2secret",
+        ] {
+            let rendered = bounded_echo(echo);
+            assert!(
+                !rendered.contains("hunter2secret") && rendered.contains("[redacted]"),
+                "{echo:?} echoed: {rendered}"
+            );
+        }
+        assert_eq!(bounded_echo("passage=west"), "passage=west");
+        assert_eq!(bounded_echo("cookie recipe"), "cookie recipe");
+        assert_eq!(bounded_echo("session count=3"), "session count=3");
         for shielded in [
             "pass\u{200b}word=hunter2",
             "password\u{200b}=hunter2",

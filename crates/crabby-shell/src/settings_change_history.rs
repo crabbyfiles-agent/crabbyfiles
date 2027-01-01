@@ -177,6 +177,436 @@ pub fn bounded_echo(text: &str) -> String {
     bounded_render(text, 32)
 }
 
+/// One credential-name judgement for every sink in this bundle:
+/// journal/export key sensitivity, bounded echo in all three
+/// modules, argv split/assignment refusal, and deep-link row
+/// refusal all call this, so the surfaces cannot disagree about
+/// what a credential name is.
+///
+/// The judgement is by category, not by spelling list. A name
+/// arms when a credential stem (`password`, `pass`, `pwd`,
+/// `pin`, `auth`, `cookie`, `session`, `key`, `token`,
+/// `secret`, `otp`, ...) is the whole name, the final
+/// component (`user.session`, `wifi-password`, `userpwd`), or
+/// carries a material/identity residue (`session-id`,
+/// `sessionid`, `auth-code`, `secret-key`, `key-store`), with
+/// plural and trailing-digit spellings (`passwords`, `pass2`,
+/// `session2`) and leet respellings (`p4ss`, `sessi0n`) judged
+/// as the same stem. Code/phrase compounds arm over a
+/// credential prefix class (`verification-code`, `seed-phrase`,
+/// `ssh-key` via the final `key`).
+///
+/// Documented benign classes stand exact: whole words that
+/// merely contain a stem (`keyboard`, `author`, `tokenizer`,
+/// `secretary`, `passage`, `monkey`, `compass`), and topic
+/// compounds where the stem is followed by a topic/policy word
+/// rather than material (`session-timeout`, `cookie-banner`,
+/// `auth-settings`, `key-feature`, `pass-through`,
+/// `password-manager`). An unknown residue after a stem arms
+/// fail-closed; only the documented topic class stands.
+pub(crate) fn credential_name_judgement(components: &[String]) -> bool {
+    if components.is_empty() {
+        return false;
+    }
+    if components.iter().enumerate().any(|(idx, component)| {
+        credential_component_judgement(component, components.get(idx + 1).map(String::as_str))
+    }) {
+        return true;
+    }
+    // Joined spelling (`sessionid`, `verificationcode`,
+    // `userpwd`) judged as one component.
+    components.len() > 1 && credential_component_judgement(&components.concat(), None)
+}
+
+const CREDENTIAL_STEMS: &[&str] = &[
+    "password",
+    "passwd",
+    "passphrase",
+    "passcode",
+    "pass",
+    "pwd",
+    "pin",
+    "otp",
+    "totp",
+    "secret",
+    "token",
+    "credential",
+    "bearer",
+    "basic",
+    "auth",
+    "authorization",
+    "authenticator",
+    "cookie",
+    "session",
+    "key",
+    "apikey",
+    "privatekey",
+    "accesskey",
+    "psk",
+    "mnemonic",
+    "mfa",
+    "2fa",
+];
+
+/// Whole benign words containing a stem as a substring; these
+/// are ordinary vocabulary, never credential names.
+const BENIGN_CREDENTIAL_WORDS: &[&str] = &[
+    "keyboard",
+    "author",
+    "tokenizer",
+    "secretary",
+    "passage",
+    "authentic",
+    "monkey",
+    "hockey",
+    "donkey",
+    "turkey",
+    "whiskey",
+    "compass",
+    "bypass",
+    "surpass",
+    "trespass",
+    "hairpin",
+    "pushpin",
+    "dropin",
+    "barcode",
+    "zipcode",
+    "catchphrase",
+    "shipping",
+];
+
+/// Topic/policy words: a stem followed by one of these names a
+/// setting or a prose topic, not credential material.
+const CREDENTIAL_TOPIC_WORDS: &[&str] = &[
+    "timeout",
+    "banner",
+    "recipe",
+    "settings",
+    "setting",
+    "feature",
+    "features",
+    "through",
+    "manager",
+    "management",
+    "policy",
+    "count",
+    "drop",
+    "location",
+    "list",
+    "field",
+    "fields",
+    "prompt",
+    "entry",
+    "screen",
+    "lock",
+    "protection",
+    "protected",
+    "wake",
+    "on",
+    "off",
+    "required",
+    "enabled",
+    "disabled",
+    "ring",
+    "menu",
+    "board",
+    "layout",
+    "name",
+    "login",
+    // Derivational residues of the benign whole words above
+    // (`key-board`, `auth-or`, `token-izer`, `secret-ary`,
+    // `pass-age`, `auth-entic`).
+    "or",
+    "izer",
+    "ary",
+    "age",
+    "entic",
+];
+
+/// Prefix class for `code`/`phrase`/`factor` compounds: the
+/// suffix alone is ordinary (`barcode`, `catchphrase`), over
+/// one of these prefixes it is credential material.
+const CREDENTIAL_COMPOUND_PREFIXES: &[&str] = &[
+    "verification",
+    "reset",
+    "backup",
+    "recovery",
+    "seed",
+    "auth",
+    "otp",
+    "totp",
+    "pin",
+    "pass",
+    "ssh",
+    "gpg",
+    "master",
+    "encryption",
+    "signing",
+    "api",
+    "access",
+    "private",
+    "secret",
+    "session",
+    "cookie",
+    "token",
+    "password",
+    "user",
+    "admin",
+    "client",
+    "app",
+    "shared",
+    "onetime",
+    "two",
+    "multi",
+    "second",
+];
+
+/// Spelling variants of one folded component judged as the
+/// same name: trailing-digit stem (`pass2` -> `pass`), plural
+/// stem (`passwords`/`passes`/`cookies` -> singular), and the
+/// leet respelling (`p4ss` -> `pass`, `secre7` -> `secret`).
+fn credential_component_variants(component: &str) -> Vec<String> {
+    fn singular(word: &str) -> String {
+        if let Some(stem) = word.strip_suffix("ies") {
+            // `secretaries` -> `secretary`; `cookies` keeps its
+            // `ie` through the plain `s` strip below as well.
+            format!("{stem}y")
+        } else if let Some(stem) = word.strip_suffix("es") {
+            stem.to_string()
+        } else if let Some(stem) = word.strip_suffix('s') {
+            stem.to_string()
+        } else {
+            word.to_string()
+        }
+    }
+    let leet: String = component
+        .chars()
+        .map(|c| match c {
+            '0' => 'o',
+            '1' => 'i',
+            '3' => 'e',
+            '4' => 'a',
+            '5' => 's',
+            '7' => 't',
+            '8' => 'b',
+            other => other,
+        })
+        .collect();
+    let mut variants = Vec::new();
+    for base in [component.to_string(), leet] {
+        let digit_stem = base
+            .trim_end_matches(|c: char| c.is_ascii_digit())
+            .to_string();
+        for candidate in [base, digit_stem] {
+            if !candidate.is_empty() && !variants.contains(&candidate) {
+                variants.push(candidate.clone());
+            }
+            let singular = singular(&candidate);
+            if !singular.is_empty() && !variants.contains(&singular) {
+                variants.push(singular);
+            }
+            // `cookies` -> `cookie` (the `ies` rule above yields
+            // `cooky`, judged additionally, never instead).
+            if let Some(stem) = candidate.strip_suffix('s') {
+                if !stem.is_empty() && !variants.iter().any(|v| v == stem) {
+                    variants.push(stem.to_string());
+                }
+            }
+        }
+    }
+    variants
+}
+
+/// Can `remainder` be segmented entirely into topic words
+/// (`onwake` -> `on` + `wake`, `boardlayout` -> `board` +
+/// `layout`)? Bounded dynamic programming over the remainder.
+fn credential_topic_remainder(remainder: &str) -> bool {
+    if remainder.is_empty() {
+        return false;
+    }
+    let bytes = remainder.as_bytes();
+    let mut reachable = vec![false; bytes.len() + 1];
+    reachable[0] = true;
+    for start in 0..bytes.len() {
+        if !reachable[start] {
+            continue;
+        }
+        for topic in CREDENTIAL_TOPIC_WORDS {
+            let end = start + topic.len();
+            if end <= bytes.len() && &bytes[start..end] == topic.as_bytes() {
+                reachable[end] = true;
+            }
+        }
+    }
+    reachable[bytes.len()]
+}
+
+fn credential_component_judgement(component: &str, next: Option<&str>) -> bool {
+    for variant in credential_component_variants(component) {
+        if BENIGN_CREDENTIAL_WORDS.contains(&variant.as_str()) {
+            continue;
+        }
+        if CREDENTIAL_STEMS.contains(&variant.as_str()) {
+            // Whole/final stem arms; a following topic word
+            // (`session-timeout`) stands, any other following
+            // component (`session-id`, `session-xyz`) arms.
+            match next {
+                None => return true,
+                Some(next) => {
+                    let topic = credential_component_variants(next)
+                        .iter()
+                        .any(|v| CREDENTIAL_TOPIC_WORDS.contains(&v.as_str()));
+                    if !topic {
+                        return true;
+                    }
+                }
+            }
+            continue;
+        }
+        // Stem carrying a residue: material/unknown residue
+        // arms (`sessionid`, `authcode`, `keystore`), a topic
+        // residue stands (`sessiontimeout`, `keyboard`).
+        for stem in CREDENTIAL_STEMS {
+            if let Some(remainder) = variant.strip_prefix(stem) {
+                if !remainder.is_empty() && !credential_topic_remainder(remainder) {
+                    return true;
+                }
+            }
+            // Modifier carrying a final stem (`userpwd`,
+            // `wifipassword`, `xyzsession`) arms; the benign
+            // whole words above are the documented exception.
+            if let Some(prefix) = variant.strip_suffix(stem) {
+                if !prefix.is_empty() {
+                    return true;
+                }
+            }
+        }
+        // Code/phrase/factor compound over the credential
+        // prefix class (`verificationcode`, `seedphrase`).
+        for suffix in ["code", "phrase", "factor"] {
+            if let Some(prefix) = variant.strip_suffix(suffix) {
+                if CREDENTIAL_COMPOUND_PREFIXES.contains(&prefix) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Benign value judgement shared by the same sinks: a boolean/
+/// policy value after a credential name (`require-password
+/// true`, `password=true`) is never credential material, and
+/// in space-separated prose a topic noun (`password manager`,
+/// `session timeout`, `cookie banner`, `pin drop`,
+/// `passwords are hashed`) stands exact. In assignment
+/// position only the boolean/policy class stands; any other
+/// assigned value after a judged name is material.
+pub(crate) fn credential_benign_value(value_word: &str, assignment: bool) -> bool {
+    const BOOLEAN_VALUES: &[&str] = &[
+        "true", "false", "yes", "no", "on", "off", "enabled", "disabled", "required", "none",
+        "null",
+    ];
+    if BOOLEAN_VALUES.contains(&value_word) {
+        return true;
+    }
+    if assignment {
+        return false;
+    }
+    const TOPIC_VALUES: &[&str] = &[
+        "manager",
+        "management",
+        "policy",
+        "change",
+        "reset",
+        "expired",
+        "settings",
+        "setting",
+        "field",
+        "fields",
+        "prompt",
+        "entry",
+        "authentication",
+        "auth",
+        "wake",
+        "login",
+        "screen",
+        "lock",
+        "protection",
+        "protected",
+        "timeout",
+        "banner",
+        "recipe",
+        "feature",
+        "drop",
+        "location",
+        "count",
+        "list",
+        "through",
+        "are",
+        "is",
+        "expire",
+        "expires",
+        "hashed",
+        "stored",
+        "shown",
+        "soon",
+    ];
+    TOPIC_VALUES.contains(&value_word)
+}
+
+/// One percent/entity escape at the head of `text`
+/// (`%77`, `&#119;`, `&#x77;`), as byte length plus decoded
+/// char. Malformed escapes are not escapes.
+pub(crate) fn credential_escape_at(text: &str) -> Option<(usize, char)> {
+    let bytes = text.as_bytes();
+    if bytes.len() >= 3 && bytes[0] == b'%' {
+        let hex = std::str::from_utf8(&bytes[1..3]).ok()?;
+        let value = u8::from_str_radix(hex, 16).ok()?;
+        return Some((3, char::from(value)));
+    }
+    if text.starts_with("&#") {
+        let end = text[..text.len().min(12)].find(';')?;
+        let body = &text[2..end];
+        let value = if let Some(hex) = body.strip_prefix(['x', 'X']) {
+            u32::from_str_radix(hex, 16).ok()?
+        } else {
+            body.parse::<u32>().ok()?
+        };
+        return char::from_u32(value).map(|decoded| (end + 1, decoded));
+    }
+    None
+}
+
+/// Decode percent/entity escapes for judgement only, up to
+/// three passes (`pass%2577ord` -> `pass%77ord` ->
+/// `password`); the rendered marker spelling stays exact.
+/// Callers pass bounded text, so this stays linear.
+pub(crate) fn decode_credential_escapes(text: &str) -> String {
+    let mut current = text.to_string();
+    for _ in 0..3 {
+        let mut out = String::with_capacity(current.len());
+        let mut rest = current.as_str();
+        let mut changed = false;
+        while !rest.is_empty() {
+            if let Some((len, decoded)) = credential_escape_at(rest) {
+                out.push(decoded);
+                rest = &rest[len..];
+                changed = true;
+            } else {
+                let next = rest.chars().next().unwrap();
+                out.push(next);
+                rest = &rest[next.len_utf8()..];
+            }
+        }
+        current = out;
+        if !changed {
+            break;
+        }
+    }
+    current
+}
+
 /// Credential-shaped values never echo through a render: a
 /// marker word (`password`, `token`, `api-key`, `bearer`, ...)
 /// followed by an assignment or a space-separated value, and
@@ -203,30 +633,6 @@ fn redact_credentials(text: &str) -> String {
             }
         }
     }
-    const EXACT_MARKERS: &[&str] = &[
-        "password",
-        "passwd",
-        "passphrase",
-        "secret",
-        "token",
-        "apikey",
-        "credential",
-        "credentials",
-        "bearer",
-        "otp",
-        "privatekey",
-        "accesskey",
-    ];
-    const ASSIGNMENT_MARKERS: &[&str] = &[
-        "password",
-        "passwd",
-        "passphrase",
-        "apikey",
-        "credential",
-        "secret",
-        "privatekey",
-        "accesskey",
-    ];
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let byte_at = |i: usize| chars.get(i).map(|(b, _)| *b).unwrap_or(text.len());
     let mut out = String::new();
@@ -239,7 +645,10 @@ fn redact_credentials(text: &str) -> String {
             continue;
         }
         // One word, with internal `-`/`_`/`.` between letters
-        // (`api-key`, `user_password`).
+        // (`api-key`, `user_password`) and encoded letters or
+        // separators inside it (`pass%77ord`, `pass&#119;ord`
+        // judge as `password`; an encoded assignment separator
+        // ends the word and is judged in the lookahead below).
         let word_start = i;
         let mut j = i;
         while j < chars.len() {
@@ -251,12 +660,26 @@ fn redact_credentials(text: &str) -> String {
                 && chars[j + 1].1.is_alphanumeric()
             {
                 j += 1;
+            } else if matches!(wc, '%' | '&') {
+                match credential_escape_at(&text[byte_at(j)..]) {
+                    Some((len, decoded))
+                        if (decoded.is_alphanumeric()
+                            || matches!(decoded, '-' | '_' | '.' | '%' | '&'))
+                            && j + len < chars.len()
+                            && (chars[j + len].1.is_alphanumeric()
+                                || matches!(chars[j + len].1, '%' | '&')) =>
+                    {
+                        j += len;
+                    }
+                    _ => break,
+                }
             } else {
                 break;
             }
         }
         let word = &text[byte_at(word_start)..byte_at(j)];
-        let components: Vec<String> = word
+        let decoded_word = decode_credential_escapes(word);
+        let components: Vec<String> = decoded_word
             .split(['-', '_', '.'])
             .map(|part| {
                 part.chars()
@@ -269,44 +692,58 @@ fn redact_credentials(text: &str) -> String {
                     .collect()
             })
             .collect();
-        let exact_marker = components
-            .iter()
-            .any(|part| EXACT_MARKERS.contains(&part.as_str()));
-        let joined: String = components.concat();
-        let assignment_marker = exact_marker
-            || ASSIGNMENT_MARKERS
-                .iter()
-                .any(|marker| joined.contains(marker));
+        let marker_name = credential_name_judgement(&components);
         // Look ahead for `=value`, `: value`, `%3Dvalue`, or a
         // space-separated value.
         let mut k = j;
         while k < chars.len() && chars[k].1 == ' ' {
             k += 1;
         }
-        let had_space = k > j;
+        let mut had_space = k > j;
         let mut assignment = false;
         let mut value_at = k;
         if k < chars.len() && matches!(chars[k].1, '=' | ':' | '\u{ff1d}' | '\u{ff1a}') {
             assignment = true;
             value_at = k + 1;
-        } else if text[byte_at(k)..].len() >= 3
-            && text[byte_at(k)..].as_bytes()[0] == b'%'
-            && (text[byte_at(k)..].as_bytes()[1..3].eq_ignore_ascii_case(b"3d")
-                || text[byte_at(k)..].as_bytes()[1..3].eq_ignore_ascii_case(b"3a"))
-        {
-            assignment = true;
-            value_at = k + 3;
+        } else if k < chars.len() {
+            // Encoded assignment/space separator (`%3D`, `%3A`,
+            // `&#61;`, `%20`) judges as its decoded twin.
+            if let Some((len, decoded)) = credential_escape_at(&text[byte_at(k)..]) {
+                if matches!(decoded, '=' | ':') {
+                    assignment = true;
+                    value_at = k + len;
+                } else if decoded == ' ' {
+                    had_space = true;
+                    value_at = k + len;
+                }
+            }
         }
         if assignment {
             while value_at < chars.len() && chars[value_at].1 == ' ' {
                 value_at += 1;
             }
         }
-        let marker = if assignment {
-            assignment_marker
-        } else {
-            had_space && exact_marker
+        // The value word, folded, for the benign exemption:
+        // boolean/policy values (`password=true`) and policy
+        // nouns (`password manager`, `password on wake`) are
+        // not credential material and stay exact.
+        let value_word: String = {
+            let mut v = String::new();
+            let mut vi = value_at;
+            if vi < chars.len() && matches!(chars[vi].1, '"' | '\'') {
+                vi += 1;
+            }
+            while vi < chars.len() && chars[vi].1.is_alphanumeric() && v.len() < 24 {
+                if let Some(m) = fold_key_char(chars[vi].1) {
+                    v.push(m);
+                }
+                vi += 1;
+            }
+            v
         };
+        let marker = marker_name
+            && (assignment || had_space)
+            && !credential_benign_value(&value_word, assignment);
         let value_present = value_at < chars.len()
             && !matches!(
                 chars[value_at].1,
@@ -325,15 +762,17 @@ fn redact_credentials(text: &str) -> String {
             value_at += 1;
         }
         out.push_str("[redacted]");
+        // The value is the whole phrase to the next delimiter,
+        // not one token: a multi-word passphrase, a header
+        // scheme plus blob (`authorization: Bearer <blob>`),
+        // and a nested marker (`session cookie <blob>`) must
+        // not leak past the first word.
         let mut end = value_at;
         while end < chars.len() {
             let vc = chars[end].1;
             let stop = match quote {
                 Some(q) => vc == q,
-                None => {
-                    vc.is_whitespace()
-                        || matches!(vc, ',' | ';' | ')' | ']' | '}' | '>' | '&' | '"' | '\'')
-                }
+                None => matches!(vc, ',' | ';' | ')' | ']' | '}' | '>' | '&' | '"' | '\''),
             };
             if stop {
                 break;
@@ -840,6 +1279,126 @@ fn leet_variant(folded: &str) -> String {
 /// key in either order, and invisible padding cannot shield
 /// one. Folding only ever restricts; it never grants a key
 /// a cleaner identity than the one it was spelled with.
+/// Documented topic-compound keys (`cookie.banner`,
+/// `auth.settings`, `key.feature`, `pin.drop`,
+/// `accounts.require.password.on.wake`) stand in every sink,
+/// so the bundle segment list must not re-restrict a key the
+/// shared judgement stands. Only a key whose every sensitive
+/// segment is a credential stem followed by a topic word (or
+/// a benign whole word) is exempted; security-posture
+/// segments/phrases, family-child and proxy-user keys keep
+/// the bundle judgement exactly.
+fn credential_topic_key_stands(segments: &[String]) -> bool {
+    const BUNDLE_SENSITIVE_SEGMENTS: &[&str] = &[
+        "password",
+        "passwords",
+        "passwd",
+        "passphrase",
+        "passcode",
+        "passcodes",
+        "secret",
+        "secrets",
+        "token",
+        "tokens",
+        "credential",
+        "credentials",
+        "pin",
+        "pins",
+        "key",
+        "keys",
+        "auth",
+        "bearer",
+        "cookie",
+        "cookies",
+        "totp",
+        "otp",
+        "psk",
+        "apikey",
+        "autologin",
+        "agent",
+        "signin",
+        "location",
+        "microphone",
+        "camera",
+        "hotspot",
+    ];
+    const BUNDLE_SENSITIVE_PHRASES: &[&[&str]] = &[
+        &["agent", "access"],
+        &["auto", "login"],
+        &["remote", "desktop"],
+        &["nearby", "discoverable"],
+        &["activity", "history"],
+        &["pass", "code"],
+        &["pass", "word"],
+        &["sign", "in"],
+    ];
+    if BUNDLE_SENSITIVE_PHRASES.iter().any(|phrase| {
+        segments
+            .windows(phrase.len())
+            .any(|window| window.iter().map(String::as_str).eq(phrase.iter().copied()))
+    }) {
+        return false;
+    }
+    if segments.iter().any(|seg| seg == "family")
+        && segments
+            .iter()
+            .any(|seg| matches!(seg.as_str(), "child" | "children" | "kid" | "kids"))
+    {
+        return false;
+    }
+    if segments
+        .windows(2)
+        .any(|w| w[0] == "ext" && w[1] == "family")
+    {
+        return false;
+    }
+    if segments.iter().any(|seg| seg == "proxy")
+        && segments
+            .iter()
+            .any(|seg| matches!(seg.as_str(), "user" | "username" | "login"))
+    {
+        return false;
+    }
+    let mut exempted = false;
+    let stands = segments.iter().enumerate().all(|(idx, segment)| {
+        let variants = credential_component_variants(segment);
+        if variants
+            .iter()
+            .any(|v| BENIGN_CREDENTIAL_WORDS.contains(&v.as_str()))
+        {
+            exempted = true;
+            return true;
+        }
+        if variants
+            .iter()
+            .any(|v| CREDENTIAL_TOPIC_WORDS.contains(&v.as_str()))
+        {
+            return true;
+        }
+        let stem_followed_by_topic = variants
+            .iter()
+            .any(|v| CREDENTIAL_STEMS.contains(&v.as_str()))
+            && segments.get(idx + 1).is_some_and(|next| {
+                credential_component_variants(next)
+                    .iter()
+                    .any(|v| CREDENTIAL_TOPIC_WORDS.contains(&v.as_str()))
+            });
+        if stem_followed_by_topic {
+            exempted = true;
+            return true;
+        }
+        // Ordinary segment: exempt only when the bundle list
+        // does not name it sensitive in its own right.
+        !variants
+            .iter()
+            .any(|v| BUNDLE_SENSITIVE_SEGMENTS.contains(&v.as_str()))
+    });
+    // Only a key that actually carries a stood topic/benign
+    // credential segment is exempted; an ordinary key keeps
+    // the bundle/concatenated judgement (`proxyuser`).
+    stands && exempted
+}
+
 pub fn is_sensitive_key(key: &str) -> bool {
     let Some(segments) = folded_segments(key) else {
         return true;
@@ -847,6 +1406,16 @@ pub fn is_sensitive_key(key: &str) -> bool {
     if segments.is_empty() {
         // No visible alphanumeric identity at all: fail closed.
         return true;
+    }
+    // The shared credential-name judgement first, so journal,
+    // export, echo, argv and row sinks agree on `pass`, `pwd`,
+    // `session`, `session.id`, `sessionid`, `user.session`
+    // and every compound/plural/digit spelling of them.
+    if credential_name_judgement(&segments) {
+        return true;
+    }
+    if credential_topic_key_stands(&segments) {
+        return false;
     }
     let dotted = segments.join(".");
     let joined = segments.concat();
@@ -2762,6 +3331,167 @@ mod pin_tests {
             let j = journal_with("theme", None, Some(value));
             assert!(!j.entries()[0].redacted, "{value:?} wrongly redacted");
             assert_eq!(j.entries()[0].describe(), format!("theme set to {value}"));
+        }
+    }
+
+    #[test]
+    fn pin_credential_name_judgement_all_sinks_both_orders() {
+        // Standard credential names and their plural/digit/
+        // compound neighbours: sensitive as keys, redacted as
+        // assignment/space values, in journal and export, with
+        // the secret in either position.
+        for key in [
+            "pin",
+            "pass",
+            "pwd",
+            "auth",
+            "session",
+            "session.id",
+            "sessionid",
+            "user.session",
+            "cookie",
+            "passwords",
+            "pass2",
+            "pwd2",
+            "otp2",
+            "sessions",
+            "auth.code",
+            "verification.code",
+            "seed.phrase",
+            "mnemonic",
+            "mfa",
+            "2fa",
+            "ssh.key",
+            "key.store",
+            "userpwd",
+            "basic",
+        ] {
+            assert!(is_sensitive_key(key), "{key:?} not judged sensitive");
+            for (old, new) in [
+                (Some("hunter2secret"), Some("direct")),
+                (Some("direct"), Some("hunter2secret")),
+            ] {
+                let j = journal_with(key, old, new);
+                assert!(j.entries()[0].redacted, "{key} journaled in the clear");
+                assert!(!j.to_text().contains("hunter2secret"));
+                assert!(!format!("{:?}", j.entries()[0]).contains("hunter2secret"));
+            }
+            let snap: BTreeMap<String, String> = [(key.to_string(), "hunter2secret".to_string())]
+                .into_iter()
+                .collect();
+            assert!(
+                !export_redacted(&snap).contains("hunter2secret"),
+                "{key} exported in the clear"
+            );
+            for echo in [
+                format!("{key}=hunter2secret"),
+                format!("{key} hunter2secret"),
+            ] {
+                let rendered = bounded_echo(&echo);
+                assert!(
+                    !rendered.contains("hunter2secret") && rendered.contains("[redacted]"),
+                    "{echo:?} echoed: {rendered}"
+                );
+            }
+        }
+        // The same names as values under a benign key.
+        for name in [
+            "pin",
+            "pass",
+            "pwd",
+            "auth",
+            "session",
+            "session-id",
+            "cookie",
+        ] {
+            for value in [
+                format!("{name}=hunter2secret"),
+                format!("{name} hunter2secret"),
+            ] {
+                for (old, new) in [
+                    (Some(value.as_str()), Some("direct")),
+                    (Some("direct"), Some(value.as_str())),
+                ] {
+                    let j = journal_with("theme", old, new);
+                    assert!(j.entries()[0].redacted, "{value:?} journaled in the clear");
+                    assert!(!j.to_text().contains("hunter2secret"));
+                }
+                let snap: BTreeMap<String, String> =
+                    [("theme".to_string(), value.clone())].into_iter().collect();
+                assert!(!export_redacted(&snap).contains("hunter2secret"));
+            }
+        }
+        // Benign twins stay exact as keys, values and echoes.
+        for key in [
+            "keyboard.layout",
+            "author.name",
+            "tokenizer",
+            "secretary",
+            "session.timeout",
+            "cookie.banner",
+            "auth.settings",
+            "key.feature",
+            "pass.through",
+            "pin.drop",
+        ] {
+            assert!(!is_sensitive_key(key), "{key:?} wrongly sensitive");
+            let j = journal_with(key, None, Some("on"));
+            assert!(!j.entries()[0].redacted, "{key} wrongly redacted");
+            assert_eq!(j.entries()[0].describe(), format!("{key} set to on"));
+            let snap: BTreeMap<String, String> =
+                [(key.to_string(), "on".to_string())].into_iter().collect();
+            assert!(export_redacted(&snap).contains(&format!("{key}=on")));
+        }
+        for benign in [
+            "session timeout",
+            "cookie banner",
+            "auth settings",
+            "key feature",
+            "pass through",
+            "pin drop",
+            "passwords are hashed",
+            "require-password true",
+        ] {
+            assert_eq!(bounded_echo(benign), benign);
+            let j = journal_with("theme", None, Some(benign));
+            assert!(!j.entries()[0].redacted, "{benign:?} wrongly redacted");
+        }
+        for echo in [
+            "pass%77ord=hunter2secret",
+            "pass%2577ord=hunter2secret",
+            "pass&#119;ord=hunter2secret",
+            "password%20hunter2secret",
+            "password&#61;hunter2secret",
+            "pin%3Dhunter2secret",
+            "session%2Did=hunter2secret",
+        ] {
+            let rendered = bounded_echo(echo);
+            assert!(
+                !rendered.contains("hunter2secret") && rendered.contains("[redacted]"),
+                "{echo:?} echoed: {rendered}"
+            );
+        }
+        assert_eq!(bounded_echo("passage=west"), "passage=west");
+        assert_eq!(bounded_echo("cookie recipe"), "cookie recipe");
+        assert_eq!(bounded_echo("session count=3"), "session count=3");
+        for echo in [
+            "authorization: Bearer hunter2secret",
+            "authorization: Basic hunter2secret",
+            "cookie: session hunter2secret",
+            "session cookie hunter2secret",
+            "password correct horse hunter2secret",
+            "basic hunter2secret",
+            "basic settings",
+        ] {
+            let rendered = bounded_echo(echo);
+            if echo == "basic settings" {
+                assert_eq!(rendered, echo);
+            } else {
+                assert!(
+                    !rendered.contains("hunter2secret") && rendered.contains("[redacted]"),
+                    "{echo:?} echoed: {rendered}"
+                );
+            }
         }
     }
 

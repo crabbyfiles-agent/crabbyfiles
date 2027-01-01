@@ -255,30 +255,6 @@ fn redact_credentials(text: &str) -> String {
             }
         }
     }
-    const EXACT_MARKERS: &[&str] = &[
-        "password",
-        "passwd",
-        "passphrase",
-        "secret",
-        "token",
-        "apikey",
-        "credential",
-        "credentials",
-        "bearer",
-        "otp",
-        "privatekey",
-        "accesskey",
-    ];
-    const ASSIGNMENT_MARKERS: &[&str] = &[
-        "password",
-        "passwd",
-        "passphrase",
-        "apikey",
-        "credential",
-        "secret",
-        "privatekey",
-        "accesskey",
-    ];
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let byte_at = |i: usize| chars.get(i).map(|(b, _)| *b).unwrap_or(text.len());
     let mut out = String::new();
@@ -291,7 +267,10 @@ fn redact_credentials(text: &str) -> String {
             continue;
         }
         // One word, with internal `-`/`_`/`.` between letters
-        // (`api-key`, `user_password`).
+        // (`api-key`, `user_password`) and encoded letters or
+        // separators inside it (`pass%77ord`, `pass&#119;ord`
+        // judge as `password`; an encoded assignment separator
+        // ends the word and is judged in the lookahead below).
         let word_start = i;
         let mut j = i;
         while j < chars.len() {
@@ -303,12 +282,26 @@ fn redact_credentials(text: &str) -> String {
                 && chars[j + 1].1.is_alphanumeric()
             {
                 j += 1;
+            } else if matches!(wc, '%' | '&') {
+                match crate::settings_change_history::credential_escape_at(&text[byte_at(j)..]) {
+                    Some((len, decoded))
+                        if (decoded.is_alphanumeric()
+                            || matches!(decoded, '-' | '_' | '.' | '%' | '&'))
+                            && j + len < chars.len()
+                            && (chars[j + len].1.is_alphanumeric()
+                                || matches!(chars[j + len].1, '%' | '&')) =>
+                    {
+                        j += len;
+                    }
+                    _ => break,
+                }
             } else {
                 break;
             }
         }
         let word = &text[byte_at(word_start)..byte_at(j)];
-        let components: Vec<String> = word
+        let decoded_word = crate::settings_change_history::decode_credential_escapes(word);
+        let components: Vec<String> = decoded_word
             .split(['-', '_', '.'])
             .map(|part| {
                 part.chars()
@@ -321,33 +314,33 @@ fn redact_credentials(text: &str) -> String {
                     .collect()
             })
             .collect();
-        let exact_marker = components
-            .iter()
-            .any(|part| EXACT_MARKERS.contains(&part.as_str()));
-        let joined: String = components.concat();
-        let assignment_marker = exact_marker
-            || ASSIGNMENT_MARKERS
-                .iter()
-                .any(|marker| joined.contains(marker));
+        let marker_name = crate::settings_change_history::credential_name_judgement(&components);
         // Look ahead for `=value`, `: value`, `%3Dvalue`, or a
         // space-separated value.
         let mut k = j;
         while k < chars.len() && chars[k].1 == ' ' {
             k += 1;
         }
-        let had_space = k > j;
+        let mut had_space = k > j;
         let mut assignment = false;
         let mut value_at = k;
         if k < chars.len() && matches!(chars[k].1, '=' | ':' | '\u{ff1d}' | '\u{ff1a}') {
             assignment = true;
             value_at = k + 1;
-        } else if text[byte_at(k)..].len() >= 3
-            && text[byte_at(k)..].as_bytes()[0] == b'%'
-            && (text[byte_at(k)..].as_bytes()[1..3].eq_ignore_ascii_case(b"3d")
-                || text[byte_at(k)..].as_bytes()[1..3].eq_ignore_ascii_case(b"3a"))
-        {
-            assignment = true;
-            value_at = k + 3;
+        } else if k < chars.len() {
+            // Encoded assignment/space separator (`%3D`, `%3A`,
+            // `&#61;`, `%20`) judges as its decoded twin.
+            if let Some((len, decoded)) =
+                crate::settings_change_history::credential_escape_at(&text[byte_at(k)..])
+            {
+                if matches!(decoded, '=' | ':') {
+                    assignment = true;
+                    value_at = k + len;
+                } else if decoded == ' ' {
+                    had_space = true;
+                    value_at = k + len;
+                }
+            }
         }
         if assignment {
             while value_at < chars.len() && chars[value_at].1 == ' ' {
@@ -372,45 +365,9 @@ fn redact_credentials(text: &str) -> String {
             }
             v
         };
-        const BENIGN_VALUES: &[&str] = &[
-            "true",
-            "false",
-            "yes",
-            "no",
-            "on",
-            "off",
-            "enabled",
-            "disabled",
-            "required",
-            "none",
-            "null",
-            "manager",
-            "management",
-            "policy",
-            "change",
-            "reset",
-            "expired",
-            "settings",
-            "setting",
-            "field",
-            "fields",
-            "prompt",
-            "entry",
-            "authentication",
-            "auth",
-            "wake",
-            "login",
-            "screen",
-            "lock",
-            "protection",
-            "protected",
-        ];
-        let benign_value = BENIGN_VALUES.contains(&value_word.as_str());
-        let marker = if assignment {
-            assignment_marker && !benign_value
-        } else {
-            had_space && exact_marker && !benign_value
-        };
+        let marker = marker_name
+            && (assignment || had_space)
+            && !crate::settings_change_history::credential_benign_value(&value_word, assignment);
         let value_present = value_at < chars.len()
             && !matches!(
                 chars[value_at].1,
@@ -429,15 +386,17 @@ fn redact_credentials(text: &str) -> String {
             value_at += 1;
         }
         out.push_str("[redacted]");
+        // The value is the whole phrase to the next delimiter,
+        // not one token: a multi-word passphrase, a header
+        // scheme plus blob (`authorization: Bearer <blob>`),
+        // and a nested marker (`session cookie <blob>`) must
+        // not leak past the first word.
         let mut end = value_at;
         while end < chars.len() {
             let vc = chars[end].1;
             let stop = match quote {
                 Some(q) => vc == q,
-                None => {
-                    vc.is_whitespace()
-                        || matches!(vc, ',' | ';' | ')' | ']' | '}' | '>' | '&' | '"' | '\'')
-                }
+                None => matches!(vc, ',' | ';' | ')' | ']' | '}' | '>' | '&' | '"' | '\''),
             };
             if stop {
                 break;
@@ -923,47 +882,37 @@ fn valid_argv_token(token: &str) -> bool {
         && !has_credential_material(token)
 }
 
-/// A marker token (`--password`, `wifi-password`, `token`)
-/// followed by a non-benign value token is credential material
-/// split across argv, even though neither token alone is.
+/// A marker token (`--password`, `wifi-password`, `token`,
+/// `--pin`, `--session-id`) followed by a non-benign value
+/// token is credential material split across argv, even though
+/// neither token alone is. The name judgement is the shared
+/// one, so split and assignment forms cannot disagree.
 fn argv_marker_value_credential(tokens: &[String]) -> bool {
-    const MARKERS: &[&str] = &[
-        "password",
-        "passwd",
-        "passphrase",
-        "secret",
-        "token",
-        "apikey",
-        "credential",
-        "credentials",
-        "bearer",
-        "otp",
-        "privatekey",
-        "accesskey",
-    ];
-    const BENIGN: &[&str] = &[
-        "true", "false", "yes", "no", "on", "off", "enabled", "disabled", "required", "none",
-        "null",
-    ];
     tokens.windows(2).any(|pair| {
         let flag = pair[0].trim_start_matches('-');
-        let Some(folded) = folded_identity(flag, 64) else {
+        if flag.len() > 256 {
             return false;
-        };
-        let is_marker = MARKERS.iter().any(|m| {
-            folded == *m
-                || flag
-                    .rsplit(['-', '_', '.'])
-                    .next()
-                    .is_some_and(|last| folded_identity(last, 64).as_deref() == Some(m))
-        });
-        if !is_marker {
+        }
+        let decoded_flag = crate::settings_change_history::decode_credential_escapes(flag);
+        let components: Vec<String> = decoded_flag
+            .split(['-', '_', '.'])
+            .filter_map(|part| folded_identity(part, 64))
+            .collect();
+        if !crate::settings_change_history::credential_name_judgement(&components) {
             return false;
         }
         let value = pair[1].trim();
+        let value_word: String = value
+            .chars()
+            .take_while(|c| c.is_alphanumeric())
+            .filter_map(fold_key_char)
+            .collect();
+        // A dash-leading value in credential position is
+        // material (`--pin -hunter2secret`); only the known
+        // help/version flags stand.
         !value.is_empty()
-            && !BENIGN.contains(&value.to_ascii_lowercase().as_str())
-            && !value.starts_with('-')
+            && !crate::settings_change_history::credential_benign_value(&value_word, false)
+            && !matches!(value, "-h" | "--help" | "-v" | "--version" | "--")
     })
 }
 
@@ -5656,6 +5605,151 @@ mod hardening_tests {
             // Debug never echoes the credential either.
             assert!(!format!("{:?}", steps[0]).contains("hunter2secret"));
         }
+        // The shared credential-name judgement: standard names
+        // the finite list missed, plural/digit/compound
+        // neighbours, in split and assignment argv form. The
+        // executor sees none of them.
+        for name in [
+            "pin",
+            "pass",
+            "pwd",
+            "auth",
+            "session",
+            "session-id",
+            "sessionid",
+            "cookie",
+            "passwords",
+            "pass2",
+            "pwd2",
+            "otp2",
+            "sessions",
+            "auth-code",
+            "verification-code",
+            "seed-phrase",
+            "mnemonic",
+            "mfa",
+            "2fa",
+            "ssh-key",
+            "key-store",
+            "userpwd",
+            "basic",
+        ] {
+            for argv in [
+                vec![
+                    "tool".to_string(),
+                    format!("--{name}"),
+                    "hunter2secret".into(),
+                ],
+                vec!["tool".to_string(), format!("{name}=hunter2secret")],
+            ] {
+                let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+                let steps = vec![ApplyStep::new(plan("a", &argv_refs))];
+                let runner = MockRunner::new().on(&argv_refs, CommandOutput::ok(""));
+                let result = run_batch(&runner, &steps, BatchOptions::default(), NO_VERIFY);
+                assert!(
+                    matches!(result, Err(BatchError::CredentialMaterial("a"))),
+                    "credential argv {argv:?} granted: {result:?}"
+                );
+                assert!(runner.calls().is_empty(), "executor saw credential argv");
+                assert!(!format!("{:?}", steps[0]).contains("hunter2secret"));
+            }
+            for echo in [
+                format!("{name}=hunter2secret"),
+                format!("{name} hunter2secret"),
+            ] {
+                let rendered = bounded_echo(&echo);
+                assert!(
+                    !rendered.contains("hunter2secret") && rendered.contains("[redacted]"),
+                    "{echo:?} echoed: {rendered}"
+                );
+            }
+        }
+        for argv in [
+            &["tool", "--pass%77ord", "hunter2secret"][..],
+            &["tool", "--pin", "-hunter2secret"][..],
+            &["tool", "--session-id", "-hunter2secret"][..],
+        ] {
+            let steps = vec![ApplyStep::new(plan("a", argv))];
+            let runner = MockRunner::new().on(argv, CommandOutput::ok(""));
+            assert!(matches!(
+                run_batch(&runner, &steps, BatchOptions::default(), NO_VERIFY),
+                Err(BatchError::CredentialMaterial("a"))
+            ));
+            assert!(runner.calls().is_empty(), "executor saw credential argv");
+        }
+        // Benign topic compounds grant as argv and echo exact.
+        for argv in [
+            &["tool", "--keyboard", "layout"][..],
+            &["tool", "--author", "name"][..],
+            &["tool", "--tokenizer", "layout"][..],
+            &["tool", "--secretary", "alice"][..],
+            &["tool", "--session-timeout", "30"][..],
+            &["tool", "--cookie-banner", "shown"][..],
+            &["tool", "--auth-settings", "enabled"][..],
+            &["tool", "--key-feature", "list"][..],
+            &["tool", "--pass-through", "west"][..],
+            &["tool", "--pin-drop", "location"][..],
+            &["tool", "--require-password", "true"][..],
+            &["tool", "--password", "--help"][..],
+        ] {
+            assert!(
+                order_steps(&[ApplyStep::new(plan("a", argv))]).is_ok(),
+                "benign argv {argv:?} refused"
+            );
+        }
+        for benign in [
+            "keyboard.layout",
+            "author.name",
+            "tokenizer",
+            "secretary",
+            "session timeout",
+            "cookie banner",
+            "auth settings",
+            "key feature",
+            "pass through",
+            "pin drop",
+            "passwords are hashed",
+            "require-password true",
+        ] {
+            assert_eq!(bounded_echo(benign), benign);
+        }
+        for echo in [
+            "authorization: Bearer hunter2secret",
+            "authorization: Basic hunter2secret",
+            "cookie: session hunter2secret",
+            "session cookie hunter2secret",
+            "password correct horse hunter2secret",
+            "basic hunter2secret",
+            "basic settings",
+        ] {
+            let rendered = bounded_echo(echo);
+            if echo == "basic settings" {
+                assert_eq!(rendered, echo);
+            } else {
+                assert!(
+                    !rendered.contains("hunter2secret") && rendered.contains("[redacted]"),
+                    "{echo:?} echoed: {rendered}"
+                );
+            }
+        }
+        for echo in [
+            "pass%77ord=hunter2secret",
+            "pass%2577ord=hunter2secret",
+            "pass&#119;ord=hunter2secret",
+            "password%20hunter2secret",
+            "password&#61;hunter2secret",
+            "pin%3Dhunter2secret",
+            "session%2Did=hunter2secret",
+        ] {
+            let rendered = bounded_echo(echo);
+            assert!(
+                !rendered.contains("hunter2secret") && rendered.contains("[redacted]"),
+                "{echo:?} echoed: {rendered}"
+            );
+        }
+        assert_eq!(bounded_echo("passage=west"), "passage=west");
+        assert_eq!(bounded_echo("cookie recipe"), "cookie recipe");
+        assert_eq!(bounded_echo("session count=3"), "session count=3");
         // Benign twins: boolean password policy, label text.
         let mut benign = plan(
             "accounts.require_password_on_wake",
