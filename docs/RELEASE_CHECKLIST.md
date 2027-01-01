@@ -3800,6 +3800,41 @@ and does not imply that every planned asset shipped.
       session is still owed, so this box stays unchecked;
       the icon-cache `index.theme` gap named earlier also
       remains.)
+      (2027-01-01 listing-pointer-selection-depth partial,
+      main `8e2c3fa85`: offline release `crabbyfiles`
+      cargo-fresh under Xvfb 1280x800, fresh HOME, wizard
+      suppressed, index/nearby/watch disabled, scratch
+      fixture `alpha.txt` 104,000 B / `beta.txt` 84,000 B /
+      `gamma.txt` 96,000 B / `delta.txt` 88,000 B +
+      `sub/inner.txt`, synthetic X11 `XSendEvent` button-1
+      clicks at layout-derived row coordinates (content top
+      134, row height 40, folders first, name order
+      alpha/beta/delta/gamma) with Shift/Ctrl modifiers,
+      raw-frame SHA-256 hashes (ffmpeg x11grab grayscale),
+      external X CLIPBOARD readback of Ctrl+Shift+C
+      copy-path and on-disk assertions, run twice with
+      identical outcomes: 13/13 checks both runs — baseline
+      stable, plain click alpha selected (frame distinct),
+      Shift+click delta extended the range (frame distinct)
+      and clipboard externally read exactly the alpha, beta
+      and delta paths, Ctrl+click beta toggled it out
+      (frame distinct) and clipboard read exactly alpha +
+      delta, Ctrl+click beta toggled it back in (frame
+      distinct from toggle-out; not the exact range frame,
+      cursor row differs) and clipboard read the full
+      three-path range again, plain click gamma
+      single-selected (frame distinct) and clipboard read
+      exactly the gamma path, settled stable, fixture
+      byte-identical, alive at end (RSS 29,696 / 30,064
+      kB). Main-listing pointer range/toggle/single
+      selection is now measured end to end on the real
+      binary, closing the gap left by the archive-browser
+      Ctrl+click entry above. Frame hashes differ between
+      runs because the scratch path shown differs; outcomes
+      are the identical part. Hands-on smoke in a real
+      desktop session is still owed, so this box stays
+      unchecked; the icon-cache `index.theme` gap named
+      earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
