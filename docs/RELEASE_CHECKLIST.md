@@ -630,6 +630,24 @@ and does not imply that every planned asset shipped.
       (RSS 29,864 / 29,928 kB). Hands-on smoke in a real
       desktop session is still owed, so this box stays
       unchecked.)
+      (2026-12-31 archive round-trip partial, main
+      `31fed9497`: offline release `crabbyfiles`
+      (cargo-fresh) under Xvfb 1280x800, fresh HOME,
+      wizard suppressed, index/nearby disabled, two-file
+      fixture (`alpha.txt` 146,240 bytes / `beta.txt`),
+      synthetic X11 `XSendEvent` keys and button events,
+      filesystem assertions, run twice with identical
+      outcomes: 7/7 checks both runs — typeahead-select
+      `alpha.txt` + Ctrl+Shift+P palette "Compress to
+      ZIP" created `alpha.zip` whose single `alpha.txt`
+      entry was byte-identical to the source (SHA-256
+      match), Delete removed the original, double-click
+      opened the archive browser and Ctrl+Shift+E
+      (Extract All Here) restored `alpha.txt`
+      byte-identical, alive at end (RSS 31,220 /
+      31,404 kB). Hands-on smoke in a real desktop
+      session is still owed, so this box stays
+      unchecked.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
