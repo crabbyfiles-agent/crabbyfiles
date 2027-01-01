@@ -920,6 +920,34 @@ and does not imply that every planned asset shipped.
       so this box stays unchecked; the
       icon-cache `index.theme` gap named
       earlier also remains.)
+      (2026-12-31 real-binary shelf-depth
+      partial, main `7a08a94c9`: offline release
+      `crabbyfiles` (cargo-fresh) under Xvfb
+      1280x800, fresh HOME, wizard suppressed,
+      index/nearby/watch disabled, preview pane
+      off, alpha/beta/sub fixture, synthetic
+      X11 `XSendEvent` keys and button events,
+      raw-frame SHA-256 hashes (whole frame
+      plus shelf-region crop) and on-disk
+      assertions, run twice with identical
+      outcomes, 10/10 checks both runs
+      — typeahead-selected `alpha.txt` plus
+      Shift+Down included `beta.txt`, command
+      palette "Add Selected to Shelf" opened
+      the shelf (frame changed), re-adding the
+      same selection left the shelf-region crop
+      hash unchanged (dedupe), navigating into
+      `sub` copied nothing yet, clicking
+      "Copy Here" copied both files into `sub`
+      byte-identical with originals intact,
+      clicking "Clear" emptied the shelf
+      (crop hash changed), and Ctrl+Shift+D
+      toggled the shelf closed and back open,
+      alive at end (RSS 29,684 / 29,352 kB).
+      Hands-on smoke in a real desktop session
+      is still owed, so this box stays
+      unchecked; the icon-cache `index.theme`
+      gap named earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
