@@ -4292,11 +4292,23 @@ pub fn apply(s: &mut Settings, id: &str, action: Action) -> (Effect, String) {
                         ),
                     )
                 }
-                None => (Effect::None, format!("Unknown setting: {id}")),
+                None => (
+                    Effect::None,
+                    format!(
+                        "Unknown setting: {id:?}",
+                        id = crate::core::bounded_echo(id)
+                    ),
+                ),
             }
         }
         (_, Action::Choice(i)) => apply_choice_index(s, id, i),
-        _ => (Effect::None, format!("Unknown setting: {id}")),
+        _ => (
+            Effect::None,
+            format!(
+                "Unknown setting: {id:?}",
+                id = crate::core::bounded_echo(id)
+            ),
+        ),
     }
 }
 
@@ -4330,7 +4342,13 @@ fn apply_choice_index(s: &mut Settings, id: &str, i: usize) -> (Effect, String) 
         _ => None,
     };
     if option_count.is_some_and(|count| i >= count) {
-        return (Effect::None, format!("Unknown choice for {id}"));
+        return (
+            Effect::None,
+            format!(
+                "Unknown choice for {id:?}",
+                id = crate::core::bounded_echo(id)
+            ),
+        );
     }
     fn set_str(field: &mut String, options: &[&str], i: usize) -> bool {
         match options.get(i) {
@@ -4514,7 +4532,13 @@ fn apply_choice_index(s: &mut Settings, id: &str, i: usize) -> (Effect, String) 
                 format!("Update channel: {} (stored)", title_case(&s.update_channel)),
             )
         }
-        _ => (Effect::None, format!("Unknown setting: {id}")),
+        _ => (
+            Effect::None,
+            format!(
+                "Unknown setting: {id:?}",
+                id = crate::core::bounded_echo(id)
+            ),
+        ),
     }
 }
 

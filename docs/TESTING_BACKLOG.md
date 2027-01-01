@@ -806,7 +806,11 @@ is not lost while they wait.
   - [x] Shell hostile-echo branch offline leg (2026-12-31, prior
         head): lib 2183 passed / 0 failed / 2 ignored, bins 55
         passed / 0 failed, doc-tests 0. Owner: chief lane (shell).
-        Refreshed head needs its own full-suite run.
+  - [x] Refreshed shell hostile-echo head offline leg
+        (2027-01-01, merge of main 7e1a0415): `cargo test
+        --offline -p crabby-shell` lib 2452 passed / 0 failed /
+        2 ignored, bins 55 passed / 0 failed. Owner: chief lane
+        (shell).
   at end gate (settings_registry/settings subsets only so
   far).
 - [x] crabby-shell: `settings_registry::core_value` overlay

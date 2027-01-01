@@ -101,7 +101,7 @@ fn is_basename(s: &str) -> bool {
 
 /// `Ctrl+Alt+G`, `Super+F9`: >=1 modifier, no repeats, one final key.
 pub fn is_valid_hotkey(s: &str) -> bool {
-    let parts: Vec<&str> = s.split('+').map(str::trim).collect();
+    let parts: Vec<&str> = s.split('+').take(6).map(str::trim).collect();
     if parts.len() < 2 || parts.len() > 5 {
         return false;
     }
@@ -2167,7 +2167,7 @@ impl GamingSettings {
 }
 
 fn parse_compat_line(v: &str) -> Option<CompatProfile> {
-    let f: Vec<&str> = v.split('|').collect();
+    let f: Vec<&str> = v.split('|').take(11).collect();
     if f.len() != 10 {
         return None;
     }
@@ -2194,7 +2194,7 @@ fn parse_compat_line(v: &str) -> Option<CompatProfile> {
 }
 
 fn parse_game_line(v: &str) -> Option<GameProfile> {
-    let f: Vec<&str> = v.split('|').collect();
+    let f: Vec<&str> = v.split('|').take(8).collect();
     if f.len() != 7 {
         return None;
     }
@@ -4056,6 +4056,8 @@ mod tests {
         assert!(!is_valid_hotkey("G"));
         assert!(!is_valid_hotkey("Ctrl+Ctrl+G"));
         assert!(!is_valid_hotkey("Ctrl+Alt+F13"));
+        // Separator flood refuses without materialising parts.
+        assert!(!is_valid_hotkey(&"+".repeat(1_000_000)));
         assert!(is_valid_pci_id("10de:2684"));
         assert!(!is_valid_pci_id("10de:268"));
         assert!(is_slug("proton-stable"));

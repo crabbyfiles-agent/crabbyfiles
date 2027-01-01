@@ -540,9 +540,9 @@ fn portal_capture(
         let dest = unique_dest(dir, unix_secs, offset_secs, &ext);
         std::fs::copy(&src, &dest).map_err(|e| {
             format!(
-                "copy {:?} -> {}: {e}",
+                "copy {:?} -> {:?}: {e}",
                 crate::core::bounded_echo(src.to_string_lossy()),
-                dest.display()
+                crate::core::bounded_echo(dest.to_string_lossy())
             )
         })?;
         let (w, h) = png_dimensions(&dest).unwrap_or((0, 0));

@@ -5638,8 +5638,9 @@ impl SearchSurface {
         use crate::settings_search::AgentAction;
         let Some(parsed) = AgentAction::from_str(action) else {
             return vec![format!(
-                "decision:unknown-action:{action} (known: {})",
-                AgentAction::ALL
+                "decision:unknown-action:{action:?} (known: {known})",
+                action = crate::core::bounded_echo(action),
+                known = AgentAction::ALL
                     .iter()
                     .map(|a| a.as_str())
                     .collect::<Vec<_>>()

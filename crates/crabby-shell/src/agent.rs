@@ -4398,7 +4398,7 @@ impl AgentApi {
             // name = id, value = Name|exec|exts|protocols|mimes
             // (comma lists, "-" for none).
             "register_app" => {
-                let f: Vec<&str> = value.split('|').collect();
+                let f: Vec<&str> = value.split('|').take(6).collect();
                 if f.len() != 5 {
                     return Err("register_app value must be Name|exec|exts|protocols|mimes".into());
                 }
@@ -4441,7 +4441,7 @@ impl AgentApi {
             },
             // name = id, value = Name|command|low|medium|high
             "startup_add" => {
-                let f: Vec<&str> = value.split('|').collect();
+                let f: Vec<&str> = value.split('|').take(4).collect();
                 if f.len() != 3 {
                     return Err("startup_add value must be Name|command|impact".into());
                 }
@@ -6011,7 +6011,7 @@ impl AgentApi {
             "reset" => GroupAction21::Reset,
             other => {
                 return Err(format!(
-                    "unknown {group} action {other:?} (no credential, unlock, remote-secret, PIN, install, dial, delete or run action exists)", other = crate::core::bounded_echo(other)))
+                    "unknown {group:?} action {other:?} (no credential, unlock, remote-secret, PIN, install, dial, delete or run action exists)", group = crate::core::bounded_echo(group), other = crate::core::bounded_echo(other)))
             }
         })
     }
@@ -6034,7 +6034,7 @@ impl AgentApi {
                 value: canon_bool20(value),
             },
             "add_game" => {
-                let f: Vec<&str> = value.split('|').collect();
+                let f: Vec<&str> = value.split('|').take(5).collect();
                 if f.len() != 4 {
                     return Err("add_game value must be title|executable|gpu|compat-or--".into());
                 }
@@ -6159,7 +6159,9 @@ impl AgentApi {
             TaskbarAlignment, TaskbarPosition, ThemeMode, WallpaperFit,
         };
         let fields = |n: usize| -> Result<Vec<&str>, String> {
-            let f: Vec<&str> = value.split('|').collect();
+            // Cap before collecting: a separator flood must not
+            // materialise a part per separator before refusal.
+            let f: Vec<&str> = value.split('|').take(n + 1).collect();
             if f.len() != n {
                 return Err(format!(
                     "{op:?} value must have {n} |-separated fields",
@@ -6385,7 +6387,9 @@ impl AgentApi {
             ProxyMode, VpnKind, WifiSecurity,
         };
         let fields = |n: usize| -> Result<Vec<&str>, String> {
-            let f: Vec<&str> = value.split('|').collect();
+            // Cap before collecting: a separator flood must not
+            // materialise a part per separator before refusal.
+            let f: Vec<&str> = value.split('|').take(n + 1).collect();
             if f.len() != n {
                 return Err(format!(
                     "{op:?} value must have {n} |-separated fields",
@@ -6625,7 +6629,9 @@ impl AgentApi {
             MeasurementUnits, PaperSize, TemperatureUnit, Weekday as TlWeekday,
         };
         let fields = |n: usize| -> Result<Vec<&str>, String> {
-            let f: Vec<&str> = value.split('|').collect();
+            // Cap before collecting: a separator flood must not
+            // materialise a part per separator before refusal.
+            let f: Vec<&str> = value.split('|').take(n + 1).collect();
             if f.len() != n {
                 return Err(format!(
                     "{op:?} value must have {n} |-separated fields",
@@ -6817,7 +6823,9 @@ impl AgentApi {
         now_unix: i64,
     ) -> Result<PrivacyAction, String> {
         let fields = |n: usize| -> Result<Vec<&str>, String> {
-            let f: Vec<&str> = value.split('|').collect();
+            // Cap before collecting: a separator flood must not
+            // materialise a part per separator before refusal.
+            let f: Vec<&str> = value.split('|').take(n + 1).collect();
             if f.len() != n {
                 return Err(format!(
                     "{op:?} value must have {n} |-separated fields",
@@ -6847,7 +6855,7 @@ impl AgentApi {
             },
             // name = app, value = kind:decision[:scope]
             "app_decision" => {
-                let f: Vec<&str> = value.split(':').collect();
+                let f: Vec<&str> = value.split(':').take(4).collect();
                 if f.len() < 2 || f.len() > 3 {
                     return Err("app_decision value must be kind:decision[:scope]".into());
                 }
@@ -9313,6 +9321,17 @@ mod tests {
                 "{op}"
             );
         }
+        // Hostile group/op echoes stay bounded and escaped.
+        let hostile = "g\n\u{1b}".repeat(25_000);
+        let err = AgentApi::parse_group21_action(&hostile, &hostile, "", "").unwrap_err();
+        assert!(err.len() < 1_200, "row {} bytes", err.len());
+        assert!(err.contains('…'));
+        assert!(!err.contains('\u{1b}'));
+        let benign = AgentApi::parse_group21_action("remote", "unlock", "", "").unwrap_err();
+        assert!(
+            benign.contains("unknown \"remote\" action \"unlock\""),
+            "{benign}"
+        );
         assert!(api
             .fonts_text_state()
             .unwrap()

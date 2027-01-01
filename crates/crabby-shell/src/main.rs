@@ -13447,7 +13447,10 @@ fn hostexec_card_rows(leg: &str) -> Vec<String> {
         "logind-schedule" => crabby_shell::host_next7::logind_schedule_rows(&dir, now),
         "a11y-collection" => crabby_shell::host_next7::a11y_collection_rows(&dir, now),
         "kiosk-allowlist" => crabby_shell::host_next7::kiosk_allowlist_proof(&dir, now),
-        _ => Err(format!("unknown host leg {leg}")),
+        _ => Err(format!(
+            "unknown host leg {leg:?}",
+            leg = crabby_shell::core::bounded_echo(leg)
+        )),
     };
     match result {
         Ok(rows) => rows,
