@@ -699,6 +699,11 @@ fn already_compressed(name: &str) -> bool {
 /// writer normalizes it to `/`), no segment may be empty,
 /// `.`, `..`, or a drive prefix (`C:`). A Linux file named
 /// `..\\..\\evil.txt` must never become a zip-slip entry.
+/// Segments are judged after stripping trailing dots and
+/// spaces, which Win32 path normalization removes per
+/// component: `.. `, `...`, `.. .`, and `. ` would extract
+/// as `..` or `.` in Windows tools, so they are refused
+/// with the plain spellings.
 fn zip_entry_name_safe(entry_name: &str) -> bool {
     if entry_name.is_empty() {
         return false;
@@ -708,9 +713,10 @@ fn zip_entry_name_safe(entry_name: &str) -> bool {
         .split('/')
         .enumerate()
         .all(|(index, segment)| {
-            !segment.is_empty()
-                && segment != "."
-                && segment != ".."
+            let stripped = segment.trim_end_matches(['.', ' ']);
+            !stripped.is_empty()
+                && stripped != "."
+                && stripped != ".."
                 // Drive prefix, bare (`C:`) or drive-relative
                 // (`C:evil.txt`), only matters at the root.
                 && !(index == 0
@@ -1072,16 +1078,23 @@ fn execute_mail_draft(plan: &SendToPlan) -> Vec<SendToItemReport> {
 
 /// One store line for `path`. Ordinary paths stay raw (so
 /// stores written by older builds, Windows drive/UNC paths
-/// included, keep loading). A path containing CR/LF or
-/// leading/trailing space — legal in a Linux folder name —
-/// is written in escaped form: a `\e` marker (which no raw
-/// absolute path starts with) plus `\\`, `\/`, `\n`, `\r`,
-/// `\s` escapes for every separator and special character,
-/// so one entry can never split into two lines or smuggle
-/// in a destination the user never added. Unix, drive, and
-/// UNC paths all roundtrip through the same form.
+/// included, keep loading). A path containing a control
+/// character or leading/trailing whitespace — legal in a
+/// Linux folder name — is written in escaped form: a `\e`
+/// marker (which no raw absolute path starts with) plus
+/// `\\`, `\/`, `\n`, `\r`, `\t`, `\s` escapes for every
+/// separator and special character, and `\u{...}` for any
+/// other whitespace or control character, so one entry can
+/// never split into two lines, be trimmed into a different
+/// folder on reload, or smuggle in a destination the user
+/// never added. Unix, drive, and UNC paths all roundtrip
+/// through the same form.
 fn encode_store_line(path: &str) -> String {
-    if !path.contains(['\n', '\r']) && path.trim() == path {
+    if path.trim() == path
+        && !path
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
         return path.to_string();
     }
     let mut out = String::from("\\e");
@@ -1091,7 +1104,17 @@ fn encode_store_line(path: &str) -> String {
             '/' => out.push_str("\\/"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
             ' ' => out.push_str("\\s"),
+            // Every remaining character `trim` would remove
+            // (trailing tab-adjacent whitespace such as
+            // vertical tab or NBSP included) and every other
+            // control character is escaped too, so the
+            // encoded line never starts or ends with a
+            // character the parser trims away.
+            other if other.is_whitespace() || other.is_control() => {
+                out.push_str(&format!("\\u{{{:x}}}", other as u32));
+            }
             other => out.push(other),
         }
     }
@@ -1116,7 +1139,32 @@ fn decode_store_line(line: &str) -> Result<String, ()> {
             Some('/') => out.push('/'),
             Some('n') => out.push('\n'),
             Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
             Some('s') => out.push(' '),
+            Some('u') => {
+                // `\u{...}` carries only the whitespace and
+                // control characters the encoder emits; any
+                // other code point is a malformed line.
+                if chars.next() != Some('{') {
+                    return Err(());
+                }
+                let mut hex = String::new();
+                loop {
+                    match chars.next() {
+                        Some('}') => break,
+                        Some(digit) if digit.is_ascii_hexdigit() && hex.len() < 6 => {
+                            hex.push(digit);
+                        }
+                        _ => return Err(()),
+                    }
+                }
+                let code = u32::from_str_radix(&hex, 16).map_err(|_| ())?;
+                let decoded = char::from_u32(code).ok_or(())?;
+                if !(decoded.is_whitespace() || decoded.is_control()) {
+                    return Err(());
+                }
+                out.push(decoded);
+            }
             _ => return Err(()),
         }
     }
@@ -1686,14 +1734,26 @@ mod tests {
         assert!(!zip_entry_name_safe("C:/evil.txt"));
         assert!(!zip_entry_name_safe("C:evil.txt"));
         assert!(!zip_entry_name_safe("folder//gap.txt"));
+        // Win32 strips trailing dots/spaces per component,
+        // so these spellings extract as `..` or `.` there.
+        assert!(!zip_entry_name_safe("Photos/.. /evil.txt"));
+        assert!(!zip_entry_name_safe("Photos/.../evil.txt"));
+        assert!(!zip_entry_name_safe("Photos/.. ./evil.txt"));
+        assert!(!zip_entry_name_safe("Photos/. /evil.txt"));
+        assert!(!zip_entry_name_safe(".. /evil.txt"));
+        assert!(!zip_entry_name_safe("Photos/..."));
         assert!(zip_entry_name_safe("folder/notes.txt"));
         assert!(zip_entry_name_safe("notes.txt (1)"));
+        assert!(zip_entry_name_safe("folder/.hidden/file.txt"));
+        assert!(zip_entry_name_safe("folder/..hidden/file.txt"));
+        assert!(zip_entry_name_safe("folder/notes.../file.txt"));
 
         let dir = TempDir::new("send-to-zip-slip");
         let dest = dir.mkdir("dest");
         let folder = dir.mkdir("Photos");
         dir.write("Photos/good.txt", b"good");
         dir.write("Photos/..\\..\\evil.txt", b"evil");
+        dir.write("Photos/...", b"dots");
         let plan = plan_send_to(
             std::slice::from_ref(&folder),
             &destination(SendToKind::Compressed, &dest),
@@ -1778,15 +1838,56 @@ mod tests {
         assert!(!issues[0].contains("bad"), "{issues:?}");
         // Escaped form roundtrips every absolute shape,
         // including drive/UNC paths and trailing space.
+        // Trailing non-space whitespace (tab, vertical tab,
+        // NBSP, line separator) must not be trimmed into a
+        // different folder on reload either.
         for path in [
             "/tmp/mine\n/etc",
             "C:\\My Folder\\trail ",
             "\\\\server\\share\nfolder",
             "/tmp/ lead",
+            "/tmp/foo\t",
+            "/tmp/foo\u{b}",
+            "/tmp/foo\u{a0}",
+            "/tmp/foo\u{2028}",
+            "/tmp/foo\u{3000}",
+            "\t/tmp/foo",
+            "/tmp/a\tb",
         ] {
             let line = encode_store_line(path);
             assert!(!line.contains('\n'), "{line:?}");
+            assert_eq!(line.trim(), line, "{line:?}");
             assert_eq!(decode_store_line(&line).unwrap(), path);
+            // The full parse path (which trims each line)
+            // reloads the same folder, not a trimmed one.
+            if path.starts_with('/') {
+                let (parsed, issues) = CustomDestinations::parse(&format!("{line}\n"));
+                assert!(issues.is_empty(), "{path:?}: {issues:?}");
+                assert_eq!(parsed.entries(), [PathBuf::from(path)]);
+            }
+        }
+        // Malformed `\u` escapes are refused, including one
+        // smuggling a separator the encoder never emits.
+        for line in [
+            "\\e/tmp\\u{2f}etc",
+            "\\e/tmp\\u{}",
+            "\\e/tmp\\u{zz}",
+            "\\e/tmp\\u{a0",
+        ] {
+            assert!(decode_store_line(line).is_err(), "{line:?}");
+        }
+        // Real folders whose names end in a tab or NBSP
+        // survive a serialize/parse roundtrip unchanged.
+        #[cfg(unix)]
+        {
+            let mut store = CustomDestinations::new();
+            for name in ["tabbed\t", "nbsp\u{a0}"] {
+                let folder = dir.mkdir(name);
+                assert!(store.add(&folder).unwrap());
+            }
+            let (parsed, issues) = CustomDestinations::parse(&store.serialize());
+            assert!(issues.is_empty(), "{issues:?}");
+            assert_eq!(parsed, store);
         }
         // Ordinary paths stay raw; raw UNC is not escaped.
         assert_eq!(encode_store_line("C:\\My Folder"), "C:\\My Folder");

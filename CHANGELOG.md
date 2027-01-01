@@ -32,9 +32,12 @@ AI-assisted. No new dependencies.
   `docs/TESTING_BACKLOG.md`.
 - Review hardening: mail-draft body names are control-stripped
   (no forged MIME parts), compressed entries with backslash
-  traversal names are refused, symlinked folders are skipped
+  traversal names — including segments Win32 normalization
+  strips to `.`/`..` (`.. `, `...`, `.. .`, `. `) — are
+  refused, symlinked folders are skipped
   (not walked) with partial archives kept, custom-destination
-  paths with newlines round-trip escaped and the store saves
+  paths with newlines or leading/trailing whitespace of any
+  kind (tab, NBSP, …) round-trip escaped and the store saves
   via a unique create-new temp, and agent copy caps apply in
   aggregate across sources.
 ### Browser: appearance settings (accent palette + rail density)

@@ -6,7 +6,7 @@ testing still owed before the app can be called done.
 
 ## Explorer Send-to (2026-12-31)
 
-Offline unit tests cover the core planner/executor (copy,
+Owner: chief lane (Explorer). Offline unit tests cover the core planner/executor (copy,
 shortcut parse-back, ZIP roundtrip, `.eml` draft, custom
 destination store), the agent verb policy/undo/redo, and
 headless dialog renders in Light/Dark/Glass. Still owed on
