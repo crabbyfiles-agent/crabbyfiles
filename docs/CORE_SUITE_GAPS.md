@@ -32,7 +32,7 @@ nothing here claims real-Windows/Mac proof.
   and files carrying more than one candidate metadata copy
   refuse rewrites by name (reads work); AVIF/HEIC image
   brands not claimed; cover art (`covr`) preserved but not
-  editable; track-level `trak/udta` entries not claimed;
+  editable; track-level `trak/udta` entries and a direct `moov/ilst` not claimed;
   no real encoder corpus (ffmpeg/iTunes/QuickTime files),
   Windows Explorer/Finder, or live-UI proof yet
   (TESTING_BACKLOG).

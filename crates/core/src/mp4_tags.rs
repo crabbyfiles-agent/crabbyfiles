@@ -5,7 +5,8 @@
 //!
 //! Field mapping (atom -> [`TagField`]):
 //! `©nam` Title, `©ART` Artist (`aART` album-artist read
-//! fallback, always preserved), `©alb` Album, `©day` Year,
+//! fallback, preserved when Artist is set, dropped when
+//! Artist is removed), `©alb` Album, `©day` Year,
 //! `trkn` Track (binary `0, track, total, 0` u16s), `©gen`
 //! Genre (`gnre` ID3v1-index read fallback, dropped when Genre
 //! is edited so it cannot resurrect), `©wrt` Composer, `©cmt`
@@ -55,8 +56,10 @@
 //! editor's left-behind `ilst` copy in padding is not
 //! recoverable after a successful strip. Comments strip
 //! drops `©cmt`/`desc`/`ldes`; EXIF strip drops the XMP
-//! `uuid` and the `©xyz` location entry. Track-level
-//! (`trak/udta`) entries are not claimed.
+//! `uuid` and the `©xyz` location entry (a custom `----`
+//! location atom goes only on all-tags strip). Track-level
+//! (`trak/udta`) entries and a direct `moov/ilst` (no
+//! `udta`/`meta`) are not claimed.
 
 use crate::properties::{
     PropertiesError, PropertiesResult, StripOptions, TagEdit, TagField, TagFormat, TagSet,
@@ -552,6 +555,15 @@ fn qt_udta_fields(data: &[u8], moov: &BoxRef) -> Vec<(TagField, String)> {
             continue;
         };
         for entry in &entries {
+            // `gnre`/`trkn` are binary `ilst` atoms, not
+            // QuickTime text entries: never decode a direct
+            // `udta` copy as text (it would read as garbage).
+            // Editing Genre/Track still drops the entry by
+            // box existence (see `is_qt_entry_for`), so it
+            // cannot resurrect after a removal either.
+            if &entry.kind == b"gnre" || &entry.kind == b"trkn" {
+                continue;
+            }
             if let Some(field) = field_for_atom(&entry.kind) {
                 if fields.iter().any(|(f, _)| *f == field) {
                     continue;
@@ -1133,6 +1145,12 @@ fn rebuild_meta(
 fn is_qt_entry_for(kind: &[u8; 4], fields: &[TagField]) -> bool {
     fields.iter().any(|f| &atom_for(*f) == kind)
         || (fields.contains(&TagField::Comment) && (kind == b"desc" || kind == b"ldes"))
+        // A `gnre` entry directly under `udta` is the Genre
+        // alias in QuickTime form: editing Genre (set or
+        // remove) drops it, exactly as the `ilst` `gnre`
+        // alias is dropped, so it cannot resurrect Genre
+        // after a later removal.
+        || (fields.contains(&TagField::Genre) && kind == b"gnre")
 }
 
 /// The XMP packet uuid (BE7ACFCB-97A9-42E8-9C71-999491E3AFAC),
@@ -1316,10 +1334,23 @@ fn scan_offset_boxes(data: &[u8]) -> PropertiesResult<()> {
                     }
                     let (cs, ce) = container_child_range(ctx.data.len(), &b)?;
                     let child_in_moov = in_moov || kind == b"moov";
+                    // Reachable means exactly "the patcher
+                    // walks this subtree of the rebuilt
+                    // primary `moov`": only the top-level
+                    // primary `moov` grants it (a `moov`
+                    // nested in a wrapper or in the primary
+                    // is preserved byte-exact, never patched),
+                    // and `ilst` revokes it (the patcher
+                    // excludes `ilst`, whose atoms are
+                    // metadata, not sample tables). Anything
+                    // else accepted here would be an offset
+                    // table the rewrite silently leaves stale.
+                    let is_primary_moov =
+                        kind == b"moov" && depth == 0 && ctx.moov.map(|m| m.start) == Some(b.start);
                     let child_reachable = if kind == b"moov" {
-                        true
+                        is_primary_moov
                     } else if in_moov {
-                        reachable
+                        reachable && kind != b"ilst"
                     } else {
                         false
                     };
@@ -1959,6 +1990,54 @@ mod tests {
     }
 
     #[test]
+    fn quicktime_gnre_entry_does_not_resurrect_genre() {
+        // A gnre entry directly under udta (QuickTime form)
+        // beside an ilst genre: editing Genre drops it in
+        // both set and remove, so a later removal cannot
+        // resurrect it, and its bytes are gone.
+        let qt_gnre = bx(b"gnre", b"Jazz");
+        let udta = bx(
+            b"udta",
+            &[
+                meta_with_ilst(&[text_atom(&[0xA9, b'g', b'e', b'n'], "Rock")]),
+                qt_gnre.clone(),
+            ]
+            .concat(),
+        );
+        let data = file_with_moov(&[udta]);
+        assert_eq!(
+            read_mp4_tags(&data).unwrap().get(TagField::Genre),
+            Some("Rock")
+        );
+        let set = edit_mp4(&data, &[TagEdit::set(TagField::Genre, "Pop")]).unwrap();
+        assert_eq!(
+            read_mp4_tags(&set).unwrap().get(TagField::Genre),
+            Some("Pop")
+        );
+        assert!(
+            !set.windows(4).any(|w| w == b"gnre"),
+            "QuickTime gnre entry must be dropped when Genre is set"
+        );
+        let removed = edit_mp4(&set, &[TagEdit::remove(TagField::Genre)]).unwrap();
+        assert_eq!(
+            read_mp4_tags(&removed).unwrap().get(TagField::Genre),
+            None,
+            "Genre must not resurrect from a QuickTime gnre entry"
+        );
+        assert!(!removed.windows(4).any(|w| w == b"gnre"));
+
+        // Direct removal with only the QuickTime gnre entry
+        // present (no ilst genre): the entry bytes go, and
+        // the binary atom is never read back as text genre.
+        let data = file_with_moov(&[bx(b"udta", &qt_gnre)]);
+        assert_eq!(read_mp4_tags(&data).unwrap().get(TagField::Genre), None);
+        let removed = edit_mp4(&data, &[TagEdit::remove(TagField::Genre)]).unwrap();
+        assert_eq!(read_mp4_tags(&removed).unwrap().get(TagField::Genre), None);
+        assert!(!removed.windows(4).any(|w| w == b"gnre"));
+        assert!(!removed.windows(4).any(|w| w == b"Jazz"));
+    }
+
+    #[test]
     fn strip_completeness_gps_ldes_xmp_and_padding() {
         let xyz = [0xA9, b'x', b'y', b'z'];
         let udta = bx(
@@ -2104,6 +2183,30 @@ mod tests {
             nested = bx(b"udta", &nested);
         }
         let data = file_with_moov(&[nested, udta.clone()]);
+        assert!(matches!(
+            edit_mp4(&data, &[TagEdit::set(TagField::Title, "Longer Title")]),
+            Err(PropertiesError::Unsupported(_))
+        ));
+
+        // stco under moov/udta/meta/ilst/stbl: the patcher
+        // excludes ilst, so the scan must not accept a table
+        // there as reachable.
+        let udta_ilst_stbl = bx(b"udta", &meta_with_ilst(&[bx(b"stbl", &stco)]));
+        let data = file_with_moov(&[udta_ilst_stbl]);
+        assert!(matches!(
+            edit_mp4(&data, &[TagEdit::set(TagField::Title, "Longer Title")]),
+            Err(PropertiesError::Unsupported(_))
+        ));
+
+        // stco inside a moov nested in an unknown top-level
+        // wrapper: only the top-level primary moov is
+        // rebuilt and patched, so the nested copy's table
+        // must refuse instead of going stale byte-exact.
+        let nested_trak = bx(b"trak", &bx(b"mdia", &bx(b"minf", &bx(b"stbl", &stco))));
+        let mut data = ftyp(b"isom");
+        data.extend_from_slice(&bx(b"zzzz", &bx(b"moov", &nested_trak)));
+        data.extend_from_slice(&bx(b"moov", &udta.clone()));
+        data.extend_from_slice(&bx(b"mdat", b"DATA"));
         assert!(matches!(
             edit_mp4(&data, &[TagEdit::set(TagField::Title, "Longer Title")]),
             Err(PropertiesError::Unsupported(_))
