@@ -3966,19 +3966,23 @@ fn synthetic_marker_key_uncached(seg: &str) -> bool {
 /// linear; a spelling with no encoded or
 /// fullwidth material is borrowed unchanged.
 pub(crate) fn decode_symbol_spelling(k: &str) -> std::borrow::Cow<'_, str> {
+    // The fold is the shared supplement fold, not a local
+    // subset: small forms (U+FE50..U+FE6B), hyphen kin
+    // (U+2212, U+2013, ...), grammar kin (U+2215, U+2236,
+    // ...), tag spellings and every other presentation
+    // form the shared home folds to ASCII judge here
+    // exactly as display judges them, so the structural
+    // boundary cannot expire on the presentation form.
     fn fold_fullwidth(c: char) -> char {
         match c {
-            '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
             '\u{3001}' => ',',
             '\u{3002}' => '.',
-            _ => c,
+            _ => crabby_redact::supplement::fold_fullwidth(c),
         }
     }
     fn needs_decode(s: &str) -> bool {
-        s.chars().any(|c| {
-            matches!(c, '%' | '&' | '\\' | '\u{3001}' | '\u{3002}')
-                || ('\u{ff01}'..='\u{ff5e}').contains(&c)
-        })
+        s.chars()
+            .any(|c| matches!(c, '%' | '&' | '\\') || fold_fullwidth(c) != c)
     }
     if !needs_decode(k) {
         return std::borrow::Cow::Borrowed(k);
@@ -15639,6 +15643,25 @@ mod remy_1910_unitfiles_tests {
             "app%21%21flurpx",
             "%21%21demo",
             "&excl;&excl;demo",
+            // Small forms, hyphen kin and grammar kin
+            // fold through the shared supplement fold
+            // and stand like their ASCII twins.
+            "\u{fe55}\u{fe55}flurpx",
+            "\u{fe63}\u{fe63}verbose",
+            "\u{fe5f}\u{fe5f}flurpx",
+            "\u{fe68}\u{fe68}flurpx",
+            "\u{fe54}\u{fe54}flurpx",
+            "\u{fe56}\u{fe56}flurpx",
+            "\u{fe59}\u{fe59}flurpx",
+            "\u{fe5b}\u{fe5b}flurpx",
+            "\u{fe5d}\u{fe5d}flurpx",
+            "\u{fe60}\u{fe60}flurpx",
+            "\u{fe64}\u{fe64}flurpx",
+            "\u{fe66}\u{fe66}flurpx",
+            "\u{2212}\u{2212}verbose",
+            "\u{2013}\u{2013}verbose",
+            "\u{2215}\u{2215}flurpx",
+            "\u{2236}\u{2236}flurpx",
         ] {
             assert!(
                 !segment_credential_key(key),
@@ -15704,6 +15727,9 @@ mod remy_1910_unitfiles_tests {
             "/bin/app ,,verbose=today",
             "/bin/app \u{ff0c}\u{ff0c}verbose=today",
             "/bin/app %2d%2dverbose=today",
+            "/bin/app \u{2212}\u{2212}verbose=today",
+            "/bin/app \u{2013}\u{2013}verbose=today",
+            "/bin/app \u{fe63}\u{fe63}verbose=today",
             "/bin/app &hyphen;&hyphen;verbose=today",
             "/bin/app &#45;&#45;verbose=today",
             "/bin/app app!!flurpx/hunter2secret",

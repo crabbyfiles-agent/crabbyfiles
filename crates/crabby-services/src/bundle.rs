@@ -3637,14 +3637,10 @@ fn first_judged_char(suffix: &str) -> Option<char> {
 }
 
 fn fold_fullwidth(c: char) -> char {
-    // Fullwidth ASCII variants U+FF01..=U+FF5E fold to
-    // their ASCII twins by range, like the shared
-    // redactor's compatibility fold.
-    if ('\u{ff01}'..='\u{ff5e}').contains(&c) {
-        char::from_u32(c as u32 - 0xff01 + 0x21).unwrap_or(c)
-    } else {
-        c
-    }
+    // The shared supplement fold, not a local subset, so
+    // small forms, hyphen kin and grammar kin judge here
+    // exactly as the shared home judges them.
+    crabby_redact::supplement::fold_fullwidth(c)
 }
 
 fn suffix_atoms(suffix: &str) -> Vec<SuffixAtom> {
