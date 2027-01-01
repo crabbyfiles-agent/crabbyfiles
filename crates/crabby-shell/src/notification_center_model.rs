@@ -704,6 +704,206 @@ impl ToastQueue {
     }
 }
 
+// ---------------------------------------------------------------- bulk selection
+
+pub const MAX_SELECTED: usize = 1_024;
+
+/// Bulk operation the integrator applies to a selection plan.
+/// The model never mutates the store itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BulkAction {
+    MarkRead,
+    Dismiss,
+    Snooze(SnoozePreset),
+    /// Clear, optionally sparing critical items (the safe
+    /// default a confirmation dialog offers).
+    Clear {
+        spare_critical: bool,
+    },
+}
+
+impl BulkAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            BulkAction::MarkRead => "Mark read",
+            BulkAction::Dismiss => "Dismiss",
+            BulkAction::Snooze(_) => "Snooze",
+            BulkAction::Clear { .. } => "Clear",
+        }
+    }
+    fn spares_critical(self) -> bool {
+        matches!(
+            self,
+            BulkAction::Clear {
+                spare_critical: true
+            }
+        )
+    }
+}
+
+/// What a bulk action would touch, in store order. `stale`
+/// counts selected ids no longer present; `spared_critical`
+/// counts critical ids a sparing clear leaves behind. Both
+/// are reported, never silently folded into `ids`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BulkPlan {
+    pub action: Option<BulkAction>,
+    pub ids: Vec<u64>,
+    pub unread: usize,
+    pub critical: usize,
+    pub spared_critical: usize,
+    pub stale: usize,
+}
+
+impl BulkPlan {
+    pub fn summary(&self) -> String {
+        let verb = self.action.map(BulkAction::label).unwrap_or("Apply");
+        format!(
+            "{verb} {} notification(s), {} unread, {} critical",
+            self.ids.len(),
+            self.unread,
+            self.critical
+        )
+    }
+}
+
+/// Multi-select state for the center surface (checkbox /
+/// long-press selection): toggle rows, select a whole app
+/// group or everything visible, invert, then ask for a
+/// [`BulkPlan`]. Bounded and duplicate-free; stale ids are
+/// pruned against the live store instead of acting blind.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NotificationSelection {
+    ids: Vec<u64>,
+}
+
+impl NotificationSelection {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+    pub fn contains(&self, id: u64) -> bool {
+        self.ids.contains(&id)
+    }
+    pub fn ids(&self) -> &[u64] {
+        &self.ids
+    }
+    pub fn clear(&mut self) {
+        self.ids.clear();
+    }
+
+    /// Toggle one row; returns the new selected state, or
+    /// `None` when the selection is at capacity.
+    pub fn toggle(&mut self, id: u64) -> Option<bool> {
+        if let Some(pos) = self.ids.iter().position(|x| *x == id) {
+            self.ids.remove(pos);
+            Some(false)
+        } else if self.ids.len() >= MAX_SELECTED {
+            None
+        } else {
+            self.ids.push(id);
+            Some(true)
+        }
+    }
+
+    fn extend_bounded(&mut self, ids: impl Iterator<Item = u64>) -> usize {
+        let mut added = 0;
+        for id in ids {
+            if self.ids.len() >= MAX_SELECTED {
+                break;
+            }
+            if !self.ids.contains(&id) {
+                self.ids.push(id);
+                added += 1;
+            }
+        }
+        added
+    }
+
+    /// Select every item of one app group (identity rules as
+    /// `group_by_app`: trimmed, case-insensitive, dup ids once).
+    pub fn select_app(&mut self, items: &[Notification], app: &str) -> usize {
+        let key = app.trim().to_lowercase();
+        let mut seen = HashSet::new();
+        let ids: Vec<u64> = items
+            .iter()
+            .filter(|n| n.app.trim().to_lowercase() == key && seen.insert(n.id))
+            .map(|n| n.id)
+            .collect();
+        self.extend_bounded(ids.into_iter())
+    }
+
+    pub fn select_all(&mut self, items: &[Notification]) -> usize {
+        let mut seen = HashSet::new();
+        let ids: Vec<u64> = items
+            .iter()
+            .filter(|n| seen.insert(n.id))
+            .map(|n| n.id)
+            .collect();
+        self.extend_bounded(ids.into_iter())
+    }
+
+    /// Invert against the visible items (select-all's twin).
+    pub fn invert(&mut self, items: &[Notification]) {
+        let mut seen = HashSet::new();
+        let visible: Vec<u64> = items
+            .iter()
+            .filter(|n| seen.insert(n.id))
+            .map(|n| n.id)
+            .collect();
+        let complement: Vec<u64> = visible
+            .iter()
+            .copied()
+            .filter(|id| !self.ids.contains(id))
+            .collect();
+        self.ids.retain(|id| !visible.contains(id));
+        self.extend_bounded(complement.into_iter());
+    }
+
+    /// Drop ids the store no longer holds; returns the count.
+    pub fn prune(&mut self, items: &[Notification]) -> usize {
+        let live: HashSet<u64> = items.iter().map(|n| n.id).collect();
+        let before = self.ids.len();
+        self.ids.retain(|id| live.contains(id));
+        before - self.ids.len()
+    }
+
+    /// Plan a bulk action over the selection. Ids come back
+    /// in store order (newest first), duplicates collapsed.
+    pub fn plan(&self, action: BulkAction, items: &[Notification]) -> BulkPlan {
+        let mut plan = BulkPlan {
+            action: Some(action),
+            ..BulkPlan::default()
+        };
+        let mut seen = HashSet::new();
+        let mut matched = HashSet::new();
+        for n in items {
+            if !seen.insert(n.id) || !self.ids.contains(&n.id) {
+                continue;
+            }
+            matched.insert(n.id);
+            if action.spares_critical() && n.urgency == Urgency::Critical {
+                plan.spared_critical += 1;
+                continue;
+            }
+            if !n.read {
+                plan.unread += 1;
+            }
+            if n.urgency == Urgency::Critical {
+                plan.critical += 1;
+            }
+            plan.ids.push(n.id);
+        }
+        plan.stale = self.ids.iter().filter(|id| !matched.contains(id)).count();
+        plan
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1160,5 +1360,53 @@ mod proof34_tests {
         assert_eq!(q.visible().len(), 1);
         assert_eq!(q.expire(10_000, 0), 0, "zero ttl expired toasts");
         assert_eq!(q.visible().len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+    fn n(id: u64, app: &str, urgency: Urgency, read: bool) -> Notification {
+        let mut x = Notification::new(id, app, "t", "b", urgency, id as i64);
+        x.read = read;
+        x
+    }
+    #[test]
+    fn bulk_selection_group_invert_and_plan() {
+        let items = vec![
+            n(3, "Mail", Urgency::Normal, false),
+            n(2, "mail ", Urgency::Critical, false),
+            n(1, "chat", Urgency::Low, true),
+            n(3, "Mail", Urgency::Normal, false),
+        ];
+        let mut sel = NotificationSelection::new();
+        assert_eq!(sel.select_app(&items, " MAIL"), 2);
+        assert_eq!(sel.toggle(1), Some(true));
+        assert_eq!(sel.toggle(1), Some(false));
+        let plan = sel.plan(
+            BulkAction::Clear {
+                spare_critical: true,
+            },
+            &items,
+        );
+        assert_eq!(plan.ids, [3]);
+        assert_eq!((plan.unread, plan.spared_critical, plan.stale), (1, 1, 0));
+        assert!(plan.summary().contains("Clear 1"));
+        sel.invert(&items);
+        assert_eq!(sel.ids(), [1]);
+        assert_eq!(sel.prune(&items[..1]), 1);
+        assert!(sel.is_empty());
+    }
+    #[test]
+    fn bulk_selection_bounded_and_stale_counted() {
+        let mut sel = NotificationSelection::new();
+        for id in 0..(MAX_SELECTED as u64 + 5) {
+            sel.toggle(id);
+        }
+        assert_eq!(sel.len(), MAX_SELECTED);
+        assert_eq!(sel.toggle(u64::MAX), None);
+        let plan = sel.plan(BulkAction::MarkRead, &[]);
+        assert_eq!(plan.stale, MAX_SELECTED);
+        assert!(plan.ids.is_empty());
     }
 }

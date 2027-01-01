@@ -1325,6 +1325,257 @@ impl SearchOverlay {
     }
 }
 
+// ------------------------------------------------------------- pinned results
+
+pub const MAX_PINNED_RESULTS: usize = 24;
+pub const PINNED_HEADER: &str = "crabby-search-pins\t1";
+
+/// A result the user pinned to the overlay home. Identity is
+/// (kind, id); title/subtitle are display snapshots, cleaned
+/// on the way in and out. History/journal rows cannot pin:
+/// re-running a query or an undo is not a destination.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PinnedResult {
+    pub kind: ResultKind,
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+}
+
+impl PinnedResult {
+    pub fn from_result(r: &SearchResult) -> Option<PinnedResult> {
+        if matches!(
+            r.intent,
+            Intent::RunQuery { .. } | Intent::SettingsJournal { .. }
+        ) {
+            return None;
+        }
+        Some(PinnedResult {
+            kind: r.kind,
+            id: clean(&r.id, 512)?,
+            title: clean(&r.title, 256)?,
+            subtitle: clean(&r.subtitle, 256).unwrap_or_else(|| r.kind.label().into()),
+        })
+    }
+    /// Rebuild the activation intent from identity alone.
+    /// `None` for an id that no longer parses (stale pin).
+    pub fn intent(&self) -> Option<Intent> {
+        match self.kind {
+            ResultKind::App => Some(Intent::LaunchApp {
+                id: self.id.clone(),
+            }),
+            ResultKind::Setting => Some(Intent::OpenSetting {
+                link: self.id.clone(),
+            }),
+            ResultKind::Recent => Some(Intent::OpenRecent {
+                id: self.id.clone(),
+            }),
+            ResultKind::Action => {
+                if let Some(panel) = self.id.strip_prefix("panel:") {
+                    Panel::from_id(panel).map(|panel| Intent::OpenPanel { panel })
+                } else {
+                    ShellAction::from_id(&self.id).map(|action| Intent::RunShellAction { action })
+                }
+            }
+        }
+    }
+    pub fn to_result(&self) -> Option<SearchResult> {
+        Some(SearchResult {
+            kind: self.kind,
+            id: self.id.clone(),
+            title: self.title.clone(),
+            subtitle: self.subtitle.clone(),
+            score: 0,
+            highlights: Vec::new(),
+            intent: self.intent()?,
+        })
+    }
+}
+
+/// Ordered pinned-results store with bounded, forgiving
+/// persistence (same line-format family as search history).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PinnedResults {
+    pins: Vec<PinnedResult>,
+}
+
+fn pin_escape(v: &str) -> String {
+    v.replace('%', "%25")
+        .replace('\t', "%09")
+        .replace('\n', "%0A")
+        .replace('\r', "%0D")
+}
+fn pin_unescape(v: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut chars = v.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        match (chars.next(), chars.next()) {
+            (Some('2'), Some('5')) => out.push('%'),
+            (Some('0'), Some('9')) => out.push('\t'),
+            (Some('0'), Some('A')) => out.push('\n'),
+            (Some('0'), Some('D')) => out.push('\r'),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+impl PinnedResults {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn pins(&self) -> &[PinnedResult] {
+        &self.pins
+    }
+    pub fn len(&self) -> usize {
+        self.pins.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.pins.is_empty()
+    }
+    pub fn contains(&self, kind: ResultKind, id: &str) -> bool {
+        self.pins.iter().any(|p| p.kind == kind && p.id == id)
+    }
+    /// Ids for `SearchCorpus::pinned_ids` (federation boost).
+    pub fn pinned_ids(&self) -> Vec<String> {
+        self.pins.iter().map(|p| p.id.clone()).collect()
+    }
+
+    /// Pin a result (refreshing its snapshot if already
+    /// pinned). `false` at capacity or for unpinnable rows.
+    pub fn pin(&mut self, r: &SearchResult) -> bool {
+        let Some(pin) = PinnedResult::from_result(r) else {
+            return false;
+        };
+        if let Some(existing) = self
+            .pins
+            .iter_mut()
+            .find(|p| p.kind == pin.kind && p.id == pin.id)
+        {
+            *existing = pin;
+            return true;
+        }
+        if self.pins.len() >= MAX_PINNED_RESULTS {
+            return false;
+        }
+        self.pins.push(pin);
+        true
+    }
+    pub fn unpin(&mut self, kind: ResultKind, id: &str) -> bool {
+        let before = self.pins.len();
+        self.pins.retain(|p| !(p.kind == kind && p.id == id));
+        self.pins.len() != before
+    }
+    /// Toggle from a live result; returns the new state.
+    pub fn toggle(&mut self, r: &SearchResult) -> Option<bool> {
+        if self.contains(r.kind, &r.id) {
+            self.unpin(r.kind, &r.id);
+            Some(false)
+        } else if self.pin(r) {
+            Some(true)
+        } else {
+            None
+        }
+    }
+    pub fn move_pin(&mut self, kind: ResultKind, id: &str, to_index: usize) -> bool {
+        let Some(pos) = self.pins.iter().position(|p| p.kind == kind && p.id == id) else {
+            return false;
+        };
+        if to_index >= self.pins.len() {
+            return false;
+        }
+        let pin = self.pins.remove(pos);
+        self.pins.insert(to_index, pin);
+        true
+    }
+    pub fn clear(&mut self) {
+        self.pins.clear();
+    }
+
+    /// Home group for the empty-query overlay, honouring the
+    /// filter tab. Stale pins (unparseable intent) are
+    /// skipped, not rendered as dead rows.
+    pub fn group(&self, filter: SearchFilter) -> Option<ResultGroup> {
+        let results: Vec<SearchResult> = self
+            .pins
+            .iter()
+            .filter(|p| filter.accepts(p.kind))
+            .filter_map(PinnedResult::to_result)
+            .take(filter.cap())
+            .collect();
+        if results.is_empty() {
+            return None;
+        }
+        let total = self.pins.iter().filter(|p| filter.accepts(p.kind)).count();
+        Some(ResultGroup {
+            kind: ResultKind::Action,
+            results,
+            total,
+        })
+    }
+
+    pub fn to_text(&self) -> String {
+        let mut out = String::from(PINNED_HEADER);
+        out.push('\n');
+        for p in &self.pins {
+            out.push_str(&format!(
+                "pin\t{}\t{}\t{}\t{}\n",
+                p.kind.id(),
+                pin_escape(&p.id),
+                pin_escape(&p.title),
+                pin_escape(&p.subtitle)
+            ));
+        }
+        out
+    }
+    /// Bounded parse: junk/duplicate/over-cap lines skipped,
+    /// headerless text yields an empty store.
+    pub fn parse(text: &str) -> PinnedResults {
+        let mut lines = text.lines().take(4096);
+        if lines.next() != Some(PINNED_HEADER) {
+            return PinnedResults::new();
+        }
+        let mut store = PinnedResults::new();
+        for line in lines {
+            if store.pins.len() >= MAX_PINNED_RESULTS {
+                break;
+            }
+            let mut f = line.split('\t');
+            if f.next() != Some("pin") {
+                continue;
+            }
+            let (Some(kind), Some(id), Some(title), Some(subtitle)) =
+                (f.next(), f.next(), f.next(), f.next())
+            else {
+                continue;
+            };
+            let Some(kind) = ResultKind::from_id(kind) else {
+                continue;
+            };
+            let (Some(id), Some(title), Some(subtitle)) = (
+                pin_unescape(id).and_then(|v| clean(&v, 512)),
+                pin_unescape(title).and_then(|v| clean(&v, 256)),
+                pin_unescape(subtitle).and_then(|v| clean(&v, 256)),
+            ) else {
+                continue;
+            };
+            if !store.contains(kind, &id) {
+                store.pins.push(PinnedResult {
+                    kind,
+                    id,
+                    title,
+                    subtitle,
+                });
+            }
+        }
+        store
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2194,5 +2445,70 @@ mod chief0741_tests {
             h.entries()[MAX_HISTORY - 1],
             format!("q{}", MAX_HISTORY - 2)
         );
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+    fn result(kind: ResultKind, id: &str, intent: Intent) -> SearchResult {
+        SearchResult {
+            kind,
+            id: id.into(),
+            title: "Files".into(),
+            subtitle: "App".into(),
+            score: 9,
+            highlights: Vec::new(),
+            intent,
+        }
+    }
+    #[test]
+    fn pins_toggle_persist_and_render_home_group() {
+        let app = result(
+            ResultKind::App,
+            "files",
+            Intent::LaunchApp { id: "files".into() },
+        );
+        let panel = result(
+            ResultKind::Action,
+            "panel:search",
+            Intent::OpenPanel {
+                panel: Panel::Search,
+            },
+        );
+        let hist = result(
+            ResultKind::Action,
+            "history:x",
+            Intent::RunQuery { query: "x".into() },
+        );
+        let mut pins = PinnedResults::new();
+        assert_eq!(pins.toggle(&app), Some(true));
+        assert!(pins.pin(&panel));
+        assert!(!pins.pin(&hist));
+        assert!(pins.move_pin(ResultKind::Action, "panel:search", 0));
+        let text = pins.to_text();
+        assert_eq!(PinnedResults::parse(&text), pins);
+        let group = pins.group(SearchFilter::All).unwrap();
+        assert_eq!(group.results.len(), 2);
+        assert_eq!(
+            group.results[0].intent,
+            Intent::OpenPanel {
+                panel: Panel::Search
+            }
+        );
+        assert_eq!(pins.pinned_ids(), ["panel:search", "files"]);
+        assert_eq!(pins.toggle(&app), Some(false));
+        assert_eq!(pins.len(), 1);
+    }
+    #[test]
+    fn pins_parse_junk_and_cap() {
+        assert!(PinnedResults::parse("junk").is_empty());
+        let mut text = String::from(PINNED_HEADER);
+        text.push('\n');
+        for i in 0..40 {
+            text.push_str(&format!("pin\tapps\tapp{i}\tTitle {i}\tSub\n"));
+        }
+        text.push_str("pin\tapps\tapp0\tDup\tSub\npin\tbogus\tx\tT\tS\n");
+        assert_eq!(PinnedResults::parse(&text).len(), MAX_PINNED_RESULTS);
     }
 }
