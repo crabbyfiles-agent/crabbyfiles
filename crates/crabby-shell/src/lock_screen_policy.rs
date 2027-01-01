@@ -747,6 +747,341 @@ pub(crate) fn clean_lock_sender(sender: &str) -> String {
     }
 }
 
+// ---------------------------------------------------------- lock schedule
+
+/// Most quiet windows a [`LockSchedule`] keeps; extras are
+/// counted as rejected, never silently merged.
+pub const MAX_QUIET_WINDOWS: usize = 16;
+/// Minutes in a week; the schedule scan bound.
+pub const MINUTES_PER_WEEK: u32 = 7 * 24 * 60;
+/// Longest grace period after quiet hours begin before a
+/// scheduled lock is due.
+pub const MAX_SCHEDULE_GRACE_MINS: u32 = 240;
+
+/// One recurring quiet window, e.g. weeknights 22:00–07:00.
+///
+/// `days_mask` bit 0 is Monday … bit 6 is Sunday, naming
+/// the day the window *starts*. `end_minute <= start_minute`
+/// wraps past midnight into the next day (so Friday
+/// 22:00–07:00 covers Saturday morning); equal start/end
+/// means the whole masked day. Minutes are local
+/// wall-clock minutes of day; the caller resolves the
+/// timezone, this model never guesses one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuietWindow {
+    pub days_mask: u8,
+    pub start_minute: u16,
+    pub end_minute: u16,
+}
+
+impl QuietWindow {
+    pub const WEEKDAYS: u8 = 0b001_1111;
+    pub const WEEKEND: u8 = 0b110_0000;
+    pub const EVERY_DAY: u8 = 0b111_1111;
+
+    pub fn new(days_mask: u8, start_minute: u16, end_minute: u16) -> QuietWindow {
+        QuietWindow {
+            days_mask: days_mask & 0x7f,
+            start_minute: start_minute.min(1439),
+            end_minute: end_minute.min(1439),
+        }
+    }
+
+    /// `weekday` is 0 = Monday … 6 = Sunday (taken mod 7);
+    /// `minute` is taken mod 1440, so hostile values clamp
+    /// instead of panicking.
+    pub fn contains(&self, weekday: u8, minute: u16) -> bool {
+        let day = weekday % 7;
+        let minute = minute % 1440;
+        let starts_today = self.days_mask & (1 << day) != 0;
+        let started_yesterday = self.days_mask & (1 << ((day + 6) % 7)) != 0;
+        if self.start_minute == self.end_minute {
+            starts_today
+        } else if self.start_minute < self.end_minute {
+            starts_today && minute >= self.start_minute && minute < self.end_minute
+        } else {
+            (starts_today && minute >= self.start_minute)
+                || (started_yesterday && minute < self.end_minute)
+        }
+    }
+}
+
+/// Scheduled tightening of the lock policy: quiet hours
+/// (nights, weekends, focus blocks) during which the
+/// session locks sooner, previews hide, and optionally a
+/// lock falls due at the start of the window.
+///
+/// Fail-closed like the rest of this module: a schedule
+/// can only *tighten* the base [`LockPolicy`], never
+/// loosen it. The effective idle timeout is the shorter
+/// of the policy's and the quiet cap (a cap also turns
+/// auto-lock on during quiet hours when the policy has it
+/// off), and previews are hidden during quiet hours
+/// whatever the policy says. Outside quiet hours the base
+/// policy stands exactly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LockSchedule {
+    windows: Vec<QuietWindow>,
+    rejected_windows: usize,
+    /// Idle cap during quiet hours, seconds; 0 = no cap.
+    pub quiet_idle_cap_secs: i64,
+    /// Lock when quiet hours begin (after `grace_mins`).
+    pub lock_on_quiet_start: bool,
+    pub grace_mins: u32,
+}
+
+impl LockSchedule {
+    pub fn new(
+        windows: Vec<QuietWindow>,
+        quiet_idle_cap_secs: i64,
+        lock_on_quiet_start: bool,
+        grace_mins: u32,
+    ) -> LockSchedule {
+        let rejected_windows = windows.len().saturating_sub(MAX_QUIET_WINDOWS);
+        LockSchedule {
+            windows: windows
+                .into_iter()
+                .take(MAX_QUIET_WINDOWS)
+                .map(|w| QuietWindow::new(w.days_mask, w.start_minute, w.end_minute))
+                .collect(),
+            rejected_windows,
+            quiet_idle_cap_secs: quiet_idle_cap_secs.clamp(0, MAX_IDLE_TIMEOUT_SECS),
+            lock_on_quiet_start,
+            grace_mins: grace_mins.min(MAX_SCHEDULE_GRACE_MINS),
+        }
+    }
+
+    pub fn windows(&self) -> &[QuietWindow] {
+        &self.windows
+    }
+
+    pub fn in_quiet(&self, weekday: u8, minute: u16) -> bool {
+        self.windows.iter().any(|w| w.contains(weekday, minute))
+    }
+
+    /// Human warnings, mirroring [`LockPolicy::warnings`]:
+    /// surfaced in Settings, never silently repaired.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut w = Vec::new();
+        if self.windows.is_empty() {
+            w.push("No quiet hours are scheduled".into());
+        }
+        if self.rejected_windows > 0 {
+            w.push(format!(
+                "{} quiet windows over the limit of {MAX_QUIET_WINDOWS} were ignored",
+                self.rejected_windows
+            ));
+        }
+        if !self.windows.is_empty() && self.minutes_until_change(0, 0).is_none() {
+            w.push("Quiet hours cover the whole week".into());
+        }
+        w
+    }
+
+    /// Minutes until quiet state next flips, scanning at
+    /// most one week; `None` when it never flips (always
+    /// or never quiet).
+    fn minutes_until_change(&self, weekday: u8, minute: u16) -> Option<u32> {
+        let now = self.in_quiet(weekday, minute);
+        (1..=MINUTES_PER_WEEK).find(|&step| {
+            let (d, m) = add_minutes(weekday, minute, step);
+            self.in_quiet(d, m) != now
+        })
+    }
+
+    /// Minutes the current quiet stretch has already run,
+    /// capped at one week.
+    fn minutes_since_quiet_start(&self, weekday: u8, minute: u16) -> u32 {
+        let mut since = 0;
+        while since < MINUTES_PER_WEEK {
+            let (d, m) = add_minutes(weekday, minute, MINUTES_PER_WEEK - since - 1);
+            if !self.in_quiet(d, m) {
+                break;
+            }
+            since += 1;
+        }
+        since
+    }
+
+    /// The plan for one local wall-clock moment. Pure: the
+    /// shell feeds it the clock and applies the result
+    /// (idle timer, preview mode, scheduled lock).
+    pub fn evaluate(&self, policy: &LockPolicy, weekday: u8, minute: u16) -> SchedulePlan {
+        let weekday = weekday % 7;
+        let minute = minute % 1440;
+        let in_quiet = self.in_quiet(weekday, minute);
+        let effective_idle_secs = if in_quiet && self.quiet_idle_cap_secs > 0 {
+            if policy.idle_timeout_secs <= 0 {
+                self.quiet_idle_cap_secs
+            } else {
+                policy.idle_timeout_secs.min(self.quiet_idle_cap_secs)
+            }
+        } else {
+            policy.idle_timeout_secs
+        };
+        let lock_due = in_quiet
+            && self.lock_on_quiet_start
+            && self.minutes_since_quiet_start(weekday, minute) >= self.grace_mins;
+        SchedulePlan {
+            in_quiet,
+            effective_idle_secs,
+            effective_preview: if in_quiet {
+                PreviewMode::HideAll
+            } else {
+                policy.preview_mode
+            },
+            lock_due,
+            minutes_until_change: self.minutes_until_change(weekday, minute),
+            rejected_windows: self.rejected_windows,
+        }
+    }
+}
+
+/// Add `step` minutes to a (weekday, minute) pair, wrapping
+/// the week. `step` is bounded by the callers' scans.
+fn add_minutes(weekday: u8, minute: u16, step: u32) -> (u8, u16) {
+    let total =
+        (u32::from(weekday % 7) * 1440 + u32::from(minute % 1440) + step) % MINUTES_PER_WEEK;
+    ((total / 1440) as u8, (total % 1440) as u16)
+}
+
+/// What the schedule wants at one moment; see
+/// [`LockSchedule::evaluate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SchedulePlan {
+    pub in_quiet: bool,
+    /// Idle timeout to enforce now (never looser than the
+    /// base policy during quiet hours).
+    pub effective_idle_secs: i64,
+    pub effective_preview: PreviewMode,
+    /// A scheduled lock is due now (quiet start + grace
+    /// passed). The shell locks once and re-evaluates;
+    /// this stays true while quiet lasts.
+    pub lock_due: bool,
+    /// Minutes until quiet state flips, for the next
+    /// timer; `None` if it never flips within a week.
+    pub minutes_until_change: Option<u32>,
+    pub rejected_windows: usize,
+}
+
+impl SchedulePlan {
+    pub fn summary(&self) -> String {
+        let state = if self.in_quiet {
+            "quiet hours"
+        } else {
+            "normal hours"
+        };
+        let next = match self.minutes_until_change {
+            Some(m) => format!(", changes in {m} min"),
+            None => ", no change this week".to_string(),
+        };
+        let lock = if self.lock_due { ", lock due" } else { "" };
+        format!("{state}{next}{lock}")
+    }
+}
+
+#[cfg(test)]
+mod lock_schedule_tests {
+    use super::*;
+
+    fn weeknights() -> LockSchedule {
+        // Mon–Fri 22:00–07:00, cap idle at 5 min, lock due
+        // 15 min after quiet starts.
+        LockSchedule::new(
+            vec![QuietWindow::new(QuietWindow::WEEKDAYS, 22 * 60, 7 * 60)],
+            300,
+            true,
+            15,
+        )
+    }
+
+    #[test]
+    fn wrap_window_covers_next_morning_only() {
+        let s = weeknights();
+        assert!(s.in_quiet(0, 23 * 60), "Mon 23:00");
+        assert!(s.in_quiet(1, 6 * 60), "Tue 06:00 spill from Mon");
+        assert!(!s.in_quiet(1, 12 * 60), "Tue noon");
+        assert!(s.in_quiet(5, 6 * 60), "Sat 06:00 spill from Fri");
+        assert!(!s.in_quiet(5, 23 * 60), "Sat night not masked");
+        assert!(!s.in_quiet(6, 6 * 60), "Sun 06:00, Sat not masked");
+        assert!(!s.in_quiet(0, 6 * 60), "Mon 06:00, Sun not masked");
+        // Equal start/end is the whole masked day.
+        let all_day = QuietWindow::new(1 << 2, 600, 600);
+        assert!(all_day.contains(2, 0) && all_day.contains(2, 1439));
+        assert!(!all_day.contains(3, 600));
+    }
+
+    #[test]
+    fn schedule_only_tightens_policy() {
+        let mut p = LockPolicy::default();
+        p.idle_timeout_secs = 900;
+        p.preview_mode = PreviewMode::ShowAll;
+        let plan = weeknights().evaluate(&p, 0, 23 * 60);
+        assert!(plan.in_quiet);
+        assert_eq!(plan.effective_idle_secs, 300);
+        assert_eq!(plan.effective_preview, PreviewMode::HideAll);
+        // A stricter policy is never loosened by the cap.
+        p.idle_timeout_secs = 120;
+        assert_eq!(
+            weeknights().evaluate(&p, 0, 23 * 60).effective_idle_secs,
+            120
+        );
+        // Auto-lock off in the policy still locks in quiet.
+        p.idle_timeout_secs = 0;
+        assert_eq!(
+            weeknights().evaluate(&p, 0, 23 * 60).effective_idle_secs,
+            300
+        );
+        // Outside quiet the base policy stands exactly.
+        p.idle_timeout_secs = 0;
+        let plan = weeknights().evaluate(&p, 1, 12 * 60);
+        assert!(!plan.in_quiet && !plan.lock_due);
+        assert_eq!(plan.effective_idle_secs, 0);
+        assert_eq!(plan.effective_preview, PreviewMode::ShowAll);
+    }
+
+    #[test]
+    fn lock_due_after_grace_and_next_change() {
+        let p = LockPolicy::default();
+        let s = weeknights();
+        assert!(!s.evaluate(&p, 0, 22 * 60 + 10).lock_due, "inside grace");
+        assert!(s.evaluate(&p, 0, 22 * 60 + 15).lock_due, "grace passed");
+        assert!(s.evaluate(&p, 1, 3 * 60).lock_due, "still due overnight");
+        // Tue noon: quiet resumes Tue 22:00, 600 min away.
+        assert_eq!(s.evaluate(&p, 1, 12 * 60).minutes_until_change, Some(600));
+        // Mon 23:00: quiet ends Tue 07:00, 480 min away.
+        assert_eq!(s.evaluate(&p, 0, 23 * 60).minutes_until_change, Some(480));
+        assert!(s.evaluate(&p, 0, 23 * 60).summary().contains("quiet"));
+    }
+
+    #[test]
+    fn schedule_bounds_and_hostile_inputs() {
+        let p = LockPolicy::default();
+        // Over-cap windows are rejected and warned about.
+        let many = vec![QuietWindow::new(0xff, 9999, 9999); MAX_QUIET_WINDOWS + 4];
+        let s = LockSchedule::new(many, i64::MAX, true, u32::MAX);
+        assert_eq!(s.windows().len(), MAX_QUIET_WINDOWS);
+        assert_eq!(s.quiet_idle_cap_secs, MAX_IDLE_TIMEOUT_SECS);
+        assert_eq!(s.grace_mins, MAX_SCHEDULE_GRACE_MINS);
+        let plan = s.evaluate(&p, 255, u16::MAX);
+        assert_eq!(plan.rejected_windows, 4);
+        assert!(s.warnings().iter().any(|w| w.contains("ignored")));
+        // Whole-week quiet never flips.
+        let always = LockSchedule::new(
+            vec![QuietWindow::new(QuietWindow::EVERY_DAY, 0, 0)],
+            300,
+            false,
+            0,
+        );
+        assert_eq!(always.evaluate(&p, 3, 700).minutes_until_change, None);
+        assert!(always.warnings().iter().any(|w| w.contains("whole week")));
+        // Empty schedule never quiets and warns.
+        let empty = LockSchedule::new(vec![], 300, true, 0);
+        assert!(!empty.evaluate(&p, 0, 0).in_quiet);
+        assert!(!empty.warnings().is_empty());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
