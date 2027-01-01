@@ -960,6 +960,145 @@ pub fn focus_fallback(wm: &Wm, closing: u64) -> Option<u64> {
     any
 }
 
+// ---------- batch placement plan & digest ----------
+
+/// Most windows one batch plan will place. Session restore
+/// and "open workspace" flows place a workspaceful at once;
+/// past this the plan reports truncation instead of running
+/// an unbounded sequence of placement searches.
+pub const MAX_BATCH_PLACEMENTS: usize = 256;
+
+/// Total pre-existing rects one batch plan will clone/score
+/// across all its requests. A single request may exceed it
+/// (that is one ordinary [`place_window`] call), but a batch
+/// must not amplify a forged occupant list by re-cloning and
+/// re-scoring it hundreds of times.
+pub const MAX_BATCH_EXISTING_SCANNED: usize = 262_144;
+
+/// Counts-only summary of a batch placement plan: safe to
+/// log or show in a settings/diagnostics surface, since it
+/// carries no window titles, app ids, or geometry beyond
+/// aggregate overlap areas.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlacementDigest {
+    /// Requests the caller asked to place.
+    pub requested: usize,
+    /// Requests actually placed (<= [`MAX_BATCH_PLACEMENTS`]).
+    pub placed: usize,
+    /// True when some request was not placed (batch cap or
+    /// existing-rect scan budget), so `placed < requested`
+    /// is reported, never silent.
+    pub truncated: bool,
+    /// Placed rects the strategy result had to be adjusted
+    /// (clamped / pushed out of a strut) to be usable.
+    pub adjusted: usize,
+    /// Placed rects overlapping no earlier/existing window.
+    pub zero_overlap: usize,
+    /// Placed rects overlapping at least one window.
+    pub overlapped: usize,
+    /// Sum of per-window overlap areas (saturating).
+    pub total_overlap: i64,
+    /// Largest single-window overlap area.
+    pub max_overlap: i64,
+    /// Placed count per strategy, in
+    /// [`PlacementStrategy::ALL`] order.
+    pub per_strategy: [usize; 6],
+}
+
+impl PlacementDigest {
+    /// One-line counts-only summary for logs/diagnostics.
+    pub fn summary_line(&self) -> String {
+        format!(
+            "placement batch: {}/{} placed{} adjusted={} zero-overlap={} overlapped={} total-overlap={} max-overlap={}",
+            self.placed,
+            self.requested,
+            if self.truncated { " (truncated)" } else { "" },
+            self.adjusted,
+            self.zero_overlap,
+            self.overlapped,
+            self.total_overlap,
+            self.max_overlap,
+        )
+    }
+}
+
+/// The result of placing a batch of windows in order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlacementBatchPlan {
+    /// One outcome per placed request, in request order.
+    pub outcomes: Vec<PlacementOutcome>,
+    pub digest: PlacementDigest,
+}
+
+fn strategy_index(strategy: PlacementStrategy) -> usize {
+    PlacementStrategy::ALL
+        .iter()
+        .position(|s| *s == strategy)
+        .unwrap_or(0)
+}
+
+/// Place a batch of new windows sequentially (session
+/// restore, reopening a workspace): each placed rect joins
+/// the occupant set for the requests after it, so a Smart
+/// or Cascade batch spreads windows out instead of stacking
+/// every window on the same least-overlap spot the first
+/// one found. Requests keep their own work area, strategy,
+/// struts, pointer, and requested rect; only the occupant
+/// list grows. Bounded by [`MAX_BATCH_PLACEMENTS`] and
+/// [`MAX_BATCH_EXISTING_SCANNED`]; unplaced requests are
+/// reported via `digest.truncated`, never silently dropped
+/// or claimed placed.
+pub fn plan_placement_batch(requests: &[PlacementRequest]) -> PlacementBatchPlan {
+    let mut digest = PlacementDigest {
+        requested: requests.len(),
+        ..PlacementDigest::default()
+    };
+    let mut outcomes: Vec<PlacementOutcome> = Vec::new();
+    let mut placed_rects: Vec<Geo> = Vec::new();
+    let mut existing_scanned: usize = 0;
+    for req in requests {
+        if outcomes.len() >= MAX_BATCH_PLACEMENTS {
+            digest.truncated = true;
+            break;
+        }
+        let cost = req.existing.len().saturating_add(placed_rects.len());
+        if !outcomes.is_empty()
+            && existing_scanned.saturating_add(cost) > MAX_BATCH_EXISTING_SCANNED
+        {
+            digest.truncated = true;
+            break;
+        }
+        existing_scanned = existing_scanned.saturating_add(cost);
+        let mut step = req.clone();
+        step.existing.extend_from_slice(&placed_rects);
+        // Cascade batches advance even when every request
+        // carries the same starting index, so restored
+        // windows step diagonally instead of coinciding.
+        if step.strategy == PlacementStrategy::Cascade {
+            step.cascade_index = step.cascade_index.saturating_add(placed_rects.len());
+        }
+        let outcome = place_window(&step);
+        digest.per_strategy[strategy_index(outcome.strategy)] += 1;
+        if outcome.adjusted {
+            digest.adjusted += 1;
+        }
+        if outcome.overlap == 0 {
+            digest.zero_overlap += 1;
+        } else {
+            digest.overlapped += 1;
+        }
+        digest.total_overlap = digest.total_overlap.saturating_add(outcome.overlap);
+        digest.max_overlap = digest.max_overlap.max(outcome.overlap);
+        placed_rects.push(outcome.rect);
+        outcomes.push(outcome);
+    }
+    digest.placed = outcomes.len();
+    if digest.placed < digest.requested {
+        digest.truncated = true;
+    }
+    PlacementBatchPlan { outcomes, digest }
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -1605,5 +1744,86 @@ mod wm_depth_d_tests {
                 "fallback on ambiguous monitor"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod wm_scope_batch_tests {
+    use super::*;
+
+    fn req(strategy: PlacementStrategy) -> PlacementRequest {
+        PlacementRequest {
+            strategy,
+            work_area: Geo::new(0, 0, 1920, 1080),
+            w: 400,
+            h: 300,
+            existing: Vec::new(),
+            cascade_index: 0,
+            pointer: None,
+            requested: None,
+            struts: Vec::new(),
+            monitor: None,
+        }
+    }
+
+    #[test]
+    fn batch_smart_spreads_instead_of_stacking() {
+        let reqs: Vec<_> = (0..4).map(|_| req(PlacementStrategy::Smart)).collect();
+        let plan = plan_placement_batch(&reqs);
+        assert_eq!(plan.outcomes.len(), 4);
+        assert_eq!(plan.digest.placed, 4);
+        assert!(!plan.digest.truncated);
+        // Sequential occupancy: no two placed rects coincide,
+        // and each later window saw the earlier ones.
+        for (i, a) in plan.outcomes.iter().enumerate() {
+            for b in &plan.outcomes[i + 1..] {
+                assert_ne!(a.rect, b.rect);
+            }
+        }
+        assert_eq!(plan.digest.zero_overlap + plan.digest.overlapped, 4);
+        assert_eq!(
+            plan.digest.per_strategy[strategy_index(PlacementStrategy::Smart)],
+            4
+        );
+        assert!(plan.digest.summary_line().contains("4/4 placed"));
+    }
+
+    #[test]
+    fn batch_cascade_advances_and_center_overlaps_counted() {
+        let reqs: Vec<_> = (0..3).map(|_| req(PlacementStrategy::Cascade)).collect();
+        let plan = plan_placement_batch(&reqs);
+        assert_ne!(plan.outcomes[0].rect, plan.outcomes[1].rect);
+        assert_ne!(plan.outcomes[1].rect, plan.outcomes[2].rect);
+        // Centre batch: identical rects, overlap honestly counted.
+        let reqs: Vec<_> = (0..2).map(|_| req(PlacementStrategy::Center)).collect();
+        let plan = plan_placement_batch(&reqs);
+        assert_eq!(plan.outcomes[0].rect, plan.outcomes[1].rect);
+        assert_eq!(plan.digest.zero_overlap, 1);
+        assert_eq!(plan.digest.overlapped, 1);
+        assert_eq!(plan.digest.total_overlap, 400 * 300);
+        assert_eq!(plan.digest.max_overlap, 400 * 300);
+    }
+
+    #[test]
+    fn batch_cap_and_empty_and_hostile_existing() {
+        let empty = plan_placement_batch(&[]);
+        assert_eq!(empty.digest.placed, 0);
+        assert!(!empty.digest.truncated);
+        // Flood past the batch cap truncates visibly.
+        let reqs: Vec<_> = (0..MAX_BATCH_PLACEMENTS + 50)
+            .map(|_| req(PlacementStrategy::TopLeft))
+            .collect();
+        let plan = plan_placement_batch(&reqs);
+        assert_eq!(plan.digest.placed, MAX_BATCH_PLACEMENTS);
+        assert!(plan.digest.truncated);
+        // A forged occupant flood in every request: the first
+        // places, the scan budget stops the rest instead of
+        // re-cloning the flood per request.
+        let mut hostile = req(PlacementStrategy::Center);
+        hostile.existing = vec![Geo::new(i32::MAX - 10, i32::MIN + 10, 100, 100); 200_000];
+        let plan = plan_placement_batch(&[hostile.clone(), hostile.clone(), hostile]);
+        assert_eq!(plan.digest.placed, 1);
+        assert!(plan.digest.truncated);
+        assert!(plan.outcomes[0].rect.right() <= 1920);
     }
 }
