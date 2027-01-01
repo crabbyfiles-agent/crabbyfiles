@@ -44,6 +44,11 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
             ));
         }
     }
+    if crate::credential_shaped(text) {
+        return Err(format!(
+            "addons {what} carries credential-shaped material; refusing to store secrets"
+        ));
+    }
     Ok(())
 }
 
@@ -197,6 +202,12 @@ impl Addon {
     }
     /// Spec: `id|app-id|title|kind|price-cents|currency|requires-version|state`.
     pub fn parse_spec(spec: &str) -> Result<Addon, String> {
+        if spec.len() > crate::MAX_SPEC_BYTES {
+            return Err(format!(
+                "spec over {} bytes; refusing, not truncating",
+                crate::MAX_SPEC_BYTES
+            ));
+        }
         let parts: Vec<&str> = spec.split('|').collect();
         if parts.len() != 8 {
             return Err(format!(

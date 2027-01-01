@@ -88,6 +88,11 @@ fn valid_label(text: &str, what: &str) -> Result<(), String> {
     {
         return Err(format!("price history {what} holds control characters"));
     }
+    if crate::credential_shaped(text) {
+        return Err(format!(
+            "price history {what} carries credential-shaped material; refusing to store secrets"
+        ));
+    }
     Ok(())
 }
 

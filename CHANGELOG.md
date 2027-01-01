@@ -27,6 +27,51 @@ AI-assisted. No new dependencies.
   exempting only apostrophe/quote/backslash so benign
   names stand verbatim; the 128-char cap is on the input
   and escaping expands output by a bounded constant.
+
+### Backup/Office/Store: one shared credential judgement, bounded import echoes
+
+AI-assisted. No new dependencies.
+
+- The generative credential-shape scan now lives once in
+  foundation and is layered over every finite marker list
+  in the backup/office/store record models, including the
+  catalog-search, gift-redeem, ratings-histogram, and
+  download-queue sinks that previously judged by finite
+  lists alone. Judgement is by category, not spelling
+  list: credential and identity/session stems with any
+  glued compound tail (plural/digit/suffix material in
+  any combination) except ordinary derived words
+  (`secretary:`, `author:`), any punctuation assignment
+  separator, encoded assignments in ASCII or fullwidth
+  alphabets (percent, double-percent, HTML entity
+  terminated or not, percent-encoded control separators),
+  confusable and leet stems, scheme values by word shape
+  at any length, PEM header shapes in any
+  segment/terminator spelling, and URL userinfo
+  (including backslash-authority and bare
+  `user:pass@host` with any host). Benign neighbours
+  (`basic training123456`, `bearer bonds`,
+  `bearer tokenization`, `begin private key management`,
+  `notes // see @home`, `/home/user/Documents`) stand;
+  fail-closed conflicts are pinned in tests. Assignment
+  separators judge by character class, unicode
+  punctuation of any block included, and an unterminated
+  hex entity spelling a separator byte judges like its
+  decimal twin. The stem vocabulary also covers the
+  wider credential nouns (`pin`, `mfa`, `2fa`, `seed`,
+  `recovery`, `backup`, `wallet`, `cert`, `hash`,
+  `salt`, `ssh`, `gpg`, `private`, `keypair`,
+  `keystore`, `verification`): exact, plural/digit, and
+  credential-suffix compounds refuse, while ordinary
+  compound tails stand (`CRABBY_BACKUP_HOOK_ID=show`,
+  `pine:`), and ordinary compounds of the short strong
+  stems (`passport:`, `cookiecutter:`) refuse pinned.
+- Office import errors bound attacker-controlled text at
+  construction (`BoundedText`), so stored fields, Debug,
+  and Clone never carry a whole hostile part/sheet name;
+  warning de-duplication distinguishes distinct warnings
+  that share the bounded prefix and total length.
+
 ### Search/notifications: bounded hostile echoes
 
 AI-assisted. No new dependencies.

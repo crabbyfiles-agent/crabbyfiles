@@ -150,6 +150,11 @@ fn valid_text(text: &str, max: usize, what: &str) -> Result<(), String> {
     {
         return Err(format!("review {what} holds control characters"));
     }
+    if crate::credential_shaped(text) {
+        return Err(format!(
+            "review {what} carries credential-shaped material; refusing to store secrets"
+        ));
+    }
     Ok(())
 }
 

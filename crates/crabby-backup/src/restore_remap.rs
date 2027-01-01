@@ -55,6 +55,11 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
             ));
         }
     }
+    if crate::credential_shaped(text) {
+        return Err(format!(
+            "restore remap {what} carries credential-shaped material; refusing to store secrets"
+        ));
+    }
     Ok(())
 }
 
@@ -288,6 +293,12 @@ impl RemapRule {
     /// Spec: `from>to:conflict` (paths may hold colons only
     /// in a drive prefix, which the right-split preserves).
     pub fn parse_spec(spec: &str) -> Result<RemapRule, String> {
+        if spec.len() > crate::MAX_SPEC_BYTES {
+            return Err(format!(
+                "spec over {} bytes; refusing, not truncating",
+                crate::MAX_SPEC_BYTES
+            ));
+        }
         let (from, rest) = spec
             .split_once('>')
             .ok_or_else(|| format!("remap rule spec {spec:?} wants from>to:conflict"))?;
@@ -351,6 +362,12 @@ impl RestoreFile {
     }
     /// Spec: `path:bytes` (right-split keeps drive colons).
     pub fn parse_spec(spec: &str) -> Result<RestoreFile, String> {
+        if spec.len() > crate::MAX_SPEC_BYTES {
+            return Err(format!(
+                "spec over {} bytes; refusing, not truncating",
+                crate::MAX_SPEC_BYTES
+            ));
+        }
         let (path, bytes) = spec
             .rsplit_once(':')
             .ok_or_else(|| format!("restore file spec {spec:?} wants path:bytes"))?;

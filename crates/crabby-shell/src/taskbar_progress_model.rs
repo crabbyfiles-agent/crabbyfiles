@@ -731,3 +731,206 @@ mod proof22_tests {
             .is_ok());
     }
 }
+
+// ---------------------------------------------------------------- scope: app ETA + progress digest
+
+impl TaskbarProgress {
+    /// Honest per-app ETA: the app is done when its slowest
+    /// Normal window is done, so this is the maximum window ETA,
+    /// and only when *every* Normal window of the app has one —
+    /// a single unmeasurable window makes the app ETA unknown
+    /// rather than optimistically short. Apps with no Normal
+    /// windows (paused/error/indeterminate only) have no ETA.
+    pub fn app_eta_secs(&self, app_id: &str, now_unix: i64) -> Option<f64> {
+        let mut slowest: Option<f64> = None;
+        for w in self.windows.values().filter(|w| w.app_id == app_id) {
+            if w.state != ProgressState::Normal {
+                continue;
+            }
+            let eta = w.eta_secs(now_unix)?;
+            slowest = Some(slowest.map_or(eta, |s: f64| s.max(eta)));
+        }
+        slowest
+    }
+
+    /// Normal windows that have not refreshed within
+    /// `after_secs` but have not yet expired as stale: the
+    /// "seems stuck" set a tooltip can warn about before the
+    /// bar vanishes. Sorted by window id; a non-positive
+    /// threshold matches nothing (every live report is fresh).
+    pub fn stalled_windows(&self, now_unix: i64, after_secs: i64) -> Vec<u64> {
+        if after_secs <= 0 {
+            return Vec::new();
+        }
+        self.windows
+            .values()
+            .filter(|w| {
+                w.state == ProgressState::Normal
+                    && !w.is_stale(now_unix)
+                    && now_unix.saturating_sub(w.updated_unix) > after_secs
+            })
+            .map(|w| w.window_id)
+            .collect()
+    }
+}
+
+/// Whole-taskbar progress summary for the status flyout:
+/// window counts per state, the mean fraction across
+/// determinate windows, apps needing attention, and the app
+/// finishing soonest / latest among those with an honest ETA.
+/// Derived in one pass over live reports; stale reports are
+/// the caller's to expire first (the existing tick does).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProgressDigest {
+    pub windows: usize,
+    pub normal: usize,
+    pub paused: usize,
+    pub error: usize,
+    pub indeterminate: usize,
+    /// Mean fraction of determinate windows; `None` when no
+    /// window reports a fraction.
+    pub mean_fraction: Option<f32>,
+    pub attention_apps: Vec<String>,
+    /// (app, ETA seconds) with the smallest honest app ETA.
+    pub finishing_soonest: Option<(String, f64)>,
+    /// (app, ETA seconds) with the largest honest app ETA:
+    /// when the whole taskbar goes quiet, if nothing stalls.
+    pub finishing_latest: Option<(String, f64)>,
+}
+
+impl ProgressDigest {
+    pub fn of(progress: &TaskbarProgress, now_unix: i64) -> ProgressDigest {
+        let mut digest = ProgressDigest {
+            windows: progress.len(),
+            attention_apps: progress.attention_apps(),
+            ..ProgressDigest::default()
+        };
+        let mut fraction_sum = 0.0f32;
+        let mut fraction_count = 0usize;
+        for w in progress.windows.values() {
+            match w.state {
+                ProgressState::Normal => digest.normal += 1,
+                ProgressState::Paused => digest.paused += 1,
+                ProgressState::Error => digest.error += 1,
+                ProgressState::Indeterminate => digest.indeterminate += 1,
+                ProgressState::None => {}
+            }
+            if w.state.is_determinate() {
+                fraction_sum += w.fraction;
+                fraction_count += 1;
+            }
+        }
+        if fraction_count > 0 {
+            digest.mean_fraction = Some(fraction_sum / fraction_count as f32);
+        }
+        for app in progress.all_apps() {
+            if let Some(eta) = progress.app_eta_secs(&app.app_id, now_unix) {
+                let sooner = digest
+                    .finishing_soonest
+                    .as_ref()
+                    .is_none_or(|(_, best)| eta < *best);
+                if sooner {
+                    digest.finishing_soonest = Some((app.app_id.clone(), eta));
+                }
+                let later = digest
+                    .finishing_latest
+                    .as_ref()
+                    .is_none_or(|(_, best)| eta > *best);
+                if later {
+                    digest.finishing_latest = Some((app.app_id, eta));
+                }
+            }
+        }
+        digest
+    }
+
+    /// Header line, e.g. "3 working, 1 needs attention, done
+    /// in about 2 minutes". Empty when nothing reports.
+    pub fn summary(&self) -> String {
+        if self.windows == 0 {
+            return String::new();
+        }
+        let mut parts: Vec<String> = Vec::new();
+        let working = self.normal + self.indeterminate;
+        if working > 0 {
+            parts.push(format!("{working} working"));
+        }
+        if self.paused > 0 {
+            parts.push(format!("{} paused", self.paused));
+        }
+        if self.error > 0 {
+            parts.push(format!(
+                "{} need{} attention",
+                self.error,
+                if self.error == 1 { "s" } else { "" }
+            ));
+        }
+        if let Some((_, eta)) = &self.finishing_latest {
+            parts.push(format!("done in {}", format_eta(*eta)));
+        }
+        parts.join(", ")
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    fn working() -> TaskbarProgress {
+        let mut m = TaskbarProgress::new();
+        // files: 0% -> 50% over 10s, so ETA ~10s at t=10.
+        m.report(1, "files", ProgressState::Normal, 0.0, None, 0)
+            .unwrap();
+        m.report(1, "files", ProgressState::Normal, 0.5, None, 10)
+            .unwrap();
+        // mail: error window; browser: indeterminate.
+        m.report(2, "mail", ProgressState::Error, 0.25, None, 10)
+            .unwrap();
+        m.report(3, "browser", ProgressState::Indeterminate, 0.0, None, 10)
+            .unwrap();
+        m
+    }
+
+    #[test]
+    fn app_eta_is_slowest_window_and_unknown_when_unmeasurable() {
+        let mut m = working();
+        let eta = m.app_eta_secs("files", 10).unwrap();
+        assert!((eta - 10.0).abs() < 0.5, "eta {eta}");
+        assert_eq!(m.app_eta_secs("mail", 10), None);
+        assert_eq!(m.app_eta_secs("browser", 10), None);
+        assert_eq!(m.app_eta_secs("absent", 10), None);
+        // A second Normal window with no rate makes it unknown.
+        m.report(4, "files", ProgressState::Normal, 0.1, None, 10)
+            .unwrap();
+        assert_eq!(m.app_eta_secs("files", 10), None);
+    }
+
+    #[test]
+    fn digest_counts_mean_and_finish_order() {
+        let m = working();
+        let d = ProgressDigest::of(&m, 10);
+        assert_eq!(d.windows, 3);
+        assert_eq!((d.normal, d.error, d.indeterminate, d.paused), (1, 1, 1, 0));
+        assert_eq!(d.mean_fraction, Some(0.375)); // (0.5 + 0.25) / 2
+        assert_eq!(d.attention_apps, ["mail"]);
+        assert_eq!(d.finishing_soonest.as_ref().unwrap().0, "files");
+        assert_eq!(d.finishing_latest.as_ref().unwrap().0, "files");
+        assert_eq!(
+            d.summary(),
+            "2 working, 1 needs attention, done in about 10 seconds"
+        );
+        assert_eq!(ProgressDigest::of(&TaskbarProgress::new(), 0).summary(), "");
+    }
+
+    #[test]
+    fn stalled_windows_warn_before_expiry() {
+        let m = working();
+        // files last refreshed at t=10; at t=50 it is 40s quiet,
+        // past a 30s stall threshold but inside the 120s expiry.
+        assert_eq!(m.stalled_windows(50, 30), [1]);
+        assert!(m.stalled_windows(50, 60).is_empty());
+        assert!(m.stalled_windows(50, 0).is_empty());
+        // Once expired-stale it is no longer "stalled", it is gone.
+        assert!(m.stalled_windows(10 + STALE_AFTER_SECS + 1, 30).is_empty());
+    }
+}

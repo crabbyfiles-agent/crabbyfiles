@@ -2191,7 +2191,7 @@ mod tests {
         let cmdline = api.read_cmdline(4242, now).unwrap();
         // Leap-4: even with the grant, credential-shaped
         // values are redacted and search cannot probe them.
-        assert!(cmdline.contains("--token •••"), "{cmdline}");
+        assert!(cmdline.contains("--token [redacted]"), "{cmdline}");
         assert!(!cmdline.contains("secret-token-xyz"));
         let hits = api
             .list_processes(Some("secret-token-xyz"), SortKey::Pid, false, 10, now)

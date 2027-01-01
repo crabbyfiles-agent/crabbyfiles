@@ -293,6 +293,314 @@ impl ConfigWatcher {
     }
 }
 
+// ---------------------------------------------------------- reload plan
+
+/// Most individual changes a [`ReloadPlan`] lists. Counts
+/// stay exact past the cap; only the listing truncates, so
+/// a whole-document rewrite cannot flood a toast or log.
+pub const MAX_RELOAD_PLAN_ENTRIES: usize = 128;
+/// Most distinct top-level sections a plan names.
+pub const MAX_RELOAD_PLAN_SECTIONS: usize = 32;
+/// Most caller-supplied restart-required prefixes honoured.
+pub const MAX_RESTART_PREFIXES: usize = 64;
+
+/// How one settings key changed between two documents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReloadChangeKind {
+    Added,
+    Removed,
+    Changed,
+}
+
+impl ReloadChangeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReloadChangeKind::Added => "added",
+            ReloadChangeKind::Removed => "removed",
+            ReloadChangeKind::Changed => "changed",
+        }
+    }
+}
+
+/// Whether a changed key can apply to the running shell or
+/// only takes effect after a restart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReloadApply {
+    Live,
+    RestartRequired,
+}
+
+/// One changed key. Values are deliberately not carried:
+/// the plan is shown in toasts/logs and settings values
+/// can be sensitive; the shell reads values from the new
+/// document itself when applying.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReloadChange {
+    /// Flattened dotted key (literal dots/backslashes in a
+    /// segment are escaped, as in [`Config::flatten`]).
+    pub key: String,
+    pub kind: ReloadChangeKind,
+    pub apply: ReloadApply,
+}
+
+/// Digest of what an external settings edit actually
+/// changed, split into live-apply vs restart-required.
+///
+/// This is the user-visible half of a reload: the watcher
+/// reports a new document, the shell diffs it against live
+/// state with [`ReloadPlan::between`], and can then stay
+/// silent for its own saves (empty plan), announce "theme
+/// changed" for a live edit, or warn that some keys need a
+/// restart instead of silently ignoring them until then.
+///
+/// Restart classification is the caller's: it passes the
+/// key prefixes its subsystems only read at startup (e.g.
+/// `shell.startup`). A prefix matches a whole segment
+/// boundary — `shell` matches `shell.theme` but not
+/// `shellx.theme`. Prefixes are matched against the
+/// flattened (escaped) key spelling.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReloadPlan {
+    /// Listed changes, sorted by key, capped at
+    /// [`MAX_RELOAD_PLAN_ENTRIES`].
+    pub changes: Vec<ReloadChange>,
+    pub added: usize,
+    pub removed: usize,
+    pub changed: usize,
+    pub live_count: usize,
+    pub restart_count: usize,
+    /// Changes counted but not listed past the cap.
+    pub truncated: usize,
+    /// Distinct top-level sections touched, sorted, capped
+    /// at [`MAX_RELOAD_PLAN_SECTIONS`].
+    pub sections: Vec<String>,
+}
+
+impl ReloadPlan {
+    /// Diff two documents. Pure and deterministic: equal
+    /// documents always yield an empty plan.
+    pub fn between(old: &Config, new: &Config, restart_prefixes: &[&str]) -> ReloadPlan {
+        let prefixes: Vec<&str> = restart_prefixes
+            .iter()
+            .take(MAX_RESTART_PREFIXES)
+            .copied()
+            .filter(|p| !p.is_empty())
+            .collect();
+        let old_flat: std::collections::BTreeMap<String, foundation::ConfigValue> =
+            old.flatten().into_iter().collect();
+        let new_flat: std::collections::BTreeMap<String, foundation::ConfigValue> =
+            new.flatten().into_iter().collect();
+        let mut plan = ReloadPlan::default();
+        let mut sections: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        // Union of both key sets, in sorted order.
+        let mut keys: Vec<&String> = old_flat.keys().chain(new_flat.keys()).collect();
+        keys.sort();
+        keys.dedup();
+        for key in keys {
+            let kind = match (old_flat.get(key), new_flat.get(key)) {
+                (None, Some(_)) => ReloadChangeKind::Added,
+                (Some(_), None) => ReloadChangeKind::Removed,
+                (Some(a), Some(b)) if a != b => ReloadChangeKind::Changed,
+                _ => continue,
+            };
+            match kind {
+                ReloadChangeKind::Added => plan.added += 1,
+                ReloadChangeKind::Removed => plan.removed += 1,
+                ReloadChangeKind::Changed => plan.changed += 1,
+            }
+            let apply = if prefixes.iter().any(|p| {
+                key == p
+                    || key
+                        .strip_prefix(p)
+                        .is_some_and(|rest| rest.starts_with('.'))
+            }) {
+                plan.restart_count += 1;
+                ReloadApply::RestartRequired
+            } else {
+                plan.live_count += 1;
+                ReloadApply::Live
+            };
+            if sections.len() < MAX_RELOAD_PLAN_SECTIONS {
+                sections.insert(top_level_section(key));
+            }
+            if plan.changes.len() < MAX_RELOAD_PLAN_ENTRIES {
+                plan.changes.push(ReloadChange {
+                    key: key.clone(),
+                    kind,
+                    apply,
+                });
+            } else {
+                plan.truncated += 1;
+            }
+        }
+        plan.sections = sections.into_iter().collect();
+        plan
+    }
+
+    /// Plan for a watcher event: only a `Changed` document
+    /// has a plan; `Corrupt`/`Deleted` keep live settings
+    /// and change nothing.
+    pub fn for_reload(
+        old: &Config,
+        reload: &ConfigReload,
+        restart_prefixes: &[&str],
+    ) -> Option<ReloadPlan> {
+        match reload {
+            ConfigReload::Changed(new) => Some(Self::between(old, new, restart_prefixes)),
+            ConfigReload::Corrupt { .. } | ConfigReload::Deleted => None,
+        }
+    }
+
+    /// Total changed keys, listed or truncated.
+    pub fn total(&self) -> usize {
+        self.added
+            .saturating_add(self.removed)
+            .saturating_add(self.changed)
+    }
+
+    /// Nothing actually changed — the shell's own save, or
+    /// a formatting-only edit. Apply silently.
+    pub fn is_empty(&self) -> bool {
+        self.total() == 0
+    }
+
+    pub fn needs_restart(&self) -> bool {
+        self.restart_count > 0
+    }
+
+    pub fn live_changes(&self) -> impl Iterator<Item = &ReloadChange> {
+        self.changes.iter().filter(|c| c.apply == ReloadApply::Live)
+    }
+
+    pub fn restart_changes(&self) -> impl Iterator<Item = &ReloadChange> {
+        self.changes
+            .iter()
+            .filter(|c| c.apply == ReloadApply::RestartRequired)
+    }
+
+    /// One-line, value-free summary for a toast or log,
+    /// e.g. `3 settings changed (2 apply now, 1 needs a
+    /// restart) in personalization, shell`.
+    pub fn summary(&self) -> String {
+        if self.is_empty() {
+            return "No settings changed".to_string();
+        }
+        let noun = if self.total() == 1 {
+            "setting"
+        } else {
+            "settings"
+        };
+        let mut out = format!(
+            "{} {noun} changed ({} apply now, {} need{} a restart)",
+            self.total(),
+            self.live_count,
+            self.restart_count,
+            if self.restart_count == 1 { "s" } else { "" }
+        );
+        if !self.sections.is_empty() {
+            let shown: Vec<&str> = self.sections.iter().take(4).map(String::as_str).collect();
+            out.push_str(" in ");
+            out.push_str(&shown.join(", "));
+            let extra = self.sections.len().saturating_sub(shown.len());
+            if extra > 0 {
+                out.push_str(&format!(" and {extra} more"));
+            }
+        }
+        out
+    }
+}
+
+/// First dotted segment of a flattened key, honouring the
+/// `\.` / `\\` escaping `flatten` emits.
+fn top_level_section(key: &str) -> String {
+    let mut out = String::new();
+    let mut chars = key.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some(next) => out.push(next),
+                None => out.push('\\'),
+            },
+            '.' => break,
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod reload_plan_tests {
+    use super::*;
+
+    fn cfg(text: &str) -> Config {
+        Config::parse(text).unwrap()
+    }
+
+    #[test]
+    fn plan_classifies_added_removed_changed_and_restart() {
+        let old = cfg("[personalization]\ntheme = \"dark\"\ndensity = \"cozy\"\n\
+             [shell.startup]\nmode = \"fast\"\n[shell]\nbar = \"top\"\n");
+        let new = cfg("[personalization]\ntheme = \"light\"\naccent = \"blue\"\n\
+             [shell.startup]\nmode = \"safe\"\n[shell]\nbar = \"top\"\n");
+        let plan = ReloadPlan::between(&old, &new, &["shell.startup"]);
+        assert_eq!((plan.added, plan.removed, plan.changed), (1, 1, 2));
+        assert_eq!((plan.live_count, plan.restart_count), (3, 1));
+        assert!(plan.needs_restart());
+        assert_eq!(plan.sections, vec!["personalization", "shell"]);
+        let restart: Vec<&str> = plan.restart_changes().map(|c| c.key.as_str()).collect();
+        assert_eq!(restart, vec!["shell.startup.mode"]);
+        assert_eq!(plan.live_changes().count(), 3);
+        // Sorted by key, deterministic.
+        let keys: Vec<&str> = plan.changes.iter().map(|c| c.key.as_str()).collect();
+        let mut sorted = keys.clone();
+        sorted.sort_unstable();
+        assert_eq!(keys, sorted);
+        assert_eq!(
+            plan.summary(),
+            "4 settings changed (3 apply now, 1 needs a restart) in personalization, shell"
+        );
+    }
+
+    #[test]
+    fn own_save_and_prefix_boundary() {
+        let doc = cfg("[shellx]\ntheme = \"dark\"\n[shell]\nbar = \"top\"\n");
+        // Identical document: empty plan, silent apply.
+        let plan = ReloadPlan::between(&doc, &doc, &["shell"]);
+        assert!(plan.is_empty());
+        assert_eq!(plan.summary(), "No settings changed");
+        // `shell` prefix must not match the `shellx` section.
+        let new = cfg("[shellx]\ntheme = \"light\"\n[shell]\nbar = \"bottom\"\n");
+        let plan = ReloadPlan::between(&doc, &new, &["shell", ""]);
+        assert_eq!(plan.restart_count, 1);
+        assert_eq!(plan.restart_changes().next().unwrap().key, "shell.bar");
+        // Corrupt/Deleted events have no plan.
+        assert!(ReloadPlan::for_reload(&doc, &ConfigReload::Deleted, &[]).is_none());
+        assert!(
+            ReloadPlan::for_reload(&doc, &ConfigReload::Corrupt { detail: "x".into() }, &[])
+                .is_none()
+        );
+        assert!(ReloadPlan::for_reload(&doc, &ConfigReload::Changed(new), &[]).is_some());
+    }
+
+    #[test]
+    fn plan_listing_caps_but_counts_stay_exact() {
+        let mut text = String::from("[bulk]\n");
+        for i in 0..300 {
+            text.push_str(&format!("k{i} = {i}\n"));
+        }
+        let plan = ReloadPlan::between(&cfg(""), &cfg(&text), &[]);
+        assert_eq!(plan.total(), 300);
+        assert_eq!(plan.added, 300);
+        assert_eq!(plan.changes.len(), MAX_RELOAD_PLAN_ENTRIES);
+        assert_eq!(plan.truncated, 300 - MAX_RELOAD_PLAN_ENTRIES);
+        assert_eq!(plan.sections, vec!["bulk"]);
+        // Excess restart prefixes are bounded, not scanned.
+        let many: Vec<&str> = vec!["bulk"; MAX_RESTART_PREFIXES + 50];
+        let plan = ReloadPlan::between(&cfg(""), &cfg(&text), &many);
+        assert_eq!(plan.restart_count, 300);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

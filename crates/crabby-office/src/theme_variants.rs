@@ -164,6 +164,12 @@ impl ThemeVariant {
     /// Spec: `name|kind|background|ink|accent|heading|body|effects`
     /// (any slot may be `-` for missing).
     pub fn parse_spec(spec: &str) -> Result<ThemeVariant, String> {
+        if spec.len() > crate::MAX_SPEC_BYTES {
+            return Err(format!(
+                "spec over {} bytes; refusing, not truncating",
+                crate::MAX_SPEC_BYTES
+            ));
+        }
         let parts: Vec<&str> = spec.split('|').take(9).collect();
         if parts.len() != 8 {
             // No echo: the rejected spec is unbounded here.

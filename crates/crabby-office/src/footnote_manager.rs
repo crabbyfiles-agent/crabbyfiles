@@ -85,6 +85,12 @@ impl FootnoteEntry {
     }
     /// Spec: `id|kind|anchor-page|marker|text|state`.
     pub fn parse_spec(spec: &str) -> Result<FootnoteEntry, String> {
+        if spec.len() > crate::MAX_SPEC_BYTES {
+            return Err(format!(
+                "spec over {} bytes; refusing, not truncating",
+                crate::MAX_SPEC_BYTES
+            ));
+        }
         let parts: Vec<&str> = spec.split('|').collect();
         if parts.len() != 6 {
             return Err(format!(

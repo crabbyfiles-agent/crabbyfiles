@@ -363,6 +363,143 @@ impl RefreshScheduler {
     }
 }
 
+/// Board-level refresh digest for a status line / wake timer:
+/// what is due now, what is failing, and when the next
+/// refresh lands. Pure projection of scheduler state; the
+/// integrator still owns actually refreshing anything.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefreshDigest {
+    /// Due at `now` under the per-tick cap and visibility.
+    pub due_now: Vec<u64>,
+    /// Tracked widgets whose last attempt failed.
+    pub failing: Vec<u64>,
+    /// Seconds until the next scheduled refresh, if any.
+    pub next_due_in_secs: Option<i64>,
+    /// Age of the oldest successful refresh still on the
+    /// board (future-dated successes are not aged).
+    pub oldest_success_age_secs: Option<i64>,
+    pub summary: String,
+}
+
+impl RefreshScheduler {
+    pub fn digest(&self, now: i64) -> RefreshDigest {
+        let due_now = self.due(now);
+        let failing: Vec<u64> = self
+            .entries
+            .iter()
+            .filter(|e| e.consecutive_failures > 0)
+            .map(|e| e.widget_id)
+            .collect();
+        let next_due_in_secs = self.next_due_in(now);
+        let oldest_success_age_secs = self
+            .entries
+            .iter()
+            .filter_map(|e| e.last_success)
+            .filter(|at| *at <= now)
+            .map(|at| now.saturating_sub(at))
+            .max();
+        let mut summary = format!("{} due", due_now.len());
+        if !failing.is_empty() {
+            summary.push_str(&format!(" \u{b7} {} failing", failing.len()));
+        }
+        if let Some(next) = next_due_in_secs {
+            if next > 0 {
+                summary.push_str(&format!(" \u{b7} next in {next} s"));
+            }
+        }
+        RefreshDigest {
+            due_now,
+            failing,
+            next_due_in_secs,
+            oldest_success_age_secs,
+            summary,
+        }
+    }
+
+    /// Upcoming refreshes within `horizon_secs`, soonest
+    /// first (board order breaks ties), as
+    /// `(widget_id, due_in_secs)`. Due-now widgets are
+    /// excluded (see `digest`); failing widgets appear at
+    /// their backed-off retry time. Horizon and cap are
+    /// clamped so a forged caller cannot ask for an
+    /// unbounded plan.
+    pub fn upcoming(&self, now: i64, horizon_secs: i64, cap: usize) -> Vec<(u64, i64)> {
+        let horizon = horizon_secs.clamp(0, 86_400);
+        let cap = cap.min(64);
+        let mut plan: Vec<(usize, u64, i64)> = Vec::new();
+        for (index, entry) in self.entries.iter().enumerate() {
+            if !self.visible && !Self::always_on(entry.kind) {
+                continue;
+            }
+            if let Some(due_at) = entry.due_at(now) {
+                let due_in = due_at.saturating_sub(now);
+                if due_in > 0 && due_in <= horizon {
+                    plan.push((index, entry.widget_id, due_in));
+                }
+            }
+        }
+        plan.sort_by_key(|(index, _, due_in)| (*due_in, *index));
+        plan.truncate(cap);
+        plan.into_iter()
+            .map(|(_, id, due_in)| (id, due_in))
+            .collect()
+    }
+
+    /// Seconds until a failing widget may retry (its
+    /// backed-off due time), `None` when untracked or not
+    /// failing. Zero means the retry is already due.
+    pub fn retry_in(&self, widget_id: u64, now: i64) -> Option<i64> {
+        let entry = self.entries.iter().find(|e| e.widget_id == widget_id)?;
+        if entry.consecutive_failures == 0 {
+            return None;
+        }
+        entry
+            .due_at(now)
+            .map(|due_at| due_at.saturating_sub(now).max(0))
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    #[test]
+    fn digest_and_upcoming_plan() {
+        let board = Board::starter();
+        let mut sched = RefreshScheduler::new();
+        sched.sync_board(&board);
+        sched.max_per_tick = 64;
+        let digest = sched.digest(1_000);
+        assert!(!digest.due_now.is_empty());
+        assert!(digest.failing.is_empty());
+        assert_eq!(digest.next_due_in_secs, Some(0));
+        assert_eq!(digest.oldest_success_age_secs, None);
+        // Refresh everything due, then plan the next hour.
+        for id in &digest.due_now {
+            assert!(sched.record_success(*id, 1_000));
+        }
+        let plan = sched.upcoming(1_000, 3_600, 64);
+        assert!(!plan.is_empty());
+        assert!(plan.windows(2).all(|w| w[0].1 <= w[1].1), "{plan:?}");
+        assert!(plan
+            .iter()
+            .all(|(_, due_in)| *due_in > 0 && *due_in <= 3_600));
+        assert!(sched.upcoming(1_000, 3_600, 2).len() <= 2);
+        assert!(sched.upcoming(1_000, -5, 64).is_empty());
+        // A failure shows in the digest with a retry time.
+        let id = digest.due_now[0];
+        assert!(sched.record_failure(id, 1_000, "boom"));
+        let digest = sched.digest(1_000);
+        assert_eq!(digest.failing, [id]);
+        assert!(digest.summary.contains("1 failing"), "{}", digest.summary);
+        assert!(sched.retry_in(id, 1_000).is_some_and(|r| r > 0));
+        assert_eq!(sched.retry_in(999_999, 1_000), None);
+        // Oldest success age ignores future-dated successes.
+        assert!(sched.record_success(id, 9_999_999));
+        assert_eq!(sched.digest(2_000).oldest_success_age_secs, Some(1_000));
+    }
+}
+
 #[cfg(test)]
 mod tests {
 

@@ -998,6 +998,201 @@ pub fn settings_health(s: &Settings, ctx: &PanelContext) -> Vec<HealthFinding> {
     out
 }
 
+// ------------------------------------------------------------- layout editor
+
+pub const MAX_LAYOUT_HISTORY: usize = 32;
+
+/// One-tap starting layouts for edit mode. Applying a preset
+/// is an ordinary edit: undoable, dirty until saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayoutPreset {
+    Essential,
+    Focus,
+    Accessibility,
+    All,
+}
+
+impl LayoutPreset {
+    pub const ALL: [LayoutPreset; 4] = [
+        LayoutPreset::Essential,
+        LayoutPreset::Focus,
+        LayoutPreset::Accessibility,
+        LayoutPreset::All,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            LayoutPreset::Essential => "Essential",
+            LayoutPreset::Focus => "Focus",
+            LayoutPreset::Accessibility => "Accessibility",
+            LayoutPreset::All => "All tiles",
+        }
+    }
+    pub fn layout(self) -> TileLayout {
+        let tiles: &[TileKind] = match self {
+            LayoutPreset::Essential => &TileKind::DEFAULT_VISIBLE,
+            LayoutPreset::Focus => &[
+                TileKind::DoNotDisturb,
+                TileKind::Muted,
+                TileKind::NightLight,
+                TileKind::Wifi,
+                TileKind::Bluetooth,
+                TileKind::BatterySaver,
+            ],
+            LayoutPreset::Accessibility => &[
+                TileKind::HighContrast,
+                TileKind::ReduceMotion,
+                TileKind::LargeCursor,
+                TileKind::DoNotDisturb,
+                TileKind::NightLight,
+                TileKind::Muted,
+            ],
+            LayoutPreset::All => &TileKind::ALL,
+        };
+        TileLayout {
+            visible: tiles.to_vec(),
+        }
+    }
+}
+
+/// Edit-mode session over a [`TileLayout`]: every change is
+/// undoable/redoable (bounded history), presets apply as one
+/// step, and `is_dirty` tracks unsaved edits against the
+/// layout the session opened with (or last saved). Failed
+/// edits change nothing and push no history.
+#[derive(Clone, Debug)]
+pub struct TileLayoutEditor {
+    layout: TileLayout,
+    saved: TileLayout,
+    undo: Vec<TileLayout>,
+    redo: Vec<TileLayout>,
+}
+
+impl TileLayoutEditor {
+    pub fn new(layout: TileLayout) -> Self {
+        Self {
+            saved: layout.clone(),
+            layout,
+            undo: Vec::new(),
+            redo: Vec::new(),
+        }
+    }
+    pub fn layout(&self) -> &TileLayout {
+        &self.layout
+    }
+    pub fn into_layout(self) -> TileLayout {
+        self.layout
+    }
+    pub fn is_dirty(&self) -> bool {
+        self.layout != self.saved
+    }
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+    /// Call after the integrator persists `layout()`.
+    pub fn mark_saved(&mut self) {
+        self.saved = self.layout.clone();
+    }
+    /// Discard edits back to the saved layout (one undo step).
+    pub fn revert(&mut self) {
+        if self.is_dirty() {
+            self.replace(self.saved.clone());
+        }
+    }
+
+    fn replace(&mut self, next: TileLayout) {
+        if next == self.layout {
+            return;
+        }
+        self.undo.push(self.layout.clone());
+        if self.undo.len() > MAX_LAYOUT_HISTORY {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+        self.layout = next;
+    }
+    fn edit(
+        &mut self,
+        f: impl FnOnce(&mut TileLayout) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut next = self.layout.clone();
+        f(&mut next)?;
+        self.replace(next);
+        Ok(())
+    }
+    pub fn show(&mut self, kind: TileKind) -> Result<(), String> {
+        self.edit(|l| l.show(kind))
+    }
+    pub fn hide(&mut self, kind: TileKind) -> Result<(), String> {
+        self.edit(|l| l.hide(kind))
+    }
+    pub fn move_tile(&mut self, kind: TileKind, to_index: usize) -> Result<(), String> {
+        self.edit(|l| l.move_tile(kind, to_index))
+    }
+    /// Move by one slot (keyboard reorder); clamped at ends.
+    pub fn nudge(&mut self, kind: TileKind, forward: bool) -> Result<(), String> {
+        let pos = self
+            .layout
+            .visible()
+            .iter()
+            .position(|k| *k == kind)
+            .ok_or_else(|| format!("{} is not shown", kind.label()))?;
+        let target = if forward {
+            (pos + 1).min(self.layout.visible().len() - 1)
+        } else {
+            pos.saturating_sub(1)
+        };
+        self.move_tile(kind, target)
+    }
+    pub fn apply_preset(&mut self, preset: LayoutPreset) {
+        self.replace(preset.layout());
+    }
+    pub fn reset(&mut self) {
+        self.replace(TileLayout::default());
+    }
+    pub fn undo(&mut self) -> bool {
+        match self.undo.pop() {
+            Some(prev) => {
+                self.redo.push(self.layout.clone());
+                self.layout = prev;
+                true
+            }
+            None => false,
+        }
+    }
+    pub fn redo(&mut self) -> bool {
+        match self.redo.pop() {
+            Some(next) => {
+                self.undo.push(self.layout.clone());
+                self.layout = next;
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// Edit-mode tile picker search: catalog tiles whose label or
+/// id contains every query token (case-insensitive). Empty
+/// query returns the whole catalog in catalog order.
+pub fn search_tiles(query: &str) -> Vec<TileKind> {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .take(8)
+        .map(|t| t.chars().take(64).collect::<String>().to_lowercase())
+        .collect();
+    TileKind::ALL
+        .iter()
+        .copied()
+        .filter(|kind| {
+            let hay = format!("{} {}", kind.label().to_lowercase(), kind.id());
+            tokens.iter().all(|t| hay.contains(t.as_str()))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1471,5 +1666,38 @@ mod proof33_tests {
         assert!(ids.contains(&"battery-saver-performance-plan"), "{ids:?}");
         assert!(ids.contains(&"brightness-over-100"), "{ids:?}");
         assert!(ids.contains(&"volume-over-100"), "{ids:?}");
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+    #[test]
+    fn editor_undo_redo_presets_and_dirty() {
+        let mut ed = TileLayoutEditor::new(TileLayout::default());
+        assert!(!ed.is_dirty() && !ed.can_undo());
+        ed.show(TileKind::BatterySaver).unwrap();
+        assert!(ed.is_dirty());
+        assert!(ed.show(TileKind::BatterySaver).is_err());
+        ed.apply_preset(LayoutPreset::Accessibility);
+        assert_eq!(ed.layout().visible()[0], TileKind::HighContrast);
+        assert!(ed.undo());
+        assert!(ed.layout().visible().contains(&TileKind::BatterySaver));
+        assert!(ed.redo());
+        assert_eq!(ed.layout().visible()[0], TileKind::HighContrast);
+        ed.mark_saved();
+        assert!(!ed.is_dirty());
+        ed.nudge(TileKind::HighContrast, true).unwrap();
+        assert_eq!(ed.layout().visible()[1], TileKind::HighContrast);
+        ed.revert();
+        assert!(!ed.is_dirty());
+        assert_eq!(ed.layout(), &LayoutPreset::Accessibility.layout());
+    }
+    #[test]
+    fn tile_picker_search() {
+        assert_eq!(search_tiles("").len(), TileKind::ALL.len());
+        assert_eq!(search_tiles("battery"), [TileKind::BatterySaver]);
+        assert_eq!(search_tiles("do not"), [TileKind::DoNotDisturb]);
+        assert!(search_tiles("zzzz").is_empty());
     }
 }

@@ -51,6 +51,11 @@ fn valid_label(text: &str, what: &str) -> Result<(), String> {
             ));
         }
     }
+    if crate::credential_shaped(text) {
+        return Err(format!(
+            "compat {what} carries credential-shaped material; refusing to store secrets"
+        ));
+    }
     Ok(())
 }
 
@@ -134,6 +139,12 @@ impl DeviceProfile {
 
     /// Spec: `os|version|arch|ram_mb|free_bytes|width|height|touch(yes/no)`.
     pub fn parse_spec(spec: &str) -> Result<DeviceProfile, String> {
+        if spec.len() > crate::MAX_SPEC_BYTES {
+            return Err(format!(
+                "spec over {} bytes; refusing, not truncating",
+                crate::MAX_SPEC_BYTES
+            ));
+        }
         let parts: Vec<&str> = spec.split('|').collect();
         if parts.len() != 8 {
             return Err(format!(
@@ -254,6 +265,12 @@ impl AppRequirements {
 
     /// Spec: `app_id|os|min_version|arch,arch|download|install|min_ram_mb|min_w|min_h|touch`.
     pub fn parse_spec(spec: &str) -> Result<AppRequirements, String> {
+        if spec.len() > crate::MAX_SPEC_BYTES {
+            return Err(format!(
+                "spec over {} bytes; refusing, not truncating",
+                crate::MAX_SPEC_BYTES
+            ));
+        }
         let parts: Vec<&str> = spec.split('|').collect();
         if parts.len() != 10 {
             return Err(format!(

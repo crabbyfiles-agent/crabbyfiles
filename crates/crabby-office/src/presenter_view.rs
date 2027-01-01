@@ -107,6 +107,12 @@ impl PresenterSlide {
     }
     /// Spec: `slide|notes-words|next|timer-sec|rehearsal-sec|state`.
     pub fn parse_spec(spec: &str) -> Result<PresenterSlide, String> {
+        if spec.len() > crate::MAX_SPEC_BYTES {
+            return Err(format!(
+                "spec over {} bytes; refusing, not truncating",
+                crate::MAX_SPEC_BYTES
+            ));
+        }
         let parts: Vec<&str> = spec.split('|').collect();
         if parts.len() != 6 {
             return Err(format!("presenter spec {spec:?} wants slide|notes-words|next|timer-sec|rehearsal-sec|state"));

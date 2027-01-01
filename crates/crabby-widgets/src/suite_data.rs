@@ -2265,3 +2265,260 @@ mod remy_2610_tests {
         assert!(s.upcoming.is_empty());
     }
 }
+
+// ---- scope: suite digest (model depth) ----
+
+/// Cap on upcoming events one digest scan inspects, and on
+/// any count the summary prints: a forged `SuiteData` (pub
+/// fields) must not make the glance line claim billions.
+const MAX_DIGEST_EVENTS: usize = 64;
+const MAX_DIGEST_COUNT: usize = 1_000_000;
+
+/// At-a-glance summary over the three sibling sources, for a
+/// shell glance strip. Unavailable sources are named, never
+/// quoted: their error strings can carry filesystem paths,
+/// which do not belong in a glance line. Titles/labels pass
+/// through the same card sanitiser as the cards themselves.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SuiteDigest {
+    /// Sources with a configured path (0..=3).
+    pub configured: usize,
+    /// Sources that loaded (0..=3).
+    pub loaded: usize,
+    /// Configured-but-unreadable source names, fixed order:
+    /// any of "notes" / "clock" / "calendar".
+    pub unavailable: Vec<&'static str>,
+    pub notes_active: Option<usize>,
+    pub notes_pinned: Option<usize>,
+    /// Sanitised first recent note title, when present.
+    pub top_note_title: Option<String>,
+    pub clock_enabled: Option<usize>,
+    /// Sanitised next-alarm label with its wall time when the
+    /// stored hour/minute are coherent.
+    pub next_alarm: Option<String>,
+    /// Upcoming events seen in the capped scan.
+    pub calendar_upcoming: Option<usize>,
+    pub next_event_title: Option<String>,
+    /// Seconds from `now_unix` to the next future event in
+    /// the capped scan; `None` when none is in the future.
+    pub next_event_in_secs: Option<i64>,
+    pub recurring_series: Option<usize>,
+    pub tz_unresolved: Option<usize>,
+    pub summary: String,
+}
+
+impl SuiteData {
+    pub fn digest(&self, now_unix: i64) -> SuiteDigest {
+        fn cap(n: usize) -> usize {
+            n.min(MAX_DIGEST_COUNT)
+        }
+        let mut unavailable = Vec::new();
+        let mut configured = 0usize;
+        let mut loaded = 0usize;
+        for (name, is_configured, is_loaded) in [
+            (
+                "notes",
+                self.notes.is_configured(),
+                self.notes.loaded().is_some(),
+            ),
+            (
+                "clock",
+                self.clock.is_configured(),
+                self.clock.loaded().is_some(),
+            ),
+            (
+                "calendar",
+                self.calendar.is_configured(),
+                self.calendar.loaded().is_some(),
+            ),
+        ] {
+            if is_configured {
+                configured += 1;
+                if is_loaded {
+                    loaded += 1;
+                } else {
+                    unavailable.push(name);
+                }
+            }
+        }
+        let notes = self.notes.loaded();
+        let clock = self.clock.loaded();
+        let calendar = self.calendar.loaded();
+        let next_alarm = clock.and_then(|c| c.next.as_ref()).map(|alarm| {
+            let label = sanitize_card_title(&alarm.label, "Alarm");
+            if alarm.hour <= 23 && alarm.minute <= 59 {
+                format!("{label} {:02}:{:02}", alarm.hour, alarm.minute)
+            } else {
+                // Forged wall time: name the alarm, invent no time.
+                label
+            }
+        });
+        let mut next_event: Option<&UpcomingEvent> = None;
+        let mut upcoming_seen = 0usize;
+        if let Some(cal) = calendar {
+            for event in cal.upcoming.iter().take(MAX_DIGEST_EVENTS) {
+                upcoming_seen += 1;
+                if event.start_unix >= now_unix {
+                    let better = match next_event {
+                        None => true,
+                        Some(cur) => event.start_unix < cur.start_unix,
+                    };
+                    if better {
+                        next_event = Some(event);
+                    }
+                }
+            }
+        }
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(n) = notes {
+            parts.push(format!("{} active notes", cap(n.active)));
+        }
+        if let Some(alarm) = &next_alarm {
+            parts.push(format!("next alarm {alarm}"));
+        }
+        if let Some(event) = next_event {
+            parts.push(format!(
+                "next event {}",
+                sanitize_card_title(&event.title, "Event")
+            ));
+        }
+        if !unavailable.is_empty() {
+            parts.push(format!("unavailable: {}", unavailable.join(", ")));
+        }
+        let summary = if configured == 0 {
+            "No suite sources configured".to_string()
+        } else if parts.is_empty() {
+            "Suite sources loaded, nothing upcoming".to_string()
+        } else {
+            parts.join("; ")
+        };
+        SuiteDigest {
+            configured,
+            loaded,
+            unavailable,
+            notes_active: notes.map(|n| cap(n.active)),
+            notes_pinned: notes.map(|n| cap(n.pinned)),
+            top_note_title: notes
+                .and_then(|n| n.recent_titles.first())
+                .map(|t| sanitize_card_title(t, "Note")),
+            clock_enabled: clock.map(|c| cap(c.enabled)),
+            next_alarm,
+            calendar_upcoming: calendar.map(|_| upcoming_seen),
+            next_event_title: next_event.map(|e| sanitize_card_title(&e.title, "Event")),
+            next_event_in_secs: next_event.map(|e| e.start_unix.saturating_sub(now_unix)),
+            recurring_series: calendar.map(|c| cap(c.recurring_series)),
+            tz_unresolved: calendar.map(|c| cap(c.tz_unresolved)),
+            summary,
+        }
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    fn loaded_data() -> SuiteData {
+        SuiteData {
+            notes: Source::Loaded(NotesSummary {
+                active: 5,
+                pinned: 2,
+                recent_titles: vec!["Shopping\u{202e} list".into()],
+            }),
+            clock: Source::Loaded(ClockSummary {
+                enabled: 3,
+                total: 4,
+                next: Some(NextAlarm {
+                    label: "Wake".into(),
+                    hour: 7,
+                    minute: 30,
+                    days_until: 1,
+                    weekday: 6,
+                }),
+            }),
+            calendar: Source::Loaded(CalendarSummary {
+                upcoming: vec![
+                    UpcomingEvent {
+                        title: "Later".into(),
+                        start_unix: 2_000,
+                        all_day: false,
+                    },
+                    UpcomingEvent {
+                        title: "Soon".into(),
+                        start_unix: 1_600,
+                        all_day: false,
+                    },
+                    UpcomingEvent {
+                        title: "Past".into(),
+                        start_unix: 500,
+                        all_day: false,
+                    },
+                ],
+                recurring_series: 1,
+                tz_unresolved: 0,
+                total_events: 3,
+            }),
+        }
+    }
+
+    #[test]
+    fn digest_summarises_loaded_sources_and_next_event() {
+        let d = loaded_data().digest(1_000);
+        assert_eq!((d.configured, d.loaded), (3, 3));
+        assert!(d.unavailable.is_empty());
+        assert_eq!(d.notes_active, Some(5));
+        assert_eq!(d.top_note_title.as_deref(), Some("Shopping list"));
+        assert_eq!(d.next_alarm.as_deref(), Some("Wake 07:30"));
+        // Soonest future event wins even when listed second;
+        // the past event never becomes "next".
+        assert_eq!(d.next_event_title.as_deref(), Some("Soon"));
+        assert_eq!(d.next_event_in_secs, Some(600));
+        assert!(d.summary.contains("5 active notes"), "{}", d.summary);
+        assert!(d.summary.contains("next event Soon"), "{}", d.summary);
+    }
+
+    #[test]
+    fn digest_names_unavailable_without_quoting_errors() {
+        let mut data = loaded_data();
+        data.notes = Source::Unavailable("cannot read /home/someone/notes: denied".into());
+        data.calendar = Source::NotConfigured;
+        let d = data.digest(1_000);
+        assert_eq!((d.configured, d.loaded), (2, 1));
+        assert_eq!(d.unavailable, vec!["notes"]);
+        assert_eq!(d.notes_active, None);
+        assert!(!d.summary.contains("/home/"), "{}", d.summary);
+        assert!(d.summary.contains("unavailable: notes"), "{}", d.summary);
+        let none = SuiteData::default().digest(1_000);
+        assert_eq!(none.summary, "No suite sources configured");
+        assert_eq!(none.next_event_in_secs, None);
+    }
+
+    #[test]
+    fn digest_caps_forged_counts_events_and_alarm_time() {
+        let mut data = loaded_data();
+        if let Source::Loaded(n) = &mut data.notes {
+            n.active = usize::MAX;
+        }
+        if let Source::Loaded(c) = &mut data.clock {
+            if let Some(alarm) = &mut c.next {
+                alarm.hour = 99;
+            }
+        }
+        if let Source::Loaded(cal) = &mut data.calendar {
+            cal.upcoming = (0..500)
+                .map(|i| UpcomingEvent {
+                    title: format!("E{i}"),
+                    start_unix: 1_000 + i as i64,
+                    all_day: false,
+                })
+                .collect();
+            cal.recurring_series = usize::MAX;
+        }
+        let d = data.digest(1_000);
+        assert_eq!(d.notes_active, Some(MAX_DIGEST_COUNT));
+        assert_eq!(d.recurring_series, Some(MAX_DIGEST_COUNT));
+        assert_eq!(d.calendar_upcoming, Some(MAX_DIGEST_EVENTS));
+        // Forged hour: label kept, no invented wall time.
+        assert_eq!(d.next_alarm.as_deref(), Some("Wake"));
+        assert_eq!(d.next_event_in_secs, Some(0));
+    }
+}

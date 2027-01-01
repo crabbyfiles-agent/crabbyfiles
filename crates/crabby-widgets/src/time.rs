@@ -325,6 +325,168 @@ pub fn discover_offset_min() -> (i32, OffsetSource) {
     (0, OffsetSource::UtcFallback)
 }
 
+/// Month navigation for the calendar widget: move `delta`
+/// months from `(year, month)`, clamping the year to the
+/// civil range the rest of this module supports so the
+/// result always names a real month.
+pub fn add_months(year: i64, month: u32, delta: i64) -> (i64, u32) {
+    let year = year.clamp(-1_000_000, 1_000_000);
+    let month = i64::from(month.clamp(1, 12)) - 1;
+    let total = year
+        .saturating_mul(12)
+        .saturating_add(month)
+        .saturating_add(delta.clamp(-120_000, 120_000));
+    let new_year = total.div_euclid(12).clamp(-1_000_000, 1_000_000);
+    // When the year clamped, keep the month the arithmetic
+    // named rather than inventing January.
+    let new_month = (total.rem_euclid(12) + 1) as u32;
+    (new_year, new_month)
+}
+
+/// One cell of a 6x7 month grid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MonthCell {
+    pub day: u32,
+    /// False for the neighbouring-month tail/head cells.
+    pub in_month: bool,
+    pub is_today: bool,
+    /// 0 = Sunday .. 6 = Saturday.
+    pub weekday: u32,
+}
+
+/// The 42-cell grid for a month view: previous-month tail,
+/// the month itself, next-month head, weeks starting on
+/// Sunday or Monday. `today` is `(year, month, day)`; only
+/// an in-month cell can be today, and a forged today
+/// (31 February) simply matches nothing.
+pub fn month_grid(
+    year: i64,
+    month: u32,
+    today: (i64, u32, u32),
+    week_starts_monday: bool,
+) -> Vec<MonthCell> {
+    let year = year.clamp(-1_000_000, 1_000_000);
+    let month = month.clamp(1, 12);
+    let first_weekday = first_weekday_of_month(year, month);
+    let lead = if week_starts_monday {
+        (first_weekday + 6) % 7
+    } else {
+        first_weekday
+    } as i64;
+    let first_day = days_from_civil(year, month, 1);
+    let start = first_day.saturating_sub(lead);
+    (0..42i64)
+        .map(|offset| {
+            let days = start.saturating_add(offset);
+            let (y, m, d) = civil_from_days(days);
+            let in_month = y == year && m == month;
+            MonthCell {
+                day: d,
+                in_month,
+                is_today: in_month && (y, m, d) == today,
+                weekday: weekday_from_days(days),
+            }
+        })
+        .collect()
+}
+
+/// Countdown to (or since) a target instant, for timer /
+/// event widgets. Overdue targets report how long ago
+/// instead of a negative duration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Countdown {
+    pub overdue: bool,
+    pub days: u64,
+    pub hours: u64,
+    pub minutes: u64,
+    pub seconds: u64,
+    pub label: String,
+}
+
+pub fn countdown_to(target_unix: i64, now_unix: i64) -> Countdown {
+    let diff = target_unix.saturating_sub(now_unix);
+    let overdue = diff < 0;
+    let total = diff.unsigned_abs();
+    let label = format!(
+        "{} {}",
+        format_duration_secs(total.min(i64::MAX as u64) as i64),
+        if overdue { "ago" } else { "to go" }
+    );
+    Countdown {
+        overdue,
+        days: total / 86_400,
+        hours: (total % 86_400) / 3600,
+        minutes: (total % 3600) / 60,
+        seconds: total % 60,
+        label,
+    }
+}
+
+/// `Today` / `Tomorrow` / `Yesterday` / `in N days` /
+/// `N days ago` for a target day relative to today, both
+/// as days since 1970-01-01.
+pub fn relative_day_label(target_days: i64, today_days: i64) -> String {
+    match target_days.saturating_sub(today_days) {
+        0 => "Today".into(),
+        1 => "Tomorrow".into(),
+        -1 => "Yesterday".into(),
+        n if n > 1 => format!("in {n} days"),
+        n => format!("{} days ago", n.unsigned_abs()),
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    #[test]
+    fn month_navigation_and_grid() {
+        assert_eq!(add_months(2026, 12, 1), (2027, 1));
+        assert_eq!(add_months(2027, 1, -1), (2026, 12));
+        assert_eq!(add_months(2026, 6, 25), (2028, 7));
+        assert_eq!(add_months(i64::MAX, 99, i64::MAX).1, 12);
+        // December 2026 starts on a Tuesday; Sunday-start
+        // grid leads with 29/30 November.
+        let grid = month_grid(2026, 12, (2026, 12, 15), false);
+        assert_eq!(grid.len(), 42);
+        assert_eq!((grid[0].day, grid[0].in_month), (29, false));
+        assert_eq!((grid[2].day, grid[2].in_month), (1, true));
+        assert_eq!(grid.iter().filter(|c| c.in_month).count(), 31);
+        assert_eq!(grid.iter().filter(|c| c.is_today).count(), 1);
+        assert!(grid.iter().all(|c| c.weekday <= 6));
+        // Monday-start: one leading cell (30 November).
+        let grid = month_grid(2026, 12, (2026, 2, 31), true);
+        assert_eq!((grid[0].day, grid[0].in_month), (30, false));
+        assert_eq!(grid[0].weekday, 1);
+        assert_eq!(grid.iter().filter(|c| c.is_today).count(), 0);
+        // February in a leap year.
+        let grid = month_grid(2024, 2, (2024, 2, 29), false);
+        assert_eq!(grid.iter().filter(|c| c.in_month).count(), 29);
+        assert_eq!(grid.iter().filter(|c| c.is_today).count(), 1);
+    }
+
+    #[test]
+    fn countdown_and_relative_labels() {
+        let c = countdown_to(1_000 + 90_061, 1_000);
+        assert!(!c.overdue);
+        assert_eq!((c.days, c.hours, c.minutes, c.seconds), (1, 1, 1, 1));
+        assert!(c.label.ends_with("to go"), "{}", c.label);
+        let c = countdown_to(1_000, 1_000 + 3_600);
+        assert!(c.overdue);
+        assert_eq!(c.hours, 1);
+        assert!(c.label.ends_with("ago"), "{}", c.label);
+        // Extremes saturate instead of wrapping.
+        let c = countdown_to(i64::MAX, i64::MIN);
+        assert!(!c.overdue && c.days > 0);
+        assert_eq!(relative_day_label(100, 100), "Today");
+        assert_eq!(relative_day_label(101, 100), "Tomorrow");
+        assert_eq!(relative_day_label(99, 100), "Yesterday");
+        assert_eq!(relative_day_label(130, 100), "in 30 days");
+        assert_eq!(relative_day_label(70, 100), "30 days ago");
+        assert!(relative_day_label(i64::MIN, i64::MAX).ends_with("days ago"));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

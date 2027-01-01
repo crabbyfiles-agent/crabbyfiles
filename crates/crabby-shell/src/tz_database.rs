@@ -895,6 +895,308 @@ impl TzParser<'_> {
     }
 }
 
+// ------------------------------------------------- world clock / meetings
+
+/// Most zones a world-clock digest or meeting search
+/// considers; extras are ignored, never scanned.
+pub const MAX_WORLD_CLOCK_ZONES: usize = 24;
+/// Most common-hours windows a meeting search returns.
+pub const MAX_MEETING_WINDOWS: usize = 32;
+/// Longest meeting-search horizon, hours (one week).
+pub const MAX_MEETING_HORIZON_HOURS: u32 = 7 * 24;
+/// Label length cap in a world-clock digest, characters.
+pub const MAX_ZONE_LABEL_CHARS: usize = 48;
+
+/// One zone's row in a world-clock digest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorldClockEntry {
+    /// Caller label, cleaned (control/spoof chars stripped,
+    /// capped); never empty.
+    pub label: String,
+    pub offset_secs: i64,
+    pub abbreviation: String,
+    pub is_dst: bool,
+    /// Local wall-clock minute of day, 0..1440.
+    pub local_minute_of_day: u32,
+    /// Local calendar day minus the UTC calendar day at the
+    /// same instant: -1, 0, or 1 for every real offset.
+    pub day_shift: i64,
+    /// This zone's offset minus the home zone's offset, so
+    /// the UI can show "+5h from home" without re-deriving.
+    pub diff_from_home_secs: i64,
+}
+
+impl WorldClockEntry {
+    /// `HH:MM` local wall time.
+    pub fn local_hhmm(&self) -> String {
+        format!(
+            "{:02}:{:02}",
+            self.local_minute_of_day / 60,
+            self.local_minute_of_day % 60
+        )
+    }
+}
+
+/// World-clock digest for `epoch_secs`: one row per zone
+/// (capped at [`MAX_WORLD_CLOCK_ZONES`]), in caller order,
+/// with offsets/abbreviations resolved through each zone's
+/// transition table and footer rules. `home` indexes the
+/// zone differences are measured from and clamps into
+/// range. Pure; the caller owns zone names/files.
+pub fn world_clock(
+    zones: &[(&str, &TzDatabase)],
+    epoch_secs: i64,
+    home: usize,
+) -> Vec<WorldClockEntry> {
+    let zones = &zones[..zones.len().min(MAX_WORLD_CLOCK_ZONES)];
+    if zones.is_empty() {
+        return Vec::new();
+    }
+    let home_offset = zones[home.min(zones.len() - 1)].1.offset_at(epoch_secs);
+    let utc_day = epoch_secs.div_euclid(86_400);
+    zones
+        .iter()
+        .enumerate()
+        .map(|(i, (label, db))| {
+            let offset_secs = db.offset_at(epoch_secs);
+            let local = epoch_secs.saturating_add(offset_secs);
+            WorldClockEntry {
+                label: clean_zone_label(label, i),
+                offset_secs,
+                abbreviation: db.abbreviation_at(epoch_secs).to_string(),
+                is_dst: db.is_dst_at(epoch_secs),
+                local_minute_of_day: (local.rem_euclid(86_400) / 60) as u32,
+                day_shift: local
+                    .div_euclid(86_400)
+                    .saturating_sub(utc_day)
+                    .clamp(-2, 2),
+                diff_from_home_secs: offset_secs.saturating_sub(home_offset),
+            }
+        })
+        .collect()
+}
+
+fn clean_zone_label(label: &str, index: usize) -> String {
+    let cleaned: String = label
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{200b}'..='\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2060}'..='\u{206f}'
+                        | '\u{feff}'
+                )
+        })
+        .take(MAX_ZONE_LABEL_CHARS)
+        .collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        format!("Zone {}", index + 1)
+    } else {
+        cleaned.to_string()
+    }
+}
+
+/// A stretch where every zone is inside working hours.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MeetingWindow {
+    pub start_epoch: i64,
+    /// Exclusive end.
+    pub end_epoch: i64,
+}
+
+impl MeetingWindow {
+    pub fn duration_mins(&self) -> i64 {
+        self.end_epoch.saturating_sub(self.start_epoch) / 60
+    }
+}
+
+/// Find meeting windows: stretches within the next
+/// `horizon_hours` (clamped 1..=[`MAX_MEETING_HORIZON_HOURS`])
+/// where every zone's local time stays inside
+/// `[work_start_minute, work_end_minute)` local minutes.
+///
+/// The horizon is scanned in `slot_mins` slots (clamped
+/// 15..=240); a slot counts only if its first and last
+/// second are inside working hours in every zone, so a
+/// DST transition mid-slot is judged by the offsets
+/// actually in effect. Consecutive good slots merge into
+/// one window; at most [`MAX_MEETING_WINDOWS`] return.
+/// An empty/invalid working-hours range, no zones, or
+/// more than [`MAX_WORLD_CLOCK_ZONES`] zones yields no
+/// windows rather than a guess.
+pub fn common_hours(
+    zones: &[&TzDatabase],
+    start_epoch: i64,
+    horizon_hours: u32,
+    slot_mins: u32,
+    work_start_minute: u16,
+    work_end_minute: u16,
+) -> Vec<MeetingWindow> {
+    if zones.is_empty()
+        || zones.len() > MAX_WORLD_CLOCK_ZONES
+        || work_start_minute >= work_end_minute
+        || work_end_minute > 1440
+    {
+        return Vec::new();
+    }
+    let horizon_mins = i64::from(horizon_hours.clamp(1, MAX_MEETING_HORIZON_HOURS)) * 60;
+    let slot_mins = i64::from(slot_mins.clamp(15, 240)).min(horizon_mins);
+    let slot_secs = slot_mins * 60;
+    let inside = |epoch: i64| {
+        zones.iter().all(|db| {
+            let local_minute =
+                (epoch.saturating_add(db.offset_at(epoch)).rem_euclid(86_400) / 60) as u16;
+            local_minute >= work_start_minute && local_minute < work_end_minute
+        })
+    };
+    let mut windows: Vec<MeetingWindow> = Vec::new();
+    let mut open: Option<i64> = None;
+    let mut elapsed_mins = 0i64;
+    while elapsed_mins + slot_mins <= horizon_mins {
+        let slot_start = start_epoch.saturating_add(elapsed_mins * 60);
+        let slot_end = slot_start.saturating_add(slot_secs);
+        let good = inside(slot_start) && inside(slot_end.saturating_sub(1));
+        match (good, open) {
+            (true, None) => open = Some(slot_start),
+            (false, Some(start)) => {
+                windows.push(MeetingWindow {
+                    start_epoch: start,
+                    end_epoch: slot_start,
+                });
+                open = None;
+                if windows.len() >= MAX_MEETING_WINDOWS {
+                    return windows;
+                }
+            }
+            _ => {}
+        }
+        elapsed_mins += slot_mins;
+    }
+    if let Some(start) = open {
+        if windows.len() < MAX_MEETING_WINDOWS {
+            windows.push(MeetingWindow {
+                start_epoch: start,
+                end_epoch: start_epoch.saturating_add(elapsed_mins * 60),
+            });
+        }
+    }
+    windows
+}
+
+#[cfg(test)]
+mod world_clock_tests {
+    use super::*;
+
+    /// Minimal v1 tzfile: one fixed-offset type, no
+    /// transitions.
+    fn fixed_zone(offset_secs: i32, abbrev: &'static str) -> TzDatabase {
+        let mut b = Vec::new();
+        b.extend_from_slice(b"TZif");
+        b.push(0);
+        b.extend_from_slice(&[0u8; 15]);
+        for count in [0u32, 0, 0, 0, 1, (abbrev.len() + 1) as u32] {
+            b.extend_from_slice(&count.to_be_bytes());
+        }
+        b.extend_from_slice(&offset_secs.to_be_bytes());
+        b.push(0); // not DST
+        b.push(0); // abbreviation index
+        b.extend_from_slice(abbrev.as_bytes());
+        b.push(0);
+        TzDatabase::parse(&b).unwrap()
+    }
+
+    // 2026-01-15T20:00:00Z.
+    const EVENING_UTC: i64 = 1_768_507_200;
+
+    #[test]
+    fn world_clock_rows_day_shift_and_home_diff() {
+        let home = fixed_zone(-5 * 3600, "EST");
+        let london = fixed_zone(0, "GMT");
+        let tokyo = fixed_zone(9 * 3600, "JST");
+        let rows = world_clock(
+            &[("Home", &home), ("London", &london), ("Tokyo", &tokyo)],
+            EVENING_UTC,
+            0,
+        );
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].local_hhmm(), "15:00");
+        assert_eq!(rows[0].day_shift, 0);
+        assert_eq!(rows[0].diff_from_home_secs, 0);
+        assert_eq!(rows[1].local_hhmm(), "20:00");
+        assert_eq!(rows[1].diff_from_home_secs, 5 * 3600);
+        // 20:00 UTC is 05:00 tomorrow in Tokyo.
+        assert_eq!(rows[2].local_hhmm(), "05:00");
+        assert_eq!(rows[2].day_shift, 1);
+        assert_eq!(rows[2].abbreviation, "JST");
+        // Early UTC is still yesterday at home.
+        let rows = world_clock(&[("Home", &home)], EVENING_UTC - 18 * 3600, 99);
+        assert_eq!(rows[0].local_hhmm(), "21:00");
+        assert_eq!(rows[0].day_shift, -1);
+    }
+
+    #[test]
+    fn world_clock_caps_and_cleans_labels() {
+        let zone = fixed_zone(0, "GMT");
+        let many: Vec<(&str, &TzDatabase)> = (0..100).map(|_| ("Z", &zone)).collect();
+        assert_eq!(
+            world_clock(&many, EVENING_UTC, 0).len(),
+            MAX_WORLD_CLOCK_ZONES
+        );
+        assert!(world_clock(&[], EVENING_UTC, 0).is_empty());
+        let long = "x".repeat(200);
+        let rows = world_clock(
+            &[("Bad\u{202e}\nLabel", &zone), ("", &zone), (&long, &zone)],
+            i64::MAX,
+            0,
+        );
+        assert_eq!(rows[0].label, "BadLabel");
+        assert_eq!(rows[1].label, "Zone 2");
+        assert_eq!(rows[2].label.chars().count(), MAX_ZONE_LABEL_CHARS);
+    }
+
+    #[test]
+    fn common_hours_overlap_merges_slots() {
+        let est = fixed_zone(-5 * 3600, "EST");
+        let gmt = fixed_zone(0, "GMT");
+        // From 2026-01-15T00:00Z, 9–17 in both EST and GMT
+        // overlaps 14:00–17:00 UTC each day.
+        let midnight = EVENING_UTC - 20 * 3600;
+        let windows = common_hours(&[&est, &gmt], midnight, 48, 30, 9 * 60, 17 * 60);
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].start_epoch, midnight + 14 * 3600);
+        assert_eq!(windows[0].end_epoch, midnight + 17 * 3600);
+        assert_eq!(windows[0].duration_mins(), 180);
+        assert_eq!(windows[1].start_epoch, midnight + 38 * 3600);
+        // Tokyo added: no 9–17 overlap with EST+GMT.
+        let tokyo = fixed_zone(9 * 3600, "JST");
+        assert!(common_hours(&[&est, &gmt, &tokyo], midnight, 48, 30, 9 * 60, 17 * 60).is_empty());
+        // One zone, full-day working hours: one merged window.
+        let windows = common_hours(&[&gmt], midnight, 24, 60, 0, 1440);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].duration_mins(), 24 * 60);
+    }
+
+    #[test]
+    fn common_hours_bounds_and_invalid_inputs() {
+        let gmt = fixed_zone(0, "GMT");
+        // Invalid ranges / zone counts guess nothing.
+        assert!(common_hours(&[], 0, 24, 30, 540, 1020).is_empty());
+        assert!(common_hours(&[&gmt], 0, 24, 30, 1020, 540).is_empty());
+        assert!(common_hours(&[&gmt], 0, 24, 30, 540, 1441).is_empty());
+        let many: Vec<&TzDatabase> = (0..=MAX_WORLD_CLOCK_ZONES).map(|_| &gmt).collect();
+        assert!(common_hours(&many, 0, 24, 30, 540, 1020).is_empty());
+        // Hostile horizon/slot/epoch values clamp, never panic
+        // or scan unboundedly.
+        let windows = common_hours(&[&gmt], i64::MAX - 3600, u32::MAX, 0, 0, 1440);
+        assert!(windows.len() <= MAX_MEETING_WINDOWS);
+        let windows = common_hours(&[&gmt], 0, 0, u32::MAX, 0, 1440);
+        assert_eq!(windows.len(), 1);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

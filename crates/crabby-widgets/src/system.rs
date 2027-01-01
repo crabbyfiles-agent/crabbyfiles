@@ -689,6 +689,199 @@ pub fn read_snapshot() -> SystemSnapshot {
     }
 }
 
+/// One-line system digest for the System widget header:
+/// headline percentages plus honest warnings. Absent or
+/// incoherent readings stay absent (`None`) rather than
+/// becoming a plausible-looking zero, and forged snapshot
+/// vectors are scanned under a cap.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SystemDigest {
+    pub cpu_busy_percent: Option<f32>,
+    pub memory_used_percent: Option<f32>,
+    /// 1-minute load divided by CPU count; `None` when the
+    /// CPU count is unknown (never divided by a guess).
+    pub load_per_cpu: Option<f32>,
+    /// Lowest battery as `(name, percent, charging)`.
+    pub lowest_battery: Option<(String, u8, bool)>,
+    pub primary_interface: Option<String>,
+    pub warnings: Vec<&'static str>,
+    pub summary: String,
+}
+
+pub fn digest_snapshot(snapshot: &SystemSnapshot, prev_cpu: Option<&CpuTimes>) -> SystemDigest {
+    let cpu_busy_percent = match (prev_cpu, snapshot.cpu_times.as_ref()) {
+        (Some(prev), Some(now)) => cpu_busy_percent(prev, now),
+        _ => None,
+    };
+    let memory_used_percent = snapshot.memory.as_ref().and_then(|mem| {
+        (mem.total_kb > 0 && mem.available_kb <= mem.total_kb)
+            .then(|| mem.used_percent().clamp(0.0, 100.0))
+    });
+    let load_per_cpu = snapshot.load.and_then(|(one_min, _, _)| {
+        (snapshot.cpu_count > 0 && one_min.is_finite() && one_min >= 0.0)
+            .then(|| one_min / snapshot.cpu_count as f32)
+    });
+    let lowest_battery = snapshot
+        .batteries
+        .iter()
+        .take(64)
+        .min_by_key(|b| b.percent)
+        .map(|b| {
+            (
+                b.name.chars().take(64).collect::<String>(),
+                b.percent.min(100),
+                b.is_charging(),
+            )
+        });
+    let capped_ifaces = &snapshot.interfaces[..snapshot.interfaces.len().min(256)];
+    let primary = primary_interface(capped_ifaces).map(|i| i.name.chars().take(64).collect());
+
+    let mut warnings = Vec::new();
+    if memory_used_percent.is_some_and(|p| p >= 90.0) {
+        warnings.push("Memory nearly full");
+    }
+    if load_per_cpu.is_some_and(|l| l > 1.0) {
+        warnings.push("Load exceeds CPU count");
+    }
+    if snapshot
+        .batteries
+        .iter()
+        .take(64)
+        .any(|b| b.percent <= 20 && b.status == "Discharging")
+    {
+        warnings.push("Battery low");
+    }
+    let has_data = cpu_busy_percent.is_some()
+        || memory_used_percent.is_some()
+        || load_per_cpu.is_some()
+        || lowest_battery.is_some()
+        || primary.is_some();
+    if !has_data {
+        warnings.push("No live system data");
+    }
+    let summary = if warnings.is_empty() {
+        "System healthy".to_string()
+    } else {
+        warnings.join(" \u{b7} ")
+    };
+    SystemDigest {
+        cpu_busy_percent,
+        memory_used_percent,
+        load_per_cpu,
+        lowest_battery,
+        primary_interface: primary,
+        warnings,
+        summary,
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    fn snapshot() -> SystemSnapshot {
+        SystemSnapshot {
+            cpu_times: Some(CpuTimes {
+                user: 1750,
+                nice: 10,
+                system: 500,
+                idle: 8250,
+                iowait: 200,
+                irq: 0,
+                softirq: 50,
+                steal: 20,
+            }),
+            cpu_count: 4,
+            memory: Some(MemoryInfo {
+                total_kb: 16_384_000,
+                available_kb: 8_192_000,
+            }),
+            load: Some((2.0, 1.0, 0.5)),
+            uptime_secs: Some(3600.0),
+            interfaces: vec![
+                NetInterface {
+                    name: "lo".into(),
+                    rx_bytes: u64::MAX / 2,
+                    tx_bytes: 0,
+                    rx_packets: 0,
+                    tx_packets: 0,
+                },
+                NetInterface {
+                    name: "eth0".into(),
+                    rx_bytes: 1000,
+                    tx_bytes: 500,
+                    rx_packets: 10,
+                    tx_packets: 5,
+                },
+            ],
+            batteries: vec![
+                BatteryInfo {
+                    name: "BAT0".into(),
+                    percent: 80,
+                    status: "Discharging".into(),
+                },
+                BatteryInfo {
+                    name: "BAT1".into(),
+                    percent: 15,
+                    status: "Discharging".into(),
+                },
+            ],
+            source_note: "fixture".into(),
+        }
+    }
+
+    #[test]
+    fn digest_headlines_and_warnings() {
+        let prev = CpuTimes {
+            user: 1000,
+            nice: 10,
+            system: 500,
+            idle: 8000,
+            iowait: 200,
+            irq: 0,
+            softirq: 50,
+            steal: 20,
+        };
+        let digest = digest_snapshot(&snapshot(), Some(&prev));
+        assert_eq!(digest.cpu_busy_percent, Some(75.0));
+        assert_eq!(digest.memory_used_percent, Some(50.0));
+        assert_eq!(digest.load_per_cpu, Some(0.5));
+        assert_eq!(digest.lowest_battery, Some(("BAT1".to_string(), 15, false)));
+        assert_eq!(digest.primary_interface.as_deref(), Some("eth0"));
+        assert_eq!(digest.warnings, ["Battery low"]);
+        // Without a previous sample there is no CPU number.
+        assert_eq!(digest_snapshot(&snapshot(), None).cpu_busy_percent, None);
+    }
+
+    #[test]
+    fn digest_absent_and_forged_readings_stay_absent() {
+        let empty = digest_snapshot(&SystemSnapshot::default(), None);
+        assert_eq!(empty.warnings, ["No live system data"]);
+        assert_eq!(empty.summary, "No live system data");
+        let mut forged = snapshot();
+        forged.memory = Some(MemoryInfo {
+            total_kb: 100,
+            available_kb: 500,
+        });
+        forged.load = Some((f32::NAN, 0.0, 0.0));
+        forged.cpu_count = 0;
+        let digest = digest_snapshot(&forged, None);
+        assert_eq!(digest.memory_used_percent, None);
+        assert_eq!(digest.load_per_cpu, None);
+        // Memory pressure and load warnings fire honestly.
+        let mut hot = snapshot();
+        hot.memory = Some(MemoryInfo {
+            total_kb: 1000,
+            available_kb: 50,
+        });
+        hot.load = Some((8.0, 8.0, 8.0));
+        hot.batteries.clear();
+        let digest = digest_snapshot(&hot, None);
+        assert!(digest.warnings.contains(&"Memory nearly full"));
+        assert!(digest.warnings.contains(&"Load exceeds CPU count"));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

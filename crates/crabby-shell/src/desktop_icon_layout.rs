@@ -623,6 +623,177 @@ impl DesktopLayout {
     }
 }
 
+/// One icon's leg of a [`GroupMovePlan`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IconMove {
+    pub name: String,
+    pub from: Cell,
+    pub to: Cell,
+}
+
+/// A validated plan to move a set of icons by one shared
+/// delta (dragging a rubber-band selection), preserving
+/// their relative offsets. Built by
+/// [`DesktopLayout::plan_group_move`]; the fields are private
+/// so a plan can only come from validation against a real
+/// layout, and [`DesktopLayout::apply_group_move`]
+/// re-validates against the layout as it stands at apply
+/// time, so a stale plan fails closed instead of landing
+/// icons on top of each other.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupMovePlan {
+    moves: Vec<IconMove>,
+    delta_col: i32,
+    delta_row: i32,
+}
+
+impl GroupMovePlan {
+    pub fn moves(&self) -> &[IconMove] {
+        &self.moves
+    }
+    pub fn delta(&self) -> (i32, i32) {
+        (self.delta_col, self.delta_row)
+    }
+    pub fn len(&self) -> usize {
+        self.moves.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.moves.is_empty()
+    }
+}
+
+impl DesktopLayout {
+    /// Plan moving every named icon by (`delta_col`,
+    /// `delta_row`) cells, all-or-nothing: the plan is
+    /// refused whole (nothing moves) when any icon is
+    /// unknown, any target leaves the grid, or any target is
+    /// occupied by an icon outside the moving set. Targets
+    /// vacated by the set itself are fine, so a selection can
+    /// shift by one cell into its own footprint. Duplicate
+    /// names count once; an empty set plans an empty move.
+    /// In auto-arrange the mode owns placement and planning
+    /// refuses, like [`DesktopLayout::move_to`].
+    pub fn plan_group_move(
+        &self,
+        names: &[&str],
+        delta_col: i32,
+        delta_row: i32,
+    ) -> Result<GroupMovePlan, LayoutError> {
+        if self.mode == ArrangeMode::AutoArrange {
+            return Err(LayoutError::AutoArrangeOwnsPlacement);
+        }
+        if names.len() > MAX_ICONS {
+            return Err(LayoutError::CapacityFull);
+        }
+        // BTreeSet: duplicates collapse and moves come out
+        // name-sorted, so plans are deterministic.
+        let moving: BTreeSet<&str> = names.iter().copied().collect();
+        let (cols, rows) = self.search_dims();
+        let mut moves: Vec<IconMove> = Vec::with_capacity(moving.len());
+        for name in &moving {
+            let from = self.cell_of(name).ok_or(LayoutError::UnknownIcon)?;
+            // i64 targets: a forged delta at i32::MAX plus a
+            // real cell must refuse, not wrap into the grid.
+            let col = i64::from(from.col) + i64::from(delta_col);
+            let row = i64::from(from.row) + i64::from(delta_row);
+            if col < 0 || row < 0 || col >= i64::from(cols) || row >= i64::from(rows) {
+                return Err(LayoutError::OutOfBounds);
+            }
+            moves.push(IconMove {
+                name: (*name).to_string(),
+                from,
+                to: Cell {
+                    col: col as u32,
+                    row: row as u32,
+                },
+            });
+        }
+        self.check_group_targets(&moving, &moves)?;
+        Ok(GroupMovePlan {
+            moves,
+            delta_col,
+            delta_row,
+        })
+    }
+
+    /// Targets must be distinct and free of icons outside the
+    /// moving set. Shared by planning and applying so both
+    /// judge collisions identically.
+    fn check_group_targets(
+        &self,
+        moving: &BTreeSet<&str>,
+        moves: &[IconMove],
+    ) -> Result<(), LayoutError> {
+        let mut targets: BTreeSet<Cell> = BTreeSet::new();
+        for m in moves {
+            if !targets.insert(m.to) {
+                return Err(LayoutError::CellOccupied);
+            }
+        }
+        for (name, cell) in &self.cells {
+            if !moving.contains(name.as_str()) && targets.contains(cell) {
+                return Err(LayoutError::CellOccupied);
+            }
+        }
+        Ok(())
+    }
+
+    /// Apply a plan atomically: re-validate mode, that every
+    /// icon still sits at its planned `from` cell, that every
+    /// target is in bounds and collision-free, and only then
+    /// move anything. A plan built against an older layout
+    /// (an icon moved, removed or renamed since) is refused
+    /// whole with the layout untouched; the refusal is
+    /// `UnknownIcon` because the planned icon-at-cell no
+    /// longer exists. Returns how many icons moved.
+    pub fn apply_group_move(&mut self, plan: &GroupMovePlan) -> Result<usize, LayoutError> {
+        if self.mode == ArrangeMode::AutoArrange {
+            return Err(LayoutError::AutoArrangeOwnsPlacement);
+        }
+        if plan.moves.len() > MAX_ICONS {
+            return Err(LayoutError::CapacityFull);
+        }
+        let moving: BTreeSet<&str> = plan.moves.iter().map(|m| m.name.as_str()).collect();
+        if moving.len() != plan.moves.len() {
+            return Err(LayoutError::DuplicateIcon);
+        }
+        for m in &plan.moves {
+            if self.cell_of(&m.name) != Some(m.from) {
+                return Err(LayoutError::UnknownIcon);
+            }
+            // The target must still be the planned delta from
+            // `from` and inside the (possibly resized) grid.
+            let col = i64::from(m.from.col) + i64::from(plan.delta_col);
+            let row = i64::from(m.from.row) + i64::from(plan.delta_row);
+            if col != i64::from(m.to.col) || row != i64::from(m.to.row) || !self.in_bounds(m.to) {
+                return Err(LayoutError::OutOfBounds);
+            }
+        }
+        self.check_group_targets(&moving, &plan.moves)?;
+        // Remove the whole set before placing any of it, so
+        // legs landing in vacated cells cannot collide.
+        for m in &plan.moves {
+            self.cells.remove(&m.name);
+        }
+        for m in &plan.moves {
+            self.cells.insert(m.name.clone(), m.to);
+        }
+        Ok(plan.moves.len())
+    }
+
+    /// Plan and apply in one call: move a selection by a
+    /// delta, all-or-nothing. Returns how many icons moved.
+    pub fn move_group(
+        &mut self,
+        names: &[&str],
+        delta_col: i32,
+        delta_row: i32,
+    ) -> Result<usize, LayoutError> {
+        let plan = self.plan_group_move(names, delta_col, delta_row)?;
+        self.apply_group_move(&plan)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NavDir {
     Left,
@@ -999,5 +1170,139 @@ mod proof20_tests {
         l.rename("a", "z").unwrap();
         assert_eq!(l.cell_of("b"), Some(Cell { col: 0, row: 0 }));
         assert_eq!(l.cell_of("z"), Some(Cell { col: 0, row: 1 }));
+    }
+}
+
+#[cfg(test)]
+mod group_move_tests {
+    use super::*;
+
+    fn meta(name: &str) -> IconMeta {
+        IconMeta {
+            name: name.to_string(),
+            kind_rank: 9,
+            modified_unix: 0,
+            size_bytes: 0,
+        }
+    }
+
+    /// a(0,0) b(1,0) c(3,3) on a 6x4 grid.
+    fn layout() -> DesktopLayout {
+        let mut l = DesktopLayout::new(6, 4);
+        l.add(meta("a")).unwrap();
+        l.add(meta("b")).unwrap();
+        l.add(meta("c")).unwrap();
+        l.move_to("b", Cell { col: 1, row: 0 }).unwrap();
+        l.move_to("c", Cell { col: 3, row: 3 }).unwrap();
+        l
+    }
+
+    #[test]
+    fn group_move_preserves_offsets_and_uses_vacated_cells() {
+        let mut l = layout();
+        // a lands in b's vacated cell; relative offset kept.
+        let plan = l.plan_group_move(&["b", "a", "a"], 1, 0).unwrap();
+        assert_eq!(plan.len(), 2, "duplicate names count once");
+        assert_eq!(plan.delta(), (1, 0));
+        assert_eq!(plan.moves()[0].name, "a", "moves are name-sorted");
+        assert_eq!(plan.moves()[0].to, Cell { col: 1, row: 0 });
+        assert_eq!(l.apply_group_move(&plan), Ok(2));
+        assert_eq!(l.cell_of("a"), Some(Cell { col: 1, row: 0 }));
+        assert_eq!(l.cell_of("b"), Some(Cell { col: 2, row: 0 }));
+        assert_eq!(l.cell_of("c"), Some(Cell { col: 3, row: 3 }));
+        // One-call form, and a zero delta is a valid no-op.
+        assert_eq!(l.move_group(&["a", "b"], 0, 1), Ok(2));
+        assert_eq!(l.cell_of("a"), Some(Cell { col: 1, row: 1 }));
+        assert_eq!(l.move_group(&["a"], 0, 0), Ok(1));
+        assert_eq!(l.move_group(&[], 1, 1), Ok(0));
+        assert!(l.plan_group_move(&[], 1, 1).unwrap().is_empty());
+    }
+
+    #[test]
+    fn group_move_refuses_whole_on_collision_unknown_or_bounds() {
+        let mut l = layout();
+        // b would land on c's column row? b(1,0)+ (2,3) =
+        // (3,3) = c. a's leg is fine but must not move.
+        assert_eq!(
+            l.move_group(&["a", "b"], 2, 3),
+            Err(LayoutError::CellOccupied)
+        );
+        assert_eq!(l.cell_of("a"), Some(Cell { col: 0, row: 0 }));
+        assert_eq!(l.cell_of("b"), Some(Cell { col: 1, row: 0 }));
+        assert_eq!(
+            l.move_group(&["a", "ghost"], 1, 0),
+            Err(LayoutError::UnknownIcon)
+        );
+        assert_eq!(l.cell_of("a"), Some(Cell { col: 0, row: 0 }));
+        // Out of bounds in every direction, including deltas
+        // that would wrap a narrower integer type.
+        for (dc, dr) in [
+            (-1, 0),
+            (0, -1),
+            (6, 0),
+            (0, 4),
+            (i32::MAX, 0),
+            (0, i32::MIN),
+        ] {
+            assert_eq!(
+                l.plan_group_move(&["a"], dc, dr),
+                Err(LayoutError::OutOfBounds),
+                "delta ({dc}, {dr})"
+            );
+        }
+        // Oversized name list fails closed before any work.
+        let many = vec!["a"; MAX_ICONS + 1];
+        assert_eq!(
+            l.plan_group_move(&many, 1, 0),
+            Err(LayoutError::CapacityFull)
+        );
+    }
+
+    #[test]
+    fn group_move_auto_arrange_owns_placement() {
+        let mut l = layout();
+        l.set_mode(ArrangeMode::AutoArrange);
+        assert_eq!(
+            l.plan_group_move(&["a"], 1, 0),
+            Err(LayoutError::AutoArrangeOwnsPlacement)
+        );
+        assert_eq!(
+            l.move_group(&["a"], 1, 0),
+            Err(LayoutError::AutoArrangeOwnsPlacement)
+        );
+    }
+
+    #[test]
+    fn stale_group_plan_fails_closed_and_moves_nothing() {
+        // Icon moved since planning.
+        let mut l = layout();
+        let plan = l.plan_group_move(&["a", "b"], 0, 1).unwrap();
+        l.move_to("a", Cell { col: 5, row: 0 }).unwrap();
+        assert_eq!(l.apply_group_move(&plan), Err(LayoutError::UnknownIcon));
+        assert_eq!(l.cell_of("b"), Some(Cell { col: 1, row: 0 }), "b untouched");
+        // Icon removed since planning.
+        let mut l = layout();
+        let plan = l.plan_group_move(&["a"], 0, 1).unwrap();
+        l.remove("a");
+        assert_eq!(l.apply_group_move(&plan), Err(LayoutError::UnknownIcon));
+        // Grid shrank so the target is now outside.
+        let mut l = layout();
+        let plan = l.plan_group_move(&["a"], 5, 0).unwrap();
+        l.resize(2, 4);
+        assert_eq!(l.apply_group_move(&plan), Err(LayoutError::OutOfBounds));
+        assert_eq!(l.cell_of("a"), Some(Cell { col: 0, row: 0 }));
+        // A plan applies once; the second apply is stale.
+        let mut l = layout();
+        let plan = l.plan_group_move(&["a"], 0, 1).unwrap();
+        assert_eq!(l.apply_group_move(&plan), Ok(1));
+        assert_eq!(l.apply_group_move(&plan), Err(LayoutError::UnknownIcon));
+        assert_eq!(l.cell_of("a"), Some(Cell { col: 0, row: 1 }));
+        // Collision appeared since planning (c moved into
+        // a's target cell after the plan was made).
+        let mut l = layout();
+        let plan = l.plan_group_move(&["a"], 0, 2).unwrap();
+        l.move_to("c", Cell { col: 0, row: 2 }).unwrap();
+        assert_eq!(l.apply_group_move(&plan), Err(LayoutError::CellOccupied));
+        assert_eq!(l.cell_of("a"), Some(Cell { col: 0, row: 0 }));
     }
 }

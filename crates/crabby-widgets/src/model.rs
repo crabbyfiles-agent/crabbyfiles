@@ -1655,3 +1655,363 @@ mod hostile_layout_tests {
         assert_eq!(ids.len(), MAX_WIDGETS);
     }
 }
+
+// ---------- board digest + keyboard navigation (scope) ----------
+
+/// Examined-entry cap for digest/nav snapshots of a forged
+/// board: a valid board holds at most [`MAX_WIDGETS`], so
+/// scanning further only serves hostile duplicates.
+const MAX_EXAMINED_WIDGETS: usize = 256;
+
+/// Header/status digest of a board at a grid width: what is
+/// placed, how full the bounding grid is, and the work
+/// waiting in notes/weather widgets. Counts follow the
+/// layout's first-id-wins rule; `truncated` says a forged
+/// over-cap board was not scanned whole.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoardDigest {
+    pub widget_count: usize,
+    pub columns: usize,
+    pub rows: usize,
+    pub occupied_cells: usize,
+    pub free_cells_in_bounds: usize,
+    pub kinds_present: Vec<WidgetKind>,
+    pub custom_titles: usize,
+    pub open_todos: usize,
+    pub done_todos: usize,
+    /// Weather widgets with no place set (they cannot fetch).
+    pub weather_without_place: Vec<u64>,
+    pub truncated: bool,
+    pub summary: String,
+}
+
+impl Board {
+    pub fn digest(&self, columns: usize) -> BoardDigest {
+        let columns = columns.clamp(1, MAX_BOARD_COLUMNS);
+        let placements = self.layout(columns);
+        let rows = placements
+            .iter()
+            .map(|p| p.row + p.row_span)
+            .max()
+            .unwrap_or(0);
+        let occupied_cells: usize = placements.iter().map(|p| p.col_span * p.row_span).sum();
+        let placed: std::collections::HashSet<u64> = placements.iter().map(|p| p.id).collect();
+        let mut kinds_present: Vec<WidgetKind> = Vec::new();
+        let mut custom_titles = 0usize;
+        let mut open_todos = 0usize;
+        let mut done_todos = 0usize;
+        let mut weather_without_place = Vec::new();
+        let mut truncated = self.widgets.len() > MAX_EXAMINED_WIDGETS;
+        let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        for w in self.widgets.iter().take(MAX_EXAMINED_WIDGETS) {
+            if !placed.contains(&w.id) || !seen.insert(w.id) {
+                continue;
+            }
+            if !kinds_present.contains(&w.kind) {
+                kinds_present.push(w.kind);
+            }
+            if !sanitise_title(&w.config.title).is_empty() {
+                custom_titles += 1;
+            }
+            if w.kind == WidgetKind::Notes {
+                if w.config.todos.len() > MAX_TODOS {
+                    truncated = true;
+                }
+                for t in w.config.todos.iter().take(MAX_TODOS) {
+                    if t.done {
+                        done_todos += 1;
+                    } else {
+                        open_todos += 1;
+                    }
+                }
+            }
+            if w.kind == WidgetKind::Weather
+                && clean_line_capped(&w.config.location, MAX_LOCATION_CHARS).is_empty()
+            {
+                weather_without_place.push(w.id);
+            }
+        }
+        let free_cells_in_bounds = (rows * columns).saturating_sub(occupied_cells);
+        let summary = if placements.is_empty() {
+            "Empty board".to_string()
+        } else {
+            let mut s = format!(
+                "{} widget{} · {} of {} cells used",
+                placements.len(),
+                if placements.len() == 1 { "" } else { "s" },
+                occupied_cells,
+                rows * columns
+            );
+            if open_todos > 0 {
+                s.push_str(&format!(
+                    " · {open_todos} open to-do{}",
+                    if open_todos == 1 { "" } else { "s" }
+                ));
+            }
+            if !weather_without_place.is_empty() {
+                s.push_str(&format!(
+                    " · {} weather widget{} without a place",
+                    weather_without_place.len(),
+                    if weather_without_place.len() == 1 {
+                        ""
+                    } else {
+                        "s"
+                    }
+                ));
+            }
+            s
+        };
+        BoardDigest {
+            widget_count: placements.len(),
+            columns,
+            rows,
+            occupied_cells,
+            free_cells_in_bounds,
+            kinds_present,
+            custom_titles,
+            open_todos,
+            done_todos,
+            weather_without_place,
+            truncated,
+            summary,
+        }
+    }
+}
+
+/// Arrow-key direction on the board grid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoardDirection {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+#[derive(Clone, Debug)]
+struct BoardNavEntry {
+    placement: Placement,
+    title: String,
+    kind: WidgetKind,
+}
+
+/// Keyboard navigation over a snapshot of the placed board:
+/// geometric arrow movement (nearest centre in that
+/// direction, cross-axis drift penalised), Home/End, jump
+/// by id, and cycling type-ahead over sanitised titles and
+/// kind names. The integrator activates `current()` through
+/// the same path as a click; the snapshot never mutates the
+/// board.
+#[derive(Clone, Debug)]
+pub struct BoardNav {
+    entries: Vec<BoardNavEntry>,
+    cursor: Option<usize>,
+}
+
+impl BoardNav {
+    pub fn new(board: &Board, columns: usize, focused: Option<u64>) -> Self {
+        let placements = board.layout(columns);
+        let mut entries = Vec::with_capacity(placements.len());
+        for p in placements {
+            let Some(w) = board
+                .widgets
+                .iter()
+                .take(MAX_EXAMINED_WIDGETS)
+                .find(|w| w.id == p.id)
+            else {
+                continue;
+            };
+            let title = sanitise_title(&w.config.title);
+            entries.push(BoardNavEntry {
+                placement: p,
+                title: if title.is_empty() {
+                    w.kind.title().to_string()
+                } else {
+                    title
+                },
+                kind: w.kind,
+            });
+        }
+        let cursor = focused
+            .and_then(|id| entries.iter().position(|e| e.placement.id == id))
+            .or(if entries.is_empty() { None } else { Some(0) });
+        Self { entries, cursor }
+    }
+
+    pub fn current(&self) -> Option<u64> {
+        self.cursor.map(|i| self.entries[i].placement.id)
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn home(&mut self) -> Option<u64> {
+        self.cursor = if self.entries.is_empty() {
+            None
+        } else {
+            Some(0)
+        };
+        self.current()
+    }
+
+    pub fn end(&mut self) -> Option<u64> {
+        self.cursor = self.entries.len().checked_sub(1);
+        self.current()
+    }
+
+    pub fn jump_to(&mut self, id: u64) -> Option<u64> {
+        if let Some(pos) = self.entries.iter().position(|e| e.placement.id == id) {
+            self.cursor = Some(pos);
+        }
+        self.current()
+    }
+
+    /// Move to the geometrically nearest widget in `dir`.
+    /// Centres are compared doubled to stay in integers.
+    pub fn move_direction(&mut self, dir: BoardDirection) -> Option<u64> {
+        let cur = self.cursor?;
+        let c = self.entries[cur].placement;
+        let (cx, cy) = (
+            (2 * c.col + c.col_span) as i64,
+            (2 * c.row + c.row_span) as i64,
+        );
+        let mut best: Option<(i64, usize)> = None;
+        for (i, e) in self.entries.iter().enumerate() {
+            if i == cur {
+                continue;
+            }
+            let p = e.placement;
+            let (x, y) = (
+                (2 * p.col + p.col_span) as i64,
+                (2 * p.row + p.row_span) as i64,
+            );
+            let (primary, cross) = match dir {
+                BoardDirection::Left => (cx - x, (y - cy).abs()),
+                BoardDirection::Right => (x - cx, (y - cy).abs()),
+                BoardDirection::Up => (cy - y, (x - cx).abs()),
+                BoardDirection::Down => (y - cy, (x - cx).abs()),
+            };
+            if primary <= 0 {
+                continue;
+            }
+            let score = primary * 4 + cross * 8;
+            if best.is_none_or(|(s, _)| score < s) {
+                best = Some((score, i));
+            }
+        }
+        if let Some((_, i)) = best {
+            self.cursor = Some(i);
+        }
+        self.current()
+    }
+
+    /// Cycle to the next widget (after the cursor, wrapping)
+    /// whose title or kind name starts with `prefix`,
+    /// case-insensitively. An empty/blank prefix is a no-op.
+    pub fn type_ahead(&mut self, prefix: &str) -> Option<u64> {
+        let prefix = sanitise_title(prefix).to_lowercase();
+        if prefix.is_empty() || self.entries.is_empty() {
+            return self.current();
+        }
+        let start = self.cursor.map_or(0, |i| i + 1);
+        for step in 0..self.entries.len() {
+            let i = (start + step) % self.entries.len();
+            let e = &self.entries[i];
+            if e.title.to_lowercase().starts_with(&prefix)
+                || e.kind.title().to_lowercase().starts_with(&prefix)
+                || e.kind.id().starts_with(&prefix)
+            {
+                self.cursor = Some(i);
+                break;
+            }
+        }
+        self.current()
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    #[test]
+    fn digest_counts_occupancy_todos_and_placeless_weather() {
+        let mut board = Board::starter();
+        let notes = board
+            .widgets
+            .iter()
+            .find(|w| w.kind == WidgetKind::Notes)
+            .unwrap()
+            .id;
+        board.add_todo(notes, "ship it").unwrap();
+        board.add_todo(notes, "done thing").unwrap();
+        board.toggle_todo(notes, 1).unwrap();
+        let d = board.digest(BOARD_COLUMNS);
+        assert_eq!(d.widget_count, 8);
+        assert_eq!(d.rows, 4);
+        assert_eq!(d.occupied_cells, 16);
+        assert_eq!(d.free_cells_in_bounds, 0);
+        assert_eq!(d.open_todos, 1);
+        assert_eq!(d.done_todos, 1);
+        assert_eq!(d.weather_without_place.len(), 1);
+        assert!(d.summary.contains("1 open to-do"), "{}", d.summary);
+        assert!(!d.truncated);
+        assert_eq!(Board::new().digest(0).summary, "Empty board");
+    }
+
+    #[test]
+    fn nav_moves_geometrically_and_type_ahead_cycles() {
+        let board = Board::starter();
+        let placements = board.layout(BOARD_COLUMNS);
+        let first = placements[0].id;
+        let mut nav = BoardNav::new(&board, BOARD_COLUMNS, None);
+        assert_eq!(nav.current(), Some(first));
+        // Clock is Large (2x2) top-left; Right lands on the
+        // widget packed beside it, Down on one below.
+        let right = nav.move_direction(BoardDirection::Right).unwrap();
+        assert_ne!(right, first);
+        let rp = placements.iter().find(|p| p.id == right).unwrap();
+        assert!(rp.col >= 2, "{rp:?}");
+        assert_eq!(nav.home(), Some(first));
+        let down = nav.move_direction(BoardDirection::Down).unwrap();
+        let dp = placements.iter().find(|p| p.id == down).unwrap();
+        assert!(dp.row >= 2, "{dp:?}");
+        assert_eq!(nav.end(), placements.last().map(|p| p.id));
+        nav.home();
+        let weather = board
+            .widgets
+            .iter()
+            .find(|w| w.kind == WidgetKind::Weather)
+            .unwrap()
+            .id;
+        assert_eq!(nav.type_ahead("wea"), Some(weather));
+        assert_eq!(nav.type_ahead("  "), Some(weather));
+        assert_eq!(nav.jump_to(u64::MAX), Some(weather));
+    }
+
+    #[test]
+    fn digest_and_nav_bound_forged_boards() {
+        let mut board = Board::new();
+        for _ in 0..5_000 {
+            board
+                .widgets
+                .push(WidgetInstance::new(1, WidgetKind::Notes));
+        }
+        board.widgets[0].config.todos = (0..5_000)
+            .map(|_| TodoItem {
+                text: "x".into(),
+                done: false,
+            })
+            .collect();
+        let d = board.digest(BOARD_COLUMNS);
+        assert_eq!(d.widget_count, 1);
+        assert_eq!(d.open_todos, MAX_TODOS);
+        assert!(d.truncated);
+        let nav = BoardNav::new(&board, BOARD_COLUMNS, Some(1));
+        assert_eq!(nav.len(), 1);
+        assert_eq!(nav.current(), Some(1));
+    }
+}

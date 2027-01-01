@@ -49,6 +49,11 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
             ));
         }
     }
+    if crate::credential_shaped(text) {
+        return Err(format!(
+            "{what} carries credential-shaped material; refusing to store secrets"
+        ));
+    }
     // URL userinfo (scheme://user:pass@host) is credential-shaped.
     if let Some(pos) = lower.find("://") {
         let rest = &lower[pos + 3..];
@@ -180,6 +185,12 @@ impl RestoreComparePoint {
     }
     /// Spec: `point|day|size-mb|files|added|removed|changed|tags|pinned`.
     pub fn parse_spec(spec: &str) -> Result<RestoreComparePoint, String> {
+        if spec.len() > crate::MAX_SPEC_BYTES {
+            return Err(format!(
+                "spec over {} bytes; refusing, not truncating",
+                crate::MAX_SPEC_BYTES
+            ));
+        }
         let parts: Vec<&str> = spec.split('|').collect();
         if parts.len() != 9 {
             return Err(format!("restore point spec {spec:?} wants point|day|size-mb|files|added|removed|changed|tags|pinned"));
