@@ -11,10 +11,7 @@ use crate::leap19::*;
 use crate::leap22::*;
 
 fn rel_close(got: f64, want: f64, rel: f64, what: &str) {
-    assert!(
-        (got - want).abs() <= rel * want.abs().max(1e-300),
-        "{what}: got {got:e}, want {want:e} (rel tol {rel:e})"
-    );
+    foundation::geometry::assert_rel_close_e(got, want, rel, what)
 }
 
 // Gamma front factor past the 1e6 BigFloat band: the f64

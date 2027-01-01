@@ -1301,7 +1301,7 @@ fn innocent_path_token(token: &str) -> bool {
 /// the comma/query tails likewise resume only on validated
 /// shapes.
 fn resumption_token(token: &str) -> bool {
-    let trimmed = token.trim_end_matches(|c| matches!(c, ',' | ';' | ')' | ']' | '}' | '"' | '\''));
+    let trimmed = token.trim_end_matches([',', ';', ')', ']', '}', '"', '\'']);
     known_safe_option(trimmed)
         || time_or_date_token(token)
         || innocent_url_token(token)
@@ -2602,7 +2602,7 @@ fn ordinary_segment(seg: &str) -> bool {
             }
         }
     }
-    if lower.len() >= 5
+    lower.len() >= 5
         && lower.chars().all(|c| c.is_ascii_alphabetic())
         && lower
             .chars()
@@ -2620,10 +2620,6 @@ fn ordinary_segment(seg: &str) -> bool {
         ]
         .iter()
         .any(|suf| lower.ends_with(suf))
-    {
-        return true;
-    }
-    false
 }
 
 fn ordinary_prose_token(token: &str) -> bool {
@@ -3767,7 +3763,7 @@ fn unclosed_secret_quote(window: &str) -> Option<usize> {
             backslashes += 1;
             continue;
         }
-        if matches!(c, '"' | '\'') && backslashes % 2 == 0 {
+        if matches!(c, '"' | '\'') && backslashes.is_multiple_of(2) {
             let prev_alnum = idx > 0 && chars[idx - 1].1.is_alphanumeric();
             let next_alnum = chars.get(idx + 1).is_some_and(|(_, n)| n.is_alphanumeric());
             if !(prev_alnum && next_alnum) {
@@ -4372,12 +4368,14 @@ fn spliced_key_head(token: &str) -> bool {
                             || (core == '_' && pos > 0)
                             || core.is_ascii_digit();
                         let next_kin = usize::from(kin_inside || splice);
-                        if core == SKELETON_WILDCARD || core == '_' || kin || core.is_ascii_digit()
+                        if (core == SKELETON_WILDCARD
+                            || core == '_'
+                            || kin
+                            || core.is_ascii_digit())
+                            && !reachable[offset + 1][pos][next_kin][known]
                         {
-                            if !reachable[offset + 1][pos][next_kin][known] {
-                                reachable[offset + 1][pos][next_kin][known] = true;
-                                active[offset + 1].push((pos, next_kin, known));
-                            }
+                            reachable[offset + 1][pos][next_kin][known] = true;
+                            active[offset + 1].push((pos, next_kin, known));
                         }
                         if core == SKELETON_WILDCARD {
                             // A collapsed decoration run
@@ -4873,15 +4871,13 @@ pub(crate) fn redact_mount_options(s: &str) -> String {
             }
             let redacted = redact_secret_tokens(t);
             in_secret_tail = redacted
-                .trim_end_matches(|c| matches!(c, '.' | ';' | ')' | ']' | '}' | '"' | '\''))
+                .trim_end_matches(['.', ';', ')', ']', '}', '"', '\''])
                 .ends_with("[redacted]")
                 // Fragment ends with a separator after a secret
                 // key (`password / ,SECRET`): the value is the
                 // next comma fragment.
                 || trimmed
-                    .char_indices()
-                    .rev()
-                    .next()
+                    .char_indices().next_back()
                     .is_some_and(|(i, sep)| {
                         (matches!(
                             sep,
@@ -4928,7 +4924,7 @@ pub(crate) fn redact_mount_options(s: &str) -> String {
         };
         if source_redacted != t && source_redacted.contains("[redacted]") {
             in_secret_tail = source_redacted
-                .trim_end_matches(|c| matches!(c, '.' | ';' | ')' | ']' | '}' | '"' | '\''))
+                .trim_end_matches(['.', ';', ')', ']', '}', '"', '\''])
                 .ends_with("[redacted]");
             out.push(source_redacted);
             continue;
@@ -6113,7 +6109,7 @@ pub fn classify_disk(name: &str) -> DiskKind {
             && letters.bytes().all(|b| b.is_ascii_lowercase())
             && (letters.len() == rest.len() || !rest[letters.len()..].starts_with('0'))
     }
-    if name.strip_prefix("dm-").is_some_and(|rest| digits(rest)) {
+    if name.strip_prefix("dm-").is_some_and(digits) {
         DiskKind::DeviceMapper
     } else if digit_family(name, "loop") {
         DiskKind::Loop
@@ -6678,11 +6674,7 @@ pub fn parse_proc_mounts_checked(text: &str) -> (Vec<Volume>, bool) {
         let options = f[3].to_string();
         // Last ro/rw wins, as the kernel applies options in order;
         // an earlier `ro` must not mask a later `rw` (or vice versa).
-        let read_only = options
-            .split(',')
-            .filter(|o| matches!(*o, "ro" | "rw"))
-            .last()
-            == Some("ro");
+        let read_only = options.split(',').rfind(|o| matches!(*o, "ro" | "rw")) == Some("ro");
         // Stacked mounts are retained in order: the last mount on
         // a point is the visible volume, but a shadowed earlier
         // mount is still a mount of its device (it reappears when
@@ -11098,10 +11090,10 @@ impl BoundedOutput {
     /// Raw helper output: parse it or run it through
     /// `sanitize_subprocess_output`; never display it directly.
     pub fn stdout_text(&self) -> String {
-        String::from_utf8_lossy(&self.stdout).into_owned()
+        foundation::lossy::lossy_string(&self.stdout)
     }
     pub fn stderr_text(&self) -> String {
-        String::from_utf8_lossy(&self.stderr).into_owned()
+        foundation::lossy::lossy_string(&self.stderr)
     }
 }
 
@@ -11237,7 +11229,7 @@ pub(crate) fn run_bounded_cmd<S: AsRef<std::ffi::OsStr>>(
                             g.len() == 32 && g.bytes().all(|b| b.is_ascii_hexdigit())
                         }))
             }
-            "XDG_RUNTIME_DIR" => v.strip_prefix("/run/user/").is_some_and(|uid| digits(uid)),
+            "XDG_RUNTIME_DIR" => v.strip_prefix("/run/user/").is_some_and(&digits),
             "HOME" => v.starts_with('/') && !v.contains("..") && v.len() <= 4096,
             "DISPLAY" => {
                 let d = v.strip_prefix(':').unwrap_or(v);
@@ -11367,7 +11359,7 @@ mod chunk3_guard_tests {
     fn freshness_labels() {
         assert_eq!(freshness_label(0, 100, 30), "capture time unknown");
         assert_eq!(freshness_label(95, 100, 30), "captured 5s ago");
-        assert!(freshness_label(0 + 10, 1000, 30).starts_with("stale"));
+        assert!(freshness_label(10, 1000, 30).starts_with("stale"));
         assert!(snapshot_is_stale(0, 100, 30));
         assert!(!snapshot_is_stale(95, 100, 30));
     }

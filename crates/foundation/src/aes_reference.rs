@@ -74,7 +74,9 @@ impl Aes {
             ]);
         }
         let round_keys = words
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| {
                 let mut rk = [0u8; 16];
                 for (j, word) in c.iter().enumerate() {
@@ -332,7 +334,7 @@ pub fn aes_cmac(key: &[u8], msg: &[u8]) -> Option<[u8; 16]> {
     let k2 = cmac_dbl(&k1);
     // Last block: complete blocks use K1; a partial (or empty) final
     // block is 10*-padded and uses K2.
-    let (body, last) = if !msg.is_empty() && msg.len() % 16 == 0 {
+    let (body, last) = if !msg.is_empty() && msg.len().is_multiple_of(16) {
         let (body, last) = msg.split_at(msg.len() - 16);
         let mut block = [0u8; 16];
         block.copy_from_slice(last);
@@ -352,7 +354,7 @@ pub fn aes_cmac(key: &[u8], msg: &[u8]) -> Option<[u8; 16]> {
         (body, block)
     };
     let mut x = [0u8; 16];
-    for chunk in body.chunks_exact(16) {
+    for chunk in body.as_chunks::<16>().0 {
         for i in 0..16 {
             x[i] ^= chunk[i];
         }
@@ -377,7 +379,10 @@ fn aes_ccm_encrypt_tag(
     tag_len: usize,
 ) -> Option<Vec<u8>> {
     let aes = Aes::new(key)?;
-    if !(7..=13).contains(&nonce.len()) || !(4..=16).contains(&tag_len) || tag_len % 2 != 0 {
+    if !(7..=13).contains(&nonce.len())
+        || !(4..=16).contains(&tag_len)
+        || !tag_len.is_multiple_of(2)
+    {
         return None;
     }
     let q = 15 - nonce.len(); // length-field size in bytes

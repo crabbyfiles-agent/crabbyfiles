@@ -1136,11 +1136,11 @@ fn parse_refs(value: &str) -> Vec<u32> {
             }
         }
     }
-    if tokens.len() % 3 != 0 {
+    if !tokens.len().is_multiple_of(3) {
         return Vec::new();
     }
     let mut out: Vec<u32> = Vec::new();
-    for triple in tokens.chunks_exact(3) {
+    for triple in tokens.as_chunks::<3>().0 {
         let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
         if triple[2] != "R" || !digits(triple[0]) || !digits(triple[1]) {
             return Vec::new();

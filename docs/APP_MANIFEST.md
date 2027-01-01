@@ -21,12 +21,21 @@ python3 tools/app-manifest/app_manifest.py generate files
 
 `check` is validate + roster pin + drift gate + claims audit +
 README table; `check-generated` is the same minus the README table.
+The README check covers both generated sections: the apps-table rows
+must be byte-identical to the rows `readme_table_row()` in
+`app_manifest.py` generates from the manifests, and each per-tool
+section's "Full page" link must be the same pinned form. App links
+in both places carry fixed campaign tags
+(`utm_source=github&utm_medium=readme&utm_campaign=app-spotlight&utm_content=<slug>`)
+naming the placement only, with no user identifier; an untagged or
+mistagged link fails the check, so regenerating either section
+cannot silently drop the tags.
 The seeded suite (`tools/app-manifest/test_app_manifest.py`, also
 `app_manifest.py test`) is wired into both
 `.github/workflows/packaging.yml` (same step as
 `app_manifest.py check`) and `packaging/test-packaging.py` (proof19;
 it previously ran nowhere and could rot unwired). Both wirings pin
-a test-count floor (53) and a skip-free OK, because an emptied or
+a test-count floor (55) and a skip-free OK, because an emptied or
 all-skipped suite still exits 0 under unittest — rc0 alone would be
 false-green. `test-packaging.py` additionally pins every
 packaging.yml checker step as an exact uncommented `run:` command,

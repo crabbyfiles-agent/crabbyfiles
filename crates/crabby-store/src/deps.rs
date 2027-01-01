@@ -1115,22 +1115,19 @@ pub fn resolve_install_full(
                     version.raw
                 )
             };
-            match edge.kind {
-                RelationKind::Required => {
-                    let parent_kind = included
-                        .get(edge.app_id.as_str())
-                        .copied()
-                        .unwrap_or(RelationKind::Required);
-                    if parent_kind != RelationKind::Required
-                        && !requested_set.contains(edge.app_id.as_str())
-                        && droppable_parent.is_none()
-                    {
-                        droppable_parent = Some((edge.app_id.clone(), parent_kind, msg));
-                    } else {
-                        range_blockers.push(msg);
-                    }
+            if edge.kind == RelationKind::Required {
+                let parent_kind = included
+                    .get(edge.app_id.as_str())
+                    .copied()
+                    .unwrap_or(RelationKind::Required);
+                if parent_kind != RelationKind::Required
+                    && !requested_set.contains(edge.app_id.as_str())
+                    && droppable_parent.is_none()
+                {
+                    droppable_parent = Some((edge.app_id.clone(), parent_kind, msg));
+                } else {
+                    range_blockers.push(msg);
                 }
-                _ => {}
             }
         }
 

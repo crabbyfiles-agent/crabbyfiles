@@ -278,7 +278,7 @@ pub fn scale_pcm(pcm: &[u8], volume_percent: u8) -> Vec<u8> {
         return pcm.to_vec();
     }
     let mut out = Vec::with_capacity(pcm.len() - pcm.len() % 2);
-    for chunk in pcm.chunks_exact(2) {
+    for chunk in pcm.as_chunks::<2>().0 {
         let sample = i16::from_le_bytes([chunk[0], chunk[1]]) as i32;
         let scaled = (sample * volume + if sample >= 0 { 50 } else { -50 }) / 100;
         out.extend_from_slice(&(scaled.clamp(-32768, 32767) as i16).to_le_bytes());
@@ -1502,7 +1502,9 @@ mod tests {
             let secs = a.len() as f64 / 2.0 / SAMPLE_RATE as f64;
             assert!((0.1..0.6).contains(&secs), "{urgency:?} length {secs}s");
             let peak = a
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs())
                 .max()
                 .unwrap();
@@ -1904,7 +1906,9 @@ mod tests {
         assert_eq!(scale_pcm(&pcm, 100), pcm, "100% identity");
         assert!(scale_pcm(&pcm, 0).iter().all(|b| *b == 0), "0% silence");
         let half: Vec<i16> = scale_pcm(&pcm, 50)
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| i16::from_le_bytes([c[0], c[1]]))
             .collect();
         assert_eq!(half, vec![0, 500, -500, 16384, -16384, 2, -2]);
@@ -1912,7 +1916,9 @@ mod tests {
         assert_eq!(scale_pcm(&[1, 2, 3], 50).len(), 2);
         // Chime at 25% peaks near a quarter of the full chime.
         let peak = |b: &[u8]| {
-            b.chunks_exact(2)
+            b.as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs())
                 .max()
                 .unwrap() as u32
@@ -2391,10 +2397,7 @@ mod remy_2586_reaper_tests {
         SOUND_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
         let started = std::time::Instant::now();
         let result = start_reaper_with(child, plan, |_job| {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "forced spawn failure",
-            ))
+            Err(std::io::Error::other("forced spawn failure"))
         });
         assert!(result.is_err());
         assert!(

@@ -21,17 +21,11 @@
 #[cfg(test)]
 mod tests {
     fn close_rel(actual: f64, expected: f64, rel: f64) {
-        assert!(
-            actual.is_finite() && (actual - expected).abs() <= rel * expected.abs(),
-            "expected {expected}, got {actual}"
-        );
+        foundation::geometry::assert_close_rel(actual, expected, rel)
     }
 
     fn close_abs(actual: f64, expected: f64, abs: f64) {
-        assert!(
-            actual.is_finite() && (actual - expected).abs() <= abs,
-            "expected {expected} +- {abs}, got {actual}"
-        );
+        foundation::geometry::assert_close_abs(actual, expected, abs)
     }
 
     // ---- Slice sums whose complement/threshold amplifies

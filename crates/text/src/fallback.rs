@@ -24,7 +24,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::font::{Font, GlyphId};
+use crate::font::{Font, FontData, GlyphId};
 use crate::segment::graphemes;
 use crate::shaping::{ShapedGlyph, Shaper};
 
@@ -42,6 +42,18 @@ fn read_font_file(path: &Path) -> Option<Vec<u8>> {
         return None;
     }
     std::fs::read(path).ok()
+}
+
+/// Font bytes for `path` under the same caps as
+/// [`read_font_file`], memory-mapped read-only where the
+/// platform supports it so a multi-megabyte collection stays
+/// file-backed instead of becoming retained heap. Falls back
+/// to a heap read when mapping is unavailable or fails.
+fn load_font_data(path: &Path) -> Option<std::sync::Arc<FontData>> {
+    if let Some(data) = FontData::map_file(path, MAX_FONT_FILE_BYTES) {
+        return Some(data);
+    }
+    read_font_file(path).map(FontData::from_vec)
 }
 
 /// One probed font face (a plain file, or one face of a collection).
@@ -75,8 +87,8 @@ impl FontFace {
     /// Load (once) and return the font + its shaper.
     pub fn load(&mut self) -> Option<(&Font, &Shaper)> {
         if self.loaded.is_none() {
-            let bytes = read_font_file(&self.path)?;
-            let font = Font::load_face(bytes, self.index).ok()?;
+            let data = load_font_data(&self.path)?;
+            let font = Font::load_face_data(data, self.index).ok()?;
             let shaper = Shaper::from_font(&font);
             self.loaded = Some((font, shaper));
         }
@@ -136,10 +148,10 @@ impl FontDatabase {
     /// `.ttc` collection contributes one face per loadable member).
     /// Returns how many faces were added (0 for corrupt files).
     pub fn add_file(&mut self, path: &Path) -> usize {
-        let Some(bytes) = read_font_file(path) else {
+        let Some(data) = load_font_data(path) else {
             return 0;
         };
-        self.add_faces_from(bytes, path.to_path_buf(), false)
+        self.add_faces_from(data, path.to_path_buf(), false)
     }
 
     /// Register faces from in-memory bytes (embedded fonts, tests).
@@ -149,12 +161,17 @@ impl FontDatabase {
         if bytes.len() as u64 > MAX_FONT_FILE_BYTES {
             return 0;
         }
-        self.add_faces_from(bytes, label.to_path_buf(), true)
+        self.add_faces_from(FontData::from_vec(bytes), label.to_path_buf(), true)
     }
 
-    fn add_faces_from(&mut self, bytes: Vec<u8>, path: PathBuf, retain: bool) -> usize {
+    fn add_faces_from(
+        &mut self,
+        data: std::sync::Arc<FontData>,
+        path: PathBuf,
+        retain: bool,
+    ) -> usize {
         let mut added = 0;
-        for font in Font::load_faces(bytes) {
+        for font in Font::load_faces_data(data) {
             if self.faces.len() >= MAX_FACES {
                 break;
             }
@@ -241,15 +258,11 @@ impl FontDatabase {
                 let path = entry.path();
                 if path.is_dir() {
                     stack.push((path, depth + 1));
-                } else if path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map_or(false, |e| {
-                        ["ttf", "otf", "ttc", "otc"]
-                            .iter()
-                            .any(|ext| e.eq_ignore_ascii_case(ext))
-                    })
-                {
+                } else if path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                    ["ttf", "otf", "ttc", "otc"]
+                        .iter()
+                        .any(|ext| e.eq_ignore_ascii_case(ext))
+                }) {
                     seen_files += 1;
                     added += self.add_file(&path);
                 }
@@ -299,7 +312,7 @@ impl FontDatabase {
                 .faces
                 .get_mut(idx)
                 .and_then(|f| f.load())
-                .map_or(false, |(font, _)| font.has_glyph(ch));
+                .is_some_and(|(font, _)| font.has_glyph(ch));
             if has {
                 result = Some(idx);
                 break;
@@ -393,7 +406,7 @@ impl FontDatabase {
                     self.faces
                         .get_mut(idx)
                         .and_then(|f| f.load())
-                        .map_or(false, |(font, _)| {
+                        .is_some_and(|(font, _)| {
                             chars
                                 .iter()
                                 .all(|&c| matches!(c, '\u{200D}' | '\u{FE0F}') || font.has_glyph(c))
@@ -612,7 +625,7 @@ pub fn fontconfig_dirs_from_conf(
                 break;
             };
             let after_name = &search[close + 5..];
-            let after_ws = after_name.trim_start_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
+            let after_ws = after_name.trim_start_matches([' ', '\t', '\r', '\n']);
             if after_ws.starts_with('>') {
                 content = Some(&rest[..rest.len() - search.len() + close]);
                 rest = &after_ws[1..];
@@ -1097,10 +1110,10 @@ fn discover_font_in_dirs_weight(dirs: &[PathBuf], kind: FontKind, semibold: bool
     candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     candidates.dedup_by(|a, b| a.1 == b.1);
     for (_, path) in candidates.into_iter().take(64) {
-        let Some(bytes) = read_font_file(&path) else {
+        let Some(data) = load_font_data(&path) else {
             continue;
         };
-        for font in Font::load_faces(bytes) {
+        for font in Font::load_faces_data(data) {
             if font_covers_ascii(&font) {
                 return Some(font);
             }
@@ -1194,14 +1207,11 @@ impl FontDatabase {
                 } else if file_type.is_file() {
                     seen += 1;
                     let name = normalized_stem(&path);
-                    let ext_ok = path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .map_or(false, |e| {
-                            ["ttf", "otf", "ttc", "otc"]
-                                .iter()
-                                .any(|x| e.eq_ignore_ascii_case(x))
-                        });
+                    let ext_ok = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                        ["ttf", "otf", "ttc", "otc"]
+                            .iter()
+                            .any(|x| e.eq_ignore_ascii_case(x))
+                    });
                     // Regular faces only: weights/italics add
                     // nothing for coverage.
                     let style_ok = !["italic", "oblique", "bold", "thin", "light", "condensed"]
@@ -1385,7 +1395,7 @@ mod tests {
         let Some((root, _)) = arch_fixture() else {
             return;
         };
-        let font = discover_font_in_dirs(&[root.clone()], FontKind::Ui)
+        let font = discover_font_in_dirs(std::slice::from_ref(&root), FontKind::Ui)
             .expect("Arch-layout font discovered");
         assert!(font_covers_ascii(&font));
         // Only an .otf family present (typical minimal Arch GNOME).

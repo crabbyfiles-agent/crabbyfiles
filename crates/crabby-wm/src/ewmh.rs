@@ -489,7 +489,7 @@ pub fn parse_workareas(values: &[u32]) -> Vec<Geo> {
     let mut out = Vec::new();
     // At most 64 desktops exist in this model; quads past
     // that are never scanned or stored.
-    for q in values.chunks_exact(4).take(64) {
+    for q in values.as_chunks::<4>().0.iter().take(64) {
         let (Ok(x), Ok(y), Ok(w), Ok(h)) = (
             i32::try_from(q[0]),
             i32::try_from(q[1]),
@@ -1427,16 +1427,9 @@ pub(crate) mod linux {
             // Known-atom set from one full scan; flag checks
             // are O(1), never linear scans per flag, and a
             // known atom past the old prefix cap still counts.
-            let known = [
-                hidden as u64,
-                max_v as u64,
-                max_h as u64,
-                fullscreen as u64,
-                above as u64,
-                demands as u64,
-            ];
+            let known = [hidden, max_v, max_h, fullscreen, above, demands];
             let state_set = state_flag_set(&state_values, &known);
-            let has = |a: Atom| a != 0 && state_set.contains(&(a as u64));
+            let has = |a: Atom| a != 0 && state_set.contains(&{ a });
             // ICCCM WM_STATE: 0 = Withdrawn, 1 = Normal,
             // 3 = Iconic (minimized). Anything else (or a
             // non-format-32 reply) is corrupt/absent: None.

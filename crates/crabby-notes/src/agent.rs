@@ -23,6 +23,16 @@
 //! it undoable and a restored title rewrites inbound wiki
 //! links exactly like a rename.
 //!
+//! Saved searches (smart folders) follow the same split:
+//! listing names/queries needs `can_read`, but a live match
+//! count is body-derived evidence, so counts are only
+//! reported with `can_read_sensitive`; running one delegates
+//! to `search_notes`, inheriting its metadata-only /
+//! full-text behaviour and audit. Create/rename/update/
+//! delete/duplicate/move are confirmed control verbs; audit
+//! details carry ids, names and query byte counts, never the
+//! query text itself.
+//!
 //! There is deliberately no purge or empty-trash verb (trash
 //! and restore only, like the file agent API) and no
 //! attachment or import verbs: those touch the filesystem and
@@ -38,6 +48,7 @@ use crate::model::{
     valid_reminder_at, Id, LibraryStats, Note, NoteRevision, NoteTemplate, Notebook, Reminder,
     ReminderFreq, ReminderRepeat, ReminderState, RevisionDiff, Store, TagChangeReport, View,
 };
+use crate::saved::{SavedSearch, MAX_SAVED_SEARCH_NAME_BYTES, MAX_SAVED_SEARCH_QUERY_BYTES};
 use crate::search::SearchIndex;
 use crate::textfold::char_count_exceeds;
 
@@ -122,6 +133,32 @@ pub struct RevisionSummary {
     pub pinned: bool,
     pub word_count: usize,
     pub attachment_count: usize,
+}
+
+/// One saved search for `list_saved_searches`. `match_count`
+/// is `None` without the body grant: a count judged on body
+/// text would be a body oracle, exactly like a snippet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedSearchSummary {
+    pub id: Id,
+    pub name: String,
+    pub query: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub match_count: Option<usize>,
+}
+
+impl From<&SavedSearch> for SavedSearchSummary {
+    fn from(saved: &SavedSearch) -> Self {
+        SavedSearchSummary {
+            id: saved.id,
+            name: saved.name.clone(),
+            query: saved.query.clone(),
+            created_at: saved.created_at,
+            updated_at: saved.updated_at,
+            match_count: None,
+        }
+    }
 }
 
 pub struct AgentApi {
@@ -293,13 +330,12 @@ impl AgentApi {
         // `store.notebook()` per candidate was
         // candidates x notebooks, paid even for plain
         // term searches.
-        let notebook_names = if parsed.field_filters.is_empty()
-            && parsed.excluded_field_filters.is_empty()
-        {
-            std::collections::HashMap::new()
-        } else {
-            self.store.notebook_name_index()
-        };
+        let notebook_names =
+            if parsed.field_filters.is_empty() && parsed.excluded_field_filters.is_empty() {
+                std::collections::HashMap::new()
+            } else {
+                self.store.notebook_name_index()
+            };
         let hits: Vec<SearchHit> = self
             .store
             .list(&View::All)
@@ -900,6 +936,62 @@ impl AgentApi {
                 read_reason.clone(),
             ),
             info(
+                "list_saved_searches",
+                "List saved searches (smart folders); live match counts only with the body grant",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "run_saved_search",
+                "Run a saved search (same privacy split and audit as search_notes)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "create_saved_search",
+                "Save a named search query as a smart folder",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "rename_saved_search",
+                "Rename a saved search",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "update_saved_search_query",
+                "Point a saved search at a new query",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "delete_saved_search",
+                "Delete a saved search (notes are never touched)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "duplicate_saved_search",
+                "Copy a saved search under a fresh unique name",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "move_saved_search",
+                "Move a saved search one step in display order",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
                 "export_notes",
                 "Export notes in-band as structured data (bounded, audited; writes no files)",
                 p.can_read_sensitive,
@@ -1036,7 +1128,7 @@ impl AgentApi {
                 before.display_title(),
                 before.word_count(),
                 title.unwrap_or_else(|| before.display_title()),
-                body.map(|b| crate::markdown::word_count(b))
+                body.map(crate::markdown::word_count)
                     .unwrap_or_else(|| before.word_count())
             ),
             true,
@@ -2120,6 +2212,357 @@ impl AgentApi {
         }
     }
 
+    // ----- saved searches (smart folders) -----
+
+    /// Saved searches in display order. Match counts are
+    /// body-derived, so they are only filled with the body
+    /// grant (one index build for the whole list).
+    pub fn list_saved_searches(&self) -> Result<Vec<SavedSearchSummary>, String> {
+        self.read_gate()?;
+        let index = self
+            .permissions
+            .can_read_sensitive
+            .then(|| SearchIndex::build(&self.store));
+        Ok(self
+            .store
+            .saved_searches
+            .iter()
+            .take(MAX_RESULTS)
+            .map(|saved| {
+                let mut summary = SavedSearchSummary::from(saved);
+                if let Some(index) = &index {
+                    summary.match_count =
+                        Some(crate::saved::saved_search_match_count(index, saved));
+                }
+                summary
+            })
+            .collect())
+    }
+
+    /// Run a saved search by id. Delegates to `search_notes`,
+    /// so without the body grant only titles/tags are judged
+    /// and with it the run is audited like any full-text
+    /// search. The saved-search run itself is also audited
+    /// (id + name + result count, never the query text).
+    pub fn run_saved_search(&mut self, id: Id, now: i64) -> Result<Vec<SearchHit>, String> {
+        // Read gate first, identically for known and unknown
+        // ids: looking the id up first would be an existence
+        // oracle (and audited a caller with no read grant).
+        self.read_gate()?;
+        let Some(saved) = self.store.saved_search(id).cloned() else {
+            self.log(
+                now,
+                "run_saved_search",
+                format!("no saved search {id}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("no saved search with id {id}"));
+        };
+        let hits = self.search_notes(&saved.query, now)?;
+        self.log(
+            now,
+            "run_saved_search",
+            format!(
+                "ran saved search {id} {:?}: {} notes returned",
+                saved.name,
+                hits.len()
+            ),
+            true,
+            "read-only",
+        );
+        Ok(hits)
+    }
+
+    pub fn create_saved_search(
+        &mut self,
+        name: &str,
+        query: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Id, String> {
+        self.gate("create_saved_search", confirmed, now)?;
+        self.check_input(
+            "create_saved_search",
+            now,
+            "saved search name",
+            name,
+            MAX_SAVED_SEARCH_NAME_BYTES,
+        )?;
+        self.check_input(
+            "create_saved_search",
+            now,
+            "saved search query",
+            query,
+            MAX_SAVED_SEARCH_QUERY_BYTES,
+        )?;
+        match self.store.create_saved_search(name, query, now) {
+            Ok(id) => {
+                self.log(
+                    now,
+                    "create_saved_search",
+                    format!(
+                        "created saved search {id} {:?} ({} query bytes)",
+                        name.trim(),
+                        query.trim().len()
+                    ),
+                    true,
+                    "delete the saved search to undo",
+                );
+                Ok(id)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "create_saved_search",
+                    format!("refused: {e}"),
+                    false,
+                    "no state changed",
+                );
+                Err(e.to_string())
+            }
+        }
+    }
+
+    pub fn rename_saved_search(
+        &mut self,
+        id: Id,
+        name: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        self.gate("rename_saved_search", confirmed, now)?;
+        self.check_input(
+            "rename_saved_search",
+            now,
+            "saved search name",
+            name,
+            MAX_SAVED_SEARCH_NAME_BYTES,
+        )?;
+        let before = self
+            .store
+            .saved_search(id)
+            .map(|s| s.name.clone())
+            .unwrap_or_default();
+        match self.store.rename_saved_search(id, name, now) {
+            Ok(()) => {
+                self.log(
+                    now,
+                    "rename_saved_search",
+                    format!("saved search {id} {before:?} -> {:?}", name.trim()),
+                    true,
+                    "rename it back to undo",
+                );
+                Ok(())
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "rename_saved_search",
+                    format!("refused: {e}"),
+                    false,
+                    "no state changed",
+                );
+                Err(e.to_string())
+            }
+        }
+    }
+
+    pub fn update_saved_search_query(
+        &mut self,
+        id: Id,
+        query: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        self.gate("update_saved_search_query", confirmed, now)?;
+        self.check_input(
+            "update_saved_search_query",
+            now,
+            "saved search query",
+            query,
+            MAX_SAVED_SEARCH_QUERY_BYTES,
+        )?;
+        match self.store.update_saved_search_query(id, query, now) {
+            Ok(()) => {
+                self.log(
+                    now,
+                    "update_saved_search_query",
+                    format!(
+                        "saved search {id} query replaced ({} query bytes)",
+                        query.trim().len()
+                    ),
+                    true,
+                    "update it back to undo",
+                );
+                Ok(())
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "update_saved_search_query",
+                    format!("refused: {e}"),
+                    false,
+                    "no state changed",
+                );
+                Err(e.to_string())
+            }
+        }
+    }
+
+    pub fn delete_saved_search(&mut self, id: Id, confirmed: bool, now: i64) -> Result<(), String> {
+        self.gate("delete_saved_search", confirmed, now)?;
+        let name = self
+            .store
+            .saved_search(id)
+            .map(|s| s.name.clone())
+            .unwrap_or_default();
+        if self.store.delete_saved_search(id) {
+            self.log(
+                now,
+                "delete_saved_search",
+                format!("deleted saved search {id} {name:?}; notes untouched"),
+                true,
+                "recreate the saved search to undo",
+            );
+            Ok(())
+        } else {
+            self.log(
+                now,
+                "delete_saved_search",
+                format!("no saved search {id}"),
+                false,
+                "no state changed",
+            );
+            Err(format!("no saved search with id {id}"))
+        }
+    }
+
+    pub fn duplicate_saved_search(
+        &mut self,
+        id: Id,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Id, String> {
+        self.gate("duplicate_saved_search", confirmed, now)?;
+        match self.store.duplicate_saved_search(id, now) {
+            Ok(new_id) => {
+                self.log(
+                    now,
+                    "duplicate_saved_search",
+                    format!("duplicated saved search {id} as {new_id}"),
+                    true,
+                    "delete the copy to undo",
+                );
+                Ok(new_id)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "duplicate_saved_search",
+                    format!("refused: {e}"),
+                    false,
+                    "no state changed",
+                );
+                Err(e.to_string())
+            }
+        }
+    }
+
+    /// Move one step in display order (`delta` -1 up / +1 down).
+    pub fn move_saved_search(
+        &mut self,
+        id: Id,
+        delta: i32,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<bool, String> {
+        self.gate("move_saved_search", confirmed, now)?;
+        if self.store.saved_search(id).is_none() {
+            self.log(
+                now,
+                "move_saved_search",
+                format!("no saved search {id}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("no saved search with id {id}"));
+        }
+        let moved = self.store.move_saved_search(id, delta);
+        self.log(
+            now,
+            "move_saved_search",
+            format!(
+                "saved search {id} {}",
+                if moved {
+                    if delta < 0 {
+                        "moved up"
+                    } else {
+                        "moved down"
+                    }
+                } else {
+                    "already at the end of the list"
+                }
+            ),
+            moved,
+            "move it back to undo",
+        );
+        Ok(moved)
+    }
+
+    /// Restore a deleted saved search exactly (undo path).
+    /// Gated and audited like every other control verb, and
+    /// the record is fully validated by the store: a forged
+    /// or stale undo token cannot plant a record the loader
+    /// would refuse or collide with another record's id.
+    pub fn restore_saved_search(
+        &mut self,
+        record: SavedSearch,
+        index: usize,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        self.gate("restore_saved_search", confirmed, now)?;
+        self.check_input(
+            "restore_saved_search",
+            now,
+            "saved search name",
+            &record.name,
+            MAX_SAVED_SEARCH_NAME_BYTES,
+        )?;
+        self.check_input(
+            "restore_saved_search",
+            now,
+            "saved search query",
+            &record.query,
+            MAX_SAVED_SEARCH_QUERY_BYTES,
+        )?;
+        let id = record.id;
+        let name = record.name.clone();
+        match self.store.restore_saved_search(record, index) {
+            Ok(()) => {
+                self.log(
+                    now,
+                    "restore_saved_search",
+                    format!("restored saved search {id} {name:?}"),
+                    true,
+                    "delete the saved search to undo",
+                );
+                Ok(())
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "restore_saved_search",
+                    format!("refused: {e}"),
+                    false,
+                    "no state changed",
+                );
+                Err(e.to_string())
+            }
+        }
+    }
+
     pub fn audit(&self) -> &[AuditEntry] {
         &self.audit
     }
@@ -2844,5 +3287,173 @@ mod tests {
             "substring of `party` is not a token-prefix match"
         );
         assert!(api.search_notes("hidden", now).unwrap().is_empty());
+    }
+
+    #[test]
+    fn saved_search_verbs_gate_privacy_and_audit() {
+        let now = 1_700_000_100;
+        // Read-only, no body grant: demo saved searches list
+        // without counts, runs judge titles/tags only, writes
+        // refuse.
+        let mut api = demo_api(AgentPermissions {
+            can_read: true,
+            can_read_sensitive: false,
+            can_control: false,
+            require_confirmation: true,
+        });
+        let listed = api.list_saved_searches().unwrap();
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().all(|s| s.match_count.is_none()));
+        let pinned = listed
+            .iter()
+            .find(|s| s.query.contains("is:pinned"))
+            .unwrap()
+            .id;
+        let hits = api.run_saved_search(pinned, now).unwrap();
+        assert!(!hits.is_empty());
+        assert!(hits.iter().all(|h| h.snippet.is_empty()));
+        assert!(api.create_saved_search("Nope", "#demo", true, now).is_err());
+        assert!(api.run_saved_search(999_999, now).is_err());
+
+        // Control + confirmation + body grant.
+        let mut api = demo_api(AgentPermissions {
+            can_read: true,
+            can_read_sensitive: true,
+            can_control: true,
+            require_confirmation: true,
+        });
+        assert!(api
+            .create_saved_search("Release", "#release", false, now)
+            .is_err());
+        let id = api
+            .create_saved_search("Release", "#release", true, now)
+            .unwrap();
+        let listed = api.list_saved_searches().unwrap();
+        let mine = listed.iter().find(|s| s.id == id).unwrap();
+        assert_eq!(mine.match_count, Some(1));
+        // Duplicate name / clauseless query refuse, audited.
+        assert!(api.create_saved_search("release", "#x", true, now).is_err());
+        assert!(api.create_saved_search("Bad", "-", true, now).is_err());
+        api.rename_saved_search(id, "Release work", true, now)
+            .unwrap();
+        api.update_saved_search_query(id, "markdown", true, now)
+            .unwrap();
+        let copy = api.duplicate_saved_search(id, true, now).unwrap();
+        assert!(api.move_saved_search(copy, -1, true, now).unwrap());
+        api.delete_saved_search(copy, true, now).unwrap();
+        assert!(api.delete_saved_search(copy, true, now).is_err());
+        // Audit carries names/counts, never query text.
+        assert!(api
+            .audit()
+            .iter()
+            .any(|e| e.action == "create_saved_search" && e.ok));
+        assert!(api.audit().iter().all(|e| !e.detail.contains("markdown")));
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        for v in [
+            "list_saved_searches",
+            "run_saved_search",
+            "create_saved_search",
+            "rename_saved_search",
+            "update_saved_search_query",
+            "delete_saved_search",
+            "duplicate_saved_search",
+            "move_saved_search",
+        ] {
+            assert!(names.contains(&v), "{v} in catalog");
+        }
+    }
+
+    #[test]
+    fn saved_search_run_and_restore_gates_refuse_hostile_callers() {
+        let now = 1_700_000_100;
+        // No read grant: known and unknown ids refuse
+        // identically, with no audit entry either way (no
+        // existence oracle).
+        let mut api = demo_api(AgentPermissions {
+            can_read: false,
+            can_read_sensitive: false,
+            can_control: false,
+            require_confirmation: true,
+        });
+        let known = api.store.saved_searches[0].id;
+        let audit_before = api.audit().len();
+        let known_err = api.run_saved_search(known, now).unwrap_err();
+        let unknown_err = api.run_saved_search(999_999, now).unwrap_err();
+        assert_eq!(known_err, unknown_err);
+        assert_eq!(api.audit().len(), audit_before, "no audit without read");
+
+        // Restore is gated (read-only, then confirmation) and
+        // validated: hostile records refuse, audited, with
+        // nothing inserted.
+        let freed = api
+            .store
+            .create_saved_search("Restored", "#demo", now)
+            .unwrap();
+        let good = api.store.saved_search(freed).unwrap().clone();
+        assert!(api.store.delete_saved_search(freed));
+        assert!(
+            api.restore_saved_search(good.clone(), 0, true, now)
+                .is_err(),
+            "read-only refuses restore"
+        );
+        assert!(api.store.saved_search(freed).is_none());
+
+        let mut api = demo_api(AgentPermissions {
+            can_read: true,
+            can_read_sensitive: true,
+            can_control: true,
+            require_confirmation: true,
+        });
+        let freed = api
+            .store
+            .create_saved_search("Restored", "#demo", now)
+            .unwrap();
+        let good = api.store.saved_search(freed).unwrap().clone();
+        assert!(api.store.delete_saved_search(freed));
+        assert!(
+            api.restore_saved_search(good.clone(), 0, false, now)
+                .is_err(),
+            "confirmation required"
+        );
+        let note_id = api.store.notes[0].id;
+        for hostile in [
+            SavedSearch {
+                name: "a\tb".into(),
+                ..good.clone()
+            },
+            SavedSearch {
+                name: "n".repeat(513),
+                ..good.clone()
+            },
+            SavedSearch {
+                query: "-".into(),
+                ..good.clone()
+            },
+            SavedSearch {
+                query: "x ".repeat(5000),
+                ..good.clone()
+            },
+            SavedSearch {
+                created_at: now + 1,
+                ..good.clone()
+            },
+            SavedSearch {
+                id: note_id,
+                ..good.clone()
+            },
+        ] {
+            assert!(api.restore_saved_search(hostile, 0, true, now).is_err());
+            assert!(api.store.saved_search(freed).is_none(), "nothing planted");
+        }
+        api.restore_saved_search(good, 0, true, now).unwrap();
+        assert_eq!(api.store.saved_searches[0].id, freed);
+        assert!(api
+            .audit()
+            .iter()
+            .any(|e| e.action == "restore_saved_search" && e.ok));
+        assert!(api
+            .audit()
+            .iter()
+            .any(|e| e.action == "restore_saved_search" && !e.ok));
     }
 }

@@ -7,10 +7,7 @@
 #[cfg(test)]
 mod tests {
     fn close_rel(actual: f64, expected: f64, rel: f64, what: &str) {
-        assert!(
-            actual.is_finite() && (actual - expected).abs() <= rel * expected.abs(),
-            "{what}: {actual} vs {expected}"
-        );
+        foundation::geometry::assert_close_rel_what(actual, expected, rel, what)
     }
 
     fn city(name: &str) -> &'static crate::model::WorldCity {

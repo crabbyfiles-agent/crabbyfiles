@@ -245,7 +245,7 @@ impl Color {
         };
         let comma_syntax = main.contains(',');
         let mut parts: Vec<&str> = if comma_syntax {
-            main.split(',').map(|part| css_trim(part)).collect()
+            main.split(',').map(css_trim).collect()
         } else {
             main.split(css_ws).filter(|part| !part.is_empty()).collect()
         };

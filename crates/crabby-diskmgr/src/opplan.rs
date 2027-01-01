@@ -619,7 +619,7 @@ pub fn alignment_options_valid(sector_size: u64, alignment_bytes: u64) -> bool {
     alignment_bytes >= 512
         && alignment_bytes.is_power_of_two()
         && (!sector_size_valid(sector_size)
-            || (alignment_bytes >= sector_size && alignment_bytes % sector_size == 0))
+            || (alignment_bytes >= sector_size && alignment_bytes.is_multiple_of(sector_size)))
 }
 
 fn gpt_entry_sectors(g: &GptGeometry, sector_size: u64) -> Option<u64> {
@@ -796,7 +796,7 @@ pub fn analyze_layout_with_options(
         ));
     } else if disk_size_bytes == 0 {
         warnings.push("disk size is zero; geometry not analysed".into());
-    } else if disk_size_bytes % sector_size != 0 {
+    } else if !disk_size_bytes.is_multiple_of(sector_size) {
         warnings.push(format!(
             "disk size {disk_size_bytes} is not a multiple of the {sector_size}-byte sector size; {} trailing byte(s) unusable",
             disk_size_bytes % sector_size
@@ -2472,7 +2472,9 @@ fn common_blockers(
     out.extend(identity_blockers(table, analysis.table_kind, scanned));
     if analysis.sector_size > 0
         && analysis.disk_size_bytes > 0
-        && analysis.disk_size_bytes % analysis.sector_size != 0
+        && !analysis
+            .disk_size_bytes
+            .is_multiple_of(analysis.sector_size)
     {
         out.push(PlanIssue::new(
             "invalid-geometry",
@@ -4225,7 +4227,7 @@ pub fn cross_check_table_vs_disk(
         warnings.push(format!(
             "sector size {sector_size} is invalid; comparisons cannot be trusted"
         ));
-    } else if disk.size_bytes > 0 && disk.size_bytes % sector_size != 0 {
+    } else if disk.size_bytes > 0 && !disk.size_bytes.is_multiple_of(sector_size) {
         warnings.push(format!(
             "live disk size {} is not a multiple of the {sector_size}-byte sector size; geometry is not bound",
             disk.size_bytes
@@ -4266,7 +4268,7 @@ pub fn cross_check_table_vs_disk(
                 analysis.out_of_bounds[0].message
             ));
         }
-        if table_parts.iter().any(|p| is_extended_container(p)) {
+        if table_parts.iter().any(is_extended_container) {
             warnings.push(
                 "MBR extended container present; logical partitions are not modelled and cross-check cannot prove consistency"
                     .into(),
@@ -4589,7 +4591,7 @@ pub fn cross_check_table_vs_disk(
 
 /// Convenience: table partition lookup by index (re-exported shape
 /// so callers do not need to reach into `table` for planning).
-pub fn table_partition<'a>(table: &'a PartitionTable, index: u32) -> Option<&'a TablePartition> {
+pub fn table_partition(table: &PartitionTable, index: u32) -> Option<&TablePartition> {
     let mut hits = table.partitions.iter().filter(|p| p.index == index);
     match (hits.next(), hits.next()) {
         (Some(p), None) => Some(p),

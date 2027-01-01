@@ -267,7 +267,7 @@ pub(crate) fn run_bounded(
     }
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("could not run {}: {e}", display_path(&prog)))?;
+        .map_err(|e| format!("could not run {}: {e}", display_path(prog)))?;
     // Drain BOTH pipes on threads, retaining a cap but discarding
     // past it: a tool spewing stderr (or >1MiB stdout) must never
     // block on a full pipe and false-timeout.
@@ -316,12 +316,12 @@ pub(crate) fn run_bounded(
                     // Detached threads retain only capped bytes.
                     return Err(format!(
                         "{} timed out after {timeout_secs}s",
-                        display_path(&prog)
+                        display_path(prog)
                     ));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
-            Err(e) => return Err(format!("could not wait for {}: {e}", display_path(&prog))),
+            Err(e) => return Err(format!("could not wait for {}: {e}", display_path(prog))),
         }
     };
     // Pipe EOF gets a short grace past child exit; a grandchild
@@ -331,14 +331,14 @@ pub(crate) fn run_bounded(
     let (stdout, truncated) = reader.recv_timeout(grace).map_err(|_| {
         format!(
             "{} left its output pipe open after exiting; output not trusted",
-            display_path(&prog)
+            display_path(prog)
         )
     })?;
     let _ = err_reader.recv_timeout(grace);
     if truncated {
         return Err(format!(
             "{} produced more than the bounded output cap; truncated output is not parsed as complete",
-            display_path(&prog)
+            display_path(prog)
         ));
     }
     Ok((String::from_utf8_lossy(&stdout).into_owned(), status.code()))
@@ -409,18 +409,18 @@ fn is_exempt_system_link(dir: &Path) -> bool {
 /// tolerated (common private-home umasks; files are `0600`).
 fn check_dir_component(dir: &Path) -> Result<(), String> {
     let md = std::fs::symlink_metadata(dir)
-        .map_err(|e| format!("cannot stat {}: {e}", display_path(&dir)))?;
+        .map_err(|e| format!("cannot stat {}: {e}", display_path(dir)))?;
     if md.file_type().is_symlink() {
         if is_exempt_system_link(dir) {
             return Ok(());
         }
         return Err(format!(
             "{} is a symlink; refusing to use it as a private-state directory component",
-            display_path(&dir)
+            display_path(dir)
         ));
     }
     if !md.is_dir() {
-        return Err(format!("{} is not a directory", display_path(&dir)));
+        return Err(format!("{} is not a directory", display_path(dir)));
     }
     #[cfg(unix)]
     {
@@ -429,7 +429,7 @@ fn check_dir_component(dir: &Path) -> Result<(), String> {
         if mode & 0o002 != 0 && mode & 0o1000 == 0 {
             return Err(format!(
                 "{} is other-writable; refusing to store private state under it",
-                display_path(&dir)
+                display_path(dir)
             ));
         }
     }
@@ -525,7 +525,7 @@ pub(crate) fn stage_private_temp(path: &Path, bytes: &[u8]) -> Result<PathBuf, S
     }
     Err(format!(
         "cannot create a unique temp file beside {}: {}",
-        display_path(&path),
+        display_path(path),
         last_err.map(|e| e.to_string()).unwrap_or_default()
     ))
 }
@@ -557,7 +557,7 @@ pub(crate) fn commit_staged(tmp: &Path, path: &Path) -> Result<(), String> {
     // live name; a failure here means nothing was committed.
     sync_parent_dir(path)?;
     std::fs::rename(tmp, path)
-        .map_err(|e| format!("cannot replace {}: {e}", display_path(&path)))?;
+        .map_err(|e| format!("cannot replace {}: {e}", display_path(path)))?;
     // Past the rename the new content IS committed. A sync
     // failure now is reported distinctly — still an error (the
     // rename may not survive a crash), but callers must not
@@ -566,7 +566,7 @@ pub(crate) fn commit_staged(tmp: &Path, path: &Path) -> Result<(), String> {
     sync_parent_dir(path).map_err(|e| {
         format!(
             "committed {} but the parent directory sync failed ({e}); the new content is in place but may not survive a crash",
-            display_path(&path)
+            display_path(path)
         )
     })
 }
@@ -595,18 +595,18 @@ pub(crate) fn read_bounded(path: &Path, cap: u64) -> Result<Option<Vec<u8>>, Str
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("cannot stat {}: {e}", display_path(&path))),
+        Err(e) => return Err(format!("cannot stat {}: {e}", display_path(path))),
     };
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(format!(
             "{} is not a regular file; refusing to read it as security state",
-            display_path(&path)
+            display_path(path)
         ));
     }
     if meta.len() > cap {
         return Err(format!(
             "{} is {} bytes, over the {cap}-byte limit; refusing to load or overwrite it",
-            display_path(&path),
+            display_path(path),
             meta.len()
         ));
     }
@@ -626,18 +626,18 @@ pub(crate) fn read_bounded(path: &Path, cap: u64) -> Result<Option<Vec<u8>>, Str
     }
     let file = opts
         .open(path)
-        .map_err(|e| format!("cannot open {}: {e}", display_path(&path)))?;
+        .map_err(|e| format!("cannot open {}: {e}", display_path(path)))?;
     // fstat the opened handle, not the path: every trust check
     // below judges the inode whose bytes will actually be read,
     // so a stat-to-open swap cannot substitute a different file
     // that merely shares the name.
     let opened = file
         .metadata()
-        .map_err(|e| format!("cannot inspect opened {}: {e}", display_path(&path)))?;
+        .map_err(|e| format!("cannot inspect opened {}: {e}", display_path(path)))?;
     if !opened.is_file() {
         return Err(format!(
             "{} is not a regular file; refusing to read it as security state",
-            display_path(&path)
+            display_path(path)
         ));
     }
     #[cfg(unix)]
@@ -651,21 +651,21 @@ pub(crate) fn read_bounded(path: &Path, cap: u64) -> Result<Option<Vec<u8>>, Str
         if opened.uid() != effective_uid() {
             return Err(format!(
                 "{} is owned by uid {}, not the effective user; refusing to trust it as security state",
-                display_path(&path),
+                display_path(path),
                 opened.uid()
             ));
         }
         if opened.mode() & 0o077 != 0 {
             return Err(format!(
                 "{} is group/other-accessible (mode {:o}); refusing to trust it as security state",
-                display_path(&path),
+                display_path(path),
                 opened.mode() & 0o777
             ));
         }
         if opened.nlink() != 1 {
             return Err(format!(
                 "{} has {} hard links; refusing to read it as security state",
-                display_path(&path),
+                display_path(path),
                 opened.nlink()
             ));
         }
@@ -673,7 +673,7 @@ pub(crate) fn read_bounded(path: &Path, cap: u64) -> Result<Option<Vec<u8>>, Str
     if opened.len() > cap {
         return Err(format!(
             "{} is {} bytes, over the {cap}-byte limit; refusing to load or overwrite it",
-            display_path(&path),
+            display_path(path),
             opened.len()
         ));
     }
@@ -682,11 +682,11 @@ pub(crate) fn read_bounded(path: &Path, cap: u64) -> Result<Option<Vec<u8>>, Str
     // between the fstat above and the read.
     file.take(cap.saturating_add(1))
         .read_to_end(&mut buf)
-        .map_err(|e| format!("cannot read {}: {e}", display_path(&path)))?;
+        .map_err(|e| format!("cannot read {}: {e}", display_path(path)))?;
     if buf.len() as u64 > cap {
         return Err(format!(
             "{} grew past the {cap}-byte limit while reading; refusing it",
-            display_path(&path)
+            display_path(path)
         ));
     }
     Ok(Some(buf))
@@ -1739,7 +1739,7 @@ fn current_user_with_source() -> (String, UserSource) {
                 return (name, UserSource::EffectiveUid);
             }
         }
-        return (format!("uid {uid}"), UserSource::EffectiveUid);
+        (format!("uid {uid}"), UserSource::EffectiveUid)
     }
     #[cfg(not(unix))]
     {
@@ -2031,7 +2031,7 @@ fn probe_malware_scan(engine: &ScanEngine) -> Check {
             format!(
                 "ClamAV is installed ({version}). Crabby can run it on files you choose, but no scheduled or real-time scanning is verified, and signatures may be stale."
             ),
-            format!("{} --version", display_path(&path)),
+            format!("{} --version", display_path(path)),
             Some("Keep ClamAV signatures updated (freshclam) and scan downloads before opening them.".into()),
         ),
         ScanEngine::Unavailable => Check::new(
@@ -2921,16 +2921,15 @@ pub fn hash_file(path: &Path) -> Result<FileHash, String> {
     let oversize = |size: u64| {
         format!(
             "{} is {size} bytes, larger than the {} MiB hash limit; refusing to hash it",
-            display_path(&path),
+            display_path(path),
             MAX_HASH_FILE_BYTES / (1024 * 1024)
         )
     };
-    let md =
-        std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", display_path(&path)))?;
+    let md = std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", display_path(path)))?;
     if md.file_type().is_symlink() || !md.is_file() {
         return Err(format!(
             "{} is not a regular file (symlinks are not hashed; hash the target directly)",
-            display_path(&path)
+            display_path(path)
         ));
     }
     if md.len() > MAX_HASH_FILE_BYTES {
@@ -2952,14 +2951,14 @@ pub fn hash_file(path: &Path) -> Result<FileHash, String> {
     }
     let mut f = opts
         .open(path)
-        .map_err(|e| format!("{}: {e}", display_path(&path)))?;
+        .map_err(|e| format!("{}: {e}", display_path(path)))?;
     // fstat the opened handle, not the path: this is the file
     // whose bytes will actually be hashed.
     let opened = f
         .metadata()
-        .map_err(|e| format!("{}: cannot inspect opened file: {e}", display_path(&path)))?;
+        .map_err(|e| format!("{}: cannot inspect opened file: {e}", display_path(path)))?;
     if !opened.is_file() {
-        return Err(format!("{} is not a regular file", display_path(&path)));
+        return Err(format!("{} is not a regular file", display_path(path)));
     }
     if opened.len() > MAX_HASH_FILE_BYTES {
         return Err(oversize(opened.len()));
@@ -3265,7 +3264,7 @@ fn make_scan_snapshot(
     // FIFO/device swapped in since must neither hang the open
     // nor be scanned in place of the hashed regular file.
     let mut source = open_regular_nonblock(path, true)
-        .map_err(|e| format!("cannot open {} for scan snapshot: {e}", display_path(&path)))?;
+        .map_err(|e| format!("cannot open {} for scan snapshot: {e}", display_path(path)))?;
     let snap_dir = validate_snapshot_dir(&std::env::temp_dir())?;
     let mut snapshot: Option<(PathBuf, std::fs::File)> = None;
     for _ in 0..16 {
@@ -3306,7 +3305,7 @@ fn make_scan_snapshot(
         loop {
             let n = source
                 .read(&mut buf)
-                .map_err(|e| format!("read {}: {e}", display_path(&path)))?;
+                .map_err(|e| format!("read {}: {e}", display_path(path)))?;
             if n == 0 {
                 break;
             }
@@ -3671,7 +3670,7 @@ pub fn quarantine_guard(path: &Path) -> Result<(), String> {
     if candidates.iter().any(|c| is_system_path(c)) {
         return Err(format!(
             "refusing to quarantine a system path ({}); use your package manager / system antivirus",
-            display_path(&path)
+            display_path(path)
         ));
     }
     if let Ok(md) = std::fs::symlink_metadata(path) {
@@ -4140,7 +4139,7 @@ impl QuarantineStore {
             return Err(format!(
                 "quarantine entry {} has an untrusted stored path ({}); refusing to touch it",
                 e.id,
-                display_path(&stored)
+                display_path(stored)
             ));
         }
         // Without a known quarantine directory there is no basis
@@ -4169,7 +4168,7 @@ impl QuarantineStore {
                 if !dir_ok {
                     return Err(format!(
                         "quarantine directory {} is not a real owned private directory; refusing to touch entry {}",
-                        display_path(&dir),
+                        display_path(dir),
                         e.id
                     ));
                 }
@@ -4184,8 +4183,8 @@ impl QuarantineStore {
                 return Err(format!(
                     "quarantine entry {} stored path {} is outside the quarantine directory {}; refusing to touch it",
                     e.id,
-                    display_path(&stored),
-                    display_path(&dir)
+                    display_path(stored),
+                    display_path(dir)
                 ));
             }
         }
@@ -4233,17 +4232,17 @@ impl QuarantineStore {
             return Err("quarantine registry is full; refusing to move the file".into());
         }
         let md = std::fs::symlink_metadata(path)
-            .map_err(|e| format!("cannot stat {}: {e}", display_path(&path)))?;
+            .map_err(|e| format!("cannot stat {}: {e}", display_path(path)))?;
         if md.file_type().is_symlink() {
             return Err(format!(
                 "refusing to quarantine a symlink ({}); quarantine the target file directly if that is what you mean",
-                display_path(&path)
+                display_path(path)
             ));
         }
         if !md.is_file() {
             return Err(format!(
                 "refusing to quarantine {}: not a regular file",
-                display_path(&path)
+                display_path(path)
             ));
         }
         #[cfg(unix)]
@@ -4252,7 +4251,7 @@ impl QuarantineStore {
             if md.nlink() != 1 {
                 return Err(format!(
                     "refusing to quarantine {}: it has {} hard links, so moving one name would leave the same bytes reachable under the others",
-                    display_path(&path),
+                    display_path(path),
                     md.nlink()
                 ));
             }
@@ -4261,12 +4260,12 @@ impl QuarantineStore {
         // relative path would restore into whatever cwd a later
         // process happens to have.
         let canonical_path = std::fs::canonicalize(path)
-            .map_err(|e| format!("cannot resolve {}: {e}", display_path(&path)))?;
+            .map_err(|e| format!("cannot resolve {}: {e}", display_path(path)))?;
         let path = canonical_path.as_path();
         if md.len() > MAX_HASH_FILE_BYTES {
             return Err(format!(
                 "{} is {} bytes, larger than the {} MiB quarantine limit; refusing to move a file that could never be verified or restored",
-                display_path(&path),
+                display_path(path),
                 md.len(),
                 MAX_HASH_FILE_BYTES / (1024 * 1024)
             ));
@@ -4290,16 +4289,16 @@ impl QuarantineStore {
         }
         let mut source = opts
             .open(path)
-            .map_err(|e| format!("cannot open {}: {e}", display_path(&path)))?;
+            .map_err(|e| format!("cannot open {}: {e}", display_path(path)))?;
         // fstat the opened handle: this inode is what will be
         // hashed, copied, and identity-checked after the move.
         let opened = source
             .metadata()
-            .map_err(|e| format!("cannot inspect opened {}: {e}", display_path(&path)))?;
+            .map_err(|e| format!("cannot inspect opened {}: {e}", display_path(path)))?;
         if !opened.is_file() {
             return Err(format!(
                 "refusing to quarantine {}: not a regular file",
-                display_path(&path)
+                display_path(path)
             ));
         }
         #[cfg(unix)]
@@ -4308,7 +4307,7 @@ impl QuarantineStore {
             if opened.nlink() != 1 {
                 return Err(format!(
                     "refusing to quarantine {}: the opened file has {} hard links, so moving one name would leave the same bytes reachable under the others",
-                    display_path(&path),
+                    display_path(path),
                     opened.nlink()
                 ));
             }
@@ -4316,7 +4315,7 @@ impl QuarantineStore {
         if opened.len() > MAX_HASH_FILE_BYTES {
             return Err(format!(
                 "{} grew past the {} MiB quarantine limit; refusing to move it",
-                display_path(&path),
+                display_path(path),
                 MAX_HASH_FILE_BYTES / (1024 * 1024)
             ));
         }
@@ -4331,7 +4330,7 @@ impl QuarantineStore {
         loop {
             let n = source
                 .read(&mut buf)
-                .map_err(|e| format!("read {}: {e}", display_path(&path)))?;
+                .map_err(|e| format!("read {}: {e}", display_path(path)))?;
             if n == 0 {
                 break;
             }
@@ -4339,7 +4338,7 @@ impl QuarantineStore {
             if size > MAX_HASH_FILE_BYTES {
                 return Err(format!(
                     "{} grew past the {} MiB quarantine limit while hashing; nothing moved",
-                    display_path(&path),
+                    display_path(path),
                     MAX_HASH_FILE_BYTES / (1024 * 1024)
                 ));
             }
@@ -4412,7 +4411,7 @@ impl QuarantineStore {
             let _ = std::fs::remove_file(&stored);
             return Err(format!(
                 "{} changed during quarantine; nothing moved",
-                display_path(&path)
+                display_path(path)
             ));
         }
         // Same-device: rename over our own reserved placeholder.
@@ -4423,13 +4422,13 @@ impl QuarantineStore {
             let copy_result = (|| -> Result<(), String> {
                 source
                     .seek(SeekFrom::Start(0))
-                    .map_err(|e| format!("rewind {}: {e}", display_path(&path)))?;
+                    .map_err(|e| format!("rewind {}: {e}", display_path(path)))?;
                 let mut copy_hasher = foundation::crypto::Sha256::new();
                 let mut copied = 0u64;
                 loop {
                     let n = source
                         .read(&mut buf)
-                        .map_err(|e| format!("read {}: {e}", display_path(&path)))?;
+                        .map_err(|e| format!("read {}: {e}", display_path(path)))?;
                     if n == 0 {
                         break;
                     }
@@ -4466,7 +4465,7 @@ impl QuarantineStore {
                 let _ = std::fs::remove_file(&stored);
                 return Err(format!(
                     "{} changed during quarantine copy; original kept",
-                    display_path(&path)
+                    display_path(path)
                 ));
             }
             drop(source);
@@ -4478,7 +4477,7 @@ impl QuarantineStore {
                 let id = self.push_entry(&hash, Some(stored), reason);
                 return Err(format!(
                     "quarantined as entry {id} but could not remove the original {}: {e}",
-                    display_path(&path)
+                    display_path(path)
                 ));
             }
         } else {
@@ -4504,12 +4503,12 @@ impl QuarantineStore {
                     return Err(if rollback {
                         format!(
                             "{} changed during quarantine; the moved file was rolled back and nothing is held",
-                            display_path(&path)
+                            display_path(path)
                         )
                     } else {
                         format!(
                             "{} changed during quarantine and rollback was not possible; a different file is held at {} and no entry was recorded — investigate before deleting anything",
-                            display_path(&path),
+                            display_path(path),
                             display_path(&stored)
                         )
                     });
@@ -4570,7 +4569,7 @@ impl QuarantineStore {
                 return Err(if rollback {
                     format!(
                         "{e}; the file was rolled back to {} and nothing is held",
-                        display_path(&path)
+                        display_path(path)
                     )
                 } else {
                     format!(
@@ -5083,11 +5082,9 @@ impl QuarantineStore {
             .iter()
             .filter(|e| e.state == QuarantineState::Held && !duplicate_ids.contains(&e.id))
         {
-            if budget_entries == 0 || e.size > budget_bytes {
-                if e.stored_path.is_some() {
-                    report.unverifiable.push(e.id);
-                    continue;
-                }
+            if (budget_entries == 0 || e.size > budget_bytes) && e.stored_path.is_some() {
+                report.unverifiable.push(e.id);
+                continue;
             }
             budget_entries = budget_entries.saturating_sub(1);
             budget_bytes = budget_bytes.saturating_sub(e.size);
@@ -7243,7 +7240,7 @@ pub fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(format!(
                 "refusing symlinked/non-regular render destination {}",
-                display_path(&path)
+                display_path(path)
             ));
         }
         #[cfg(unix)]
@@ -7252,7 +7249,7 @@ pub fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
             if meta.nlink() > 1 {
                 return Err(format!(
                     "refusing hardlinked render destination {} ({} links); writing it would alias another name",
-                    display_path(&path),
+                    display_path(path),
                     meta.nlink()
                 ));
             }
@@ -7379,14 +7376,14 @@ pub fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
         if mode & 0o077 != 0 {
             return Err(format!(
                 "render destination {} landed with mode {mode:o}, not owner-only",
-                display_path(&dest)
+                display_path(dest)
             ));
         }
     }
     sync_parent_dir(dest).map_err(|e| {
         format!(
             "committed render {} but parent directory sync failed: {e}",
-            display_path(&dest)
+            display_path(dest)
         )
     })
 }
@@ -7501,10 +7498,10 @@ impl BoundedOutput {
         !self.timed_out && !self.truncated && self.status.success()
     }
     pub fn stdout_text(&self) -> String {
-        String::from_utf8_lossy(&self.stdout).into_owned()
+        foundation::lossy::lossy_string(&self.stdout)
     }
     pub fn stderr_text(&self) -> String {
-        String::from_utf8_lossy(&self.stderr).into_owned()
+        foundation::lossy::lossy_string(&self.stderr)
     }
 }
 
@@ -7629,7 +7626,7 @@ mod chunk3_guard_tests {
     fn freshness_labels() {
         assert_eq!(freshness_label(0, 100, 30), "capture time unknown");
         assert_eq!(freshness_label(95, 100, 30), "captured 5s ago");
-        assert!(freshness_label(0 + 10, 1000, 30).starts_with("stale"));
+        assert!(freshness_label(10, 1000, 30).starts_with("stale"));
         assert!(snapshot_is_stale(0, 100, 30));
         assert!(!snapshot_is_stale(95, 100, 30));
     }
@@ -8573,11 +8570,11 @@ mod tests {
     #[test]
     fn privacy_locked_toggles_refuse() {
         let mut p = PrivacySettings::new();
-        assert_eq!(p.get("telemetry").unwrap().enabled, false);
+        assert!(!p.get("telemetry").unwrap().enabled);
         assert!(p.set("telemetry", true).is_err());
         assert!(p.set("audit-logging", false).is_err());
-        assert_eq!(p.set("crash-reports", true).unwrap(), true);
-        assert_eq!(p.set("crash-reports", true).unwrap(), false);
+        assert!(p.set("crash-reports", true).unwrap());
+        assert!(!p.set("crash-reports", true).unwrap());
         assert!(p.set("nope", true).is_err());
         // Serialized attempt to flip a locked toggle (or an
         // unknown id) fails closed: whole object resets to
@@ -8586,12 +8583,12 @@ mod tests {
         p2.set("crash-reports", true).unwrap();
         p2.set("agent-api", true).unwrap();
         p2.apply_serialized("telemetry=1\ncrash-reports=1\nunknown=1\n");
-        assert_eq!(p2.get("telemetry").unwrap().enabled, false);
-        assert_eq!(p2.get("crash-reports").unwrap().enabled, false);
-        assert_eq!(p2.get("agent-api").unwrap().enabled, false);
+        assert!(!p2.get("telemetry").unwrap().enabled);
+        assert!(!p2.get("crash-reports").unwrap().enabled);
+        assert!(!p2.get("agent-api").unwrap().enabled);
         // A clean serialized text still applies.
         p2.apply_serialized("crash-reports=1\n");
-        assert_eq!(p2.get("crash-reports").unwrap().enabled, true);
+        assert!(p2.get("crash-reports").unwrap().enabled);
     }
 
     #[test]

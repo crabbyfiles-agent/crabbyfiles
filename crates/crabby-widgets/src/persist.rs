@@ -999,9 +999,8 @@ pub enum BoardLoad {
 /// of treating any load error as "no store yet" and then
 /// overwriting the corrupt file on the first save.
 pub fn load_board_or_recover(path: &Path, now_unix: i64) -> BoardLoad {
-    match std::fs::symlink_metadata(path) {
-        Err(_) => return BoardLoad::Fresh(Board::starter()),
-        Ok(_) => {}
+    if std::fs::symlink_metadata(path).is_err() {
+        return BoardLoad::Fresh(Board::starter());
     }
     match load_board(path) {
         Ok(board) => BoardLoad::Loaded(board),

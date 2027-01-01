@@ -4,6 +4,7 @@
 //! points down, matching every windowing system we target.
 
 use std::ops::{Add, Sub};
+use std::time::{Duration, Instant};
 
 /// A 2D point.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -515,6 +516,79 @@ impl Rect {
     }
 }
 
+/// Assert two values are within an absolute tolerance (shared proof helper).
+pub fn assert_close(got: f64, want: f64, tol: f64, what: &str) {
+    assert!(
+        (got - want).abs() <= tol,
+        "{what}: got {got}, want {want} (tol {tol})"
+    );
+}
+
+/// Assert two values are within a relative tolerance (shared proof helper).
+pub fn assert_rel_close(got: f64, want: f64, rel: f64, what: &str) {
+    assert!(
+        (got - want).abs() <= rel * want.abs().max(1e-300),
+        "{what}: got {got}, want {want} (rel tol {rel})"
+    );
+}
+
+/// Assert a finite value is within a relative tolerance (shared proof helper).
+pub fn assert_close_rel(actual: f64, expected: f64, rel: f64) {
+    assert!(
+        actual.is_finite() && (actual - expected).abs() <= rel * expected.abs(),
+        "expected {expected}, got {actual}"
+    );
+}
+
+/// Assert two values are within a relative tolerance, exponential-format
+/// message (shared proof helper).
+pub fn assert_rel_close_e(got: f64, want: f64, rel: f64, what: &str) {
+    assert!(
+        (got - want).abs() <= rel * want.abs().max(1e-300),
+        "{what}: got {got:e}, want {want:e} (rel tol {rel:e})"
+    );
+}
+
+/// Assert a finite value is within a relative tolerance, labelled message
+/// (shared proof helper).
+pub fn assert_close_rel_what(actual: f64, expected: f64, rel: f64, what: &str) {
+    assert!(
+        actual.is_finite() && (actual - expected).abs() <= rel * expected.abs(),
+        "{what}: {actual} vs {expected}"
+    );
+}
+
+/// Assert a finite value is within an absolute tolerance (shared proof helper).
+pub fn assert_close_abs(actual: f64, expected: f64, abs: f64) {
+    assert!(
+        actual.is_finite() && (actual - expected).abs() <= abs,
+        "expected {expected} +- {abs}, got {actual}"
+    );
+}
+
+/// Assert two values are within an absolute tolerance, labelled message
+/// (shared proof helper).
+pub fn assert_close_what(actual: f64, expected: f64, tol: f64, what: &str) {
+    assert!(
+        (actual - expected).abs() <= tol,
+        "{what}: {actual} vs {expected}"
+    );
+}
+
+/// Assert two values are within 1e-9 (shared proof helper).
+pub fn assert_close_e9(a: f64, b: f64) {
+    assert!((a - b).abs() < 1e-9, "{a} != {b}");
+}
+
+/// Assert an operation finished within two seconds (shared proof helper).
+pub fn assert_fast(t: Instant, what: &str) {
+    assert!(
+        t.elapsed() < Duration::from_secs(2),
+        "{what} too slow: {:?}",
+        t.elapsed()
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -649,5 +723,24 @@ mod tests {
             Size::new(100.0, 50.0)
         );
         assert_eq!(Size::new(f32::NAN, -3.0).sanitized(), Size::ZERO);
+    }
+
+    #[test]
+    fn assert_close_helpers() {
+        assert_close(1.0, 1.05, 0.1, "abs");
+        assert_rel_close(105.0, 100.0, 0.1, "rel");
+        assert_close_rel(105.0, 100.0, 0.1);
+        assert_rel_close_e(105.0, 100.0, 0.1, "rel-e");
+        assert_close_rel_what(105.0, 100.0, 0.1, "rel-what");
+        assert_close_abs(1.0, 1.05, 0.1);
+        assert_close_what(1.0, 1.05, 0.1, "abs-what");
+        assert_close_e9(1.0, 1.0 + 1e-10);
+        assert_fast(Instant::now(), "fast");
+    }
+
+    #[test]
+    #[should_panic(expected = "abs: got 2, want 1 (tol 0.1)")]
+    fn assert_close_panics_outside_tolerance() {
+        assert_close(2.0, 1.0, 0.1, "abs");
     }
 }

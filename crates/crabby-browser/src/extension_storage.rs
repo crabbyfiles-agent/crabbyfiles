@@ -1173,10 +1173,7 @@ impl ExtensionStorage {
     /// operations would refuse.
     pub fn save_state(&self) -> String {
         fn field(out: &mut String, value: &str) {
-            out.push_str(&value.len().to_string());
-            out.push('\n');
-            out.push_str(value);
-            out.push('\n');
+            foundation::field::write_len_field(out, value);
         }
         fn area_fields(out: &mut String, items: &BTreeMap<String, StorageValue>) {
             field(out, &items.len().to_string());
@@ -2162,10 +2159,7 @@ mod tests {
         // per-item quota: load must refuse it even though
         // the framing is well-formed.
         fn field(out: &mut String, value: &str) {
-            out.push_str(&value.len().to_string());
-            out.push('\n');
-            out.push_str(value);
-            out.push('\n');
+            foundation::field::write_len_field(out, value);
         }
         let mut state = String::from("CRABBY-EXTENSION-STORAGE 1\n");
         field(&mut state, "1");

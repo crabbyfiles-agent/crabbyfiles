@@ -112,7 +112,7 @@ fn task_sync_cap_and_duplicates_never_plan_delete() {
     // Past the planning cap: known remote copy is a conflict,
     // not a DELETE.
     let mut local: Vec<Task> = (0..MAX_TASKS)
-        .map(|i| Task::new(&format!("t-{i}"), "cal", "T"))
+        .map(|i| Task::new(format!("t-{i}"), "cal", "T"))
         .collect();
     local.push(Task::new("t-last", "cal", "Last"));
     let remote = vec![RemoteTaskResource {

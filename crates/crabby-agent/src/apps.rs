@@ -489,6 +489,39 @@ impl FilesApp {
                 },
                 limit: opt_u64(args, "limit")?.map(|n| n as usize),
             },
+            // Explorer Send-to: sources + destination folder +
+            // kind. Policy (granted roots, sensitive denial,
+            // caps) is enforced in the core agent like copy.
+            "send_to" => AgentRequest::SendTo {
+                sources: match args.get("sources") {
+                    Some(Json::Arr(rows)) => rows
+                        .iter()
+                        .map(|row| {
+                            row.as_str()
+                                .map(PathBuf::from)
+                                .ok_or_else(|| BusError::InvalidInput {
+                                    reason: "each sources entry must be a string path".into(),
+                                })
+                        })
+                        .collect::<Result<Vec<_>, BusError>>()?,
+                    _ => {
+                        return Err(BusError::InvalidInput {
+                            reason: "missing array argument \"sources\"".into(),
+                        })
+                    }
+                },
+                dest_dir: path("dest_dir")?,
+                kind: match opt_str(args, "kind")?.unwrap_or("copy") {
+                    tag => crabby_core::SendToKind::from_tag(tag).ok_or_else(|| {
+                        BusError::InvalidInput {
+                            reason: format!(
+                                "unknown send_to kind {tag:?} \
+                                 (shortcut|copy|compressed|mail_draft)"
+                            ),
+                        }
+                    })?,
+                },
+            },
             "trash" => AgentRequest::Trash {
                 path: path("path")?,
             },
@@ -748,6 +781,41 @@ fn response_json(r: &AgentResponse) -> Json {
                         .iter()
                         .map(|(tag, n)| {
                             Json::obj(vec![("tag", Json::s(tag)), ("count", Json::Num(*n as f64))])
+                        })
+                        .collect(),
+                ),
+            ),
+        ]),
+        AgentResponse::SentTo {
+            dest_dir,
+            kind,
+            outputs,
+            items,
+        } => Json::obj(vec![
+            ("dest_dir", Json::s(dest_dir.to_string_lossy())),
+            ("kind", Json::s(kind.tag())),
+            (
+                "outputs",
+                Json::Arr(
+                    outputs
+                        .iter()
+                        .map(|output| Json::s(output.to_string_lossy()))
+                        .collect(),
+                ),
+            ),
+            (
+                "items",
+                Json::Arr(
+                    items
+                        .iter()
+                        .map(|item| {
+                            Json::obj(vec![
+                                ("source", Json::s(item.source.to_string_lossy())),
+                                ("output", opt_path(&item.output)),
+                                ("ok", Json::Bool(item.ok)),
+                                ("detail", Json::s(&item.detail)),
+                                ("bytes", Json::Num(item.bytes as f64)),
+                            ])
                         })
                         .collect(),
                 ),
@@ -2128,7 +2196,7 @@ fn response_json(r: &AgentResponse) -> Json {
                                 ("label", Json::s(i.kind.label())),
                                 (
                                     "suggestion",
-                                    i.suggestion.as_ref().map(|s| Json::s(s)).unwrap_or(Json::Null),
+                                    i.suggestion.as_ref().map(Json::s).unwrap_or(Json::Null),
                                 ),
                             ])
                         })
@@ -2646,6 +2714,18 @@ impl SemanticApp for FilesApp {
                     ("path", "string", true),
                     ("include_hidden", "boolean", false),
                     ("algorithm", "string", false),
+                ]),
+            ),
+            desc(
+                "files",
+                "send_to",
+                "Send sources to a destination folder (kind shortcut|copy|compressed|mail_draft, default copy): shortcut files, copies, one compressed ZIP, or one mail-draft .eml with attachments (files only, 25 MiB cap); sources in granted roots, destination in a read-write root, credential-named paths denied, copy caps apply, outputs collision-unique and never overwrite, undo trashes created outputs",
+                true,
+                true,
+                p(&[
+                    ("sources", "array", true),
+                    ("dest_dir", "string", true),
+                    ("kind", "string", false),
                 ]),
             ),
             desc(
@@ -7545,6 +7625,15 @@ mod catalog_pin_tests {
             "files.cleanup_plan",
             // Chief lane 1 folder-customization read (1292 + 1 = 1293).
             "files.folder_customization",
+            // Notes saved searches / smart folders (+8).
+            "notes.list_saved_searches",
+            "notes.run_saved_search",
+            "notes.create_saved_search",
+            "notes.rename_saved_search",
+            "notes.update_saved_search_query",
+            "notes.delete_saved_search",
+            "notes.duplicate_saved_search",
+            "notes.move_saved_search",
             "task_manager.process_inspector",
             "task_manager.set_efficiency_mode",
             "task_manager.set_affinity",
@@ -8022,13 +8111,21 @@ mod catalog_pin_tests {
             // Shell-next37 host next7-depth legs (863 + 2).
             "shell.hostlegs10_state",
             "shell.hostlegs10_assess",
+            // Explorer Send-to verb (1305 + 1 = 1306).
+            "files.send_to",
+            // Browser local meta-search wiring (+4 = 1318 with
+            // the notes saved-search verbs below/above).
+            "browser.list_local_search_engines",
+            "browser.plan_local_search",
+            "browser.set_local_search_engine",
+            "browser.set_local_search_rule",
         ] {
             assert!(ids.contains(&verb), "missing {verb}");
         }
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 1305; // 1295 +10 facade descriptor drift measured 2026-12-26 (agent compile-drift fix #1691; providers count unchanged manual→facade)
+    const CATALOG_PIN: usize = 1318; // 1305 +1 files.send_to (Explorer Send-to) + 8 notes saved-search verbs (smart folders) +4 browser local-search verbs; 1305 was 1295 +10 facade descriptor drift measured 2026-12-26 (agent compile-drift fix #1691; providers count unchanged manual→facade)
 }
 
 #[cfg(test)]

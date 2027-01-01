@@ -170,24 +170,13 @@ fn token_matches(stored: &str, supplied: &str) -> bool {
     diff == 0
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct AgentPermissions {
     pub can_read: bool,
     pub can_control: bool,
     /// Close windows. Separate from can_control on purpose, and
     /// still requires per-call confirmation.
     pub can_close: bool,
-}
-
-impl Default for AgentPermissions {
-    fn default() -> Self {
-        // Deny by default.
-        Self {
-            can_read: false,
-            can_control: false,
-            can_close: false,
-        }
-    }
 }
 
 impl AgentPermissions {

@@ -709,7 +709,7 @@ fn base64_decode_capped(text: &str, max_bytes: usize) -> Result<Vec<u8>, EnexErr
     if cleaned.is_empty() {
         return Ok(Vec::new());
     }
-    if cleaned.len() % 4 != 0 {
+    if !cleaned.len().is_multiple_of(4) {
         return Err(fmt_err("base64 length is not a multiple of 4"));
     }
     let padding = cleaned.iter().rev().take_while(|&&b| b == b'=').count();
@@ -723,7 +723,7 @@ fn base64_decode_capped(text: &str, max_bytes: usize) -> Result<Vec<u8>, EnexErr
         )));
     }
     let mut out = Vec::with_capacity(decoded_len);
-    for (i, quad) in cleaned.chunks_exact(4).enumerate() {
+    for (i, quad) in cleaned.as_chunks::<4>().0.iter().enumerate() {
         let last = (i + 1) * 4 == cleaned.len();
         let mut vals = [0u32; 4];
         for (j, &b) in quad.iter().enumerate() {
@@ -800,7 +800,7 @@ pub fn md5_hex(data: &[u8]) -> String {
         msg.push(0);
     }
     msg.extend_from_slice(&bit_len.to_le_bytes());
-    for block in msg.chunks_exact(64) {
+    for block in msg.as_chunks::<64>().0 {
         let mut m = [0u32; 16];
         for i in 0..16 {
             m[i] = u32::from_le_bytes([
@@ -901,7 +901,7 @@ fn escape_block_leading(line: &str) -> String {
         .then_some(digits)
     };
     if (1..=6).contains(&hashes) && trimmed[hashes..].starts_with(char::is_whitespace) {
-        format!("{indent}\\{}", &trimmed[..])
+        format!("{indent}\\{}", trimmed)
     } else if trimmed.starts_with('>')
         || (matches!(trimmed.chars().next(), Some('-' | '+'))
             && trimmed[1..].starts_with(char::is_whitespace))

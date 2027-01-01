@@ -110,7 +110,7 @@ pub fn aes_cmac(key: &[u8], msg: &[u8]) -> Option<[u8; 16]> {
     let l = aes.encrypt_block(&[0u8; 16]);
     let k1 = cmac_dbl(&l);
     let k2 = cmac_dbl(&k1);
-    let (body, last) = if !msg.is_empty() && msg.len() % 16 == 0 {
+    let (body, last) = if !msg.is_empty() && msg.len().is_multiple_of(16) {
         let (body, last) = msg.split_at(msg.len() - 16);
         let mut block = [0u8; 16];
         block.copy_from_slice(last);
@@ -130,7 +130,7 @@ pub fn aes_cmac(key: &[u8], msg: &[u8]) -> Option<[u8; 16]> {
         (body, block)
     };
     let mut x = [0u8; 16];
-    for chunk in body.chunks_exact(16) {
+    for chunk in body.as_chunks::<16>().0 {
         for i in 0..16 {
             x[i] ^= chunk[i];
         }

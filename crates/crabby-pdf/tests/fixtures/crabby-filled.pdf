@@ -166,7 +166,7 @@ endobj
 << /Type /Annot /Subtype /Widget /Rect [56 264 74 282] /Parent 17 0 R /AP << /N << /Yes 22 0 R /Off 23 0 R >> >> /AS /Yes >>
 endobj
 17 0 obj
-<< /FT /Btn /T (agree) /TU (I agree)  /Kids [20 0 R] /V /Yes >>
+<< /FT /Btn /T (agree) /TU (I agree) /Kids [20 0 R] /V /Yes >>
 endobj
 18 0 obj
 << /FT /Ch /T (color) /TU (Favourite colour) /Opt [(red) (green) (blue)] /V (blue) /I [2] >>
@@ -176,10 +176,10 @@ endobj
 endobj
 xref
 15 9
-0000006815 00000 n 
+0000006814 00000 n 
 0000005742 00000 n 
 0000006626 00000 n 
-0000006706 00000 n 
+0000006705 00000 n 
 0000005632 00000 n 
 0000006485 00000 n 
 0000005272 00000 n 
@@ -188,5 +188,5 @@ xref
 trailer
 << /Size 24 /Root 1 0 R /Prev 4773 /Info 10 0 R >>
 startxref
-6891
+6890
 %%EOF

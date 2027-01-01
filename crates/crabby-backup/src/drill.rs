@@ -1318,8 +1318,7 @@ pub fn load_drill_history(job_dir: &std::path::Path) -> Vec<DrillRecord> {
     } else {
         &text
     };
-    let mut records: std::collections::VecDeque<DrillRecord> =
-        std::collections::VecDeque::new();
+    let mut records: std::collections::VecDeque<DrillRecord> = std::collections::VecDeque::new();
     for record in text.lines().filter_map(DrillRecord::from_line) {
         if records.len() >= MAX_DRILL_HISTORY_ENTRIES {
             records.pop_front();

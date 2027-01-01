@@ -487,41 +487,6 @@ pub fn base_theme(kind: ThemeKind) -> Theme {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use render::Framebuffer;
-
-    #[test]
-    fn demo_paints_all_themes_and_high_contrast() {
-        let text = DemoText::load();
-        let system = SystemPreferences::default();
-        for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
-            let mut fb = Framebuffer::new(1280, 800);
-            let mut p = Painter::new(&mut fb);
-            paint_accessibility_settings(
-                &mut p,
-                &text,
-                base_theme(kind),
-                &showcase_settings(),
-                &system,
-            );
-            // Something was painted: not a blank frame.
-            let distinct: std::collections::HashSet<u32> = fb.pixels().iter().copied().collect();
-            assert!(distinct.len() > 20, "{kind:?} frame looks blank");
-        }
-        // High-contrast variant: background is pure black.
-        let hc = AccessibilitySettings {
-            contrast: ContrastMode::Theme(HighContrastTheme::NightSky),
-            ..showcase_settings()
-        };
-        let mut fb = Framebuffer::new(1280, 800);
-        let mut p = Painter::new(&mut fb);
-        paint_accessibility_settings(&mut p, &text, Theme::dark(), &hc, &system);
-        assert_eq!(fb.get_pixel(1200, 780), Color::BLACK);
-    }
-}
-
 /// Paint the keyboard input-aids page (sticky / slow / bounce
 /// keys wired into the real input path) at 1280x800. The live
 /// state panel is driven by an actual [`crate::input_aids::InputAids`]
@@ -710,5 +675,40 @@ pub fn paint_keyboard_aids(
             );
         }
         bx += bw + 16.0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use render::Framebuffer;
+
+    #[test]
+    fn demo_paints_all_themes_and_high_contrast() {
+        let text = DemoText::load();
+        let system = SystemPreferences::default();
+        for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
+            let mut fb = Framebuffer::new(1280, 800);
+            let mut p = Painter::new(&mut fb);
+            paint_accessibility_settings(
+                &mut p,
+                &text,
+                base_theme(kind),
+                &showcase_settings(),
+                &system,
+            );
+            // Something was painted: not a blank frame.
+            let distinct: std::collections::HashSet<u32> = fb.pixels().iter().copied().collect();
+            assert!(distinct.len() > 20, "{kind:?} frame looks blank");
+        }
+        // High-contrast variant: background is pure black.
+        let hc = AccessibilitySettings {
+            contrast: ContrastMode::Theme(HighContrastTheme::NightSky),
+            ..showcase_settings()
+        };
+        let mut fb = Framebuffer::new(1280, 800);
+        let mut p = Painter::new(&mut fb);
+        paint_accessibility_settings(&mut p, &text, Theme::dark(), &hc, &system);
+        assert_eq!(fb.get_pixel(1200, 780), Color::BLACK);
     }
 }

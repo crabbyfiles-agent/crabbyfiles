@@ -157,7 +157,7 @@ impl TrayIcon {
         }
         let mut rgba = Vec::with_capacity(argb.len());
         let mut any_visible = false;
-        for px in argb.chunks_exact(4) {
+        for px in argb.as_chunks::<4>().0 {
             any_visible |= px[0] != 0;
             rgba.extend_from_slice(&[px[1], px[2], px[3], px[0]]);
         }
@@ -172,7 +172,7 @@ impl TrayIcon {
         (1..=MAX_ICON_DIM).contains(&self.width)
             && (1..=MAX_ICON_DIM).contains(&self.height)
             && self.rgba.len() == (self.width * self.height * 4) as usize
-            && self.rgba.chunks_exact(4).any(|px| px[3] != 0)
+            && self.rgba.as_chunks::<4>().0.iter().any(|px| px[3] != 0)
     }
 
     /// Dimensions only, no pixel bytes (agent boundary).
@@ -266,7 +266,13 @@ impl TrayIcon {
     pub fn with_overlay(&self, overlay: &TrayIcon) -> Option<TrayIcon> {
         let over = overlay.scaled(self.width, self.height)?;
         let mut out = self.clone();
-        for (dst, src) in out.rgba.chunks_exact_mut(4).zip(over.rgba.chunks_exact(4)) {
+        for (dst, src) in out
+            .rgba
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(over.rgba.chunks_exact(4))
+        {
             let sa = src[3] as u32;
             if sa == 0 {
                 continue;
@@ -793,7 +799,7 @@ impl TrayItem {
         }
         let contains = |field: &str| {
             let mut k = 0usize;
-            let mut feed = |c: char, k: &mut usize| -> bool {
+            let feed = |c: char, k: &mut usize| -> bool {
                 while *k > 0 && c != q_chars[*k] {
                     *k = fail[*k - 1];
                 }

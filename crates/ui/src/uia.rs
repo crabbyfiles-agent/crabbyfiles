@@ -979,7 +979,7 @@ unsafe extern "system" fn fragment_navigate(
     };
     if let Some(target) = target {
         let is_root_target = target.id == root.id
-            && provider.is_root == false
+            && !provider.is_root
             && root.parent_of(node.id).map(|p| p.id) == Some(root.id)
             && direction == NAVIGATE_PARENT;
         let child = UiaProvider::new(
@@ -1106,7 +1106,7 @@ unsafe extern "system" fn root_element_from_point(
     let provider = &*provider_from(this, slot::ROOT);
     let (ox, oy) = provider.origin();
     let (px, py) = ((x - ox) as f32, (y - oy) as f32);
-    fn deepest<'a>(node: &'a A11yNode, px: f32, py: f32) -> Option<&'a A11yNode> {
+    fn deepest(node: &A11yNode, px: f32, py: f32) -> Option<&A11yNode> {
         if !node.bounds.contains(foundation::Point::new(px, py)) {
             return None;
         }

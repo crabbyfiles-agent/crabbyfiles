@@ -166,7 +166,7 @@ impl PrintSettings {
         // Parity is 1-based page number parity.
         let keep = |p: usize| match self.subset {
             PageSubset::All => true,
-            PageSubset::OddOnly => p % 2 == 0,
+            PageSubset::OddOnly => p.is_multiple_of(2),
             PageSubset::EvenOnly => p % 2 == 1,
         };
         let mut pages = if matches!(self.range, PageRange::All) {

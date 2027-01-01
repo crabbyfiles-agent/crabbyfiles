@@ -150,7 +150,11 @@ impl Date {
         // overflowing/wrapping into a plausible different date.
         let days = days.clamp(-784_353_015_833, 784_351_576_776);
         let (year, month, day) = foundation::time::civil_from_days(days);
-        Date { year: year as i32, month, day }
+        Date {
+            year: year as i32,
+            month,
+            day,
+        }
     }
 
     pub fn weekday(self) -> Weekday {
@@ -1036,7 +1040,11 @@ mod etc_gmt_and_windows_tests {
         // outside 1..=12 must not underflow/index-panic in
         // month_name()/pretty() (display paths).
         for month in [0, 13, u32::MAX] {
-            let d = Date { year: 2026, month, day: 1 };
+            let d = Date {
+                year: 2026,
+                month,
+                day: 1,
+            };
             assert_eq!(d.month_name(), "Unknown");
             assert!(d.pretty().contains("Unk"), "{}", d.pretty());
         }
