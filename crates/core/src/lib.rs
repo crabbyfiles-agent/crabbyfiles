@@ -160,6 +160,11 @@
 //! - [`saved_search`]: Windows `.search-ms` / `.library-ms` and
 //!   macOS `.savedSearch` interop (AQS + Spotlight predicate
 //!   translation with named unsupported clauses)
+//! - [`send_to`]: Explorer Send-to service (Desktop shortcut,
+//!   copy to Documents/removable/custom folders, compressed
+//!   ZIP folder, mail-recipient `.eml` draft; collision-unique
+//!   never-overwrite outputs, typed refusals, custom
+//!   destination store)
 
 pub mod agent;
 pub mod archive;
@@ -209,6 +214,7 @@ pub mod rename;
 pub mod rpm;
 pub mod saved_search;
 pub mod search;
+pub mod send_to;
 pub mod sevenzip;
 pub mod sftp;
 pub mod sha256;
@@ -237,8 +243,8 @@ pub mod zstd;
 pub use agent::{
     validate_audit_file_outside_roots, Access, Agent, AgentConflict, AgentDuplicateGroup,
     AgentEntry, AgentError, AgentFolderUsage, AgentHealth, AgentJournalTransaction, AgentPlan,
-    AgentPolicy, AgentRequest, AgentResponse, AgentResult, AgentSavedSearch, AgentStorageFile,
-    AuditEntry, AuditOutcome, RootGrant,
+    AgentPolicy, AgentRequest, AgentResponse, AgentResult, AgentSavedSearch, AgentSendToItem,
+    AgentStorageFile, AuditEntry, AuditOutcome, RootGrant,
 };
 pub use archive::{
     contained_join, crc32, create_contained_dir, deflate, detect_format, extract_archive,
@@ -411,6 +417,11 @@ pub use search::{
     make_snippet, parse_query, KindFilter, ModifiedBucket, Query, RefreshStats, SearchFilters,
     SearchIndex, SizeBucket, Snippet, TypeFilter, MAX_CONTENT_BYTES, MAX_CONTENT_PHRASE_TOKENS,
     MAX_QUERY_TERMS, MAX_QUERY_TERM_CHARS,
+};
+pub use send_to::{
+    execute_send_to, plan_send_to, CustomDestinations, SendToDestination, SendToItemReport,
+    SendToKind, SendToPlan, SendToRefusal, SendToReport, MAIL_DRAFT_MAX_BYTES,
+    MAX_CUSTOM_DESTINATIONS, MAX_SEND_TO_SOURCES, MAX_SEND_TO_TREE_ENTRIES,
 };
 pub use sevenzip::{
     extract_7z, extract_7z_with_password, extract_7z_with_password_with_report,

@@ -63,6 +63,40 @@ AI-assisted. No new dependencies.
   sub-dialog, Enter in the test field never saves the job.
   New render state `editor-exclude-check`.
 
+### Explorer: Send to (Desktop shortcut, Documents, compressed, mail, drives, custom)
+
+AI-assisted. No new dependencies.
+
+- Right-click → *Send to…* (also in the command palette)
+  sends the selection to a Desktop shortcut (`.lnk` on
+  Windows, `.desktop` elsewhere), a copy in Documents, a
+  compressed ZIP folder, a mail recipient (`.eml` draft with
+  attachments, opened in the mail client; files only, 25 MiB
+  cap), a removable drive, or a user-managed custom folder
+  (add the current folder with `A`, remove with Delete;
+  persisted in `send-to-destinations.txt`).
+- Core service `crates/core/src/send_to.rs`: planner with
+  typed refusals (empty selection, missing source/destination,
+  destination inside a source folder, mail folder/oversize),
+  collision-unique outputs that never overwrite, per-item
+  execution report.
+- Agent verb `files.send_to` (sources + destination folder +
+  kind), policy-validated like copy (granted roots,
+  credential-name denial, copy caps), undo trashes created
+  outputs, redo re-executes. Catalog pin 1305 → 1306.
+- Owed real-host proof (Windows `.lnk`/Desktop, removable
+  drive, mail client opening the draft) is recorded in
+  `docs/TESTING_BACKLOG.md`.
+- Review hardening: mail-draft body names are control-stripped
+  (no forged MIME parts), compressed entries with backslash
+  traversal names — including segments Win32 normalization
+  strips to `.`/`..` (`.. `, `...`, `.. .`, `. `) — are
+  refused, symlinked folders are skipped
+  (not walked) with partial archives kept, custom-destination
+  paths with newlines or leading/trailing whitespace of any
+  kind (tab, NBSP, …) round-trip escaped and the store saves
+  via a unique create-new temp, and agent copy caps apply in
+  aggregate across sources.
 ### Browser: appearance settings (accent palette + rail density)
 
 AI-assisted. No new dependencies.
