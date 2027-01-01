@@ -1307,7 +1307,7 @@ impl App {
         self.sync_buffers();
         self.status = format!(
             "Saved search {}: {} matching note(s), live as notes change.",
-            saved.name,
+            crabby_notes::bounded::bounded_echo_plain(&saved.name),
             ids.len()
         );
     }
@@ -1342,7 +1342,10 @@ impl App {
         let succeeded = if let Some(id) = self.saved_rename {
             match self.store.rename_saved_search(id, &name, now) {
                 Ok(()) => {
-                    self.after_change(format!("Saved search renamed to {}.", name.trim()));
+                    self.after_change(format!(
+                        "Saved search renamed to {}.",
+                        crabby_notes::bounded::bounded_echo_plain(name.trim())
+                    ));
                     true
                 }
                 Err(e) => {
@@ -1356,7 +1359,7 @@ impl App {
                     self.active_saved = Some(id);
                     self.after_change(format!(
                         "Saved search {} added to the sidebar.",
-                        name.trim()
+                        crabby_notes::bounded::bounded_echo_plain(name.trim())
                     ));
                     self.active_saved = Some(id);
                     true
@@ -2081,7 +2084,8 @@ impl App {
                                             self.active_saved = None;
                                         }
                                         self.after_change(format!(
-                                            "Saved search {name} deleted; notes untouched."
+                                            "Saved search {} deleted; notes untouched.",
+                                            crabby_notes::bounded::bounded_echo_plain(&name)
                                         ));
                                     }
                                 } else {
@@ -8188,6 +8192,23 @@ mod gui_wiring_tests {
         }
         app.apply_render_state(Some("notebook"));
         assert!(app.status.contains("Ada's notebook"), "{:?}", app.status);
+
+        // Saved-search status: separator/bidi/invisible
+        // characters in the name escape on open, and a
+        // benign name stands verbatim.
+        let mut app = demo_app();
+        let saved_id = app.store.saved_searches[0].id;
+        app.store.saved_searches[0].name = "Work\u{2028}Forged\u{202e}\u{e0001}".into();
+        app.activate(&format!("saved:{saved_id}"));
+        for raw in ['\u{2028}', '\u{202e}', '\u{e0001}'] {
+            assert!(!app.status.contains(raw), "{:?}", app.status);
+        }
+        assert!(app.status.contains("Work"), "{:?}", app.status);
+        let mut app = demo_app();
+        let saved_id = app.store.saved_searches[0].id;
+        app.store.saved_searches[0].name = "Ada's search".into();
+        app.activate(&format!("saved:{saved_id}"));
+        assert!(app.status.contains("Ada's search"), "{:?}", app.status);
     }
 
     #[test]
