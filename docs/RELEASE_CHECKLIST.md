@@ -1380,6 +1380,59 @@ and does not imply that every planned asset shipped.
       unchecked; the icon-cache
       `index.theme` gap named earlier
       also remains.)
+      (2026-12-31 real-binary
+      quick-look-depth partial, main
+      `4bc83639d`: offline release
+      `crabbyfiles` (cargo-fresh)
+      under Xvfb 1280x800, fresh
+      HOME, wizard suppressed,
+      index/nearby/watch disabled,
+      `alpha.txt` / `beta.png`
+      (320x240 generated PNG) /
+      `gamma.txt` fixture, synthetic
+      X11 `XSendEvent` keys,
+      raw-frame SHA-256 hashes
+      (ffmpeg x11grab, grayscale)
+      and on-disk assertions, run
+      twice with identical outcomes,
+      13/13 checks both runs —
+      baseline frame stable across
+      two captures, typeahead-
+      selected `alpha.txt` plus
+      Space opened the Quick Look
+      overlay (frame changed, mean
+      luminance 186.6 to 150.5 from
+      the dark scrim), Right moved
+      to the `beta.png` image
+      preview (distinct frame),
+      Right again to the
+      `gamma.txt` text preview
+      (distinct frame), Left
+      returned the exact `beta.png`
+      frame hash, Left again the
+      exact `alpha.txt` Quick Look
+      frame hash, Escape closed
+      restoring the exact baseline
+      frame hash, Space reopened the
+      exact Quick Look frame, Space
+      closed it with luminance back
+      at baseline (the closing frame
+      itself differs from baseline,
+      and a following Escape
+      restored the exact baseline
+      hash), fixture files
+      byte-identical, alive at end
+      (RSS 32,024 / 31,532 kB).
+      Frame hashes differ between
+      runs because the scratch path
+      shown in the window differs;
+      outcomes are the identical
+      part. Hands-on smoke in a
+      real desktop session is still
+      owed, so this box stays
+      unchecked; the icon-cache
+      `index.theme` gap named earlier
+      also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
