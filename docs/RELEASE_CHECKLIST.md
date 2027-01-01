@@ -948,6 +948,38 @@ and does not imply that every planned asset shipped.
       is still owed, so this box stays
       unchecked; the icon-cache `index.theme`
       gap named earlier also remains.)
+      (2026-12-31 real-binary
+      checksum-manifest-depth partial, main
+      `13a0bbac2`: offline release `crabbyfiles`
+      (cargo-fresh) under Xvfb 1280x800, fresh
+      HOME, wizard suppressed,
+      index/nearby/watch disabled, fixture with
+      `alpha.txt` (100,000 bytes), `beta.txt`,
+      `sub/gamma.txt`, a hidden file, and a
+      symlink, synthetic X11 `XSendEvent` keys,
+      raw-frame SHA-256 hashes and on-disk
+      assertions, run twice with identical
+      outcomes, 11/11 checks both runs
+      — command palette "Create SHA256SUMS for
+      Folder" wrote `SHA256SUMS` whose entries
+      were exactly `alpha.txt`, `beta.txt`, and
+      `sub/gamma.txt` with hashes matching the
+      file bytes (hidden file and symlink
+      skipped), external `sha256sum -c` passed,
+      "Verify Folder Checksums" reported clean
+      (frame changed), re-running create was
+      refused with the manifest byte-unchanged,
+      flipping one byte of `alpha.txt` made
+      external `sha256sum -c` fail and verify
+      report failure (frame distinct from both
+      clean and refused frames), and restoring
+      the byte made verify return the exact
+      clean frame hash, alive at end (RSS
+      28,028 / 29,040 kB). Hands-on smoke in a
+      real desktop session is still owed, so
+      this box stays unchecked; the icon-cache
+      `index.theme` gap named earlier also
+      remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
