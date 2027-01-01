@@ -333,6 +333,24 @@ is not lost while they wait.
       a WAV file's Details fields and comments-only strip, on
       Linux VM and real Windows/macOS hardware.
 
+## Explorer AIFF/AIFC + AVI tag editing owed (2027-01-01, chief lane)
+- [ ] Real producer corpus: ffmpeg/Audacity/Logic AIFF/AIFC
+      files incl. embedded `ID3 ` chunks (incl. multiple
+      copies), `(c) `/`COMT`/`MARK` chunks, legacy-encoded
+      text, and a chunk-shaped trailer past the FORM end;
+      ffmpeg/VirtualDub/camera AVI files incl. INFO before
+      and after `movi`, absolute and movi-relative `idx1`
+      dialects, OpenDML files (must refuse rewrites
+      untouched), and non-whole frame rates; edit/strip
+      Title/Artist/Comment (AIFF) and Title/Artist/Track
+      (AVI), verify playback/seeking and tag round-trip in
+      ffprobe/VLC/Windows Explorer/macOS Finder, media bytes
+      unchanged, idx1 still lands on frame chunks.
+- [ ] Live Properties dialog proof (Light/Dark/Glass)
+      editing an AIFF file's and an AVI file's Details
+      fields and comments-only/all-tags strip, on Linux VM
+      and real Windows/macOS hardware.
+
 ## How agents use this file
 
 - Every whole-app run **adds** its owed testing here as it builds
