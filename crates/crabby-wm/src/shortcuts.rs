@@ -510,6 +510,196 @@ impl ShortcutRegistry {
     }
 }
 
+// ---------- cheat-sheet plan & registry digest ----------
+
+/// Grouping a shortcut cheat-sheet / settings page uses.
+/// Order is presentation order: switcher first, then
+/// workspaces, focus, snap/state, layouts, window actions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ShortcutCategory {
+    Switcher,
+    Workspaces,
+    Focus,
+    SnapAndState,
+    Layouts,
+    Window,
+}
+
+impl ShortcutCategory {
+    pub fn label(self) -> &'static str {
+        match self {
+            ShortcutCategory::Switcher => "Switcher",
+            ShortcutCategory::Workspaces => "Workspaces",
+            ShortcutCategory::Focus => "Focus",
+            ShortcutCategory::SnapAndState => "Snap & state",
+            ShortcutCategory::Layouts => "Layouts",
+            ShortcutCategory::Window => "Window",
+        }
+    }
+    pub const ALL: [ShortcutCategory; 6] = [
+        ShortcutCategory::Switcher,
+        ShortcutCategory::Workspaces,
+        ShortcutCategory::Focus,
+        ShortcutCategory::SnapAndState,
+        ShortcutCategory::Layouts,
+        ShortcutCategory::Window,
+    ];
+}
+
+/// Which cheat-sheet group an action belongs to.
+pub fn shortcut_category(action: &WmAction) -> ShortcutCategory {
+    match action {
+        WmAction::AltTabNext | WmAction::AltTabPrev | WmAction::WorkspaceOverview => {
+            ShortcutCategory::Switcher
+        }
+        WmAction::SwitchWorkspace(_)
+        | WmAction::MoveWindowToWorkspace(_)
+        | WmAction::NewWorkspace => ShortcutCategory::Workspaces,
+        WmAction::FocusDirection(_) => ShortcutCategory::Focus,
+        WmAction::Snap(_)
+        | WmAction::ToggleMaximize
+        | WmAction::Minimize
+        | WmAction::ToggleFullscreen
+        | WmAction::ToggleFloating => ShortcutCategory::SnapAndState,
+        WmAction::SetLayout(_) => ShortcutCategory::Layouts,
+        WmAction::CloseWindow => ShortcutCategory::Window,
+    }
+}
+
+/// Counts-only summary of a shortcut registry: safe to log,
+/// carries no key names beyond aggregate modifier counts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShortcutDigest {
+    pub total: usize,
+    /// Bindings per category, in [`ShortcutCategory::ALL`]
+    /// order.
+    pub per_category: [usize; 6],
+    pub with_ctrl: usize,
+    pub with_alt: usize,
+    pub with_super: usize,
+    pub with_shift: usize,
+    /// Bindings with no modifier at all (plain keys — worth
+    /// flagging in a settings UI, they shadow typing).
+    pub bare_keys: usize,
+    pub workspace_switches: usize,
+    pub workspace_moves: usize,
+    /// Bindings that close a window (confirmation-routed,
+    /// but still the destructive end of the keymap).
+    pub close_bindings: usize,
+    /// Chords bound more than once. Registration refuses
+    /// duplicates, so a nonzero count means the registry
+    /// state was forged around the API.
+    pub duplicate_chords: usize,
+}
+
+impl ShortcutDigest {
+    /// One-line counts-only summary for logs/diagnostics.
+    pub fn summary_line(&self) -> String {
+        format!(
+            "shortcuts: {} bound bare={} close={} duplicates={} ctrl={} alt={} super={} shift={}",
+            self.total,
+            self.bare_keys,
+            self.close_bindings,
+            self.duplicate_chords,
+            self.with_ctrl,
+            self.with_alt,
+            self.with_super,
+            self.with_shift,
+        )
+    }
+}
+
+/// One cheat-sheet row: canonical chord text (never a raw
+/// forged key — [`Chord::format`] refuses to echo one) and
+/// the action's own description.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheatSheetRow {
+    pub category: ShortcutCategory,
+    pub chord: String,
+    pub action: String,
+}
+
+/// A bounded, presentation-ready cheat-sheet plan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheatSheetPlan {
+    /// Rows grouped by category (presentation order), then
+    /// sorted by chord text within the group.
+    pub rows: Vec<CheatSheetRow>,
+    /// Bindings in the registry, whether listed or not.
+    pub total: usize,
+    /// True when `limit` cut the listing short.
+    pub truncated: bool,
+    pub digest: ShortcutDigest,
+}
+
+impl ShortcutRegistry {
+    /// Counts-only digest of the current bindings.
+    pub fn digest(&self) -> ShortcutDigest {
+        let mut digest = ShortcutDigest {
+            total: self.entries.len(),
+            ..ShortcutDigest::default()
+        };
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for (chord, action) in &self.entries {
+            let category = shortcut_category(action);
+            if let Some(slot) = ShortcutCategory::ALL.iter().position(|c| *c == category) {
+                digest.per_category[slot] += 1;
+            }
+            digest.with_ctrl += usize::from(chord.ctrl);
+            digest.with_alt += usize::from(chord.alt);
+            digest.with_super += usize::from(chord.sup);
+            digest.with_shift += usize::from(chord.shift);
+            if !chord.ctrl && !chord.alt && !chord.sup && !chord.shift {
+                digest.bare_keys += 1;
+            }
+            match action {
+                WmAction::SwitchWorkspace(_) => digest.workspace_switches += 1,
+                WmAction::MoveWindowToWorkspace(_) => digest.workspace_moves += 1,
+                WmAction::CloseWindow => digest.close_bindings += 1,
+                _ => {}
+            }
+            if !seen.insert(chord.format()) {
+                digest.duplicate_chords += 1;
+            }
+        }
+        digest
+    }
+
+    /// Build the cheat-sheet plan a help/settings surface
+    /// renders: rows grouped and sorted for presentation,
+    /// capped at `limit` rows (clamped to
+    /// [`MAX_SHORTCUTS`], the most a registry can hold, so
+    /// a forged limit cannot force a huge allocation).
+    /// Truncation is reported, never silent.
+    pub fn cheat_sheet(&self, limit: usize) -> CheatSheetPlan {
+        let limit = limit.min(MAX_SHORTCUTS);
+        let mut rows: Vec<CheatSheetRow> = self
+            .entries
+            .iter()
+            .map(|(chord, action)| CheatSheetRow {
+                category: shortcut_category(action),
+                chord: chord.format(),
+                action: action.describe(),
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            (a.category, a.chord.as_str(), a.action.as_str()).cmp(&(
+                b.category,
+                b.chord.as_str(),
+                b.action.as_str(),
+            ))
+        });
+        let total = rows.len();
+        rows.truncate(limit);
+        CheatSheetPlan {
+            truncated: rows.len() < total,
+            rows,
+            total,
+            digest: self.digest(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -938,5 +1128,80 @@ mod wm_depth_tests {
         let mut r2 = ShortcutRegistry::defaults();
         assert!(r2.lookup(&padded).is_none());
         assert!(r2.register(padded, WmAction::NewWorkspace).is_err());
+    }
+}
+
+#[cfg(test)]
+mod wm_scope_cheatsheet_tests {
+    use super::*;
+
+    #[test]
+    fn cheat_sheet_defaults_grouped_sorted_and_digested() {
+        let r = ShortcutRegistry::defaults();
+        let plan = r.cheat_sheet(usize::MAX);
+        assert_eq!(plan.total, r.entries().len());
+        assert_eq!(plan.rows.len(), plan.total);
+        assert!(!plan.truncated);
+        // Grouped by category in presentation order.
+        let cats: Vec<_> = plan.rows.iter().map(|row| row.category).collect();
+        let mut sorted = cats.clone();
+        sorted.sort();
+        assert_eq!(cats, sorted);
+        // Switcher group first and holds Alt+Tab.
+        assert_eq!(plan.rows[0].category, ShortcutCategory::Switcher);
+        assert!(plan.rows.iter().any(|row| row.chord == "Alt+Tab"));
+        assert!(plan
+            .rows
+            .iter()
+            .any(|row| row.chord == "Super+Q" && row.category == ShortcutCategory::Window));
+        // Every row chord is inside the exact parse grammar.
+        for row in &plan.rows {
+            assert_eq!(Chord::parse(&row.chord).unwrap().format(), row.chord);
+            assert!(!row.action.is_empty());
+        }
+        let d = plan.digest;
+        assert_eq!(d.total, plan.total);
+        assert_eq!(d.per_category.iter().sum::<usize>(), d.total);
+        assert_eq!(d.workspace_switches, 9);
+        assert_eq!(d.workspace_moves, 9);
+        assert_eq!(d.close_bindings, 1);
+        assert_eq!(d.bare_keys, 0);
+        assert_eq!(d.duplicate_chords, 0);
+        assert!(d.with_super > 0 && d.with_alt > 0);
+        assert!(d.summary_line().contains("bound"));
+    }
+
+    #[test]
+    fn cheat_sheet_limit_truncates_visibly() {
+        let r = ShortcutRegistry::defaults();
+        let plan = r.cheat_sheet(5);
+        assert_eq!(plan.rows.len(), 5);
+        assert!(plan.truncated);
+        assert!(plan.total > 5);
+        let none = r.cheat_sheet(0);
+        assert!(none.rows.is_empty());
+        assert!(none.truncated);
+        let empty = ShortcutRegistry::new().cheat_sheet(10);
+        assert_eq!(empty.total, 0);
+        assert!(!empty.truncated);
+        assert_eq!(empty.digest, ShortcutDigest::default());
+    }
+
+    #[test]
+    fn digest_flags_bare_and_close_bindings() {
+        let mut r = ShortcutRegistry::new();
+        r.register(Chord::new("F9"), WmAction::CloseWindow).unwrap();
+        r.register(Chord::sup("Left"), WmAction::Snap(SnapZone::LeftHalf))
+            .unwrap();
+        let d = r.digest();
+        assert_eq!(d.bare_keys, 1);
+        assert_eq!(d.close_bindings, 1);
+        assert_eq!(d.per_category[3], 1); // SnapAndState
+        assert_eq!(d.per_category[5], 1); // Window
+        assert_eq!(
+            shortcut_category(&WmAction::SetLayout(LayoutKind::Grid)),
+            ShortcutCategory::Layouts
+        );
+        assert_eq!(ShortcutCategory::Layouts.label(), "Layouts");
     }
 }
