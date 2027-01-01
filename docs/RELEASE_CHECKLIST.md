@@ -1329,6 +1329,57 @@ and does not imply that every planned asset shipped.
       unchecked; the icon-cache
       `index.theme` gap named earlier
       also remains.)
+      (2026-12-31 real-binary
+      clipboard-inspector-depth
+      partial, main `e5e1fdc1e`:
+      offline release `crabbyfiles`
+      (cargo-fresh) under Xvfb
+      1280x800, fresh HOME, wizard
+      suppressed, index/nearby/watch
+      disabled, `alpha one.txt` /
+      `beta.txt` / `sub` fixture,
+      synthetic X11 `XSendEvent` keys,
+      external X CLIPBOARD selection
+      reads, raw-frame SHA-256 hashes
+      (ffmpeg x11grab) and on-disk
+      assertions, run twice with
+      identical outcomes, 10/10
+      checks both runs —
+      typeahead-selected
+      `alpha one.txt` plus Shift+Down
+      included `beta.txt`, Ctrl+C
+      copied both, command palette
+      "Clipboard Inspector" opened
+      the dialog (frame changed),
+      C put the exact two absolute
+      paths newline-joined on the
+      X CLIPBOARD selection (read
+      back externally), U replaced it
+      with percent-encoded file URIs
+      (`alpha%20one.txt`, CRLF
+      joined, read back externally),
+      X armed the clear confirmation
+      (frame changed, selection
+      unchanged), X again cleared
+      the selection to empty and the
+      offer with it, Escape closed,
+      reopening showed the distinct
+      empty state, Escape closed,
+      fixture files byte-identical,
+      alive at end (RSS 29,296 /
+      29,336 kB). Frame hashes differ
+      between runs because the
+      scratch path shown in the
+      dialog differs; outcomes are
+      the identical part. This closes
+      the Clipboard Inspector surface
+      the copy-path partial named not
+      exercised. Hands-on smoke in a
+      real desktop session is still
+      owed, so this box stays
+      unchecked; the icon-cache
+      `index.theme` gap named earlier
+      also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
