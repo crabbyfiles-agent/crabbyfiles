@@ -1665,3 +1665,158 @@ mod scope_tests {
         assert!(recent_launcher_apps(&apps, &RecentLaunches::new(), now, 8).is_empty());
     }
 }
+
+// ---------- registry + launcher source digests ----------
+
+/// Counts-only audit of the suite registry: category coverage,
+/// pinned defaults, file-handler associations, internal views
+/// and fallbacks, plus duplicate id/exec detection so a bad
+/// registry edit is visible in one glance instead of as a
+/// missing launcher row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SuiteRegistryDigest {
+    pub total: usize,
+    pub per_category: [(SuiteCategory, usize); 6],
+    pub pinned_defaults: usize,
+    pub mime_handlers: usize,
+    pub internal_views: usize,
+    pub with_fallback: usize,
+    pub duplicate_ids: usize,
+    pub duplicate_execs: usize,
+}
+
+pub fn suite_registry_digest() -> SuiteRegistryDigest {
+    let mut per_category = [(SuiteCategory::Productivity, 0usize); 6];
+    for (slot, category) in per_category.iter_mut().zip(SuiteCategory::ALL) {
+        slot.0 = category;
+        slot.1 = SUITE_APPS.iter().filter(|a| a.category == category).count();
+    }
+    let duplicates = |keys: Vec<&str>| {
+        let mut sorted = keys;
+        sorted.sort_unstable();
+        sorted.windows(2).filter(|w| w[0] == w[1]).count()
+    };
+    SuiteRegistryDigest {
+        total: SUITE_APPS.len(),
+        per_category,
+        pinned_defaults: SUITE_APPS.iter().filter(|a| a.pinned_default).count(),
+        mime_handlers: SUITE_APPS
+            .iter()
+            .filter(|a| !a.mime_types.is_empty())
+            .count(),
+        internal_views: SUITE_APPS
+            .iter()
+            .filter(|a| a.exec.starts_with('@'))
+            .count(),
+        with_fallback: SUITE_APPS.iter().filter(|a| a.fallback.is_some()).count(),
+        duplicate_ids: duplicates(SUITE_APPS.iter().map(|a| a.id).collect()),
+        duplicate_execs: duplicates(SUITE_APPS.iter().map(|a| a.exec).collect()),
+    }
+}
+
+impl SuiteRegistryDigest {
+    pub fn category_count(&self, category: SuiteCategory) -> usize {
+        self.per_category
+            .iter()
+            .find(|(c, _)| *c == category)
+            .map(|(_, n)| *n)
+            .unwrap_or(0)
+    }
+
+    pub fn summary(&self) -> String {
+        format!(
+            "{} suite apps, {} pinned by default, {} file handlers",
+            self.total, self.pinned_defaults, self.mime_handlers
+        )
+    }
+}
+
+/// Counts-only digest of a merged launcher list. Forged lists
+/// (public fields) are scanned with a hard cap; exec strings
+/// are reduced to program names for duplicate detection and
+/// never echoed, and overlong execs are counted, not parsed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LauncherSourceDigest {
+    pub scanned: usize,
+    pub suite: usize,
+    pub installed: usize,
+    pub duplicate_programs: usize,
+    pub oversized_execs: usize,
+    pub with_fallback: usize,
+    pub truncated: bool,
+}
+
+pub fn launcher_source_digest(apps: &[LauncherApp]) -> LauncherSourceDigest {
+    const CAP: usize = 4096;
+    let mut out = LauncherSourceDigest {
+        truncated: apps.len() > CAP,
+        ..LauncherSourceDigest::default()
+    };
+    let mut programs: Vec<String> = Vec::new();
+    for app in apps.iter().take(CAP) {
+        out.scanned += 1;
+        match app.source {
+            AppSource::Suite => out.suite += 1,
+            AppSource::Installed => out.installed += 1,
+        }
+        if app.fallback.is_some() {
+            out.with_fallback += 1;
+        }
+        if app.exec.len() > 512 {
+            out.oversized_execs += 1;
+        } else {
+            programs.push(program_name(&app.exec));
+        }
+    }
+    programs.sort_unstable();
+    out.duplicate_programs = programs.windows(2).filter(|w| w[0] == w[1]).count();
+    out
+}
+
+#[cfg(test)]
+mod quick_suite_scope_tests {
+    use super::*;
+
+    #[test]
+    fn scope_suite_registry_digest_covers_categories() {
+        let digest = suite_registry_digest();
+        assert_eq!(digest.total, SUITE_APPS.len());
+        assert!(digest.total > 0);
+        let summed: usize = digest.per_category.iter().map(|(_, n)| n).sum();
+        assert_eq!(summed, digest.total);
+        for category in SuiteCategory::ALL {
+            assert!(digest.category_count(category) > 0, "{category:?} empty");
+        }
+        assert_eq!(digest.duplicate_ids, 0);
+        assert_eq!(digest.duplicate_execs, 0);
+        assert!(digest.pinned_defaults >= pinned_defaults().len());
+        assert!(digest.summary().contains("suite apps"));
+    }
+
+    #[test]
+    fn scope_launcher_source_digest_counts_sources() {
+        let apps = merge_launcher_apps(&[]);
+        let digest = launcher_source_digest(&apps);
+        assert_eq!(digest.scanned, apps.len());
+        assert_eq!(digest.suite, apps.len());
+        assert_eq!(digest.installed, 0);
+        assert_eq!(digest.duplicate_programs, 0);
+        assert!(!digest.truncated);
+    }
+
+    #[test]
+    fn scope_launcher_source_digest_forged_bounded() {
+        let mut apps = merge_launcher_apps(&[]);
+        let mut forged = apps[0].clone();
+        forged.exec = "x".repeat(100_000);
+        apps = vec![forged; 10_000];
+        let digest = launcher_source_digest(&apps);
+        assert_eq!(digest.scanned, 4096);
+        assert_eq!(digest.oversized_execs, 4096);
+        assert!(digest.truncated);
+        // Duplicate programs counted without echoing exec text.
+        let mut dup = merge_launcher_apps(&[]);
+        dup.push(dup[0].clone());
+        assert_eq!(launcher_source_digest(&dup).duplicate_programs, 1);
+    }
+}
