@@ -259,10 +259,16 @@ fn bounded_render(text: &str, max_chars: usize) -> String {
 /// secretary/tokenizer/pinpoint/author/authentic/passage
 /// assignments and password-policy prose stay exact. The
 /// credential-key class is one judgement: segment-exact short
-/// keys (pass, pin, pwd, auth, otp) plus compound endings
-/// (passcode, passkey, secretkey, accesskey, authcode,
-/// recoverycode, cookie, session, userpwd, oauth, and any
-/// glued compound ending in a long needle). In a multi-
+/// keys (pass, pin, pwd, auth, otp, mfa, 2fa, key) plus
+/// compound endings (passcode, passkey, secretkey, accesskey,
+/// authcode, recoverycode, cookie, session, userpwd, oauth,
+/// verification/reset/backup code, seed phrase, ssh/gpg/
+/// encryption/signing/master key, keystore/keypair, and any
+/// glued compound ending in a long needle or in key/code/
+/// phrase over a credential stem). Plural and digit-suffixed
+/// spellings (passwords, tokens, pwd2) judge like their base.
+/// Ordinary key/code/phrase bearers (monkey, hockey, barcode,
+/// zipcode, catchphrase, keyboard) stand. In a multi-
 /// segment label a weak/context segment (cookie, session,
 /// pass, otp, auth, pin, pwd) judges only as the last
 /// segment or before a material segment (cookie-value,
@@ -280,7 +286,7 @@ fn bounded_render(text: &str, max_chars: usize) -> String {
 /// (token = abc def ghi) is eaten whole, pinned as the
 /// accepted fail-closed boundary.
 fn redact_detail(text: &str) -> String {
-    const NEEDLES: [&str; 26] = [
+    const NEEDLES: [&str; 30] = [
         "password",
         "passwd",
         "passphrase",
@@ -309,15 +315,22 @@ fn redact_detail(text: &str) -> String {
         // otp is judged segment-exact / compound-ending
         // below like the other short keys.
         "otp",
+        "mnemonic",
+        "mfa",
+        "2fa",
+        "key",
     ];
-    const WEAK: [&str; 7] = ["pass", "cookie", "session", "otp", "pin", "pwd", "auth"];
+    const WEAK: [&str; 8] = [
+        "pass", "cookie", "session", "otp", "pin", "pwd", "auth", "key",
+    ];
     const TOPIC: [&str; 16] = [
         "policy", "policies", "rules", "count", "menu", "status", "settings", "recipe", "recipes",
         "guide", "help", "info", "page", "expiry", "timeout", "limit",
     ];
-    const MATERIAL: [&str; 16] = [
+    const MATERIAL: [&str; 20] = [
         "hash", "value", "key", "code", "token", "secret", "id", "data", "field", "header",
-        "digest", "salt", "cookie", "session", "entry", "material",
+        "digest", "salt", "cookie", "session", "entry", "material", "store", "pair", "ring",
+        "file",
     ];
     fn folded(token: &str) -> String {
         token
@@ -326,29 +339,95 @@ fn redact_detail(text: &str) -> String {
             .map(|c| c.to_ascii_lowercase())
             .collect()
     }
+    // Plural/digit-suffixed spelling judges like its base
+    // (passwords, cookies, tokens, pwd2, otp2); the base is
+    // only a judgement form, never an output rewrite.
+    fn base_form(k: &str) -> &str {
+        let no_digits = k.trim_end_matches(|c: char| c.is_ascii_digit());
+        let base = if no_digits.len() < k.len() {
+            no_digits
+        } else {
+            k
+        };
+        if base.ends_with('s') && !base.ends_with("ss") {
+            &base[..base.len() - 1]
+        } else {
+            base
+        }
+    }
     fn credential_folded(k: &str) -> bool {
-        NEEDLES.iter().any(|needle| {
-            k == *needle
-                // Glued compound ending in a long needle
-                // (userpassword, authtoken, mycookie,
-                // usersession); short pin/pass only by exact
-                // segment so hairpin/spin/compass stand.
-                || (needle.len() >= 5 && k.len() > needle.len() && k.ends_with(needle))
-        })
-            // Short compound endings with no common benign
-            // bearer: userpwd, myotp, oauth.
-            || ["pwd", "otp", "auth"]
-                .iter()
-                .any(|ending| k.len() > ending.len() && k.ends_with(ending))
-            // Glued needle plus material suffix (sessionid,
-            // tokenhash, authheader, cookievalue); a topic
-            // or ordinary suffix stands (sessioncount,
-            // cookierecipe, secretary, tokenizer).
-            || NEEDLES.iter().any(|needle| {
-                k.strip_prefix(needle).is_some_and(|rest| {
-                    MATERIAL.contains(&rest) || NEEDLES.contains(&rest)
-                })
+        fn core(k: &str) -> bool {
+            NEEDLES.iter().any(|needle| {
+                k == *needle
+                    // Glued compound ending in a long needle
+                    // (userpassword, authtoken, mycookie,
+                    // usersession); short pin/pass only by
+                    // exact segment so hairpin/spin/compass
+                    // stand.
+                    || (needle.len() >= 5 && k.len() > needle.len() && k.ends_with(needle))
             })
+                // Short compound endings with no common
+                // benign bearer: userpwd, myotp, oauth,
+                // usermfa, my2fa.
+                || ["pwd", "otp", "auth", "mfa", "2fa"]
+                    .iter()
+                    .any(|ending| k.len() > ending.len() && k.ends_with(ending))
+                // Glued needle plus material suffix
+                // (sessionid, tokenhash, authheader,
+                // cookievalue, keystore, keypair); a topic
+                // or ordinary suffix stands (sessioncount,
+                // cookierecipe, secretary, tokenizer,
+                // keyboard, keynote).
+                || NEEDLES.iter().any(|needle| {
+                    k.strip_prefix(needle).is_some_and(|rest| {
+                        MATERIAL.contains(&rest) || NEEDLES.contains(&rest)
+                    })
+                })
+                // Compound key/code/phrase endings over a
+                // credential stem judge as one class
+                // (sshkey, encryptionkey, masterkey,
+                // verificationcode, resetcode, backupcode,
+                // seedphrase), not by enumerating stems.
+                // Ordinary bearers of those endings stand:
+                // monkey/hockey/donkey/turkey/whiskey/
+                // turnkey, barcode/zipcode/postcode/
+                // areacode/countrycode/sourcecode,
+                // catchphrase.
+                || k.strip_suffix("key").is_some_and(|stem| {
+                    stem.len() >= 2
+                        && !matches!(
+                            stem,
+                            "mon" | "hoc" | "don" | "tur" | "whis" | "turn" | "low"
+                        )
+                })
+                || k.strip_suffix("code").is_some_and(|stem| {
+                    stem.len() >= 3
+                        && !matches!(
+                            stem,
+                            "bar"
+                                | "zip"
+                                | "post"
+                                | "area"
+                                | "country"
+                                | "source"
+                                | "dress"
+                                | "html"
+                                | "uni"
+                                | "morse"
+                        )
+                })
+                || k.strip_suffix("phrase")
+                    .is_some_and(|stem| {
+                        stem.len() >= 3 && !matches!(stem, "catch" | "para")
+                    })
+        }
+        core(k) || {
+            let base = base_form(k);
+            base != k && core(base)
+        }
+    }
+    fn weak_segment(seg: &str) -> bool {
+        WEAK.contains(&seg) || WEAK.contains(&base_form(seg))
     }
     fn credential_key(token: &str) -> bool {
         // Segment identity: split on non-alphanumerics and
@@ -381,9 +460,7 @@ fn redact_detail(text: &str) -> String {
             return true;
         }
         if segments.len() <= 1 {
-            return segments
-                .first()
-                .is_some_and(|seg| NEEDLES.contains(&seg.as_str()));
+            return segments.first().is_some_and(|seg| credential_folded(seg));
         }
         // Multi-segment label: a needle as the last segment
         // judges (user-password, session-cookie); a strong
@@ -393,14 +470,14 @@ fn redact_detail(text: &str) -> String {
         // segment (cookie-value, session-id, not
         // cookie-recipe, session-count, pass-through).
         segments.iter().enumerate().any(|(i, seg)| {
-            if !NEEDLES.contains(&seg.as_str()) {
+            if !credential_folded(seg) {
                 return false;
             }
             match segments.get(i + 1) {
                 None => true,
                 Some(next) if TOPIC.contains(&next.as_str()) => false,
-                Some(next) if WEAK.contains(&seg.as_str()) => {
-                    MATERIAL.contains(&next.as_str()) || NEEDLES.contains(&next.as_str())
+                Some(next) if weak_segment(seg) => {
+                    MATERIAL.contains(&next.as_str()) || credential_folded(next)
                 }
                 Some(_) => true,
             }
@@ -536,12 +613,63 @@ fn redact_detail(text: &str) -> String {
                 }
                 let next = &rest[cursor + gap_len..];
                 let next_end = word_end(next);
-                if next_end == 0 || credential_key(&next[..next_end]) {
+                // A material word that completes a compound
+                // key joins it (auth key, api key, master
+                // key) even though bare key now judges on
+                // its own; any other credential word is
+                // judged on its own, never swallowed.
+                let candidate = format!("{joined}{}", folded(&next[..next_end]));
+                if next_end == 0
+                    || (credential_key(&next[..next_end])
+                        && !(MATERIAL.contains(&folded(&next[..next_end]).as_str())
+                            && credential_folded(&candidate)))
+                {
                     break;
                 }
                 joined.push_str(&folded(&next[..next_end]));
                 cursor += gap_len + next_end;
-                if credential_folded(&joined) && (!is_key || NEEDLES.contains(&joined.as_str())) {
+                // Split-word joining is stem-judged, so two
+                // benign words that merely glue into a
+                // key/code/phrase ending (banana hockey)
+                // never become a key: the joined form must
+                // be an exact needle, start from a needle,
+                // or be a credential stem plus key/code/
+                // phrase (verification code, seed phrase,
+                // master key, factor code).
+                let stem_join = matches!(
+                    folded(&next[..next_end]).as_str(),
+                    "key" | "code" | "phrase"
+                ) && matches!(
+                    folded(first).as_str(),
+                    "api"
+                        | "private"
+                        | "public"
+                        | "verification"
+                        | "seed"
+                        | "reset"
+                        | "backup"
+                        | "master"
+                        | "ssh"
+                        | "gpg"
+                        | "encryption"
+                        | "signing"
+                        | "recovery"
+                        | "security"
+                        | "login"
+                        | "confirmation"
+                        | "factor"
+                        | "host"
+                        | "device"
+                        | "license"
+                        | "product"
+                        | "activation"
+                );
+                if credential_folded(&joined)
+                    && (!is_key || NEEDLES.contains(&joined.as_str()))
+                    && (NEEDLES.contains(&joined.as_str())
+                        || credential_folded(&folded(first))
+                        || stem_join)
+                {
                     key_end = cursor;
                     is_key = true;
                     break;
@@ -588,6 +716,21 @@ fn redact_detail(text: &str) -> String {
                     && matches!(folded(v_word).as_str(), "bearer" | "basic")
                     && quoted_end(value).is_none();
                 let after_word_end = word_end(after_value);
+                let first_folded = folded(first);
+                // Weak context / plural key plus an alphabetic
+                // phrase is prose (cookie banner shown, pin
+                // drop location, key feature list, tokens
+                // expire soon, passwords are hashed); its
+                // whitespace credential value must be
+                // credential-shaped, assignment always
+                // redacts. Pinned boundary, not hidden.
+                let weak_context = is_key
+                    && key_end == first_end
+                    && (matches!(
+                        base_form(&first_folded),
+                        "cookie" | "session" | "otp" | "auth" | "pin" | "key"
+                    ) || (first_folded.ends_with('s')
+                        && credential_folded(base_form(&first_folded))));
                 let prose = scheme_marker
                     || (!has_assignment_sep
                         && folded(first) != "bearer"
@@ -609,7 +752,20 @@ fn redact_detail(text: &str) -> String {
                                                 .as_str(),
                                             "are" | "is" | "was" | "were" | "have"
                                                 | "has" | "been"
-                                        ))))));
+                                        ))
+                                    // Copula plus participle is
+                                    // prose (token is stored);
+                                    // copula plus a plain word
+                                    // still redacts.
+                                    || (matches!(
+                                        folded(v_word).as_str(),
+                                        "are" | "is" | "was" | "were" | "have" | "has"
+                                            | "been"
+                                    ) && folded(&after_value[..after_word_end])
+                                        .ends_with("ed"))
+                                    || (weak_context
+                                        && !MATERIAL.contains(&folded(v_word).as_str())
+                                        && !credential_key(v_word))))));
                 if prose && credential_key(v_word) {
                     // Prose about credentials (basic
                     // credentials are stored): copy the
@@ -663,7 +819,10 @@ fn redact_detail(text: &str) -> String {
 /// position fails closed: it becomes an assignment
 /// separator, so password%zzhunter2 and password&#zz;hunter2
 /// redact instead of copying through; malformed escapes
-/// elsewhere (100% sure) stay exact.
+/// elsewhere (100% sure) stay exact. Fullwidth compatibility
+/// separators fold to their ASCII twins before judgement, so
+/// password with a fullwidth equals/colon redacts like the
+/// ASCII spelling; fullwidth letters stay as written.
 fn decode_encoded_joiners(text: &str) -> String {
     fn printable(code: u32) -> Option<char> {
         char::from_u32(code).filter(|c| matches!(c, ' '..='~' | '\t'))
@@ -704,6 +863,38 @@ fn decode_encoded_joiners(text: &str) -> String {
         let mut i = 0;
         while i < bytes.len() {
             let rest = &text[i..];
+            // Fullwidth compatibility separator folds to its
+            // ASCII twin (equals, colon, plus, comma,
+            // semicolon, brackets, hyphen, underscore, dot,
+            // percent, ampersand, ideographic space).
+            if let Some(c) = rest.chars().next() {
+                let folded = match c {
+                    '\u{ff1d}' => Some('='),
+                    '\u{ff1a}' => Some(':'),
+                    '\u{ff0b}' => Some('+'),
+                    '\u{ff0c}' => Some(','),
+                    '\u{ff1b}' => Some(';'),
+                    '\u{ff08}' => Some('('),
+                    '\u{ff09}' => Some(')'),
+                    '\u{ff3b}' => Some('['),
+                    '\u{ff3d}' => Some(']'),
+                    '\u{ff5b}' => Some('{'),
+                    '\u{ff5d}' => Some('}'),
+                    '\u{ff0d}' => Some('-'),
+                    '\u{ff3f}' => Some('_'),
+                    '\u{ff0e}' => Some('.'),
+                    '\u{ff05}' => Some('%'),
+                    '\u{ff06}' => Some('&'),
+                    '\u{3000}' => Some(' '),
+                    _ => None,
+                };
+                if let Some(folded) = folded {
+                    out.push(folded);
+                    i += c.len_utf8();
+                    changed = true;
+                    continue;
+                }
+            }
             // Percent escape.
             if rest.starts_with('%') {
                 if i + 3 <= bytes.len() {
@@ -810,9 +1001,14 @@ fn decode_encoded_joiners(text: &str) -> String {
             break;
         };
         let before = &rest[..pos];
+        // Advance past the separator char itself, however
+        // wide it is: a multibyte char immediately before a
+        // malformed escape must not land inside that char.
         let word_start = before
-            .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
-            .map(|p| p + 1)
+            .char_indices()
+            .rev()
+            .find(|(_, c)| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+            .map(|(p, c)| p + c.len_utf8())
             .unwrap_or(0);
         let word = &before[word_start..];
         // Probe the word as a key through the same
@@ -878,23 +1074,33 @@ fn bounded_detail(text: &str, max_chars: usize) -> String {
 
 /// Redact one argv for Debug: credential material inside an
 /// argument, and the argument(s) following a credential key
-/// or bearer/basic marker, never echo. A key-only credential
-/// arg (--password, --pass, --otp, --cookie, password)
-/// redacts every following plain element as one multi-word
-/// passphrase (["password", "correct", "horse"] redacts
-/// both words), stopping at a flag or assignment element,
-/// which is then judged on its own; that plain-tail extent
-/// is the pinned fail-closed boundary. A marker-only arg
-/// (Basic, Bearer) redacts exactly the following element.
-/// A space-containing key arg carries its value inside the
-/// same element (password hunter2, pass hunter2) and does
-/// not consume the following benign element.
+/// or bearer/basic marker, never echo. Key-only judgement
+/// runs on the decoded form, so encoded key/marker args
+/// (--pass%77ord, --password%zz, --bear%65r) consume their
+/// following element like their literal twins, while benign
+/// encoded args (--pass%61ge, hello) stay verbatim and
+/// consume nothing. A key-only credential arg (--password,
+/// --pass, --otp, --cookie, password) redacts the following
+/// element whatever its shape, dash-leading included
+/// (["password", "-hunter2"]), then every following plain
+/// element as one multi-word passphrase (["password",
+/// "correct", "horse"] redacts both words), stopping at a
+/// later flag or assignment element, which is then judged
+/// on its own; that extent is the pinned fail-closed
+/// boundary. A marker-only arg (Basic, Bearer) redacts
+/// exactly the following element. A space-containing key
+/// arg carries its value inside the same element (password
+/// hunter2, pass hunter2) and does not consume the
+/// following benign element.
 fn bounded_argv(argv: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     // Following elements to redact: one for a marker,
-    // plain-tail passphrase extent for a credential key.
+    // passphrase extent for a credential key. The first
+    // passphrase element is the value position and redacts
+    // whatever its shape; later plain elements continue it.
     let mut redact_one = false;
     let mut redact_passphrase = false;
+    let mut passphrase_started = false;
     for arg in argv.iter().take(8) {
         if redact_one {
             out.push("[redacted]".to_string());
@@ -902,41 +1108,71 @@ fn bounded_argv(argv: &[String]) -> Vec<String> {
             continue;
         }
         if redact_passphrase {
+            if !passphrase_started {
+                out.push("[redacted]".to_string());
+                passphrase_started = true;
+                continue;
+            }
             let plain = !arg.starts_with('-') && !arg.contains(['=', ':']);
             if plain {
                 out.push("[redacted]".to_string());
                 continue;
             }
             redact_passphrase = false;
+            passphrase_started = false;
         }
-        if arg.len() > 256 {
-            out.push(bounded_detail(arg, 128));
-            continue;
-        }
-        let trimmed = arg.trim_start_matches('-');
-        let key = trimmed.split(['=', ':']).next().unwrap_or("");
+        let detail = bounded_detail(arg, 128);
+        // Judge key-only shape on the decoded, separator-
+        // folded form, bounded like the detail sink.
+        let separated: String = arg
+            .chars()
+            .take(576)
+            .map(|c| {
+                if c.is_control() || is_invisible_char(c) {
+                    ' '
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let judged = decode_encoded_joiners(&sanitize(&separated, 256));
+        let trimmed = judged.trim().trim_start_matches('-');
+        let key = trimmed
+            .split(|c: char| matches!(c, '=' | ':' | '+' | ' ' | '\t'))
+            .next()
+            .unwrap_or("");
         let folded_key: String = key
             .chars()
             .filter(|c| c.is_ascii_alphanumeric())
             .map(|c| c.to_ascii_lowercase())
             .collect();
         let marker = matches!(folded_key.as_str(), "bearer" | "basic");
-        if !arg.contains(['=', ':'])
-            && (marker || redact_detail(&format!("{key} hunter2")) != format!("{key} hunter2"))
-        {
-            let detail = bounded_detail(arg, 128);
-            if detail == arg.trim() {
-                // Key-only arg: the value is in the
-                // following element(s).
-                if marker {
-                    redact_one = true;
-                } else {
-                    redact_passphrase = true;
-                }
+        // Key-only shape: nothing after the key but trailing
+        // separators. A value inside the same element,
+        // spaced or assigned, is judged in place by the
+        // detail sink and consumes nothing.
+        let after_key = &trimmed[key.len()..];
+        let key_only = after_key
+            .chars()
+            .all(|c| matches!(c, '=' | ':' | '+' | '-' | '_' | '.'));
+        let credential =
+            !key.is_empty() && redact_detail(&format!("{key} hunter2")) != format!("{key} hunter2");
+        if key_only && (marker || credential) {
+            if marker {
+                redact_one = true;
+            } else {
+                redact_passphrase = true;
+                passphrase_started = false;
             }
             out.push(detail);
+        } else if detail.contains("[redacted]")
+            || arg.chars().count() > 128
+            || arg.chars().any(|c| c.is_control() || is_invisible_char(c))
+        {
+            out.push(detail);
         } else {
-            out.push(bounded_detail(arg, 128));
+            // Benign arg verbatim, encoded spelling included.
+            out.push(arg.trim().to_string());
         }
     }
     out
@@ -5854,6 +6090,125 @@ mod accounts_hardening_tests {
         assert!(debug.contains("[redacted]"));
         // Backlog owed, owner chief/hardware; shell suite
         // and real-hardware smoke not claimed done.
+        assert!(TESTING_BACKLOG_OWED.contains("chief/hardware"));
+    }
+
+    #[test]
+    fn accounts5_panic_encoded_argv_neighbours_fullwidth_pins() {
+        // Panic first: a multibyte char immediately before a
+        // malformed escape must not crash; benign stays
+        // exact, the credential shape redacts.
+        for (input, expected) in [
+            ("\u{e9}%zz", "\u{e9}%zz"),
+            ("\u{e9}&zz", "\u{e9}&zz"),
+            ("password=\u{e9}%zz", "password=[redacted]"),
+            ("password \u{e9}%zz tail", "password [redacted]"),
+            // Plural/digit-suffixed neighbours judge like
+            // their base; benign prose twins stay exact.
+            ("passwords=hunter2", "passwords=[redacted]"),
+            ("secrets=hunter2", "secrets=[redacted]"),
+            ("tokens=abc123", "tokens=[redacted]"),
+            ("cookies=value123", "cookies=[redacted]"),
+            ("sessions=hunter2", "sessions=[redacted]"),
+            ("auths=hunter2", "auths=[redacted]"),
+            ("pwd2=hunter2", "pwd2=[redacted]"),
+            ("pass2=hunter2", "pass2=[redacted]"),
+            ("otp2=123456", "otp2=[redacted]"),
+            ("passwords are hashed", "passwords are hashed"),
+            ("tokens expire soon", "tokens expire soon"),
+            ("session timeout = 30", "session timeout = 30"),
+            // Code/phrase compounds and short factor keys.
+            ("verificationcode=123456", "verificationcode=[redacted]"),
+            ("resetcode=123456", "resetcode=[redacted]"),
+            ("backupcode=value123", "backupcode=[redacted]"),
+            ("seedphrase=correct horse", "seedphrase=[redacted]"),
+            ("mnemonic=correct horse", "mnemonic=[redacted]"),
+            ("mfa=123456", "mfa=[redacted]"),
+            ("2fa=123456", "2fa=[redacted]"),
+            ("verification code 123456", "verification code [redacted]"),
+            ("seed phrase correct horse", "seed phrase [redacted]"),
+            // Key compounds and bare key; ordinary bearers
+            // of key/code/phrase endings stand exact.
+            ("sshkey=hunter2", "sshkey=[redacted]"),
+            ("gpgkey=hunter2", "gpgkey=[redacted]"),
+            ("encryptionkey=hunter2", "encryptionkey=[redacted]"),
+            ("signingkey=hunter2", "signingkey=[redacted]"),
+            ("masterkey=hunter2", "masterkey=[redacted]"),
+            ("keystore=hunter2", "keystore=[redacted]"),
+            ("keypair=hunter2", "keypair=[redacted]"),
+            ("key=hunter2", "key=[redacted]"),
+            ("key hunter2", "key [redacted]"),
+            ("master key hunter2", "master key [redacted]"),
+            ("key feature list", "key feature list"),
+            (
+                "monkey=banana hockey=ice barcode=123",
+                "monkey=banana hockey=ice barcode=123",
+            ),
+            (
+                "zipcode=12345 catchphrase=hello keyboard=us",
+                "zipcode=12345 catchphrase=hello keyboard=us",
+            ),
+            // Weak-context alphabetic phrase is prose,
+            // pinned boundary; credential-shaped values
+            // still redact.
+            ("cookie banner shown", "cookie banner shown"),
+            ("pin drop location", "pin drop location"),
+            ("cookie value123", "cookie [redacted]"),
+            ("pin 1234", "pin [redacted]"),
+            // Fullwidth compatibility separators judge like
+            // their ASCII twins.
+            ("password\u{ff1d}hunter2", "password=[redacted]"),
+            ("password\u{ff1a}hunter2", "password:[redacted]"),
+            ("token\u{ff1d}abc123", "token=[redacted]"),
+            ("author\u{ff1d}alice", "author=alice"),
+        ] {
+            assert_eq!(bounded_detail(input, 200), expected, "{input:?}");
+        }
+
+        // Encoded key-only argv args consume the following
+        // element like literal twins; benign encoded args
+        // stay verbatim and consume nothing; a dash-leading
+        // first passphrase element redacts, a later flag
+        // stands.
+        let argv =
+            |items: &[&str]| bounded_argv(&items.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(
+            argv(&["--pass%77ord", "hunter2"]),
+            ["--password", "[redacted]"]
+        );
+        assert_eq!(
+            argv(&["--password%zz", "hunter2"]),
+            ["--password=", "[redacted]"]
+        );
+        assert_eq!(argv(&["--otp%zz", "123456"]), ["--otp=", "[redacted]"]);
+        assert_eq!(argv(&["pass%77ord", "hunter2"]), ["password", "[redacted]"]);
+        assert_eq!(
+            argv(&["--bear%65r", "abc123", "benign"]),
+            ["--bearer", "[redacted]", "benign"]
+        );
+        assert_eq!(
+            argv(&["--pass%61ge", "west", "hello"]),
+            ["--pass%61ge", "west", "hello"]
+        );
+        assert_eq!(
+            argv(&["password", "-hunter2", "--verbose"]),
+            ["password", "[redacted]", "--verbose"]
+        );
+        assert_eq!(
+            argv(&["--passwords", "hunter2"]),
+            ["--passwords", "[redacted]"]
+        );
+        assert_eq!(argv(&["--key", "hunter2"]), ["--key", "[redacted]"]);
+        assert_eq!(argv(&["--mfa", "123456"]), ["--mfa", "[redacted]"]);
+        assert_eq!(argv(&["--2fa", "123456"]), ["--2fa", "[redacted]"]);
+        assert_eq!(argv(&["--sshkey", "hunter2"]), ["--sshkey", "[redacted]"]);
+        assert_eq!(
+            argv(&["--monkey", "banana", "hello"]),
+            ["--monkey", "banana", "hello"]
+        );
+        assert_eq!(argv(&["\u{e9}%zz", "hello"]), ["\u{e9}%zz", "hello"]);
+        // Backlog owed, owner chief/hardware; full shell
+        // suite and real-hardware smoke not claimed done.
         assert!(TESTING_BACKLOG_OWED.contains("chief/hardware"));
     }
 }
