@@ -693,6 +693,26 @@ and does not imply that every planned asset shipped.
       the palette path works. Hands-on smoke in a
       real desktop session is still owed, so this box
       stays unchecked.)
+      (2026-12-31 Ctrl+Shift+V fix partial, main
+      `5e745278f`: the shadowing gap above is fixed —
+      the Ctrl+Shift+V preview arm now precedes the
+      plain Ctrl+V paste arm in `crates/app/src/main.rs`
+      (Alt+V paste-as-file precedence preserved), with a
+      key-routing regression test
+      (`ctrl_shift_v_toggles_preview_not_paste`, passed).
+      Real-binary proof: offline release `crabbyfiles`
+      under Xvfb 1280x800, fresh HOME, wizard
+      suppressed, alpha/beta fixture, synthetic X11
+      `XSendEvent` keys, raw-frame SHA-256 hashes plus
+      `settings.toml` assertions, run twice: 7/7 checks
+      both runs — Ctrl+Shift+V closed the preview pane
+      (frame changed, `preview_pane = false`
+      persisted), Ctrl+Shift+V again reopened it (exact
+      baseline frame hash restored, `preview_pane =
+      true` persisted), plain Ctrl+V did not toggle
+      the pane, alive at end (RSS 29,860 / 29,804 kB).
+      Hands-on smoke in a real desktop session is
+      still owed, so this box stays unchecked.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
