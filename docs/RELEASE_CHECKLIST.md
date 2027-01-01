@@ -1160,6 +1160,46 @@ and does not imply that every planned asset shipped.
       this box stays unchecked; the
       icon-cache `index.theme` gap named
       earlier also remains.)
+      (2026-12-31 real-binary
+      operation-journal-depth partial,
+      main `ccd62ad02`: offline release
+      `crabbyfiles` (cargo-fresh) under
+      Xvfb 1280x800, fresh HOME, wizard
+      suppressed, index/nearby/watch
+      disabled, alpha/beta fixture,
+      synthetic X11 `XSendEvent` keys,
+      raw-frame SHA-256 hashes and
+      on-disk assertions, run twice with
+      identical outcomes, 12/12 checks
+      both runs — typeahead-selected
+      `alpha.txt` plus F2 renamed it to
+      `renamed.txt` byte-identical, and
+      `~/.local/share/crabbyfiles/operation-journal.txt`
+      recorded the committed rename
+      transaction (hex-encoded paths),
+      command palette "Operation journal"
+      opened the dialog (frame changed),
+      Right cycled the All/Recovery/
+      Undoable filters through three
+      distinct frames back to the exact
+      dialog frame, U armed the undo
+      confirmation (frame changed, disk
+      unchanged) and Escape disarmed it
+      back to the exact dialog frame,
+      U U executed the journal undo
+      restoring `alpha.txt`
+      byte-identical with the journal
+      state recorded undone, Y Y
+      executed the journal redo
+      reapplying the rename with the
+      journal state recorded redone,
+      Escape closed, alive at end (RSS
+      29,844 / 29,912 kB). Hands-on
+      smoke in a real desktop session
+      is still owed, so this box stays
+      unchecked; the icon-cache
+      `index.theme` gap named earlier
+      also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
