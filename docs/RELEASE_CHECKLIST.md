@@ -4002,6 +4002,36 @@ and does not imply that every planned asset shipped.
       is still owed, so this box stays unchecked; the
       icon-cache `index.theme` gap named earlier also
       remains.)
+      (2027-01-01 topbar-view-pointer-depth partial,
+      main `721edb894`: offline release `crabbyfiles`
+      cargo-fresh under Xvfb 1280x800, fresh HOME, wizard
+      suppressed, index/nearby/watch disabled, scratch
+      fixture alpha 104,000 B / beta 84,000 B + sub/inner
+      97,500 B, synthetic X11 `XSendEvent` button-1
+      clicks on the top-bar view buttons (centers
+      calibrated from the persisted view each click
+      produced: List x=535, Grid x=634, Columns x=721,
+      Gallery x=801, y=21), raw-frame SHA-256 hashes
+      (ffmpeg x11grab grayscale), external settings.toml
+      readback, and on-disk assertions, run twice with
+      identical outcomes: 12/12 checks both runs —
+      baseline stable, Grid click frame distinct with
+      `view = "grid"` persisted, Columns click distinct
+      with `view = "columns"`, Gallery click distinct
+      with `view = "gallery"`, List click distinct with
+      `view = "list"`, settled stable, fixture
+      byte-identical, alive at end (RSS 28,760 /
+      28,692 kB). Correction to the claim plan: the
+      layout-derived centers landed one button over, so
+      centers were calibrated from the persisted view
+      and the calibrated centers recorded here. Frame
+      hashes differ between runs because the scratch
+      path shown differs; outcomes are the identical
+      part. This closes the top-bar view-button pointer
+      gap (keyboard view switches measured earlier).
+      Hands-on smoke in a real desktop session is still
+      owed, so this box stays unchecked; the icon-cache
+      `index.theme` gap named earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
