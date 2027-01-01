@@ -1526,3 +1526,238 @@ mod notify_plan_tests {
         assert_eq!(plan.expire, ExpirePlan::AtMs(5_100));
     }
 }
+
+// ------------------------------------------------------------ notification queue digest
+
+/// Scan bound for the queue digest: the live center caps
+/// far below this, so anything past it is a forged or
+/// restored-flood slice and is truncated, not walked.
+pub const MAX_QUEUE_DIGEST_ITEMS: usize = 4_096;
+/// A live notification expiring within this window is
+/// reported as expiring soon.
+pub const QUEUE_EXPIRING_SOON_MS: i64 = 60_000;
+
+/// The one-line state of the queue, worst first: a
+/// critical unread outranks an expired-pending tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueueHeadline {
+    Empty,
+    AllRead,
+    Unread,
+    CriticalUnread,
+    ExpiredPending,
+}
+
+/// Read-only counts digest of the notification queue for
+/// a status line or tray badge. No app, title, body,
+/// category, icon, or sender text is read, let alone
+/// echoed; action lists are judged by length only, so a
+/// forged item cannot make the digest walk its strings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NotificationQueueDigest {
+    pub scanned: usize,
+    pub truncated: bool,
+    pub unread: usize,
+    pub critical_unread: usize,
+    /// Past `expires_at_ms` but still present: the next
+    /// tick owes their expiry.
+    pub expired_pending: usize,
+    pub expiring_soon: usize,
+    pub never_expires: usize,
+    pub resident: usize,
+    pub transient: usize,
+    pub with_actions: usize,
+    /// Items carrying more actions than the center keeps.
+    pub over_action_cap: usize,
+    pub duplicate_ids: usize,
+    /// Unread non-critical items Do Not Disturb is hiding.
+    pub suppressed_by_dnd: usize,
+    pub next_expiry_in_ms: Option<i64>,
+    pub oldest_unread_age_secs: Option<i64>,
+    pub headline: QueueHeadline,
+}
+
+/// Digest `items` (newest first, as the center holds
+/// them) at `now_ms` / `now_unix`. Pure and total.
+pub fn plan_notification_queue(
+    items: &[Notification],
+    now_ms: i64,
+    now_unix: i64,
+    do_not_disturb: bool,
+) -> NotificationQueueDigest {
+    let truncated = items.len() > MAX_QUEUE_DIGEST_ITEMS;
+    let scanned_items = &items[..items.len().min(MAX_QUEUE_DIGEST_ITEMS)];
+
+    let (mut unread, mut critical_unread) = (0usize, 0usize);
+    let (mut expired_pending, mut expiring_soon, mut never_expires) = (0usize, 0usize, 0usize);
+    let (mut resident, mut transient) = (0usize, 0usize);
+    let (mut with_actions, mut over_action_cap, mut suppressed_by_dnd) = (0usize, 0usize, 0usize);
+    let mut next_expiry_in_ms: Option<i64> = None;
+    let mut oldest_unread_age_secs: Option<i64> = None;
+    let mut ids: Vec<u64> = Vec::with_capacity(scanned_items.len());
+
+    for item in scanned_items {
+        ids.push(item.id);
+        if !item.read {
+            unread = unread.saturating_add(1);
+            if item.urgency == Urgency::Critical {
+                critical_unread = critical_unread.saturating_add(1);
+            } else if do_not_disturb {
+                suppressed_by_dnd = suppressed_by_dnd.saturating_add(1);
+            }
+            // A future created time is clock skew: age
+            // clamps to zero, never negative or inflated.
+            let age = now_unix.saturating_sub(item.created_unix).max(0);
+            oldest_unread_age_secs = Some(match oldest_unread_age_secs {
+                Some(cur) => cur.max(age),
+                None => age,
+            });
+        }
+        match item.expires_at_ms {
+            None => never_expires = never_expires.saturating_add(1),
+            Some(at) if at <= now_ms => {
+                expired_pending = expired_pending.saturating_add(1);
+            }
+            Some(at) => {
+                let in_ms = at.saturating_sub(now_ms);
+                if in_ms <= QUEUE_EXPIRING_SOON_MS {
+                    expiring_soon = expiring_soon.saturating_add(1);
+                }
+                next_expiry_in_ms = Some(match next_expiry_in_ms {
+                    Some(cur) => cur.min(in_ms),
+                    None => in_ms,
+                });
+            }
+        }
+        if item.resident {
+            resident = resident.saturating_add(1);
+        }
+        if item.transient {
+            transient = transient.saturating_add(1);
+        }
+        if !item.actions.is_empty() {
+            with_actions = with_actions.saturating_add(1);
+        }
+        if item.actions.len() > 3 {
+            over_action_cap = over_action_cap.saturating_add(1);
+        }
+    }
+
+    ids.sort_unstable();
+    let unique_ids = ids
+        .iter()
+        .zip(ids.iter().skip(1))
+        .filter(|(a, b)| a != b)
+        .count()
+        + usize::from(!ids.is_empty());
+    let duplicate_ids = scanned_items.len().saturating_sub(unique_ids);
+
+    let headline = if scanned_items.is_empty() {
+        QueueHeadline::Empty
+    } else if critical_unread > 0 {
+        QueueHeadline::CriticalUnread
+    } else if expired_pending > 0 {
+        QueueHeadline::ExpiredPending
+    } else if unread > 0 {
+        QueueHeadline::Unread
+    } else {
+        QueueHeadline::AllRead
+    };
+
+    NotificationQueueDigest {
+        scanned: scanned_items.len(),
+        truncated,
+        unread,
+        critical_unread,
+        expired_pending,
+        expiring_soon,
+        never_expires,
+        resident,
+        transient,
+        with_actions,
+        over_action_cap,
+        duplicate_ids,
+        suppressed_by_dnd,
+        next_expiry_in_ms,
+        oldest_unread_age_secs,
+        headline,
+    }
+}
+
+impl NotificationQueueDigest {
+    pub fn summary_lines(&self) -> Vec<String> {
+        let mut lines = Vec::with_capacity(2);
+        lines.push(format!(
+            "notifications: {:?}, {} unread ({} critical), {} expired pending, {} expiring soon",
+            self.headline,
+            self.unread,
+            self.critical_unread,
+            self.expired_pending,
+            self.expiring_soon
+        ));
+        if let Some(in_ms) = self.next_expiry_in_ms {
+            lines.push(format!("next expiry in {}ms", in_ms));
+        }
+        lines
+    }
+}
+
+#[cfg(test)]
+mod queue_digest_tests {
+    use super::*;
+
+    fn item(id: u64, urgency: Urgency, read: bool, created: i64) -> Notification {
+        let mut n = Notification::new(id, "app", "hidden-title", "hidden-body", urgency, created);
+        n.read = read;
+        n
+    }
+
+    #[test]
+    fn queue_digest_counts_without_echoing_text() {
+        let mut critical = item(1, Urgency::Critical, false, 900);
+        critical.expires_at_ms = Some(1_030_000);
+        critical.resident = true;
+        let mut expired = item(2, Urgency::Normal, false, 800);
+        expired.expires_at_ms = Some(999_000);
+        expired.transient = true;
+        let read = item(3, Urgency::Low, true, 700);
+        let d = plan_notification_queue(&[critical, expired, read], 1_000_000, 1_000, true);
+        assert_eq!(d.headline, QueueHeadline::CriticalUnread);
+        assert_eq!(
+            (d.unread, d.critical_unread, d.suppressed_by_dnd),
+            (2, 1, 1)
+        );
+        assert_eq!(
+            (d.expired_pending, d.expiring_soon, d.never_expires),
+            (1, 1, 1)
+        );
+        assert_eq!(d.next_expiry_in_ms, Some(30_000));
+        assert_eq!(d.oldest_unread_age_secs, Some(200));
+        let joined = d.summary_lines().join("\n");
+        assert!(!joined.contains("hidden-title") && !joined.contains("hidden-body"));
+    }
+
+    #[test]
+    fn empty_and_all_read_headlines() {
+        let empty = plan_notification_queue(&[], 0, 0, false);
+        assert_eq!(empty.headline, QueueHeadline::Empty);
+        assert_eq!(empty.next_expiry_in_ms, None);
+        let read = item(1, Urgency::Normal, true, 10);
+        let d = plan_notification_queue(&[read], 0, 20, false);
+        assert_eq!(d.headline, QueueHeadline::AllRead);
+        assert_eq!(d.oldest_unread_age_secs, None);
+    }
+
+    #[test]
+    fn forged_flood_is_truncated_and_duplicates_counted() {
+        let items: Vec<Notification> = (0..10_000)
+            .map(|_| item(7, Urgency::Normal, false, i64::MAX))
+            .collect();
+        let d = plan_notification_queue(&items, 1_000, 1_000, false);
+        assert!(d.truncated);
+        assert_eq!(d.scanned, MAX_QUEUE_DIGEST_ITEMS);
+        assert_eq!(d.duplicate_ids, MAX_QUEUE_DIGEST_ITEMS - 1);
+        // Future created times clamp to age zero.
+        assert_eq!(d.oldest_unread_age_secs, Some(0));
+    }
+}
