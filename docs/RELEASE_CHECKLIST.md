@@ -2243,6 +2243,44 @@ and does not imply that every planned asset shipped.
       this box stays unchecked; the
       icon-cache `index.theme` gap named
       earlier also remains.)
+      (2027-01-01 extract-selected-depth
+      proof, main `39f95d1df`: offline
+      release `crabbyfiles` (cargo-fresh)
+      under Xvfb 1280x800, fresh HOME,
+      wizard suppressed, index/nearby/
+      watch disabled, seeded `bundle.zip`
+      fixture with two entries
+      (`alpha.txt`, `beta.txt`, distinct
+      marker bytes), synthetic X11
+      `XSendEvent` keys, raw-frame
+      SHA-256 hashes (ffmpeg x11grab,
+      grayscale) and on-disk assertions,
+      run twice with identical outcomes,
+      10/10 checks both runs — baseline
+      frame stable across two captures,
+      typeahead plus Enter opened the
+      archive browser (frame changed),
+      Down selected the `beta.txt` row
+      (frame changed), Ctrl+E (Extract
+      Selected from Archive) extracted
+      `beta.txt` beside the archive
+      byte-identical to its entry while
+      `alpha.txt` was not extracted, the
+      ZIP itself stayed byte-identical,
+      Escape closed the archive (frame
+      changed), alive at end (RSS 30,056
+      / 30,004 kB). Frame hashes differ
+      between runs because the scratch
+      path shown in the window differs;
+      outcomes are the identical part.
+      Extract-all and extract-to-folder
+      were measured earlier; multi-row
+      selection was not exercised here.
+      Hands-on smoke in a real desktop
+      session is still owed, so this box
+      stays unchecked; the icon-cache
+      `index.theme` gap named earlier
+      also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
