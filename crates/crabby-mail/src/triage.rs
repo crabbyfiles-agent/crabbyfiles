@@ -457,16 +457,29 @@ pub struct SenderList {
 }
 
 pub(crate) fn normalize_sender_entry(entry: &str) -> Option<String> {
-    let e = entry.trim().trim_start_matches('@').to_ascii_lowercase();
-    if e.is_empty()
-        || e.len() > 254
-        || e.contains([' ', '\t', '\n', '\r', '<', '>'])
-        // Control/format characters (ESC, bidi overrides,
-        // zero-width marks) in the local part would be
-        // stored and later echoed into dialogs, notices
-        // and the clipboard; refuse them at the door.
-        || e.chars()
-            .any(|c| c.is_control() || foundation::text::is_format_char(c))
+    // Cap before allocating: an entry longer than 254
+    // bytes can never be stored, so an agent-supplied
+    // string of any size is refused without copying it
+    // whole into a lowercased allocation first.
+    let trimmed = entry.trim().trim_start_matches('@');
+    if trimmed.is_empty() || trimmed.len() > 254 {
+        return None;
+    }
+    let e = trimmed.to_ascii_lowercase();
+    if e.contains(['<', '>'])
+        // Whitespace of any kind (ASCII space/tab, NBSP,
+        // ideographic space, narrow NBSP, Ogham space),
+        // control characters and format characters (ESC,
+        // bidi overrides, zero-width marks) in the local
+        // part would be stored and later echoed into
+        // dialogs, notices and the clipboard, and display
+        // cleaning would rewrite them into a different
+        // address than the stored one, breaking the
+        // round-trip back into plan/apply/remove. Refuse
+        // them all at the door.
+        || e.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || foundation::text::is_format_char(c)
+        })
     {
         return None;
     }

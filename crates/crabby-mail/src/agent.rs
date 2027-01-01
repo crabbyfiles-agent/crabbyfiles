@@ -3785,11 +3785,15 @@ impl AgentApi {
             );
             return Err(e);
         }
-        let mut out = crate::leap35::sender_entries(&self.store);
-        // Display sink: never hand back raw hostile strings.
-        for row in &mut out {
-            row.entry = crate::leap35::clean(&row.entry, 254);
-        }
+        // `row.entry` is actionable identity, not display
+        // text: stored entries are normalized (no control,
+        // format or whitespace characters can be stored),
+        // and the agent feeds the entry back into
+        // sender_plan/sender_apply, so it must round-trip
+        // exactly. Cleaning here would rewrite it into a
+        // different address that removes nothing. Display
+        // sinks (summary, dialog, clipboard) still clean.
+        let out = crate::leap35::sender_entries(&self.store);
         self.log(
             now,
             "sender_list",
@@ -3819,14 +3823,24 @@ impl AgentApi {
             );
             return Err(e);
         }
-        let mut out = match kind.trim().to_ascii_lowercase().as_str() {
-            "block" => crate::leap35::block_candidates(&self.store, limit),
-            "rescue" => crate::leap35::rescue_candidates(&self.store, limit),
+        // Allocation-free compare: a kind string of any
+        // size is never lowercased whole just to refuse it.
+        let kind = kind.trim();
+        let mut out = if kind.eq_ignore_ascii_case("block") {
+            crate::leap35::block_candidates(&self.store, limit)
+        } else if kind.eq_ignore_ascii_case("rescue") {
+            crate::leap35::rescue_candidates(&self.store, limit)
+        } else {
             // Never echo the untrusted input back.
-            _ => return Err("unknown sender candidate kind (block|rescue)".to_string()),
+            return Err("unknown sender candidate kind (block|rescue)".to_string());
         };
         for cand in &mut out {
-            cand.email = crate::leap35::clean(&cand.email, 320);
+            // `cand.email` is actionable identity (only
+            // senders that normalize as an entry are ever
+            // listed) and must round-trip exactly into
+            // sender_plan/sender_apply; cleaning it would
+            // hand back a benign twin of a hostile sender.
+            // The display name is not identity: clean it.
             cand.name = crate::leap35::clean(&cand.name, 80);
         }
         self.log(
@@ -6628,6 +6642,17 @@ mod tests {
         let candidates = api.sender_candidates("block", 10, now).unwrap();
         assert!(!candidates.is_empty());
         assert!(api.sender_candidates("bogus", 10, now).is_err());
+        // Over-long kind/action/entry are refused without
+        // echoing the input back.
+        let huge = "x".repeat(100_000);
+        assert!(api.sender_candidates(&huge, 10, now).unwrap_err().len() < 200);
+        assert!(api.sender_plan(&huge, "a@junk.example", now).is_err());
+        assert!(
+            api.sender_plan("block", &format!("{huge}@junk.example"), now)
+                .unwrap_err()
+                .len()
+                < 200
+        );
         let entry = candidates[0].email.clone();
         let plan = api.sender_plan("block", &entry, now).unwrap();
         assert!(plan.would_move_to_spam >= 1, "{}", plan.summary());
@@ -6643,6 +6668,17 @@ mod tests {
         // Allow rescues the same mail back out of Spam.
         let rescued = api.sender_apply("allow", &entry, true, true, now).unwrap();
         assert_eq!(rescued.rescued_to_inbox, report.moved_to_spam);
+        // Identity round-trips exactly: the entry
+        // sender_list returns is the entry sender_apply
+        // remove accepts, verbatim.
+        let listed = api.sender_list(now).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].entry, entry);
+        let removed = api
+            .sender_apply("remove", &listed[0].entry, false, true, now)
+            .unwrap();
+        assert!(removed.list_changed);
+        assert!(api.sender_list(now).unwrap().is_empty());
         for name in [
             "sender_list",
             "sender_candidates",

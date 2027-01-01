@@ -770,6 +770,17 @@ JMAP: `crates/crabby-mail/src/jmap.rs` is a bounded RFC 8620/8621 client plannin
   exact entries need at most 254 bytes), a full
   destination side refuses in the plan and a failed
   apply restores the list unchanged, and entries with
-  control/format characters are refused while candidate
-  and entry strings are cleaned at every display sink
-  (dialog, notice, clipboard, agent return).
+  control, format or unicode-whitespace characters are
+  refused. Candidate/entry identity round-trips exactly:
+  only senders that normalize as an entry are ever listed
+  as candidates (a hostile sender is never handed back
+  cleaned as its benign twin; dotless/multi-@ senders
+  are unlisted, a no-@ candidate is labelled
+  scope "domain"), the agent returns entry/candidate
+  identity verbatim for plan/apply/remove, and cleaning
+  is confined to display sinks (dialog, notice,
+  clipboard, summaries, candidate display name).
+  Entry/action/kind length is capped before any
+  lowercasing and display cleaning scans only a bounded
+  prefix, so hostile over-long strings and
+  invisible-flood names cannot force unbounded work.

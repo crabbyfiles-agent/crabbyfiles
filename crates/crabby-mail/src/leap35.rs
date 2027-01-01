@@ -64,9 +64,21 @@ fn folder_kind(store: &MailStore, msg: &Message) -> Option<FolderKind> {
 
 /// Display sink cleaning: control and bidi/format
 /// characters stripped (stronger than clean_line, which
-/// keeps format characters), length capped.
+/// keeps format characters), length capped. The input
+/// scan is bounded too: `sanitize_display_text` only
+/// stops once enough characters are kept, so a hostile
+/// sender name that is a long run of zero-width or space
+/// characters (store load imposes no name cap) would be
+/// scanned whole. Only a bounded prefix is ever looked
+/// at; display text past the bound is dropped, never
+/// scanned.
 pub fn clean(s: &str, max: usize) -> String {
-    crate::sanitize_display_text(s, max)
+    let scan_chars = max.saturating_mul(8).saturating_add(64);
+    let bounded = match s.char_indices().nth(scan_chars) {
+        Some((byte_idx, _)) => &s[..byte_idx],
+        None => s,
+    };
+    crate::sanitize_display_text(bounded, max)
 }
 
 /// Does a normalized list entry (exact address or bare
@@ -97,12 +109,19 @@ pub enum SenderAction {
 
 impl SenderAction {
     pub fn parse(s: &str) -> Result<SenderAction, String> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "block" => Ok(SenderAction::Block),
-            "allow" => Ok(SenderAction::Allow),
-            "remove" => Ok(SenderAction::Remove),
+        // Allocation-free compare: an agent-supplied
+        // string of any size is never lowercased whole
+        // just to refuse it.
+        let s = s.trim();
+        if s.eq_ignore_ascii_case("block") {
+            Ok(SenderAction::Block)
+        } else if s.eq_ignore_ascii_case("allow") {
+            Ok(SenderAction::Allow)
+        } else if s.eq_ignore_ascii_case("remove") {
+            Ok(SenderAction::Remove)
+        } else {
             // Never echo the untrusted input back.
-            _ => Err("unknown sender action (block|allow|remove)".to_string()),
+            Err("unknown sender action (block|allow|remove)".to_string())
         }
     }
     pub fn as_str(self) -> &'static str {
@@ -228,7 +247,21 @@ pub fn sender_entries(store: &MailStore) -> Vec<SenderEntryRow> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SenderCandidate {
+    /// Actionable identity: exactly the entry a
+    /// block/allow of this candidate would store, so it
+    /// round-trips verbatim into plan/apply. Candidates
+    /// whose sender cannot normalize as an entry (hostile
+    /// format characters, multi-'@', dotless or
+    /// trailing-dot domain) are never listed, so a
+    /// cleaned display twin can never take the block
+    /// instead of the real sender. Display sinks still
+    /// clean it, which is the identity for a normalized
+    /// entry.
     pub email: String,
+    /// "address" for an exact sender, "domain" when the
+    /// stored sender has no '@' and acting on the
+    /// candidate would list the whole domain.
+    pub scope: &'static str,
     pub name: String,
     pub messages: usize,
     pub unread: usize,
@@ -260,6 +293,10 @@ fn own_addresses(store: &MailStore) -> Vec<String> {
     store
         .accounts
         .iter()
+        // A normalized entry is at most 254 bytes, so a
+        // longer account address can never equal one;
+        // never lowercase an unbounded string to compare.
+        .filter(|a| a.email.trim().len() <= 254)
         .map(|a| a.email.trim().to_ascii_lowercase())
         .collect()
 }
@@ -272,7 +309,12 @@ fn sender_candidates_in(
 ) -> Vec<SenderCandidate> {
     let own = own_addresses(store);
     let folder_kind_map = folder_kinds(store);
-    let mut by_email: HashMap<String, SenderCandidate> = HashMap::new();
+    // The bool records that a display name was already
+    // tried for this sender: a hostile invisible-flood
+    // name cleans to empty, and re-cleaning it for every
+    // stored message would repeat bounded-but-pointless
+    // work up to the scan bound.
+    let mut by_email: HashMap<String, (SenderCandidate, bool)> = HashMap::new();
     for msg in store.messages.iter().take(MAX_SENDER_SCAN) {
         if !matches!(folder_kind_map.get(msg.folder_id.as_str()), Some(k) if kinds.contains(k)) {
             continue;
@@ -284,6 +326,17 @@ fn sender_candidates_in(
         if email.is_empty() || own.contains(&email) {
             continue;
         }
+        // Only actionable senders are candidates: the
+        // address must normalize as exactly the entry a
+        // block/allow would store. A hostile sender
+        // (format characters, unicode whitespace,
+        // multi-'@', dotless/trailing-dot domain) is
+        // never listed, so no display-cleaned benign
+        // twin can be blocked in its place and no listed
+        // candidate fails only at click/apply time.
+        if normalize_sender_entry(&email).as_deref() != Some(email.as_str()) {
+            continue;
+        }
         if !by_email.contains_key(&email) && by_email.len() >= MAX_TRACKED_SENDERS {
             continue;
         }
@@ -291,26 +344,44 @@ fn sender_candidates_in(
         if verdict == exclude {
             continue;
         }
-        let row = by_email.entry(email.clone()).or_insert(SenderCandidate {
-            email,
-            name: clean(msg.from.name.as_deref().unwrap_or(""), 80),
-            messages: 0,
-            unread: 0,
-            latest_unix: i64::MIN,
-            verdict: verdict_str(verdict),
+        let scope = if email.contains('@') {
+            "address"
+        } else {
+            "domain"
+        };
+        let (row, name_tried) = by_email.entry(email.clone()).or_insert_with(|| {
+            (
+                SenderCandidate {
+                    email,
+                    scope,
+                    name: String::new(),
+                    messages: 0,
+                    unread: 0,
+                    latest_unix: i64::MIN,
+                    verdict: verdict_str(verdict),
+                },
+                false,
+            )
         });
         row.messages += 1;
         if !msg.flags.read {
             row.unread += 1;
         }
         row.latest_unix = row.latest_unix.max(msg.date_unix);
-        if row.name.is_empty() {
+        if row.name.is_empty() && !*name_tried {
             if let Some(name) = &msg.from.name {
                 row.name = clean(name, 80);
+                // A long raw name that cleans to empty is
+                // an invisible flood; never re-clean it
+                // per message. Short names stay retryable
+                // so a later message can still supply one.
+                if name.len() > 512 {
+                    *name_tried = true;
+                }
             }
         }
     }
-    let mut rows: Vec<SenderCandidate> = by_email.into_values().collect();
+    let mut rows: Vec<SenderCandidate> = by_email.into_values().map(|(row, _)| row).collect();
     let limit = limit.min(MAX_SENDER_ROWS);
     let cmp = |a: &SenderCandidate, b: &SenderCandidate| {
         b.messages
@@ -1246,18 +1317,29 @@ mod tests {
             assert!(apply_sender_action(&mut store, SenderAction::Block, hostile, true).is_err());
         }
         assert!(store.sender_list.is_empty(), "nothing hostile stored");
-        // Candidate from a hostile sender: name and summary
-        // carry no ESC/bidi/zero-width characters.
+        // A hostile sender is never a candidate at all:
+        // listing it cleaned would hand back the benign
+        // twin "evil@junk.example" to block instead. The
+        // benign twin itself, with a hostile display name,
+        // is listed with name/summary cleaned.
+        let mut hostile = store.messages[0].clone();
+        hostile.id = "hostile".into();
+        hostile.folder_id = inbox.clone();
+        hostile.from = Address::new(None, "evil\u{202e}@junk.example");
+        hostile.flags = Flags::default();
+        hostile.labels.clear();
         let mut m = store.messages[0].clone();
-        m.id = "hostile".into();
+        m.id = "twin".into();
         m.folder_id = inbox;
-        m.from = Address::new(None, "evil\u{202e}@junk.example");
+        m.from = Address::new(None, "evil@junk.example");
         m.from.name = Some("Evil\u{202e}Name\u{1b}[31m\u{200b}".into());
         m.flags = Flags::default();
         m.labels.clear();
-        store.messages = vec![m];
+        store.messages = vec![hostile, m];
         let candidates = block_candidates(&store, 6);
-        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates.len(), 1, "hostile sender not listed");
+        assert_eq!(candidates[0].email, "evil@junk.example");
+        assert_eq!(candidates[0].messages, 1, "twin counted separately");
         for sink in [candidates[0].name.clone(), candidates[0].summary()] {
             assert!(
                 !sink
@@ -1279,5 +1361,125 @@ mod tests {
             latest_unix: 0,
         };
         assert!(!row.summary().contains('\u{202e}'));
+    }
+
+    #[test]
+    fn actionable_identity_round_trips_and_unactionable_senders_unlisted() {
+        let (mut store, inbox, ..) = store_with();
+        let base = store.messages[0].clone();
+        let mut mk = |id: &str, from: &str| {
+            let mut m = base.clone();
+            m.id = id.into();
+            m.folder_id = inbox.clone();
+            m.from = Address::new(None, from);
+            m.flags = Flags::default();
+            m.labels.clear();
+            m
+        };
+        store.messages = vec![
+            // Hostile sender and its benign twin.
+            mk("hostile", "evil\u{202e}@junk.example"),
+            mk("twin", "evil@junk.example"),
+            // Senders that can never normalize as an entry.
+            mk("dotless", "a@localhost"),
+            mk("multiat", "a@b@junk.example"),
+            mk("trailingdot", "a@junk.example."),
+            mk("nbsp", "a\u{a0}b@junk.example"),
+            // No-'@' sender: actionable as a domain entry,
+            // and labelled as such.
+            mk("domain", "lists.example"),
+        ];
+        let candidates = block_candidates(&store, 10);
+        let emails: Vec<&str> = candidates.iter().map(|c| c.email.as_str()).collect();
+        assert_eq!(
+            emails,
+            ["evil@junk.example", "lists.example"],
+            "only actionable senders listed, hostile twin excluded"
+        );
+        assert_eq!(candidates[0].scope, "address");
+        assert_eq!(candidates[1].scope, "domain");
+        // Every listed candidate round-trips verbatim into
+        // plan/apply, and the stored entry round-trips
+        // back out through sender_entries into remove.
+        for cand in &candidates {
+            let plan = plan_sender_action(&store, SenderAction::Block, &cand.email).unwrap();
+            assert_eq!(plan.entry, cand.email);
+            apply_sender_action(&mut store, SenderAction::Block, &cand.email, false).unwrap();
+        }
+        // Blocking the twin never blocks the hostile sender.
+        assert_eq!(
+            store.sender_list.verdict("evil@junk.example"),
+            SenderVerdict::Blocked
+        );
+        assert_eq!(
+            store.sender_list.verdict("evil\u{202e}@junk.example"),
+            SenderVerdict::Neutral
+        );
+        let rows = sender_entries(&store);
+        assert_eq!(rows.len(), 2);
+        for row in &rows {
+            let removed =
+                apply_sender_action(&mut store, SenderAction::Remove, &row.entry, false).unwrap();
+            assert!(removed.list_changed, "entry {} removes", row.entry);
+        }
+        assert!(store.sender_list.is_empty());
+        // Unicode whitespace can never be stored, so no
+        // entry exists that display cleaning would rewrite
+        // into an unremovable spaced twin; a legacy stored
+        // line carrying it is dropped on load, not listed.
+        for ws in ['\u{a0}', '\u{3000}', '\u{202f}', '\u{1680}'] {
+            let entry = format!("a{ws}b@junk.example");
+            assert!(
+                plan_sender_action(&store, SenderAction::Block, &entry).is_err(),
+                "unicode whitespace U+{:04X} refused",
+                ws as u32
+            );
+            assert!(!store.sender_list.block(&entry));
+            let legacy = crate::SenderList::deserialize(&format!("block\t{entry}"));
+            assert!(legacy.is_empty(), "legacy NBSP-class entry dropped");
+        }
+        assert!(store.sender_list.is_empty());
+    }
+
+    #[test]
+    fn overlong_inputs_and_invisible_flood_names_are_bounded() {
+        let (mut store, inbox, ..) = store_with();
+        // Over-long entry/action refused by name, never
+        // echoed, nothing stored.
+        let huge_entry = format!("{}@junk.example", "x".repeat(1_000_000));
+        let err = plan_sender_action(&store, SenderAction::Block, &huge_entry).unwrap_err();
+        assert!(err.contains("invalid sender entry"), "{err}");
+        assert!(err.len() < 200, "error does not echo the input");
+        assert!(apply_sender_action(&mut store, SenderAction::Block, &huge_entry, true).is_err());
+        assert!(store.sender_list.is_empty());
+        let huge_action = "b".repeat(1_000_000);
+        let err = SenderAction::parse(&huge_action).unwrap_err();
+        assert!(err.len() < 200, "error does not echo the input");
+        assert_eq!(SenderAction::parse(" BLOCK ").unwrap(), SenderAction::Block);
+        // Invisible-flood display name: candidate listed
+        // with an empty cleaned name, and clean() itself
+        // only ever scans a bounded prefix.
+        let flood = "\u{200b}".repeat(1_000_000);
+        assert_eq!(clean(&flood, 80), "");
+        assert_eq!(clean(&format!("{flood}Alice"), 80), "");
+        assert_eq!(clean("Alice\u{200b}Example", 80), "AliceExample");
+        let base = store.messages[0].clone();
+        store.messages = (0..50)
+            .map(|i| {
+                let mut m = base.clone();
+                m.id = format!("flood{i}");
+                m.folder_id = inbox.clone();
+                m.from = Address::new(None, "flood@junk.example");
+                m.from.name = Some(flood.clone());
+                m.flags = Flags::default();
+                m.labels.clear();
+                m
+            })
+            .collect();
+        let candidates = block_candidates(&store, 6);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].email, "flood@junk.example");
+        assert_eq!(candidates[0].name, "");
+        assert_eq!(candidates[0].messages, 50);
     }
 }
