@@ -4,6 +4,35 @@ Testing is deferred behind implementation, so it must be recorded
 or it will be forgotten. This file is that record: per app, the
 testing still owed before the app can be called done.
 
+## Accessibility settings transitions (2026-12-31, chief/settings-accessibility-1511)
+
+Owner: chief lane (settings). Validated numeric types, atomic
+transitions, bounded config parse/serialize, whole-surface rows,
+and deny-by-default agent verbs landed in
+`settings_accessibility` with registry wiring; offline unit
+tests only, no CI (workflows disabled). The items below are
+owed real-host/screen-reader/photosensitivity/audit proof; the
+chief lane owns scheduling them and recording the outcome here.
+
+- [ ] Real-host proof per OS: change text scale, cursor size,
+      magnifier zoom, contrast, sticky/filter/mouse keys, visual
+      alerts, and on-screen keyboard from the Accessibility page
+      on GNOME, Windows, and macOS; confirm the host executor
+      outcome matches what the system actually shows, and that
+      refused legs (narrator/magnifier on Windows, captions,
+      colour filter, mono/balance) stay refused by name.
+- [ ] Screen-reader and magnifier session with the new rows:
+      narrator rate/pitch/volume and caption size/opacity/
+      position are stored/shell-applied today; verify with Orca
+      (Linux) and Narrator (Windows) once a speech/caption
+      consumer reads them, and record which legs remain stored.
+- [ ] Photosensitivity check: flash-for-alerts confirmation and
+      flash behaviour reviewed with the visual-alerts backend on
+      real hardware before enabling by default anywhere.
+- [ ] Agent-access audit trail on a real session: grant/ask/deny
+      transitions recorded, wake-phrase content absent from audit
+      details, retention cap honoured after restart.
+
 ## Office GAMMA/GAUSS/PHI/SKEW.P/PERCENTRANK/FREQUENCY/LOGINV proof owed (2026-12-31, owner: chief, #3066)
 
 Offline unit tests pin the evaluated semantics (including
@@ -7016,3 +7045,10 @@ is not lost while they wait.
 - [ ] Backup exclude-check core report localization: report
       lines stay English while chrome is en/es/de/fr.
       Owner: chief. Owed 2026-12-31.
+## Browser appearance settings (2026-12-31, chief lane)
+- [ ] Real-pointer proof for `--page appearance` Settings
+      accent swatches + rail density (Light/Dark/Glass renders
+      inspected locally at 1280x800; hits must land where
+      painted) on
+      Windows/macOS/Linux compositors; narrow (<680px column)
+      stacked Settings overflow on short windows.
