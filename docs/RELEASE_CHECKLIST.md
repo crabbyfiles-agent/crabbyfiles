@@ -1980,6 +1980,48 @@ and does not imply that every planned asset shipped.
       unchecked; the icon-cache
       `index.theme` gap named earlier
       also remains.)
+      (2026-12-31 reduce-motion-depth
+      proof, main `765bc60b4`: offline
+      release `crabbyfiles`
+      (cargo-fresh) under Xvfb
+      1280x800, fresh HOME, wizard
+      suppressed, index/nearby/watch
+      disabled, `alpha.txt`/`beta.txt`
+      fixture, synthetic X11
+      `XSendEvent` keys, raw-frame
+      SHA-256 hashes (ffmpeg x11grab,
+      grayscale) and on-disk
+      assertions, run twice with
+      identical outcomes, 11/11 checks
+      both runs — baseline frame
+      stable across two captures, no
+      `reduce_motion` line in the
+      scratch settings file before the
+      first toggle, command palette
+      "Toggle Reduce Motion" changed
+      the frame (status note) and
+      persisted `reduce_motion = true`,
+      toggling again flipped the
+      persisted value to `false`,
+      clean WM_DELETE exit rc0,
+      relaunch retained `false`, and
+      toggling after relaunch flipped
+      back to `true`, proving the
+      retained value was loaded;
+      fixture byte-identical, alive at
+      end (RSS 28,972 / 29,196 kB).
+      Frame hashes differ between runs
+      because the scratch path shown
+      in the window differs; outcomes
+      are the identical part. Hover
+      fade behaviour itself was not
+      measured, only the toggle,
+      persistence, and relaunch load.
+      Hands-on smoke in a real
+      desktop session is still owed,
+      so this box stays unchecked; the
+      icon-cache `index.theme` gap
+      named earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
