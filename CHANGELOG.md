@@ -38,6 +38,22 @@ AI-assisted. No new dependencies.
   via a unique create-new temp, and agent copy caps apply in
   aggregate across sources.
 
+### Notifications: focus-schedule manager dialog
+
+AI-assisted. No new dependencies.
+
+- Named weekday focus schedules were enforced, persisted
+  and agent-reachable but had no GUI surface, and the focus
+  card attributed schedule-driven modes to quiet hours.
+  The Inbox focus card now opens a Schedules manager
+  (list/active state, toggle, editor with name/mode/days/
+  start/end/preview, two-step delete, presets + custom,
+  paging) and shows the exact cause + next change.
+- Agent facade: `schedule_status` (read-gated) and
+  `set_schedule_enabled` (disabling an enabled schedule
+  needs confirmation), both audited; a11y tree carries the
+  schedules button + status. `--dialog schedules` for QA.
+
 ### Calendar: resource booking cancellation
 
 AI-assisted. No new dependencies.
