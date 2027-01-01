@@ -808,6 +808,30 @@ and does not imply that every planned asset shipped.
       owed, so this box stays unchecked; the
       icon-cache `index.theme` gap named earlier
       also remains.)
+      (2026-12-31 real-binary batch-rename-depth
+      partial, main `02223b911`: offline release
+      `crabbyfiles` (cargo-fresh) under Xvfb
+      1280x800, fresh HOME, wizard suppressed,
+      index/nearby disabled, alpha/beta/gamma
+      fixture with distinct contents, synthetic
+      X11 `XSendEvent` keys, raw-frame SHA-256
+      hashes and on-disk assertions, run twice
+      with identical outcomes, 8/8 checks both
+      runs — Ctrl+A select-all changed the frame,
+      command palette "Batch Rename Selected"
+      opened the dialog, typing the pattern
+      `item-{n}.{ext}` changed the preview frame,
+      Enter renamed the three files to
+      `item-1.txt`/`item-2.txt`/`item-3.txt` on
+      disk with contents preserved in order,
+      Ctrl+Z undid the batch as one step restoring
+      the original names, reopening the dialog and
+      pressing Escape left every name unchanged,
+      alive at end (RSS 27,344 / 29,300 kB).
+      Hands-on smoke in a real desktop session is
+      still owed, so this box stays unchecked; the
+      icon-cache `index.theme` gap named earlier
+      also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
