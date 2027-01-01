@@ -1780,6 +1780,16 @@ fn xlsx_formula_text(body: &str) -> String {
                         // are legacy and stay bare.
                         | "PDURATION"
                         | "RRI"
+                        // 2013 statistical names (chief
+                        // 2026-12-31); PERCENTRANK,
+                        // FREQUENCY and LOGINV are legacy
+                        // and stay bare.
+                        | "GAMMA"
+                        | "GAUSS"
+                        | "PHI"
+                        | "SKEW.P"
+                        | "PERCENTRANK.INC"
+                        | "PERCENTRANK.EXC"
                 ) && chars.get(i) == Some(&'(')
                 {
                     out.push_str("_xlfn.");
@@ -7393,6 +7403,23 @@ mod tests {
             "_xlfn.XMATCH(\"pear\",A1:A3)"
         );
         assert_eq!(xlsx_formula_text("MYXMATCH(A1)"), "MYXMATCH(A1)");
+        // 2013 statistical names carry `_xlfn.` (chief
+        // 2026-12-31); the legacy PERCENTRANK/FREQUENCY/
+        // LOGINV spellings stay bare. The importer strips
+        // each `_xlfn.` spelling back (import.rs test).
+        for (live, stored) in [
+            ("GAMMA(5)", "_xlfn.GAMMA(5)"),
+            ("GAUSS(2)", "_xlfn.GAUSS(2)"),
+            ("PHI(0)", "_xlfn.PHI(0)"),
+            ("SKEW.P(A1:A3)", "_xlfn.SKEW.P(A1:A3)"),
+            ("PERCENTRANK.INC(A1:A4,2)", "_xlfn.PERCENTRANK.INC(A1:A4,2)"),
+            ("PERCENTRANK.EXC(A1:A4,2)", "_xlfn.PERCENTRANK.EXC(A1:A4,2)"),
+            ("PERCENTRANK(A1:A4,2)", "PERCENTRANK(A1:A4,2)"),
+            ("FREQUENCY(A1:A5,B1:B2)", "FREQUENCY(A1:A5,B1:B2)"),
+            ("LOGINV(0.5,0,1)", "LOGINV(0.5,0,1)"),
+        ] {
+            assert_eq!(xlsx_formula_text(live), stored);
+        }
         // Leap-48 text family: post-2007 names, _xlfn. in XLSX.
         assert_eq!(
             xlsx_formula_text("TEXTBEFORE(A1,\"-\")+TEXTAFTER(A1,\"-\")"),

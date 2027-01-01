@@ -70,6 +70,15 @@ system font (DejaVu/Noto).
   `.sh`, installers, …) opens the chooser with a warning instead
   of launching silently. The system default is always one row
   away in the chooser, so nothing becomes unopenable.
+- **Send to** — right-click a selection → *Send to…* (or the command
+  palette) to send it to a Desktop shortcut, Documents, a compressed
+  ZIP folder, a mail recipient (a draft with the files attached opens
+  in your mail client; folders must be compressed first and
+  attachments are capped at 25 MiB), a removable drive, or a custom
+  folder. In the dialog, `A` adds the current folder as a custom
+  destination and Delete removes a custom row; custom destinations
+  persist in `send-to-destinations.txt` in the config dir. Outputs
+  never overwrite: a taken name gets a ` (1)`, ` (2)`, … suffix.
 - **Copy / cut / paste** — Ctrl+C, Ctrl+X, Ctrl+V (also in the right-click
   menu). Paste, delete, and drag-and-drop run as background jobs in a
   queue with a progress dialog (overall + per-job bars, pause/resume/

@@ -4,6 +4,82 @@ Testing is deferred behind implementation, so it must be recorded
 or it will be forgotten. This file is that record: per app, the
 testing still owed before the app can be called done.
 
+## Explorer Send-to (2026-12-31)
+
+Owner: chief lane (Explorer). Offline unit tests cover the core planner/executor (copy,
+shortcut parse-back, ZIP roundtrip, `.eml` draft, custom
+destination store), the agent verb policy/undo/redo, and
+headless dialog renders in Light/Dark/Glass. Still owed on
+real hosts:
+
+- [ ] Windows: Send to → Desktop creates a working `.lnk`
+      (file and folder targets) that Explorer opens; Documents
+      copy lands in the real Documents folder.
+- [ ] Removable drive: a real USB/SD volume appears in the
+      dialog on Windows, Linux, and macOS, and a copy to it
+      completes and ejects cleanly.
+- [ ] Mail recipient: the generated `.eml` draft opens as a
+      compose window with attachments in the default mail
+      client (Windows Mail/Outlook, Apple Mail, Thunderbird),
+      including a non-ASCII file name.
+- [ ] Linux/macOS: Desktop `.desktop` shortcut launches its
+      target from the desktop environment.
+
+## Accessibility settings transitions (2026-12-31, chief/settings-accessibility-1511)
+
+Owner: chief lane (settings). Validated numeric types, atomic
+transitions, bounded config parse/serialize, whole-surface rows,
+and deny-by-default agent verbs landed in
+`settings_accessibility` with registry wiring; offline unit
+tests only, no CI (workflows disabled). The items below are
+owed real-host/screen-reader/photosensitivity/audit proof; the
+chief lane owns scheduling them and recording the outcome here.
+
+- [ ] Real-host proof per OS: change text scale, cursor size,
+      magnifier zoom, contrast, sticky/filter/mouse keys, visual
+      alerts, and on-screen keyboard from the Accessibility page
+      on GNOME, Windows, and macOS; confirm the host executor
+      outcome matches what the system actually shows, and that
+      refused legs (narrator/magnifier on Windows, captions,
+      colour filter, mono/balance) stay refused by name.
+- [ ] Screen-reader and magnifier session with the new rows:
+      narrator rate/pitch/volume and caption size/opacity/
+      position are stored/shell-applied today; verify with Orca
+      (Linux) and Narrator (Windows) once a speech/caption
+      consumer reads them, and record which legs remain stored.
+- [ ] Photosensitivity check: flash-for-alerts confirmation and
+      flash behaviour reviewed with the visual-alerts backend on
+      real hardware before enabling by default anywhere.
+- [ ] Agent-access audit trail on a real session: grant/ask/deny
+      transitions recorded, wake-phrase content absent from audit
+      details, retention cap honoured after restart.
+
+## Office GAMMA/GAUSS/PHI/SKEW.P/PERCENTRANK/FREQUENCY/LOGINV proof owed (2026-12-31, owner: chief, #3066)
+
+Offline unit tests pin the evaluated semantics (including
+the review fix-forward: xlsx `_xlfn.` import stripping for
+GAMMA/GAUSS/PHI/SKEW.P/PERCENTRANK.INC/PERCENTRANK.EXC,
+elementwise broadcast of GAMMA/GAUSS/PHI/LOGINV, FREQUENCY
+given-order counts with error-cell propagation,
+PERCENTRANK truncation/interpolation at extremes, SKEW.P
+scale invariance, GAUSS saturation at huge |z|). Still
+owed, owner chief:
+
+- [ ] Excel and LibreOffice recalculation of edge
+      semantics: PERCENTRANK duplicate-rank and
+      single-element INC/EXC results, significance
+      capping, FREQUENCY with empty/text bins and error
+      cells in data/bins, SKEW.P/GAMMA/GAUSS/PHI/LOGINV
+      boundary refusals.
+- [ ] ODS `COM.MICROSOFT.*` import stripping for these
+      names (GAMMA/GAUSS/PHI/SKEW.P/PERCENTRANK.INC/
+      PERCENTRANK.EXC), which LibreOffice may write;
+      currently only the xlsx `_xlfn.` spelling strips
+      back to a live formula.
+- [ ] GUI function-picker entries for the seven names.
+- [ ] Real Windows and macOS proof of the functions in
+      the shipped Office app.
+
 ## Proof owed for work merged 2026-12-27 to 2026-12-29
 
 Audit on 2026-12-29 against `main` through PR #2601: hundreds of
@@ -179,6 +255,39 @@ is not lost while they wait.
       editing an Ogg file's Details fields and
       comments-only strip, on Linux VM and real
       Windows/macOS hardware.
+
+## Explorer MP4/M4A/MOV tag editing owed (2026-12-31, chief lane)
+- [ ] Real producer corpus: ffmpeg, iTunes/Apple Music,
+      QuickTime and phone-camera .mp4/.m4a/.mov files incl.
+      faststart (moov-first) and moov-at-end layouts, cover
+      art (`covr`), classic no-`ftyp` QuickTime .mov,
+      multi-copy metadata files (second `meta`/`ilst` must
+      refuse rewrites untouched), GPS `©xyz`/XMP-bearing
+      files for EXIF/all-tags strip, and fragmented MP4
+      (must refuse rewrites untouched); edit/strip Title/Artist/Track/Genre,
+      verify playback/seeking and tag round-trip in
+      ffprobe/VLC/Windows Explorer/macOS Finder, and chunk
+      offsets still land on media data.
+- [ ] Live Properties dialog proof (Light/Dark/Glass)
+      editing an M4A file's Details fields and all-tags
+      strip, on Linux VM and real Windows/macOS hardware.
+## Explorer WAV RIFF INFO tag editing owed (2026-12-31, chief lane)
+- [ ] Real producer corpus: recorder/DAW WAVs (ffmpeg, Audacity,
+      Reaper/Pro Tools exports) incl. `bext`/`cue `/`LIST adtl`,
+      embedded `id3 ` chunks (incl. multiple copies), RF64
+      files (must refuse rewrites untouched), CP1252 INFO
+      text, a trailing-tag corpus file (ID3v1 `TAG` trailer
+      and chunk-shaped trailer past the RIFF end, preserved
+      verbatim and never surfaced), and INFO appended after a
+      large `data` chunk (preview's 4 MiB head cannot reach
+      it, so preview and `read_tags` disagree there by
+      design); edit/strip
+      Title/Artist/Composer/Comment, verify playback/seeking
+      and tag round-trip in ffprobe/VLC/Windows Explorer/
+      macOS Finder, audio bytes unchanged.
+- [ ] Live Properties dialog proof (Light/Dark/Glass) editing
+      a WAV file's Details fields and comments-only strip, on
+      Linux VM and real Windows/macOS hardware.
 
 ## How agents use this file
 
@@ -1555,6 +1664,17 @@ is not lost while they wait.
       palette-quantized, visually verified)
 
 ### Notes (Tejaswi)
+
+- [ ] Notes saved searches / smart folders (2026-12-31,
+      chief lane): real-host click/keyboard/AT pass over the
+      sidebar Saved Searches rows + "+ Save" chip and the
+      Saved inspector (create/rename/update/reorder/delete,
+      Ctrl+Shift+S, query divergence) on Windows/macOS/
+      Wayland, screen-reader announcement of rows/counts;
+      VM unit/GUI-wiring tests + headless Light/Dark/Glass
+      renders only so far. Saved searches in a store written
+      by this build refuse to load in older builds (unknown
+      `saved-search` record) — downgrade path unverified.
 
 - [ ] Notes graphical date picker (2026-12-22, chief lane 5):
       real-host click/keyboard/AT pass over the Remind-panel
@@ -3588,6 +3708,13 @@ is not lost while they wait.
       attacker (no O_NOFOLLOW/openat2 equivalent in use)
 - [ ] Shell/Search/notifications: real-input + live D-Bus
       toast/snooze proof on a real session
+- [ ] Notifications focus schedules (owner: chief lane):
+      real-desktop proof of the Schedules dialog (name text
+      input/IME, steppers, Light/Dark/Glass screenshots at
+      default size and the 720x520 minimum, populated list
+      and editor-with-refusal), schedule boundary crossing
+      in a live session incl. DST nights, agent-bus catalog
+      wiring for schedule_status/set_schedule_enabled
 - [ ] Security vault/TOTP (Glint landings): live GUI session
       proof, screenshot verification Light/Dark/Glass
 - [ ] Full workspace test suite + CI re-enable only at
@@ -6975,3 +7102,48 @@ is not lost while they wait.
 - Chief 1911 (2026-12-26): real FTP/SFTP server streaming download proof; 7z LZMA2 streaming archive cross-check with 7-Zip/py7zr; ZIP64 deflated-entry >4 GiB saturation + reader at >4 GiB; app archive UI adoption of streaming 7z creation (progress/cancel/temp-rename).
 
 - Chief 2011 (2026-12-26): real OpenSSH SFTP pipelined-download proof (WAN latency, short-reply server); app streaming-7z archive cross-check with external 7-Zip; real >4 GiB deflated ZIP64 expansion (metadata/offset proof only); buffered SFTP read_file short-read-as-EOF alignment decision.
+
+- [ ] Backup exclude-pattern check dialog: real screen-reader
+      + pointer proof (modal registry, Esc/Enter semantics,
+      capped semantic report label) on a real desktop.
+      Owner: chief. Owed 2026-12-31 (unit tests only).
+- [ ] Backup exclude-check core report localization: report
+      lines stay English while chrome is en/es/de/fr.
+      Owner: chief. Owed 2026-12-31.
+- [ ] Mail Leap-35 sender-list dialogs: real-desktop
+      pointer + screen-reader proof of Senders/Block/
+      Rescue/Enforce (confirm binding, cached rows) and
+      real-server routing proof. Owner: chief. Owed
+      2026-12-31 (unit tests only so far).
+- [ ] Mail Leap-35 sender-list agent verbs
+      (sender_list/sender_candidates/sender_plan/
+      sender_apply/sender_enforce_apply): bus-catalog
+      wiring outside crabby-mail. Owner: chief. Owed
+      2026-12-31.
+
+
+## Browser local meta-search (2026-12-31, chief lane)
+- [ ] Live-engine proof owed: run `crabby://search` against
+      the real Mojeek/Brave/DuckDuckGo/Marginalia result
+      pages on a real host/network and confirm generic
+      anchor extraction still yields sane merged results
+      (unit tests use local fixtures only; engine redesigns
+      degrade extraction gracefully by design).
+- [ ] Cookie/cache-free fetch proof owed on a real host:
+      the engine fetch now omits credentials and bypasses
+      the HTTP cache (local-server test pins no Cookie
+      sent/stored and no cache read/write); confirm against
+      a real engine that no session cookie is sent and the
+      query URL does not appear in the profile cache.
+- [ ] Real-host GUI proof owed: engine toggles persist,
+      result paging reaches every merged result,
+      across restart, result rows open, Enter in the query
+      box searches, Light/Dark/Glass on Windows/macOS
+      (headless renders verified on the VM only).
+## Browser appearance settings (2026-12-31, chief lane)
+- [ ] Real-pointer proof for `--page appearance` Settings
+      accent swatches + rail density (Light/Dark/Glass renders
+      inspected locally at 1280x800; hits must land where
+      painted) on
+      Windows/macOS/Linux compositors; narrow (<680px column)
+      stacked Settings overflow on short windows.

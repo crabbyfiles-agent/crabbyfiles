@@ -4752,10 +4752,39 @@ fn verify_candidate_planted(
         // Consumed waiver only when the original itself
         // consumed live material (marker is ours), never
         // for planted input (planted branch above).
+        // Hint dirt from a benign quoted assignment
+        // neighbour behind our own marker
+        // (`bindpw-[redacted]&y="2"`): the quoted
+        // benign value reads as consumed to the
+        // fragment probe, exactly as the unquoted
+        // neighbour the restore stage pins standing
+        // (`&y=2`). Waive only when every item
+        // behind the marker item is an ordinary-key
+        // benign assignment the item judgement
+        // leaves exact; residue/shield/context
+        // dirt still repairs, and a live first item
+        // (no marker) never waives.
+        let benign_marker_neighbour = candidate.split_whitespace().all(|tok| {
+            let mut items = tok.split('&');
+            let Some(first) = items.next() else {
+                return false;
+            };
+            first.contains(REDACTED_MARKER)
+                && items.all(|item| {
+                    assignment_separator(item).is_some_and(|(key_end, _)| {
+                        let key = &item[..key_end];
+                        !key.is_empty()
+                            && key
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                            && judge_assignment_item(item) == item
+                    })
+                })
+        });
         if !r.residue
             && (!r.consumed || _original.consumed)
             && !r.shield
-            && !r.hint
+            && (!r.hint || benign_marker_neighbour)
             && !r.context_separator
         {
             return candidate.to_string();

@@ -35,10 +35,17 @@
 //!   (`APP2`) segments, and PDF document-information dictionaries
 //!   (incremental-update append: original bytes are never touched,
 //!   unknown info keys preserved, encrypted/signed PDFs refused),
-//!   and Ogg Vorbis / Opus comment headers (packet-preserving
+//!   Ogg Vorbis / Opus comment headers (packet-preserving
 //!   repagination with granule positions kept, unknown entries and
 //!   vendor byte-exact, multiplexed/chained/corrupt streams
-//!   refused).
+//!   refused), WAV RIFF `LIST INFO` tags (unknown INFO
+//!   entries and every other chunk preserved byte-exact, an
+//!   embedded `id3 ` chunk read as fallback and kept in sync on
+//!   edit, RF64/BW64 and truncated chunks refused), and
+//!   MP4/M4A/MOV iTunes-style `meta/ilst` atoms
+//!   ([`crate::mp4_tags`]: unknown atoms and boxes byte-exact,
+//!   `stco`/`co64` chunk offsets shifted with the rebuilt
+//!   `moov`, fragmented files refused for rewrites).
 //!   Rewrites are atomic (temp file in the same folder + rename),
 //!   preserve permissions, and can preserve the modification time.
 //!   Unsupported shapes (ID3v2.2 whole-tag compression or frames
@@ -928,6 +935,36 @@ impl TagField {
             _ => None,
         }
     }
+    /// RIFF INFO fourcc written for this field. Composer and
+    /// Track have no single canonical code (IMUS/ICMP/ICOM and
+    /// ITRK/IPRT are all in the wild); IMUS and ITRK are the
+    /// spellings written, the rest are read aliases removed on
+    /// edit so a stale alias cannot resurrect the old value.
+    fn riff_info_code(self) -> &'static [u8; 4] {
+        match self {
+            TagField::Title => b"INAM",
+            TagField::Artist => b"IART",
+            TagField::Album => b"IPRD",
+            TagField::Year => b"ICRD",
+            TagField::Track => b"ITRK",
+            TagField::Genre => b"IGNR",
+            TagField::Composer => b"IMUS",
+            TagField::Comment => b"ICMT",
+        }
+    }
+    fn from_riff_info_code(code: &[u8; 4]) -> Option<TagField> {
+        match code {
+            b"INAM" => Some(TagField::Title),
+            b"IART" => Some(TagField::Artist),
+            b"IPRD" => Some(TagField::Album),
+            b"ICRD" => Some(TagField::Year),
+            b"ITRK" | b"IPRT" => Some(TagField::Track),
+            b"IGNR" => Some(TagField::Genre),
+            b"IMUS" | b"ICMP" | b"ICOM" => Some(TagField::Composer),
+            b"ICMT" => Some(TagField::Comment),
+            _ => None,
+        }
+    }
     fn from_png_keyword(keyword: &str) -> Option<TagField> {
         match keyword {
             "Title" => Some(TagField::Title),
@@ -958,6 +995,11 @@ pub enum TagFormat {
     OggVorbis,
     /// Ogg OpusTags header (second packet).
     OggOpus,
+    /// WAV (RIFF/RIFX WAVE) `LIST INFO` tags, plus an embedded
+    /// `id3 ` chunk when present.
+    Wav,
+    /// MP4/M4A/MOV iTunes-style `meta/ilst` atoms.
+    Mp4,
 }
 
 impl TagFormat {
@@ -971,6 +1013,8 @@ impl TagFormat {
             TagFormat::Pdf => "PDF info dictionary",
             TagFormat::OggVorbis => "Ogg Vorbis comment",
             TagFormat::OggOpus => "Ogg Opus tags",
+            TagFormat::Wav => "WAV RIFF INFO",
+            TagFormat::Mp4 => "MP4/M4A iTunes atoms",
         }
     }
 }
@@ -1129,11 +1173,18 @@ fn detect_tag_format(data: &[u8]) -> Option<TagFormat> {
         Some(TagFormat::Jpeg)
     } else if data.starts_with(b"%PDF-") {
         Some(TagFormat::Pdf)
+    } else if data.len() >= 12
+        && (data.starts_with(b"RIFF") || data.starts_with(b"RIFX"))
+        && &data[8..12] == b"WAVE"
+    {
+        Some(TagFormat::Wav)
     } else if data.starts_with(b"OggS") && data.len() >= 27 {
         // Codec from the first packet, which starts right after
         // the first page's segment table.
         let payload = 27 + data[26] as usize;
         data.get(payload..).and_then(ogg_codec)
+    } else if crate::mp4_tags::is_mp4(data) {
+        Some(TagFormat::Mp4)
     } else if data.len() >= 2 && data[0] == 0xFF && data[1] & 0xE0 == 0xE0 {
         // MPEG audio frame sync.
         Some(TagFormat::Mp3NoTag)
@@ -2523,6 +2574,506 @@ fn strip_ogg(
     }
     stream.packets[1].data = build_ogg_comment(stream.codec, &vendor, &kept, &trailing);
     Ok(write_ogg(&stream))
+}
+
+// --- WAV (RIFF INFO + embedded ID3) ----------------------------------------
+//
+// WAV files had no editable metadata: `read_tags`/`edit_tags`/
+// `strip_metadata` refused RIFF/WAVE outright while every other
+// audio format in the Details tab (ID3, FLAC, Ogg) was writable.
+// The native tag container is a `LIST` chunk of type `INFO`
+// holding NUL-terminated string subchunks; many taggers also
+// embed a whole ID3v2 tag in an `id3 ` chunk, so reads fall back
+// to it for fields INFO lacks and edits keep it in sync (a stale
+// ID3 chunk would otherwise resurrect the old values in other
+// players). No ID3 chunk is created when none exists: INFO is
+// the native container. Every other chunk (`fmt `, `data`,
+// `fact`, `cue `, `LIST adtl`, unknown chunks) is preserved
+// byte-exact (pad bytes normalize to zero). When the declared
+// RIFF size is sane, the chunk walk is bounded by it and every
+// byte past the RIFF end — an ID3v1 `TAG` trailer, appended
+// junk, even a chunk-shaped trailer — is carried verbatim
+// outside the recomputed RIFF size, never walked, surfaced as
+// tags, or swallowed; placeholder/overshoot RIFF sizes
+// (streaming writers) fall back to the whole-file walk.
+// Multiple `id3 ` chunks are all read (fill-missing), all kept
+// in sync on edit, and all checked on comments strip, so no
+// copy can resurrect a stale value. INFO entry count is capped
+// like the other formats' chunk counts. RF64/BW64 (64-bit
+// `ds64` sizes) and truncated chunks refuse rewrites by name;
+// reads stay lenient and surface the chunks that are whole.
+
+struct RiffChunk {
+    id: [u8; 4],
+    body: Vec<u8>,
+}
+
+struct WavFile {
+    /// RIFX stores chunk sizes big-endian; RIFF little-endian.
+    big_endian: bool,
+    /// RIFF size field is 0xFFFFFFFF (RF64/BW64 streaming form).
+    rf64: bool,
+    chunks: Vec<RiffChunk>,
+    /// Bytes after the last whole chunk: any sub-chunk leftover
+    /// inside the RIFF container, then everything past the
+    /// declared RIFF end, verbatim.
+    trailing: Vec<u8>,
+    /// How many of `trailing`'s bytes sat past the declared
+    /// RIFF end; the recomputed RIFF size excludes exactly
+    /// those, so a trailer stays outside the container and a
+    /// second rewrite sees the same shape as the first.
+    outside_riff_len: usize,
+}
+
+/// Cap on `LIST INFO` entries materialized, matching the
+/// 100_000 chunk caps elsewhere: empty 8-byte entries must not
+/// amplify a hostile file into unbounded allocations.
+const MAX_WAV_INFO_ENTRIES: usize = 100_000;
+
+/// Bounded, printable label for a chunk/entry id in error
+/// strings: printable ASCII passes, anything else (a hostile
+/// id can carry ESC/control bytes) renders as hex.
+fn riff_id_label(id: &[u8; 4]) -> String {
+    if id.iter().all(|b| (0x20..0x7F).contains(b)) {
+        std::str::from_utf8(id).unwrap_or("").to_string()
+    } else {
+        format!("0x{:02X}{:02X}{:02X}{:02X}", id[0], id[1], id[2], id[3])
+    }
+}
+
+fn wav_invalid(msg: impl Into<String>) -> PropertiesError {
+    PropertiesError::Invalid(msg.into())
+}
+
+fn riff_size(bytes: &[u8], big_endian: bool) -> usize {
+    let raw: [u8; 4] = bytes.try_into().unwrap();
+    if big_endian {
+        u32::from_be_bytes(raw) as usize
+    } else {
+        u32::from_le_bytes(raw) as usize
+    }
+}
+
+/// Walk the top-level chunks. When the declared RIFF size is
+/// sane (covers `WAVE`, ends inside the file, not the RF64
+/// sentinel) the walk is bounded by the RIFF end and bytes
+/// past it are trailing verbatim; placeholder (0..4) and
+/// overshoot sizes keep the whole-file walk streaming writers
+/// need. Strict mode (rewrites) refuses a chunk whose declared
+/// body runs past its bound; lenient mode (reads/preview)
+/// stops at that chunk and keeps what was whole. All offset
+/// arithmetic is checked, so a near-`u32::MAX` declared length
+/// cannot overflow on 32-bit targets either.
+fn parse_wav(data: &[u8], strict: bool) -> PropertiesResult<WavFile> {
+    if data.len() < 12
+        || !(data.starts_with(b"RIFF") || data.starts_with(b"RIFX"))
+        || &data[8..12] != b"WAVE"
+    {
+        return Err(wav_invalid("not a WAV (RIFF/RIFX WAVE) file"));
+    }
+    let big_endian = data.starts_with(b"RIFX");
+    let declared = riff_size(&data[4..8], big_endian);
+    let rf64 = declared == u32::MAX as usize;
+    let riff_end = 8usize
+        .checked_add(declared)
+        .filter(|end| !rf64 && declared >= 4 && *end <= data.len());
+    let limit = riff_end.unwrap_or(data.len());
+    let mut chunks = Vec::new();
+    let mut pos = 12usize;
+    while pos + 8 <= limit {
+        let id: [u8; 4] = data[pos..pos + 4].try_into().unwrap();
+        let len = riff_size(&data[pos + 4..pos + 8], big_endian);
+        let body_range = pos
+            .checked_add(8)
+            .and_then(|start| start.checked_add(len).map(|end| (start, end)))
+            .filter(|(_, end)| *end <= limit);
+        let Some((body_start, body_end)) = body_range else {
+            if strict {
+                return Err(wav_invalid(format!(
+                    "WAV chunk {} declares {len} bytes past the end of the file; \
+                     refusing to rewrite a truncated/streaming WAV",
+                    riff_id_label(&id)
+                )));
+            }
+            break;
+        };
+        chunks.push(RiffChunk {
+            id,
+            body: data[body_start..body_end].to_vec(),
+        });
+        if chunks.len() > 100_000 {
+            return Err(wav_invalid("implausible WAV chunk count"));
+        }
+        // Chunks are word-aligned: an odd body carries one pad
+        // byte, which a file ending exactly at the body may omit.
+        pos = body_end + (len % 2);
+        if pos > limit {
+            pos = limit;
+        }
+    }
+    Ok(WavFile {
+        big_endian,
+        rf64,
+        chunks,
+        trailing: data[pos..].to_vec(),
+        outside_riff_len: riff_end.map(|end| data.len() - end).unwrap_or(0),
+    })
+}
+
+fn write_wav(wav: &WavFile) -> PropertiesResult<Vec<u8>> {
+    let mut out = Vec::new();
+    out.extend_from_slice(if wav.big_endian { b"RIFX" } else { b"RIFF" });
+    out.extend_from_slice(&[0; 4]); // RIFF size, filled below
+    out.extend_from_slice(b"WAVE");
+    for chunk in &wav.chunks {
+        out.extend_from_slice(&chunk.id);
+        let len = chunk.body.len();
+        if wav.big_endian {
+            out.extend_from_slice(&(len as u32).to_be_bytes());
+        } else {
+            out.extend_from_slice(&(len as u32).to_le_bytes());
+        }
+        out.extend_from_slice(&chunk.body);
+        if len % 2 == 1 {
+            out.push(0);
+        }
+    }
+    out.extend_from_slice(&wav.trailing);
+    // The RIFF size covers the chunks plus any in-container
+    // leftover, never the verbatim trailer past the old RIFF
+    // end (see `outside_riff_len`).
+    let riff_len = out.len() - 8 - wav.outside_riff_len;
+    if riff_len > u32::MAX as usize {
+        return Err(wav_invalid("WAV file too large for RIFF size field"));
+    }
+    let size = if wav.big_endian {
+        (riff_len as u32).to_be_bytes()
+    } else {
+        (riff_len as u32).to_le_bytes()
+    };
+    out[4..8].copy_from_slice(&size);
+    Ok(out)
+}
+
+fn wav_is_info(chunk: &RiffChunk) -> bool {
+    &chunk.id == b"LIST" && chunk.body.starts_with(b"INFO")
+}
+
+fn wav_is_id3(chunk: &RiffChunk) -> bool {
+    &chunk.id == b"id3 " || &chunk.id == b"ID3 "
+}
+
+/// Every `LIST INFO` subchunk in the file, in order, capped
+/// at [`MAX_WAV_INFO_ENTRIES`]. Strict mode refuses truncated
+/// subchunks and entry floods by name; lenient mode stops at
+/// them (reads/preview keep the entries already whole).
+fn wav_all_info_entries(wav: &WavFile, strict: bool) -> PropertiesResult<Vec<([u8; 4], Vec<u8>)>> {
+    let mut entries = Vec::new();
+    for chunk in wav.chunks.iter().filter(|c| wav_is_info(c)) {
+        let body = &chunk.body[4..];
+        let mut pos = 0usize;
+        while pos + 8 <= body.len() {
+            if entries.len() >= MAX_WAV_INFO_ENTRIES {
+                if strict {
+                    return Err(wav_invalid(format!(
+                        "WAV LIST INFO holds more than {MAX_WAV_INFO_ENTRIES} entries; \
+                         refusing to rewrite"
+                    )));
+                }
+                return Ok(entries);
+            }
+            let code: [u8; 4] = body[pos..pos + 4].try_into().unwrap();
+            let len = riff_size(&body[pos + 4..pos + 8], wav.big_endian);
+            let value_range = pos
+                .checked_add(8)
+                .and_then(|start| start.checked_add(len).map(|end| (start, end)))
+                .filter(|(_, end)| *end <= body.len());
+            let Some((value_start, value_end)) = value_range else {
+                if strict {
+                    return Err(wav_invalid(format!(
+                        "WAV INFO entry {} declares {len} bytes past its LIST chunk; \
+                         refusing to rewrite",
+                        riff_id_label(&code)
+                    )));
+                }
+                break;
+            };
+            entries.push((code, body[value_start..value_end].to_vec()));
+            pos = value_end + (len % 2);
+            if pos > body.len() {
+                pos = body.len();
+            }
+        }
+        if strict && pos < body.len() {
+            return Err(wav_invalid(
+                "WAV LIST INFO chunk has trailing bytes that are not a whole entry; \
+                 refusing to rewrite",
+            ));
+        }
+    }
+    Ok(entries)
+}
+
+/// INFO strings are NUL-terminated and traditionally ANSI
+/// (Windows-1252); modern writers store UTF-8. Valid UTF-8 wins,
+/// anything else decodes as Windows-1252 so legacy titles with
+/// accented bytes read correctly instead of as replacement chars.
+fn decode_riff_info_text(body: &[u8]) -> String {
+    let end = body.iter().position(|&b| b == 0).unwrap_or(body.len());
+    let bytes = &body[..end];
+    let text = match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_string(),
+        Err(_) => bytes.iter().map(|&b| cp1252_char(b)).collect(),
+    };
+    text.trim_start_matches('\u{feff}').trim().to_string()
+}
+
+fn cp1252_char(b: u8) -> char {
+    // Windows-1252 0x80..=0x9F (WHATWG mapping for the undefined
+    // slots); every other byte is its Latin-1 code point.
+    const HIGH: [char; 32] = [
+        '\u{20ac}', '\u{0081}', '\u{201a}', '\u{0192}', '\u{201e}', '\u{2026}', '\u{2020}',
+        '\u{2021}', '\u{02c6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008d}',
+        '\u{017d}', '\u{008f}', '\u{0090}', '\u{2018}', '\u{2019}', '\u{201c}', '\u{201d}',
+        '\u{2022}', '\u{2013}', '\u{2014}', '\u{02dc}', '\u{2122}', '\u{0161}', '\u{203a}',
+        '\u{0153}', '\u{009d}', '\u{017e}', '\u{0178}',
+    ];
+    match b {
+        0x80..=0x9f => HIGH[(b - 0x80) as usize],
+        _ => b as char,
+    }
+}
+
+fn wav_fields(wav: &WavFile) -> Vec<(TagField, String)> {
+    let mut fields: Vec<(TagField, String)> = Vec::new();
+    if let Ok(entries) = wav_all_info_entries(wav, false) {
+        for (code, body) in &entries {
+            if let Some(field) = TagField::from_riff_info_code(code) {
+                if fields.iter().any(|(f, _)| *f == field) {
+                    continue;
+                }
+                let value = decode_riff_info_text(body);
+                if !value.is_empty() {
+                    fields.push((field, value));
+                }
+            }
+        }
+    }
+    // Embedded ID3 fills only the fields INFO lacks; every
+    // `id3 ` chunk is consulted in order, so a field present
+    // only in a second copy still reads.
+    for chunk in wav.chunks.iter().filter(|c| wav_is_id3(c)) {
+        if chunk.body.starts_with(b"ID3") {
+            if let Ok(tags) = read_id3_tags(&chunk.body) {
+                for (field, value) in tags.fields {
+                    if !fields.iter().any(|(f, _)| *f == field) {
+                        fields.push((field, value));
+                    }
+                }
+            }
+        }
+    }
+    fields
+}
+
+fn read_wav_tags(data: &[u8]) -> PropertiesResult<TagSet> {
+    let wav = parse_wav(data, false)?;
+    Ok(TagSet {
+        format: TagFormat::Wav,
+        fields: wav_fields(&wav),
+    })
+}
+
+/// Lenient tag fields for the preview pane: whole chunks from a
+/// bounded head scan only, never an error.
+pub(crate) fn wav_info_fields(data: &[u8]) -> Vec<(TagField, String)> {
+    let head = &data[..data.len().min(4 * 1024 * 1024)];
+    match parse_wav(head, false) {
+        Ok(wav) => wav_fields(&wav),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Replace every `LIST INFO` chunk with one consolidated list
+/// holding `entries` (or none when empty), at the position of
+/// the first existing list, else before the audio data.
+fn wav_set_info(wav: &mut WavFile, entries: &[([u8; 4], Vec<u8>)]) {
+    let first_info = wav.chunks.iter().position(wav_is_info);
+    wav.chunks.retain(|c| !wav_is_info(c));
+    if entries.is_empty() {
+        return;
+    }
+    let mut body = b"INFO".to_vec();
+    for (code, value) in entries {
+        body.extend_from_slice(code);
+        if wav.big_endian {
+            body.extend_from_slice(&(value.len() as u32).to_be_bytes());
+        } else {
+            body.extend_from_slice(&(value.len() as u32).to_le_bytes());
+        }
+        body.extend_from_slice(value);
+        if value.len() % 2 == 1 {
+            body.push(0);
+        }
+    }
+    let chunk = RiffChunk { id: *b"LIST", body };
+    let at = match first_info {
+        Some(i) => i.min(wav.chunks.len()),
+        None => wav
+            .chunks
+            .iter()
+            .position(|c| &c.id == b"data" || &c.id == b"wavl")
+            .unwrap_or(wav.chunks.len()),
+    };
+    wav.chunks.insert(at, chunk);
+}
+
+/// Apply the same edits to every embedded `id3 ` chunk so
+/// none can resurrect stale values; unknown frames in each
+/// copy are preserved by the ID3 editor, and a chunk left
+/// with no frames is dropped. A chunk that does not start
+/// with an ID3v2 header refuses the rewrite before anything
+/// is mutated.
+fn wav_sync_id3(wav: &mut WavFile, edits: &[TagEdit]) -> PropertiesResult<()> {
+    // Compute every replacement first: a garbage later copy
+    // must refuse without half-syncing the earlier ones.
+    let mut replacements: Vec<Option<Vec<u8>>> = Vec::with_capacity(wav.chunks.len());
+    for chunk in &wav.chunks {
+        if !wav_is_id3(chunk) {
+            replacements.push(None);
+            continue;
+        }
+        if !chunk.body.starts_with(b"ID3") {
+            return Err(PropertiesError::Unsupported(
+                "WAV id3 chunk does not start with an ID3v2 header; refusing to rewrite it"
+                    .to_string(),
+            ));
+        }
+        let new_body = edit_id3(&chunk.body, edits)?;
+        let empty = parse_id3(&new_body)
+            .map(|t| t.frame_count() == 0)
+            .unwrap_or(false);
+        replacements.push(Some(if empty { Vec::new() } else { new_body }));
+    }
+    let mut index = 0usize;
+    wav.chunks.retain_mut(|chunk| {
+        let replacement = replacements[index].take();
+        index += 1;
+        match replacement {
+            // Empty replacement marks a synced-to-empty id3
+            // chunk to drop; non-id3 chunks keep `None`.
+            Some(body) if body.is_empty() => false,
+            Some(body) => {
+                chunk.body = body;
+                true
+            }
+            None => true,
+        }
+    });
+    Ok(())
+}
+
+fn wav_refuse_rf64(wav: &WavFile) -> PropertiesResult<()> {
+    if wav.rf64 || wav.chunks.iter().any(|c| &c.id == b"ds64") {
+        return Err(PropertiesError::Unsupported(
+            "RF64/BW64 WAV (64-bit ds64 sizes) tag rewriting is not supported; \
+             refusing to rewrite"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn edit_wav(data: &[u8], edits: &[TagEdit]) -> PropertiesResult<Vec<u8>> {
+    let mut wav = parse_wav(data, true)?;
+    wav_refuse_rf64(&wav)?;
+    let mut entries = wav_all_info_entries(&wav, true)?;
+    for edit in edits {
+        // Drop every spelling of the field (incl. composer/track
+        // aliases) so no stale duplicate survives.
+        entries.retain(|(code, _)| TagField::from_riff_info_code(code) != Some(edit.field));
+        if let Some(value) = &edit.value {
+            let mut body = value.clone().into_bytes();
+            body.push(0); // INFO strings are NUL-terminated
+            entries.push((*edit.field.riff_info_code(), body));
+        }
+    }
+    wav_set_info(&mut wav, &entries);
+    wav_sync_id3(&mut wav, edits)?;
+    write_wav(&wav)
+}
+
+fn strip_wav(
+    data: &[u8],
+    options: StripOptions,
+    removed: &mut Vec<String>,
+) -> PropertiesResult<Vec<u8>> {
+    if !options.all_tags && !options.comments {
+        // EXIF does not live in WAV; honest no-op.
+        return Ok(data.to_vec());
+    }
+    let mut wav = parse_wav(data, true)?;
+    wav_refuse_rf64(&wav)?;
+    if options.all_tags {
+        let info_entries = wav_all_info_entries(&wav, true)?.len();
+        let had_info = wav.chunks.iter().any(wav_is_info);
+        let had_id3 = wav.chunks.iter().any(wav_is_id3);
+        let had_bext = wav.chunks.iter().any(|c| &c.id == b"bext");
+        wav.chunks
+            .retain(|c| !wav_is_info(c) && !wav_is_id3(c) && &c.id != b"bext");
+        if had_info {
+            removed.push(format!("WAV RIFF INFO list ({info_entries} entries)"));
+        }
+        if had_id3 {
+            removed.push("WAV ID3 chunk".to_string());
+        }
+        if had_bext {
+            // Broadcast extension carries description/originator.
+            removed.push("WAV bext (broadcast) chunk".to_string());
+        }
+        if removed.is_empty() {
+            return Ok(data.to_vec());
+        }
+        return write_wav(&wav);
+    }
+    // Comments only: INFO ICMT plus the embedded ID3 comment.
+    let entries = wav_all_info_entries(&wav, true)?;
+    let kept: Vec<([u8; 4], Vec<u8>)> = entries
+        .iter()
+        .filter(|(code, _)| TagField::from_riff_info_code(code) != Some(TagField::Comment))
+        .cloned()
+        .collect();
+    let mut changed = false;
+    if kept.len() != entries.len() {
+        wav_set_info(&mut wav, &kept);
+        removed.push("WAV RIFF INFO comment (ICMT)".to_string());
+        changed = true;
+    }
+    // Every embedded ID3 copy is checked: a comment hiding in
+    // a second chunk must not survive a comments strip, and a
+    // garbage copy that cannot be checked refuses by name
+    // (via the sync) instead of claiming success.
+    let id3_chunks: Vec<&RiffChunk> = wav.chunks.iter().filter(|c| wav_is_id3(c)).collect();
+    let had_comment = id3_chunks.iter().any(|chunk| {
+        chunk.body.starts_with(b"ID3")
+            && read_id3_tags(&chunk.body)
+                .map(|t| t.get(TagField::Comment).is_some())
+                .unwrap_or(false)
+    });
+    let has_garbage_id3 = id3_chunks
+        .iter()
+        .any(|chunk| !chunk.body.starts_with(b"ID3"));
+    if had_comment || has_garbage_id3 {
+        wav_sync_id3(&mut wav, &[TagEdit::remove(TagField::Comment)])?;
+        if had_comment {
+            removed.push("WAV ID3 comment frame".to_string());
+            changed = true;
+        }
+    }
+    if !changed {
+        return Ok(data.to_vec());
+    }
+    write_wav(&wav)
 }
 
 // --- PNG -------------------------------------------------------------------
@@ -6774,8 +7325,10 @@ pub fn read_tags_from_bytes(data: &[u8]) -> PropertiesResult<TagSet> {
         Some(TagFormat::Jpeg) => read_jpeg_tags(data),
         Some(TagFormat::Pdf) => read_pdf_tags(data),
         Some(TagFormat::OggVorbis) | Some(TagFormat::OggOpus) => read_ogg_tags(data),
+        Some(TagFormat::Wav) => read_wav_tags(data),
+        Some(TagFormat::Mp4) => crate::mp4_tags::read_mp4_tags(data),
         None => Err(PropertiesError::Unsupported(
-            "no editable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF/Ogg Vorbis/Ogg Opus only)"
+            "no editable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF/Ogg Vorbis/Ogg Opus/WAV/MP4 only)"
                 .to_string(),
         )),
     }
@@ -6792,7 +7345,7 @@ pub fn edit_tags(
     let (data, meta) = read_for_tag_edit(path)?;
     let format = detect_tag_format(&data).ok_or_else(|| {
         PropertiesError::Unsupported(
-            "no editable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF/Ogg Vorbis/Ogg Opus only)"
+            "no editable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF/Ogg Vorbis/Ogg Opus/WAV/MP4 only)"
                 .to_string(),
         )
     })?;
@@ -6803,6 +7356,8 @@ pub fn edit_tags(
         TagFormat::Jpeg => edit_jpeg(&data, &edits)?,
         TagFormat::Pdf => edit_pdf(&data, &edits)?,
         TagFormat::OggVorbis | TagFormat::OggOpus => edit_ogg(&data, &edits)?,
+        TagFormat::Wav => edit_wav(&data, &edits)?,
+        TagFormat::Mp4 => crate::mp4_tags::edit_mp4(&data, &edits)?,
     };
     let bytes_before = data.len() as u64;
     let bytes_after = new_data.len() as u64;
@@ -6871,7 +7426,7 @@ pub fn strip_metadata(
     let (data, meta) = read_for_tag_edit(path)?;
     let format = detect_tag_format(&data).ok_or_else(|| {
         PropertiesError::Unsupported(
-            "no strippable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF/Ogg Vorbis/Ogg Opus only)"
+            "no strippable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF/Ogg Vorbis/Ogg Opus/WAV/MP4 only)"
                 .to_string(),
         )
     })?;
@@ -7015,6 +7570,8 @@ pub fn strip_metadata(
         }
         TagFormat::Pdf => strip_pdf(&data, options, &mut removed)?,
         TagFormat::OggVorbis | TagFormat::OggOpus => strip_ogg(&data, options, &mut removed)?,
+        TagFormat::Wav => strip_wav(&data, options, &mut removed)?,
+        TagFormat::Mp4 => crate::mp4_tags::strip_mp4(&data, options, &mut removed)?,
     };
     let bytes_before = data.len() as u64;
     let bytes_after = new_data.len() as u64;
@@ -7987,6 +8544,663 @@ mod tests {
             let _ = edit_ogg(&mutated, &[TagEdit::set(TagField::Title, "X")]);
             let _ = crate::preview::ogg_metadata(&mutated);
         }
+    }
+
+    fn riff_chunk(id: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(id);
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(body);
+        if body.len() % 2 == 1 {
+            out.push(0);
+        }
+        out
+    }
+
+    fn wav_fmt_chunk() -> Vec<u8> {
+        let mut fmt = Vec::new();
+        fmt.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        fmt.extend_from_slice(&2u16.to_le_bytes()); // stereo
+        fmt.extend_from_slice(&44100u32.to_le_bytes());
+        fmt.extend_from_slice(&176400u32.to_le_bytes());
+        fmt.extend_from_slice(&4u16.to_le_bytes());
+        fmt.extend_from_slice(&16u16.to_le_bytes());
+        riff_chunk(b"fmt ", &fmt)
+    }
+
+    fn wav_info_chunk(entries: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+        let mut body = b"INFO".to_vec();
+        for (code, value) in entries {
+            body.extend_from_slice(&riff_chunk(code, value));
+        }
+        riff_chunk(b"LIST", &body)
+    }
+
+    fn wav_wrap(chunks: &[Vec<u8>], trailing: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(b"WAVE");
+        for chunk in chunks {
+            out.extend_from_slice(chunk);
+        }
+        out.extend_from_slice(trailing);
+        let size = (out.len() - 8) as u32;
+        out[4..8].copy_from_slice(&size.to_le_bytes());
+        out
+    }
+
+    fn wav_fixture() -> Vec<u8> {
+        // INFO (incl. CP1252 artist, unknown ISFT, composer/track
+        // aliases) + bext + embedded ID3 (genre only there) +
+        // odd-sized data + cue after data + trailing junk.
+        let info = wav_info_chunk(&[
+            (b"INAM", b"Old Title\0"),
+            (b"IART", b"Caf\xe9 Singer\0"),
+            (b"IPRD", b"Old Album\0"),
+            (b"ISFT", b"keepme-soft\0"),
+            (b"ICMP", b"Alias Composer\0"),
+            (b"IPRT", b"7\0"),
+        ]);
+        let id3 = edit_id3(
+            &[],
+            &[
+                TagEdit::set(TagField::Title, "ID3 Title"),
+                TagEdit::set(TagField::Genre, "ID3 Genre"),
+            ],
+        )
+        .unwrap();
+        wav_wrap(
+            &[
+                wav_fmt_chunk(),
+                info,
+                riff_chunk(b"bext", b"broadcast-originator\0"),
+                riff_chunk(b"id3 ", &id3),
+                riff_chunk(b"data", &[0xAA; 101]),
+                riff_chunk(b"cue ", &[1, 2, 3, 4, 5, 6, 7, 8]),
+            ],
+            b"junk!",
+        )
+    }
+
+    #[test]
+    fn wav_info_edit_strip_preserves_chunks() {
+        let dir = TempDir::new("props-wav");
+        let original = wav_fixture();
+        let file = dir.write("song.wav", &original);
+        let tags = read_tags(&file).unwrap();
+        assert_eq!(tags.format, TagFormat::Wav);
+        // INFO wins over the embedded ID3; ID3 fills the gaps.
+        assert_eq!(tags.get(TagField::Title), Some("Old Title"));
+        assert_eq!(tags.get(TagField::Artist), Some("Café Singer")); // CP1252
+        assert_eq!(tags.get(TagField::Album), Some("Old Album"));
+        assert_eq!(tags.get(TagField::Composer), Some("Alias Composer")); // ICMP
+        assert_eq!(tags.get(TagField::Track), Some("7")); // IPRT
+        assert_eq!(tags.get(TagField::Genre), Some("ID3 Genre")); // ID3 fallback
+        let meta = crate::preview::wav_metadata(&original).unwrap();
+        assert_eq!(meta.get("Title"), Some("Old Title"));
+        assert_eq!(meta.get("Artist"), Some("Café Singer"));
+        assert_eq!(meta.get("Genre"), Some("ID3 Genre"));
+        assert_eq!(meta.get("Channels"), Some("2"));
+
+        edit_tags(
+            &file,
+            &[
+                TagEdit::set(TagField::Title, "New Title"),
+                TagEdit::set(TagField::Composer, "Real Composer"),
+                TagEdit::set(TagField::Track, "3/9"),
+                TagEdit::remove(TagField::Album),
+            ],
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        let tags = read_tags(&file).unwrap();
+        assert_eq!(tags.get(TagField::Title), Some("New Title"));
+        assert_eq!(tags.get(TagField::Composer), Some("Real Composer"));
+        assert_eq!(tags.get(TagField::Track), Some("3/9"));
+        assert_eq!(tags.get(TagField::Album), None);
+        assert_eq!(tags.get(TagField::Artist), Some("Café Singer"));
+        assert_eq!(tags.get(TagField::Genre), Some("ID3 Genre"));
+        let data = fs::read(&file).unwrap();
+        // Unknown INFO entry, audio, cue and trailing junk survive;
+        // alias spellings are gone, canonical ones written.
+        assert!(data.windows(11).any(|w| w == b"keepme-soft"));
+        assert!(!data.windows(4).any(|w| w == b"ICMP"));
+        assert!(!data.windows(4).any(|w| w == b"IPRT"));
+        assert!(data.windows(4).any(|w| w == b"IMUS"));
+        assert!(data.windows(4).any(|w| w == b"ITRK"));
+        assert!(data.windows(101).any(|w| w == [0xAA; 101]));
+        assert!(data.windows(4).any(|w| w == b"cue "));
+        assert!(data.ends_with(b"junk!"));
+        assert_eq!(
+            u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize,
+            data.len() - 8
+        );
+        // The embedded ID3 chunk was kept in sync.
+        let wav = parse_wav(&data, true).unwrap();
+        let id3 = wav.chunks.iter().find(|c| wav_is_id3(c)).unwrap();
+        let id3_tags = read_id3_tags(&id3.body).unwrap();
+        assert_eq!(id3_tags.get(TagField::Title), Some("New Title"));
+        assert_eq!(id3_tags.get(TagField::Composer), Some("Real Composer"));
+        assert_eq!(id3_tags.get(TagField::Genre), Some("ID3 Genre"));
+
+        // EXIF strip is an honest no-op for WAV.
+        let before = fs::read(&file).unwrap();
+        let strip = strip_metadata(
+            &file,
+            StripOptions {
+                exif: true,
+                ..Default::default()
+            },
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        assert!(strip.removed.is_empty());
+        assert_eq!(fs::read(&file).unwrap(), before);
+
+        // Comments strip removes ICMT and the ID3 comment only.
+        edit_tags(
+            &file,
+            &[TagEdit::set(TagField::Comment, "secret note")],
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        let strip = strip_metadata(
+            &file,
+            StripOptions {
+                comments: true,
+                ..Default::default()
+            },
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(strip.removed.len(), 2, "{:?}", strip.removed);
+        assert_eq!(read_tags(&file).unwrap().get(TagField::Comment), None);
+        assert_eq!(
+            read_tags(&file).unwrap().get(TagField::Title),
+            Some("New Title")
+        );
+
+        // All-tags strip removes INFO, ID3 and bext; audio stays.
+        let strip = strip_metadata(
+            &file,
+            StripOptions {
+                all_tags: true,
+                ..Default::default()
+            },
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(strip.removed.len(), 3, "{:?}", strip.removed);
+        assert!(read_tags(&file).unwrap().fields.is_empty());
+        let data = fs::read(&file).unwrap();
+        assert!(!data.windows(11).any(|w| w == b"keepme-soft"));
+        assert!(!data.windows(4).any(|w| w == b"bext"));
+        assert!(data.windows(101).any(|w| w == [0xAA; 101]));
+        assert!(data.windows(4).any(|w| w == b"fmt "));
+    }
+
+    #[test]
+    fn wav_create_info_and_rifx() {
+        let dir = TempDir::new("props-wav-create");
+        // No INFO yet: created before the data chunk.
+        let bare = wav_wrap(&[wav_fmt_chunk(), riff_chunk(b"data", &[0x55; 64])], &[]);
+        let file = dir.write("bare.wav", &bare);
+        assert!(read_tags(&file).unwrap().fields.is_empty());
+        edit_tags(
+            &file,
+            &[
+                TagEdit::set(TagField::Title, "Created"),
+                TagEdit::set(TagField::Year, "2026-12-31"),
+            ],
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        let tags = read_tags(&file).unwrap();
+        assert_eq!(tags.get(TagField::Title), Some("Created"));
+        assert_eq!(tags.get(TagField::Year), Some("2026-12-31"));
+        let data = fs::read(&file).unwrap();
+        let list_at = data.windows(4).position(|w| w == b"LIST").unwrap();
+        let data_at = data.windows(4).position(|w| w == b"data").unwrap();
+        assert!(list_at < data_at, "INFO inserted before audio");
+        assert!(data.windows(64).any(|w| w == [0x55; 64]));
+        // Removing every field drops the LIST chunk entirely.
+        edit_tags(
+            &file,
+            &[
+                TagEdit::remove(TagField::Title),
+                TagEdit::remove(TagField::Year),
+            ],
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        let data = fs::read(&file).unwrap();
+        assert!(!data.windows(4).any(|w| w == b"LIST"));
+        assert!(read_tags(&file).unwrap().fields.is_empty());
+
+        // RIFX (big-endian chunk sizes) reads and writes as RIFX.
+        let mut rifx = Vec::new();
+        rifx.extend_from_slice(b"RIFX");
+        rifx.extend_from_slice(&[0; 4]);
+        rifx.extend_from_slice(b"WAVE");
+        let be_chunk = |id: &[u8; 4], body: &[u8]| {
+            let mut out = Vec::new();
+            out.extend_from_slice(id);
+            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            out.extend_from_slice(body);
+            if body.len() % 2 == 1 {
+                out.push(0);
+            }
+            out
+        };
+        let mut info_body = b"INFO".to_vec();
+        info_body.extend_from_slice(&be_chunk(b"INAM", b"BE Title\0"));
+        rifx.extend_from_slice(&be_chunk(b"LIST", &info_body));
+        rifx.extend_from_slice(&be_chunk(b"data", &[0x11; 32]));
+        let size = (rifx.len() - 8) as u32;
+        rifx[4..8].copy_from_slice(&size.to_be_bytes());
+        let file = dir.write("be.wav", &rifx);
+        assert_eq!(
+            read_tags(&file).unwrap().get(TagField::Title),
+            Some("BE Title")
+        );
+        edit_tags(
+            &file,
+            &[TagEdit::set(TagField::Artist, "BE Artist")],
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        let tags = read_tags(&file).unwrap();
+        assert_eq!(tags.get(TagField::Title), Some("BE Title"));
+        assert_eq!(tags.get(TagField::Artist), Some("BE Artist"));
+        let data = fs::read(&file).unwrap();
+        assert!(data.starts_with(b"RIFX"));
+        assert!(parse_wav(&data, true).unwrap().big_endian);
+    }
+
+    #[test]
+    fn wav_refusals_and_mutation_safety() {
+        let dir = TempDir::new("props-wav-refuse");
+        // Known CP1252 / UTF-8 decoding values.
+        assert_eq!(
+            decode_riff_info_text(b"Caf\xe9 \x93quoted\x94\0"),
+            "Café \u{201c}quoted\u{201d}"
+        );
+        assert_eq!(decode_riff_info_text("Café\0".as_bytes()), "Café");
+        assert_eq!(decode_riff_info_text(b"no terminator"), "no terminator");
+
+        // RF64: reads surface INFO, rewrites refuse by name.
+        let mut rf64 = wav_wrap(
+            &[
+                riff_chunk(b"ds64", &[0; 28]),
+                wav_fmt_chunk(),
+                wav_info_chunk(&[(b"INAM", b"RF64 Title\0")]),
+                riff_chunk(b"data", &[0x22; 32]),
+            ],
+            &[],
+        );
+        rf64[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        let file = dir.write("rf64.wav", &rf64);
+        assert_eq!(
+            read_tags(&file).unwrap().get(TagField::Title),
+            Some("RF64 Title")
+        );
+        let err = edit_tags(
+            &file,
+            &[TagEdit::set(TagField::Title, "X")],
+            TagEditOptions::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("RF64"), "{err}");
+        assert_eq!(fs::read(&file).unwrap(), rf64);
+
+        // Truncated/streaming data chunk: read ok, edit refuses.
+        let mut truncated = wav_wrap(
+            &[wav_fmt_chunk(), wav_info_chunk(&[(b"INAM", b"Streamed\0")])],
+            &[],
+        );
+        truncated.extend_from_slice(b"data");
+        truncated.extend_from_slice(&1000u32.to_le_bytes());
+        truncated.extend_from_slice(&[0x33; 10]);
+        // The RIFF size covers the truncated data chunk header:
+        // this is a streaming shape inside the container, not a
+        // trailer past the RIFF end (which is preserved instead).
+        let size = (truncated.len() - 8) as u32;
+        truncated[4..8].copy_from_slice(&size.to_le_bytes());
+        let file = dir.write("streamed.wav", &truncated);
+        assert_eq!(
+            read_tags(&file).unwrap().get(TagField::Title),
+            Some("Streamed")
+        );
+        let err = edit_tags(
+            &file,
+            &[TagEdit::set(TagField::Title, "X")],
+            TagEditOptions::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("data"), "{err}");
+        assert_eq!(fs::read(&file).unwrap(), truncated);
+
+        // INFO entry declaring bytes past its LIST chunk.
+        let mut bad_info_body = b"INFO".to_vec();
+        bad_info_body.extend_from_slice(b"INAM");
+        bad_info_body.extend_from_slice(&50u32.to_le_bytes());
+        bad_info_body.extend_from_slice(b"short\0");
+        let bad = wav_wrap(
+            &[
+                wav_fmt_chunk(),
+                riff_chunk(b"LIST", &bad_info_body),
+                riff_chunk(b"data", &[0x44; 16]),
+            ],
+            &[],
+        );
+        let file = dir.write("badinfo.wav", &bad);
+        let err = edit_tags(
+            &file,
+            &[TagEdit::set(TagField::Title, "X")],
+            TagEditOptions::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("INAM"), "{err}");
+        assert_eq!(fs::read(&file).unwrap(), bad);
+
+        // Garbage id3 chunk: read falls back to INFO, edit refuses
+        // rather than rewriting the chunk into a tag + garbage.
+        let garbage = wav_wrap(
+            &[
+                wav_fmt_chunk(),
+                wav_info_chunk(&[(b"INAM", b"Kept\0")]),
+                riff_chunk(b"id3 ", b"not-a-tag"),
+                riff_chunk(b"data", &[0x66; 16]),
+            ],
+            &[],
+        );
+        let file = dir.write("garbage.wav", &garbage);
+        assert_eq!(read_tags(&file).unwrap().get(TagField::Title), Some("Kept"));
+        let err = edit_tags(
+            &file,
+            &[TagEdit::set(TagField::Title, "X")],
+            TagEditOptions::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("id3"), "{err}");
+        assert_eq!(fs::read(&file).unwrap(), garbage);
+
+        // Seeded truncations/mutations never panic.
+        let original = wav_fixture();
+        let mut state = 0x9E37_79B9u32;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        for _ in 0..300 {
+            let mut mutated = original.clone();
+            let cut = (next() as usize) % (mutated.len() + 1);
+            mutated.truncate(cut);
+            for _ in 0..4 {
+                if !mutated.is_empty() {
+                    let i = (next() as usize) % mutated.len();
+                    mutated[i] ^= (next() & 0xFF) as u8;
+                }
+            }
+            let _ = read_tags_from_bytes(&mutated);
+            let _ = edit_wav(&mutated, &[TagEdit::set(TagField::Title, "X")]);
+            let mut removed = Vec::new();
+            let _ = strip_wav(
+                &mutated,
+                StripOptions {
+                    all_tags: true,
+                    ..Default::default()
+                },
+                &mut removed,
+            );
+            let _ = crate::preview::wav_metadata(&mutated);
+        }
+    }
+
+    #[test]
+    fn wav_trailing_past_riff_end_is_verbatim_not_walked() {
+        let dir = TempDir::new("props-wav-trailer");
+        let base = wav_wrap(
+            &[
+                wav_fmt_chunk(),
+                wav_info_chunk(&[(b"INAM", b"Inside Title\0"), (b"ICMT", b"note\0")]),
+                riff_chunk(b"data", &[0x77; 64]),
+            ],
+            &[],
+        );
+        // ID3v1-style 128-byte trailer past the RIFF end.
+        let mut id3v1 = b"TAG".to_vec();
+        id3v1.extend_from_slice(&[b'x'; 125]);
+        // Chunk-shaped trailer: a whole LIST INFO that must
+        // neither surface as tags nor be swallowed on rewrite.
+        let chunk_trailer = wav_info_chunk(&[(b"INAM", b"Trailer Title\0")]);
+        for trailer in [id3v1, chunk_trailer] {
+            let mut file_bytes = base.clone();
+            file_bytes.extend_from_slice(&trailer);
+            let file = dir.write("trailer.wav", &file_bytes);
+            assert_eq!(
+                read_tags(&file).unwrap().get(TagField::Title),
+                Some("Inside Title"),
+                "trailer must not surface as tags"
+            );
+            edit_tags(
+                &file,
+                &[TagEdit::set(TagField::Title, "Edited Inside")],
+                TagEditOptions::default(),
+            )
+            .unwrap();
+            let data = fs::read(&file).unwrap();
+            assert!(data.ends_with(&trailer), "trailer preserved verbatim");
+            assert_eq!(
+                u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize,
+                data.len() - 8 - trailer.len(),
+                "RIFF size excludes the trailer"
+            );
+            assert_eq!(
+                read_tags(&file).unwrap().get(TagField::Title),
+                Some("Edited Inside")
+            );
+            // A second rewrite sees the same shape and works.
+            let strip = strip_metadata(
+                &file,
+                StripOptions {
+                    comments: true,
+                    ..Default::default()
+                },
+                TagEditOptions::default(),
+            )
+            .unwrap();
+            assert!(!strip.removed.is_empty());
+            let data = fs::read(&file).unwrap();
+            assert!(data.ends_with(&trailer));
+            assert_eq!(read_tags(&file).unwrap().get(TagField::Comment), None);
+        }
+
+        // Placeholder (0) and overshoot RIFF sizes keep the
+        // whole-file walk streaming writers need.
+        for declared in [0u32, (base.len() + 100) as u32] {
+            let mut bytes = base.clone();
+            bytes[4..8].copy_from_slice(&declared.to_le_bytes());
+            let file = dir.write("streaming-size.wav", &bytes);
+            edit_tags(
+                &file,
+                &[TagEdit::set(TagField::Artist, "Streamer")],
+                TagEditOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                read_tags(&file).unwrap().get(TagField::Artist),
+                Some("Streamer")
+            );
+        }
+    }
+
+    #[test]
+    fn wav_info_entry_flood_is_capped() {
+        // One real entry, then empty entries past the cap.
+        let mut body = b"INFO".to_vec();
+        body.extend_from_slice(&riff_chunk(b"INAM", b"Flood Title\0"));
+        for _ in 0..MAX_WAV_INFO_ENTRIES {
+            body.extend_from_slice(&riff_chunk(b"ISFT", &[]));
+        }
+        let bytes = wav_wrap(
+            &[
+                wav_fmt_chunk(),
+                riff_chunk(b"LIST", &body),
+                riff_chunk(b"data", &[0x88; 16]),
+            ],
+            &[],
+        );
+        // Lenient read stops at the cap and still surfaces fields.
+        let wav = parse_wav(&bytes, false).unwrap();
+        assert_eq!(
+            wav_all_info_entries(&wav, false).unwrap().len(),
+            MAX_WAV_INFO_ENTRIES
+        );
+        assert_eq!(
+            read_wav_tags(&bytes).unwrap().get(TagField::Title),
+            Some("Flood Title")
+        );
+        // Strict rewrite refuses by name.
+        let err = edit_wav(&bytes, &[TagEdit::set(TagField::Title, "X")])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("entries"), "{err}");
+    }
+
+    #[test]
+    fn wav_multiple_id3_chunks_read_sync_and_strip() {
+        let dir = TempDir::new("props-wav-multi-id3");
+        let id3_first = edit_id3(
+            &[],
+            &[
+                TagEdit::set(TagField::Title, "Old ID3 Title"),
+                TagEdit::set(TagField::Genre, "First Genre"),
+            ],
+        )
+        .unwrap();
+        let id3_second = edit_id3(
+            &[],
+            &[
+                TagEdit::set(TagField::Album, "Second Album"),
+                TagEdit::set(TagField::Comment, "second secret"),
+            ],
+        )
+        .unwrap();
+        let bytes = wav_wrap(
+            &[
+                wav_fmt_chunk(),
+                wav_info_chunk(&[(b"INAM", b"INFO Title\0"), (b"ICMT", b"info note\0")]),
+                riff_chunk(b"id3 ", &id3_first),
+                riff_chunk(b"data", &[0x99; 32]),
+                riff_chunk(b"ID3 ", &id3_second),
+            ],
+            &[],
+        );
+        let file = dir.write("multi.wav", &bytes);
+        // Read merges both copies (fill-missing).
+        let tags = read_tags(&file).unwrap();
+        assert_eq!(tags.get(TagField::Title), Some("INFO Title"));
+        assert_eq!(tags.get(TagField::Genre), Some("First Genre"));
+        assert_eq!(tags.get(TagField::Album), Some("Second Album"));
+        assert_eq!(tags.get(TagField::Comment), Some("info note"));
+
+        // Edit syncs every copy; fields only in the second
+        // copy survive.
+        edit_tags(
+            &file,
+            &[TagEdit::set(TagField::Title, "New Title")],
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        let data = fs::read(&file).unwrap();
+        let wav = parse_wav(&data, true).unwrap();
+        let copies: Vec<_> = wav.chunks.iter().filter(|c| wav_is_id3(c)).collect();
+        assert_eq!(copies.len(), 2, "both id3 chunks kept");
+        for copy in &copies {
+            assert_eq!(
+                read_id3_tags(&copy.body).unwrap().get(TagField::Title),
+                Some("New Title")
+            );
+        }
+        assert_eq!(
+            read_tags(&file).unwrap().get(TagField::Album),
+            Some("Second Album")
+        );
+
+        // Comments strip checks every copy: the comment that
+        // lived only in the second chunk cannot survive.
+        let strip = strip_metadata(
+            &file,
+            StripOptions {
+                comments: true,
+                ..Default::default()
+            },
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            strip.removed.iter().any(|r| r.contains("ID3")),
+            "{:?}",
+            strip.removed
+        );
+        let data = fs::read(&file).unwrap();
+        assert!(!data.windows(13).any(|w| w == b"second secret"));
+        assert_eq!(read_tags(&file).unwrap().get(TagField::Comment), None);
+        assert_eq!(
+            read_tags(&file).unwrap().get(TagField::Album),
+            Some("Second Album")
+        );
+    }
+
+    #[test]
+    fn wav_rifx_preview_and_id_labels() {
+        // RIFX preview: big-endian sizes and fmt fields, plus
+        // the INFO tag fields.
+        let be_chunk = |id: &[u8; 4], body: &[u8]| {
+            let mut out = Vec::new();
+            out.extend_from_slice(id);
+            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            out.extend_from_slice(body);
+            if body.len() % 2 == 1 {
+                out.push(0);
+            }
+            out
+        };
+        let mut fmt = Vec::new();
+        fmt.extend_from_slice(&1u16.to_be_bytes());
+        fmt.extend_from_slice(&2u16.to_be_bytes());
+        fmt.extend_from_slice(&44100u32.to_be_bytes());
+        fmt.extend_from_slice(&176400u32.to_be_bytes());
+        fmt.extend_from_slice(&4u16.to_be_bytes());
+        fmt.extend_from_slice(&16u16.to_be_bytes());
+        let mut info_body = b"INFO".to_vec();
+        info_body.extend_from_slice(&be_chunk(b"INAM", b"BE Preview\0"));
+        let mut rifx = Vec::new();
+        rifx.extend_from_slice(b"RIFX");
+        rifx.extend_from_slice(&[0; 4]);
+        rifx.extend_from_slice(b"WAVE");
+        rifx.extend_from_slice(&be_chunk(b"fmt ", &fmt));
+        rifx.extend_from_slice(&be_chunk(b"LIST", &info_body));
+        rifx.extend_from_slice(&be_chunk(b"data", &[0x11; 1764]));
+        let size = (rifx.len() - 8) as u32;
+        rifx[4..8].copy_from_slice(&size.to_be_bytes());
+        let meta = crate::preview::wav_metadata(&rifx).unwrap();
+        assert_eq!(meta.get("Channels"), Some("2"));
+        assert_eq!(meta.get("Sample rate"), Some("44100 Hz"));
+        assert_eq!(meta.get("Bit depth"), Some("16 bit"));
+        assert_eq!(meta.get("Title"), Some("BE Preview"));
+
+        assert_eq!(riff_id_label(b"data"), "data");
+        let hostile = riff_id_label(&[0x1B, b'[', b'3', b'1']);
+        assert!(!hostile.contains('\u{1B}'), "ESC must not echo: {hostile}");
     }
 
     #[test]

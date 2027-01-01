@@ -3291,9 +3291,9 @@ def test_app_manifest_args():
                 "tools/app-manifest/test_app_manifest.py"])
     ran = re.search(r"Ran (\d+) tests", proc.stderr)
     check(proc.returncode == 0 and ran is not None
-          and int(ran.group(1)) >= 53
+          and int(ran.group(1)) >= 55
           and re.search(r"^OK$", proc.stderr, re.M) is not None,
-          "seeded test_app_manifest.py suite runs >=53 tests, "
+          "seeded test_app_manifest.py suite runs >=55 tests, "
           f"clean OK, no skips (rc={proc.returncode}, "
           f"ran={ran.group(1) if ran else '?'})")
     # The app_manifest.py test entry guards the same false-greens
@@ -3305,7 +3305,7 @@ def test_app_manifest_args():
                     base / "app_manifest.py")
         for label, body in (
                 ("emptied", "# emptied\n"),
-                # 53 skipped tests: at the floor, so only the
+                # 55 skipped tests: at the floor, so only the
                 # skip guard (not the count floor) can refuse it.
                 ("all-skipped",
                  "import unittest\n"
@@ -3314,7 +3314,7 @@ def test_app_manifest_args():
                      "    @unittest.skip('later')\n"
                      f"    def test_{i}(self):\n"
                      "        self.assertTrue(False)\n"
-                     for i in range(53)))):
+                     for i in range(55)))):
             (base / "test_app_manifest.py").write_text(body)
             proc = run([sys.executable,
                         str(base / "app_manifest.py"), "test"])
@@ -4548,6 +4548,36 @@ def test_checker_mutations():
         print(proc.stderr[-2000:])
 
 
+
+def test_remap_wiring():
+    """Release entry points that run cargo build must remap
+    builder home/source prefixes to canonical /build-home and
+    /build-src (reproducible builds, measured 2026-12-31),
+    preserving caller RUSTFLAGS. Stripping the remap from any
+    script must fail this pin (mutation below)."""
+    scripts = [
+        "packaging/windows/package-zip.sh",
+        "packaging/windows/package-zip.ps1",
+        "packaging/distro/build-iso.sh",
+    ]
+
+    def wired(text):
+        return ("--remap-path-prefix=" in text
+                and "=/build-home" in text
+                and "=/build-src" in text
+                and "RUSTFLAGS" in text)
+
+    for rel in scripts:
+        text = (ROOT / rel).read_text()
+        check(wired(text),
+              f"{rel} remaps builder paths, preserves RUSTFLAGS")
+        stripped = "\n".join(
+            line for line in text.splitlines()
+            if "--remap-path-prefix=" not in line)
+        check(not wired(stripped),
+              f"{rel} stripped-remap mutation detected")
+
+
 def main():
     if len(sys.argv) != 1:
         print("usage: test-packaging.py (no arguments; a typoed "
@@ -4593,6 +4623,7 @@ def main():
         test_session_services_unit(tmp)
         test_foreground_producer_unit(tmp)
         test_release_gate()
+    test_remap_wiring()
     if FAILURES:
         print(f"\ntest-packaging: {len(FAILURES)} FAILURE(S)")
         return 1

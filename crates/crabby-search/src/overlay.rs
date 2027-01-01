@@ -411,7 +411,7 @@ pub fn empty_state_message(
     // Echo a bounded, cleaned form: this string is rendered and
     // announced to assistive tech, so it must not carry a pasted
     // megabyte or bidi overrides from the query.
-    let shown: String = sanitize_query_text(query).trim().chars().take(80).collect();
+    let shown: String = crate::bounded::echo_bounded(&sanitize_query_text(query), 80);
     if health.live == 0 && health.catalog == 0 && health.not_wired > 0 {
         return Some(format!(
             "No results for {shown:?}. The providers that could match ({}) are not wired yet, \

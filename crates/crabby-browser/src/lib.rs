@@ -264,6 +264,7 @@
 
 pub mod agent;
 pub mod anim_clock;
+pub mod appearance;
 pub mod autofill;
 pub mod boa_bridge;
 pub mod content_script_injection;
@@ -339,13 +340,18 @@ pub mod websocket;
 pub use agent::{
     redact_url_for_audit, ActionInfo as AgentActionInfo, AgentApi, AgentPermissions,
     AuditEntry as AgentAuditEntry, BrowserHealth, DiscardExceptionView, DiscardPlanView,
-    ExportPlanView, ImportPlanView, MemorySaverStatusView, PermissionPlanView, ReadingSnapshotView,
-    RestoreSummaryView, ServiceWorkerView, SiteDataCleanupView, SiteDataUsageView,
-    SiteDataWriteView, SitePermissionView, SnapshotView, TabGroupView, TabView, MAX_AUDIT_ENTRIES,
+    ExportPlanView, ImportPlanView, LocalSearchEngineView, LocalSearchView, MemorySaverStatusView,
+    PermissionPlanView, ReadingSnapshotView, RestoreSummaryView, ServiceWorkerView,
+    SiteDataCleanupView, SiteDataUsageView, SiteDataWriteView, SitePermissionView, SnapshotView,
+    TabGroupView, TabView, MAX_AUDIT_ENTRIES,
 };
 pub use anim_clock::{
     AnimEvent, AnimEventKind, AnimationRuntime, FRAME_MS as ANIM_FRAME_MS, MAX_ACTIVE_ANIMATIONS,
     MAX_ACTIVE_TRANSITIONS, MAX_SNAPSHOT_ELEMENTS,
+};
+pub use appearance::{
+    luminance as accent_luminance, parse_opaque_hex, text_on as accent_text_on, AccentChoice,
+    AccentSetting, RailDensity, RailMetrics,
 };
 pub use autofill::{
     classify as classify_field, origin_allows_autofill, plan_fill, AutofillProfile, FieldInfo,
@@ -388,24 +394,25 @@ pub use engine::{
     computed_style_detached, cookie_count, css_escape, css_supports, decode_entities,
     document_cookie, effective_overflow, element_at_path, fetch, fetch_api, fetch_binary,
     fetch_binary_fetched_with_referrer, fetch_binary_from, fetch_binary_with_referrer,
-    fetch_download, fetch_from, fetch_from_with_policy, fetch_range, fetch_request,
-    fetch_request_from, fetch_subresource, fetch_subresource_from, fetch_subresource_with_referrer,
-    fetch_worker_script, host_address_space, hsts_pinned_count, hsts_upgraded_url, image_url_for,
-    is_blocked_link, is_redirect_status, layout_document, layout_document_animated,
-    layout_document_viewport, layout_document_viewport_with_scroll, layout_document_with_state,
-    open_net_state, parse_css, parse_declarations, parse_declarations_full, parse_html,
-    parse_media_query_list, parse_tracks, pick_srcset, propagate_root_overflow,
-    pseudo_computed_style_at, redirect_refusal, resolve_url, scrollbar_offset_for_thumb,
-    scrollbar_thumb, serialize_computed_style, set_block_third_party_cookies, set_document_cookie,
-    status_text_for, validate_download_url, AddressSpace, AlignItems, AttrOp, AttrSelector,
-    BorderRadius, Clear, ClipRect, Combinator, ComputedStyle, Containment, ControlHit, ControlKind,
-    CornerRadii, CredentialsMode, CssColor, CssImport, Declaration, Display, Document, Element,
-    FetchError, Fetched, FlexDirection, FloatSide, FormInfo, FormState, HttpRequest,
-    InterceptedResponse, Justify, Layout, LinkHit, MediaEnv, MediaQuery, MediaQueryList, Node,
-    Offset, Overflow, Paint, Position, PseudoClass, RadiusValue, RedirectMode, RootOverflow,
-    RoundedClip, ScrollBox, ScrollState, ScrollbarHit, SelectOptionHit, Selector, SimpleSelector,
-    StyleRule, StyleSheet, TrackSize, ViewportOverflowSource, MAX_DOWNLOAD_BYTES, MAX_IMAGE_BYTES,
-    MAX_REDIRECTS, MAX_ROUNDED_CLIPS, SCROLLBAR_MIN_THUMB, SCROLLBAR_W,
+    fetch_download, fetch_from, fetch_from_with_policy, fetch_local_search, fetch_range,
+    fetch_request, fetch_request_from, fetch_subresource, fetch_subresource_from,
+    fetch_subresource_with_referrer, fetch_worker_script, host_address_space, hsts_pinned_count,
+    hsts_upgraded_url, image_url_for, is_blocked_link, is_redirect_status, layout_document,
+    layout_document_animated, layout_document_viewport, layout_document_viewport_with_scroll,
+    layout_document_with_state, open_net_state, parse_css, parse_declarations,
+    parse_declarations_full, parse_html, parse_media_query_list, parse_tracks, pick_srcset,
+    propagate_root_overflow, pseudo_computed_style_at, redirect_refusal, resolve_url,
+    scrollbar_offset_for_thumb, scrollbar_thumb, serialize_computed_style,
+    set_block_third_party_cookies, set_document_cookie, status_text_for, validate_download_url,
+    AddressSpace, AlignItems, AttrOp, AttrSelector, BorderRadius, Clear, ClipRect, Combinator,
+    ComputedStyle, Containment, ControlHit, ControlKind, CornerRadii, CredentialsMode, CssColor,
+    CssImport, Declaration, Display, Document, Element, FetchError, Fetched, FlexDirection,
+    FloatSide, FormInfo, FormState, HttpRequest, InterceptedResponse, Justify, Layout, LinkHit,
+    MediaEnv, MediaQuery, MediaQueryList, Node, Offset, Overflow, Paint, Position, PseudoClass,
+    RadiusValue, RedirectMode, RootOverflow, RoundedClip, ScrollBox, ScrollState, ScrollbarHit,
+    SelectOptionHit, Selector, SimpleSelector, StyleRule, StyleSheet, TrackSize,
+    ViewportOverflowSource, MAX_DOWNLOAD_BYTES, MAX_IMAGE_BYTES, MAX_REDIRECTS, MAX_ROUNDED_CLIPS,
+    SCROLLBAR_MIN_THUMB, SCROLLBAR_W,
 };
 pub use extension_action::{
     ActionChange, ActionClickEvent, ActionField, ActionKind, ActionStateView, ActionUiUsage,
@@ -576,6 +583,12 @@ pub use library::{
     human_bytes, sanitize_filename, storable_url, Bookmark, Bookmarks, Download, DownloadState,
     Downloads, History, HistoryEntry, ResumePlan, MAX_BOOKMARKS, MAX_DOWNLOADS,
     MAX_DOWNLOAD_ATTEMPTS, MAX_TITLE_CHARS, MAX_URL_BYTES, MAX_VALIDATOR_CHARS,
+};
+pub use local_search::{
+    extract_results, host_of as local_search_host_of, local_search_window, merge_results,
+    run_local_search, validate_host_rule, LocalSearchOutcome, LocalSearchSettings,
+    SearchResult as LocalSearchResult, UserRules as LocalSearchRules,
+    DEFAULT_ENGINES as LOCAL_SEARCH_ENGINES, LOCAL_SEARCH_PAGE_SIZE, LOCAL_SEARCH_RULE_LINES,
 };
 pub use memory_saver::{
     normalize_exception_pattern, ApplyReport, DiscardPlan, DiscardReason, DiscardTrigger,

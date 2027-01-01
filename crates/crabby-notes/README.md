@@ -65,6 +65,23 @@ not an image or emoji.
   comparisons, AND semantics).
 - Search results are ranked and show the match snippet and
   score on each card.
+- Saved searches (smart folders): "+ Save" in the sidebar
+  (Ctrl+Shift+S) stores the current query under a name
+  (pre-filled from the query); the sidebar lists them with
+  live match counts and clicking one re-runs its query
+  against the current library — membership is always current,
+  nothing is filed or copied. Editing the query diverges from
+  the saved search (the list heading falls back to Search
+  results); editing it back re-activates it. The Saved
+  inspector renames, updates a saved search to the current
+  query, reorders and deletes them (two-click; notes are
+  never touched). Names are unique case-insensitively; at
+  most 200 saved searches, names up to 512 bytes, queries up
+  to the 8 KiB the search parser honours, and a query with no
+  clauses is refused. Saved searches persist in the store
+  file (`saved-search` records; older v2 files load with
+  none) and are exposed to agents (below). They are not part
+  of markdown/ENEX export or folder sync, which carry notes.
 - Organize chip (Ctrl+O) opens the organize inspector: list
   sort order (recently edited/created, title A-Z, longest;
   pinned always first, current order shown in the list header),
@@ -189,11 +206,16 @@ not an image or emoji.
   stripped (`cafe` does not find `café`), and phrases match
   adjacent tokens within the title or within the body (a phrase
   spanning the title/body boundary does not match).
+- `saved` — saved searches / smart folders: named persisted
+  queries with live counts, shared validation for GUI, agent
+  and store loader (unique names, clause-bearing queries,
+  caps), display-order move/duplicate.
 - `persist` — strict line-oriented store format (v2, with
   revision records, exact per-tag records, validated
   revision-attachment records and optional validated
-  `note-reminder` records; v1 files and older v2 files
-  without revision attachments / reminders still load) with atomic private save / bounded load, record and
+  `note-reminder` / `saved-search` records; v1 files and
+  older v2 files without revision attachments / reminders /
+  saved searches still load) with atomic private save / bounded load, record and
   field caps, duplicate-record and unsafe-attachment
   rejection; markdown export with front matter (`create_new`
   0600, never overwrites or follows planted symlinks,
@@ -208,7 +230,7 @@ not an image or emoji.
   sync-state sidecar beside the store. No network protocol
   and no app-level encryption of the folder (see
   `SYNC_DESIGN.md` limits).
-- `i18n` — En/Fr/De/Es chrome catalog (84 keys),
+- `i18n` — En/Fr/De/Es chrome catalog (95 keys),
   completeness-tested.
 - `agent` — semantic facade: metadata reads, audited body reads
   behind their own permission, create/update/tag/trash/restore
@@ -270,9 +292,19 @@ filters such as `words:>N` and `has:image` are refused in either
 polarity without it). There is no purge or empty-trash verb
 (trash/restore only) and no attachment/import verbs (filesystem
 stays user-only); `export_notes` is a bounded in-band export.
-The facade is wired into the suite agent bus (`crabby-agent`
-notes section, including history and organize verbs); it is not
-a network service or MCP endpoint.
+Saved-search verbs (`list_saved_searches`,
+`run_saved_search`, `create_saved_search`,
+`rename_saved_search`, `update_saved_search_query`,
+`delete_saved_search`, `duplicate_saved_search`,
+`move_saved_search`) follow the same split: listing needs
+read, live match counts need the body grant (a count judged
+on body text would be a body oracle), running delegates to
+`search_notes` with its privacy/audit behaviour, and writes
+are confirmed control verbs audited with ids/names/query
+byte counts, never the query text. The facade is wired into
+the suite agent bus (`crabby-agent` notes section, including
+history, organize and saved-search verbs, with undo tokens);
+it is not a network service or MCP endpoint.
 
 ## Hardening (Leap-4 shared/security)
 

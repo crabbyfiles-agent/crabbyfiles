@@ -300,6 +300,10 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // Service-worker scopes/script URLs name visited
                 // origins: history-class (facade history grant).
                 | "list_service_workers"
+                // Local-search rules name user-configured hosts;
+                // a plan's URLs embed the caller's query.
+                | "list_local_search_engines"
+                | "plan_local_search"
         ) | (
             "mail",
             "read_message"
@@ -583,6 +587,8 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "hub_notes"
                 | "checklist_rollup"
                 | "list_notes"
+                | "list_saved_searches"
+                | "run_saved_search"
                 | "list_reminders"
                 | "list_revisions"
                 | "read_revision"
@@ -943,10 +949,42 @@ impl BrowserApp {
         self
     }
 
+    /// Seed the facade local-search settings from the loaded
+    /// profile so agent verbs see (and persist) the user's
+    /// engine choices and host rules.
+    pub fn with_local_search(
+        mut self,
+        local_search: crabby_browser::LocalSearchSettings,
+    ) -> BrowserApp {
+        self.api.local_search = local_search;
+        self
+    }
+
     pub fn with_profile_dir(mut self, dir: PathBuf) -> BrowserApp {
         self.store = Some(dir);
         self
     }
+}
+
+fn local_search_json(v: &crabby_browser::LocalSearchView) -> Json {
+    Json::obj(vec![
+        (
+            "engines",
+            Json::Arr(
+                v.engines
+                    .iter()
+                    .map(|e| {
+                        Json::obj(vec![
+                            ("name", Json::s(&e.name)),
+                            ("enabled", Json::Bool(e.enabled)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        ("blocked_hosts", strs_json(&v.blocked_hosts)),
+        ("boosted_hosts", strs_json(&v.boosted_hosts)),
+    ])
 }
 
 fn site_permission_json(v: &crabby_browser::SitePermissionView) -> Json {
@@ -1366,6 +1404,22 @@ impl SemanticApp for BrowserApp {
                 // (facade confirmation gate).
                 verb("list_service_workers", false, &[]),
                 destructive("unregister_service_worker", &[("scope", "string", true)]),
+                // Local meta-search: reads are sensitive (rules
+                // name hosts, plan URLs embed the query);
+                // toggles/rules are confirmed control. Planning
+                // fetches nothing.
+                verb("list_local_search_engines", false, &[]),
+                verb("plan_local_search", false, &[("query", "string", true)]),
+                verb(
+                    "set_local_search_engine",
+                    true,
+                    &[("engine", "string", true), ("enabled", "boolean", true)],
+                ),
+                verb(
+                    "set_local_search_rule",
+                    true,
+                    &[("host", "string", true), ("kind", "string", true)],
+                ),
                 destructive("enable_memory_saver", &[]),
                 destructive("remove_discard_exception", &[("site", "string", true)]),
                 destructive("set_default_permission", &[]),
@@ -2878,6 +2932,54 @@ impl SemanticApp for BrowserApp {
                 action,
                 "never delegable: removing a protection is user-only",
             )),
+            "list_local_search_engines" => {
+                let v = self.api.list_local_search_engines(now).map_err(classify)?;
+                ok_read(local_search_json(&v))
+            }
+            "plan_local_search" => {
+                let query = arg_str(args, "query")?;
+                let plan = self.api.plan_local_search(query, now).map_err(classify)?;
+                let requests: Vec<Json> = plan
+                    .iter()
+                    .map(|(engine, url)| {
+                        Json::obj(vec![
+                            ("engine", Json::s(engine)),
+                            ("url", Json::s(url)),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![
+                    ("requests", Json::Arr(requests)),
+                    (
+                        "note",
+                        Json::s("plan only; nothing was fetched"),
+                    ),
+                ]))
+            }
+            "set_local_search_engine" => {
+                let engine = arg_str(args, "engine")?.to_string();
+                let enabled = arg_bool(args, "enabled")?;
+                let v = self
+                    .api
+                    .set_local_search_engine(&engine, enabled, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    local_search_json(&v),
+                    "toggle it back in the GUI or with this verb",
+                )
+            }
+            "set_local_search_rule" => {
+                let host = arg_str(args, "host")?.to_string();
+                let kind = arg_str(args, "kind")?.to_string();
+                let v = self
+                    .api
+                    .set_local_search_rule(&host, &kind, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    local_search_json(&v),
+                    "clear the rule in the GUI or with this verb",
+                )
+            }
             "set_default_permission" => Err(unavailable(
                 "browser",
                 action,
@@ -2909,11 +3011,14 @@ impl SemanticApp for BrowserApp {
                     privacy: self.api.privacy.clone(),
                     session: Some(self.api.session.clone()),
                     theme: existing.theme,
+                    accent: existing.accent,
+                    rail_density: existing.rail_density,
                     language: existing.language,
                     reader_prefs: existing.reader_prefs,
                     site_zoom: existing.site_zoom,
                     reading_list: self.api.reading_list.clone(),
                     site_permissions: self.api.site_permissions.clone(),
+                    local_search: self.api.local_search.clone(),
                     skipped_lines: 0,
                 }
                 .save_to(dir)
@@ -12910,6 +13015,22 @@ fn note_summary_json(n: &crabby_notes::NoteSummary) -> Json {
     ])
 }
 
+fn saved_search_json(s: &crabby_notes::SavedSearchSummary) -> Json {
+    Json::obj(vec![
+        ("id", Json::Num(s.id as f64)),
+        ("name", Json::s(&s.name)),
+        ("query", Json::s(&s.query)),
+        ("created_at", Json::Num(s.created_at as f64)),
+        ("updated_at", Json::Num(s.updated_at as f64)),
+        (
+            "match_count",
+            s.match_count
+                .map(|n| Json::Num(n as f64))
+                .unwrap_or(Json::Null),
+        ),
+    ])
+}
+
 /// Exact reminder snapshot for undo tokens (instant, done
 /// flag, and the full recurrence rule incl. anchor day).
 fn reminder_snapshot_json(previous: Option<crabby_notes::Reminder>) -> Vec<(&'static str, Json)> {
@@ -13118,6 +13239,30 @@ impl SemanticApp for NotesApp {
                 ),
                 verb("hub_notes", false, &[("limit", "integer", false)]),
                 verb("checklist_rollup", false, &[]),
+                verb("list_saved_searches", false, &[]),
+                verb("run_saved_search", false, &[("id", "integer", true)]),
+                verb(
+                    "create_saved_search",
+                    true,
+                    &[("name", "string", true), ("query", "string", true)],
+                ),
+                verb(
+                    "rename_saved_search",
+                    true,
+                    &[("id", "integer", true), ("name", "string", true)],
+                ),
+                verb(
+                    "update_saved_search_query",
+                    true,
+                    &[("id", "integer", true), ("query", "string", true)],
+                ),
+                destructive("delete_saved_search", &[("id", "integer", true)]),
+                verb("duplicate_saved_search", true, &[("id", "integer", true)]),
+                verb(
+                    "move_saved_search",
+                    true,
+                    &[("id", "integer", true), ("delta", "integer", true)],
+                ),
             ],
             vec![],
         )
@@ -14120,6 +14265,176 @@ impl SemanticApp for NotesApp {
                     ("truncated", Json::Bool(truncated)),
                 ]))
             }
+            "list_saved_searches" => {
+                let items: Vec<Json> = self
+                    .api
+                    .list_saved_searches()
+                    .map_err(classify)?
+                    .iter()
+                    .map(saved_search_json)
+                    .collect();
+                ok_read(Json::obj(vec![("saved_searches", Json::Arr(items))]))
+            }
+            "run_saved_search" => {
+                let items: Vec<Json> = self
+                    .api
+                    .run_saved_search(arg_u64(args, "id")?, now)
+                    .map_err(classify)?
+                    .iter()
+                    .map(|h| {
+                        Json::obj(vec![
+                            ("note", note_summary_json(&h.summary)),
+                            ("snippet", Json::s(&h.snippet)),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![("hits", Json::Arr(items))]))
+            }
+            "create_saved_search" => {
+                let id = self
+                    .api
+                    .create_saved_search(
+                        arg_str(args, "name")?,
+                        arg_str(args, "query")?,
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_undoable(
+                    Json::obj(vec![("id", Json::Num(id as f64))]),
+                    format!("Delete created saved search {id}"),
+                    Json::obj(vec![
+                        ("op", Json::s("delete_saved_search")),
+                        ("id", Json::Num(id as f64)),
+                    ]),
+                )
+            }
+            "rename_saved_search" => {
+                let id = arg_u64(args, "id")?;
+                let previous = self.api.store.saved_search(id).map(|s| s.name.clone());
+                self.api
+                    .rename_saved_search(id, arg_str(args, "name")?, confirmed, now)
+                    .map_err(classify)?;
+                match previous {
+                    Some(name) => ok_undoable(
+                        Json::obj(vec![("id", Json::Num(id as f64))]),
+                        format!("Rename saved search {id} back to {name:?}"),
+                        Json::obj(vec![
+                            ("op", Json::s("rename_saved_search")),
+                            ("id", Json::Num(id as f64)),
+                            ("name", Json::s(name)),
+                        ]),
+                    ),
+                    None => ok_mutated(
+                        Json::obj(vec![("id", Json::Num(id as f64))]),
+                        "saved search was not found to snapshot",
+                    ),
+                }
+            }
+            "update_saved_search_query" => {
+                let id = arg_u64(args, "id")?;
+                let previous = self.api.store.saved_search(id).map(|s| s.query.clone());
+                self.api
+                    .update_saved_search_query(id, arg_str(args, "query")?, confirmed, now)
+                    .map_err(classify)?;
+                match previous {
+                    Some(query) => ok_undoable(
+                        Json::obj(vec![("id", Json::Num(id as f64))]),
+                        format!("Restore previous query of saved search {id}"),
+                        Json::obj(vec![
+                            ("op", Json::s("update_saved_search_query")),
+                            ("id", Json::Num(id as f64)),
+                            ("query", Json::s(query)),
+                        ]),
+                    ),
+                    None => ok_mutated(
+                        Json::obj(vec![("id", Json::Num(id as f64))]),
+                        "saved search was not found to snapshot",
+                    ),
+                }
+            }
+            "delete_saved_search" => {
+                let id = arg_u64(args, "id")?;
+                let snapshot = self
+                    .api
+                    .store
+                    .saved_searches
+                    .iter()
+                    .position(|s| s.id == id)
+                    .map(|index| (index, self.api.store.saved_searches[index].clone()));
+                self.api
+                    .delete_saved_search(id, confirmed, now)
+                    .map_err(classify)?;
+                match snapshot {
+                    Some((index, saved)) => ok_undoable(
+                        Json::obj(vec![("id", Json::Num(id as f64))]),
+                        format!("Restore deleted saved search {:?}", saved.name),
+                        Json::obj(vec![
+                            ("op", Json::s("restore_saved_search")),
+                            ("id", Json::Num(id as f64)),
+                            ("name", Json::s(saved.name)),
+                            ("query", Json::s(saved.query)),
+                            ("created_at", Json::Num(saved.created_at as f64)),
+                            ("updated_at", Json::Num(saved.updated_at as f64)),
+                            ("index", Json::Num(index as f64)),
+                        ]),
+                    ),
+                    None => ok_mutated(
+                        Json::obj(vec![("id", Json::Num(id as f64))]),
+                        "saved search was not found to snapshot",
+                    ),
+                }
+            }
+            "duplicate_saved_search" => {
+                let id = arg_u64(args, "id")?;
+                let new_id = self
+                    .api
+                    .duplicate_saved_search(id, confirmed, now)
+                    .map_err(classify)?;
+                ok_undoable(
+                    Json::obj(vec![("id", Json::Num(new_id as f64))]),
+                    format!("Delete duplicated saved search {new_id}"),
+                    Json::obj(vec![
+                        ("op", Json::s("delete_saved_search")),
+                        ("id", Json::Num(new_id as f64)),
+                    ]),
+                )
+            }
+            "move_saved_search" => {
+                let id = arg_u64(args, "id")?;
+                let delta = arg_i64(args, "delta")?;
+                if delta != -1 && delta != 1 {
+                    return Err(BusError::InvalidInput {
+                        reason: "delta must be -1 (up) or 1 (down)".into(),
+                    });
+                }
+                let moved = self
+                    .api
+                    .move_saved_search(id, delta as i32, confirmed, now)
+                    .map_err(classify)?;
+                if moved {
+                    ok_undoable(
+                        Json::obj(vec![
+                            ("id", Json::Num(id as f64)),
+                            ("moved", Json::Bool(true)),
+                        ]),
+                        format!("Move saved search {id} back"),
+                        Json::obj(vec![
+                            ("op", Json::s("move_saved_search")),
+                            ("id", Json::Num(id as f64)),
+                            ("delta", Json::Num(-delta as f64)),
+                        ]),
+                    )
+                } else {
+                    ok_mutated(
+                        Json::obj(vec![
+                            ("id", Json::Num(id as f64)),
+                            ("moved", Json::Bool(false)),
+                        ]),
+                        "already at the end of the list; nothing moved",
+                    )
+                }
+            }
             other => Err(BusError::UnknownAction {
                 id: format!("notes.{other}"),
             }),
@@ -14278,6 +14593,55 @@ impl SemanticApp for NotesApp {
                         reason: format!("notebook {id} is already gone"),
                     });
                 }
+            }
+            Some("delete_saved_search") => {
+                self.api
+                    .delete_saved_search(id, true, now)
+                    .map_err(classify)?;
+            }
+            Some("rename_saved_search") => {
+                let name = opt_str(&token.payload, "name")?.unwrap_or("");
+                self.api
+                    .rename_saved_search(id, name, true, now)
+                    .map_err(classify)?;
+            }
+            Some("update_saved_search_query") => {
+                let query = opt_str(&token.payload, "query")?.unwrap_or("");
+                self.api
+                    .update_saved_search_query(id, query, true, now)
+                    .map_err(classify)?;
+            }
+            Some("move_saved_search") => {
+                let delta = opt_i64(&token.payload, "delta")?.unwrap_or(0);
+                self.api
+                    .move_saved_search(id, delta as i32, true, now)
+                    .map_err(classify)?;
+            }
+            Some("restore_saved_search") => {
+                // Exact inverse of delete: same id, name, query,
+                // timestamps and display position — through the
+                // gated, audited, fully validated facade, never
+                // a direct insert: the token is caller-supplied
+                // and may be forged or stale.
+                let name = opt_str(&token.payload, "name")?.unwrap_or("");
+                let query = opt_str(&token.payload, "query")?.unwrap_or("");
+                let created_at = opt_i64(&token.payload, "created_at")?.unwrap_or(now);
+                let updated_at = opt_i64(&token.payload, "updated_at")?.unwrap_or(now);
+                let index = opt_u64(&token.payload, "index")?.unwrap_or(0) as usize;
+                self.api
+                    .restore_saved_search(
+                        crabby_notes::SavedSearch {
+                            id,
+                            name: name.to_string(),
+                            query: query.to_string(),
+                            created_at,
+                            updated_at,
+                        },
+                        index,
+                        true,
+                        now,
+                    )
+                    .map_err(classify)?;
             }
             _ => {
                 return Err(BusError::Failed {
@@ -22859,6 +23223,161 @@ mod notes_leap2_bus_tests {
             Some(1)
         );
         assert!(app.api.store.note(note_id).is_some());
+    }
+}
+
+#[cfg(test)]
+mod notes_saved_search_bus_tests {
+    use super::*;
+
+    #[test]
+    fn notes_saved_search_verbs_described_called_and_undone() {
+        let mut store = crabby_notes::Store::new();
+        let a = store.create_note("Plan", "body words", None, 100);
+        store.add_tag(a, "wip", 100);
+        let mut app = NotesApp::new(store, false);
+        let ids: Vec<String> = app.descriptors().into_iter().map(|d| d.id).collect();
+        for verb in [
+            "list_saved_searches",
+            "run_saved_search",
+            "create_saved_search",
+            "rename_saved_search",
+            "update_saved_search_query",
+            "delete_saved_search",
+            "duplicate_saved_search",
+            "move_saved_search",
+        ] {
+            assert!(
+                ids.contains(&format!("notes.{verb}")),
+                "descriptor notes.{verb}"
+            );
+        }
+        let now = 1_000;
+        // Create (confirmed) + list without body grant: count null.
+        let created = app
+            .call(
+                "create_saved_search",
+                &Json::obj(vec![
+                    ("name", Json::s("Work in progress")),
+                    ("query", Json::s("#wip")),
+                ]),
+                true,
+                now,
+            )
+            .unwrap();
+        let id = created.result.get("id").and_then(Json::as_u64).unwrap();
+        let listed = app
+            .call("list_saved_searches", &Json::obj(vec![]), false, now)
+            .unwrap();
+        let text = listed.result.to_string_compact();
+        assert!(text.contains("Work in progress"), "{text}");
+        assert!(text.contains("\"match_count\":null"), "{text}");
+        // Run judges titles/tags without the body grant.
+        let hits = app
+            .call(
+                "run_saved_search",
+                &Json::obj(vec![("id", Json::Num(id as f64))]),
+                false,
+                now,
+            )
+            .unwrap();
+        assert!(hits.result.to_string_compact().contains("Plan"));
+        // Rename + undo, update query + undo.
+        let renamed = app
+            .call(
+                "rename_saved_search",
+                &Json::obj(vec![("id", Json::Num(id as f64)), ("name", Json::s("WIP"))]),
+                true,
+                now,
+            )
+            .unwrap();
+        assert_eq!(app.api.store.saved_search(id).unwrap().name, "WIP");
+        app.undo(&renamed.undo.unwrap(), now).unwrap();
+        assert_eq!(
+            app.api.store.saved_search(id).unwrap().name,
+            "Work in progress"
+        );
+        let updated = app
+            .call(
+                "update_saved_search_query",
+                &Json::obj(vec![
+                    ("id", Json::Num(id as f64)),
+                    ("query", Json::s("plan")),
+                ]),
+                true,
+                now,
+            )
+            .unwrap();
+        app.undo(&updated.undo.unwrap(), now).unwrap();
+        assert_eq!(app.api.store.saved_search(id).unwrap().query, "#wip");
+        // Duplicate + move + delete with exact restore undo.
+        let dup = app
+            .call(
+                "duplicate_saved_search",
+                &Json::obj(vec![("id", Json::Num(id as f64))]),
+                true,
+                now,
+            )
+            .unwrap();
+        let dup_id = dup.result.get("id").and_then(Json::as_u64).unwrap();
+        let moved = app
+            .call(
+                "move_saved_search",
+                &Json::obj(vec![
+                    ("id", Json::Num(dup_id as f64)),
+                    ("delta", Json::Num(-1.0)),
+                ]),
+                true,
+                now,
+            )
+            .unwrap();
+        assert_eq!(app.api.store.saved_searches[0].id, dup_id);
+        app.undo(&moved.undo.unwrap(), now).unwrap();
+        assert_eq!(app.api.store.saved_searches[0].id, id);
+        let deleted = app
+            .call(
+                "delete_saved_search",
+                &Json::obj(vec![("id", Json::Num(id as f64))]),
+                true,
+                now,
+            )
+            .unwrap();
+        assert!(app.api.store.saved_search(id).is_none());
+        app.undo(&deleted.undo.unwrap(), now).unwrap();
+        let restored = app.api.store.saved_search(id).unwrap();
+        assert_eq!(restored.name, "Work in progress");
+        assert_eq!(app.api.store.saved_searches[0].id, id, "position restored");
+        // Create undo deletes.
+        app.undo(&created.undo.unwrap(), now).unwrap();
+        assert!(app.api.store.saved_search(id).is_none());
+
+        // Forged restore tokens refuse through the validated
+        // facade and plant nothing: control/over-cap name,
+        // clauseless query, reversed timestamps, and an id
+        // colliding with a live note.
+        let forged = |name: String, query: &str, rid: u64, created: i64, updated: i64| UndoToken {
+            description: "forged".into(),
+            payload: Json::obj(vec![
+                ("op", Json::s("restore_saved_search")),
+                ("id", Json::Num(rid as f64)),
+                ("name", Json::s(name)),
+                ("query", Json::s(query)),
+                ("created_at", Json::Num(created as f64)),
+                ("updated_at", Json::Num(updated as f64)),
+                ("index", Json::Num(0.0)),
+            ]),
+        };
+        let before = app.api.store.saved_searches.len();
+        for token in [
+            forged("a\tb".into(), "#wip", id, now, now),
+            forged("n".repeat(513), "#wip", id, now, now),
+            forged("Fine".into(), "-", id, now, now),
+            forged("Fine".into(), "#wip", id, now + 1, now),
+            forged("Fine".into(), "#wip", a, now, now),
+        ] {
+            assert!(app.undo(&token, now).is_err(), "forged token refuses");
+            assert_eq!(app.api.store.saved_searches.len(), before);
+        }
     }
 }
 

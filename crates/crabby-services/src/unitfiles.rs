@@ -569,6 +569,9 @@ pub fn glued_secret_key(k: &str) -> bool {
 }
 
 fn glued_secret_key_uncached(k: &str) -> bool {
+    if decoded_structural_pair_stands(k) {
+        return false;
+    }
     // Symbol repeat-pair marker (`!!flurpx`,
     // `%%flurpx`): the same weak synthetic marker
     // segment/separated judge, so glued/slash and
@@ -2178,17 +2181,8 @@ fn pattern_credential_key_uncached(k: &str, host_guard: bool) -> bool {
     // decoded form is stable under decoding, so
     // the sink judgements below cannot recurse
     // back into this guard.
-    {
-        let decoded = decode_symbol_spelling(k);
-        if decoded.as_ref() != k
-            && structural_pair_at_boundary(&decoded)
-            && !segment_credential_key(&decoded)
-            && !separated_credential_key(&decoded)
-            && !glued_secret_key(&decoded)
-            && !slash_secret_key(&decoded)
-        {
-            return false;
-        }
+    if decoded_structural_pair_stands(k) {
+        return false;
     }
     let dec = decode_percent_rounds(k, 2);
     // Keep splice characters visible to the pattern
@@ -4069,6 +4063,48 @@ fn structural_pair_at_boundary(decoded: &str) -> bool {
     false
 }
 
+/// Whether `k` is an encoded/fullwidth spelling
+/// of a structural repeat pair whose decoded
+/// form stands in every key sink. The decoded
+/// category is the judgement in every sink, at
+/// any encoding depth and for every structural
+/// glyph: `%3a%3aflurpx`, `%252d%252dverbose`
+/// and their entity/fullwidth/ASCII twins
+/// (`::flurpx`, `--verbose`) are one recorded
+/// syntax, so no stage (leet variants reading
+/// the percent digits as letters, separated
+/// segment counts, pattern substitution) may
+/// resurrect a verdict on the spelling that
+/// the decoded form does not carry. Narrow:
+/// a credential rest (`&#35;&#35;passwordx`)
+/// judges in the decoded form and keeps
+/// judging here, and a judging non-structural
+/// pair (`%21%21verbose`) is untouched. The
+/// fully decoded form is stable under
+/// decoding, so the sink judgements on it
+/// cannot recurse back into this guard.
+pub(crate) fn decoded_structural_pair_stands(k: &str) -> bool {
+    let mut cur = decode_symbol_spelling(k).into_owned();
+    if cur == k {
+        return false;
+    }
+    // Any encoding depth: each round shrinks or
+    // stabilises the spelling, bounded rounds
+    // keep a layered-encoding flood linear.
+    for _ in 0..16 {
+        let next = decode_symbol_spelling(&cur).into_owned();
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    structural_pair_at_boundary(&cur)
+        && !segment_credential_key(&cur)
+        && !separated_credential_key(&cur)
+        && !glued_secret_key(&cur)
+        && !slash_secret_key(&cur)
+}
+
 /// Repeat-pair marker spelled with symbol glyphs,
 /// one judgement across glyph categories and
 /// sinks: a pair of the same non-structural
@@ -5086,6 +5122,9 @@ pub fn segment_credential_key(k: &str) -> bool {
 }
 
 fn segment_credential_key_uncached(k: &str) -> bool {
+    if decoded_structural_pair_stands(k) {
+        return false;
+    }
     symbol_repeat_pair_marker(k)
         || segment_credential_key_inner(k)
         || pattern_credential_key(k, false)
@@ -5493,6 +5532,9 @@ pub fn separated_credential_key(k: &str) -> bool {
 }
 
 fn separated_credential_key_uncached(k: &str) -> bool {
+    if decoded_structural_pair_stands(k) {
+        return false;
+    }
     symbol_repeat_pair_marker(k)
         || separated_credential_key_inner(k)
         || pattern_credential_key(k, true)
@@ -6517,6 +6559,9 @@ pub fn slash_secret_key(k: &str) -> bool {
 }
 
 fn slash_secret_key_uncached(k: &str) -> bool {
+    if decoded_structural_pair_stands(k) {
+        return false;
+    }
     if glued_secret_key(k) {
         return true;
     }
@@ -7327,23 +7372,68 @@ fn redact_exec_capped_guarded_uncached(exec: &str, cap: usize) -> String {
         // (`##verbose=today` redacts in either
         // spelling because the twin redacts).
         {
-            let decoded = decode_symbol_spelling(core);
-            if decoded.as_ref() != core {
+            // Fully decoded spelling, any depth, so
+            // the display verdict is spelling-
+            // invariant like the key sinks.
+            let mut decoded = decode_symbol_spelling(core).into_owned();
+            for _ in 0..16 {
+                let next = decode_symbol_spelling(&decoded).into_owned();
+                if next == decoded {
+                    break;
+                }
+                decoded = next;
+            }
+            if decoded != core {
                 let mut chars = decoded.chars();
                 if let (Some(first), Some(second)) = (chars.next(), chars.next()) {
-                    let key = decoded.split(['=', ':', '/']).next().unwrap_or(&decoded);
+                    let rest = &decoded[first.len_utf8() + second.len_utf8()..];
+                    let key = rest.split(['=', ':', '/', '\\']).next().unwrap_or(rest);
+                    // Assignment form keeps the strict
+                    // gates (backslash pair excluded,
+                    // foundation secret scan): its twin
+                    // redacts there. Colon/slash forms
+                    // judge the decoded key and tail
+                    // segments in the sinks plus the
+                    // supplement, exactly where the
+                    // ASCII twin stands (`//flurpx:banana`,
+                    // backslash-pair slash form); the
+                    // foundation generic scan alone
+                    // (`contains_secret`) is the grammar
+                    // this protection exists to bypass,
+                    // and a credential key, secret tail
+                    // segment, or supplement-armed tail
+                    // (`//passwordx:banana`,
+                    // `//flurpx:hunter2secret`) still
+                    // judges.
+                    let assignment = rest.contains('=');
+                    let tail_stands = rest.split(['=', ':', '/', '\\']).skip(1).all(|seg| {
+                        !seg.is_empty()
+                            && !secret_word(seg)
+                            && !segment_credential_key(seg)
+                            && !separated_credential_key(seg)
+                            && !glued_secret_key(seg)
+                            && !slash_secret_key(seg)
+                    });
                     if first == second
-                        && first != '\\'
+                        // Bare pair key token (spaced
+                        // form) is not protected: the
+                        // twin judgement on the following
+                        // value stands (`[[flurpx
+                        // hunter2secret` redacts).
+                        && rest.contains(['=', ':', '/', '\\'])
+                        && (!assignment || first != '\\')
                         && structural_separator_char(first)
                         && leet_readings(first).is_none()
                         && key.len() <= 512
+                        && !key.is_empty()
                         && !secret_word(key)
                         && !segment_credential_key(key)
                         && !separated_credential_key(key)
                         && !glued_secret_key(key)
                         && !slash_secret_key(key)
-                        && !crabby_redact::contains_secret(&decoded)
-                        && crate::bundle::shared_supplement_token(&decoded) == decoded.as_ref()
+                        && tail_stands
+                        && (!assignment || !crabby_redact::contains_secret(&decoded))
+                        && crate::bundle::shared_supplement_token(&decoded) == decoded.as_str()
                     {
                         return true;
                     }
@@ -15799,5 +15889,72 @@ mod remy_1910_unitfiles_tests {
         assert!(!out.contains('\u{1b}'), "{out}");
         assert!(!out.contains('\u{202e}'), "{out}");
         assert!(!out.contains('\n'), "{out}");
+    }
+    #[test]
+    fn remy_2549_encoded_structural_pair_decoded_category_pins() {
+        // Percent-encoded structural pairs judge by
+        // decoded category in every sink, at any
+        // depth and for every structural glyph:
+        // the encoded spelling stands exactly where
+        // its entity/fullwidth/ASCII twin stands,
+        // spaced display included.
+        for key in [
+            "%3a%3aflurpx",
+            "%3d%3dflurpx",
+            "%3f%3fflurpx",
+            "%3b%3bflurpx",
+            "%3e%3eflurpx",
+            "%3c%3cflurpx",
+            "%252d%252dverbose",
+            "%252f%252fflurpx",
+            "%25253a%25253aflurpx",
+            "&colon;&colon;flurpx",
+        ] {
+            assert!(!segment_credential_key(key), "segment {key:?}");
+            assert!(!separated_credential_key(key), "separated {key:?}");
+            assert!(!glued_secret_key(key), "glued {key:?}");
+            assert!(!slash_secret_key(key), "slash {key:?}");
+            let exec = format!("/bin/app {key} banana");
+            // Spaced verdict matches the ASCII
+            // twin (`<<`/`>>` redact in either
+            // spelling, the rest stand in both).
+            let twin = format!("/bin/app {} banana", decode_symbol_spelling(key));
+            assert_eq!(
+                redact_exec(&exec).contains("banana"),
+                redact_exec(&twin).contains("banana"),
+                "spaced {key:?} vs twin {twin:?}"
+            );
+        }
+        // Credential rest behind an encoded
+        // structural pair still judges everywhere.
+        for key in ["%23%23passwordx", "%3a%3apasswordx"] {
+            assert!(segment_credential_key(key), "segment cred {key:?}");
+            assert!(separated_credential_key(key), "separated cred {key:?}");
+        }
+        // Display colon/slash forms are spelling-
+        // invariant for encoded/fullwidth slash
+        // and backslash pairs, benign twins exact.
+        for exec in [
+            "/bin/app //flurpx:banana",
+            "/bin/app \u{ff0f}\u{ff0f}flurpx:banana",
+            "/bin/app %2f%2fflurpx:banana",
+            "/bin/app \\\\flurpx/banana",
+            "/bin/app %5c%5cflurpx/banana",
+            "/bin/app \u{ff3c}\u{ff3c}flurpx:banana",
+            "/bin/app %2f%2fflurpx/banana",
+        ] {
+            assert_eq!(redact_exec(exec), exec, "display {exec:?}");
+        }
+        // Credential key/tail behind the encoded
+        // pair still redacts in display.
+        for exec in [
+            "/bin/app %2f%2fpasswordx:banana",
+            "/bin/app %2f%2fflurpx:hunter2secret",
+            "/bin/app %5c%5cflurpx/hunter2secret",
+        ] {
+            let out = redact_exec(exec);
+            assert!(!out.contains("banana"), "{exec:?} -> {out}");
+            assert!(!out.contains("hunter2secret"), "{exec:?} -> {out}");
+        }
     }
 }

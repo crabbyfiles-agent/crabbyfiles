@@ -25,6 +25,7 @@ pub enum InternalPage {
     Downloads,
     Settings,
     Permissions,
+    LocalSearch,
     About,
 }
 
@@ -38,6 +39,7 @@ impl InternalPage {
             InternalPage::Downloads => "crabby://downloads",
             InternalPage::Settings => "crabby://settings",
             InternalPage::Permissions => "crabby://permissions",
+            InternalPage::LocalSearch => "crabby://search",
             InternalPage::About => "crabby://about",
         }
     }
@@ -50,6 +52,7 @@ impl InternalPage {
             InternalPage::Downloads => "Downloads",
             InternalPage::Settings => "Settings",
             InternalPage::Permissions => "Site Permissions",
+            InternalPage::LocalSearch => "Local Search",
             InternalPage::About => "About Crabby Browser",
         }
     }
@@ -62,11 +65,12 @@ impl InternalPage {
             "downloads" => InternalPage::Downloads,
             "settings" | "privacy" => InternalPage::Settings,
             "permissions" | "site-permissions" => InternalPage::Permissions,
+            "search" | "local-search" => InternalPage::LocalSearch,
             "about" => InternalPage::About,
             _ => return None,
         })
     }
-    pub fn all() -> [InternalPage; 8] {
+    pub fn all() -> [InternalPage; 9] {
         [
             InternalPage::Start,
             InternalPage::History,
@@ -75,6 +79,7 @@ impl InternalPage {
             InternalPage::Downloads,
             InternalPage::Settings,
             InternalPage::Permissions,
+            InternalPage::LocalSearch,
             InternalPage::About,
         ]
     }
@@ -2398,7 +2403,7 @@ mod tests {
             Address::Internal(InternalPage::ReadingList)
         );
         assert_eq!(InternalPage::ReadingList.url(), "crabby://reading-list");
-        assert_eq!(InternalPage::all().len(), 8);
+        assert_eq!(InternalPage::all().len(), 9);
         for page in InternalPage::all() {
             assert_eq!(
                 parse_address(page.url(), SearchEngine::DuckDuckGo),
