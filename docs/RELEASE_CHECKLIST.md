@@ -64,7 +64,27 @@ and does not imply that every planned asset shipped.
       Green ISO/QEMU persistence/LUKS/install/power-loss
       runs, `execute_real`, guest journal writing, real-USB
       proof and `cargo audit` still owed, so this box stays
-      unchecked.)
+      unchecked.
+      2026-12-31 distro stage-suite real-binary proof, main
+      `fc6ae39cf`, workflows disabled, offline/no ISO build
+      or boot: offline release build of all workspace bins
+      on current main, live-build `includes.chroot` profile
+      copied to a throwaway tree (as `build-iso.sh` does),
+      then `packaging/distro/stage-suite.sh` staged the real
+      binaries (validate-distro stages stubs only).
+      Measured staged tree 246M: 40/40 catalog binaries
+      byte-identical to the built ones in
+      `usr/local/bin` (48 execs staged incl. helpers),
+      41 desktop entries, suite-manifest 92 lines
+      (48 exec + 43 file + header) for `crabby-boot-smoke`,
+      skel `mimeapps.list` mirrored byte-identical to
+      `usr/share/applications`, shared icon plus 31 suite
+      SVGs in the hicolor tree. Staged `crabbyfiles`
+      launched from the staged tree under Xvfb 1280x800
+      with a fresh HOME, alive at 4s, RSS 28,204 kB. No
+      ISO build/boot claimed (no xorriso/qemu on this VM);
+      green ISO/QEMU/LUKS/USB runs still owed, so this box
+      stays unchecked.)
 - [ ] ISCC compile + silent-install smoke, clean Windows 10/11
       install/upgrade/uninstall, real-Mac smoke (see sections
       below; none claimed from headless/CI evidence).
@@ -468,6 +488,29 @@ and does not imply that every planned asset shipped.
       rc=0, crabby-agent/crabby-compat rc=2 usage). No launch
       failures. Headless Xvfb only: real desktop-entry launch
       and icon rendering still owed, box stays unchecked.)
+      (2026-12-31 desktop-entry launch, main `db663e9da`:
+      offline release `crabbyfiles` rebuilt on current main,
+      `install.sh --suite=all` into a throwaway prefix (40
+      entries, 40 binaries; suite binaries from the sweep
+      build, entry generation is binary-content independent),
+      every entry launched through `gio launch` — glib's real
+      freedesktop GDesktopAppInfo parser/spawner — under Xvfb
+      1280x800, fresh HOME, `XDG_DATA_DIRS` at the prefix:
+      37/37 GUI entries alive at 2.5s (RSS 5,504 kB crabby-wm
+      to 36,520 kB crabby-agent-host; crabbyfiles 29,892 kB),
+      core entry x3 spawn 16–54 ms, alive at 3s, RSS
+      29,460–29,652 kB, CPU presentation (no Vulkan ICD). The
+      3 CLI entries are `Terminal=true`/`NoDisplay=true`: GIO
+      refused them with "Unable to find terminal" (correct
+      behavior, no terminal emulator in this environment) and
+      launched all 3 rc=0 once an `xterm` shim was on PATH,
+      shim log showing the exact prefix Exec paths. Icons:
+      core PNG 16–512 + scalable SVG and 32 suite SVGs present
+      in the prefix hicolor tree, but the tree ships no
+      `index.theme`, so `gtk-update-icon-cache` refuses it —
+      a real desktop merges it with the system hicolor theme.
+      Real `~/.local` install and desktop-environment icon
+      rendering still owed, box stays unchecked.)
 - [ ] Smoke test: navigate, search, copy/paste, trash, rename, tabs, dual
       pane, dark mode, nearby-share dialog.
       (2026-12-31 partial, main `bb79ee5f8`: crabbyfiles bin tests
@@ -479,12 +522,69 @@ and does not imply that every planned asset shipped.
       two-file folder, alive at 8s, RSS 29,724 kB, `--version`
       0.2.0. Hands-on smoke in a real desktop session still owed,
       so this box stays unchecked.)
+      (2026-12-31 real-binary keyboard-smoke partial, main
+      `51ba81bf8`: offline release `crabbyfiles` under Xvfb
+      1280x800, fresh HOME, wizard suppressed, index disabled,
+      three-file fixture, synthetic X11 key/button events via
+      libX11 `XSendEvent`, filesystem assertions plus
+      screenshot-hash frame changes, run twice with identical
+      frame hashes: 9/9 actions passed both runs — launch
+      alive (RSS 28,856 / 29,332 kB), Down navigation frame
+      change, Ctrl+C/Ctrl+V created `alpha (1).txt` with
+      identical content, F2 rename `alpha.txt` to
+      `renamed.txt`, Delete moved it to
+      `~/.local/share/Trash/files`, typing `beta` raised the
+      Find chip and selected `beta.txt` (typeahead, not the
+      search-box filter), Ctrl+T opened a second tab, and
+      the Dual button turned dual pane on with both panes
+      listing the fixture; alive at end. Dark mode and the
+      nearby-share dialog were not exercised in this run,
+      and hands-on smoke in a real desktop session is still
+      owed, so this box stays unchecked.)
+      (2026-12-31 dark-mode + nearby-dialog partial, main
+      `e81b23239`: offline release `crabbyfiles` (cargo-fresh
+      against this main; last code change `5cba6a9c0`) under
+      Xvfb 1280x800, fresh HOME, wizard suppressed, index
+      disabled, one-file fixture, screenshot mean luminance
+      plus frame hashes, run twice: 9/9 checks passed both
+      runs — light theme luminance 189.13 (RSS 28,600 /
+      28,652 kB), dark theme via `settings.toml` luminance
+      26.26 / 26.25, nearby-share dialog opened in-session
+      with the receiver toggled on (`CRABBY_NEARBY_OPEN` /
+      `CRABBY_NEARBY_RECEIVE`) changed the frame and the
+      receiver was measured LISTENing on an ephemeral port
+      via `ss` (46561 / 40433, RSS 28,788 / 28,852 kB),
+      and Escape closed the dialog (luminance back to
+      26.27 / 26.25, matching dark plain) with the app
+      alive at end. No peer transfer was exercised, and
+      hands-on smoke in a real desktop session plus a real
+      LAN transfer are still owed, so this box stays
+      unchecked.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
       stayed up as above. Real X11 desktop session and any
       Wayland session check still owed, so this box stays
       unchecked.)
+      (2026-12-31 partial, main `2a13500d9`: Wayland checked at
+      protocol level on the real binary — no compositor exists
+      on this VM, so a minimal Python Wayland server
+      (wl_compositor/wl_shm/xdg_wm_base/wl_seat/wl_output over
+      a Unix socket) stood in, named honestly as not a real
+      compositor. `CRABBY_BACKEND=wayland` release binary,
+      fresh HOME, wizard suppressed, index/nearby disabled,
+      three-file fixture, run twice with identical frame
+      hashes: registry handshake and binds completed, title
+      `fixture — CrabbyFiles` and app_id `crabbyfiles` set,
+      1180x760 configure acked, first frame presented via
+      wl_shm ARGB8888 (hash `ecd6f3a4656a`, mean blue channel
+      218.64), keyboard enter plus Down (evdev 108) produced a
+      second frame (hash `06bee910457d`, mean blue 216.63,
+      selection moved), RSS 31,152 / 31,188 kB. GPU
+      presentation is unavailable on this backend (CPU shm
+      only, as the binary itself reports). A real compositor
+      session (Mutter/wlroots) and a real X11 desktop session
+      are still owed, so this box stays unchecked.)
 
 ## Windows
 - [ ] `cargo build --release` on Windows; app launches, navigates, copies.
@@ -552,6 +652,46 @@ and does not imply that every planned asset shipped.
       evidence only; PIN match and file + folder transfer
       between a real Windows and a real Linux machine on a
       LAN are still owed, so this box stays unchecked.)
+      (2026-12-31 partial, main `dd703daa2`, workflows
+      disabled: two-process nearby loopback transfer on the
+      real release binary, run twice with identical
+      outcomes — two crabbyfiles processes under Xvfb
+      1280x800, separate fresh HOMEs, wizard suppressed,
+      index disabled; receiver listening on
+      127.0.0.1:47811 via the nearby env hooks, sender
+      device seeded via `CRABBY_NEARBY_FAKE_DEVICE`,
+      Down-selected a 1 MiB payload, opened Share Nearby
+      from the command palette, typed the PIN, clicked
+      Send, receiver Enter-accepted the incoming prompt.
+      Payload arrived byte-identical both runs (1,048,576
+      bytes, SHA-256 match; receiver RSS 29,376 / 29,596
+      kB, sender 30,596 / 30,364 kB). Wrong-PIN runs x2:
+      no payload in the receiver folder, both processes
+      alive. Loopback only, one file, no folder transfer;
+      real Windows + Linux LAN transfer is still owed, so
+      this box stays unchecked.)
+      (2026-12-31 partial, main `f00cf6e36`, workflows
+      disabled: nearby multi-file loopback transfer on the
+      real release binary, run twice with identical
+      outcomes — two crabbyfiles processes under Xvfb
+      1280x800, separate fresh HOMEs, wizard suppressed,
+      index disabled; receiver listening on
+      127.0.0.1:47812 via the nearby env hooks, sender
+      device seeded via `CRABBY_NEARBY_FAKE_DEVICE`,
+      Ctrl+A selected three files (300,000 + 1,300 +
+      700,000 bytes) plus a subdir, opened Share Nearby
+      from the command palette, Tabbed to the PIN field,
+      typed the PIN, Enter sent, receiver Enter-accepted
+      the incoming prompt. All three files arrived
+      byte-identical both runs (SHA-256 match per file;
+      receiver RSS 29,676 / 29,328 kB, sender 29,988 /
+      30,064 kB). The selected folder and its inner file
+      did not transfer — `open_nearby` filters out
+      directories, so folder transfer is an unimplemented
+      gap, named here and not fixed in this bundle.
+      Loopback only; real Windows + Linux LAN transfer
+      and folder transfer are still owed, so this box
+      stays unchecked.)
 - [ ] Settings persist across restarts on both OSes.
       (2026-12-31 partial, main `13f9620ed`, workflows
       disabled, offline: settings-filtered crabbyfiles bin
@@ -564,6 +704,20 @@ and does not imply that every planned asset shipped.
       restart persistence check on Linux and on Windows is
       still owed (macOS not tested on a real Mac), so this
       box stays unchecked.)
+      (2026-12-31 Linux real-process partial, main
+      `33fb542a2`, offline release binary under Xvfb
+      1280x800, fresh HOME, index/nearby disabled, ffmpeg
+      x11grab screenshot mean luminance: default-theme run
+      alive at 4s, RSS 28,568 kB, luminance 166.82, and no
+      settings.toml is written on a default first run;
+      after setting `[appearance] theme = "dark"` in
+      `~/.config/crabbyfiles/settings.toml`, relaunch
+      luminance 17.59 (RSS 28,684 kB) and a second restart
+      again 17.59 (RSS 29,048 kB), with the dark value
+      preserved unoverwritten in settings.toml after both
+      restarts. Linux restart persistence is now measured
+      on the real binary; Windows restart and a real Mac
+      are still owed, so this box stays unchecked.)
 - [x] License: MIT, `LICENSE` at repo root; include it in installers/zips.
 
 ## Updates & signing
@@ -582,6 +736,24 @@ and does not imply that every planned asset shipped.
       ceremony/backup, HTTPS serving of manifest + artifacts,
       and a live previous-version update/restart smoke still
       owed, so this box stays unchecked.)
+      (2026-12-31 partial, main `dba099fe1`: live update-path
+      smoke on the real binary, run twice with identical
+      outcomes — debug build (env update overrides are
+      debug-only by design, inert in release), Xvfb 1280x800,
+      fresh HOME, wizard suppressed, loopback HTTP manifest
+      server, test seed only. Signed manifest v0.2.1, artifact
+      = same binary with appended marker (SHA-256 differs,
+      `--version` runs): startup check fetched the manifest,
+      dialog Enter downloaded + staged (manifest.json,
+      staged.bin, staged.json), restart-prompt Enter applied
+      and re-executed — stderr `updated to 0.2.1, restarting`,
+      exe SHA-256 `ca34b2ce…` → `221b1e81…` = artifact, alive
+      after re-exec, RSS 40,664 / 43,072 kB debug. Tampered
+      manifest (version edited after signing) refused both
+      runs: manifest request only, no artifact request, no
+      stage dir, exe SHA-256 unchanged, frame hash unchanged.
+      Real seed ceremony/backup and HTTPS serving of manifest
+      + artifacts still owed, so this box stays unchecked.)
 - [x] `docs/PRIVACY.md` still accurate (no new data leaves the machine
       without an opt-in documented there first).
       (2026-12-31, main `768d041a6`: audited against network
@@ -625,6 +797,51 @@ and does not imply that every planned asset shipped.
       `tools/signing/verify-release.sh dist`, and verification
       commands for each OS are in the release notes. See
       `docs/INSTALLER_VERIFICATION.md`.
+      (2026-12-31 partial, main `46f278994`: reproducible-build
+      check — offline release build of the `crabbyfiles` binary
+      twice from clean target dirs, once from the worktree and
+      once from a `git archive` copy at a different source path,
+      produced byte-identical output (`cmp` clean, 12,343,584
+      bytes, SHA-256
+      `802fcb3b46b1551f0479e8a282965741227c9b0ce4aa660f0199fd927a4ee6e6`,
+      also matching the earlier suite-sweep build). Same
+      machine/toolchain only: 14 cargo-registry source paths
+      under the builder's home are embedded as panic locations,
+      so a different user/machine would differ until path
+      remapping is configured. This box stays unchecked until
+      sums are generated from actual published assets.)
+      (2026-12-31 follow-up, main `3649c1153`: `trim-paths` is
+      still unstable on cargo 1.100.1, so `Cargo.toml` is
+      untouched; measured `RUSTFLAGS` remap instead — offline
+      release build of `crabbyfiles` twice from clean target
+      dirs, once from the worktree with the real `CARGO_HOME`
+      and once from a `git archive` copy with a copied
+      `CARGO_HOME` at a different path, both remapping builder
+      home/source prefixes to canonical `/build-home` and
+      `/build-src`. Byte-identical (`cmp` clean, 12,343,584
+      bytes, SHA-256
+      `a7d688ecf0d1166285f043a6f7c1f7d79c67a285de4bc809eb02a3b414add7c4`);
+      embedded builder-home paths 14 before, 0 after (14
+      canonical `/build-home` panic locations). Cross-user
+      reproducibility therefore holds when release builds set
+      the remap flags; wiring them into every release build
+      entry point and sums from published assets remain owed,
+      box stays unchecked.)
+      (2026-12-31 follow-up, main `ccc0c3cb5`: remap flags now
+      wired into every release entry point that runs
+      `cargo build` — `packaging/windows/package-zip.sh`,
+      `packaging/windows/package-zip.ps1`, and
+      `packaging/distro/build-iso.sh` append the home/source
+      remaps to caller `RUSTFLAGS` (Linux package-zip,
+      make-app, and install only stage prebuilt binaries);
+      `packaging/test-packaging.py` pins the wiring with a
+      stripped-remap mutation. Measured through the wired
+      flags: offline release `crabbyfiles` from a clean target
+      dir reproduces the canonical SHA-256 `a7d688ec...`
+      above byte-for-byte (12,343,584 bytes), embedded
+      builder-home paths 0, canonical `/build-home` panic
+      locations 14. Sums from published assets remain owed,
+      box stays unchecked.)
 - [ ] Signing status stated: unsigned until Authenticode/Developer ID
       certs exist; never imply signed when not.
 - [ ] winget (first submission still pending): only after the
