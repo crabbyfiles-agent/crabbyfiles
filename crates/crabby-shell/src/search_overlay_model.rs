@@ -2731,7 +2731,8 @@ mod notify_search_session_scope_tests {
         ];
         let diff = diff_result_groups(&before, &after);
         assert_eq!((diff.added, diff.removed, diff.kept), (1, 1, 2));
-        assert_eq!((diff.moved, diff.score_changed), (2, 1));
+        assert_eq!((diff.moved, diff.score_changed), (1, 1));
+        assert_eq!(diff.max_rank_shift, 1);
         assert_eq!(diff.max_score_delta, 3);
         assert!(diff.head_changed);
         assert!(!diff.is_unchanged());
