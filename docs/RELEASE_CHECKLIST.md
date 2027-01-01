@@ -4458,6 +4458,50 @@ and does not imply that every planned asset shipped.
       stays unchecked; the icon-cache
       `index.theme` gap named earlier also
       remains.)
+      (2027-01-01 sidebar-tab-drop-pointer-depth
+      partial, main `064cfcf09`: offline release
+      `crabbyfiles` cargo-fresh under Xvfb
+      1280x800 (window 1180x760), fresh HOME,
+      wizard suppressed, index/nearby/watch
+      disabled, scratch fixture alpha.txt
+      104,000 B / beta.txt 84,000 B +
+      sub/inner.txt 97,500 B with seeded
+      scratch Places folders, synthetic X11
+      `XSendEvent` button-1 drags with pointer
+      warp/motion in separate fresh launches,
+      raw-frame SHA-256 hashes (ffmpeg x11grab
+      grayscale) and on-disk assertions, run
+      twice with identical outcomes: 16/16
+      checks both runs — sidebar baseline
+      stable, dragging alpha.txt onto the
+      Documents place (row center x=110, y=246)
+      showed a distinct hover frame and release
+      moved it into scratch Documents
+      byte-identical with the source gone and
+      beta/inner untouched; separately, a second
+      tab was opened into sub, focus returned to
+      the first tab, and dragging beta.txt onto
+      the second tab (center x=314, y=21)
+      showed a distinct hover frame and release
+      moved it into sub byte-identical with the
+      source gone and alpha/inner untouched,
+      settled stable after each drop, alive at
+      end (RSS 29,668 / 29,744 kB run 1,
+      29,796 / 29,856 kB run 2). Correction
+      measured during calibration: dwelling on
+      Documents past the 700 ms spring-load
+      delay opened it mid-drag and cancelled
+      the drop, so the recorded runs released
+      before that delay. Frame hashes differ
+      between runs because the scratch path
+      shown differs; outcomes are the identical
+      part. This closes the sidebar-place and
+      tab drop-target pointer gap (folder-entry
+      drag measured earlier). Hands-on smoke in
+      a real desktop session is still owed, so
+      this box stays unchecked; the icon-cache
+      `index.theme` gap named earlier also
+      remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
