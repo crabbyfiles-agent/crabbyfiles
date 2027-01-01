@@ -4548,6 +4548,36 @@ def test_checker_mutations():
         print(proc.stderr[-2000:])
 
 
+
+def test_remap_wiring():
+    """Release entry points that run cargo build must remap
+    builder home/source prefixes to canonical /build-home and
+    /build-src (reproducible builds, measured 2026-12-31),
+    preserving caller RUSTFLAGS. Stripping the remap from any
+    script must fail this pin (mutation below)."""
+    scripts = [
+        "packaging/windows/package-zip.sh",
+        "packaging/windows/package-zip.ps1",
+        "packaging/distro/build-iso.sh",
+    ]
+
+    def wired(text):
+        return ("--remap-path-prefix=" in text
+                and "=/build-home" in text
+                and "=/build-src" in text
+                and "RUSTFLAGS" in text)
+
+    for rel in scripts:
+        text = (ROOT / rel).read_text()
+        check(wired(text),
+              f"{rel} remaps builder paths, preserves RUSTFLAGS")
+        stripped = "\n".join(
+            line for line in text.splitlines()
+            if "--remap-path-prefix=" not in line)
+        check(not wired(stripped),
+              f"{rel} stripped-remap mutation detected")
+
+
 def main():
     if len(sys.argv) != 1:
         print("usage: test-packaging.py (no arguments; a typoed "
@@ -4593,6 +4623,7 @@ def main():
         test_session_services_unit(tmp)
         test_foreground_producer_unit(tmp)
         test_release_gate()
+    test_remap_wiring()
     if FAILURES:
         print(f"\ntest-packaging: {len(FAILURES)} FAILURE(S)")
         return 1
