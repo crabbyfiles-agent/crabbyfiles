@@ -754,6 +754,24 @@ and does not imply that every planned asset shipped.
       stage dir, exe SHA-256 unchanged, frame hash unchanged.
       Real seed ceremony/backup and HTTPS serving of manifest
       + artifacts still owed, so this box stays unchecked.)
+      (2026-12-31 partial, main `25b5e4635`: update refusal
+      depth on the real binary, each case run twice with
+      identical outcomes — debug build (env update overrides
+      are debug-only by design), Xvfb 1280x800, fresh HOME,
+      wizard suppressed, index/nearby disabled, loopback HTTP
+      manifest server, test seed only, manual check via
+      `CRABBY_UPDATE_CHECK`. Corrupt artifact: signed manifest
+      v0.2.1, 1 MiB artifact served with one byte flipped at
+      the same size; manifest fetched at 0.11–0.13s, dialog
+      Enter fetched the artifact at 2.41s, then hash-mismatch
+      refusal both runs — stage dir empty, exe SHA-256
+      unchanged, process alive, frame changed to the refusal
+      surface, RSS 45,824 / 46,140 kB debug. Downgrade
+      (signed v0.1.9) and equal-version (signed v0.2.0)
+      manifests: manifest fetched only, no artifact request,
+      stage empty, exe unchanged, frame stable, RSS
+      44,732–45,132 kB debug. Real seed ceremony/backup and
+      HTTPS serving still owed, so this box stays unchecked.)
 - [x] `docs/PRIVACY.md` still accurate (no new data leaves the machine
       without an opt-in documented there first).
       (2026-12-31, main `768d041a6`: audited against network
