@@ -1013,6 +1013,44 @@ and does not imply that every planned asset shipped.
       owed, so this box stays unchecked; the
       icon-cache `index.theme` gap named
       earlier also remains.)
+      (2026-12-31 real-binary
+      compare-sync-depth partial, main
+      `c22f91731`: offline release `crabbyfiles`
+      (cargo-fresh) under Xvfb 1280x800, fresh
+      HOME, wizard suppressed,
+      index/nearby/watch disabled, fixture with
+      `left/` and `right/` folders each holding
+      an identical `shared.txt`, a `changed.txt`
+      (newer/larger on the left, older on the
+      right), and a one-sided file
+      (`leftonly.txt` / `rightonly.txt`),
+      synthetic X11 `XSendEvent` keys and button
+      events, raw-frame SHA-256 hashes and
+      on-disk assertions, run twice with
+      identical outcomes, 12/12 checks both
+      runs — typeahead-selected `left` plus
+      Shift+Down included `right`, command
+      palette "Compare / Sync Folders" opened
+      the dialog (frame changed), Enter ran the
+      compare (frame changed again), clicking
+      Dry Run changed the frame and changed
+      nothing on disk (every fixture file
+      SHA-256-identical to before), clicking
+      Execute in the default update
+      left-to-right mode copied `changed.txt`
+      and `leftonly.txt` to the right
+      byte-identical (SHA-256 match) while
+      `rightonly.txt` was preserved untouched
+      (no deletes in update mode) and
+      `shared.txt` stayed identical on both
+      sides, Escape closed the dialog, alive at
+      end (RSS 24,236 / 29,468 kB). Mirror
+      delete confirmation and two-way mode
+      were not exercised this run. Hands-on
+      smoke in a real desktop session is still
+      owed, so this box stays unchecked; the
+      icon-cache `index.theme` gap named
+      earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
