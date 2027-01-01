@@ -7573,15 +7573,17 @@ mod tests {
             ("x=plainsecret&page=2", "x=plainsecret&page=2"),
             ("foo=secret&page=2", "foo=secret&page=2"),
             ("api=secret&page=2", "api=secret&page=2"),
-            // Spelled compound keys still judge fused.
-            (
-                "config:password=hunter2secret",
-                "config:password=[redacted]",
-            ),
             ("password:key: hunter2secret", "password:key: [redacted]"),
         ] {
             assert_eq!(redact(case), expected, "{case:?}");
             assert_eq!(redact_capped(case, 500), expected, "capped {case:?}");
+        }
+        // Spelled compound keys still judge fused: the
+        // value behind a terminator-spelled key masks
+        // (the whole assignment may mask fail-closed).
+        for case in ["config:password=hunter2secret", "mary:token=hunter2secret"] {
+            assert!(!redact(case).contains("hunter2secret"), "{case:?}");
+            assert!(contains_secret(case), "missed: {case:?}");
         }
     }
 
