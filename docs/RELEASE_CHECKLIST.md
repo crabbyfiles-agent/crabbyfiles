@@ -1691,6 +1691,62 @@ and does not imply that every planned asset shipped.
       unchecked; the icon-cache
       `index.theme` gap named
       earlier also remains.)
+      (2026-12-31 real-binary
+      this-pc-volumes-depth
+      partial, main `b8cdb6e73`:
+      offline release
+      `crabbyfiles` (cargo-fresh)
+      under Xvfb 1280x800, fresh
+      HOME, wizard suppressed,
+      index/nearby/watch disabled,
+      `alpha.txt`/`beta.txt`
+      fixture, synthetic X11
+      `XSendEvent` keys, raw-frame
+      SHA-256 hashes (ffmpeg
+      x11grab, grayscale) and
+      on-disk assertions, run
+      twice with identical
+      outcomes, 11/11 checks both
+      runs — command palette
+      "This PC (drives)" opened
+      the volumes dialog (frame
+      changed), Down/Up left the
+      frame unchanged (single
+      enumerated volume on this
+      VM, selection clamped; the
+      claim expected selection
+      movement), E changed the
+      frame with the
+      eject/unmount arm or
+      refusal note and nothing
+      was unmounted (confirm
+      never pressed), Escape
+      closed the dialog restoring
+      the exact baseline frame
+      hash, reopening the dialog
+      and pressing Enter opened
+      the selected volume's mount
+      point (frame changed; the
+      opened frame hash was
+      identical across both
+      runs), Alt+Left returned
+      toward the fixture (frame
+      changed), fixture files
+      byte-identical, alive at
+      end (RSS 28,756 / 29,096
+      kB). Eject/unmount of a
+      real removable volume was
+      not exercised. Frame hashes
+      differ between runs because
+      the scratch path shown in
+      the window differs;
+      outcomes are the identical
+      part. Hands-on smoke in a
+      real desktop session is
+      still owed, so this box
+      stays unchecked; the
+      icon-cache `index.theme` gap
+      named earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
