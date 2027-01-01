@@ -2990,6 +2990,58 @@ and does not imply that every planned asset shipped.
       unchecked; the icon-cache
       `index.theme` gap named earlier
       also remains.)
+      (2027-01-01 group-by remaining-
+      keys depth proof, main
+      `4439731c2`: offline release
+      `crabbyfiles` (cargo-fresh)
+      under Xvfb 1280x800, fresh
+      HOME, wizard suppressed,
+      index/nearby/watch disabled,
+      mixed scratch fixture
+      (`apple.txt` 100 B/2020,
+      `banana.md` 5,000 B/2023,
+      `cherry.txt` 200,000 B/2026,
+      `date.png` 50,000 B/2025,
+      `egg.md` 900,000 B/2024,
+      extensionless `fig` 3,000
+      B/2022, plus `sub/keeper.txt`),
+      synthetic X11 `XSendEvent`
+      right-click and keys (End/Up/
+      Enter through the background
+      context menu), raw-frame
+      SHA-256 hashes (ffmpeg
+      x11grab, grayscale) and
+      on-disk assertions, run twice
+      with identical outcomes, 10/10
+      checks both runs — baseline
+      frame stable across two
+      captures, Group by Name, Size,
+      Date modified and Extension
+      each changed the frame, the
+      four grouped frames were
+      pairwise distinct, and each
+      persisted its key
+      (`group_by = "name"` / `"size"`
+      / `"modified"` / `"extension"`)
+      in `folder-views.toml`, Group
+      by None restored the exact
+      baseline frame hash, fixture
+      byte-identical, alive at end
+      (RSS 29,528 / 29,488 kB). This
+      closes the other-group-keys
+      gap named in the group-by-
+      depth proof (#3158; Type was
+      already measured there). Frame
+      hashes differ between runs
+      because the scratch path shown
+      in the window differs;
+      outcomes are the identical
+      part. Hands-on smoke in a real
+      desktop session is still owed,
+      so this box stays unchecked;
+      the icon-cache `index.theme`
+      gap named earlier also
+      remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
