@@ -3173,6 +3173,45 @@ and does not imply that every planned asset shipped.
       owed, so this box stays unchecked; the
       icon-cache `index.theme` gap named
       earlier also remains.)
+      (2027-01-01 migration-import-depth
+      proof, main `4d838b780`: offline release
+      `crabbyfiles` (cargo-fresh) under Xvfb
+      1280x800, fresh HOME, wizard suppressed,
+      index/nearby/watch disabled, scratch
+      fixture `alpha.txt`/`beta.txt` plus an
+      `importme/` folder, with seeded GTK
+      bookmarks in the scratch HOME pointing
+      at `importme`, synthetic X11
+      `XSendEvent` keys and button clicks,
+      raw-frame SHA-256 hashes (ffmpeg x11grab,
+      grayscale) and on-disk assertions, run
+      twice with identical outcomes, 14/14
+      checks both runs — baseline frame stable,
+      no `library.toml` before the import,
+      Ctrl+Shift+P command palette opened
+      (frame changed), typing "Migration
+      Assistant" changed the frame, Enter
+      opened the migration dialog on step 1
+      with the seeded candidate (frame
+      changed), layout-derived Next clicks
+      advanced through steps 2, 3 and 4 (frame
+      changed each), a Finish click closed the
+      dialog (frame changed, settled frame
+      stable), `library.toml` externally
+      contains the `importme` favorite,
+      `wizard_done = true` persisted in
+      settings, fixture byte-identical, alive
+      at end (RSS 30,364 / 30,408 kB). This
+      closes the completing/importing gap
+      named in the migration-assistant proof
+      (#3155). Frame hashes differ between
+      runs because the scratch path shown in
+      the window differs; outcomes are the
+      identical part. Hands-on smoke in a real
+      desktop session is still owed, so this
+      box stays unchecked; the icon-cache
+      `index.theme` gap named earlier also
+      remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
