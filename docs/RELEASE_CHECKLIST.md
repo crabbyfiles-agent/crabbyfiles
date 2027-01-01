@@ -859,6 +859,37 @@ and does not imply that every planned asset shipped.
       so this box stays unchecked; the icon-cache
       `index.theme` gap named earlier also
       remains.)
+      (2026-12-31 real-binary auto-organize-depth
+      partial, main `b7e2de453`: offline release
+      `crabbyfiles` (cargo-fresh) under Xvfb
+      1280x800, fresh HOME, wizard suppressed,
+      index/nearby disabled, fixture with
+      `photo.png`, `notes.txt`, and `song.mp3`
+      (mtime set to 2024-06-01) plus an unmatched
+      `keep.xyz`, synthetic X11 `XSendEvent`
+      keys, raw-frame SHA-256 hashes and on-disk
+      assertions, run twice with identical
+      outcomes, 12/12 checks both runs
+      — command palette "Auto-Organize Folder"
+      opened the dialog (frame changed), Enter
+      previewed the plan (frame changed, nothing
+      moved), Enter armed the execute
+      confirmation (frame changed, still nothing
+      moved), Escape disarmed (frame changed,
+      nothing moved), Enter re-armed and Enter
+      executed: `photo.png` moved to
+      `Pictures/2024/`, `notes.txt` to
+      `Documents/`, and `song.mp3` to `Music/`,
+      all byte-identical with originals gone,
+      while unmatched `keep.xyz` stayed in place
+      byte-identical; Escape closed the dialog
+      and Ctrl+Z undid the organize, restoring
+      every original in place byte-identical,
+      alive at end (RSS 29,676 / 29,900 kB).
+      Hands-on smoke in a real desktop session
+      is still owed, so this box stays
+      unchecked; the icon-cache `index.theme`
+      gap named earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
