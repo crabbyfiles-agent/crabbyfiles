@@ -4708,6 +4708,44 @@ and does not imply that every planned asset shipped.
       box stays unchecked; the icon-cache
       `index.theme` gap named earlier also
       remains.)
+      (2027-01-01 columns-menu-pointer-depth
+      partial, main `703c7997c`: offline
+      release `crabbyfiles` cargo-fresh under
+      Xvfb 1280x800 (window 1180x760), fresh
+      HOME, wizard suppressed, index/nearby/
+      watch disabled, scratch fixture
+      alpha.txt 104,000 B / beta.txt 84,000 B
+      + sub/inner.txt 97,500 B, synthetic X11
+      `XSendEvent` button-3/button-1 clicks
+      with pointer warp/motion, raw-frame
+      SHA-256 hashes (ffmpeg x11grab
+      grayscale), external folder-views.toml
+      readback and on-disk assertions, run
+      twice with identical outcomes: 11/11
+      checks both runs — baseline stable, no
+      tags column persisted before,
+      right-click on the list header (560,115)
+      opened the choose-columns menu distinct,
+      clicking the Tags item (center y=351)
+      distinct with `columns =
+      "name:300,type:150,size:96,modified:150,tags:160"`
+      persisted in folder-views.toml,
+      reopening the menu distinct, clicking
+      the Reset item (center y=424) distinct
+      with the folder-view entry pruned to the
+      header only (default columns restored),
+      settled stable, fixture byte-identical,
+      alive at end (RSS 24,796 / 28,420 kB).
+      Frame hashes differ between runs because
+      the scratch path shown differs; outcomes
+      are the identical part. Closes the
+      choose-columns menu pointer gap
+      (header sort/separator clicks measured
+      earlier). Hands-on smoke in a real
+      desktop session is still owed, so this
+      box stays unchecked; the icon-cache
+      `index.theme` gap named earlier also
+      remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
