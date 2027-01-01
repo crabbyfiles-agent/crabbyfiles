@@ -1634,6 +1634,63 @@ and does not imply that every planned asset shipped.
       stays unchecked; the
       icon-cache `index.theme` gap
       named earlier also remains.)
+      (2026-12-31 real-binary
+      transfer-queue-depth partial,
+      main `7527741c1`: offline
+      release `crabbyfiles`
+      (cargo-fresh) under Xvfb
+      1280x800, fresh HOME, wizard
+      suppressed,
+      index/nearby/watch disabled,
+      `alpha.txt`/`beta.txt`/
+      `sub/inner.txt` fixture,
+      synthetic X11 `XSendEvent`
+      keys, raw-frame SHA-256
+      hashes (ffmpeg x11grab,
+      grayscale) and on-disk
+      assertions, run twice with
+      identical outcomes, 11/11
+      checks both runs — baseline
+      frame stable across two
+      captures, command palette
+      "Transfer Queue" opened the
+      empty-state dialog (frame
+      changed) and Escape restored
+      the exact baseline frame
+      hash, typeahead-selected
+      `alpha.txt` plus Ctrl+C,
+      navigated into `sub`, and
+      Ctrl+V copied it there
+      byte-identical with the ops
+      dialog frame shown, the
+      destination was deleted
+      externally and R (retry) in
+      the queue recopied it
+      byte-identical, X cleared
+      the finished jobs and closed
+      the dialog (frame changed;
+      correction to the claim,
+      which expected an empty
+      state — clearing finished
+      jobs closes the dialog),
+      reopening "Transfer Queue"
+      from the palette showed the
+      empty state again, Escape
+      closed it, source intact,
+      alive at end (RSS 30,204 /
+      30,288 kB). Pause/cancel of
+      an in-flight job was not
+      exercised. Frame hashes
+      differ between runs because
+      the scratch path shown in
+      the window differs; outcomes
+      are the identical part.
+      Hands-on smoke in a real
+      desktop session is still
+      owed, so this box stays
+      unchecked; the icon-cache
+      `index.theme` gap named
+      earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
