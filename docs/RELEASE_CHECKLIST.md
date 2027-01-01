@@ -4502,6 +4502,45 @@ and does not imply that every planned asset shipped.
       this box stays unchecked; the icon-cache
       `index.theme` gap named earlier also
       remains.)
+      (2027-01-01 dual-pane-cross-drag-pointer-depth
+      partial, main `326270b2f`: offline release
+      `crabbyfiles` cargo-fresh under Xvfb
+      1280x800 (window 1180x760), fresh HOME,
+      wizard suppressed, index/nearby/watch
+      disabled, dual pane seeded on, scratch
+      fixture alpha.txt 104,000 B / beta.txt
+      84,000 B + sub/inner.txt 97,500 B,
+      synthetic X11 `XSendEvent` button-1 drags
+      with pointer warp/motion in separate fresh
+      launches, raw-frame SHA-256 hashes (ffmpeg
+      x11grab grayscale) and on-disk assertions,
+      run twice with identical outcomes: 10/10
+      checks in each of the move and Ctrl-copy
+      launches both runs — baseline stable, pane
+      B clicked active and navigated into sub via
+      Ctrl+L typed path (frame distinct), F6 back
+      to pane A, pressing alpha.txt and dragging
+      across the divider onto pane B (700,300)
+      showed a distinct hover frame, but release
+      neither moved nor (with Ctrl held) copied
+      it: alpha.txt stayed in the fixture
+      byte-identical, no alpha.txt appeared in
+      sub, beta/inner untouched, settled stable,
+      alive at end (RSS 20,360 / 20,780 kB move,
+      20,736 / 20,700 kB copy). Correction to
+      the claim, measured honestly: cross-pane
+      pointer drag does not transfer files today
+      (a dual-pane press selects the row but
+      starts no drag), so this names that gap
+      rather than closing it; keyboard copy
+      across panes was measured earlier. Frame
+      hashes differ between runs because the
+      scratch path shown differs; outcomes are
+      the identical part. Hands-on smoke in a
+      real desktop session is still owed, so
+      this box stays unchecked; the icon-cache
+      `index.theme` gap named earlier also
+      remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
