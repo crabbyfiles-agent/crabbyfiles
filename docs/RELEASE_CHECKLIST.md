@@ -785,6 +785,29 @@ and does not imply that every planned asset shipped.
       owed, so this box stays unchecked; the
       icon-cache `index.theme` gap named earlier
       also remains.)
+      (2026-12-31 real-binary session-restore-depth
+      partial, main `5dfaa174c`: offline release
+      `crabbyfiles` (cargo-fresh) under Xvfb
+      1280x800, fresh HOME, wizard suppressed,
+      index/nearby disabled, alpha/beta/sub fixture,
+      synthetic X11 `XSendEvent` keys, raw-frame
+      SHA-256 hashes and on-disk assertions, run
+      twice with identical outcomes, 8/8 checks
+      both runs — typeahead into `sub` plus Ctrl+T
+      second tab persisted the subdir path in
+      `~/.local/share/crabbyfiles/session.toml`,
+      kill -9 left the `session.running` marker,
+      relaunch raised the crash-restore prompt
+      (frame distinct from pre-kill), Enter
+      restored the session and cleared the prompt
+      (RSS 28,820 / 28,880 kB), a second kill -9
+      reproduced the identical prompt frame hash
+      within each run, and Escape started fresh
+      with the prompt gone, alive at end. Hands-on
+      smoke in a real desktop session is still
+      owed, so this box stays unchecked; the
+      icon-cache `index.theme` gap named earlier
+      also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
