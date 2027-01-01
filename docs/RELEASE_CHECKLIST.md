@@ -4064,6 +4064,39 @@ and does not imply that every planned asset shipped.
       session is still owed, so this box stays
       unchecked; the icon-cache `index.theme` gap named
       earlier also remains.)
+      (2027-01-01 hidden-pill-pointer-depth partial,
+      main `1fc27ed86`: offline release `crabbyfiles`
+      cargo-fresh under Xvfb 1280x800 (window 1180x760),
+      fresh HOME, wizard suppressed, index/nearby/watch
+      disabled, scratch fixture alpha 104,000 B / beta
+      84,000 B / .hidden-marker 91,000 B + sub/inner
+      97,500 B, synthetic X11 `XSendEvent` button-1
+      clicks on the header Hidden-files pill (layout
+      center x=822, y=115: content right 876 with the
+      preview pane on, pill x 780..864, y 102..128),
+      raw-frame SHA-256 hashes (ffmpeg x11grab
+      grayscale), external settings.toml readback,
+      external X CLIPBOARD readback of Ctrl+Shift+C
+      copy-path, and on-disk assertions, run twice
+      with identical outcomes: 11/11 checks both
+      runs — baseline stable, no `show_hidden = true`
+      before, pill click frame distinct with
+      `show_hidden = true` persisted, dotfile row
+      click plus copy-path clipboard exactly the
+      .hidden-marker path, pill click again frame
+      distinct from the on frame with
+      `show_hidden = false` persisted, first file row
+      copy-path clipboard exactly the alpha path
+      (dotfile gone from the listing), settled stable,
+      fixture byte-identical, alive at end (RSS
+      30,068 / 29,928 kB). Frame hashes differ between
+      runs because the scratch path shown differs;
+      outcomes are the identical part. This closes
+      the header Hidden-pill pointer gap (Ctrl+H
+      keyboard toggle measured earlier). Hands-on
+      smoke in a real desktop session is still owed,
+      so this box stays unchecked; the icon-cache
+      `index.theme` gap named earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
