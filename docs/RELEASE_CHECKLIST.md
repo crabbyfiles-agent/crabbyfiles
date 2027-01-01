@@ -4670,6 +4670,44 @@ and does not imply that every planned asset shipped.
       so this box stays unchecked; the
       icon-cache `index.theme` gap named
       earlier also remains.)
+      (2027-01-01 context-menu-action-pointer-
+      depth partial, main `939cb0350`: offline
+      release `crabbyfiles` cargo-fresh under
+      Xvfb 1280x800 (window 1180x760), fresh
+      HOME, wizard suppressed, index/nearby/
+      watch disabled, scratch fixture
+      alpha.txt 104,000 B / beta.txt 84,000 B
+      + sub/inner.txt 97,500 B, synthetic X11
+      `XSendEvent` button-3/button-1 clicks
+      with pointer warp/motion and key events,
+      raw-frame SHA-256 hashes (ffmpeg x11grab
+      grayscale) and on-disk assertions, run
+      twice with identical outcomes: 12/12
+      checks both runs — baseline stable,
+      right-click on the alpha row opened the
+      entry menu distinct, clicking the Rename
+      item (menu clamped y=8, item center
+      y=300) opened the inline rename field
+      distinct, Escape closed it distinct with
+      no rename on disk; right-click on empty
+      listing area (900,520) opened the
+      background menu distinct, clicking the
+      New Folder item (item center y=52)
+      created `New Folder` on disk with the
+      rename field active, typing `probe-dir`
+      and Enter committed the rename,
+      alpha/beta/inner byte-identical, settled
+      stable, alive at end (RSS 29,736 /
+      29,632 kB). Frame hashes differ between
+      runs because the scratch path shown
+      differs; outcomes are the identical part.
+      Closes the context-menu action pointer
+      gap beyond Copy Path/Name measured
+      earlier. Hands-on smoke in a real
+      desktop session is still owed, so this
+      box stays unchecked; the icon-cache
+      `index.theme` gap named earlier also
+      remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
