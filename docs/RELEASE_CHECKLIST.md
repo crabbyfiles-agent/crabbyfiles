@@ -832,6 +832,33 @@ and does not imply that every planned asset shipped.
       still owed, so this box stays unchecked; the
       icon-cache `index.theme` gap named earlier
       also remains.)
+      (2026-12-31 real-binary duplicates-depth
+      partial, main `9fdea9be9`: offline release
+      `crabbyfiles` (cargo-fresh) under Xvfb
+      1280x800, fresh HOME, wizard suppressed,
+      index/nearby disabled, fixture with two
+      byte-identical 100,000-byte files (older
+      `alpha.txt`, newer `alpha-copy.txt`) plus a
+      different `beta.txt`, synthetic X11
+      `XSendEvent` keys, raw-frame SHA-256 hashes
+      and on-disk assertions, run twice with
+      identical outcomes, 11/11 checks both runs
+      — command palette "Find Duplicates in
+      Folder" scanned and showed the results
+      frame with nothing trashed, first Enter
+      armed the cleanup confirmation (frame
+      changed, still nothing trashed), Escape
+      disarmed back to the exact scan frame,
+      Enter twice executed: the older copy moved
+      to `~/.local/share/Trash/files` with
+      contents byte-identical, the newer keeper
+      and `beta.txt` stayed in place with keeper
+      contents byte-identical, alive at end
+      (RSS 27,908 / 28,564 kB). Hands-on smoke
+      in a real desktop session is still owed,
+      so this box stays unchecked; the icon-cache
+      `index.theme` gap named earlier also
+      remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
