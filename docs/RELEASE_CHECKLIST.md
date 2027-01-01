@@ -4786,6 +4786,48 @@ and does not imply that every planned asset shipped.
       stays unchecked; the icon-cache
       `index.theme` gap named earlier also
       remains.)
+      (2027-01-01 sidebar-sections-pointer-
+      depth partial, main `ef38d6b8e`: offline
+      release `crabbyfiles` cargo-fresh under
+      Xvfb 1280x800 (window 1180x760), fresh
+      HOME with no place folders (Home +
+      Computer places only, so the section
+      rows fit), wizard suppressed, index
+      bounded to the scratch fixture,
+      nearby/watch disabled, scratch fixture
+      alpha.txt 104,000 B / beta.txt 84,000 B
+      + sub/inner.txt 97,500 B with a seeded
+      scratch library.toml (favorite sub,
+      AlphaDocs collection query alpha, alpha
+      tagged work), synthetic X11 `XSendEvent`
+      button-1 clicks with pointer warp/motion
+      and key events, raw-frame SHA-256 hashes
+      (ffmpeg x11grab grayscale), external
+      X CLIPBOARD readback and on-disk
+      assertions, run twice with identical
+      outcomes: 12/12 checks both runs —
+      baseline stable, TAGS row click
+      (110,482) filtered distinct with the
+      first row copy-path exactly the alpha
+      path externally, All-items row click
+      cleared distinct, PINNED row click
+      (110,278) navigated distinct with the
+      first row copy-path exactly the
+      sub/inner path externally, Alt+Left
+      back distinct, saved-search collection
+      row click (110,414) opened distinct,
+      Escape closed distinct, settled stable,
+      fixture byte-identical, alive at end
+      (RSS 30,316 / 30,332 kB). Frame hashes
+      differ between runs because the scratch
+      path shown differs; outcomes are the
+      identical part. Closes the sidebar
+      section-row pointer gap (Places rows
+      measured earlier). Hands-on smoke in a
+      real desktop session is still owed, so
+      this box stays unchecked; the icon-cache
+      `index.theme` gap named earlier also
+      remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
