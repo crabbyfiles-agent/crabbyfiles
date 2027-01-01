@@ -670,6 +670,28 @@ and does not imply that every planned asset shipped.
       alive. Loopback only, one file, no folder transfer;
       real Windows + Linux LAN transfer is still owed, so
       this box stays unchecked.)
+      (2026-12-31 partial, main `f00cf6e36`, workflows
+      disabled: nearby multi-file loopback transfer on the
+      real release binary, run twice with identical
+      outcomes — two crabbyfiles processes under Xvfb
+      1280x800, separate fresh HOMEs, wizard suppressed,
+      index disabled; receiver listening on
+      127.0.0.1:47812 via the nearby env hooks, sender
+      device seeded via `CRABBY_NEARBY_FAKE_DEVICE`,
+      Ctrl+A selected three files (300,000 + 1,300 +
+      700,000 bytes) plus a subdir, opened Share Nearby
+      from the command palette, Tabbed to the PIN field,
+      typed the PIN, Enter sent, receiver Enter-accepted
+      the incoming prompt. All three files arrived
+      byte-identical both runs (SHA-256 match per file;
+      receiver RSS 29,676 / 29,328 kB, sender 29,988 /
+      30,064 kB). The selected folder and its inner file
+      did not transfer — `open_nearby` filters out
+      directories, so folder transfer is an unimplemented
+      gap, named here and not fixed in this bundle.
+      Loopback only; real Windows + Linux LAN transfer
+      and folder transfer are still owed, so this box
+      stays unchecked.)
 - [ ] Settings persist across restarts on both OSes.
       (2026-12-31 partial, main `13f9620ed`, workflows
       disabled, offline: settings-filtered crabbyfiles bin
