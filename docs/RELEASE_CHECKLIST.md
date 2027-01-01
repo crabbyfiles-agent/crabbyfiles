@@ -3773,6 +3773,33 @@ and does not imply that every planned asset shipped.
       real desktop session is still owed, so this box
       stays unchecked; the icon-cache `index.theme` gap
       named earlier also remains.)
+      (2027-01-01 scroll-wheel-pointer-depth partial, main
+      `8e715f7e4`: offline release `crabbyfiles` cargo-fresh
+      under Xvfb 1280x800, fresh HOME, wizard suppressed,
+      index/nearby/watch disabled, scratch fixture with 60
+      marker files so the list overflows the viewport,
+      synthetic X11 `XSendEvent` button-5/button-4 wheel
+      presses over the content area (x=700, y=400) plus a
+      motion event, raw-frame SHA-256 hashes (ffmpeg
+      x11grab grayscale) and on-disk assertions, run twice
+      with identical outcomes: 11/11 checks both runs —
+      baseline stable, one wheel-down scrolled the listing
+      (frame distinct), three more wheel-down scrolled
+      further (frame distinct again), one wheel-up stepped
+      back (frame distinct), three more wheel-up restored
+      the exact baseline frame, two extra wheel-up at the
+      top stayed on the exact baseline frame (clamp), four
+      wheel-down reproduced the exact scrolled frame, four
+      wheel-up restored the exact baseline frame again,
+      settled stable, fixture byte-identical, alive at end
+      (RSS 24,724 / 28,512 kB). Scroll-wheel pointer
+      down/up/top-clamp is now measured end to end on the
+      real binary. Frame hashes differ between runs
+      because the scratch path shown differs; outcomes are
+      the identical part. Hands-on smoke in a real desktop
+      session is still owed, so this box stays unchecked;
+      the icon-cache `index.theme` gap named earlier also
+      remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
