@@ -4134,6 +4134,40 @@ and does not imply that every planned asset shipped.
       real desktop session is still owed, so this box
       stays unchecked; the icon-cache `index.theme`
       gap named earlier also remains.)
+      (2027-01-01 column-separator-resize-pointer-depth
+      partial, main `b850e7308`: offline release
+      `crabbyfiles` cargo-fresh under Xvfb 1280x800
+      (window 1180x760), fresh HOME, wizard suppressed,
+      index/nearby/watch disabled, scratch fixture
+      alpha.txt 104,000 B / beta.txt 84,000 B +
+      sub/inner.txt 97,500 B, synthetic X11
+      `XSendEvent` button-1 press/release with
+      `XWarpPointer` motion dragging the Size column
+      header separator (press x=688, header band
+      y=115, calibrated against the layout spans;
+      content left 232, right 876 with the preview
+      pane on), raw-frame SHA-256 hashes (ffmpeg
+      x11grab grayscale), external folder-views
+      readback, and on-disk assertions, run twice
+      with identical outcomes: 11/11 checks both
+      runs — baseline stable, no columns entry
+      before, drag +40px frame distinct with
+      `columns = "name:300,type:150,size:136,modified:150"`
+      persisted and sort unchanged, drag back -40px
+      frame distinct from the wider frame with the
+      folder-view entry pruned entirely (default
+      width 96 restored), wider again distinct with
+      size:136 persisted again, settled stable,
+      fixture byte-identical, alive at end (RSS
+      27,564 / 27,556 kB). Frame hashes differ
+      between runs because the scratch path shown
+      differs; outcomes are the identical part. This
+      closes the column header separator resize-drag
+      pointer gap (column-header sort clicks measured
+      earlier). Hands-on smoke in a real desktop
+      session is still owed, so this box stays
+      unchecked; the icon-cache `index.theme` gap
+      named earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
