@@ -713,6 +713,31 @@ and does not imply that every planned asset shipped.
       the pane, alive at end (RSS 29,860 / 29,804 kB).
       Hands-on smoke in a real desktop session is
       still owed, so this box stays unchecked.)
+      (2026-12-31 navigation-depth partial, main
+      `bf52bb623`: offline release `crabbyfiles`
+      (cargo-fresh) under Xvfb 1280x800, fresh HOME,
+      wizard suppressed, index/nearby disabled,
+      alpha/beta/sub fixture, synthetic X11
+      `XSendEvent` keys, raw-frame SHA-256 hashes
+      (whole frame plus an address-field crop) and
+      on-disk assertions, run twice with identical
+      hashes: 10/10 checks both runs — Ctrl+L focused
+      the address field and Escape restored the exact
+      root frame, Ctrl+L plus a typed subdir path and
+      Enter navigated (frame changed) with the subdir
+      persisted in `address-history.txt`, Alt+Left
+      landed back on the root (address-field crop
+      hash matched the initial root address; the
+      whole frame differs only by the now-enabled
+      forward affordance), Alt+Right returned the
+      exact subdir frame, Alt+Up returned the exact
+      root frame, a typed nonexistent path was
+      refused (alive, no history entry) and Escape
+      restored the root address, alive at end (RSS
+      28,864 / 28,920 kB). Hands-on smoke in a real
+      desktop session is still owed, so this box
+      stays unchecked; the icon-cache `index.theme`
+      gap named earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
