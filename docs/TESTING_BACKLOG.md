@@ -4,6 +4,27 @@ Testing is deferred behind implementation, so it must be recorded
 or it will be forgotten. This file is that record: per app, the
 testing still owed before the app can be called done.
 
+## Explorer Send-to (2026-12-31)
+
+Owner: chief lane (Explorer). Offline unit tests cover the core planner/executor (copy,
+shortcut parse-back, ZIP roundtrip, `.eml` draft, custom
+destination store), the agent verb policy/undo/redo, and
+headless dialog renders in Light/Dark/Glass. Still owed on
+real hosts:
+
+- [ ] Windows: Send to → Desktop creates a working `.lnk`
+      (file and folder targets) that Explorer opens; Documents
+      copy lands in the real Documents folder.
+- [ ] Removable drive: a real USB/SD volume appears in the
+      dialog on Windows, Linux, and macOS, and a copy to it
+      completes and ejects cleanly.
+- [ ] Mail recipient: the generated `.eml` draft opens as a
+      compose window with attachments in the default mail
+      client (Windows Mail/Outlook, Apple Mail, Thunderbird),
+      including a non-ASCII file name.
+- [ ] Linux/macOS: Desktop `.desktop` shortcut launches its
+      target from the desktop environment.
+
 ## Accessibility settings transitions (2026-12-31, chief/settings-accessibility-1511)
 
 Owner: chief lane (settings). Validated numeric types, atomic
@@ -250,6 +271,23 @@ is not lost while they wait.
 - [ ] Live Properties dialog proof (Light/Dark/Glass)
       editing an M4A file's Details fields and all-tags
       strip, on Linux VM and real Windows/macOS hardware.
+## Explorer WAV RIFF INFO tag editing owed (2026-12-31, chief lane)
+- [ ] Real producer corpus: recorder/DAW WAVs (ffmpeg, Audacity,
+      Reaper/Pro Tools exports) incl. `bext`/`cue `/`LIST adtl`,
+      embedded `id3 ` chunks (incl. multiple copies), RF64
+      files (must refuse rewrites untouched), CP1252 INFO
+      text, a trailing-tag corpus file (ID3v1 `TAG` trailer
+      and chunk-shaped trailer past the RIFF end, preserved
+      verbatim and never surfaced), and INFO appended after a
+      large `data` chunk (preview's 4 MiB head cannot reach
+      it, so preview and `read_tags` disagree there by
+      design); edit/strip
+      Title/Artist/Composer/Comment, verify playback/seeking
+      and tag round-trip in ffprobe/VLC/Windows Explorer/
+      macOS Finder, audio bytes unchanged.
+- [ ] Live Properties dialog proof (Light/Dark/Glass) editing
+      a WAV file's Details fields and comments-only strip, on
+      Linux VM and real Windows/macOS hardware.
 
 ## How agents use this file
 
@@ -1626,6 +1664,17 @@ is not lost while they wait.
       palette-quantized, visually verified)
 
 ### Notes (Tejaswi)
+
+- [ ] Notes saved searches / smart folders (2026-12-31,
+      chief lane): real-host click/keyboard/AT pass over the
+      sidebar Saved Searches rows + "+ Save" chip and the
+      Saved inspector (create/rename/update/reorder/delete,
+      Ctrl+Shift+S, query divergence) on Windows/macOS/
+      Wayland, screen-reader announcement of rows/counts;
+      VM unit/GUI-wiring tests + headless Light/Dark/Glass
+      renders only so far. Saved searches in a store written
+      by this build refuse to load in older builds (unknown
+      `saved-search` record) — downgrade path unverified.
 
 - [ ] Notes graphical date picker (2026-12-22, chief lane 5):
       real-host click/keyboard/AT pass over the Remind-panel
@@ -7054,6 +7103,43 @@ is not lost while they wait.
 
 - Chief 2011 (2026-12-26): real OpenSSH SFTP pipelined-download proof (WAN latency, short-reply server); app streaming-7z archive cross-check with external 7-Zip; real >4 GiB deflated ZIP64 expansion (metadata/offset proof only); buffered SFTP read_file short-read-as-EOF alignment decision.
 
+- [ ] Backup exclude-pattern check dialog: real screen-reader
+      + pointer proof (modal registry, Esc/Enter semantics,
+      capped semantic report label) on a real desktop.
+      Owner: chief. Owed 2026-12-31 (unit tests only).
+- [ ] Backup exclude-check core report localization: report
+      lines stay English while chrome is en/es/de/fr.
+      Owner: chief. Owed 2026-12-31.
+- [ ] Mail Leap-35 sender-list dialogs: real-desktop
+      pointer + screen-reader proof of Senders/Block/
+      Rescue/Enforce (confirm binding, cached rows) and
+      real-server routing proof. Owner: chief. Owed
+      2026-12-31 (unit tests only so far).
+- [ ] Mail Leap-35 sender-list agent verbs
+      (sender_list/sender_candidates/sender_plan/
+      sender_apply/sender_enforce_apply): bus-catalog
+      wiring outside crabby-mail. Owner: chief. Owed
+      2026-12-31.
+
+
+## Browser local meta-search (2026-12-31, chief lane)
+- [ ] Live-engine proof owed: run `crabby://search` against
+      the real Mojeek/Brave/DuckDuckGo/Marginalia result
+      pages on a real host/network and confirm generic
+      anchor extraction still yields sane merged results
+      (unit tests use local fixtures only; engine redesigns
+      degrade extraction gracefully by design).
+- [ ] Cookie/cache-free fetch proof owed on a real host:
+      the engine fetch now omits credentials and bypasses
+      the HTTP cache (local-server test pins no Cookie
+      sent/stored and no cache read/write); confirm against
+      a real engine that no session cookie is sent and the
+      query URL does not appear in the profile cache.
+- [ ] Real-host GUI proof owed: engine toggles persist,
+      result paging reaches every merged result,
+      across restart, result rows open, Enter in the query
+      box searches, Light/Dark/Glass on Windows/macOS
+      (headless renders verified on the VM only).
 ## Browser appearance settings (2026-12-31, chief lane)
 - [ ] Real-pointer proof for `--page appearance` Settings
       accent swatches + rail density (Light/Dark/Glass renders

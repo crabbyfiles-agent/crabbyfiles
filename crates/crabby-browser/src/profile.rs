@@ -37,6 +37,7 @@ use crate::appearance::{AccentSetting, RailDensity};
 use crate::library::{
     Bookmark, Bookmarks, Download, DownloadState, Downloads, History, HistoryEntry,
 };
+use crate::local_search::LocalSearchSettings;
 use crate::permissions::SitePermissions;
 use crate::reading_list::ReadingList;
 use crate::session::{Session, SiteZoom};
@@ -62,6 +63,7 @@ pub struct Profile {
     pub rail_density: RailDensity,
     pub language: Option<String>,
     pub reader_prefs: ReaderPrefs,
+    pub local_search: LocalSearchSettings,
     pub site_zoom: SiteZoom,
     /// Lines skipped as corrupt/unknown during load.
     pub skipped_lines: usize,
@@ -209,6 +211,10 @@ impl Profile {
                 escape(d.expected_sha256.as_deref().unwrap_or(""))
             ));
         }
+        out.push_str(&format!(
+            "localsearch\t{}\n",
+            escape(&self.local_search.to_config_string())
+        ));
         out.push_str(&format!(
             "reader\t{}\n",
             escape(&self.reader_prefs.to_config_string())
@@ -405,6 +411,11 @@ impl Profile {
                     });
                     true
                 }
+                "localsearch" if fields.len() == 2 => {
+                    profile.local_search =
+                        LocalSearchSettings::from_config_string(&unescape(fields[1]));
+                    true
+                }
                 "reader" if fields.len() == 2 => {
                     profile.reader_prefs = ReaderPrefs::from_config_string(&unescape(fields[1]));
                     true
@@ -586,6 +597,12 @@ mod tests {
                 z.set("https://example.com/", 1.5);
                 z
             },
+            local_search: {
+                let mut ls = LocalSearchSettings::default();
+                ls.set_engine("Brave", false).unwrap();
+                ls.set_rule("spam.example", Some(true)).unwrap();
+                ls
+            },
             skipped_lines: 0,
         }
     }
@@ -628,6 +645,8 @@ mod tests {
         assert_eq!(restored.reader_prefs.font_px, 18.0);
         assert_eq!(restored.site_zoom.get("https://example.com/x"), Some(1.5));
         assert_eq!(restored.site_permissions.len(), 1);
+        assert_eq!(restored.local_search, profile.local_search);
+        assert!(!restored.local_search.is_enabled("Brave"));
         assert_eq!(
             restored
                 .site_permissions

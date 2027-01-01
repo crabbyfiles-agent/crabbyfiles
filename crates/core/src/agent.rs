@@ -330,6 +330,23 @@ pub enum AgentRequest {
         include_hidden: bool,
         algorithm: crate::checksum::ChecksumAlg,
     },
+    /// Send sources to a destination folder (Explorer Send-to,
+    /// `crate::send_to`): `kind` selects shortcut files, copies,
+    /// one compressed ZIP, or one mail-draft `.eml` with the
+    /// sources attached. Every source must sit in a granted
+    /// root (read suffices) and `dest_dir` in a read-write
+    /// root; credential-named sources/destinations and
+    /// sensitive or escaping descendants are denied like copy,
+    /// and the copy byte/file caps bound the work (mail drafts
+    /// additionally cap attachments at 25 MiB, files only).
+    /// Outputs are collision-unique and never overwrite.
+    /// Undoable: created outputs are trashed, never permanently
+    /// deleted; redo re-executes the send.
+    SendTo {
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+        kind: crate::send_to::SendToKind,
+    },
     /// Verify a folder against its checksum manifest
     /// (Leap-8, read-only). `path` is either the folder
     /// (conventional manifest name probed inside it) or the
@@ -573,6 +590,7 @@ impl AgentRequest {
             AgentRequest::BatchRenamePlan { .. } => "batch_rename_plan",
             AgentRequest::CreateDir { .. } => "create_dir",
             AgentRequest::ChecksumCreate { .. } => "checksum_create",
+            AgentRequest::SendTo { .. } => "send_to",
             AgentRequest::ChecksumVerify { .. } => "checksum_verify",
             AgentRequest::DuplicatesFind { .. } => "duplicates_find",
             AgentRequest::DuplicatesDetectPlan { .. } => "duplicates_detect_plan",
@@ -663,6 +681,13 @@ impl AgentRequest {
             AgentRequest::DropPlan { sources, dest, .. } => {
                 let mut paths = sources.clone();
                 paths.push(dest.clone());
+                paths
+            }
+            AgentRequest::SendTo {
+                sources, dest_dir, ..
+            } => {
+                let mut paths = sources.clone();
+                paths.push(dest_dir.clone());
                 paths
             }
             AgentRequest::TransferPlan { path, dest, .. } => {
@@ -769,6 +794,18 @@ pub struct AgentJournalTransaction {
     pub kinds: Vec<(&'static str, usize)>,
 }
 
+/// One source's outcome in a `SendTo` response. For the
+/// combined kinds (compressed/mail) every item names the same
+/// single output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentSendToItem {
+    pub source: PathBuf,
+    pub output: Option<PathBuf>,
+    pub ok: bool,
+    pub detail: String,
+    pub bytes: u64,
+}
+
 /// Typed result of a successful request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentResponse {
@@ -845,6 +882,16 @@ pub enum AgentResponse {
         skipped: usize,
         /// Skip count per tag, sorted by tag.
         skipped_by_tag: Vec<(String, usize)>,
+    },
+    /// Outcome of `SendTo`: per-source items (partial success
+    /// is reported, not hidden) and the outputs that landed.
+    /// A send where every item failed is an error instead, so
+    /// no undo token is minted for a no-op.
+    SentTo {
+        dest_dir: PathBuf,
+        kind: crate::send_to::SendToKind,
+        outputs: Vec<PathBuf>,
+        items: Vec<AgentSendToItem>,
     },
     /// Outcome of `ChecksumVerify`. `failures` carries the
     /// first few `path: label` lines (credential-named and
@@ -1157,6 +1204,12 @@ enum Record {
         include_hidden: bool,
         algorithm: crate::checksum::ChecksumAlg,
     },
+    SendTo {
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+        kind: crate::send_to::SendToKind,
+        outputs: Vec<PathBuf>,
+    },
     Trash {
         original: PathBuf,
         trashed: PathBuf,
@@ -1177,6 +1230,17 @@ impl Record {
             Record::ChecksumCreate { manifest, .. } => {
                 format!("Create checksum manifest {}", manifest.display())
             }
+            Record::SendTo {
+                sources,
+                dest_dir,
+                kind,
+                ..
+            } => format!(
+                "Send {} item(s) to {} ({})",
+                sources.len(),
+                dest_dir.display(),
+                kind.tag()
+            ),
             Record::Trash { original, .. } => format!("Trash {}", original.display()),
         }
     }
@@ -1239,6 +1303,9 @@ enum Validated {
     ChecksumVerify {
         root: PathBuf,
         manifest: PathBuf,
+    },
+    SendTo {
+        plan: crate::send_to::SendToPlan,
     },
     DuplicatesFind {
         root: PathBuf,
@@ -1413,6 +1480,24 @@ impl Validated {
                     root.display()
                 ),
                 vec![root.clone(), manifest.clone()],
+            ),
+            Validated::SendTo { plan } => (
+                format!(
+                    "Send {} item(s) to {} as {} ({}; never overwrites)",
+                    plan.sources.len(),
+                    plan.dest_dir.display(),
+                    plan.kind.label(),
+                    plan.outputs
+                        .iter()
+                        .map(|output| output.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                {
+                    let mut paths = plan.sources.clone();
+                    paths.push(plan.dest_dir.clone());
+                    paths
+                },
             ),
             Validated::DuplicatesFind { root, rule, .. } => (
                 format!(
@@ -2419,7 +2504,12 @@ impl Agent {
     /// copy a folder containing `notes.txt -> ../.env` and the
     /// copy engine materializes the secret as a benign-named
     /// regular file the agent may then read.
-    fn preflight_tree(&self, src: &Path, caps: bool, allow_sensitive: bool) -> AgentResult<()> {
+    fn preflight_tree(
+        &self,
+        src: &Path,
+        caps: bool,
+        allow_sensitive: bool,
+    ) -> AgentResult<(u64, u64)> {
         let mut files: u64 = 0;
         let mut bytes: u64 = 0;
         let mut stack = vec![src.to_path_buf()];
@@ -2496,7 +2586,7 @@ impl Agent {
                 });
             }
         }
-        Ok(())
+        Ok((files, bytes))
     }
 
     fn validate(&self, request: &AgentRequest) -> AgentResult<Validated> {
@@ -2764,6 +2854,13 @@ impl Agent {
                     algorithm: *algorithm,
                 })
             }
+            AgentRequest::SendTo {
+                sources,
+                dest_dir,
+                kind,
+            } => Ok(Validated::SendTo {
+                plan: self.validate_send_to(sources, dest_dir, *kind)?,
+            }),
             AgentRequest::ChecksumVerify { path } => {
                 let path = self.resolve_existing(path, Access::ReadOnly)?;
                 self.check_not_sensitive(&path)?;
@@ -3573,6 +3670,146 @@ impl Agent {
             .min(self.policy.max_entries)
     }
 
+    /// Policy validation for `SendTo`, shared by validate and
+    /// redo: sources in granted roots (read suffices, like
+    /// copy), destination folder in a read-write root,
+    /// credential-named paths denied, tree preflight with the
+    /// copy caps for every kind that reads content, then the
+    /// core planner's typed refusals mapped onto agent errors.
+    fn validate_send_to(
+        &self,
+        sources: &[PathBuf],
+        dest_dir: &Path,
+        kind: crate::send_to::SendToKind,
+    ) -> AgentResult<crate::send_to::SendToPlan> {
+        use crate::send_to::SendToRefusal;
+        if sources.is_empty() {
+            return Err(AgentError::InvalidInput {
+                reason: "send_to needs at least one source".to_string(),
+            });
+        }
+        if sources.len() > self.policy.max_entries {
+            return Err(AgentError::LimitExceeded {
+                reason: format!(
+                    "send_to of {} sources exceeds cap {}",
+                    sources.len(),
+                    self.policy.max_entries
+                ),
+            });
+        }
+        let dest_dir = self.resolve_existing(dest_dir, Access::ReadWrite)?;
+        self.check_not_sensitive(&dest_dir)?;
+        if !dest_dir.is_dir() {
+            return Err(AgentError::InvalidInput {
+                reason: format!("destination is not a folder: {}", dest_dir.display()),
+            });
+        }
+        let mut resolved = Vec::with_capacity(sources.len());
+        // Aggregate caps across every source: the copy
+        // byte/file limits bound the whole operation, not
+        // each source separately.
+        let mut total_files: u64 = 0;
+        let mut total_bytes: u64 = 0;
+        for source in sources {
+            let source = self.resolve_existing(source, Access::ReadOnly)?;
+            self.check_not_sensitive(&source)?;
+            if kind != crate::send_to::SendToKind::Shortcut {
+                // Content-reading kinds get the full copy
+                // preflight: denied subtrees, credential-named
+                // or escaping-symlink descendants, byte/file
+                // caps. A shortcut reads no content, so the
+                // source-name check above is its whole gate.
+                let (files, bytes) = self.preflight_tree(&source, true, false)?;
+                total_files = total_files.saturating_add(files);
+                total_bytes = total_bytes.saturating_add(bytes);
+                if total_files > self.policy.max_copy_files {
+                    return Err(AgentError::LimitExceeded {
+                        reason: format!(
+                            "send_to exceeds {} files in total",
+                            self.policy.max_copy_files
+                        ),
+                    });
+                }
+                if total_bytes > self.policy.max_copy_bytes {
+                    return Err(AgentError::LimitExceeded {
+                        reason: format!(
+                            "send_to exceeds {} bytes in total",
+                            self.policy.max_copy_bytes
+                        ),
+                    });
+                }
+            }
+            resolved.push(source);
+        }
+        let plan = crate::send_to::plan_send_to(
+            &resolved,
+            &crate::send_to::SendToDestination {
+                kind,
+                dir: dest_dir,
+                label: kind.label().to_string(),
+            },
+        )
+        .map_err(|refusal| match refusal {
+            SendToRefusal::MissingSource(path) | SendToRefusal::MissingDestination(path) => {
+                AgentError::NotFound { path }
+            }
+            SendToRefusal::TooManySources { .. }
+            | SendToRefusal::MailDraftTooLarge { .. }
+            | SendToRefusal::TreeTooLarge { .. } => AgentError::LimitExceeded {
+                reason: refusal.to_string(),
+            },
+            other => AgentError::InvalidInput {
+                reason: other.to_string(),
+            },
+        })?;
+        // Derived output names are judged too, so a send can
+        // never plant a credential-named file.
+        for output in &plan.outputs {
+            self.require(output, Access::ReadWrite)?;
+            self.check_not_sensitive(output)?;
+        }
+        Ok(plan)
+    }
+
+    /// Execute a validated Send-to plan and shape the response.
+    /// All-items-failed is an error (nothing mutated, no undo
+    /// record); partial success returns the per-item report.
+    fn run_send_to(
+        &self,
+        plan: &crate::send_to::SendToPlan,
+    ) -> AgentResult<(AgentResponse, Vec<PathBuf>)> {
+        let report = crate::send_to::execute_send_to(plan);
+        let outputs = report.outputs();
+        if outputs.is_empty() {
+            let detail = report
+                .items
+                .iter()
+                .find(|item| !item.ok)
+                .map(|item| item.detail.clone())
+                .unwrap_or_else(|| "nothing was sent".to_string());
+            return Err(AgentError::Io {
+                reason: format!("send_to failed: {detail}"),
+            });
+        }
+        let response = AgentResponse::SentTo {
+            dest_dir: report.dest_dir.clone(),
+            kind: report.kind,
+            outputs: outputs.clone(),
+            items: report
+                .items
+                .iter()
+                .map(|item| AgentSendToItem {
+                    source: item.source.clone().unwrap_or_default(),
+                    output: item.output.clone(),
+                    ok: item.ok,
+                    detail: item.detail.clone(),
+                    bytes: item.bytes,
+                })
+                .collect(),
+        };
+        Ok((response, outputs))
+    }
+
     fn check_not_into_itself(&self, src: &Path, dest: &Path, verb: &str) -> AgentResult<()> {
         if dest == src {
             return Err(AgentError::InvalidInput {
@@ -3913,6 +4150,16 @@ impl Agent {
                     manifest,
                     include_hidden,
                     algorithm,
+                });
+                Ok(response)
+            }
+            Validated::SendTo { plan } => {
+                let (response, outputs) = self.run_send_to(&plan)?;
+                self.push_record(Record::SendTo {
+                    sources: plan.sources.clone(),
+                    dest_dir: plan.dest_dir.clone(),
+                    kind: plan.kind,
+                    outputs,
                 });
                 Ok(response)
             }
@@ -5394,6 +5641,17 @@ impl Agent {
                 // Trash the manifest, never permanently delete it.
                 self.move_into_trash(manifest)?;
             }
+            Record::SendTo { outputs, .. } => {
+                // Trash every created output, never permanently
+                // delete it. An output already gone (removed by
+                // the user since) is skipped, not an error.
+                for output in outputs {
+                    if fs::symlink_metadata(output).is_ok() {
+                        self.recheck_writable(output)?;
+                        self.move_into_trash(output)?;
+                    }
+                }
+            }
             Record::Trash { original, trashed } => {
                 self.recheck_writable(original)?;
                 if !trashed.starts_with(&self.trash_dir) {
@@ -5453,6 +5711,20 @@ impl Agent {
                 let root = self.resolve_existing(root, Access::ReadWrite)?;
                 self.recheck_writable(manifest)?;
                 self.run_checksum_create(&root, manifest, *include_hidden, *algorithm)?;
+            }
+            Record::SendTo {
+                sources,
+                dest_dir,
+                kind,
+                ..
+            } => {
+                // Redo re-executes the send from the current
+                // tree, re-validated like a fresh request. The
+                // undo freed the original output names, so the
+                // recreated outputs normally land under the same
+                // names the record holds.
+                let plan = self.validate_send_to(sources, dest_dir, *kind)?;
+                self.run_send_to(&plan)?;
             }
             Record::Trash { original, trashed } => {
                 self.recheck_writable(original)?;
@@ -8337,5 +8609,178 @@ mod tests {
             })
             .is_err());
         assert!(note.exists(), "read-only verbs changed nothing");
+    }
+
+    #[test]
+    fn send_to_copy_undo_redo_and_policy() {
+        use crate::send_to::SendToKind;
+        let f = fixture("agent-send-to");
+        let dest = f.root.join("Documents");
+        fs::create_dir(&dest).unwrap();
+        fs::write(f.root.join("report.txt"), b"report").unwrap();
+        fs::write(f.root.join(".env"), b"placeholder").unwrap();
+        fs::write(f.outside.join("outside.txt"), b"out").unwrap();
+        let mut agent = rw_agent(&f);
+
+        // Plan describes without mutating.
+        let request = AgentRequest::SendTo {
+            sources: vec![f.root.join("report.txt")],
+            dest_dir: dest.clone(),
+            kind: SendToKind::Copy,
+        };
+        assert!(request.is_mutation());
+        assert_eq!(request.kind(), "send_to");
+        let plan = agent.plan(&request).unwrap();
+        assert!(plan.mutates && plan.requires_confirmation);
+        assert!(
+            plan.description.contains("Documents"),
+            "{}",
+            plan.description
+        );
+        assert!(!dest.join("report.txt").exists());
+
+        // Execute, undo (output trashed), redo (recreated).
+        match agent.execute(request).unwrap() {
+            AgentResponse::SentTo { outputs, items, .. } => {
+                assert_eq!(outputs, [dest.join("report.txt")]);
+                assert!(items.iter().all(|item| item.ok));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(fs::read(dest.join("report.txt")).unwrap(), b"report");
+        agent.execute(AgentRequest::Undo).unwrap();
+        assert!(!dest.join("report.txt").exists());
+        agent.execute(AgentRequest::Redo).unwrap();
+        assert_eq!(fs::read(dest.join("report.txt")).unwrap(), b"report");
+
+        // Credential-named source, outside source, outside
+        // destination, empty selection, and mail folder all
+        // refuse without writing.
+        for bad in [
+            AgentRequest::SendTo {
+                sources: vec![f.root.join(".env")],
+                dest_dir: dest.clone(),
+                kind: SendToKind::Copy,
+            },
+            AgentRequest::SendTo {
+                sources: vec![f.outside.join("outside.txt")],
+                dest_dir: dest.clone(),
+                kind: SendToKind::Copy,
+            },
+            AgentRequest::SendTo {
+                sources: vec![f.root.join("report.txt")],
+                dest_dir: f.outside.clone(),
+                kind: SendToKind::Copy,
+            },
+            AgentRequest::SendTo {
+                sources: Vec::new(),
+                dest_dir: dest.clone(),
+                kind: SendToKind::Copy,
+            },
+            AgentRequest::SendTo {
+                sources: vec![dest.clone()],
+                dest_dir: f.root.clone(),
+                kind: SendToKind::MailDraft,
+            },
+        ] {
+            assert!(agent.execute(bad).is_err());
+        }
+        assert!(!f.outside.join("report.txt").exists());
+
+        // Read-only grant cannot receive a send.
+        let mut ro = Agent::new("ro", AgentPolicy::read_only(&f.root), &f.trash).unwrap();
+        assert!(ro
+            .execute(AgentRequest::SendTo {
+                sources: vec![f.root.join("report.txt")],
+                dest_dir: dest,
+                kind: SendToKind::Copy,
+            })
+            .is_err());
+    }
+
+    #[test]
+    fn send_to_shortcut_compressed_and_mail_kinds() {
+        use crate::send_to::SendToKind;
+        let f = fixture("agent-send-to-kinds");
+        let dest = f.root.join("Desktop");
+        fs::create_dir(&dest).unwrap();
+        fs::write(f.root.join("photo.jpg"), b"jpeg-bytes").unwrap();
+        let mut agent = rw_agent(&f);
+        for kind in [
+            SendToKind::Shortcut,
+            SendToKind::Compressed,
+            SendToKind::MailDraft,
+        ] {
+            match agent
+                .execute(AgentRequest::SendTo {
+                    sources: vec![f.root.join("photo.jpg")],
+                    dest_dir: dest.clone(),
+                    kind,
+                })
+                .unwrap()
+            {
+                AgentResponse::SentTo {
+                    outputs, kind: got, ..
+                } => {
+                    assert_eq!(got, kind);
+                    assert_eq!(outputs.len(), 1);
+                    assert!(outputs[0].exists(), "{outputs:?}");
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        let names: Vec<String> = fs::read_dir(&dest)
+            .unwrap()
+            .flatten()
+            .map(|item| item.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.iter().any(|name| name.ends_with(".zip")), "{names:?}");
+        assert!(names.iter().any(|name| name.ends_with(".eml")), "{names:?}");
+        assert!(
+            names
+                .iter()
+                .any(|name| name.ends_with(".lnk") || name.ends_with(".desktop")),
+            "{names:?}"
+        );
+    }
+
+    #[test]
+    fn send_to_caps_are_aggregate_across_sources() {
+        use crate::send_to::SendToKind;
+        let f = fixture("agent-send-to-aggregate");
+        let dest = f.root.join("Documents");
+        fs::create_dir(&dest).unwrap();
+        let a = f.root.join("a.txt");
+        let b = f.root.join("b.txt");
+        fs::write(&a, b"123456").unwrap();
+        fs::write(&b, b"123456").unwrap();
+        // Each source fits the 10-byte cap alone; together
+        // they exceed it, so the whole send refuses.
+        let policy = AgentPolicy::read_write(&f.root)
+            .with_trash(true)
+            .with_limits(1_000, 50_000, 10, 10_000, 1 << 20);
+        let mut agent = Agent::new("agg", policy, &f.trash).unwrap();
+        assert!(agent
+            .execute(AgentRequest::SendTo {
+                sources: vec![a.clone(), b.clone()],
+                dest_dir: dest.clone(),
+                kind: SendToKind::Copy,
+            })
+            .is_err());
+        assert!(!dest.join("a.txt").exists());
+        assert!(!dest.join("b.txt").exists());
+        // Same for the file-count cap.
+        let policy = AgentPolicy::read_write(&f.root)
+            .with_trash(true)
+            .with_limits(1_000, 50_000, 1 << 30, 1, 1 << 20);
+        let mut agent = Agent::new("agg-files", policy, &f.trash).unwrap();
+        assert!(agent
+            .execute(AgentRequest::SendTo {
+                sources: vec![a, b],
+                dest_dir: dest.clone(),
+                kind: SendToKind::Compressed,
+            })
+            .is_err());
+        assert!(fs::read_dir(&dest).unwrap().next().is_none());
     }
 }

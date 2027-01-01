@@ -36,6 +36,64 @@ nothing here claims real-Windows/Mac proof.
   no real encoder corpus (ffmpeg/iTunes/QuickTime files),
   Windows Explorer/Finder, or live-UI proof yet
   (TESTING_BACKLOG).
+## Files/WAV RIFF INFO tag editing (2026-12-31, chief lane)
+
+- Closed: WAV files had no editable metadata — `read_tags`/
+  `edit_tags`/`strip_metadata` refused RIFF/WAVE outright and
+  preview showed only codec facts, while ID3/FLAC/Ogg were
+  fully editable. Core `properties` now reads/edits/batch-edits/
+  strips the `LIST INFO` tags (INAM/IART/IPRD/ICRD/ITRK/IGNR/
+  IMUS/ICMT, with IPRT and ICMP/ICOM as read aliases removed
+  on edit) through the existing dispatch (Properties dialog +
+  agent `files.properties`, no catalog change), and preview
+  `wav_metadata` surfaces Title/Artist/Album/Year/Track/Genre/
+  Composer/Comment. Every embedded `id3 ` chunk is read as
+  fallback for fields INFO lacks and kept in sync on edit
+  (never created when absent); unknown INFO entries and
+  every other chunk are preserved byte-exact, bytes past a
+  sane declared RIFF end are carried verbatim outside the
+  container, INFO is created before `data` when absent,
+  multiple INFO lists consolidate, RIFX big-endian sizes
+  round-trip and preview, and INFO text reads as UTF-8 with
+  a Windows-1252 fallback. VM tests only.
+- Still open: RF64/BW64 rewrites refuse by name, a `CSET`
+  codepage chunk is preserved but not honoured, streaming
+  WAVs with a `data` size past the file refuse rewrites
+  (reads lenient), no real recorder/DAW corpus, Windows
+  Explorer/Finder, or live-UI proof yet (TESTING_BACKLOG).
+## Notes saved searches / smart folders (2026-12-31, chief lane)
+
+- Closed: Notes search was session-only — the query box is
+  never persisted (prefs sidecar deliberately excludes it)
+  and no saved-search/smart-folder surface existed anywhere
+  in the crate (zero occurrences of saved search / smart
+  folder on main `a35bd0ea`), so every recurring slice
+  (pinned release work, open checklists, a notebook+tag
+  combination) had to be retyped. Now complete end to end:
+  `saved` module (named persisted queries, unique
+  case-insensitive names, clause-bearing bounded queries,
+  200 cap, display-order move, duplicate, suggested names,
+  live counts), store persistence as optional validated
+  `saved-search` records (older v2 files load with none;
+  corrupt/duplicate/clauseless records refuse the store;
+  save-side validation mirrors the loader), sidebar Saved
+  Searches section with live counts and "+ Save"
+  (Ctrl+Shift+S), list heading follows the active saved
+  search and diverges on query edit, Saved inspector panel
+  (create/rename/update-to-current/reorder/two-click
+  delete, paging), En/Fr/De/Es chrome, keyboard/AT wiring
+  (roving sidebar group, panel tab, labelled controls),
+  agent facade verbs plus suite-bus wiring with undo
+  tokens (catalog 1305 -> 1313), demo seeds and a
+  `saved-searches` render state. Match counts and running
+  a saved search respect the body-grant split (no body
+  oracle without it). VM tests + headless renders only.
+- Still open: saved searches do not travel with markdown/
+  ENEX export or folder sync (notes only, stated in the
+  crate README); sidebar shows the first six (manager panel
+  pages all); no per-saved-search sort order or icon/colour;
+  real Windows/macOS/Wayland click/keyboard/AT proof owed
+  (see TESTING_BACKLOG).
 
 ## Office/Sheets text + information functions (2026-12-23, chief lane 4)
 
