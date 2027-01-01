@@ -1747,6 +1747,50 @@ and does not imply that every planned asset shipped.
       stays unchecked; the
       icon-cache `index.theme` gap
       named earlier also remains.)
+      (2026-12-31 real-binary keyboard-
+      drag-depth partial, main
+      `528abe0eb`: offline release
+      `crabbyfiles` (cargo-fresh) under
+      Xvfb 1280x800, fresh HOME, wizard
+      suppressed, index/nearby/watch
+      disabled, `alpha.txt`/`beta.txt`/`
+      gamma.txt`/`sub` fixture,
+      synthetic X11 `XSendEvent` keys,
+      raw-frame SHA-256 hashes (ffmpeg
+      x11grab, grayscale) and on-disk
+      assertions, run twice with
+      identical outcomes, 12/12 checks
+      both runs — baseline frame stable
+      across two captures, typeahead-
+      selected `alpha.txt`, command
+      palette "Drag Selection with
+      Keyboard" opened the destination
+      dialog (frame changed), Escape
+      cancelled with nothing dropped,
+      reopening, Down/Down to `sub`, Tab
+      cycled the effect from Move to
+      Copy (frame changed) and Enter
+      dropped `alpha.txt` into `sub`
+      byte-identical with the source
+      intact, `beta.txt` with the L link
+      effect dropped a symlink in `sub`
+      resolving to the source bytes with
+      the source intact, `gamma.txt`
+      with the default Move effect
+      dropped into `sub` byte-identical
+      with the source gone,
+      `sub/inner.txt` untouched, alive
+      at end (RSS 29,904 / 30,032 kB).
+      Pointer drag itself was not
+      exercised. Frame hashes differ
+      between runs because the scratch
+      path shown in the window differs;
+      outcomes are the identical part.
+      Hands-on smoke in a real desktop
+      session is still owed, so this box
+      stays unchecked; the icon-cache
+      `index.theme` gap named earlier
+      also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
