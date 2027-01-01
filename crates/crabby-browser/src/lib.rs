@@ -264,6 +264,7 @@
 
 pub mod agent;
 pub mod anim_clock;
+pub mod appearance;
 pub mod autofill;
 pub mod boa_bridge;
 pub mod content_script_injection;
@@ -347,6 +348,10 @@ pub use agent::{
 pub use anim_clock::{
     AnimEvent, AnimEventKind, AnimationRuntime, FRAME_MS as ANIM_FRAME_MS, MAX_ACTIVE_ANIMATIONS,
     MAX_ACTIVE_TRANSITIONS, MAX_SNAPSHOT_ELEMENTS,
+};
+pub use appearance::{
+    luminance as accent_luminance, parse_opaque_hex, text_on as accent_text_on, AccentChoice,
+    AccentSetting, RailDensity, RailMetrics,
 };
 pub use autofill::{
     classify as classify_field, origin_allows_autofill, plan_fill, AutofillProfile, FieldInfo,

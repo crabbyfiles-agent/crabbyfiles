@@ -19,7 +19,7 @@
 //!
 //!   crabby-browser [--theme light|dark|glass] [URL]
 //!   crabby-browser --render out.png [--page start|history|
-//!       bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|cssanim|webanim|a11y-focus|i18n|reading-edit|group-edit|tabdrag|tabgroups-narrow|rtl|reading-meta|sw|tabselect|groupdrag|tearoff|reading-snapshot|rtl-internal|rtl-find|rtl-dialog|rtl-start|rtl-about|rtl-print|rtl-autofill|favicon|download-retry|rail|rail-search|rail-overflow|localsearch]//!       [--width PX] [--height PX] (render size, default 1280x800)
+//!       bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|cssanim|webanim|a11y-focus|i18n|reading-edit|group-edit|tabdrag|tabgroups-narrow|rtl|reading-meta|sw|tabselect|groupdrag|tearoff|reading-snapshot|rtl-internal|rtl-find|rtl-dialog|rtl-start|rtl-about|rtl-print|rtl-autofill|favicon|download-retry|rail|rail-search|rail-overflow|localsearch|appearance]//!       [--width PX] [--height PX] (render size, default 1280x800)
 //!       (--page web/engine renders the bundled fixture offline)
 //!   crabby-browser --once   (text summary, then exit)
 //! Env equivalents: CRABBY_BROWSER_THEME / _RENDER / _PAGE.
@@ -597,10 +597,22 @@ enum Action {
     LocalSearchOpen(usize),
     LocalSearchPrev,
     LocalSearchNext,
+    Accent(AccentChoice),
+    RailDensity(RailDensity),
 }
 
 struct App {
     theme: Theme,
+    /// Accent in force (Settings palette pick, or the env
+    /// seed / coral default until a swatch is picked).
+    accent: AccentSetting,
+    /// True only when `accent` is an actual pick (loaded from
+    /// the profile or chosen in Settings). Only then is it
+    /// persisted; an unpicked seed/default must not freeze
+    /// into the profile and shadow later env changes.
+    accent_picked: bool,
+    /// Vertical tab-rail density. Persisted.
+    rail_density: RailDensity,
     session: Session,
     history: History,
     bookmarks: Bookmarks,
@@ -883,8 +895,23 @@ impl App {
             "",
             now,
         );
+        // Seed the accent setting from the raw env value, not
+        // `theme.accent`: the theme layer lightens the accent
+        // for Dark/Glass contrast, and naming that adjusted
+        // color would turn the coral default into a custom
+        // pick with no swatch selected. A saved profile choice
+        // overrides this seed in `load_profile`.
+        let accent = std::env::var("CRABBY_BROWSER_ACCENT")
+            .ok()
+            .and_then(|v| AccentSetting::from_profile_value(v.trim()))
+            .unwrap_or_default();
         Self {
             theme,
+            accent,
+            // Env seed / coral default: not a pick, so not
+            // persisted (see `accent_picked`).
+            accent_picked: false,
+            rail_density: RailDensity::default(),
             session: Session::new(),
             history: History::new(),
             bookmarks,
@@ -3052,6 +3079,11 @@ impl App {
                 .to_string(),
             ),
             language: Some(self.locale.tag()),
+            // Only an actual pick is persisted; writing the
+            // env seed / coral default would freeze it and
+            // shadow later CRABBY_BROWSER_ACCENT changes.
+            accent: self.accent_picked.then_some(self.accent),
+            rail_density: self.rail_density,
             skipped_lines: 0,
         };
         if let Err(e) = profile.save_to(&dir) {
@@ -3103,11 +3135,20 @@ impl App {
                 if let Some(language) = &profile.language {
                     self.set_language(language);
                 }
-                if let Some(theme) = &profile.theme {
-                    if let Some(kind) = parse_theme(theme) {
-                        self.theme = theme_for(kind);
-                    }
+                // Saved appearance wins over the env seed;
+                // corrupt lines were already skipped by the
+                // profile parser, keeping the defaults here.
+                if let Some(accent) = profile.accent {
+                    self.accent = accent;
+                    self.accent_picked = true;
                 }
+                self.rail_density = profile.rail_density;
+                let kind = profile
+                    .theme
+                    .as_deref()
+                    .and_then(parse_theme)
+                    .unwrap_or(self.theme.kind);
+                self.theme = theme_for(kind, self.accent.color());
                 set_block_third_party_cookies(self.privacy.block_third_party_cookies);
                 self.sync_stores();
                 self.sync_address();
@@ -3765,8 +3806,25 @@ impl App {
             Action::DownloadsPage => self.navigate_input(InternalPage::Downloads.url()),
             Action::MenuToggle => self.menu_open = !self.menu_open,
             Action::Theme(kind) => {
-                self.theme = theme_for(kind);
+                self.theme = theme_for(kind, self.accent.color());
                 self.status = format!("{}: {:?}", self.tr("theme"), kind);
+                self.save_profile();
+            }
+            Action::Accent(choice) => {
+                self.accent = AccentSetting::Palette(choice);
+                self.accent_picked = true;
+                self.theme = theme_for(self.theme.kind, self.accent.color());
+                self.status = format!("{}: {}", self.tr("accent"), self.tr(choice.i18n_key()));
+                self.save_profile();
+            }
+            Action::RailDensity(density) => {
+                self.rail_density = density;
+                self.status = format!(
+                    "{}: {}",
+                    self.tr("rail_density"),
+                    self.tr(density.i18n_key())
+                );
+                self.save_profile();
             }
             Action::Bookmark(url) | Action::Tile(url) | Action::HistoryOpen(url) => {
                 self.navigate_input(&url)
@@ -4263,13 +4321,13 @@ impl App {
     }
 }
 
-fn theme_for(kind: ThemeKind) -> Theme {
+fn theme_for(kind: ThemeKind, accent: Color) -> Theme {
     let base = match kind {
         ThemeKind::Light => suite::theme_for(ThemeKind::Light),
         ThemeKind::Dark => suite::theme_for(ThemeKind::Dark),
         ThemeKind::Glass => suite::theme_for(ThemeKind::Glass),
     };
-    base.with_accent(browser_ui::theme::accent_from_env())
+    base.with_accent(accent)
 }
 
 // ---------- drawing ----------
@@ -4335,6 +4393,23 @@ fn button(
             ..Default::default()
         },
     );
+    // Primary buttons carry the user-picked accent (the suite
+    // palette accent is the brand coral regardless of Settings).
+    let color = if primary {
+        let tok = tokens(app);
+        p.rounded_rect(
+            rect,
+            browser_ui::theme::RADIUS_MD,
+            if hovered {
+                tok.accent_hover
+            } else {
+                tok.accent
+            },
+        );
+        tok.accent_text
+    } else {
+        color
+    };
     let label = text.fit(label, 13.5, rect.width() - 16.0);
     text.draw_center(
         p,
@@ -4524,6 +4599,14 @@ fn action_a11y(app: &App, action: &Action) -> (String, ui::Role) {
         Action::DownloadsPage => (app.tr("downloads"), Role::Button),
         Action::MenuToggle => (app.tr("menu"), Role::Button),
         Action::Theme(kind) => (format!("{} {kind:?}", app.tr("theme")), Role::RadioButton),
+        Action::Accent(choice) => (
+            format!("{}: {}", app.tr("accent"), app.tr(choice.i18n_key())),
+            Role::RadioButton,
+        ),
+        Action::RailDensity(density) => (
+            format!("{}: {}", app.tr("rail_density"), app.tr(density.i18n_key())),
+            Role::RadioButton,
+        ),
         Action::Bookmark(url) | Action::Tile(url) | Action::HistoryOpen(url) => {
             (url.clone(), Role::Link)
         }
@@ -5849,15 +5932,18 @@ fn draw_sidebar(
         }
         app.strip_drop_cells = Vec::new();
     } else {
+        // User-selected rail density drives every cell height
+        // and gap below (planner and painter share the table).
+        let rail = app.rail_density.metrics();
         let heights: Vec<f32> = cells
             .iter()
             .map(|c| match c {
-                RailCell::Chip { .. } => browser_ui::sidebar::GROUP_CHIP_H,
+                RailCell::Chip { .. } => rail.group_chip_h,
                 RailCell::Tab { .. } => {
                     if slim {
-                        48.0
+                        rail.slim_tab_h
                     } else {
-                        browser_ui::sidebar::TAB_CARD_H
+                        rail.tab_card_h
                     }
                 }
             })
@@ -5867,7 +5953,12 @@ fn draw_sidebar(
             .position(|c| matches!(c, RailCell::Tab { index, .. } if *index == active))
             .unwrap_or(0);
         let (start, end, hidden_before, hidden_after) =
-            browser_ui::sidebar::plan_rail_cells(&heights, tabs_rect.height(), active_cell);
+            browser_ui::sidebar::plan_rail_cells_with_gap(
+                &heights,
+                tabs_rect.height(),
+                active_cell,
+                rail.cell_gap,
+            );
         let drag_target = app
             .tab_drag
             .as_ref()
@@ -5896,12 +5987,7 @@ fn draw_sidebar(
                     members,
                     first_index,
                 } => {
-                    let rect = Rect::new(
-                        tabs_rect.x(),
-                        y,
-                        tabs_rect.width(),
-                        browser_ui::sidebar::GROUP_CHIP_H,
-                    );
+                    let rect = Rect::new(tabs_rect.x(), y, tabs_rect.width(), rail.group_chip_h);
                     p.rounded_rect(
                         rect,
                         browser_ui::theme::RADIUS_MD,
@@ -5985,7 +6071,7 @@ fn draw_sidebar(
                         first_index: *first_index,
                         rect: StripRect::new(rect.x(), rect.y(), rect.width(), rect.height()),
                     });
-                    y += browser_ui::sidebar::GROUP_CHIP_H + browser_ui::sidebar::CELL_GAP;
+                    y += rail.group_chip_h + rail.cell_gap;
                 }
                 RailCell::Tab {
                     index: i,
@@ -5998,9 +6084,9 @@ fn draw_sidebar(
                     group_color,
                 } => {
                     let card_h = if slim {
-                        48.0
+                        rail.slim_tab_h
                     } else {
-                        browser_ui::sidebar::TAB_CARD_H
+                        rail.tab_card_h
                     };
                     let rect = Rect::new(tabs_rect.x(), y, tabs_rect.width(), card_h);
                     let is_active = *i == active;
@@ -6156,7 +6242,7 @@ fn draw_sidebar(
                         pinned: *pinned,
                         rect: StripRect::new(rect.x(), rect.y(), rect.width(), rect.height()),
                     });
-                    y += card_h + browser_ui::sidebar::CELL_GAP;
+                    y += card_h + rail.cell_gap;
                 }
             }
         }
@@ -8287,10 +8373,22 @@ fn toggle_row(
     let sub = text.fit(sub, 12.0, rect.width() - 110.0);
     draw_anchor(text, p, anchor, &sub, rect.y() + 39.0, 12.0, t.text_muted);
     let track = trailing_rect(rect, 4.0, rect.center().y - 12.0, 48.0, 24.0, rtl);
-    p.rounded_rect(track, 12.0, if on { CRAB } else { t.control_hover });
+    // The on-track is a filled accent surface like primary
+    // buttons and selected segments: paint it from the same
+    // tokens (theme-transformed accent) and the knob with
+    // the shared WCAG ink, not white on the raw accent
+    // (white measured 2.15:1 on amber, 1.88:1 on a hostile
+    // custom, ~1:1 on a near-white seed).
+    let tok = tokens(app);
+    let (track_fill, knob) = if on {
+        (tok.accent, tok.accent_text)
+    } else {
+        (t.control_hover, Color::WHITE)
+    };
+    p.rounded_rect(track, 12.0, track_fill);
     p.border(track, 12.0, 1.0, t.border);
     let knob_x = toggle_knob_cx(mr(track), on, rtl);
-    p.circle(Point::new(knob_x, track.center().y), 9.0, Color::WHITE);
+    p.circle(Point::new(knob_x, track.center().y), 9.0, knob);
     hit(app, rect, action);
 }
 
@@ -8309,20 +8407,16 @@ fn segmented<T: Copy + PartialEq>(
     for (i, (value, label)) in options.iter().enumerate() {
         let seg = rm(segment_rect(mr(rect), i, options.len(), app.rtl()));
         if *value == selected {
-            suite::button_surface(
-                p,
-                seg.inset(2.0, 2.0, 2.0, 2.0),
-                suite::Btn::Accent,
-                &suite::palette(t.kind),
-                suite::BtnState::default(),
-            );
+            // Selected segment carries the user-picked accent.
+            let tok = tokens(app);
+            p.rounded_rect(seg.inset(2.0, 2.0, 2.0, 2.0), 7.0, tok.accent);
             text.draw_center(
                 p,
                 label,
                 seg.center().x,
                 seg.center().y + 4.5,
                 13.0,
-                Color::WHITE,
+                tok.accent_text,
             );
         } else {
             text.draw_center(
@@ -8583,9 +8677,28 @@ fn draw_settings(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     let t = app.theme;
     let col = column(content, 920.0);
     let settings_title = app.tr("settings");
-    let mut y = page_title(app, text, p, col, &settings_title, &app.tr("privacy_note"));
+    let y0 = page_title(app, text, p, col, &settings_title, &app.tr("privacy_note"));
+    // Two columns when the column is wide enough for half-width
+    // cards (privacy left, appearance + search/language right);
+    // stacked otherwise. Buttons sit below both columns.
+    let wide = col.width() >= 680.0;
+    let half = (col.width() - 16.0) / 2.0;
+    let left_w = if wide { half } else { col.width() };
+    let right_x = if wide { col.x() + half + 16.0 } else { col.x() };
+    let right_w = left_w;
+    let card1 = Rect::new(col.x(), y0, left_w, 118.0);
+    let card2 = Rect::new(col.x(), card1.bottom() + 16.0, left_w, 4.0 * 52.0 + 16.0);
+    let appearance = Rect::new(
+        right_x,
+        if wide { y0 } else { card2.bottom() + 16.0 },
+        right_w,
+        196.0,
+    );
+    let card3_h = if wide { 208.0 } else { 164.0 };
+    let card3 = Rect::new(right_x, appearance.bottom() + 16.0, right_w, card3_h);
+    let y = card2.bottom().max(card3.bottom()) + 16.0;
+
     // Tracking protection card.
-    let card1 = Rect::new(col.x(), y, col.width(), 118.0);
     card(p, app, card1);
     icon_shield(
         p,
@@ -8605,16 +8718,28 @@ fn draw_settings(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         15.5,
         t.text,
     );
+    let tracking_desc = text.fit(
+        app.privacy.tracking_protection.description(),
+        13.0,
+        card1.width() - 74.0,
+    );
     draw_anchor(
         text,
         p,
         text_start(mr(card1), 50.0, app.rtl()),
-        app.privacy.tracking_protection.description(),
+        &tracking_desc,
         card1.y() + 56.0,
         13.0,
         t.text_muted,
     );
-    let seg = trailing_rect(card1, 24.0, card1.y() + 66.0, 332.0, 36.0, app.rtl());
+    let seg = trailing_rect(
+        card1,
+        24.0,
+        card1.y() + 66.0,
+        332.0_f32.min(card1.width() - 48.0),
+        36.0,
+        app.rtl(),
+    );
     segmented(
         app,
         text,
@@ -8634,10 +8759,8 @@ fn draw_settings(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         app.privacy.tracking_protection,
         Action::Tracking,
     );
-    y += 134.0;
 
     // Toggles card.
-    let card2 = Rect::new(col.x(), y, col.width(), 4.0 * 52.0 + 16.0);
     card(p, app, card2);
     let rows: [(String, String, bool, &'static str); 4] = [
         (
@@ -8680,10 +8803,117 @@ fn draw_settings(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
             );
         }
     }
-    y += card2.height() + 16.0;
 
-    // Search engine + clear data row.
-    let card3 = Rect::new(col.x(), y, col.width(), 164.0);
+    // Appearance card: accent palette swatches + rail density.
+    // Both persist in the profile; a saved pick wins over the
+    // CRABBY_BROWSER_ACCENT env seed (see appearance module).
+    card(p, app, appearance);
+    draw_anchor(
+        text,
+        p,
+        text_start(mr(appearance), 24.0, app.rtl()),
+        &app.tr("appearance"),
+        appearance.y() + 30.0,
+        15.5,
+        t.text,
+    );
+    let accent_name = match app.accent {
+        AccentSetting::Palette(choice) => app.tr(choice.i18n_key()),
+        AccentSetting::Custom(color) => format!(
+            "{} #{:02x}{:02x}{:02x}",
+            app.tr("accent_custom"),
+            color.r,
+            color.g,
+            color.b
+        ),
+    };
+    draw_anchor(
+        text,
+        p,
+        text_start(mr(appearance), 24.0, app.rtl()),
+        &format!("{}: {accent_name}", app.tr("accent")),
+        appearance.y() + 56.0,
+        13.5,
+        t.text_muted,
+    );
+    let swatch_gap = 8.0;
+    let swatch_w = ((appearance.width() - 48.0 - swatch_gap * 7.0) / 8.0).min(44.0);
+    for (i, choice) in AccentChoice::ALL.iter().enumerate() {
+        let inset = 24.0 + i as f32 * (swatch_w + swatch_gap);
+        let rect = leading_rect(
+            appearance,
+            inset,
+            appearance.y() + 66.0,
+            swatch_w,
+            36.0,
+            app.rtl(),
+        );
+        p.rounded_rect(rect, 10.0, choice.color());
+        if app.accent == AccentSetting::Palette(*choice) {
+            p.border(rect, 10.0, 2.5, t.text);
+            // Check mark in the legible text color for this fill.
+            let ink = accent_text_on(choice.color());
+            let c = rect.center();
+            p.line(
+                Point::new(c.x - 6.0, c.y),
+                Point::new(c.x - 2.0, c.y + 4.0),
+                2.2,
+                ink,
+            );
+            p.line(
+                Point::new(c.x - 2.0, c.y + 4.0),
+                Point::new(c.x + 6.0, c.y - 5.0),
+                2.2,
+                ink,
+            );
+        } else if rect.contains(app.hover) {
+            p.border(rect, 10.0, 1.5, t.border);
+        }
+        hit(app, rect, Action::Accent(*choice));
+    }
+    draw_anchor(
+        text,
+        p,
+        text_start(mr(appearance), 24.0, app.rtl()),
+        &app.tr("rail_density"),
+        appearance.y() + 132.0,
+        13.5,
+        t.text_muted,
+    );
+    let seg = leading_rect(
+        appearance,
+        24.0,
+        appearance.y() + 142.0,
+        appearance.width() - 48.0,
+        36.0,
+        app.rtl(),
+    );
+    segmented(
+        app,
+        text,
+        p,
+        seg,
+        &[
+            (
+                RailDensity::Compact,
+                app.tr(RailDensity::Compact.i18n_key()).as_str(),
+            ),
+            (
+                RailDensity::Comfortable,
+                app.tr(RailDensity::Comfortable.i18n_key()).as_str(),
+            ),
+            (
+                RailDensity::Spacious,
+                app.tr(RailDensity::Spacious.i18n_key()).as_str(),
+            ),
+        ],
+        app.rail_density,
+        Action::RailDensity,
+    );
+
+    // Search engine + language card. Wide (half-width) cards
+    // stack label over control; narrow full-width keeps the
+    // trailing-control rows.
     card(p, app, card3);
     draw_anchor(
         text,
@@ -8694,16 +8924,36 @@ fn draw_settings(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         15.5,
         t.text,
     );
+    let search_desc = text.fit(
+        &app.tr("search_engine_desc"),
+        13.0,
+        if wide {
+            card3.width() - 48.0
+        } else {
+            card3.width() - 400.0
+        },
+    );
     draw_anchor(
         text,
         p,
         text_start(mr(card3), 24.0, app.rtl()),
-        &app.tr("search_engine_desc"),
+        &search_desc,
         card3.y() + 53.0,
         13.0,
         t.text_muted,
     );
-    let seg = trailing_rect(card3, 24.0, card3.y() + 28.0, 332.0, 36.0, app.rtl());
+    let seg = if wide {
+        leading_rect(
+            card3,
+            24.0,
+            card3.y() + 62.0,
+            card3.width() - 48.0,
+            36.0,
+            app.rtl(),
+        )
+    } else {
+        trailing_rect(card3, 24.0, card3.y() + 28.0, 332.0, 36.0, app.rtl())
+    };
     segmented(
         app,
         text,
@@ -8718,27 +8968,47 @@ fn draw_settings(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         Action::Engine,
     );
     // Language row: cycles en/es/fr/de/ar, persisted.
+    let lang_label_y = if wide { 130.0 } else { 104.0 };
     draw_anchor(
         text,
         p,
         text_start(mr(card3), 24.0, app.rtl()),
         &app.tr("language"),
-        card3.y() + 104.0,
+        card3.y() + lang_label_y,
         15.5,
         t.text,
     );
     let language_note = app.tr("language_note");
-    let language_note = text.fit(&language_note, 13.0, card3.width() - 400.0);
+    let language_note = text.fit(
+        &language_note,
+        13.0,
+        if wide {
+            card3.width() - 48.0
+        } else {
+            card3.width() - 400.0
+        },
+    );
     draw_anchor(
         text,
         p,
         text_start(mr(card3), 24.0, app.rtl()),
         &language_note,
-        card3.y() + 125.0,
+        card3.y() + lang_label_y + 21.0,
         13.0,
         t.text_muted,
     );
-    let lang_btn = trailing_rect(card3, 24.0, card3.y() + 100.0, 332.0, 36.0, app.rtl());
+    let lang_btn = if wide {
+        leading_rect(
+            card3,
+            24.0,
+            card3.y() + 158.0,
+            card3.width() - 48.0,
+            36.0,
+            app.rtl(),
+        )
+    } else {
+        trailing_rect(card3, 24.0, card3.y() + 100.0, 332.0, 36.0, app.rtl())
+    };
     button(
         app,
         text,
@@ -8748,7 +9018,6 @@ fn draw_settings(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         false,
         Action::LanguageCycle,
     );
-    y += 180.0;
     let clear_btn = leading_rect(col, 0.0, y, 220.0, 38.0, app.rtl());
     button(
         app,
@@ -11853,7 +12122,7 @@ struct Args {
 const HELP: &str = "Crabby Browser - browser on the Crabby UI engine (minimal HTML/CSS engine slice + JS subset)\n\
 Usage: crabby-browser [--theme light|dark|glass] [--lang TAG] [URL]\n\
        crabby-browser --version | -V\n\
-       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|cssanim|webanim|a11y-focus|i18n|reading-edit|group-edit|tabdrag|tabgroups-narrow|rtl|reading-meta|sw|tabselect|groupdrag|tearoff|reading-snapshot|rtl-internal|rtl-find|rtl-dialog|rtl-start|rtl-about|rtl-print|rtl-autofill|favicon|download-retry|rail|rail-search|rail-overflow|localsearch] [--width PX] [--height PX]\n\
+       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|cssanim|webanim|a11y-focus|i18n|reading-edit|group-edit|tabdrag|tabgroups-narrow|rtl|reading-meta|sw|tabselect|groupdrag|tearoff|reading-snapshot|rtl-internal|rtl-find|rtl-dialog|rtl-start|rtl-about|rtl-print|rtl-autofill|favicon|download-retry|rail|rail-search|rail-overflow|localsearch|appearance] [--width PX] [--height PX]\n\
        crabby-browser --once\n\
 Keys: Ctrl+T new tab, Ctrl+W close, Ctrl+L address, Ctrl+F find, Ctrl+D bookmark,\n\
       Ctrl+H history, Ctrl+J downloads, Ctrl+Tab cycle, Ctrl+Shift+T restore,\n\
@@ -12166,6 +12435,17 @@ fn apply_page(app: &mut App, page: &str) {
             app.refresh_omnibox();
             app.omnibox.move_next();
             app.status = app.tr("suggestions");
+        }
+        "appearance" => {
+            // Appearance screenshot seed: Settings with a
+            // non-default accent + compact rail density, so the
+            // swatch selection and density segmented control
+            // paint their chosen states (Light/Dark/Glass trio
+            // owed, see GAPS.md).
+            app.accent = AccentSetting::Palette(AccentChoice::Violet);
+            app.theme = theme_for(app.theme.kind, app.accent.color());
+            app.rail_density = RailDensity::Compact;
+            app.navigate_input(InternalPage::Settings.url());
         }
         "rail" | "rail-search" | "rail-overflow" => {
             // UI-overhaul screenshot seed: vertical rail with
@@ -12626,7 +12906,7 @@ fn main() {
                 .and_then(|v| parse_theme(&v))
         })
         .unwrap_or(ThemeKind::Light);
-    let mut app = App::new(theme_for(kind));
+    let mut app = App::new(theme_for(kind, browser_ui::theme::accent_from_env()));
     if let Some(lang) = &args.lang {
         app.set_language(lang);
     }
@@ -12645,7 +12925,7 @@ fn main() {
         }
         // Explicit --theme wins over the saved theme.
         if args.theme.is_some() {
-            app.theme = theme_for(kind);
+            app.theme = theme_for(kind, app.accent.color());
         }
     }
     if let Some(path) = &args.tearoff {
@@ -13463,5 +13743,37 @@ fn main() {
             }
             dirty = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod accent_persistence_tests {
+    use super::*;
+
+    #[test]
+    fn unpicked_accent_seed_is_not_persisted() {
+        // Regression: save_profile always wrote the accent, so
+        // the env seed / coral default froze into the profile
+        // on the first save (e.g. a theme switch) and shadowed
+        // later CRABBY_BROWSER_ACCENT changes.
+        let dir =
+            std::env::temp_dir().join(format!("crabby-browser-accent-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut app = App::new(theme_for(ThemeKind::Light, CRAB));
+        app.profile_dir = Some(dir.clone());
+        assert!(!app.accent_picked);
+        app.apply(Action::Theme(ThemeKind::Dark));
+        app.save_profile();
+        let saved = Profile::load_from(&dir).expect("profile loads");
+        assert_eq!(saved.accent, None);
+        // An actual pick persists and round-trips.
+        app.apply(Action::Accent(AccentChoice::Teal));
+        assert!(app.accent_picked);
+        let saved = Profile::load_from(&dir).expect("profile loads");
+        assert_eq!(
+            saved.accent,
+            Some(AccentSetting::Palette(AccentChoice::Teal))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

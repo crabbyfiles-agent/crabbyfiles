@@ -777,8 +777,12 @@ Real today:
 - **Chrome UI system** (`src/ui/`: `theme` tokens, `chrome`
   layout, `sidebar`, `command_bar`, `damage`): one token set
   (space/radius/motion, 18px crab mark, navy sidebar in every
-  theme, customizable accent via `CRABBY_BROWSER_ACCENT=#RRGGBB`
-  with a contrast guard) and region damage -- the static
+  theme, accent picked in Settings from a fixed 8-color palette
+  with a contrast guard, persisted in the profile;
+  `CRABBY_BROWSER_ACCENT=#RRGGBB` only seeds the accent until
+  a swatch is picked (seed not persisted; a saved pick wins); tab-rail density
+  Compact/Comfortable/Spacious likewise picked in Settings and
+  persisted, `--page appearance` seed) and region damage -- the static
   background is a cached layer, hover repaints coalesce to
   60 Hz (drags bypass), two framebuffers swap instead of
   reallocating/copying, and only the exact changed-pixel region
@@ -1106,7 +1110,7 @@ transport layer.
   history-search queries, audit ring capped at 1,000 with a
   dropped count, tab/input caps, bookmarks store the resolved
   URL never raw input.
-- **i18n**: 189 chrome keys en/es/fr/de/ar, wiring
+- **i18n**: 205 chrome keys en/es/fr/de/ar, wiring
   print dialog, start page, history/bookmarks/downloads empty
   states and search hints, settings descriptions, common
   status strings, the reading-list page/menu, site

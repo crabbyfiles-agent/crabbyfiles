@@ -696,13 +696,13 @@ what is real today; this file is the owed list.
   bundle is offline-tested policy, not hardware proof).
 
 ## Localization / accessibility
-- Chrome i18n is partial: 189 keys en/es/fr/de/ar (print,
+- Chrome i18n is partial: 205 keys en/es/fr/de/ar (print,
   start, manager empty states/search hints, settings
   descriptions, reading-list page/menu, site-permissions
   page/menu, Leap-15 editor/filter and Leap-16 drag/save
   labels, Leap-17 selection/tear-off, Leap-18 offline-
-  snapshot and Leap-19 retry/snapshot-export/delete
-  labels wired);
+  snapshot, Leap-19 retry/snapshot-export/delete and
+  appearance accent/density labels wired);
   engine/error text, page content and long
   dynamic status strings remain English (fallback, labeled
   in the settings language row).
@@ -735,10 +735,16 @@ what is real today; this file is the owed list.
   coalescing) but chrome/content still repaint fully into the
   framebuffer on each dirty frame -- per-region partial repaint
   is owed. Rail overflow is a "+N more tabs" row that activates
-  the first hidden tab (no scrollable rail yet); accent
-  customization is env-only (`CRABBY_BROWSER_ACCENT`), no
-  settings picker yet; density is not user-selectable in the
-  rail. Arabic glyph shaping remains unproven (see RTL above),
+  the first hidden tab (no scrollable rail yet). Accent and
+  rail density are now picked in Settings and persisted in
+  the profile (fixed 8-color palette; env var seeds only
+  until a swatch is picked, seed not persisted; `--page appearance` seed rendered and
+  inspected in Light/Dark/Glass at 1280x800, real-pointer and
+  real-hardware proof owed; no free-form color picker
+  in Settings yet, custom colors arrive only via the env
+  seed). Settings stacks its cards below 680px column width
+  and can overflow short windows (no internal-page scroll
+  yet). Arabic glyph shaping remains unproven (see RTL above),
   and no real-Windows/Mac retest of the new chrome yet.
 
 ## Platform / release

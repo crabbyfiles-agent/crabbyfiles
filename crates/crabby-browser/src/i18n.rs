@@ -664,6 +664,23 @@ const STRINGS: &[(&str, [&str; 5])] = &[
     ("move_to_new_window", ["Move to new window", "Mover a una ventana nueva", "Déplacer vers une nouvelle fenêtre", "In neues Fenster verschieben", "النقل إلى نافذة جديدة"]),
     ("close_selected", ["Close selected tabs", "Cerrar pestañas seleccionadas", "Fermer les onglets sélectionnés", "Ausgewählte Tabs schließen", "إغلاق علامات التبويب المحددة"]),
     ("select_tabs_hint", ["Ctrl+click selects more tabs; Shift+click selects a range", "Ctrl+clic selecciona más pestañas; Mayús+clic selecciona un rango", "Ctrl+clic sélectionne plus d'onglets ; Maj+clic sélectionne une plage", "Strg+Klick wählt weitere Tabs; Umschalt+Klick wählt einen Bereich", "Ctrl+نقر يحدد المزيد؛ Shift+نقر يحدد نطاقًا"]),
+    // Appearance: accent palette + rail density (Settings).
+    ("appearance", ["Appearance", "Apariencia", "Apparence", "Darstellung", "المظهر"]),
+    ("accent", ["Accent color", "Color de acento", "Couleur d'accent", "Akzentfarbe", "لون التمييز"]),
+    ("accent_desc", ["Used for highlights across the browser chrome", "Se usa en los resaltados del navegador", "Utilisée pour les surbrillances du navigateur", "Für Hervorhebungen in der Browser-Oberfläche", "يُستخدم للإبراز في واجهة المتصفح"]),
+    ("accent_custom", ["Custom", "Personalizado", "Personnalisée", "Benutzerdefiniert", "مخصص"]),
+    ("accent_coral", ["Coral", "Coral", "Corail", "Koralle", "مرجاني"]),
+    ("accent_teal", ["Teal", "Verde azulado", "Sarcelle", "Petrol", "أخضر مزرق"]),
+    ("accent_blue", ["Blue", "Azul", "Bleu", "Blau", "أزرق"]),
+    ("accent_violet", ["Violet", "Violeta", "Violet", "Violett", "بنفسجي"]),
+    ("accent_pink", ["Pink", "Rosa", "Rose", "Rosa", "وردي"]),
+    ("accent_green", ["Green", "Verde", "Vert", "Grün", "أخضر"]),
+    ("accent_amber", ["Amber", "Ámbar", "Ambre", "Bernstein", "كهرماني"]),
+    ("accent_slate", ["Slate", "Pizarra", "Ardoise", "Schiefer", "أردوازي"]),
+    ("rail_density", ["Tab rail density", "Densidad de pestañas", "Densité des onglets", "Tab-Leisten-Dichte", "كثافة شريط علامات التبويب"]),
+    ("density_compact", ["Compact", "Compacta", "Compacte", "Kompakt", "مدمج"]),
+    ("density_comfortable", ["Comfortable", "Cómoda", "Confortable", "Komfortabel", "مريح"]),
+    ("density_spacious", ["Spacious", "Espaciosa", "Spacieuse", "Geräumig", "واسع"]),
 ];
 
 /// The chrome catalog, built once. `tr` runs per label per
@@ -989,5 +1006,28 @@ mod tests {
         }
         assert_eq!(tabs_label(&Locale::english(), 1), "1 tab");
         assert_eq!(tabs_label(&Locale::english(), 3), "3 tabs");
+    }
+
+    #[test]
+    fn appearance_keys_translate() {
+        assert_eq!(tr(&Locale::parse("es"), "appearance"), "Apariencia");
+        assert_eq!(tr(&Locale::parse("de"), "density_compact"), "Kompakt");
+        assert_eq!(tr(&Locale::english(), "rail_density"), "Tab rail density");
+        for key in [
+            "appearance",
+            "accent",
+            "accent_desc",
+            "rail_density",
+            "density_spacious",
+        ] {
+            for loc in ["es", "fr", "de", "ar"] {
+                assert_ne!(
+                    tr(&Locale::parse(loc), key),
+                    tr(&Locale::english(), key),
+                    "{key} {loc}"
+                );
+            }
+        }
+        assert_eq!(tr(&Locale::parse("pt"), "accent"), "Accent color");
     }
 }
