@@ -217,3 +217,339 @@ mod proof33_tests {
         assert_eq!(wifi.detail, "On, no interface up");
     }
 }
+
+// ---------- tile navigation, digest, presets ----------
+
+/// Keyboard navigation over the Quick Settings tile grid.
+/// Snapshot of [`tiles`] in rendered order; Left/Right step
+/// with wrap, Up/Down move one grid row (`cols` tiles) and
+/// clamp at the first/last row. Activation returns the tile's
+/// settings apply id — the integrator runs the same
+/// `settings::apply(.., Action::Toggle)` path as a click, so
+/// keyboard and mouse can never diverge.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TileNav {
+    tiles: Vec<TileState>,
+    cols: usize,
+    cursor: Option<usize>,
+}
+
+impl TileNav {
+    pub fn new(s: &Settings, interfaces_up: usize, cols: usize) -> Self {
+        let tiles = tiles(s, interfaces_up);
+        let cursor = (!tiles.is_empty()).then_some(0);
+        Self {
+            tiles,
+            cols: cols.max(1),
+            cursor,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.tiles.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tiles.is_empty()
+    }
+
+    pub fn current(&self) -> Option<&TileState> {
+        self.cursor.and_then(|i| self.tiles.get(i))
+    }
+
+    /// Settings apply id for the focused tile, for Enter/Space.
+    pub fn activate(&self) -> Option<&'static str> {
+        self.current().map(|t| t.apply_id)
+    }
+
+    pub fn move_horizontal(&mut self, right: bool) -> Option<&TileState> {
+        let cur = self.cursor?;
+        let len = self.tiles.len();
+        let next = if right {
+            (cur + 1) % len
+        } else {
+            (cur + len - 1) % len
+        };
+        self.cursor = Some(next);
+        self.current()
+    }
+
+    pub fn move_vertical(&mut self, down: bool) -> Option<&TileState> {
+        let cur = self.cursor?;
+        let next = if down {
+            (cur + self.cols).min(self.tiles.len() - 1)
+        } else {
+            cur.saturating_sub(self.cols)
+        };
+        self.cursor = Some(next);
+        self.current()
+    }
+
+    pub fn home(&mut self) -> Option<&TileState> {
+        self.cursor = (!self.tiles.is_empty()).then_some(0);
+        self.current()
+    }
+
+    pub fn end(&mut self) -> Option<&TileState> {
+        self.cursor = self.tiles.len().checked_sub(1);
+        self.current()
+    }
+
+    /// Type-ahead on tile labels, cycling from after the cursor.
+    pub fn type_ahead(&mut self, prefix: &str) -> bool {
+        let cur = match self.cursor {
+            Some(c) => c,
+            None => return false,
+        };
+        if prefix.is_empty() || prefix.len() > 64 {
+            return false;
+        }
+        let needle = prefix.to_ascii_lowercase();
+        for step in 1..=self.tiles.len() {
+            let i = (cur + step) % self.tiles.len();
+            if self.tiles[i]
+                .label
+                .to_ascii_lowercase()
+                .starts_with(&needle)
+            {
+                self.cursor = Some(i);
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// One-glance Quick Settings summary for the tray header:
+/// how many tiles are on, plus the states a user would want
+/// called out (radios off, Wi-Fi up with no interface, alerts
+/// silenced, sound muted) instead of discovering them later.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuickDigest {
+    pub on_count: usize,
+    pub total: usize,
+    pub attention: Vec<String>,
+}
+
+pub fn quick_digest(s: &Settings, interfaces_up: usize) -> QuickDigest {
+    let tiles = tiles(s, interfaces_up);
+    let mut attention = Vec::new();
+    if s.airplane_mode {
+        attention.push("Airplane mode on — radios off".to_string());
+    } else if s.wifi && interfaces_up == 0 {
+        attention.push("Wi-Fi on, no interface up".to_string());
+    }
+    if s.do_not_disturb {
+        attention.push("Do not disturb — alerts silenced".to_string());
+    }
+    if s.muted {
+        attention.push("Sound muted".to_string());
+    }
+    QuickDigest {
+        on_count: tiles.iter().filter(|t| t.on).count(),
+        total: tiles.len(),
+        attention,
+    }
+}
+
+impl QuickDigest {
+    pub fn summary(&self) -> String {
+        let base = format!("{} of {} on", self.on_count, self.total);
+        if self.attention.is_empty() {
+            base
+        } else {
+            format!("{base} · {}", self.attention.join(" · "))
+        }
+    }
+}
+
+/// One-tap Quick Settings presets. A preset is a *plan*: the
+/// list of tile toggles still needed to reach it from the
+/// current settings. Already-satisfied tiles produce no step,
+/// so applying a plan and re-planning yields an empty plan.
+/// The integrator executes each step through
+/// `settings::apply(.., Action::Toggle)` and reports honestly
+/// per step, exactly like individual tile clicks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuickPreset {
+    Focus,
+    Presentation,
+    Travel,
+    Everyday,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuickStep {
+    pub apply_id: &'static str,
+    pub label: &'static str,
+    /// State the toggle should land in.
+    pub desired_on: bool,
+}
+
+impl QuickPreset {
+    pub const ALL: [QuickPreset; 4] = [
+        QuickPreset::Focus,
+        QuickPreset::Presentation,
+        QuickPreset::Travel,
+        QuickPreset::Everyday,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            QuickPreset::Focus => "Focus",
+            QuickPreset::Presentation => "Presentation",
+            QuickPreset::Travel => "Travel",
+            QuickPreset::Everyday => "Everyday",
+        }
+    }
+
+    /// Desired tile states, in safe application order (radios
+    /// before the tiles they gate, silence before sound).
+    fn desired(self) -> &'static [(Tile, bool)] {
+        match self {
+            // Silence alerts and sound; leave radios alone.
+            QuickPreset::Focus => &[(Tile::DoNotDisturb, true), (Tile::Muted, true)],
+            // Silence alerts/sound and keep colours true.
+            QuickPreset::Presentation => &[
+                (Tile::DoNotDisturb, true),
+                (Tile::Muted, true),
+                (Tile::NightLight, false),
+            ],
+            // Radios off in one switch; alerts back on so
+            // boarding calls and messages are not silenced.
+            QuickPreset::Travel => &[(Tile::Airplane, true), (Tile::DoNotDisturb, false)],
+            // Back to normal: radios on, alerts and sound live.
+            QuickPreset::Everyday => &[
+                (Tile::Airplane, false),
+                (Tile::DoNotDisturb, false),
+                (Tile::Muted, false),
+            ],
+        }
+    }
+
+    fn current_on(tile: Tile, s: &Settings) -> bool {
+        match tile {
+            Tile::Wifi => s.wifi,
+            Tile::Bluetooth => s.bluetooth_enabled,
+            Tile::Airplane => s.airplane_mode,
+            Tile::NightLight => s.night_light,
+            Tile::DoNotDisturb => s.do_not_disturb,
+            Tile::Muted => s.muted,
+        }
+    }
+
+    fn apply_id(tile: Tile) -> &'static str {
+        match tile {
+            Tile::Wifi => "network.wifi_radio",
+            Tile::Bluetooth => "network.bluetooth",
+            Tile::Airplane => "network.airplane_radio",
+            Tile::NightLight => "display.night_light",
+            Tile::DoNotDisturb => "notifications.dnd",
+            Tile::Muted => "sound.muted",
+        }
+    }
+
+    fn tile_label(tile: Tile) -> &'static str {
+        match tile {
+            Tile::Wifi => "Wi-Fi",
+            Tile::Bluetooth => "Bluetooth",
+            Tile::Airplane => "Airplane mode",
+            Tile::NightLight => "Night light",
+            Tile::DoNotDisturb => "Do not disturb",
+            Tile::Muted => "Mute",
+        }
+    }
+
+    /// Toggles still needed to reach this preset from `s`.
+    pub fn plan(self, s: &Settings) -> Vec<QuickStep> {
+        self.desired()
+            .iter()
+            .filter(|(tile, want)| Self::current_on(*tile, s) != *want)
+            .map(|(tile, want)| QuickStep {
+                apply_id: Self::apply_id(*tile),
+                label: Self::tile_label(*tile),
+                desired_on: *want,
+            })
+            .collect()
+    }
+
+    pub fn is_active(self, s: &Settings) -> bool {
+        self.plan(s).is_empty()
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+    use crate::settings::{apply, Action};
+
+    #[test]
+    fn scope_tile_nav_grid_and_activate() {
+        let s = Settings::default();
+        let mut nav = TileNav::new(&s, 1, 3);
+        assert_eq!(nav.len(), 6);
+        assert_eq!(nav.current().map(|t| t.label), Some("Wi-Fi"));
+        assert_eq!(
+            nav.move_vertical(true).map(|t| t.label),
+            Some("Night light")
+        );
+        assert_eq!(nav.move_vertical(true).map(|t| t.label), Some("Mute"));
+        // Down clamps on the last row; Left wraps in order.
+        assert_eq!(nav.move_vertical(true).map(|t| t.label), Some("Mute"));
+        assert_eq!(nav.move_horizontal(true).map(|t| t.label), Some("Wi-Fi"));
+        assert_eq!(nav.activate(), Some("network.wifi_radio"));
+        assert!(nav.type_ahead("do"));
+        assert_eq!(nav.current().map(|t| t.label), Some("Do not disturb"));
+        assert_eq!(nav.activate(), Some("notifications.dnd"));
+        assert_eq!(nav.end().map(|t| t.label), Some("Mute"));
+        assert_eq!(nav.home().map(|t| t.label), Some("Wi-Fi"));
+    }
+
+    #[test]
+    fn scope_quick_digest_attention_states() {
+        let mut s = Settings::default();
+        let d = quick_digest(&s, 0);
+        assert!(d.summary().contains("no interface up"), "{}", d.summary());
+        s.airplane_mode = true;
+        s.do_not_disturb = true;
+        s.muted = true;
+        let d = quick_digest(&s, 0);
+        assert_eq!(d.attention.len(), 3);
+        assert!(d.summary().contains("Airplane mode on"));
+        assert!(d.summary().contains("alerts silenced"));
+        let calm = quick_digest(&Settings::default(), 1);
+        assert!(calm.attention.is_empty());
+        assert_eq!(calm.total, 6);
+    }
+
+    #[test]
+    fn scope_quick_preset_plan_applies_and_settles() {
+        let mut s = Settings::default();
+        s.night_light = true;
+        // Focus needs both toggles; Presentation also night light.
+        assert_eq!(QuickPreset::Focus.plan(&s).len(), 2);
+        assert_eq!(QuickPreset::Presentation.plan(&s).len(), 3);
+        assert!(!QuickPreset::Focus.is_active(&s));
+        for step in QuickPreset::Presentation.plan(&s) {
+            apply(&mut s, step.apply_id, Action::Toggle);
+        }
+        assert!(QuickPreset::Presentation.is_active(&s));
+        assert!(s.do_not_disturb && s.muted && !s.night_light);
+        // Everyday undoes silence/mute and leaves radios on.
+        for step in QuickPreset::Everyday.plan(&s) {
+            apply(&mut s, step.apply_id, Action::Toggle);
+        }
+        assert!(QuickPreset::Everyday.is_active(&s));
+        assert!(!s.do_not_disturb && !s.muted && !s.airplane_mode);
+        // Travel: airplane on, DND off; re-plan settles empty.
+        s.do_not_disturb = true;
+        let plan = QuickPreset::Travel.plan(&s);
+        assert_eq!(plan.len(), 2);
+        assert_eq!(plan[0].apply_id, "network.airplane_radio");
+        for step in plan {
+            apply(&mut s, step.apply_id, Action::Toggle);
+        }
+        assert!(s.airplane_mode && !s.do_not_disturb);
+        assert!(QuickPreset::Travel.is_active(&s));
+    }
+}

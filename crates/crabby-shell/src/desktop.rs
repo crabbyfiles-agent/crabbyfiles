@@ -1207,3 +1207,340 @@ mod lane3_1511_tests {
         );
     }
 }
+
+// ---------- desktop keyboard navigation + digest ----------
+
+/// Keyboard navigation over the rendered desktop grid.
+///
+/// The snapshot holds entry names in rendered (sorted) order,
+/// bounded to 256 entries with each name capped at 128 chars, so
+/// a forged/huge entry list cannot make navigation allocate or
+/// scan without bound. Movement follows the column-major grid
+/// from [`grid_pos`]: Up/Down move within a column (wrapping to
+/// the other end of the same column), Left/Right move between
+/// columns keeping the row where possible. The model never
+/// opens anything; the integrator activates [`Self::current`]
+/// through the same path as a double-click.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesktopNav {
+    names: Vec<String>,
+    rows: usize,
+    cursor: Option<usize>,
+}
+
+impl DesktopNav {
+    pub const MAX_ENTRIES: usize = 256;
+
+    pub fn new(entries: &[DesktopEntry], rows: usize) -> Self {
+        let names: Vec<String> = entries
+            .iter()
+            .take(Self::MAX_ENTRIES)
+            .map(|e| e.name.chars().take(128).collect())
+            .collect();
+        let cursor = (!names.is_empty()).then_some(0);
+        Self {
+            names,
+            rows: rows.max(1),
+            cursor,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    pub fn cursor(&self) -> Option<usize> {
+        self.cursor
+    }
+
+    pub fn current(&self) -> Option<&str> {
+        self.cursor
+            .and_then(|i| self.names.get(i))
+            .map(String::as_str)
+    }
+
+    /// Move by `delta` entries in rendered order, wrapping.
+    pub fn move_by(&mut self, delta: isize) -> Option<&str> {
+        let cur = self.cursor?;
+        let len = self.names.len() as isize;
+        let next = (cur as isize + delta).rem_euclid(len);
+        self.cursor = Some(next as usize);
+        self.current()
+    }
+
+    /// Arrow Up/Down: step within the current column, wrapping
+    /// to the column's other end. A short final column wraps
+    /// within the entries it actually has.
+    pub fn move_vertical(&mut self, down: bool) -> Option<&str> {
+        let cur = self.cursor?;
+        let col_start = (cur / self.rows) * self.rows;
+        let col_len = (self.names.len() - col_start).min(self.rows);
+        let row = cur - col_start;
+        let next_row = if down {
+            (row + 1) % col_len
+        } else {
+            (row + col_len - 1) % col_len
+        };
+        self.cursor = Some(col_start + next_row);
+        self.current()
+    }
+
+    /// Arrow Left/Right: move one column, keeping the row when
+    /// the target column is long enough, else landing on its
+    /// last entry. Clamps at the first/last column (no wrap, so
+    /// holding Right settles on the final column).
+    pub fn move_horizontal(&mut self, right: bool) -> Option<&str> {
+        let cur = self.cursor?;
+        let max_col = (self.names.len() - 1) / self.rows;
+        let col = cur / self.rows;
+        let row = cur % self.rows;
+        let next_col = if right {
+            (col + 1).min(max_col)
+        } else {
+            col.saturating_sub(1)
+        };
+        self.cursor = Some((next_col * self.rows + row).min(self.names.len() - 1));
+        self.current()
+    }
+
+    /// PageUp/PageDown: jump four columns in rendered order.
+    pub fn page(&mut self, down: bool) -> Option<&str> {
+        let cur = self.cursor?;
+        let step = self.rows.saturating_mul(4);
+        let next = if down {
+            cur.saturating_add(step).min(self.names.len() - 1)
+        } else {
+            cur.saturating_sub(step)
+        };
+        self.cursor = Some(next);
+        self.current()
+    }
+
+    pub fn home(&mut self) -> Option<&str> {
+        self.cursor = (!self.names.is_empty()).then_some(0);
+        self.current()
+    }
+
+    pub fn end(&mut self) -> Option<&str> {
+        self.cursor = self.names.len().checked_sub(1);
+        self.current()
+    }
+
+    /// Jump to an exact entry name (ASCII case-insensitive).
+    pub fn jump_to(&mut self, name: &str) -> bool {
+        match self.names.iter().position(|n| n.eq_ignore_ascii_case(name)) {
+            Some(i) => {
+                self.cursor = Some(i);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Type-ahead: move to the next entry after the cursor whose
+    /// name starts with `prefix` (ASCII case-insensitive),
+    /// wrapping once. Repeated calls with the same prefix cycle
+    /// through every match. Empty/overlong prefixes never move.
+    pub fn type_ahead(&mut self, prefix: &str) -> bool {
+        let cur = match self.cursor {
+            Some(c) => c,
+            None => return false,
+        };
+        if prefix.is_empty() || prefix.len() > 64 {
+            return false;
+        }
+        let needle = prefix.to_ascii_lowercase();
+        for step in 1..=self.names.len() {
+            let i = (cur + step) % self.names.len();
+            if self.names[i].to_ascii_lowercase().starts_with(&needle) {
+                self.cursor = Some(i);
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// One-glance summary of the desktop for a status line / widget:
+/// kind counts, total size, the largest and newest entries, and
+/// how many entries have not been touched within the stale
+/// window. Pure aggregation over the scanned entries; folder
+/// sizes are not walked (scan already reports what it reports).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesktopDigest {
+    pub total: usize,
+    pub folders: usize,
+    pub files: usize,
+    pub apps: usize,
+    pub links: usize,
+    pub total_bytes: u64,
+    pub largest: Option<(String, u64)>,
+    pub newest: Option<(String, i64)>,
+    pub stale_count: usize,
+}
+
+pub fn desktop_digest(
+    entries: &[DesktopEntry],
+    now_unix: i64,
+    stale_after_secs: i64,
+) -> DesktopDigest {
+    let mut d = DesktopDigest {
+        total: entries.len(),
+        folders: 0,
+        files: 0,
+        apps: 0,
+        links: 0,
+        total_bytes: 0,
+        largest: None,
+        newest: None,
+        stale_count: 0,
+    };
+    for e in entries {
+        match e.kind {
+            EntryKind::Folder => d.folders += 1,
+            EntryKind::App => {
+                d.apps += 1;
+                d.files += 1;
+            }
+            EntryKind::Link => {
+                d.links += 1;
+                d.files += 1;
+            }
+            _ => d.files += 1,
+        }
+        if !e.is_dir() {
+            d.total_bytes = d.total_bytes.saturating_add(e.size);
+            if d.largest.as_ref().is_none_or(|(_, s)| e.size > *s) {
+                d.largest = Some((e.name.chars().take(128).collect(), e.size));
+            }
+        }
+        if e.modified > 0 {
+            if d.newest.as_ref().is_none_or(|(_, t)| e.modified > *t) {
+                d.newest = Some((e.name.chars().take(128).collect(), e.modified));
+            }
+            if stale_after_secs >= 0 && now_unix.saturating_sub(e.modified) > stale_after_secs {
+                d.stale_count += 1;
+            }
+        }
+    }
+    d
+}
+
+impl DesktopDigest {
+    pub fn summary(&self) -> String {
+        if self.total == 0 {
+            return "Desktop is empty".to_string();
+        }
+        let mut out = format!(
+            "{} item(s) · {} folder(s) · {}",
+            self.total,
+            self.folders,
+            human_bytes(self.total_bytes)
+        );
+        if self.stale_count > 0 {
+            out.push_str(&format!(" · {} untouched", self.stale_count));
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    fn entry(name: &str, kind: EntryKind, size: u64, modified: i64) -> DesktopEntry {
+        DesktopEntry {
+            name: name.to_string(),
+            path: PathBuf::from(name),
+            kind,
+            size,
+            modified,
+        }
+    }
+
+    fn grid() -> Vec<DesktopEntry> {
+        // 7 entries, 3 rows: columns [a b c] [d e f] [g].
+        [
+            "a.txt", "b.txt", "c.txt", "d.txt", "e.txt", "f.txt", "g.txt",
+        ]
+        .iter()
+        .map(|n| entry(n, EntryKind::Text, 1, 0))
+        .collect()
+    }
+
+    #[test]
+    fn scope_desktop_nav_grid_movement() {
+        let mut nav = DesktopNav::new(&grid(), 3);
+        assert_eq!(nav.current(), Some("a.txt"));
+        assert_eq!(nav.move_vertical(true), Some("b.txt"));
+        assert_eq!(nav.move_vertical(true), Some("c.txt"));
+        // Down wraps within the column, not into the next one.
+        assert_eq!(nav.move_vertical(true), Some("a.txt"));
+        assert_eq!(nav.move_vertical(false), Some("c.txt"));
+        // Right keeps the row; short final column clamps to its
+        // last (only) entry; Right again stays put.
+        assert_eq!(nav.move_horizontal(true), Some("f.txt"));
+        assert_eq!(nav.move_horizontal(true), Some("g.txt"));
+        assert_eq!(nav.move_horizontal(true), Some("g.txt"));
+        assert_eq!(nav.move_horizontal(false), Some("d.txt"));
+        assert_eq!(nav.end(), Some("g.txt"));
+        assert_eq!(nav.home(), Some("a.txt"));
+        assert_eq!(nav.move_by(-1), Some("g.txt"));
+        assert_eq!(nav.page(false), Some("a.txt"));
+        assert!(nav.jump_to("E.TXT"));
+        assert_eq!(nav.current(), Some("e.txt"));
+        assert!(!nav.jump_to("missing"));
+        let mut empty = DesktopNav::new(&[], 3);
+        assert!(empty.is_empty());
+        assert_eq!(empty.move_vertical(true), None);
+        assert!(!empty.type_ahead("a"));
+    }
+
+    #[test]
+    fn scope_desktop_nav_type_ahead_cycles() {
+        let entries = vec![
+            entry("report.txt", EntryKind::Text, 1, 0),
+            entry("notes.txt", EntryKind::Text, 1, 0),
+            entry("readme.md", EntryKind::Text, 1, 0),
+            entry("photo.png", EntryKind::Image, 1, 0),
+        ];
+        let mut nav = DesktopNav::new(&entries, 2);
+        assert!(nav.type_ahead("re"));
+        assert_eq!(nav.current(), Some("readme.md"));
+        assert!(nav.type_ahead("RE"));
+        assert_eq!(nav.current(), Some("report.txt"));
+        assert!(!nav.type_ahead(""));
+        assert!(!nav.type_ahead("zz"));
+        assert_eq!(nav.current(), Some("report.txt"));
+    }
+
+    #[test]
+    fn scope_desktop_digest_counts_and_stale() {
+        let now = 1_000_000;
+        let entries = vec![
+            entry("Docs", EntryKind::Folder, 0, now - 10),
+            entry("big.zip", EntryKind::Archive, 5_000, now - 200_000),
+            entry("app.desktop", EntryKind::App, 300, now - 5),
+            entry("link", EntryKind::Link, 10, 0),
+        ];
+        let d = desktop_digest(&entries, now, 100_000);
+        assert_eq!(d.total, 4);
+        assert_eq!(d.folders, 1);
+        assert_eq!(d.files, 3);
+        assert_eq!(d.apps, 1);
+        assert_eq!(d.links, 1);
+        assert_eq!(d.total_bytes, 5_310);
+        assert_eq!(d.largest.as_ref().map(|(n, _)| n.as_str()), Some("big.zip"));
+        assert_eq!(
+            d.newest.as_ref().map(|(n, _)| n.as_str()),
+            Some("app.desktop")
+        );
+        assert_eq!(d.stale_count, 1);
+        assert!(d.summary().contains("1 untouched"));
+        assert_eq!(desktop_digest(&[], now, 0).summary(), "Desktop is empty");
+    }
+}

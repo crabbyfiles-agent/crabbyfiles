@@ -1361,3 +1361,307 @@ mod proof11_tests {
         );
     }
 }
+
+// ---------- recent launches (frecency) ----------
+
+/// One app's launch history: how often, and when last.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecentLaunch {
+    /// Suite id or program name (`crabbyfiles`, `firefox`).
+    pub key: String,
+    pub count: u32,
+    pub last_unix: i64,
+}
+
+/// Bounded recent-launch store for the launcher's "Recent" row
+/// and search boost. Keys are suite ids / program names only —
+/// never full command lines, so no arguments (which can carry
+/// file paths or secrets) are ever recorded. At most 64 apps
+/// are kept; recording a 65th evicts the lowest-scoring entry.
+/// Persistence is a bounded line format the integrator owns:
+/// `key<TAB>count<TAB>last_unix` per line.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecentLaunches {
+    entries: Vec<RecentLaunch>,
+}
+
+impl RecentLaunches {
+    pub const MAX_ENTRIES: usize = 64;
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn valid_key(key: &str) -> bool {
+        !key.is_empty()
+            && key.len() <= 128
+            && !key.chars().any(|c| c.is_whitespace() || c.is_control())
+    }
+
+    /// Frecency weight: launch count scaled by recency bucket
+    /// (hour/day/week/month), so a daily app outranks a burst
+    /// from last year. Future timestamps count as "just now"
+    /// rather than overflowing.
+    fn score(entry: &RecentLaunch, now_unix: i64) -> u64 {
+        let age = now_unix.saturating_sub(entry.last_unix).max(0);
+        let weight: u64 = if age <= 3_600 {
+            16
+        } else if age <= 86_400 {
+            8
+        } else if age <= 604_800 {
+            4
+        } else if age <= 2_592_000 {
+            2
+        } else {
+            1
+        };
+        u64::from(entry.count).saturating_mul(weight)
+    }
+
+    /// Record one launch. Invalid keys (empty, whitespace or
+    /// control characters, overlong) are refused, not stored.
+    pub fn record(&mut self, key: &str, now_unix: i64) -> bool {
+        if !Self::valid_key(key) {
+            return false;
+        }
+        if let Some(e) = self.entries.iter_mut().find(|e| e.key == key) {
+            e.count = e.count.saturating_add(1);
+            e.last_unix = e.last_unix.max(now_unix);
+            return true;
+        }
+        if self.entries.len() >= Self::MAX_ENTRIES {
+            // Evict the lowest frecency (ties: oldest last launch).
+            let victim = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| (Self::score(e, now_unix), e.last_unix))
+                .map(|(i, _)| i);
+            if let Some(i) = victim {
+                self.entries.remove(i);
+            }
+        }
+        self.entries.push(RecentLaunch {
+            key: key.to_string(),
+            count: 1,
+            last_unix: now_unix,
+        });
+        true
+    }
+
+    /// Best-first recent apps: frecency, then most recent, then
+    /// key for a stable order. `limit` is capped at the store
+    /// size so callers cannot force unbounded work.
+    pub fn recent(&self, now_unix: i64, limit: usize) -> Vec<&RecentLaunch> {
+        let mut out: Vec<&RecentLaunch> = self.entries.iter().collect();
+        out.sort_by(|a, b| {
+            Self::score(b, now_unix)
+                .cmp(&Self::score(a, now_unix))
+                .then(b.last_unix.cmp(&a.last_unix))
+                .then(a.key.cmp(&b.key))
+        });
+        out.truncate(limit.min(Self::MAX_ENTRIES));
+        out
+    }
+
+    /// Search-ranking boost for one key, capped so recency can
+    /// reorder near matches but never bury an exact name match
+    /// (name prefix scores 100 in `search_score`).
+    pub fn boost_for(&self, key: &str, now_unix: i64) -> i32 {
+        self.entries
+            .iter()
+            .find(|e| e.key == key)
+            .map(|e| Self::score(e, now_unix).min(40) as i32)
+            .unwrap_or(0)
+    }
+
+    pub fn forget(&mut self, key: &str) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|e| e.key != key);
+        self.entries.len() != before
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Serialize in stored order, one `key<TAB>count<TAB>last`
+    /// line per entry.
+    pub fn serialize(&self) -> String {
+        let mut out = String::new();
+        for e in &self.entries {
+            out.push_str(&format!("{}\t{}\t{}\n", e.key, e.count, e.last_unix));
+        }
+        out
+    }
+
+    /// Parse the line format back. Bounded and fail-soft per
+    /// line: at most 256 lines are read, lines over 256 bytes
+    /// and malformed/invalid rows are skipped, duplicate keys
+    /// merge by max count and latest launch, and the result is
+    /// capped at [`Self::MAX_ENTRIES`] best entries.
+    pub fn parse(text: &str) -> Self {
+        let mut store = RecentLaunches::new();
+        for line in text.lines().take(256) {
+            if line.len() > 256 {
+                continue;
+            }
+            let mut parts = line.split('\t');
+            let (Some(key), Some(count), Some(last), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            if !Self::valid_key(key) {
+                continue;
+            }
+            let Ok(count) = count.parse::<u32>() else {
+                continue;
+            };
+            let Ok(last) = last.parse::<i64>() else {
+                continue;
+            };
+            if count == 0 || count > 1_000_000 {
+                continue;
+            }
+            if let Some(e) = store.entries.iter_mut().find(|e| e.key == key) {
+                e.count = e.count.max(count);
+                e.last_unix = e.last_unix.max(last);
+            } else {
+                store.entries.push(RecentLaunch {
+                    key: key.to_string(),
+                    count,
+                    last_unix: last,
+                });
+            }
+        }
+        if store.entries.len() > Self::MAX_ENTRIES {
+            let keep: Vec<String> = store
+                .recent(i64::MAX / 2, Self::MAX_ENTRIES)
+                .iter()
+                .map(|e| e.key.clone())
+                .collect();
+            store.entries.retain(|e| keep.contains(&e.key));
+        }
+        store
+    }
+}
+
+/// The launcher's Recent row: apps with recorded launches,
+/// best frecency first, matched by program name against the
+/// merged launcher list. Apps never launched do not appear;
+/// recorded keys with no matching app are skipped, not shown
+/// as ghosts.
+pub fn recent_launcher_apps<'a>(
+    apps: &'a [LauncherApp],
+    recent: &RecentLaunches,
+    now_unix: i64,
+    limit: usize,
+) -> Vec<&'a LauncherApp> {
+    let mut scored: Vec<(i32, usize, &LauncherApp)> = apps
+        .iter()
+        .enumerate()
+        .filter_map(|(i, a)| {
+            let boost = recent.boost_for(&program_name(&a.exec), now_unix);
+            (boost > 0).then_some((boost, i, a))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    scored
+        .into_iter()
+        .take(limit.min(RecentLaunches::MAX_ENTRIES))
+        .map(|(_, _, a)| a)
+        .collect()
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    #[test]
+    fn scope_recent_frecency_order_and_boost_cap() {
+        let now = 10_000_000;
+        let mut r = RecentLaunches::new();
+        // Old burst vs recent daily app: recency wins.
+        for _ in 0..20 {
+            r.record("oldburst", now - 90 * 86_400);
+        }
+        for _ in 0..3 {
+            r.record("daily", now - 60);
+        }
+        r.record("once", now - 60);
+        let order: Vec<&str> = r.recent(now, 10).iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(order, ["daily", "oldburst", "once"]);
+        assert_eq!(r.boost_for("daily", now), 40, "boost capped");
+        assert_eq!(r.boost_for("never", now), 0);
+        // Invalid keys refused: command lines never recorded.
+        assert!(!r.record("crabbyfiles /home/user/secret.txt", now));
+        assert!(!r.record("", now));
+        assert!(!r.record(&"x".repeat(129), now));
+        assert!(r.forget("once"));
+        assert!(!r.forget("once"));
+    }
+
+    #[test]
+    fn scope_recent_store_bounded_and_evicts_weakest() {
+        let now = 10_000_000;
+        let mut r = RecentLaunches::new();
+        for i in 0..RecentLaunches::MAX_ENTRIES {
+            r.record(&format!("app{i}"), now - 90 * 86_400);
+        }
+        for _ in 0..5 {
+            r.record("app0", now);
+        }
+        assert_eq!(r.len(), RecentLaunches::MAX_ENTRIES);
+        r.record("newcomer", now);
+        assert_eq!(r.len(), RecentLaunches::MAX_ENTRIES);
+        let keys: Vec<&str> = r.recent(now, 64).iter().map(|e| e.key.as_str()).collect();
+        assert!(keys.contains(&"newcomer"));
+        assert!(keys.contains(&"app0"), "strong entry evicted");
+    }
+
+    #[test]
+    fn scope_recent_serialize_parse_round_trip_and_hostile() {
+        let now = 10_000_000;
+        let mut r = RecentLaunches::new();
+        r.record("crabbyfiles", now - 10);
+        r.record("crabbyfiles", now);
+        r.record("firefox", now - 100);
+        let text = r.serialize();
+        assert_eq!(RecentLaunches::parse(&text), r);
+        // Hostile rows skipped, duplicates merge, bounds hold.
+        let hostile = format!(
+            "good\t2\t{now}\ngood\t5\t{}\nbad key\t1\t{now}\nnope\nx\t0\t{now}\ny\t999999999\t{now}\n{}\n",
+            now - 5,
+            "z".repeat(300)
+        );
+        let parsed = RecentLaunches::parse(&hostile);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed.recent(now, 1)[0].count, 5);
+        assert_eq!(parsed.recent(now, 1)[0].last_unix, now);
+    }
+
+    #[test]
+    fn scope_recent_launcher_apps_row() {
+        let now = 10_000_000;
+        let apps = merge_launcher_apps(&[]);
+        let mut r = RecentLaunches::new();
+        r.record("crabby-terminal", now);
+        r.record("crabby-terminal", now);
+        r.record("crabbyfiles", now);
+        r.record("ghost-app", now);
+        let row = recent_launcher_apps(&apps, &r, now, 8);
+        let names: Vec<&str> = row.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names.len(), 2, "ghost key shown: {names:?}");
+        assert_eq!(names[0], "Terminal");
+        assert!(recent_launcher_apps(&apps, &RecentLaunches::new(), now, 8).is_empty());
+    }
+}
