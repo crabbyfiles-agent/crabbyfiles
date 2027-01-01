@@ -48,6 +48,7 @@
 //! shape only; contradiction checks use absolute dates and
 //! the `today`/`yesterday` pair, never a guessed clock.
 
+#[cfg(test)]
 use crate::model::is_format_char;
 
 /// Operators the file index recognises (see module docs).
@@ -243,16 +244,11 @@ fn split_terms(raw: &str) -> Vec<String> {
 }
 
 fn echo(token: &str) -> String {
-    let cleaned: String = token
-        .chars()
-        .filter(|c| !c.is_control() && !is_format_char(*c))
-        .take(MAX_ECHO_CHARS)
-        .collect();
-    if crate::char_count_exceeds(token, MAX_ECHO_CHARS) {
-        format!("{cleaned}…")
-    } else {
-        cleaned
-    }
+    // Diagnostics quote the broken term back: bound it,
+    // strip control/format spoofing, and mask a
+    // credential-shaped term (`token=...` pasted into the
+    // query) instead of echoing it into the diagnostic.
+    crate::bounded::echo_bounded(token, MAX_ECHO_CHARS)
 }
 
 /// One classified term. `body` is the term without negation.

@@ -124,10 +124,17 @@ impl QueryExplanation {
         // per list, a joined String per part, then joined
         // the parts again. Output is byte-identical.
         fn push_clean(out: &mut String, s: &str) {
-            out.extend(
-                s.chars()
-                    .filter(|c| !c.is_control() && !crate::model::is_format_char(*c)),
-            );
+            // Redact each quoted term at this sink, before
+            // joining: the summary's own labels/separators
+            // are structural, and whole-summary redaction
+            // both capped long summaries and masked the
+            // tail after a separator. A credential-shaped
+            // term is masked, benign terms stand exact.
+            let cleaned: String = s
+                .chars()
+                .filter(|c| !c.is_control() && !crate::model::is_format_char(*c))
+                .collect();
+            out.push_str(&crate::bounded::redact_secret_shaped(&cleaned));
         }
         fn push_part(out: &mut String, first: &mut bool) {
             if *first {
@@ -165,9 +172,9 @@ impl QueryExplanation {
         push_list(&mut out, &mut first, "excluding: ", &self.exclusions);
         for (key, value) in &self.operators {
             push_part(&mut out, &mut first);
-            push_clean(&mut out, key);
-            out.push('=');
-            push_clean(&mut out, value);
+            // Judge the pair as a unit so a credential
+            // operator value masks while `ext=pdf` stands.
+            push_clean(&mut out, &format!("{key}={value}"));
         }
         if let Some(answer) = &self.conversion {
             push_part(&mut out, &mut first);
