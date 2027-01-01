@@ -30,6 +30,38 @@ AI-assisted. No new dependencies.
 - Owed real-host proof (Windows `.lnk`/Desktop, removable
   drive, mail client opening the draft) is recorded in
   `docs/TESTING_BACKLOG.md`.
+- Review hardening: mail-draft body names are control-stripped
+  (no forged MIME parts), compressed entries with backslash
+  traversal names are refused, symlinked folders are skipped
+  (not walked) with partial archives kept, custom-destination
+  paths with newlines round-trip escaped and the store saves
+  via a unique create-new temp, and agent copy caps apply in
+  aggregate across sources.
+
+### Calendar: resource booking cancellation
+
+AI-assisted. No new dependencies.
+
+- Resource bookings could be created (dialog + agent
+  `resource_book_apply`, whose undo hint said "cancel the
+  booking") but nothing could cancel one:
+  `ResourceBook::cancel_booking` had no callers. Now the
+  Rooms and resources dialog has a two-step Cancel
+  earliest booking footer action (arms with the selected
+  resource's earliest active booking named, confirms,
+  persists, frees the slot; the arm is bound to that
+  booking and row selection or any other dialog action
+  disarms it), and the agent facade gains
+  `resource_booking_list` (active bookings, titles behind
+  the details grant) and `resource_book_cancel`
+  (always-confirm, audited including unknown/already-
+  cancelled refusals, returned title likewise behind the
+  details grant, caller-supplied ids echoed bounded and
+  escaped). Cancelled rows stay as history and stop
+  blocking conflicts immediately. Chrome strings in
+  en/es/fr/de. Local records only; nothing is sent to any
+  resource server.
+
 
 ### Browser: modern-site matrix + subresource time budget
 

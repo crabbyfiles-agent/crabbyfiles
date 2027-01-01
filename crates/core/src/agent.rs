@@ -2504,7 +2504,12 @@ impl Agent {
     /// copy a folder containing `notes.txt -> ../.env` and the
     /// copy engine materializes the secret as a benign-named
     /// regular file the agent may then read.
-    fn preflight_tree(&self, src: &Path, caps: bool, allow_sensitive: bool) -> AgentResult<()> {
+    fn preflight_tree(
+        &self,
+        src: &Path,
+        caps: bool,
+        allow_sensitive: bool,
+    ) -> AgentResult<(u64, u64)> {
         let mut files: u64 = 0;
         let mut bytes: u64 = 0;
         let mut stack = vec![src.to_path_buf()];
@@ -2581,7 +2586,7 @@ impl Agent {
                 });
             }
         }
-        Ok(())
+        Ok((files, bytes))
     }
 
     fn validate(&self, request: &AgentRequest) -> AgentResult<Validated> {
@@ -3700,6 +3705,11 @@ impl Agent {
             });
         }
         let mut resolved = Vec::with_capacity(sources.len());
+        // Aggregate caps across every source: the copy
+        // byte/file limits bound the whole operation, not
+        // each source separately.
+        let mut total_files: u64 = 0;
+        let mut total_bytes: u64 = 0;
         for source in sources {
             let source = self.resolve_existing(source, Access::ReadOnly)?;
             self.check_not_sensitive(&source)?;
@@ -3709,7 +3719,25 @@ impl Agent {
                 // or escaping-symlink descendants, byte/file
                 // caps. A shortcut reads no content, so the
                 // source-name check above is its whole gate.
-                self.preflight_tree(&source, true, false)?;
+                let (files, bytes) = self.preflight_tree(&source, true, false)?;
+                total_files = total_files.saturating_add(files);
+                total_bytes = total_bytes.saturating_add(bytes);
+                if total_files > self.policy.max_copy_files {
+                    return Err(AgentError::LimitExceeded {
+                        reason: format!(
+                            "send_to exceeds {} files in total",
+                            self.policy.max_copy_files
+                        ),
+                    });
+                }
+                if total_bytes > self.policy.max_copy_bytes {
+                    return Err(AgentError::LimitExceeded {
+                        reason: format!(
+                            "send_to exceeds {} bytes in total",
+                            self.policy.max_copy_bytes
+                        ),
+                    });
+                }
             }
             resolved.push(source);
         }
@@ -8714,5 +8742,45 @@ mod tests {
                 .any(|name| name.ends_with(".lnk") || name.ends_with(".desktop")),
             "{names:?}"
         );
+    }
+
+    #[test]
+    fn send_to_caps_are_aggregate_across_sources() {
+        use crate::send_to::SendToKind;
+        let f = fixture("agent-send-to-aggregate");
+        let dest = f.root.join("Documents");
+        fs::create_dir(&dest).unwrap();
+        let a = f.root.join("a.txt");
+        let b = f.root.join("b.txt");
+        fs::write(&a, b"123456").unwrap();
+        fs::write(&b, b"123456").unwrap();
+        // Each source fits the 10-byte cap alone; together
+        // they exceed it, so the whole send refuses.
+        let policy = AgentPolicy::read_write(&f.root)
+            .with_trash(true)
+            .with_limits(1_000, 50_000, 10, 10_000, 1 << 20);
+        let mut agent = Agent::new("agg", policy, &f.trash).unwrap();
+        assert!(agent
+            .execute(AgentRequest::SendTo {
+                sources: vec![a.clone(), b.clone()],
+                dest_dir: dest.clone(),
+                kind: SendToKind::Copy,
+            })
+            .is_err());
+        assert!(!dest.join("a.txt").exists());
+        assert!(!dest.join("b.txt").exists());
+        // Same for the file-count cap.
+        let policy = AgentPolicy::read_write(&f.root)
+            .with_trash(true)
+            .with_limits(1_000, 50_000, 1 << 30, 1, 1 << 20);
+        let mut agent = Agent::new("agg-files", policy, &f.trash).unwrap();
+        assert!(agent
+            .execute(AgentRequest::SendTo {
+                sources: vec![a, b],
+                dest_dir: dest.clone(),
+                kind: SendToKind::Compressed,
+            })
+            .is_err());
+        assert!(fs::read_dir(&dest).unwrap().next().is_none());
     }
 }

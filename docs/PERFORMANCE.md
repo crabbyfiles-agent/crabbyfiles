@@ -77,7 +77,7 @@ granularity.
 | Binary size | single file, small | 11.8 MiB | pass (no numeric cap) |
 | Idle RSS, small folder | ≤ 30 MiB | 28,640 kB (~28.0 MiB) | pass |
 | Cold start, window | ≤ 300 ms | 11-142 ms at 100k; 9-14 ms small (x10, see below) | pass |
-| Cold start, settle | ≤ 300 ms | 110-173 ms small, index/nearby disabled; 361-516 ms small, default fresh HOME; 813-1,955 ms at 100k under load | pass services-disabled; fail default (background startup activity) |
+| Cold start, settle | ≤ 300 ms | 110-173 ms small, index/nearby disabled; 361-516 ms small, default fresh HOME before watch-redraw fix, median 151 ms after (x10, 2 load outliers 303/506 ms); 813-1,955 ms at 100k under load | pass small both modes after fix; 100k/real-display owed |
 | RSS/PSS, 100k folder | — | 54.7-56.7 MB / 52.5-54.5 MB (was 79.6 MiB pre font-mmap/framebuffer) | improved, no cap |
 | Idle CPU | — | ~0.000-0.010 s over 2 s | pass (event-driven) |
 | 100k scroll frames | 60 fps CPU renderer | exactly 120 frames / 120 events, draw_avg 1.07-3.61 ms | draw passes; present_avg 8.1-16.5 ms is Xvfb present pacing, real-display fps still owed |
@@ -103,6 +103,25 @@ activity — not one-time index building — keeps the
 process CPU-busy for ~360 ms. The window is usable in
 ~10 ms either way; the settle overage is background work,
 named here rather than averaged away.
+
+Root-caused and fixed 2026-12-31: attribution x6/mode
+(same method) gave both-off median 151 ms, nearby-only
+151 ms, index-only 352 ms, default 352 ms, and
+index-on with `CRABBY_WATCH_DISABLE=1` or
+`CRABBY_WATCH_INDEX_DISABLE=1` back at 151 ms — not
+indexer CPU (index file saved ~66 ms after spawn) and
+not nearby. Recursive index-root watching sees the
+app's own startup writes in `HOME`; the coalesced batch
+landed ~350 ms after spawn and `apply_watch_changes`
+counted an index-only plan as `changed`, forcing a full
+redraw (~20 ms main-thread CPU) for invisible
+background scheduling. Index-only plans no longer ask
+for a redraw (index work, coalescing, and throttling
+unchanged; status still updates when a refresh starts).
+Re-measured default fresh `HOME` x10: settle median
+151 ms (8/10 at 151 ms; 303/506 ms outliers under
+parallel load) — pass ≤ 300 ms headless. Real-display
+settle/scroll fps remain owed.
 
 ## How to measure
 

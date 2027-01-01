@@ -250,13 +250,20 @@ impl SendToReport {
         self.failed() == 0
     }
 
-    /// Outputs that actually landed (for undo/audit).
+    /// Outputs that actually landed (for undo/audit),
+    /// deduplicated: a partially successful combined output
+    /// (kept archive) still landed, and several sources can
+    /// share one combined output path.
     pub fn outputs(&self) -> Vec<PathBuf> {
-        self.items
-            .iter()
-            .filter(|item| item.ok)
-            .filter_map(|item| item.output.clone())
-            .collect()
+        let mut outputs: Vec<PathBuf> = Vec::new();
+        for item in &self.items {
+            if let Some(output) = &item.output {
+                if !outputs.contains(output) {
+                    outputs.push(output.clone());
+                }
+            }
+        }
+        outputs
     }
 
     pub fn summary(&self) -> String {
@@ -687,6 +694,32 @@ fn already_compressed(name: &str) -> bool {
     )
 }
 
+/// Whether an archive entry name is safe for other tools to
+/// extract: after treating `\\` as a separator (the ZIP
+/// writer normalizes it to `/`), no segment may be empty,
+/// `.`, `..`, or a drive prefix (`C:`). A Linux file named
+/// `..\\..\\evil.txt` must never become a zip-slip entry.
+fn zip_entry_name_safe(entry_name: &str) -> bool {
+    if entry_name.is_empty() {
+        return false;
+    }
+    entry_name
+        .replace('\\', "/")
+        .split('/')
+        .enumerate()
+        .all(|(index, segment)| {
+            !segment.is_empty()
+                && segment != "."
+                && segment != ".."
+                // Drive prefix, bare (`C:`) or drive-relative
+                // (`C:evil.txt`), only matters at the root.
+                && !(index == 0
+                    && segment.len() >= 2
+                    && segment.as_bytes()[0].is_ascii_alphabetic()
+                    && segment.as_bytes()[1] == b':')
+        })
+}
+
 fn execute_compressed(plan: &SendToPlan) -> Vec<SendToItemReport> {
     let planned = &plan.outputs[0];
     let (file, actual) = match create_unique_file(planned) {
@@ -710,6 +743,7 @@ fn execute_compressed(plan: &SendToPlan) -> Vec<SendToItemReport> {
     // when two sources share a name from different folders.
     let mut used_roots: HashSet<String> = HashSet::new();
     let mut budget = MAX_SEND_TO_TREE_ENTRIES;
+    let mut entries_added = 0usize;
     let mut items: Vec<SendToItemReport> = Vec::new();
     for source in &plan.sources {
         let root_name = source_name(source).unwrap_or_else(|| "item".to_string());
@@ -730,6 +764,31 @@ fn execute_compressed(plan: &SendToPlan) -> Vec<SendToItemReport> {
                 break;
             }
             budget -= 1;
+            if !zip_entry_name_safe(&entry_name) {
+                failure = Some(format!(
+                    "skipped unsafe archive entry name for {}",
+                    path.display()
+                ));
+                continue;
+            }
+            // Match the planner's walk: never descend a
+            // symlinked directory (it could point at a large
+            // outside tree or an ancestor cycle the plan
+            // counted as one entry). A symlinked file is
+            // archived at its target content, as planned.
+            let link_meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(error) => {
+                    failure = Some(format!("{}: {error}", path.display()));
+                    continue;
+                }
+            };
+            if link_meta.file_type().is_symlink()
+                && fs::metadata(&path).map(|m| m.is_dir()).unwrap_or(false)
+            {
+                failure = Some(format!("skipped symlinked folder: {}", path.display()));
+                continue;
+            }
             let meta = match fs::metadata(&path) {
                 Ok(meta) => meta,
                 Err(error) => {
@@ -738,9 +797,12 @@ fn execute_compressed(plan: &SendToPlan) -> Vec<SendToItemReport> {
                 }
             };
             if meta.is_dir() {
-                if let Err(error) = writer.add_dir_with_mtime(&entry_name, modified_unix(&path)) {
-                    failure = Some(error.to_string());
-                    break;
+                match writer.add_dir_with_mtime(&entry_name, modified_unix(&path)) {
+                    Ok(()) => entries_added += 1,
+                    Err(error) => {
+                        failure = Some(error.to_string());
+                        break;
+                    }
                 }
                 match fs::read_dir(&path) {
                     Ok(read) => {
@@ -766,7 +828,10 @@ fn execute_compressed(plan: &SendToPlan) -> Vec<SendToItemReport> {
                             compress,
                             modified_unix(&path),
                         ) {
-                            Ok(written) => bytes = bytes.saturating_add(written),
+                            Ok(written) => {
+                                entries_added += 1;
+                                bytes = bytes.saturating_add(written);
+                            }
                             Err(error) => {
                                 failure = Some(error.to_string());
                                 break;
@@ -789,13 +854,13 @@ fn execute_compressed(plan: &SendToPlan) -> Vec<SendToItemReport> {
             bytes,
         });
     }
-    let any_ok = items.iter().any(|item| item.ok);
     match writer.finish().and_then(|mut inner| inner.flush()) {
-        Ok(()) if any_ok => items,
+        // Partial success keeps the archive: entries that
+        // landed stay usable even when a sibling failed.
+        Ok(()) if entries_added > 0 => items,
         Ok(()) => {
-            // Every source failed: the archive holds nothing
-            // useful, so remove the file we just created rather
-            // than leaving an empty ZIP behind.
+            // Nothing was added: remove the empty ZIP rather
+            // than leaving it behind.
             let _ = fs::remove_file(&actual);
             for item in &mut items {
                 item.output = None;
@@ -859,6 +924,16 @@ fn filename_params(name: &str) -> String {
             .collect();
         format!("filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
     }
+}
+
+/// One attachment name as it may appear in the draft's
+/// text/plain body: control characters (CR/LF above all)
+/// become `_`, so a hostile file name can never start a new
+/// line and forge a MIME part under the real boundary.
+fn body_name(name: &str) -> String {
+    name.chars()
+        .map(|c| if c.is_control() { '_' } else { c })
+        .collect()
 }
 
 fn execute_mail_draft(plan: &SendToPlan) -> Vec<SendToItemReport> {
@@ -938,7 +1013,8 @@ fn execute_mail_draft(plan: &SendToPlan) -> Vec<SendToItemReport> {
     ));
     eml.push_str(&format!("--{boundary}\r\n"));
     eml.push_str("Content-Type: text/plain; charset=utf-8\r\n\r\n");
-    eml.push_str(&format!("Attached: {}\r\n", names.join(", ")));
+    let body_names: Vec<String> = names.iter().map(|name| body_name(name)).collect();
+    eml.push_str(&format!("Attached: {}\r\n", body_names.join(", ")));
     for (name, bytes) in &attachments {
         let mime = name
             .rsplit_once('.')
@@ -994,6 +1070,65 @@ fn execute_mail_draft(plan: &SendToPlan) -> Vec<SendToItemReport> {
     }
 }
 
+/// One store line for `path`. Ordinary paths stay raw (so
+/// stores written by older builds, Windows drive/UNC paths
+/// included, keep loading). A path containing CR/LF or
+/// leading/trailing space — legal in a Linux folder name —
+/// is written in escaped form: a lone `\` marker (which no
+/// raw absolute path starts with; UNC paths start with two)
+/// plus `\\`, `\/`, `\n`, `\r`, `\s` escapes for every
+/// separator and special character, so one entry can never
+/// split into two lines or smuggle in a destination the
+/// user never added. Unix, drive, and UNC paths all
+/// roundtrip through the same form.
+fn encode_store_line(path: &str) -> String {
+    if !path.contains(['\n', '\r']) && path.trim() == path {
+        return path.to_string();
+    }
+    let mut out = String::from("\\");
+    for c in path.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '/' => out.push_str("\\/"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            ' ' => out.push_str("\\s"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Inverse of [`encode_store_line`]; raw lines pass through.
+/// A raw UNC line (`\\server\share`) is not an escaped line:
+/// escaped UNC starts with the marker plus the escaped
+/// pair, five backslashes in a row.
+fn decode_store_line(line: &str) -> Result<String, ()> {
+    let bytes = line.as_bytes();
+    let escaped_form = bytes.first() == Some(&b'\\')
+        && (bytes.get(1) != Some(&b'\\') || bytes.get(2) == Some(&b'\\'));
+    if !escaped_form {
+        return Ok(line.to_string());
+    }
+    let mut out = String::new();
+    let mut chars = line[1..].chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('\\') => out.push('\\'),
+            Some('/') => out.push('/'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('s') => out.push(' '),
+            _ => return Err(()),
+        }
+    }
+    Ok(out)
+}
+
 /// User-managed custom Send-to folders, persisted by the host
 /// as one absolute path per line (`#` comments allowed).
 /// Entries are deduplicated and capped at
@@ -1035,18 +1170,27 @@ impl CustomDestinations {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let path = PathBuf::from(line);
+            // Issue strings name the line number only, never
+            // echo the (possibly hostile) line content.
+            let decoded = match decode_store_line(line) {
+                Ok(decoded) => decoded,
+                Err(()) => {
+                    issues.push(format!("line {}: invalid escaped path", index + 1));
+                    continue;
+                }
+            };
+            let path = PathBuf::from(decoded);
             if !path.is_absolute() {
-                issues.push(format!("line {}: not an absolute path: {line}", index + 1));
+                issues.push(format!("line {}: not an absolute path", index + 1));
                 continue;
             }
             if store.contains(&path) {
-                issues.push(format!("line {}: duplicate destination: {line}", index + 1));
+                issues.push(format!("line {}: duplicate destination", index + 1));
                 continue;
             }
             if store.entries.len() >= MAX_CUSTOM_DESTINATIONS {
                 issues.push(format!(
-                    "line {}: over the {MAX_CUSTOM_DESTINATIONS} destination cap: {line}",
+                    "line {}: over the {MAX_CUSTOM_DESTINATIONS} destination cap",
                     index + 1
                 ));
                 continue;
@@ -1059,7 +1203,7 @@ impl CustomDestinations {
     pub fn serialize(&self) -> String {
         let mut out = String::from("# CrabbyFiles Send-to custom destinations\n");
         for entry in &self.entries {
-            out.push_str(&entry.to_string_lossy());
+            out.push_str(&encode_store_line(&entry.to_string_lossy()));
             out.push('\n');
         }
         out
@@ -1147,9 +1291,56 @@ impl CustomDestinations {
                 fs::create_dir_all(parent)?;
             }
         }
-        let tmp = path.with_extension("tmp");
-        fs::write(&tmp, self.serialize())?;
-        fs::rename(&tmp, path)
+        // Unique create_new temp in the same directory: a
+        // planted symlink at a predictable temp name must
+        // never redirect the write.
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+        let stem = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "send-to".to_string());
+        let mut tmp = PathBuf::new();
+        let mut file = None;
+        for _ in 0..100 {
+            let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let name = format!(".{stem}.tmp-{}-{n}", std::process::id());
+            tmp = match dir {
+                Some(dir) => dir.join(name),
+                None => PathBuf::from(name),
+            };
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+            {
+                Ok(opened) => {
+                    file = Some(opened);
+                    break;
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        let Some(mut file) = file else {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "could not create a temporary store file",
+            ));
+        };
+        let written = file
+            .write_all(self.serialize().as_bytes())
+            .and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(error) = written {
+            let _ = fs::remove_file(&tmp);
+            return Err(error);
+        }
+        if let Err(error) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(error);
+        }
+        Ok(())
     }
 }
 
@@ -1458,6 +1649,172 @@ mod tests {
         let invalid = store.validate();
         assert_eq!(invalid.len(), 1);
         assert_eq!(invalid[0].0, lexical_absolute(&gone));
+    }
+
+    #[test]
+    fn mail_body_cannot_forge_mime_part() {
+        let dir = TempDir::new("send-to-mail-forge");
+        let dest = dir.mkdir("drafts");
+        let first = dir.write("hello.txt", b"hi");
+        // Boundary derives from the subject, which names only
+        // the first attachment; a hostile later name carrying
+        // CRLF + the real boundary must not inject a part.
+        let subject = "hello.txt and 1 more";
+        let boundary = format!(
+            "crabby-send-to-{}",
+            &crate::sha256::sha256_hex(subject.as_bytes())[..24]
+        );
+        let hostile = format!("evil\r\n--{boundary}\r\nContent-Type: text/html\r\n\r\nforged.txt");
+        let second = dir.write(&hostile, b"payload");
+        let plan =
+            plan_send_to(&[first, second], &destination(SendToKind::MailDraft, &dest)).unwrap();
+        let report = execute_send_to(&plan);
+        assert!(report.is_complete(), "{report:?}");
+        let eml = fs::read_to_string(&report.outputs()[0]).unwrap();
+        assert!(!eml.contains("\r\nContent-Type: text/html"), "{eml}");
+        // Exactly the real delimiters: text part, two
+        // attachments, closing delimiter.
+        let delimiters = eml
+            .lines()
+            .filter(|line| {
+                line.trim_end() == format!("--{boundary}")
+                    || line.trim_end() == format!("--{boundary}--")
+            })
+            .count();
+        assert_eq!(delimiters, 4, "{eml}");
+    }
+
+    #[test]
+    fn compressed_rejects_backslash_traversal_entries() {
+        assert!(!zip_entry_name_safe("..\\..\\evil.txt"));
+        assert!(!zip_entry_name_safe("folder/../../evil.txt"));
+        assert!(!zip_entry_name_safe("/absolute.txt"));
+        assert!(!zip_entry_name_safe("C:/evil.txt"));
+        assert!(!zip_entry_name_safe("C:evil.txt"));
+        assert!(!zip_entry_name_safe("folder//gap.txt"));
+        assert!(zip_entry_name_safe("folder/notes.txt"));
+        assert!(zip_entry_name_safe("notes.txt (1)"));
+
+        let dir = TempDir::new("send-to-zip-slip");
+        let dest = dir.mkdir("dest");
+        let folder = dir.mkdir("Photos");
+        dir.write("Photos/good.txt", b"good");
+        dir.write("Photos/..\\..\\evil.txt", b"evil");
+        let plan = plan_send_to(
+            std::slice::from_ref(&folder),
+            &destination(SendToKind::Compressed, &dest),
+        )
+        .unwrap();
+        let report = execute_send_to(&plan);
+        // The unsafe child fails the item but the partial
+        // archive with the good entry is kept.
+        assert_eq!(report.failed(), 1, "{report:?}");
+        assert_eq!(report.outputs().len(), 1, "{report:?}");
+        let data = fs::read(&report.outputs()[0]).unwrap();
+        let entries = crate::archive::list_zip(&data).unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert!(names.contains(&"Photos/good.txt"), "{names:?}");
+        assert!(
+            names
+                .iter()
+                .all(|name| !name.contains("evil") && !name.contains("..")),
+            "{names:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compressed_skips_symlinked_dirs_and_keeps_partial() {
+        let dir = TempDir::new("send-to-zip-symlink");
+        let dest = dir.mkdir("dest");
+        let folder = dir.mkdir("Photos");
+        dir.write("Photos/good.txt", b"good");
+        let outside = dir.mkdir("outside");
+        dir.write("outside/secret.txt", b"secret");
+        std::os::unix::fs::symlink(&outside, folder.join("linked")).unwrap();
+        // Ancestor cycle: planned as one entry, must not be
+        // walked at execute time either.
+        std::os::unix::fs::symlink(dir.path(), folder.join("cycle")).unwrap();
+
+        let plan = plan_send_to(
+            std::slice::from_ref(&folder),
+            &destination(SendToKind::Compressed, &dest),
+        )
+        .unwrap();
+        let report = execute_send_to(&plan);
+        assert_eq!(report.failed(), 1, "{report:?}");
+        assert!(
+            report.items[0].detail.contains("symlinked folder"),
+            "{report:?}"
+        );
+        assert_eq!(report.outputs().len(), 1, "{report:?}");
+        let data = fs::read(&report.outputs()[0]).unwrap();
+        let entries = crate::archive::list_zip(&data).unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert!(names.contains(&"Photos/good.txt"), "{names:?}");
+        assert!(
+            names.iter().all(|name| !name.contains("secret")),
+            "{names:?}"
+        );
+    }
+
+    #[test]
+    fn custom_store_newline_path_roundtrips_without_injection() {
+        let dir = TempDir::new("send-to-store-newline");
+        // A folder whose path contains a newline followed by
+        // an absolute-looking fragment.
+        let parent = dir.mkdir("mine\n");
+        let target = parent.join("etc");
+        fs::create_dir(&target).unwrap();
+        let mut store = CustomDestinations::new();
+        assert!(store.add(&target).unwrap());
+        let text = store.serialize();
+        // One entry line, no bare fragment line.
+        assert_eq!(text.lines().count(), 2, "{text:?}");
+        let (parsed, issues) = CustomDestinations::parse(&text);
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(parsed, store);
+        assert_eq!(parsed.entries(), [lexical_absolute(&target)]);
+        // Raw legacy lines still load, invalid escapes are
+        // reported without echoing the line.
+        let legacy = format!("{}\n\\/bad\\qescape\n", dir.path().display());
+        let (parsed, issues) = CustomDestinations::parse(&legacy);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert!(!issues[0].contains("bad"), "{issues:?}");
+        // Escaped form roundtrips every absolute shape,
+        // including drive/UNC paths and trailing space.
+        for path in [
+            "/tmp/mine\n/etc",
+            "C:\\My Folder\\trail ",
+            "\\\\server\\share\nfolder",
+            "/tmp/ lead",
+        ] {
+            let line = encode_store_line(path);
+            assert!(!line.contains('\n'), "{line:?}");
+            assert_eq!(decode_store_line(&line).unwrap(), path);
+        }
+        // Ordinary paths stay raw; raw UNC is not escaped.
+        assert_eq!(encode_store_line("C:\\My Folder"), "C:\\My Folder");
+        assert_eq!(
+            decode_store_line("\\\\server\\share").unwrap(),
+            "\\\\server\\share"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn custom_store_save_ignores_planted_temp_symlink() {
+        let dir = TempDir::new("send-to-store-symlink");
+        let folder = dir.mkdir("one");
+        let mut store = CustomDestinations::new();
+        assert!(store.add(&folder).unwrap());
+        let store_path = dir.path().join("send-to.txt");
+        let victim = dir.write("victim.txt", b"untouched");
+        std::os::unix::fs::symlink(&victim, store_path.with_extension("tmp")).unwrap();
+        store.save_to(&store_path).unwrap();
+        assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+        assert_eq!(CustomDestinations::load_from(&store_path), store);
     }
 
     #[test]
