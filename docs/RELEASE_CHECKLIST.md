@@ -4581,6 +4581,52 @@ and does not imply that every planned asset shipped.
       session is still owed, so this box stays
       unchecked; the icon-cache `index.theme`
       gap named earlier also remains.)
+      (2027-01-01 multi-file-pointer-drag-
+      depth partial, main `3c3b640aa`: offline
+      release `crabbyfiles` cargo-fresh under
+      Xvfb 1280x800 (window 1180x760), fresh
+      HOME, wizard suppressed, index/nearby/
+      watch disabled, scratch fixture
+      alpha.txt 104,000 B / beta.txt 84,000 B /
+      gamma.txt 96,000 B + sub/inner.txt
+      97,500 B, synthetic X11 `XSendEvent`
+      button-1 clicks/drags with pointer
+      warp/motion in separate fresh launches,
+      raw-frame SHA-256 hashes (ffmpeg x11grab
+      grayscale) and on-disk assertions, run
+      twice with identical outcomes: 11/11
+      checks in each of the move and copy
+      launches, both runs — baseline stable,
+      click alpha then Ctrl+click beta showed
+      a distinct multi-selection frame, drag
+      onto the sub folder row showed a
+      distinct hover frame, release moved
+      both alpha and beta into sub
+      byte-identical with both sources gone,
+      gamma/inner untouched, settled stable;
+      in the copy launch the same selection
+      copied both into sub byte-identical
+      with both sources intact, alive at end
+      (RSS 30,016 / 29,944 kB run 1, 29,816 /
+      30,276 kB run 2). Correction to the
+      claim, measured in calibration: a plain
+      press on a selected row collapses the
+      selection to that file and a Ctrl press
+      toggles it off, so the recorded runs
+      pressed with Shift (move) / Shift+Ctrl
+      (copy), range-reselecting alpha..beta
+      from the beta anchor, then plain / Ctrl
+      motion and release; a plain-press
+      multi-selection drag transferring the
+      whole selection is not what happens
+      today, named honestly. Frame hashes
+      differ between runs because the scratch
+      path shown differs; outcomes are the
+      identical part. Hands-on smoke in a
+      real desktop session is still owed, so
+      this box stays unchecked; the icon-cache
+      `index.theme` gap named earlier also
+      remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
