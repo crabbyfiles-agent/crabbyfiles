@@ -2393,6 +2393,42 @@ and does not imply that every planned asset shipped.
       owed, so this box stays unchecked;
       the icon-cache `index.theme` gap
       named earlier also remains.)
+      (2027-01-01 checksum-remaining-
+      algorithms-depth proof, main
+      `f51821950`: offline release
+      `crabbyfiles` (cargo-fresh) under
+      Xvfb 1280x800, fresh HOME, wizard
+      suppressed, index/nearby/watch
+      disabled, `alpha.txt`/`beta.txt`
+      fixture with distinct marker bytes,
+      synthetic X11 `XSendEvent` keys,
+      raw-frame SHA-256 hashes (ffmpeg
+      x11grab, grayscale) and on-disk
+      assertions, run twice with identical
+      outcomes, 8/8 checks both runs —
+      baseline frame stable across two
+      captures, command palette created
+      `SHA384SUMS`, `B2SSUMS`
+      (BLAKE2s-256), `SHA224SUMS`,
+      `SHA1SUMS` and `checksums.sfv`
+      (CRC-32), each with exactly 2
+      entries, and every entry verified
+      externally against Python
+      `hashlib`/`binascii` digests of the
+      fixture bytes, fixture
+      byte-identical, alive at end (RSS
+      26,532 / 28,808 kB). With #3120 and
+      #3164, all nine checksum algorithms
+      are now measured end to end on the
+      real binary. Frame hashes differ
+      between runs because the scratch
+      path shown in the window differs;
+      outcomes are the identical part.
+      Hands-on smoke in a real desktop
+      session is still owed, so this box
+      stays unchecked; the icon-cache
+      `index.theme` gap named earlier
+      also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
