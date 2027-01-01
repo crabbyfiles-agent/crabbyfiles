@@ -334,6 +334,7 @@ pub(crate) const COMMANDS: &[(&str, &str, &str)] = &[
     ("network-disconnect", "cmd.network_disconnect", "Esc"),
     ("tags", "cmd.tags", ""),
     ("open-with", "menu.open_with", ""),
+    ("send-to", "cmd.send_to", ""),
     ("trash-browser", "cmd.trash_browser", ""),
     ("this-pc", "cmd.this_pc", ""),
     ("cleanup", "cmd.cleanup", ""),
@@ -2045,6 +2046,7 @@ impl App {
             }
             "tags" => self.open_tag_dialog(),
             "open-with" => self.open_with_selected(),
+            "send-to" => self.open_send_to(),
             "trash-browser" => self.open_trash_browser(),
             "this-pc" => self.open_volumes(),
             "cleanup" => self.open_cleanup(),
@@ -5078,6 +5080,7 @@ impl App {
         self.draw_hostkey_prompt(p, text, w, h);
         self.draw_tag_dialog(p, text, w, h);
         self.draw_open_with(p, text, w, h);
+        self.draw_send_to(p, text, w, h);
         self.draw_trash_browser(p, text, w, h);
         self.draw_volumes(p, text, w, h);
         self.draw_cleanup(p, text, w, h);
@@ -5242,6 +5245,10 @@ impl App {
         }
         if self.open_with_dlg.is_some() {
             self.open_with_key(key, mods);
+            return Some(false);
+        }
+        if self.send_to_dlg.is_some() {
+            self.send_to_key(key, mods);
             return Some(false);
         }
         if self.trash_dlg.is_some() {
@@ -5650,7 +5657,8 @@ impl App {
         if self.clip_dlg.is_some() || self.kb_drag.is_some() || self.index_dlg.is_some() {
             return true;
         }
-        if self.open_with_dlg.is_some() || self.volumes_dlg.is_some() {
+        if self.open_with_dlg.is_some() || self.volumes_dlg.is_some() || self.send_to_dlg.is_some()
+        {
             return true;
         }
         if self.tag_dlg.is_some() {
@@ -5774,6 +5782,9 @@ impl App {
         }
         if self.open_with_dlg.is_some() {
             return self.open_with_click(x, y, w, h);
+        }
+        if self.send_to_dlg.is_some() {
+            return self.send_to_click(x, y, w, h);
         }
         if self.trash_dlg.is_some() {
             return self.trash_click(x, y, w, h);

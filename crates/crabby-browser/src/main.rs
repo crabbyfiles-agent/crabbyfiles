@@ -19,7 +19,7 @@
 //!
 //!   crabby-browser [--theme light|dark|glass] [URL]
 //!   crabby-browser --render out.png [--page start|history|
-//!       bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|cssanim|webanim|a11y-focus|i18n|reading-edit|group-edit|tabdrag|tabgroups-narrow|rtl|reading-meta|sw|tabselect|groupdrag|tearoff|reading-snapshot|rtl-internal|rtl-find|rtl-dialog|rtl-start|rtl-about|rtl-print|rtl-autofill|favicon|download-retry|rail|rail-search|rail-overflow|appearance]//!       [--width PX] [--height PX] (render size, default 1280x800)
+//!       bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|cssanim|webanim|a11y-focus|i18n|reading-edit|group-edit|tabdrag|tabgroups-narrow|rtl|reading-meta|sw|tabselect|groupdrag|tearoff|reading-snapshot|rtl-internal|rtl-find|rtl-dialog|rtl-start|rtl-about|rtl-print|rtl-autofill|favicon|download-retry|rail|rail-search|rail-overflow|localsearch|appearance]//!       [--width PX] [--height PX] (render size, default 1280x800)
 //!       (--page web/engine renders the bundled fixture offline)
 //!   crabby-browser --once   (text summary, then exit)
 //! Env equivalents: CRABBY_BROWSER_THEME / _RENDER / _PAGE.
@@ -592,6 +592,11 @@ enum Action {
     TabSearchFocus,
     TabSearchClear,
     RailOverflow(usize),
+    LocalSearchRun,
+    LocalSearchEngine(&'static str),
+    LocalSearchOpen(usize),
+    LocalSearchPrev,
+    LocalSearchNext,
     Accent(AccentChoice),
     RailDensity(RailDensity),
 }
@@ -629,6 +634,11 @@ struct App {
     /// drag target resolution between frames.
     strip_drop_cells: Vec<DropCell>,
     site_permissions: SitePermissions,
+    /// Local meta-search settings + last outcome (outcome is
+    /// view-only; settings persist in the profile).
+    local_search: LocalSearchSettings,
+    local_search_outcome: Option<LocalSearchOutcome>,
+    local_search_page: usize,
     downloads: Downloads,
     privacy: PrivacySettings,
     stores: DataStores,
@@ -914,6 +924,9 @@ impl App {
             selection: TabSelection::new(),
             strip_drop_cells: Vec::new(),
             site_permissions: SitePermissions::new(),
+            local_search: LocalSearchSettings::default(),
+            local_search_outcome: None,
+            local_search_page: 0,
             downloads: Downloads::new(),
             privacy: PrivacySettings::default(),
             stores: DataStores::default(),
@@ -2728,6 +2741,15 @@ impl App {
                 .map(|r| format!("{} {} {}", r.origin, r.kind.label(), r.decision.label()))
                 .collect::<Vec<_>>()
                 .join("\n"),
+            Some(InternalPage::LocalSearch) => {
+                let mut text = "Local search engines blocked boosted".to_string();
+                if let Some(outcome) = &self.local_search_outcome {
+                    for r in &outcome.results {
+                        text.push_str(&format!("\n{} {}", r.title, r.url));
+                    }
+                }
+                text
+            }
             Some(InternalPage::About) => {
                 "About Crabby Browser Pure Rust Own UI engine Minimal HTML CSS engine slice".into()
             }
@@ -3001,6 +3023,37 @@ impl App {
         self.save_profile();
     }
 
+    /// Explicit user search: fetch each enabled engine
+    /// directly (sequentially, human rate) and merge
+    /// locally. This is the only local-search fetch path;
+    /// planning/agent verbs never fetch. The fetch is
+    /// cookie- and cache-free (fetch_local_search), so no
+    /// logged-in engine identity rides along and the
+    /// query URL is never persisted in the profile cache.
+    fn run_local_search(&mut self) {
+        let query = self.manager_query.clone();
+        self.status = format!("{}...", self.tr("local_search"));
+        match run_local_search(&self.local_search, &query, |url| {
+            fetch_local_search(url)
+                .map(|f| f.body)
+                .map_err(|e| e.to_string())
+        }) {
+            Ok(outcome) => {
+                self.status = format!(
+                    "{}: {} result(s), {} engine(s) unavailable",
+                    self.tr("local_search"),
+                    outcome.results.len(),
+                    outcome.engine_errors.len()
+                );
+                self.local_search_outcome = Some(outcome);
+                self.local_search_page = 0;
+            }
+            Err(reason) => {
+                self.status = reason;
+            }
+        }
+    }
+
     fn save_profile(&mut self) {
         let Some(dir) = self.profile_dir.clone() else {
             return;
@@ -3015,6 +3068,7 @@ impl App {
             privacy: self.privacy.clone(),
             session: Some(self.session.clone()),
             reader_prefs: self.reader_prefs,
+            local_search: self.local_search.clone(),
             site_zoom: self.site_zoom.clone(),
             theme: Some(
                 match self.theme.kind {
@@ -3073,6 +3127,7 @@ impl App {
                 self.downloads = profile.downloads;
                 self.privacy = profile.privacy;
                 self.reader_prefs = profile.reader_prefs;
+                self.local_search = profile.local_search;
                 self.site_zoom = profile.site_zoom;
                 if let Some(session) = profile.session {
                     self.session = session;
@@ -3784,6 +3839,7 @@ impl App {
                     "downloads" => self.navigate_input(InternalPage::Downloads.url()),
                     "settings" => self.navigate_input(InternalPage::Settings.url()),
                     "site-permissions" => self.navigate_input(InternalPage::Permissions.url()),
+                    "local-search" => self.navigate_input(InternalPage::LocalSearch.url()),
                     "about" => self.navigate_input(InternalPage::About.url()),
                     "find" => {
                         self.find_open = true;
@@ -4201,6 +4257,39 @@ impl App {
                 self.status = format!("Cleared {n} finished downloads from the list");
             }
             Action::PermissionsPage => self.navigate_input(InternalPage::Permissions.url()),
+            Action::LocalSearchEngine(name) => {
+                let enabled = !self.local_search.is_enabled(name);
+                if self.local_search.set_engine(name, enabled).is_ok() {
+                    self.status =
+                        format!("{name}: {}", if enabled { "enabled" } else { "disabled" });
+                    self.save_profile();
+                }
+            }
+            Action::LocalSearchRun => self.run_local_search(),
+            Action::LocalSearchPrev => {
+                self.local_search_page = self.local_search_page.saturating_sub(1);
+            }
+            Action::LocalSearchNext => {
+                let total = self
+                    .local_search_outcome
+                    .as_ref()
+                    .map_or(0, |o| o.results.len());
+                let (_, _, pages) =
+                    local_search_window(total, self.local_search_page, LOCAL_SEARCH_PAGE_SIZE);
+                if self.local_search_page + 1 < pages {
+                    self.local_search_page += 1;
+                }
+            }
+            Action::LocalSearchOpen(index) => {
+                if let Some(url) = self
+                    .local_search_outcome
+                    .as_ref()
+                    .and_then(|o| o.results.get(index))
+                    .map(|r| r.url.clone())
+                {
+                    self.navigate_input(&url);
+                }
+            }
             Action::PermDefault(kind, decision) => {
                 self.site_permissions.set_default(kind, decision);
                 self.status = self.tr("perm_saved");
@@ -4413,6 +4502,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         Some(InternalPage::Downloads) => draw_downloads(app, text, &mut p, content),
         Some(InternalPage::Settings) => draw_settings(app, text, &mut p, content),
         Some(InternalPage::Permissions) => draw_permissions(app, text, &mut p, content),
+        Some(InternalPage::LocalSearch) => draw_local_search(app, text, &mut p, content),
         Some(InternalPage::About) => draw_about(app, text, &mut p, content),
         None => draw_external(app, text, &mut p, content),
     }
@@ -4619,6 +4709,21 @@ fn action_a11y(app: &App, action: &Action) -> (String, ui::Role) {
         Action::ClearFinishedDownloads => (app.tr("clear_finished_downloads"), Role::Button),
         Action::SettingsPage => (app.tr("settings"), Role::Button),
         Action::PermissionsPage => (app.tr("site_permissions"), Role::Button),
+        Action::LocalSearchRun => (app.tr("local_search_run"), Role::Button),
+        Action::LocalSearchEngine(name) => (
+            format!("{} {name}", app.tr("local_search_engines")),
+            Role::Button,
+        ),
+        Action::LocalSearchPrev => (app.tr("local_search_prev"), Role::Button),
+        Action::LocalSearchNext => (app.tr("local_search_next"), Role::Button),
+        Action::LocalSearchOpen(index) => (
+            app.local_search_outcome
+                .as_ref()
+                .and_then(|o| o.results.get(*index))
+                .map(|r| r.title.clone())
+                .unwrap_or_else(|| app.tr("local_search")),
+            Role::ListItem,
+        ),
         Action::PermDefault(kind, decision) => (
             format!(
                 "{} {}: {}",
@@ -8327,6 +8432,246 @@ fn segmented<T: Copy + PartialEq>(
     }
 }
 
+/// Local meta-search (crabby://search): the browser asks
+/// each enabled engine directly from this machine and
+/// merges results locally -- no Crabby server, no query
+/// database, no cookies sent or stored, no HTTP cache
+/// read or written. Engines see the query and the user's
+/// address; the note under the title says so. Fetching
+/// happens only on the explicit Search action,
+/// sequentially.
+fn draw_local_search(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
+    let t = app.theme;
+    let col = column(content, 920.0);
+    let title = app.tr("local_search");
+    let note = app.tr("local_search_note");
+    let mut y = page_title(
+        app,
+        text,
+        p,
+        col,
+        &title,
+        &text.fit(&note, 13.5, col.width()),
+    );
+    // Windowed honestly: shown is this page's row count,
+    // total is every merged result, and Prev/More below
+    // reach the rest.
+    let total = app
+        .local_search_outcome
+        .as_ref()
+        .map_or(0, |o| o.results.len());
+    let (win_start, win_end, win_pages) =
+        local_search_window(total, app.local_search_page, LOCAL_SEARCH_PAGE_SIZE);
+    let shown = win_end - win_start;
+    let hint = app.tr("local_search_hint");
+    let search_col = Rect::new(col.x(), y, col.width() - 148.0, col.height());
+    y = manager_search(app, text, p, search_col, y, &hint, shown, total);
+    let run_btn = trailing_rect(col, 0.0, y - 58.0, 132.0, 42.0, app.rtl());
+    button(
+        app,
+        text,
+        p,
+        run_btn,
+        &app.tr("local_search_run"),
+        true,
+        Action::LocalSearchRun,
+    );
+
+    // Results, when a search has run.
+    if let Some(outcome) = app.local_search_outcome.clone() {
+        for (engine, reason) in &outcome.engine_errors {
+            let line = text.fit(&format!("{engine}: {reason}"), 12.5, col.width() - 24.0);
+            draw_anchor(
+                text,
+                p,
+                text_start(mr(col), 0.0, app.rtl()),
+                &line,
+                y + 16.0,
+                12.5,
+                t.text_muted,
+            );
+            y += 22.0;
+        }
+        for (i, result) in outcome.results[win_start..win_end].iter().enumerate() {
+            let i = win_start + i;
+            let row = Rect::new(col.x(), y, col.width(), 52.0);
+            card(p, app, row);
+            let title = text.fit(&result.title, 14.5, row.width() - 220.0);
+            draw_anchor(
+                text,
+                p,
+                text_start(mr(row), 18.0, app.rtl()),
+                &title,
+                row.y() + 22.0,
+                14.5,
+                t.text,
+            );
+            let sub = text.fit(
+                &format!("{}  ({})", result.url, result.source_engine),
+                12.0,
+                row.width() - 220.0,
+            );
+            draw_anchor(
+                text,
+                p,
+                text_start(mr(row), 18.0, app.rtl()),
+                &sub,
+                row.y() + 41.0,
+                12.0,
+                t.text_muted,
+            );
+            hit(app, row, Action::LocalSearchOpen(i));
+            y += 60.0;
+        }
+        if win_pages > 1 {
+            let prev_btn = Rect::new(col.x(), y, 180.0, 36.0);
+            button(
+                app,
+                text,
+                p,
+                prev_btn,
+                &app.tr("local_search_prev"),
+                app.local_search_page > 0,
+                Action::LocalSearchPrev,
+            );
+            let next_btn = trailing_rect(col, 0.0, y, 180.0, 36.0, app.rtl());
+            button(
+                app,
+                text,
+                p,
+                next_btn,
+                &app.tr("local_search_next"),
+                app.local_search_page + 1 < win_pages,
+                Action::LocalSearchNext,
+            );
+            y += 44.0;
+        }
+        if outcome.results.is_empty() && outcome.engine_errors.is_empty() {
+            draw_anchor(
+                text,
+                p,
+                text_start(mr(col), 0.0, app.rtl()),
+                &app.tr("no_results"),
+                y + 20.0,
+                13.5,
+                t.text_muted,
+            );
+            y += 36.0;
+        }
+        y += 8.0;
+    }
+
+    // Engine toggles.
+    draw_anchor(
+        text,
+        p,
+        text_start(mr(col), 0.0, app.rtl()),
+        &app.tr("local_search_engines"),
+        y + 18.0,
+        15.0,
+        t.text,
+    );
+    y += 30.0;
+    let engines = app.local_search.engines();
+    let card_rect = Rect::new(col.x(), y, col.width(), engines.len() as f32 * 52.0 + 16.0);
+    card(p, app, card_rect);
+    for (i, engine) in engines.iter().enumerate() {
+        let rect = Rect::new(
+            card_rect.x() + 24.0,
+            card_rect.y() + 8.0 + i as f32 * 52.0,
+            card_rect.width() - 48.0,
+            52.0,
+        );
+        toggle_row(
+            app,
+            text,
+            p,
+            rect,
+            engine.name,
+            engine.template,
+            engine.enabled,
+            Action::LocalSearchEngine(engine.name),
+        );
+        if i + 1 < engines.len() {
+            p.fill_rect(
+                Rect::new(
+                    card_rect.x() + 24.0,
+                    rect.bottom(),
+                    card_rect.width() - 48.0,
+                    1.0,
+                ),
+                t.border,
+            );
+        }
+    }
+    y += card_rect.height() + 20.0;
+
+    // Blocked/boosted rules summary (edited via agent API).
+    draw_anchor(
+        text,
+        p,
+        text_start(mr(col), 0.0, app.rtl()),
+        &app.tr("local_search_rules"),
+        y + 18.0,
+        15.0,
+        t.text,
+    );
+    y += 30.0;
+    let rules = &app.local_search.rules;
+    if rules.blocked_hosts.is_empty() && rules.boosted_hosts.is_empty() {
+        let line = text.fit(&app.tr("local_search_no_rules"), 12.5, col.width() - 24.0);
+        draw_anchor(
+            text,
+            p,
+            text_start(mr(col), 0.0, app.rtl()),
+            &line,
+            y + 16.0,
+            12.5,
+            t.text_muted,
+        );
+    } else {
+        // Bounded per frame like the other manager pages:
+        // first LOCAL_SEARCH_RULE_LINES rules, then an
+        // honest count of the rest (the full list is in
+        // the profile / agent view).
+        let total_rules = rules.blocked_hosts.len() + rules.boosted_hosts.len();
+        let mut drawn = 0usize;
+        for (sign, hosts) in [("-", &rules.blocked_hosts), ("+", &rules.boosted_hosts)] {
+            for host in hosts {
+                if drawn >= LOCAL_SEARCH_RULE_LINES {
+                    break;
+                }
+                draw_anchor(
+                    text,
+                    p,
+                    text_start(mr(col), 0.0, app.rtl()),
+                    &format!("{sign} {host}"),
+                    y + 16.0,
+                    12.5,
+                    t.text_muted,
+                );
+                y += 20.0;
+                drawn += 1;
+            }
+        }
+        if total_rules > drawn {
+            draw_anchor(
+                text,
+                p,
+                text_start(mr(col), 0.0, app.rtl()),
+                &format!(
+                    "+{} {}",
+                    total_rules - drawn,
+                    app.tr("local_search_more_rules")
+                ),
+                y + 16.0,
+                12.5,
+                t.text_muted,
+            );
+        }
+    }
+}
+
 fn draw_settings(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     app.sync_stores();
     let t = app.theme;
@@ -10217,6 +10562,7 @@ fn draw_menu(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
         ("close-others", "close_others", ""),
         ("clear", "clear_data", ""),
         ("site-permissions", "site_permissions", ""),
+        ("local-search", "local_search", ""),
         ("settings", "settings", ""),
     ];
     if app.selection.len() > 1 {
@@ -10280,6 +10626,7 @@ fn draw_menu(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
             "find" => icon_search(p, c, 8.0, t.text_muted),
             "reader" => icon_book(p, c, 8.0, t.text_muted),
             "autofill" | "site-permissions" => icon_shield(p, c, 8.0, t.text_muted),
+            "local-search" => icon_search(p, c, 8.0, t.text_muted),
             "restore" => icon_reload(p, c, 8.0, t.text_muted),
             "clear" => icon_shield(p, c, 8.0, t.text_muted),
             _ => icon_globe(p, c, 8.0, t.text_muted),
@@ -11775,7 +12122,7 @@ struct Args {
 const HELP: &str = "Crabby Browser - browser on the Crabby UI engine (minimal HTML/CSS engine slice + JS subset)\n\
 Usage: crabby-browser [--theme light|dark|glass] [--lang TAG] [URL]\n\
        crabby-browser --version | -V\n\
-       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|cssanim|webanim|a11y-focus|i18n|reading-edit|group-edit|tabdrag|tabgroups-narrow|rtl|reading-meta|sw|tabselect|groupdrag|tearoff|reading-snapshot|rtl-internal|rtl-find|rtl-dialog|rtl-start|rtl-about|rtl-print|rtl-autofill|favicon|download-retry|rail|rail-search|rail-overflow|appearance] [--width PX] [--height PX]\n\
+       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|cssanim|webanim|a11y-focus|i18n|reading-edit|group-edit|tabdrag|tabgroups-narrow|rtl|reading-meta|sw|tabselect|groupdrag|tearoff|reading-snapshot|rtl-internal|rtl-find|rtl-dialog|rtl-start|rtl-about|rtl-print|rtl-autofill|favicon|download-retry|rail|rail-search|rail-overflow|localsearch|appearance] [--width PX] [--height PX]\n\
        crabby-browser --once\n\
 Keys: Ctrl+T new tab, Ctrl+W close, Ctrl+L address, Ctrl+F find, Ctrl+D bookmark,\n\
       Ctrl+H history, Ctrl+J downloads, Ctrl+Tab cycle, Ctrl+Shift+T restore,\n\
@@ -11853,6 +12200,33 @@ fn apply_page(app: &mut App, page: &str) {
         "reading" => app.navigate_input(InternalPage::ReadingList.url()),
         "downloads" => app.navigate_input(InternalPage::Downloads.url()),
         "settings" => app.navigate_input(InternalPage::Settings.url()),
+        "localsearch" => {
+            // Offline screenshot seed: fixture engine pages
+            // through the real merge path, no network.
+            app.manager_query = "rust browser".into();
+            app.local_search.set_rule("spam.example", Some(true)).ok();
+            app.local_search_outcome = run_local_search(&app.local_search, "rust browser", |url| {
+                if url.contains("mojeek") {
+                    Ok(
+                        r#"<a href="https://example.com/rust-browser">Rust Browser Guide</a>
+                              <a href="https://spam.example/x">Spam Result</a>"#
+                            .to_string(),
+                    )
+                } else if url.contains("brave") {
+                    Ok(
+                        r#"<a href="https://example.com/rust-browser">Rust Browser Guide</a>
+                              <a href="https://rust-lang.org/">Rust Language</a>"#
+                            .to_string(),
+                    )
+                } else {
+                    Err("connection refused (fixture)".to_string())
+                }
+            })
+            .ok();
+            app.navigate_input(InternalPage::LocalSearch.url());
+            app.manager_query = "rust browser".into();
+            app.status = app.tr("local_search");
+        }
         "about" => app.navigate_input(InternalPage::About.url()),
         "web" | "engine" => app.load_demo_page(),
         "js" => app.load_js_demo_page(),
@@ -13179,7 +13553,11 @@ fn main() {
                             }
                         }
                         Key::Enter => {
-                            if app.tab_search_focused {
+                            if app.manager_focused
+                                && app.current_internal() == Some(InternalPage::LocalSearch)
+                            {
+                                app.run_local_search();
+                            } else if app.tab_search_focused {
                                 // Activate the first matching tab.
                                 let q = app.tab_query.trim().to_lowercase();
                                 let found = app.session.tabs().iter().position(|t| {

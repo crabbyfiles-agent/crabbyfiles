@@ -147,9 +147,9 @@ pub use authentication::{
 pub mod i18n;
 pub mod triage;
 pub use triage::{
-    duplicate_groups, followup_subject_key, reply_for, send_later_at, DuplicateGroup, FollowUp,
-    FollowUpQueue, FollowUpState, ScheduledSend, ScheduledSendQueue, SendLaterPreset, SenderList,
-    SenderVerdict,
+    duplicate_groups, followup_subject_key, reply_for, route_by_sender_list, send_later_at,
+    DuplicateGroup, FollowUp, FollowUpQueue, FollowUpState, ScheduledSend, ScheduledSendQueue,
+    SendLaterPreset, SenderList, SenderRoute, SenderVerdict,
 };
 pub mod interop;
 pub mod regex;
@@ -225,6 +225,13 @@ pub use leap34::{
     apply_focus_action, attachment_audit, attachment_verdict, focus_queue, focus_score,
     folder_forecasts, waiting_on, AttachmentAudit, AttachmentRow, FocusAction, FocusRow,
     FolderForecast, WaitingOn, LARGE_ATTACHMENT_BYTES, MAX_FOCUS_ROWS,
+};
+pub mod leap35;
+pub use leap35::{
+    apply_enforcement, apply_sender_action, block_candidates, enforcement_plan, entry_matches,
+    plan_sender_action, rescue_candidates, sender_entries, sender_exempt, sender_list_summary,
+    EnforcementPlan, SenderAction, SenderApplyReport, SenderCandidate, SenderEntryRow, SenderPlan,
+    MAX_SENDER_ROWS,
 };
 pub mod managesieve_client;
 pub use managesieve_client::{
@@ -8250,6 +8257,44 @@ impl Rule {
 /// Run the store's rules over one message, in order. Returns a
 /// human-readable log of what fired (empty = no rule matched).
 pub fn apply_rules(store: &mut MailStore, message_id: &str) -> Vec<String> {
+    // Leap-35: the sender allow/block list decides first, by
+    // verdict and exemption, not by whether a move happened.
+    // Blocked mail in Inbox/Custom/Spam and exempt
+    // (flagged/legal-hold) mail never fall through to filing
+    // rules that move, trash, archive or unflag it -- even
+    // when it is already in Spam, the account has no Spam
+    // folder, or the move fails. Non-moving rule actions
+    // (mark read/unread, flag, label) still run. An allowed
+    // sender rescued from Spam still runs the full rules, so
+    // a filing rule can move it on from the Inbox.
+    let guarded = store.message(message_id).is_some_and(|msg| {
+        let incoming = matches!(
+            store.folder(&msg.folder_id).map(|f| f.kind),
+            Some(FolderKind::Inbox) | Some(FolderKind::Custom) | Some(FolderKind::Spam)
+        );
+        incoming
+            && (crate::leap35::sender_exempt(msg)
+                || store.sender_list.verdict(&msg.from.email) == SenderVerdict::Blocked)
+    });
+    match route_by_sender_list(store, message_id) {
+        Some(SenderRoute::BlockedToSpam) => {
+            return vec![SenderRoute::BlockedToSpam.log_line().to_string()];
+        }
+        Some(SenderRoute::AllowedToInbox) => {
+            let mut log = vec![SenderRoute::AllowedToInbox.log_line().to_string()];
+            log.extend(apply_rules_inner(store, message_id, false));
+            log.truncate(MAX_RULES_PER_MESSAGE_LOG);
+            return log;
+        }
+        None => {}
+    }
+    apply_rules_inner(store, message_id, guarded)
+}
+
+/// `guarded`: skip move/trash/archive/unflag actions (see
+/// `apply_rules`); the sender-list verdict/exemption wins
+/// over filing rules for those actions.
+fn apply_rules_inner(store: &mut MailStore, message_id: &str, guarded: bool) -> Vec<String> {
     let mut log = Vec::new();
     let rules = store.rules.clone();
     for rule in &rules {
@@ -8260,6 +8305,17 @@ pub fn apply_rules(store: &mut MailStore, message_id: &str) -> Vec<String> {
             continue;
         }
         for action in &rule.actions {
+            if guarded
+                && matches!(
+                    action,
+                    RuleAction::MoveToFolder(_)
+                        | RuleAction::MoveToTrash
+                        | RuleAction::MoveToArchive
+                        | RuleAction::Unflag
+                )
+            {
+                continue;
+            }
             match action {
                 RuleAction::MoveToFolder(fid) => {
                     if store.move_message(message_id, fid) {
@@ -10980,6 +11036,14 @@ pub enum ViewChoice {
     AttachAudit,
     /// Folder growth/quota forecast (Leap-34).
     Forecast,
+    /// Sender allow/block list (Leap-35).
+    Senders,
+    /// Block candidates from frequent Inbox senders (Leap-35).
+    SenderBlock,
+    /// Rescue allowed senders from Spam (Leap-35).
+    SenderRescue,
+    /// Sender-list enforcement preview/apply (Leap-35).
+    SenderEnforce,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -11084,9 +11148,13 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                     "waiting" => ViewChoice::Waiting,
                     "attachaudit" => ViewChoice::AttachAudit,
                     "forecast" => ViewChoice::Forecast,
+                    "senders" => ViewChoice::Senders,
+                    "senderblock" => ViewChoice::SenderBlock,
+                    "senderrescue" => ViewChoice::SenderRescue,
+                    "senderenforce" => ViewChoice::SenderEnforce,
                     _ => {
                         return Err(format!(
-                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads|listactions|autocrypt|composecrypto|certs|templates|reminders|contacts32|importexport|smart32|diagnostics|smartedit|retention|sourceprint|identities|focus|waiting|attachaudit|forecast)"
+                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads|listactions|autocrypt|composecrypto|certs|templates|reminders|contacts32|importexport|smart32|diagnostics|smartedit|retention|sourceprint|identities|focus|waiting|attachaudit|forecast|senders|senderblock|senderrescue|senderenforce)"
                     ))
                     }
                 };
@@ -11148,9 +11216,13 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                     "waiting" => ViewChoice::Waiting,
                     "attachaudit" => ViewChoice::AttachAudit,
                     "forecast" => ViewChoice::Forecast,
+                    "senders" => ViewChoice::Senders,
+                    "senderblock" => ViewChoice::SenderBlock,
+                    "senderrescue" => ViewChoice::SenderRescue,
+                    "senderenforce" => ViewChoice::SenderEnforce,
                     _ => {
                         return Err(format!(
-                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads|listactions|autocrypt|composecrypto|certs|templates|reminders|contacts32|importexport|smart32|diagnostics|smartedit|retention|sourceprint|identities|focus|waiting|attachaudit|forecast)"
+                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads|listactions|autocrypt|composecrypto|certs|templates|reminders|contacts32|importexport|smart32|diagnostics|smartedit|retention|sourceprint|identities|focus|waiting|attachaudit|forecast|senders|senderblock|senderrescue|senderenforce)"
                     ))
                     }
                 };

@@ -27,6 +27,12 @@
 //!   always denied to agents and a grant for it is a config error.
 //! * Screen text / dictation content is redacted from audit entries
 //!   by default, and allowing an agent to read it requires redaction.
+//!
+//! Testing backlog owed: real-hardware / real-OS accessibility
+//! smoke (screen reader, magnifier, captions, sticky/filter/mouse
+//! keys, voice control) on Windows/macOS/Linux, owner
+//! chief/hardware; see [`TESTING_BACKLOG_OWED`]. Offline model
+//! tests only here; no host claim is made.
 
 use std::fmt;
 
@@ -204,6 +210,13 @@ pub const MAX_WAKE_PHRASE_CHARS: usize = 64;
 pub const MAX_LANGUAGE_TAG_BYTES: usize = 35;
 pub const MAX_AUDIT_DETAIL_CHARS: usize = 160;
 
+/// Owed verification, named in every bundle report: real-hardware
+/// accessibility smoke on Windows/macOS/Linux (screen reader,
+/// magnifier, captions, sticky/filter/mouse keys, voice control,
+/// visual/flash alerts). Owner: chief/hardware. Not claimed done.
+pub const TESTING_BACKLOG_OWED: &str =
+    "real-hardware accessibility smoke on Windows/macOS/Linux; owner chief/hardware";
+
 /// Bound a hostile string before echoing it in an error, summary, or
 /// audit detail: at most 32 chars verbatim, plus its true length so
 /// distinct inputs stay distinguishable without unbounded output.
@@ -211,7 +224,7 @@ pub fn bounded_echo(text: &str) -> String {
     let total = text.chars().count();
     let mut head = String::new();
     for c in text.chars().take(32) {
-        if c.is_control() || is_format_char(c) || matches!(c, '\u{2028}' | '\u{2029}') {
+        if c.is_control() || is_invisible_char(c) {
             head.push_str(&format!("\\u{{{:04x}}}", c as u32));
         } else {
             head.push(c);
@@ -256,18 +269,66 @@ pub fn is_format_char(c: char) -> bool {
     )
 }
 
-/// Characters that must never appear in stored single-line text
-/// fields (voice id, wake phrase): Cc controls, Cf format/bidi
-/// characters, and the Zl/Zp line/paragraph separators.
-fn has_forbidden_text_char(text: &str) -> bool {
-    text.chars()
-        .any(|c| c.is_control() || is_format_char(c) || matches!(c, '\u{2028}' | '\u{2029}'))
+/// The whole invisible / default-ignorable class, judged alike
+/// wherever it sits: Cf format/bidi characters, variation
+/// selectors, tag characters, Hangul and other alphanumeric
+/// fillers (U+115F, U+1160, U+3164, U+FFA0), Braille blank,
+/// Khmer inherent aq/aa, combining grapheme joiner, the
+/// unassigned Specials U+FFF0..=U+FFF8, the whole
+/// U+E0000..=U+E0FFF tag/variation block including unassigned
+/// ranges, and the Zl/Zp separators. Several of these are
+/// alphanumeric, so an alphanumeric check alone would treat an
+/// invisible-only voice id or wake phrase as a real identity.
+pub fn is_invisible_char(c: char) -> bool {
+    is_format_char(c)
+        || matches!(c,
+            '\u{034f}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180d}'
+            | '\u{2028}'..='\u{2029}'
+            | '\u{2065}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fff8}'
+            | '\u{e0000}'..='\u{e0fff}'
+        )
 }
 
-fn strip_forbidden_text_chars(text: &str) -> String {
+/// Characters that must never appear in stored single-line text
+/// fields (voice id, wake phrase): Cc controls and the whole
+/// invisible/default-ignorable class above.
+fn has_forbidden_text_char(text: &str) -> bool {
+    text.chars().any(|c| c.is_control() || is_invisible_char(c))
+}
+
+/// A stored identity/phrase is real only if some visible
+/// alphanumeric material remains: punctuation-only,
+/// whitespace-only, combining-only, and invisible-only spellings
+/// are not a voice or a spoken wake phrase. Benign combining
+/// accents on a base letter stand exact.
+fn has_visible_alphanumeric(text: &str) -> bool {
     text.chars()
-        .filter(|c| !c.is_control() && !is_format_char(*c) && !matches!(c, '\u{2028}' | '\u{2029}'))
-        .collect()
+        .any(|c| c.is_alphanumeric() && !is_invisible_char(c))
+}
+
+/// Char count judged only up to `cap + 1`: validity never needs
+/// to scan a hostile flood to its end.
+fn char_count_over(text: &str, cap: usize) -> bool {
+    text.chars().take(cap + 1).count() > cap
+}
+
+/// Bounded ASCII-lowercase for enum parsing: the trimmed length
+/// is judged before any allocation, so a flood value is refused
+/// without being copied.
+fn bounded_lower(text: &str, max_len: usize) -> Option<String> {
+    let t = text.trim();
+    if t.len() > max_len {
+        return None;
+    }
+    Some(t.to_ascii_lowercase())
 }
 
 /// Bound a string for `Debug` output the same way summaries bound
@@ -368,8 +429,8 @@ fn check_language(errors: &mut Vec<ValidationError>, field: &'static str, tag: &
             field,
             "invalid_language",
             format!(
-                "language tag ({} chars) is not a tag like \"en\" or \"en-US\"",
-                tag.chars().count()
+                "language tag ({} bytes) is not a tag like \"en\" or \"en-US\"",
+                tag.len()
             ),
         );
     }
@@ -419,10 +480,10 @@ impl ContrastMode {
         }
     }
     pub fn parse(text: &str) -> Option<Self> {
-        match text.trim().to_ascii_lowercase().as_str() {
-            "off" => Some(Self::Off),
-            "high" => Some(Self::High),
-            "custom" => Some(Self::Custom),
+        match bounded_lower(text, 6).as_deref() {
+            Some("off") => Some(Self::Off),
+            Some("high") => Some(Self::High),
+            Some("custom") => Some(Self::Custom),
             _ => None,
         }
     }
@@ -445,10 +506,10 @@ impl MagnifierMode {
         }
     }
     pub fn parse(text: &str) -> Option<Self> {
-        match text.trim().to_ascii_lowercase().as_str() {
-            "full_screen" | "fullscreen" => Some(Self::FullScreen),
-            "lens" => Some(Self::Lens),
-            "docked" => Some(Self::Docked),
+        match bounded_lower(text, 11).as_deref() {
+            Some("full_screen" | "fullscreen") => Some(Self::FullScreen),
+            Some("lens") => Some(Self::Lens),
+            Some("docked") => Some(Self::Docked),
             _ => None,
         }
     }
@@ -509,10 +570,10 @@ impl NarratorVerbosity {
         }
     }
     pub fn parse(text: &str) -> Option<Self> {
-        match text.trim().to_ascii_lowercase().as_str() {
-            "low" => Some(Self::Low),
-            "normal" => Some(Self::Normal),
-            "high" => Some(Self::High),
+        match bounded_lower(text, 6).as_deref() {
+            Some("low") => Some(Self::Low),
+            Some("normal") => Some(Self::Normal),
+            Some("high") => Some(Self::High),
             _ => None,
         }
     }
@@ -575,13 +636,13 @@ impl ColorFilterKind {
         }
     }
     pub fn parse(text: &str) -> Option<Self> {
-        match text.trim().to_ascii_lowercase().as_str() {
-            "grayscale" | "greyscale" => Some(Self::Grayscale),
-            "inverted" | "invert" => Some(Self::Inverted),
-            "protanopia" => Some(Self::Protanopia),
-            "deuteranopia" => Some(Self::Deuteranopia),
-            "tritanopia" => Some(Self::Tritanopia),
-            "achromatopsia" => Some(Self::Achromatopsia),
+        match bounded_lower(text, 14).as_deref() {
+            Some("grayscale" | "greyscale") => Some(Self::Grayscale),
+            Some("inverted" | "invert") => Some(Self::Inverted),
+            Some("protanopia") => Some(Self::Protanopia),
+            Some("deuteranopia") => Some(Self::Deuteranopia),
+            Some("tritanopia") => Some(Self::Tritanopia),
+            Some("achromatopsia") => Some(Self::Achromatopsia),
             _ => None,
         }
     }
@@ -667,9 +728,9 @@ impl CaptionPosition {
         }
     }
     pub fn parse(text: &str) -> Option<Self> {
-        match text.trim().to_ascii_lowercase().as_str() {
-            "top" => Some(Self::Top),
-            "bottom" => Some(Self::Bottom),
+        match bounded_lower(text, 6).as_deref() {
+            Some("top") => Some(Self::Top),
+            Some("bottom") => Some(Self::Bottom),
             _ => None,
         }
     }
@@ -922,7 +983,7 @@ impl AgentAction {
     }
 
     pub fn parse(text: &str) -> Option<Self> {
-        let text = text.trim().to_ascii_lowercase();
+        let text = bounded_lower(text, 32)?;
         Self::ALL.iter().copied().find(|a| a.as_str() == text)
     }
 
@@ -966,10 +1027,10 @@ impl Permission {
         }
     }
     pub fn parse(text: &str) -> Option<Self> {
-        match text.trim().to_ascii_lowercase().as_str() {
-            "deny" => Some(Self::Deny),
-            "ask" => Some(Self::Ask),
-            "allow" => Some(Self::Allow),
+        match bounded_lower(text, 5).as_deref() {
+            Some("deny") => Some(Self::Deny),
+            Some("ask") => Some(Self::Ask),
+            Some("allow") => Some(Self::Allow),
             _ => None,
         }
     }
@@ -1141,6 +1202,15 @@ impl AgentAccessSettings {
         // outside the ranges validate() accepts deny here.
         if !(1..=365).contains(&self.audit.retention_days)
             || !(100..=1_000_000).contains(&self.audit.max_entries)
+        {
+            return Permission::Deny;
+        }
+        // A forged grant list past one-per-action, or a session
+        // timeout outside the validated grid, is a config
+        // validate() refuses; enforcement denies rather than
+        // scanning an unbounded list for a permissive entry.
+        if self.grants.len() > MAX_GRANTS
+            || !SessionTimeoutMin::is_valid_value(self.session_timeout_minutes as i64)
         {
             return Permission::Deny;
         }
@@ -1424,12 +1494,16 @@ impl AccessibilitySettings {
                 "narrator is enabled but no voice is selected".into(),
             );
         }
-        if n.voice_id.chars().count() > MAX_VOICE_ID_CHARS || has_forbidden_text_char(&n.voice_id) {
+        if char_count_over(&n.voice_id, MAX_VOICE_ID_CHARS)
+            || has_forbidden_text_char(&n.voice_id)
+            || (!n.voice_id.is_empty()
+                && (n.voice_id.trim() != n.voice_id || !has_visible_alphanumeric(&n.voice_id)))
+        {
             err(
                 errors,
                 "accessibility.vision.narrator.voice_id",
                 "invalid_voice",
-                "voice id must be at most 64 characters with no control or format/bidi characters"
+                "voice id must be at most 64 characters, unpadded, with visible alphanumeric material and no control or invisible/format characters"
                     .into(),
             );
         }
@@ -1663,14 +1737,17 @@ impl AccessibilitySettings {
                 "destructive voice commands must require confirmation".into(),
             );
         }
-        if voice.wake_phrase.chars().count() > MAX_WAKE_PHRASE_CHARS
+        if char_count_over(&voice.wake_phrase, MAX_WAKE_PHRASE_CHARS)
             || has_forbidden_text_char(&voice.wake_phrase)
+            || (!voice.wake_phrase.is_empty()
+                && (voice.wake_phrase.trim() != voice.wake_phrase
+                    || !has_visible_alphanumeric(&voice.wake_phrase)))
         {
             err(
                 errors,
                 "accessibility.mobility.voice_control.wake_phrase",
                 "invalid_wake_phrase",
-                "wake phrase must be at most 64 characters with no control or format/bidi characters"
+                "wake phrase must be at most 64 characters, unpadded, with visible alphanumeric material and no control or invisible/format characters"
                     .into(),
             );
         }
@@ -1764,14 +1841,20 @@ impl AccessibilitySettings {
         let mut seen: Vec<AgentAction> = Vec::new();
         for grant in &agent.grants {
             if seen.contains(&grant.action) {
-                err(
-                    errors,
-                    "accessibility.agent.grants",
-                    "duplicate_grant",
-                    format!("duplicate grant for {}", grant.action.as_str()),
-                );
+                if errors.len() < MAX_VALIDATION_ERRORS {
+                    err(
+                        errors,
+                        "accessibility.agent.grants",
+                        "duplicate_grant",
+                        format!("duplicate grant for {}", grant.action.as_str()),
+                    );
+                }
+            } else {
+                // Only distinct actions are recorded (at most
+                // MAX_GRANTS), so duplicate judgement stays
+                // bounded however long a forged grant list is.
+                seen.push(grant.action);
             }
-            seen.push(grant.action);
 
             if grant.action == AgentAction::ChangeAgentPermissions {
                 err(
@@ -1904,9 +1987,13 @@ impl AccessibilitySettings {
         v.magnifier.zoom_pct = snap(v.magnifier.zoom_pct as i64, 100, 1600, 25) as u16;
         v.magnifier.lens_width_pct = snap(v.magnifier.lens_width_pct as i64, 10, 90, 5) as u8;
         v.magnifier.lens_height_pct = snap(v.magnifier.lens_height_pct as i64, 10, 90, 5) as u8;
-        v.narrator.voice_id = strip_forbidden_text_chars(v.narrator.voice_id.trim())
+        v.narrator.voice_id = v
+            .narrator
+            .voice_id
+            .trim()
             .chars()
-            .take(64)
+            .filter(|c| !c.is_control() && !is_invisible_char(*c))
+            .take(MAX_VOICE_ID_CHARS)
             .collect();
         v.narrator.rate_wpm = snap(v.narrator.rate_wpm as i64, 80, 450, 10) as u16;
         v.narrator.pitch_pct = snap(v.narrator.pitch_pct as i64, 50, 200, 5) as u16;
@@ -1914,10 +2001,11 @@ impl AccessibilitySettings {
         v.color_filter.intensity_pct = snap(v.color_filter.intensity_pct as i64, 0, 100, 5) as u8;
 
         let h = &mut self.hearing;
-        h.captions.language = h.captions.language.trim().to_string();
-        if !is_language_tag(&h.captions.language) {
-            h.captions.language = "en".into();
-        }
+        h.captions.language = if is_language_tag(h.captions.language.trim()) {
+            h.captions.language.trim().to_string()
+        } else {
+            "en".into()
+        };
         h.captions.font_scale_pct = snap(h.captions.font_scale_pct as i64, 75, 300, 25) as u16;
         h.captions.background_opacity_pct =
             snap(h.captions.background_opacity_pct as i64, 0, 100, 5) as u8;
@@ -1944,15 +2032,19 @@ impl AccessibilitySettings {
             snap(m.mouse_keys.max_speed_px_per_sec as i64, 10, 5000, 50) as u32;
         m.mouse_keys.acceleration_ms =
             snap(m.mouse_keys.acceleration_ms as i64, 0, 5000, 100) as u32;
-        m.voice_control.language = m.voice_control.language.trim().to_string();
-        if !is_language_tag(&m.voice_control.language) {
-            m.voice_control.language = "en".into();
-        }
-        m.voice_control.wake_phrase =
-            strip_forbidden_text_chars(m.voice_control.wake_phrase.trim())
-                .chars()
-                .take(64)
-                .collect();
+        m.voice_control.language = if is_language_tag(m.voice_control.language.trim()) {
+            m.voice_control.language.trim().to_string()
+        } else {
+            "en".into()
+        };
+        m.voice_control.wake_phrase = m
+            .voice_control
+            .wake_phrase
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control() && !is_invisible_char(*c))
+            .take(MAX_WAKE_PHRASE_CHARS)
+            .collect();
         if m.voice_control.allow_destructive_commands {
             m.voice_control.confirm_destructive_commands = true;
         }
@@ -2725,14 +2817,20 @@ impl TransitionOutcome {
             },
             TransitionOutcome::NeedsConfirmation => "needs confirmation".into(),
             TransitionOutcome::Denied { reason } => format!("denied: {reason}"),
-            TransitionOutcome::Invalid { errors } => format!(
-                "invalid: {}",
-                errors
+            TransitionOutcome::Invalid { errors } => {
+                // Bounded however the outcome was forged: at most
+                // a few errors, each message echo-bounded.
+                let shown: Vec<String> = errors
                     .iter()
-                    .map(|e| e.to_string())
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            ),
+                    .take(4)
+                    .map(|e| format!("{}: {}", e.field, bounded_echo(&e.message)))
+                    .collect();
+                let mut label = format!("invalid: {}", shown.join("; "));
+                if errors.len() > shown.len() {
+                    label.push_str(&format!("; and {} more", errors.len() - shown.len()));
+                }
+                label.chars().take(512).collect()
+            }
         }
     }
 }
@@ -2903,7 +3001,11 @@ impl AccessibilitySettings {
             });
             let max = (self.agent.audit.max_entries as usize).clamp(1, 1_000_000);
             if audit.len() > max {
-                let excess = audit.len() - max;
+                // Amortised eviction: drain to half the cap so
+                // repeated agent transitions do not shift the
+                // whole log on every call.
+                let keep = (max / 2).max(1);
+                let excess = audit.len() - keep;
                 audit.drain(..excess);
             }
         }
@@ -2925,8 +3027,16 @@ fn escape_config_string(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if c.is_control() || is_format_char(c) => {
-                out.push_str(&format!("\\u{:04x}", c as u32))
+            c if c.is_control() || is_invisible_char(c) => {
+                // Supplementary-plane invisibles have no 4-digit
+                // escape the parser accepts; they are invalid in
+                // stored text anyway, so serialize a replacement
+                // rather than an unreparseable escape.
+                if (c as u32) <= 0xffff {
+                    out.push_str(&format!("\\u{:04x}", c as u32))
+                } else {
+                    out.push('\u{fffd}')
+                }
             }
             c => out.push(c),
         }
@@ -2937,14 +3047,14 @@ fn escape_config_string(s: &str) -> String {
 
 fn unescape_config_string(s: &str) -> Option<String> {
     let inner = s.strip_prefix('"')?.strip_suffix('"')?;
-    if inner.chars().count() > 256 {
+    if inner.len() > 256 * 4 {
         return None;
     }
     let mut out = String::with_capacity(inner.len());
     let mut chars = inner.chars();
     while let Some(c) = chars.next() {
         if c != '\\' {
-            if has_forbidden_text_char(&c.to_string()) {
+            if c.is_control() || is_invisible_char(c) {
                 return None;
             }
             out.push(c);
@@ -2963,7 +3073,7 @@ fn unescape_config_string(s: &str) -> Option<String> {
                 }
                 let code = u32::from_str_radix(&hex, 16).ok()?;
                 let decoded = char::from_u32(code)?;
-                if has_forbidden_text_char(&decoded.to_string()) {
+                if decoded.is_control() || is_invisible_char(decoded) {
                     return None;
                 }
                 out.push(decoded);
@@ -2975,13 +3085,15 @@ fn unescape_config_string(s: &str) -> Option<String> {
 }
 
 fn is_secret_config_key(key: &str) -> bool {
-    let k = key.to_ascii_lowercase();
+    // Judged on the folded key (separators/invisibles dropped,
+    // fullwidth folded) so a secret-looking name cannot hide
+    // behind spelling; values are never echoed either way.
+    let k = canonical_config_key(key);
     [
         "password",
         "passwd",
         "secret",
         "psk",
-        "private_key",
         "privatekey",
         "token",
         "credential",
@@ -3395,29 +3507,59 @@ impl AccessibilitySettings {
             // A caller that ignores the errors must not hold live
             // grants validation refused: drop the ungrantable
             // action and downgrade over-cap Allows to Ask.
+            // Restrictive direction on any error, generatively:
+            // a refused line may have been a non-canonical,
+            // overlong, or equals-less spelling of a deny /
+            // disable line whose permissive exact twin applied,
+            // so no silent Allow, destructive voice command, or
+            // screen flash survives a partial import.
             s.agent
                 .grants
                 .retain(|g| g.action != AgentAction::ChangeAgentPermissions);
             for g in &mut s.agent.grants {
-                g.permission = g.permission.most_restrictive(permission_cap(g.action));
+                g.permission = g
+                    .permission
+                    .most_restrictive(permission_cap(g.action))
+                    .most_restrictive(Permission::Ask);
             }
             s.agent.grants.truncate(MAX_GRANTS);
+            if s.agent.default_permission == Permission::Allow {
+                s.agent.default_permission = Permission::Ask;
+            }
+            s.mobility.voice_control.allow_destructive_commands = false;
+            s.hearing.flash_for_alerts = false;
         }
         (s, errors)
     }
 }
 
-/// Canonical form of a config key for duplicate detection. Grant
-/// keys go through the action parser so case/whitespace variants
-/// of the same action collide; other keys lowercase.
+/// Canonical form of a config key for duplicate detection,
+/// judged generatively over spelling: case, key separators
+/// (`.`, `_`, `-`, `/`, space), combining marks, and the whole
+/// invisible class are dropped, fullwidth ASCII folds to ASCII,
+/// and any other alphanumeric character is a wildcard position.
+/// A restrictive line spelled `agent-grant-read-screen-text`,
+/// with combining/invisible material, or in fullwidth therefore
+/// collides with the exact `agent.grant.read_screen_text` line
+/// instead of being skipped while a permissive twin stands.
+/// Benign keys differing only by separator spelling collide too;
+/// that is the disclosed fail-closed boundary.
 fn canonical_config_key(key: &str) -> String {
-    let lower = key.to_ascii_lowercase();
-    if let Some(action_name) = lower.strip_prefix("agent.grant.") {
-        if let Some(action) = AgentAction::parse(action_name) {
-            return format!("agent.grant.{}", action.as_str());
+    let mut out = String::with_capacity(key.len().min(128));
+    for c in key.chars() {
+        let c = match c {
+            '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+            _ => c,
+        };
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if c.is_alphanumeric() && !is_invisible_char(c) {
+            out.push('*');
         }
+        // Separators, combining marks, invisibles, and symbols
+        // are dropped key material.
     }
-    lower
+    out
 }
 
 /// Strict unsigned decimal, matching the validated numeric types:
@@ -3524,7 +3666,11 @@ fn apply_config_value(s: &mut AccessibilitySettings, key: &str, value: &str) -> 
         "vision.narrator.enabled" => set_bool!(v.narrator.enabled),
         "vision.narrator.start_at_sign_in" => set_bool!(v.narrator.start_at_sign_in),
         "vision.narrator.voice_id" => match unescape_config_string(value) {
-            Some(x) if x.chars().count() <= MAX_VOICE_ID_CHARS && !has_forbidden_text_char(&x) => {
+            Some(x)
+                if !char_count_over(&x, MAX_VOICE_ID_CHARS)
+                    && !has_forbidden_text_char(&x)
+                    && (x.is_empty() || (x.trim() == x && has_visible_alphanumeric(&x))) =>
+            {
                 v.narrator.voice_id = x;
                 true
             }
@@ -3638,7 +3784,9 @@ fn apply_config_value(s: &mut AccessibilitySettings, key: &str, value: &str) -> 
         }
         "mobility.voice_control.wake_phrase" => match unescape_config_string(value) {
             Some(x)
-                if x.chars().count() <= MAX_WAKE_PHRASE_CHARS && !has_forbidden_text_char(&x) =>
+                if !char_count_over(&x, MAX_WAKE_PHRASE_CHARS)
+                    && !has_forbidden_text_char(&x)
+                    && (x.is_empty() || (x.trim() == x && has_visible_alphanumeric(&x))) =>
             {
                 m.voice_control.wake_phrase = x;
                 true
@@ -4742,19 +4890,22 @@ pub fn apply_accessibility_with(
                 m.on_screen_keyboard,
             );
             let iface = "org.gnome.desktop.interface";
+            // Host legs receive validated-range values even from
+            // a forged struct; validate() refusal is not a
+            // licence to send an unbounded value to the host.
             a.gsettings(
                 runner,
                 "text scaling",
                 iface,
                 "text-scaling-factor",
-                &format!("{:.2}", f64::from(v.text_scale_pct) / 100.0),
+                &format!("{:.2}", f64::from(v.text_scale_pct.clamp(80, 225)) / 100.0),
             );
             a.gsettings(
                 runner,
                 "cursor size",
                 iface,
                 "cursor-size",
-                &v.cursor_size_px.to_string(),
+                &v.cursor_size_px.clamp(16, 128).to_string(),
             );
             a.gsettings_bool(
                 runner,
@@ -4781,7 +4932,10 @@ pub fn apply_accessibility_with(
                 "magnifier zoom",
                 "org.gnome.desktop.a11y.magnifier",
                 "mag-factor",
-                &format!("{:.2}", f64::from(v.magnifier.zoom_pct) / 100.0),
+                &format!(
+                    "{:.2}",
+                    f64::from(v.magnifier.zoom_pct.clamp(100, 1600)) / 100.0
+                ),
             );
             let kb = "org.gnome.desktop.a11y.keyboard";
             a.gsettings_bool(
@@ -4855,14 +5009,14 @@ pub fn apply_accessibility_with(
                 "text scale",
                 r"HKCU\Software\Microsoft\Accessibility",
                 "TextScaleFactor",
-                u32::from(v.text_scale_pct),
+                u32::from(v.text_scale_pct.clamp(80, 225)),
             );
             a.reg_dword(
                 runner,
                 "cursor base size",
                 r"HKCU\Control Panel\Cursors",
                 "CursorBaseSize",
-                u32::from(v.cursor_size_px),
+                u32::from(v.cursor_size_px.clamp(16, 128)),
             );
             a.reg_dword(
                 runner,
@@ -4931,7 +5085,7 @@ pub fn apply_accessibility_with(
                 "-float",
                 &format!(
                     "{:.2}",
-                    (f64::from(v.cursor_size_px) / 32.0).clamp(1.0, 4.0)
+                    (f64::from(v.cursor_size_px.clamp(16, 128)) / 32.0).clamp(1.0, 4.0)
                 ),
             );
             a.defaults_bool(
@@ -5807,5 +5961,134 @@ mod transition_tests {
         }
         assert!(s.agent.enabled);
         assert!(s.validate().is_ok());
+    }
+
+    #[test]
+    fn settings_accessibility_invisible_identity_folded_keys_bounded_sinks_pins() {
+        // Invisible/default-ignorable class judged alike: fillers
+        // that are alphanumeric, variation selectors, tag block,
+        // unassigned Specials, Braille blank.
+        for bad in [
+            '\u{115f}',
+            '\u{1160}',
+            '\u{3164}',
+            '\u{ffa0}',
+            '\u{2800}',
+            '\u{034f}',
+            '\u{17b4}',
+            '\u{180b}',
+            '\u{2065}',
+            '\u{fe0f}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{e0001}',
+            '\u{e0020}',
+            '\u{e01ef}',
+            '\u{e0fff}',
+        ] {
+            assert!(is_invisible_char(bad), "{bad:?}");
+            let mut s = AccessibilitySettings::default();
+            s.vision.narrator.enabled = true;
+            s.vision.narrator.voice_id = bad.to_string();
+            assert!(s.validate().is_err(), "invisible-only voice {bad:?}");
+            let mut s = AccessibilitySettings::default();
+            s.mobility.voice_control.enabled = true;
+            s.mobility.voice_control.require_wake_phrase = true;
+            s.mobility.voice_control.wake_phrase = format!("hey{bad}crabby");
+            assert!(s.validate().is_err(), "wake with {bad:?}");
+            // Bounded echo never renders the invisible raw.
+            assert!(!bounded_echo(&bad.to_string()).contains(bad));
+        }
+        // Punctuation/combining-only identities refuse; benign
+        // combining accent and internal-space twins stand exact.
+        for bad in ["---", "   ", "\u{0301}\u{0301}", " voice", "voice "] {
+            let mut s = AccessibilitySettings::default();
+            s.vision.narrator.voice_id = bad.into();
+            assert!(s.validate().is_err(), "voice {bad:?}");
+        }
+        let mut s = AccessibilitySettings::default();
+        s.vision.narrator.voice_id = "cafe\u{0301}-voice".into();
+        s.mobility.voice_control.wake_phrase = "hey crabby".into();
+        assert!(s.validate().is_ok());
+        assert_eq!(
+            AccessibilitySettings::parse(&s.serialize()).expect("round trip"),
+            s
+        );
+
+        // Folded config keys: a restrictive line in separator,
+        // case, combining, invisible, or fullwidth spelling
+        // collides with its exact permissive twin, and a partial
+        // import never keeps a silent Allow / destructive /
+        // flash enable.
+        for deny in [
+            "agent-grant-read-screen-text = deny",
+            "AGENT.GRANT.READ_SCREEN_TEXT = deny",
+            "agent.grant.read\u{0301}_screen_text = deny",
+            "agent.grant.read\u{200b}_screen_text = deny",
+            "ａｇｅｎｔ．ｇｒａｎｔ．ｒｅａｄ＿ｓｃｒｅｅｎ＿ｔｅｘｔ = deny",
+            "agent grant read screen text deny",
+        ] {
+            let text =
+                format!("agent.enabled = true\nagent.grant.read_screen_text = allow\n{deny}\n");
+            let (s, errors) = AccessibilitySettings::parse_lenient(&text);
+            assert!(!errors.is_empty(), "{deny}");
+            assert_ne!(
+                s.agent.decision(AgentAction::ReadScreenText, 100),
+                Permission::Allow,
+                "partial import kept Allow past {deny}"
+            );
+        }
+        // Benign exact config still applies and round-trips.
+        let text = "agent.enabled = true\nagent.grant.read_screen_text = allow\n";
+        let s = AccessibilitySettings::parse(text).expect("exact config");
+        assert_eq!(
+            s.agent.decision(AgentAction::ReadScreenText, 100),
+            Permission::Allow
+        );
+
+        // Bounded sinks: forged grant flood denies in decision,
+        // validates with capped errors, enum floods refuse.
+        let mut s = AccessibilitySettings::default();
+        s.agent.enabled = true;
+        s.agent.default_permission = Permission::Allow;
+        s.agent.grants = (0..100_000)
+            .map(|_| AgentGrant::new(AgentAction::ReadScreenText, Permission::Allow))
+            .collect();
+        assert_eq!(
+            s.agent.decision(AgentAction::ReadScreenText, 100),
+            Permission::Deny
+        );
+        assert!(s.validate().unwrap_err().len() <= MAX_VALIDATION_ERRORS);
+        assert!(Permission::parse(&"allow".repeat(100_000)).is_none());
+        assert!(AgentAction::parse(&"x".repeat(100_000)).is_none());
+        assert_eq!(Permission::parse(" Allow "), Some(Permission::Allow));
+
+        // Outcome label bounded for forged errors.
+        let outcome = TransitionOutcome::Invalid {
+            errors: (0..10_000)
+                .map(|_| ValidationError {
+                    field: "x",
+                    code: "y",
+                    message: "z".repeat(10_000),
+                })
+                .collect(),
+        };
+        assert!(outcome.label().len() <= 512);
+
+        // Executor clamps forged numerics to validated ranges.
+        let mut s = AccessibilitySettings::default();
+        s.vision.text_scale_pct = u16::MAX;
+        s.vision.cursor_size_px = u16::MAX;
+        s.vision.magnifier.zoom_pct = u16::MAX;
+        let out = apply_accessibility_with(
+            &crate::settings_backends::MockRunner::new(),
+            crate::settings_personalization::OsKind::Linux,
+            &s,
+        );
+        let flat: Vec<&String> = out.attempted.iter().flatten().collect();
+        assert!(flat.iter().any(|a| *a == "2.25"), "{flat:?}");
+        assert!(flat.iter().any(|a| *a == "128"), "{flat:?}");
+        assert!(flat.iter().any(|a| *a == "16.00"), "{flat:?}");
+        assert!(TESTING_BACKLOG_OWED.contains("chief/hardware"));
     }
 }

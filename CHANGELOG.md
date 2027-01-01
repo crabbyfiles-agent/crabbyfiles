@@ -27,6 +27,19 @@ AI-assisted. No new dependencies.
   and per-tool links; the seeded-suite floor rises 53 to 55 in the
   checker, `packaging/test-packaging.py`, and `docs/APP_MANIFEST.md`.
 
+### Browser: local meta-search hardening
+
+AI-assisted. No new dependencies.
+
+- Local meta-search engine fetches must stay on public
+  hosts on every hop (redirects to private/loopback
+  literals or names resolving private are refused),
+  result URLs are capped at the shared URL limit and
+  dropped when they carry control/bidi characters or no
+  host, `engine=none` clears earlier engine lines, and
+  the agent `list_local_search_engines` read is audited
+  (counts only) on success and refusal alike.
+
 ### Explorer: MP4/M4A/MOV tag editing
 
 AI-assisted. No new dependencies.
@@ -52,6 +65,115 @@ AI-assisted. No new dependencies.
   files report as audio. VM tests only;
   real-producer and Windows/macOS proof owed
   (docs/TESTING_BACKLOG.md).
+### Explorer: WAV RIFF INFO tag editing
+
+AI-assisted. No new dependencies.
+
+- WAV files gain editable Details-tab metadata through the
+  existing core properties dispatch: `LIST INFO` tags
+  (INAM/IART/IPRD/ICRD/ITRK/IGNR/IMUS/ICMT, IPRT and
+  ICMP/ICOM read as Track/Composer aliases) read, edited,
+  batch-edited and stripped, with preview surfacing the same
+  fields. Unknown INFO entries and all other chunks are
+  preserved byte-exact, and bytes past the declared RIFF end
+  (an ID3v1 trailer, appended junk) are carried verbatim
+  outside the RIFF container instead of being walked or
+  swallowed; INFO is created before the audio data when
+  absent; embedded `id3 ` chunks (every copy) are read as
+  fallback and kept in sync on edit; RIFX round-trips and
+  previews; INFO entry floods are capped; RF64/BW64 and
+  truncated/streaming chunks refuse rewrites by name.
+### Backup: exclude-pattern check in the job editor
+
+AI-assisted. No new dependencies.
+
+- The job editor now shows a live exclude pattern / warning
+  summary and a Check patterns dialog: `diagnose()` warnings
+  for the patterns as typed (duplicates kept, so the duplicate
+  diagnostic fires; saving still dedups) plus a live verdict
+  and trace for one test path, the same report
+  `--exclude-check` prints. Read-only, en/es/de/fr chrome,
+  modal semantic registration, Esc closes only the
+  sub-dialog, Enter in the test field never saves the job.
+  New render state `editor-exclude-check`.
+
+### Explorer: Send to (Desktop shortcut, Documents, compressed, mail, drives, custom)
+
+AI-assisted. No new dependencies.
+
+- Right-click → *Send to…* (also in the command palette)
+  sends the selection to a Desktop shortcut (`.lnk` on
+  Windows, `.desktop` elsewhere), a copy in Documents, a
+  compressed ZIP folder, a mail recipient (`.eml` draft with
+  attachments, opened in the mail client; files only, 25 MiB
+  cap), a removable drive, or a user-managed custom folder
+  (add the current folder with `A`, remove with Delete;
+  persisted in `send-to-destinations.txt`).
+- Core service `crates/core/src/send_to.rs`: planner with
+  typed refusals (empty selection, missing source/destination,
+  destination inside a source folder, mail folder/oversize),
+  collision-unique outputs that never overwrite, per-item
+  execution report.
+- Agent verb `files.send_to` (sources + destination folder +
+  kind), policy-validated like copy (granted roots,
+  credential-name denial, copy caps), undo trashes created
+  outputs, redo re-executes. Catalog pin 1305 → 1306.
+- Owed real-host proof (Windows `.lnk`/Desktop, removable
+  drive, mail client opening the draft) is recorded in
+  `docs/TESTING_BACKLOG.md`.
+- Review hardening: mail-draft body names are control-stripped
+  (no forged MIME parts), compressed entries with backslash
+  traversal names — including segments Win32 normalization
+  strips to `.`/`..` (`.. `, `...`, `.. .`, `. `) — are
+  refused, symlinked folders are skipped
+  (not walked) with partial archives kept, custom-destination
+  paths with newlines or leading/trailing whitespace of any
+  kind (tab, NBSP, …) round-trip escaped and the store saves
+  via a unique create-new temp, and agent copy caps apply in
+  aggregate across sources.
+### Notes: saved searches (smart folders)
+
+AI-assisted. No new dependencies.
+
+- Notes queries can now be saved as named smart folders:
+  sidebar Saved Searches section with live match counts,
+  "+ Save" / Ctrl+Shift+S stores the current query under a
+  name pre-filled from the query, clicking a row re-runs it
+  against the current library, and the Saved inspector
+  renames, updates to the current query, reorders and
+  deletes them (two-click; notes never touched). Editing
+  the query diverges from the active saved search.
+- Persistence as optional validated `saved-search` store
+  records (older v2 files load with none; corrupt records
+  refuse the store), En/Fr/De/Es chrome, keyboard/AT wiring,
+  demo seeds and a `saved-searches` render state.
+- Agent verbs `notes.list_saved_searches`,
+  `notes.run_saved_search`, `notes.create_saved_search`,
+  `notes.rename_saved_search`,
+  `notes.update_saved_search_query`,
+  `notes.delete_saved_search`,
+  `notes.duplicate_saved_search` and
+  `notes.move_saved_search` (catalog 1305 -> 1313), with
+  confirmation, audit (never the query text), undo tokens
+  (restore is gated, audited and fully validated against
+  forged/stale tokens), and match counts gated behind the
+  body grant. Live counts are count-only and cached in the
+  search index until it changes, never a full scored search
+  per sidebar row per frame.
+### Mail: sender allow/block list identity round-trip
+
+AI-assisted. No new dependencies.
+
+- Sender-list candidates now list only senders that
+  normalize as an entry, so a hostile sender is never
+  handed back display-cleaned as its benign twin to
+  block instead; entries with unicode whitespace are
+  refused alongside control/format characters, and the
+  agent facade returns entry/candidate identity verbatim
+  so it round-trips into plan/apply/remove (cleaning is
+  confined to display sinks). Entry/action/kind length
+  is capped before lowercasing and display cleaning
+  scans only a bounded prefix.
 
 ### Browser: appearance settings (accent palette + rail density)
 

@@ -403,8 +403,29 @@ Honest limits / not yet:
   <rel-path>...]` prints warnings plus a verdict and trace
   per path (trailing `/` means directory; absolute/`.`/`..`/
   backslash specs refused), exits 1 when a path is excluded
-  or a warning fires, and touches no disk; surfacing in the
-  GUI editor is still owed.
+  or a warning fires, and touches no disk. GUI editor
+  surfacing landed: the job editor shows a live pattern /
+  warning summary (patterns as typed, duplicates kept so the
+  duplicate diagnostic fires; saving still dedups) and a
+  Check patterns dialog with the same diagnostics plus a
+  live verdict and trace for one test path (trailing `/` =
+  directory, refused specs named), en/es/de/fr chrome,
+  modal in the semantic registry, Esc closes only the
+  sub-dialog. The Check patterns entry sits beside the
+  excludes field (reachable at every editor height); the
+  live summary strip shows only at dialog height >= 654px
+  where it clears the last field. The view is bounded
+  before materializing (borrowed pattern slices, 1,024-
+  pattern cap, capped lines/label/error echoes, oversized
+  SetText refused) and cached per change, never recomputed
+  per frame. Dialog lines lead with the verdict, deciding
+  pattern and summary (a refused spec leads with its error),
+  then warnings and the remaining trace, so the capped
+  drawn lines and semantic label always carry the answer;
+  the CLI keeps its warnings-first order. Core report
+  wording stays English, as with
+  the timeline report; real screen-reader + pointer proof
+  still owed (owner: chief, in docs/TESTING_BACKLOG.md).
 - **GUI limits.** No folder picker (paths typed or AT SetText);
   editor caret is end-of-field only, no selection model;
   cancellation is checked between files, so one huge file

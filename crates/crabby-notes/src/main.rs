@@ -32,6 +32,12 @@
 //! from templates, moves the selected note between notebooks,
 //! and renames/deletes tags and notebooks (two-click confirm;
 //! deleting a notebook unfiles its notes, never deletes them).
+//! Saved searches (smart folders) live in the sidebar under
+//! Saved Searches with live counts: "+ Save" (Ctrl+Shift+S)
+//! names and stores the current query, clicking a row re-runs
+//! it against the current library, and the Saved inspector
+//! renames, updates to the current query, reorders and deletes
+//! them (two-click confirm; notes are never touched).
 //!
 //! Keyboard / assistive tech: Tab and Shift+Tab move through
 //! every control (theme radios, sidebar views, New Notebook,
@@ -59,10 +65,11 @@ use crabby_notes::{
     load_or_create_store, load_prefs, load_sync_state, note_health, now_unix, orphan_notes,
     outgoing_links, parse_markdown, read_export_attachment, related_notes, relative_date,
     rename_note, restore_revision_rewriting_links, rewrite_inbound_links, save_prefs, save_store,
-    save_sync_state, slugify, sync_with_folder, tag_merge_suggestions, tr_chrome, ChromeKey,
-    DatePicker, EditorBuffer, Id, Locale, NoteTemplate, NotesPrefs, PanelPref, ReminderFreq,
-    ReminderRepeat, ReminderState, Resolution, SearchIndex, SortOrder, Span, Store, ThemePref,
-    View, WindowSize, MAX_ENEX_BYTES, WEEKDAY_HEADERS,
+    save_sync_state, saved_search_match_count, slugify, suggested_saved_search_name,
+    sync_with_folder, tag_merge_suggestions, tr_chrome, ChromeKey, DatePicker, EditorBuffer, Id,
+    Locale, NoteTemplate, NotesPrefs, PanelPref, ReminderFreq, ReminderRepeat, ReminderState,
+    Resolution, SearchIndex, SortOrder, Span, Store, ThemePref, View, WindowSize, MAX_ENEX_BYTES,
+    WEEKDAY_HEADERS,
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::chrome::hex;
@@ -614,6 +621,9 @@ enum Focus {
     /// Renaming a tag in the Organize panel (old name held in
     /// `App::tag_rename`, new name typed into `tag_input`).
     TagRename,
+    /// Naming a saved search in the Saved panel (create, or
+    /// rename when `App::saved_rename` is set).
+    SavedSearchName,
 }
 
 /// Inspector panels over the editor (History / Links / Library).
@@ -626,6 +636,8 @@ enum Panel {
     Remind,
     /// Leap-34 library health / tag taxonomy / hubs.
     Health,
+    /// Saved searches (smart folders) manager.
+    Saved,
 }
 
 impl Panel {
@@ -637,6 +649,7 @@ impl Panel {
             Panel::Organize => PanelPref::Organize,
             Panel::Remind => PanelPref::Remind,
             Panel::Health => PanelPref::Health,
+            Panel::Saved => PanelPref::Saved,
         }
     }
     fn from_pref(pref: PanelPref) -> Self {
@@ -647,6 +660,7 @@ impl Panel {
             PanelPref::Organize => Panel::Organize,
             PanelPref::Remind => Panel::Remind,
             PanelPref::Health => Panel::Health,
+            PanelPref::Saved => Panel::Saved,
         }
     }
 }
@@ -756,7 +770,7 @@ fn editor_header(editor: Rect) -> EditorHeader {
             body_y: 124.0,
             panel_y: 108.0,
         }
-    } else if w >= 500.0 {
+    } else if w >= 600.0 {
         EditorHeader {
             compact: true,
             title_w: (w - 56.0).max(120.0),
@@ -774,9 +788,9 @@ fn editor_header(editor: Rect) -> EditorHeader {
             meta_y: 104.0,
             chip_y: 112.0,
             tab_y: 140.0,
-            divider_y: 198.0,
-            body_y: 212.0,
-            panel_y: 206.0,
+            divider_y: 226.0,
+            body_y: 240.0,
+            panel_y: 234.0,
         }
     }
 }
@@ -897,6 +911,21 @@ struct App {
     /// Leap-34 armed tag merge (from, to); second click applies.
     health_merge_armed: Option<(String, String)>,
     confirm_delete_notebook: Option<Id>,
+    /// Saved search the current query came from (only shown
+    /// active while the query still matches it exactly).
+    active_saved: Option<Id>,
+    /// Name being typed in the Saved panel.
+    saved_name_input: String,
+    /// Saved search being renamed (None = creating).
+    saved_rename: Option<Id>,
+    /// Two-click delete confirmation armed in the Saved panel.
+    confirm_delete_saved: Option<Id>,
+    /// Saved panel paging (four rows per page).
+    saved_page: usize,
+    /// Sidebar saved-search rows recorded during draw.
+    saved_rects: Vec<(Rect, Id)>,
+    /// Sidebar "+ Save" chip recorded during draw.
+    save_search_rect: Option<Rect>,
     // Hit rects recorded during draw.
     nav_rects: Vec<(Rect, View)>,
     card_rects: Vec<(Rect, Id)>,
@@ -977,6 +1006,13 @@ impl App {
             confirm_delete_tag: None,
             health_merge_armed: None,
             confirm_delete_notebook: None,
+            active_saved: None,
+            saved_name_input: String::new(),
+            saved_rename: None,
+            confirm_delete_saved: None,
+            saved_page: 0,
+            saved_rects: Vec::new(),
+            save_search_rect: None,
             nav_rects: Vec::new(),
             card_rects: Vec::new(),
             checkbox_rects: Vec::new(),
@@ -1240,6 +1276,104 @@ impl App {
                 .iter()
                 .map(|h| h.note_id)
                 .collect()
+        }
+    }
+
+    /// The saved search currently in effect: the one the query
+    /// came from, while the query still matches it exactly.
+    /// Editing the query diverges (heading falls back to
+    /// Search results); editing it back re-activates.
+    fn active_saved_search(&self) -> Option<&crabby_notes::SavedSearch> {
+        let saved = self.store.saved_search(self.active_saved?)?;
+        (saved.query == self.query.trim()).then_some(saved)
+    }
+
+    /// Open a saved search: run its query against the current
+    /// library (membership is always live, nothing is filed).
+    fn open_saved_search(&mut self, id: Id) {
+        let Some(saved) = self.store.saved_search(id).cloned() else {
+            self.status = "That saved search no longer exists.".into();
+            return;
+        };
+        self.view = View::All;
+        self.query = saved.query.clone();
+        self.active_saved = Some(id);
+        self.list_scroll = 0;
+        self.focus = Focus::None;
+        self.panel = None;
+        let ids = self.visible_ids();
+        self.selected = ids.first().copied();
+        self.editor_scroll = 0.0;
+        self.sync_buffers();
+        self.status = format!(
+            "Saved search {}: {} matching note(s), live as notes change.",
+            saved.name,
+            ids.len()
+        );
+    }
+
+    /// Start saving the current query: Saved panel with the
+    /// name field pre-filled from the query, ready to edit.
+    fn begin_save_search(&mut self) {
+        if self.query.trim().is_empty() {
+            self.focus = Focus::Search;
+            self.status = "Type a search first, then save it as a smart folder.".into();
+            return;
+        }
+        self.saved_rename = None;
+        self.saved_name_input = self
+            .store
+            .unique_saved_search_name(&suggested_saved_search_name(&self.query));
+        self.panel = Some(Panel::Saved);
+        self.focus = Focus::SavedSearchName;
+        self.status = "Name this saved search, Enter saves it to the sidebar.".into();
+    }
+
+    /// Enter / Save button in the Saved panel name field:
+    /// create from the current query, or finish a rename.
+    fn confirm_saved_name(&mut self) {
+        let now = now_unix();
+        let name = self.saved_name_input.clone();
+        // On refusal keep the rename target, the typed name
+        // and focus, so Enter retries the same operation
+        // instead of silently turning a failed rename into a
+        // create (or discarding a refused create's name).
+        // Clear only on success.
+        let succeeded = if let Some(id) = self.saved_rename {
+            match self.store.rename_saved_search(id, &name, now) {
+                Ok(()) => {
+                    self.after_change(format!("Saved search renamed to {}.", name.trim()));
+                    true
+                }
+                Err(e) => {
+                    self.status = format!("Not renamed: {e}.");
+                    false
+                }
+            }
+        } else {
+            match self.store.create_saved_search(&name, &self.query, now) {
+                Ok(id) => {
+                    self.active_saved = Some(id);
+                    self.after_change(format!(
+                        "Saved search {} added to the sidebar.",
+                        name.trim()
+                    ));
+                    self.active_saved = Some(id);
+                    true
+                }
+                Err(e) => {
+                    self.status = format!("Not saved: {e}.");
+                    false
+                }
+            }
+        };
+        self.panel = Some(Panel::Saved);
+        if succeeded {
+            self.saved_rename = None;
+            self.saved_name_input.clear();
+            self.focus = Focus::None;
+        } else {
+            self.focus = Focus::SavedSearchName;
         }
     }
 
@@ -1646,6 +1780,16 @@ impl App {
                 self.buf_note = None;
                 self.sync_buffers();
             }
+            Some("saved-searches") => {
+                // First demo saved search open (live count in
+                // the sidebar) with the Saved manager panel.
+                if let Some(saved) = self.store.saved_searches.first().cloned() {
+                    self.open_saved_search(saved.id);
+                }
+                self.panel = Some(Panel::Saved);
+                self.status =
+                    "Saved searches: smart folders with live counts in the sidebar.".into();
+            }
             Some("new-note") => {
                 // The real "+ Note" action: an Untitled note with
                 // the title field focused for typing.
@@ -1873,6 +2017,87 @@ impl App {
                 self.panel = Some(Panel::Remind);
             }
             "panel:health" => self.panel = Some(Panel::Health),
+            "panel:saved" => self.panel = Some(Panel::Saved),
+            "saved:create" => self.confirm_saved_name(),
+            "saved-name" => {
+                self.focus = Focus::SavedSearchName;
+                self.panel = Some(Panel::Saved);
+            }
+            "saved-page:prev" => {
+                self.saved_page = self.saved_page.saturating_sub(1);
+                self.panel = Some(Panel::Saved);
+            }
+            "saved-page:next" => {
+                self.saved_page = self.saved_page.saturating_add(1);
+                self.panel = Some(Panel::Saved);
+            }
+            _ if id.starts_with("saved:") => {
+                let rest = &id["saved:".len()..];
+                if let Some((verb, n)) = rest.split_once(':') {
+                    if let Ok(saved_id) = n.parse::<Id>() {
+                        match verb {
+                            "open" => self.open_saved_search(saved_id),
+                            "rename" => {
+                                if let Some(saved) = self.store.saved_search(saved_id).cloned() {
+                                    self.saved_rename = Some(saved_id);
+                                    self.saved_name_input = saved.name;
+                                    self.focus = Focus::SavedSearchName;
+                                    self.panel = Some(Panel::Saved);
+                                    self.status =
+                                        "Type the new name, Enter renames it, Esc cancels.".into();
+                                }
+                            }
+                            "update" => {
+                                match self.store.update_saved_search_query(
+                                    saved_id,
+                                    &self.query.clone(),
+                                    now,
+                                ) {
+                                    Ok(()) => {
+                                        self.active_saved = Some(saved_id);
+                                        self.after_change(
+                                            "Saved search updated to the current query.",
+                                        );
+                                        self.active_saved = Some(saved_id);
+                                    }
+                                    Err(e) => self.status = format!("Not updated: {e}."),
+                                }
+                                self.panel = Some(Panel::Saved);
+                            }
+                            "delete" => {
+                                if self.confirm_delete_saved == Some(saved_id) {
+                                    self.confirm_delete_saved = None;
+                                    let name = self
+                                        .store
+                                        .saved_search(saved_id)
+                                        .map(|s| s.name.clone())
+                                        .unwrap_or_default();
+                                    if self.store.delete_saved_search(saved_id) {
+                                        if self.active_saved == Some(saved_id) {
+                                            self.active_saved = None;
+                                        }
+                                        self.after_change(format!(
+                                            "Saved search {name} deleted; notes untouched."
+                                        ));
+                                    }
+                                } else {
+                                    self.confirm_delete_saved = Some(saved_id);
+                                    self.status = "Click Delete again to remove this saved search (notes are never deleted).".into();
+                                }
+                                self.panel = Some(Panel::Saved);
+                            }
+                            "up" | "down" => {
+                                let delta = if verb == "up" { -1 } else { 1 };
+                                if self.store.move_saved_search(saved_id, delta) {
+                                    self.after_change("Saved search order updated.");
+                                }
+                                self.panel = Some(Panel::Saved);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
             _ if id.starts_with("tagmerge:") => {
                 let rest = &id["tagmerge:".len()..];
                 if let Some((from, to)) = rest.split_once('>') {
@@ -2529,6 +2754,7 @@ impl App {
             "import-path" => self.focus = Focus::ImportPath,
             "sync-path" => self.focus = Focus::SyncPath,
             "reminder-at" => self.focus = Focus::ReminderAt,
+            "saved-name" => self.focus = Focus::SavedSearchName,
             "add-tag" => {
                 if self.focus != Focus::Tag {
                     self.tag_input.clear();
@@ -2566,6 +2792,12 @@ impl App {
                 || id.starts_with("view:")
                 || id.starts_with("note:")
                 || id.starts_with("panel:")
+                // Sidebar saved-search rows (saved:<id>) follow
+                // focus like views; panel buttons
+                // (saved:open:<id> etc.) must not.
+                || id
+                    .strip_prefix("saved:")
+                    .is_some_and(|n| n.parse::<Id>().is_ok())
             {
                 self.activate(&id);
             }
@@ -2601,6 +2833,7 @@ impl App {
                         | Focus::ImportPath
                         | Focus::SyncPath
                         | Focus::ReminderAt
+                        | Focus::SavedSearchName
                 ) {
                     self.confirm_field();
                 }
@@ -2628,6 +2861,7 @@ impl App {
                         | Focus::ImportPath
                         | Focus::SyncPath
                         | Focus::ReminderAt
+                        | Focus::SavedSearchName
                 ) && !(self.focus == Focus::Search && matches!(key, Key::Up | Key::Down)) =>
             {
                 // Up/Down in search keep moving the note
@@ -2800,6 +3034,16 @@ impl App {
             }
             return;
         }
+        if id == "save-search" {
+            self.begin_save_search();
+            return;
+        }
+        if let Some(n) = id.strip_prefix("saved:") {
+            if let Ok(saved_id) = n.parse::<Id>() {
+                self.open_saved_search(saved_id);
+            }
+            return;
+        }
         if let Some(n) = id.strip_prefix("note:") {
             if let Ok(note_id) = n.parse::<Id>() {
                 self.select(note_id);
@@ -2862,6 +3106,7 @@ impl App {
                             || id.starts_with("tag-rename:")
                             || id.starts_with("tag-delete:")
                             || id.starts_with("notebook-delete:")
+                            || id.starts_with("saved")
                             || id == "export-all"
                             || id == "export-notebook"
                             || id == "export-enex"
@@ -2920,6 +3165,13 @@ impl App {
                 for ch in s.chars() {
                     if !ch.is_control() && ch != ' ' {
                         self.tag_input.push(ch);
+                    }
+                }
+            }
+            Focus::SavedSearchName => {
+                for ch in s.chars() {
+                    if !ch.is_control() && self.saved_name_input.len() < 512 {
+                        self.saved_name_input.push(ch);
                     }
                 }
             }
@@ -2987,6 +3239,9 @@ impl App {
             }
             Focus::TagRename => {
                 self.tag_input.pop();
+            }
+            Focus::SavedSearchName => {
+                self.saved_name_input.pop();
             }
             Focus::ImportPath => {
                 self.import_path.pop();
@@ -3057,6 +3312,9 @@ impl App {
                 }
                 self.tag_input.clear();
                 self.focus = Focus::None;
+            }
+            Focus::SavedSearchName => {
+                self.confirm_saved_name();
             }
             Focus::ImportPath => {
                 self.focus = Focus::None;
@@ -3162,6 +3420,12 @@ fn panel_label(app: &App, id: &str) -> String {
         "picker:minute-down" => "15 minutes earlier".into(),
         "picker:minute-up" => "15 minutes later".into(),
         "panel:close" => "Close inspector panel".into(),
+        "panel:saved" => "Saved searches inspector".into(),
+        "panel:health" => "Library health inspector".into(),
+        "saved:create" => "Save this search".into(),
+        "saved-name" => format!("Saved search name, {}", app.saved_name_input),
+        "saved-page:prev" => "Previous saved searches page".into(),
+        "saved-page:next" => "Next saved searches page".into(),
         "rev:snapshot" => "Snapshot now".into(),
         "export-all" => "Export all notes as markdown".into(),
         "export-notebook" => "Export notebook live notes as markdown".into(),
@@ -3171,6 +3435,27 @@ fn panel_label(app: &App, id: &str) -> String {
         "sync-path" => format!("Sync folder path, {}", app.sync_path),
         "sync-folder" => "Sync with folder".into(),
         _ => {
+            if let Some(rest) = id.strip_prefix("saved:") {
+                if let Some((verb, n)) = rest.split_once(':') {
+                    let name = n
+                        .parse::<Id>()
+                        .ok()
+                        .and_then(|sid| app.store.saved_search(sid))
+                        .map(|s| s.name.clone())
+                        .unwrap_or_else(|| "saved search".into());
+                    return match verb {
+                        "open" => format!("Open saved search {name}"),
+                        "rename" => format!("Rename saved search {name}"),
+                        "update" => {
+                            format!("Update saved search {name} to the current query")
+                        }
+                        "delete" => format!("Delete saved search {name}"),
+                        "up" => format!("Move saved search {name} up"),
+                        "down" => format!("Move saved search {name} down"),
+                        _ => format!("Saved search {name}"),
+                    };
+                }
+            }
             if let Some(date) = id.strip_prefix("picker:day:") {
                 return format!("Pick {date} for the reminder");
             }
@@ -3317,6 +3602,34 @@ fn register_hits(app: &mut App, w: f32, h: f32) {
         app.hits
             .push_semantic(r, "new-notebook", HitMeta::button("New notebook"));
     }
+    // Sidebar saved searches: one roving list like the views.
+    for (rect, saved_id) in app.saved_rects.clone() {
+        let Some(saved) = app.store.saved_search(saved_id).cloned() else {
+            continue;
+        };
+        let count = saved_search_match_count(&app.index, &saved);
+        let active = app.active_saved_search().map(|s| s.id) == Some(saved_id);
+        app.hits.push_semantic(
+            rect,
+            format!("saved:{saved_id}"),
+            HitMeta::button(format!(
+                "Saved search {}, {} {}",
+                saved.name,
+                count,
+                if count == 1 { "note" } else { "notes" }
+            ))
+            .role(ui::Role::ListItem)
+            .selected(active)
+            .group("Saved searches"),
+        );
+    }
+    if let Some(r) = app.save_search_rect {
+        app.hits.push_semantic(
+            r,
+            "save-search",
+            HitMeta::button("Save current search as a smart folder").shortcut("Ctrl+Shift+S"),
+        );
+    }
     app.hits.push_semantic(
         new_note_rect(l.list),
         "new-note",
@@ -3429,17 +3742,11 @@ fn register_hits(app: &mut App, w: f32, h: f32) {
             }
         }
         // Inspector tabs: tab group, active tab selected.
-        for (label, panel, id) in [
-            (app.tr(ChromeKey::History), Panel::History, "panel:history"),
-            (app.tr(ChromeKey::Links), Panel::Links, "panel:links"),
-            (app.tr(ChromeKey::Library), Panel::Library, "panel:library"),
-            (
-                app.tr(ChromeKey::Organize),
-                Panel::Organize,
-                "panel:organize",
-            ),
-            (app.tr(ChromeKey::Remind), Panel::Remind, "panel:remind"),
-        ] {
+        let tab_labels: Vec<(String, Panel, &'static str)> = panel_tab_labels(app)
+            .into_iter()
+            .map(|(label, panel, id)| (label.to_string(), panel, id))
+            .collect();
+        for (label, panel, id) in tab_labels {
             if let Some((rect, _)) = app.panel_rects.iter().find(|(_, pid)| pid == id) {
                 let rect = *rect;
                 app.hits.push_semantic(
@@ -3504,7 +3811,7 @@ fn register_hits(app: &mut App, w: f32, h: f32) {
             }
             let label = panel_label(app, &id);
             let mut meta = HitMeta::button(label);
-            if id == "import-path" || id == "sync-path" {
+            if id == "import-path" || id == "sync-path" || id == "saved-name" {
                 meta = meta.role(ui::Role::TextField);
             }
             app.hits.push_semantic(rect, id, meta);
@@ -3904,6 +4211,102 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &P
         y += nav_row_h() + 4.0;
     }
 
+    y += 12.0;
+    // Saved searches (smart folders): live counts, click to
+    // re-run. Skipped on short windows like Tags.
+    let show_saved = y + 22.0 + nav_row_h() <= bottom_limit;
+    app.saved_rects.clear();
+    app.save_search_rect = None;
+    if show_saved {
+        section_label(text, p, pal, x, y + 10.0, app.tr(ChromeKey::SavedSearches));
+        let chip_label = app.tr(ChromeKey::SaveSearch);
+        let chip_w = text.width(chip_label, 11.5) + 20.0;
+        let chip = Rect::new(l.sidebar.right() - 12.0 - chip_w, y - 4.0, chip_w, 24.0);
+        app.save_search_rect = Some(chip);
+        p.rounded_rect(
+            chip,
+            design::RADIUS_PILL,
+            if chip.contains(app.hover) {
+                pal.hover
+            } else {
+                pal.chip
+            },
+        );
+        p.border(chip, design::RADIUS_PILL, 1.0, pal.divider);
+        text.draw_bold(
+            p,
+            chip_label,
+            chip.x() + 10.0,
+            chip.center().y + 4.0,
+            11.5,
+            pal.on_chrome,
+        );
+    }
+    y += 22.0;
+    if show_saved && app.store.saved_searches.is_empty() {
+        text.draw(
+            p,
+            app.tr(ChromeKey::NoSavedSearches),
+            x + 8.0,
+            y + 18.0,
+            12.5,
+            pal.on_chrome_muted,
+        );
+        y += 30.0;
+    }
+    if show_saved {
+        let saved_list = app.store.saved_searches.clone();
+        for saved in saved_list.iter().take(6) {
+            if y + nav_row_h() > bottom_limit {
+                break;
+            }
+            let r = Rect::new(
+                l.sidebar.x() + 10.0,
+                y,
+                l.sidebar.width() - 20.0,
+                nav_row_h(),
+            );
+            let active = app.active_saved_search().map(|s| s.id) == Some(saved.id);
+            if active {
+                p.shadow(r, design::RADIUS_ROW, Point::new(0.0, 2.0), 6.0, pal.shadow);
+                p.rounded_rect(r, design::RADIUS_ROW, pal.active_pill);
+            } else if r.contains(app.hover) {
+                p.rounded_rect(r, design::RADIUS_ROW, pal.hover);
+            }
+            let row_ink = if active { pal.on_accent } else { pal.on_chrome };
+            let row_muted = if active {
+                pal.on_accent
+            } else {
+                pal.on_chrome_muted
+            };
+            icon(
+                p,
+                Icon::Search,
+                Point::new(r.x() + 20.0, r.center().y),
+                8.0,
+                row_ink,
+            );
+            let label = text.fit(&saved.name, 13.5, r.width() - 84.0);
+            if active {
+                text.draw_bold(p, &label, r.x() + 38.0, r.center().y + 4.5, 13.5, row_ink)
+            } else {
+                text.draw(p, &label, r.x() + 38.0, r.center().y + 4.5, 13.5, row_ink)
+            };
+            let count = saved_search_match_count(&app.index, saved).to_string();
+            let cw = text.width(&count, 12.0);
+            text.draw(
+                p,
+                &count,
+                r.right() - cw - 12.0,
+                r.center().y + 4.0,
+                12.0,
+                row_muted,
+            );
+            app.saved_rects.push((r, saved.id));
+            y += nav_row_h() + 4.0;
+        }
+    }
+
     // Archived / Trash pinned to the bottom of the sidebar.
     let bottom = l.sidebar.bottom() - (nav_row_h() * 2.0 + 20.0);
     p.fill_rect(
@@ -3950,7 +4353,9 @@ fn draw_list(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal,
     app.card_rects.clear();
 
     let searching = !app.query.trim().is_empty();
-    let heading = if searching {
+    let heading = if let Some(saved) = app.active_saved_search() {
+        saved.name.clone()
+    } else if searching {
         app.tr(ChromeKey::SearchResults).to_string()
     } else {
         match &app.view {
@@ -4635,7 +5040,7 @@ fn draw_editor(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
 
 // ---------- inspector panels (History / Links / Library) ----------
 
-fn panel_tab_labels(app: &App) -> [(&str, Panel, &'static str); 6] {
+fn panel_tab_labels(app: &App) -> [(&str, Panel, &'static str); 7] {
     [
         (app.tr(ChromeKey::History), Panel::History, "panel:history"),
         (app.tr(ChromeKey::Links), Panel::Links, "panel:links"),
@@ -4647,9 +5052,10 @@ fn panel_tab_labels(app: &App) -> [(&str, Panel, &'static str); 6] {
         ),
         (app.tr(ChromeKey::Remind), Panel::Remind, "panel:remind"),
         ("Health", Panel::Health, "panel:health"),
+        (app.tr(ChromeKey::SavedTab), Panel::Saved, "panel:saved"),
     ]
 }
-/// Painted width of all six inspector tabs incl. gaps, so the
+/// Painted width of all inspector tabs incl. gaps, so the
 /// tag row can reserve it in wide mode instead of sliding
 /// under the tabs.
 fn panel_tabs_width(app: &App, text: &Text) -> f32 {
@@ -4657,7 +5063,7 @@ fn panel_tabs_width(app: &App, text: &Text) -> f32 {
         .iter()
         .map(|(label, _, _)| text.width(label, 11.5) + 20.0)
         .sum::<f32>()
-        + 8.0 * 5.0
+        + 8.0 * 6.0
 }
 
 /// History / Links / Library chips at the right of the tag row
@@ -4849,6 +5255,7 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
         Panel::Organize => app.tr(ChromeKey::Organize),
         Panel::Remind => app.tr(ChromeKey::Reminders),
         Panel::Health => app.tr(ChromeKey::LibraryHealth),
+        Panel::Saved => app.tr(ChromeKey::SavedSearches),
     };
     text.draw_bold(p, title, r.x() + 18.0, r.y() + 30.0, 16.0, pal.ink);
     let close = Rect::new(r.right() - 80.0, r.y() + 12.0, 62.0, 28.0);
@@ -6020,6 +6427,202 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
                 },
             );
         }
+        Panel::Saved => {
+            // Save the current query under a name (pre-filled
+            // from the query), then manage existing saved
+            // searches: open / rename / update to the current
+            // query / reorder / delete. Counts are live.
+            panel_heading(
+                text,
+                p,
+                x,
+                y + 8.0,
+                if app.saved_rename.is_some() {
+                    app.tr(ChromeKey::Rename)
+                } else {
+                    app.tr(ChromeKey::SaveCurrentSearch)
+                },
+                pal,
+            );
+            y += 18.0;
+            let query_preview = if app.query.trim().is_empty() {
+                "Type a search in the list first; it becomes the smart folder query.".to_string()
+            } else {
+                format!("Query: {}", app.query.trim())
+            };
+            text.draw(
+                p,
+                &text.fit(&query_preview, 11.5, inner_w),
+                x,
+                y + 12.0,
+                11.5,
+                pal.muted,
+            );
+            y += 22.0;
+            let field = Rect::new(x, y, inner_w, 34.0);
+            p.rounded_rect(field, 8.0, pal.field);
+            p.border(
+                field,
+                8.0,
+                if app.focus == Focus::SavedSearchName {
+                    2.0
+                } else {
+                    1.0
+                },
+                if app.focus == Focus::SavedSearchName {
+                    CRAB
+                } else {
+                    pal.border
+                },
+            );
+            let name_shown = if app.saved_name_input.is_empty() {
+                app.tr(ChromeKey::SavedSearchName).to_string()
+            } else if app.focus == Focus::SavedSearchName {
+                format!("{}|", app.saved_name_input)
+            } else {
+                app.saved_name_input.clone()
+            };
+            text.draw(
+                p,
+                &text.fit(&name_shown, 12.5, inner_w - 20.0),
+                x + 10.0,
+                y + 22.0,
+                12.5,
+                if app.saved_name_input.is_empty() {
+                    pal.faint
+                } else {
+                    pal.ink
+                },
+            );
+            app.panel_rects.push((field, "saved-name".into()));
+            y += 42.0;
+            panel_button(
+                app,
+                text,
+                p,
+                Rect::new(x, y, inner_w, 34.0),
+                if app.saved_rename.is_some() {
+                    app.tr(ChromeKey::Rename)
+                } else {
+                    app.tr(ChromeKey::SaveCurrentSearch)
+                },
+                "saved:create".into(),
+                pal,
+                !app.query.trim().is_empty() || app.saved_rename.is_some(),
+            );
+            y += 48.0;
+            panel_heading(text, p, x, y + 8.0, app.tr(ChromeKey::SavedSearches), pal);
+            y += 18.0;
+            let saved_list = app.store.saved_searches.clone();
+            if saved_list.is_empty() {
+                text.draw(
+                    p,
+                    app.tr(ChromeKey::NoSavedSearches),
+                    x,
+                    y + 14.0,
+                    12.0,
+                    pal.muted,
+                );
+                y += 24.0;
+            }
+            let saved_pages = saved_list.len().div_ceil(4).max(1);
+            app.saved_page = app.saved_page.min(saved_pages - 1);
+            for saved in saved_list.iter().skip(app.saved_page * 4).take(4) {
+                let count = saved_search_match_count(&app.index, saved);
+                text.draw_bold(
+                    p,
+                    &text.fit(&format!("{} ({count})", saved.name), 12.5, inner_w - 8.0),
+                    x,
+                    y + 14.0,
+                    12.5,
+                    pal.ink,
+                );
+                text.draw(
+                    p,
+                    &text.fit(&saved.query, 11.0, inner_w - 8.0),
+                    x,
+                    y + 30.0,
+                    11.0,
+                    pal.muted,
+                );
+                y += 38.0;
+                // Two rows of three so Rename/Update labels
+                // never truncate at panel width.
+                let bw = (inner_w - 16.0) / 3.0;
+                for (i, (label, verb)) in [
+                    (app.tr(ChromeKey::Open), "open"),
+                    (app.tr(ChromeKey::Rename), "rename"),
+                    (app.tr(ChromeKey::UpdateToCurrent), "update"),
+                    (
+                        if app.confirm_delete_saved == Some(saved.id) {
+                            app.tr(ChromeKey::ConfirmDelete)
+                        } else {
+                            app.tr(ChromeKey::Delete)
+                        },
+                        "delete",
+                    ),
+                    (app.tr(ChromeKey::MoveUp), "up"),
+                    (app.tr(ChromeKey::MoveDown), "down"),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    panel_button(
+                        app,
+                        text,
+                        p,
+                        Rect::new(
+                            x + (i % 3) as f32 * (bw + 8.0),
+                            y + (i / 3) as f32 * 38.0,
+                            bw,
+                            30.0,
+                        ),
+                        label,
+                        format!("saved:{verb}:{}", saved.id),
+                        pal,
+                        *verb == "delete" && app.confirm_delete_saved == Some(saved.id),
+                    );
+                }
+                y += 78.0;
+            }
+            if saved_pages > 1 {
+                let bw = (inner_w - 8.0) / 3.0;
+                panel_button(
+                    app,
+                    text,
+                    p,
+                    Rect::new(x, y, bw, 30.0),
+                    app.tr(ChromeKey::Previous),
+                    "saved-page:prev".into(),
+                    pal,
+                    false,
+                );
+                text.draw(
+                    p,
+                    &format!(
+                        "{} / {} ({} {})",
+                        app.saved_page + 1,
+                        saved_pages,
+                        saved_list.len(),
+                        app.tr(ChromeKey::SavedSearchesCount)
+                    ),
+                    x + bw + 8.0,
+                    y + 20.0,
+                    11.5,
+                    pal.muted,
+                );
+                panel_button(
+                    app,
+                    text,
+                    p,
+                    Rect::new(x + inner_w - bw, y, bw, 30.0),
+                    app.tr(ChromeKey::Next),
+                    "saved-page:next".into(),
+                    pal,
+                    false,
+                );
+            }
+        }
         Panel::Health => {
             // Leap-34: health score, issue rows (click to go
             // to the note), tag merge suggestions (two-click
@@ -6649,11 +7252,13 @@ Edits autosave. \"+ Notebook\" creates a notebook (type to rename),
 clicking away) rewrites inbound [[wiki links]] to the new title.
 Env CRABBY_NOTES_RENDER_STATE=edit|tag|history|links|rename|restore-links|
  library|export|export-notebook|import|sync|locale-fr|search|search-filters|phrase-search|archived|notebook|no-matches|a11y-focus|pinned|trash|
-tag-view|unfiled|new-note|organize|sort-title|template
+tag-view|unfiled|new-note|organize|sort-title|template|saved-searches
 renders those states for screenshots.
-History / Links / Library / Organize chips open inspector panels
-(revision restore/copy/pin, link health, export all, sort order,
-templates, move/tag/notebook management; Ctrl+O opens Organize).
+History / Links / Library / Organize / Saved chips open inspector
+panels (revision restore/copy/pin, link health, export all, sort
+order, templates, move/tag/notebook management, saved-search
+management; Ctrl+O opens Organize, Ctrl+Shift+S saves the current
+search as a smart folder in the sidebar).
 Keyboard: Tab/Shift+Tab move focus through every control,
 arrows move within view/note/theme/panel-tab groups,
 Enter/Space activates the focused control.
@@ -7158,6 +7763,11 @@ fn main() {
                             app.focus = Focus::Search;
                             app.focus_control("search");
                         }
+                        Key::Char(c)
+                            if primary && modifiers.shift && c.eq_ignore_ascii_case(&'s') =>
+                        {
+                            app.begin_save_search()
+                        }
                         Key::Char(c) if primary && c.eq_ignore_ascii_case(&'s') => app.save_now(),
                         Key::Char(c)
                             if primary && c.eq_ignore_ascii_case(&'z') && !modifiers.shift =>
@@ -7202,6 +7812,8 @@ fn main() {
                             app.tag_rename = None;
                             app.confirm_delete_tag = None;
                             app.confirm_delete_notebook = None;
+                            app.confirm_delete_saved = None;
+                            app.saved_rename = None;
                             app.confirm_purge = None;
                             app.focus = Focus::None;
                         }
@@ -7221,6 +7833,7 @@ fn main() {
                                 app.focus,
                                 Focus::Tag
                                     | Focus::TagRename
+                                    | Focus::SavedSearchName
                                     | Focus::Notebook(_)
                                     | Focus::ImportPath
                                     | Focus::SyncPath
@@ -7573,7 +8186,7 @@ mod gui_wiring_tests {
                 .filter(|(_, id)| id.starts_with("panel:") && id != "panel:bg")
                 .map(|(r, _)| *r)
                 .collect();
-            assert_eq!(tabs.len(), 6, "{w}x{h} inspector tabs");
+            assert_eq!(tabs.len(), 7, "{w}x{h} inspector tabs");
             for (i, r) in tabs.iter().enumerate() {
                 assert!(
                     r.x() >= l.editor.x() && r.right() <= l.editor.right() + 0.5,
@@ -7666,6 +8279,16 @@ mod gui_wiring_tests {
         assert_eq!(app.a11y.focused_id(), Some("view:all"));
         tab(&mut app);
         assert_eq!(app.a11y.focused_id(), Some("new-notebook"));
+        // Sidebar saved searches (roving group, selected
+        // member first) then the "+ Save" chip.
+        let first_saved = app.store.saved_searches[0].id;
+        tab(&mut app);
+        assert_eq!(
+            app.a11y.focused_id(),
+            Some(format!("saved:{first_saved}").as_str())
+        );
+        tab(&mut app);
+        assert_eq!(app.a11y.focused_id(), Some("save-search"));
         tab(&mut app);
         assert_eq!(app.a11y.focused_id(), Some("new-note"));
         tab(&mut app);
@@ -8176,6 +8799,127 @@ mod gui_wiring_tests {
                 .as_deref(),
             Some("2027-01-15 08:00 UTC")
         );
+    }
+
+    #[test]
+    fn saved_search_sidebar_panel_and_divergence_flows() {
+        let mut app = demo_app();
+        assert_eq!(app.store.saved_searches.len(), 2, "demo seeds");
+        // Save the current query through the panel name field.
+        app.query = "#release".into();
+        app.begin_save_search();
+        assert_eq!(app.panel, Some(Panel::Saved));
+        assert_eq!(app.focus, Focus::SavedSearchName);
+        assert_eq!(app.saved_name_input, "#release");
+        app.saved_name_input = "Release work".into();
+        app.confirm_field();
+        let id = app.store.saved_search_by_name("Release work").unwrap().id;
+        assert_eq!(app.active_saved, Some(id));
+        assert_eq!(app.visible_ids().len(), 1);
+        // Duplicate name is refused with a status, not a crash,
+        // and the typed name + focus survive so Enter retries
+        // the create instead of discarding it.
+        app.begin_save_search();
+        app.saved_name_input = "release work".into();
+        app.confirm_field();
+        assert!(app.status.starts_with("Not saved"), "{}", app.status);
+        assert_eq!(app.saved_name_input, "release work", "name kept on error");
+        assert_eq!(app.saved_rename, None);
+        assert_eq!(app.focus, Focus::SavedSearchName);
+        app.saved_name_input = "Release retry".into();
+        app.confirm_field();
+        assert!(app.store.saved_search_by_name("Release retry").is_some());
+        assert_eq!(app.saved_name_input, "", "cleared only on success");
+        app.panel = None;
+        // Opening from the sidebar id re-runs the query live.
+        app.query.clear();
+        app.activate(&format!("saved:{id}"));
+        assert_eq!(app.query, "#release");
+        assert!(app.active_saved_search().is_some());
+        // Editing the query diverges; editing back re-activates.
+        app.focus = Focus::Search;
+        app.type_text(" markdown");
+        assert!(app.active_saved_search().is_none());
+        for _ in 0.." markdown".len() {
+            app.backspace();
+        }
+        assert!(app.active_saved_search().is_some());
+        // Update to a new current query, rename, reorder.
+        app.query = "has:checklist".into();
+        app.panel_action(&format!("saved:update:{id}"));
+        assert_eq!(app.store.saved_search(id).unwrap().query, "has:checklist");
+        app.panel_action(&format!("saved:rename:{id}"));
+        assert_eq!(app.focus, Focus::SavedSearchName);
+        app.saved_name_input = "Checklist notes".into();
+        app.confirm_field();
+        assert_eq!(app.store.saved_search(id).unwrap().name, "Checklist notes");
+        // A refused rename keeps its target and typed name:
+        // retrying renames the same saved search, it does not
+        // create a new one from the current query.
+        let other_name = app
+            .store
+            .saved_searches
+            .iter()
+            .find(|s| s.id != id)
+            .unwrap()
+            .name
+            .clone();
+        let count_before = app.store.saved_searches.len();
+        app.panel_action(&format!("saved:rename:{id}"));
+        app.saved_name_input = other_name.clone();
+        app.confirm_field();
+        assert!(app.status.starts_with("Not renamed"), "{}", app.status);
+        assert_eq!(app.saved_rename, Some(id), "rename target kept on error");
+        assert_eq!(app.saved_name_input, other_name, "typed name kept");
+        assert_eq!(app.focus, Focus::SavedSearchName);
+        app.saved_name_input = "Checklist queue".into();
+        app.confirm_field();
+        assert_eq!(app.store.saved_search(id).unwrap().name, "Checklist queue");
+        assert_eq!(app.store.saved_searches.len(), count_before, "no create");
+        assert_eq!(app.saved_rename, None);
+        let order_before: Vec<Id> = app.store.saved_searches.iter().map(|s| s.id).collect();
+        app.panel_action(&format!("saved:up:{id}"));
+        assert_ne!(
+            app.store
+                .saved_searches
+                .iter()
+                .map(|s| s.id)
+                .collect::<Vec<_>>(),
+            order_before
+        );
+        // Two-click delete; notes untouched.
+        let notes_before = app.store.notes.len();
+        app.panel_action(&format!("saved:delete:{id}"));
+        assert!(app.store.saved_search(id).is_some(), "first click arms");
+        app.panel_action(&format!("saved:delete:{id}"));
+        assert!(app.store.saved_search(id).is_none());
+        assert_eq!(app.store.notes.len(), notes_before);
+        // Empty query cannot start a save.
+        app.query.clear();
+        app.begin_save_search();
+        assert_eq!(app.focus, Focus::Search);
+        // Sidebar rows + chip publish in the a11y tree, and the
+        // Saved panel controls carry labels.
+        let mut app = drawn_app();
+        app.panel = Some(Panel::Saved);
+        let text = Text::load();
+        let mut fb = Framebuffer::new(1440, 900);
+        draw(&mut app, &text, &mut fb, 1440.0, 900.0, 1.0);
+        let (node, _gen) = app.a11y_shared.snapshot();
+        let node = node.expect("a11y tree published");
+        let first = app.store.saved_searches[0].id;
+        assert!(node.find_by_action_id(&format!("saved:{first}")).is_some());
+        assert!(node.find_by_action_id("save-search").is_some());
+        assert!(node.find_by_action_id("panel:saved").is_some());
+        assert!(node.find_by_action_id("saved:create").is_some());
+        assert!(node
+            .find_by_action_id(&format!("saved:open:{first}"))
+            .is_some());
+        // Render state opens a saved search with the manager.
+        let mut app = demo_app();
+        app.apply_render_state(Some("saved-searches"));
+        assert_eq!(app.panel, Some(Panel::Saved));
+        assert!(app.active_saved_search().is_some());
     }
 
     #[test]
