@@ -2586,6 +2586,372 @@ pub fn demo_wm() -> Wm {
     wm
 }
 
+// ---------- model digest & diff (counts only) ----------
+
+/// Most windows one digest/diff pass will scan. A forged
+/// model can hold far more than [`MAX_WINDOWS`]; the pass
+/// reports `truncated` instead of hashing an unbounded
+/// list for a diagnostics summary.
+pub const MAX_DIGEST_WINDOWS: usize = 8192;
+/// Most workspaces/monitors one digest/diff pass scans.
+pub const MAX_DIGEST_CONTAINERS: usize = 512;
+
+/// Counts-only snapshot of a [`Wm`], safe to log: no
+/// titles, app names, or workspace/monitor names, only
+/// tallies, categories, and aggregate geometry, so a
+/// forged model cannot make a summary echo hostile text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WmDigest {
+    pub windows: usize,
+    pub workspaces: usize,
+    pub monitors: usize,
+    /// Some list exceeded its scan cap; counts describe a
+    /// bounded prefix, never silently the whole model.
+    pub truncated: bool,
+    /// Repeated window ids (first record wins elsewhere).
+    pub duplicate_window_ids: usize,
+    pub dangling_workspace_refs: usize,
+    pub dangling_monitor_refs: usize,
+    /// Normal / Minimized / Maximized / Fullscreen.
+    pub per_state: [usize; 4],
+    /// Tiled / floating / snapped.
+    pub per_placement: [usize; 3],
+    pub urgent: usize,
+    pub sticky: usize,
+    pub always_on_top: usize,
+    pub empty_workspaces: usize,
+    pub busiest_workspace_windows: usize,
+    pub primary_monitors: usize,
+    /// Focus names a scanned window.
+    pub focused_present: bool,
+    /// MRU/z entries scanned, and duplicates-or-dangling
+    /// among them.
+    pub mru_entries: usize,
+    pub mru_stale: usize,
+    pub z_entries: usize,
+    pub z_stale: usize,
+    /// Saturating sum of window areas.
+    pub total_window_area: i64,
+}
+
+impl WmDigest {
+    pub fn summary_line(&self) -> String {
+        format!(
+            "wm digest: {} windows, {} workspaces, {} monitors{} \
+             normal={} minimized={} maximized={} fullscreen={} \
+             tiled={} floating={} snapped={} urgent={} sticky={} on-top={} \
+             duplicates={} dangling-ws={} dangling-mon={} mru-stale={} z-stale={}",
+            self.windows,
+            self.workspaces,
+            self.monitors,
+            if self.truncated { " (truncated)" } else { "" },
+            self.per_state[0],
+            self.per_state[1],
+            self.per_state[2],
+            self.per_state[3],
+            self.per_placement[0],
+            self.per_placement[1],
+            self.per_placement[2],
+            self.urgent,
+            self.sticky,
+            self.always_on_top,
+            self.duplicate_window_ids,
+            self.dangling_workspace_refs,
+            self.dangling_monitor_refs,
+            self.mru_stale,
+            self.z_stale,
+        )
+    }
+}
+
+/// First-wins window index over a bounded prefix, plus
+/// the duplicate count and truncation flag.
+fn digest_window_index(wm: &Wm) -> (HashMap<u64, &Window>, usize, bool) {
+    let mut first: HashMap<u64, &Window> = HashMap::new();
+    let mut duplicates = 0usize;
+    for w in wm.windows.iter().take(MAX_DIGEST_WINDOWS) {
+        if first.contains_key(&w.id) {
+            duplicates = duplicates.saturating_add(1);
+        } else {
+            first.insert(w.id, w);
+        }
+    }
+    (first, duplicates, wm.windows.len() > MAX_DIGEST_WINDOWS)
+}
+
+fn stale_refs(ids: &[u64], live: &HashMap<u64, &Window>) -> (usize, usize, bool) {
+    let mut seen: HashSet<u64> = HashSet::new();
+    let (mut scanned, mut stale) = (0usize, 0usize);
+    for id in ids.iter().take(MAX_DIGEST_WINDOWS) {
+        scanned += 1;
+        if !seen.insert(*id) || !live.contains_key(id) {
+            stale = stale.saturating_add(1);
+        }
+    }
+    (scanned, stale, ids.len() > MAX_DIGEST_WINDOWS)
+}
+
+/// Digest one model in bounded time. Pure: reads only.
+pub fn wm_digest(wm: &Wm) -> WmDigest {
+    let (windows, duplicate_window_ids, win_trunc) = digest_window_index(wm);
+    let ws_ids: HashSet<u64> = wm
+        .workspaces
+        .iter()
+        .take(MAX_DIGEST_CONTAINERS)
+        .map(|w| w.id)
+        .collect();
+    let mon_ids: HashSet<u64> = wm
+        .monitors
+        .iter()
+        .take(MAX_DIGEST_CONTAINERS)
+        .map(|m| m.id)
+        .collect();
+    let mut d = WmDigest {
+        windows: windows.len(),
+        workspaces: ws_ids.len(),
+        monitors: mon_ids.len(),
+        truncated: win_trunc
+            || wm.workspaces.len() > MAX_DIGEST_CONTAINERS
+            || wm.monitors.len() > MAX_DIGEST_CONTAINERS,
+        duplicate_window_ids,
+        primary_monitors: wm
+            .monitors
+            .iter()
+            .take(MAX_DIGEST_CONTAINERS)
+            .filter(|m| m.primary)
+            .count(),
+        focused_present: wm.focused.is_some_and(|id| windows.contains_key(&id)),
+        ..WmDigest::default()
+    };
+    let mut per_workspace: HashMap<u64, usize> = HashMap::new();
+    for w in windows.values() {
+        if ws_ids.contains(&w.workspace) {
+            let n = per_workspace.entry(w.workspace).or_default();
+            *n = n.saturating_add(1);
+            d.busiest_workspace_windows = d.busiest_workspace_windows.max(*n);
+        } else {
+            d.dangling_workspace_refs = d.dangling_workspace_refs.saturating_add(1);
+        }
+        if !mon_ids.contains(&w.monitor) {
+            d.dangling_monitor_refs = d.dangling_monitor_refs.saturating_add(1);
+        }
+        d.per_state[match w.state {
+            WindowState::Normal => 0,
+            WindowState::Minimized => 1,
+            WindowState::Maximized => 2,
+            WindowState::Fullscreen => 3,
+        }] += 1;
+        d.per_placement[match w.placement {
+            Placement::Tiled => 0,
+            Placement::Floating => 1,
+            Placement::Snapped(_) => 2,
+        }] += 1;
+        d.urgent += usize::from(w.urgent);
+        d.sticky += usize::from(w.sticky);
+        d.always_on_top += usize::from(w.always_on_top);
+        d.total_window_area = d.total_window_area.saturating_add(w.rect.area());
+    }
+    d.empty_workspaces = ws_ids
+        .iter()
+        .filter(|id| !per_workspace.contains_key(id))
+        .count();
+    let (mru_entries, mru_stale, mru_trunc) = stale_refs(&wm.mru, &windows);
+    let (z_entries, z_stale, z_trunc) = stale_refs(&wm.z_order, &windows);
+    d.mru_entries = mru_entries;
+    d.mru_stale = mru_stale;
+    d.z_entries = z_entries;
+    d.z_stale = z_stale;
+    d.truncated = d.truncated || mru_trunc || z_trunc;
+    d
+}
+
+/// Counts-only difference between two models ("what
+/// changed since last save/sync"). Changed windows are
+/// tallied by category; label changes count, never echo.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WmDiff {
+    pub windows_added: usize,
+    pub windows_removed: usize,
+    pub windows_changed: usize,
+    pub state_changed: usize,
+    pub placement_changed: usize,
+    pub geometry_changed: usize,
+    pub home_changed: usize,
+    pub flags_changed: usize,
+    pub labels_changed: usize,
+    pub workspaces_added: usize,
+    pub workspaces_removed: usize,
+    pub monitors_added: usize,
+    pub monitors_removed: usize,
+    pub focus_changed: bool,
+    pub policy_changed: bool,
+    pub layout_config_changed: bool,
+    pub truncated: bool,
+}
+
+impl WmDiff {
+    pub fn is_empty(&self) -> bool {
+        *self == WmDiff::default()
+    }
+    pub fn summary_line(&self) -> String {
+        format!(
+            "wm diff: windows +{} -{} ~{} (state={} placement={} geometry={} \
+             home={} flags={} labels={}) workspaces +{} -{} monitors +{} -{}{}",
+            self.windows_added,
+            self.windows_removed,
+            self.windows_changed,
+            self.state_changed,
+            self.placement_changed,
+            self.geometry_changed,
+            self.home_changed,
+            self.flags_changed,
+            self.labels_changed,
+            self.workspaces_added,
+            self.workspaces_removed,
+            self.monitors_added,
+            self.monitors_removed,
+            if self.truncated { " (truncated)" } else { "" },
+        )
+    }
+}
+
+/// Diff `before` against `after`, first-wins per id and
+/// bounded like [`wm_digest`].
+pub fn diff_wm(before: &Wm, after: &Wm) -> WmDiff {
+    let (old, _, old_trunc) = digest_window_index(before);
+    let (new, _, new_trunc) = digest_window_index(after);
+    let containers = |wm: &Wm| {
+        (
+            wm.workspaces
+                .iter()
+                .take(MAX_DIGEST_CONTAINERS)
+                .map(|w| w.id)
+                .collect::<HashSet<u64>>(),
+            wm.monitors
+                .iter()
+                .take(MAX_DIGEST_CONTAINERS)
+                .map(|m| m.id)
+                .collect::<HashSet<u64>>(),
+            wm.workspaces.len() > MAX_DIGEST_CONTAINERS
+                || wm.monitors.len() > MAX_DIGEST_CONTAINERS,
+        )
+    };
+    let (old_ws, old_mon, old_c_trunc) = containers(before);
+    let (new_ws, new_mon, new_c_trunc) = containers(after);
+    let mut d = WmDiff {
+        windows_added: new.keys().filter(|id| !old.contains_key(id)).count(),
+        windows_removed: old.keys().filter(|id| !new.contains_key(id)).count(),
+        workspaces_added: new_ws.difference(&old_ws).count(),
+        workspaces_removed: old_ws.difference(&new_ws).count(),
+        monitors_added: new_mon.difference(&old_mon).count(),
+        monitors_removed: old_mon.difference(&new_mon).count(),
+        focus_changed: before.focused != after.focused,
+        policy_changed: before.focus_policy != after.focus_policy,
+        layout_config_changed: before.layout_cfg != after.layout_cfg,
+        truncated: old_trunc || new_trunc || old_c_trunc || new_c_trunc,
+        ..WmDiff::default()
+    };
+    for (id, b) in &new {
+        let Some(a) = old.get(id) else { continue };
+        let mut changed = false;
+        if a.state != b.state || a.prev_state != b.prev_state {
+            d.state_changed += 1;
+            changed = true;
+        }
+        if a.placement != b.placement {
+            d.placement_changed += 1;
+            changed = true;
+        }
+        if a.rect != b.rect
+            || a.restore_rect != b.restore_rect
+            || a.min_w != b.min_w
+            || a.min_h != b.min_h
+        {
+            d.geometry_changed += 1;
+            changed = true;
+        }
+        if a.workspace != b.workspace || a.monitor != b.monitor {
+            d.home_changed += 1;
+            changed = true;
+        }
+        if a.always_on_top != b.always_on_top || a.sticky != b.sticky || a.urgent != b.urgent {
+            d.flags_changed += 1;
+            changed = true;
+        }
+        if a.title != b.title || a.app != b.app {
+            d.labels_changed += 1;
+            changed = true;
+        }
+        if changed {
+            d.windows_changed += 1;
+        }
+    }
+    d
+}
+
+#[cfg(test)]
+mod digest_tests {
+    use super::*;
+
+    #[test]
+    fn digest_counts_demo_model_without_labels() {
+        let wm = demo_wm();
+        let d = wm_digest(&wm);
+        assert_eq!(d.windows, wm.windows.len());
+        assert_eq!((d.workspaces, d.monitors), (4, 2));
+        assert_eq!(d.per_state.iter().sum::<usize>(), d.windows);
+        assert_eq!(d.per_placement.iter().sum::<usize>(), d.windows);
+        assert!(d.focused_present && !d.truncated);
+        assert_eq!((d.mru_stale, d.z_stale), (0, 0));
+        assert!(!d.summary_line().contains("Crabby"));
+    }
+
+    #[test]
+    fn diff_tallies_categories_not_labels() {
+        let before = demo_wm();
+        let mut after = before.clone();
+        assert!(diff_wm(&before, &after).is_empty());
+        after.windows[0].title = "secret title".into();
+        after.windows[0].state = WindowState::Minimized;
+        after.windows[1].rect.x = after.windows[1].rect.x.saturating_add(10);
+        after.windows.remove(2);
+        after.focused = None;
+        let d = diff_wm(&before, &after);
+        assert_eq!((d.windows_removed, d.windows_added), (1, 0));
+        assert_eq!(d.windows_changed, 2);
+        assert_eq!(
+            (d.labels_changed, d.state_changed, d.geometry_changed),
+            (1, 1, 1)
+        );
+        assert!(d.focus_changed);
+        assert!(!d.summary_line().contains("secret"));
+    }
+
+    #[test]
+    fn digest_bounds_forged_flood_and_extreme_rects() {
+        let mut wm = demo_wm();
+        let mut forged = wm.windows[0].clone();
+        forged.title = "hostile".repeat(4096);
+        forged.rect = Geo::new(i32::MIN, i32::MAX, i32::MAX, i32::MAX);
+        forged.workspace = u64::MAX;
+        forged.monitor = u64::MAX - 1;
+        wm.windows = vec![forged; MAX_DIGEST_WINDOWS + 5000];
+        wm.mru = vec![wm.windows[0].id; MAX_DIGEST_WINDOWS + 5000];
+        wm.z_order = vec![u64::MAX; 64];
+        let d = wm_digest(&wm);
+        assert!(d.truncated);
+        assert_eq!(d.windows, 1, "first record wins");
+        assert_eq!(d.duplicate_window_ids, MAX_DIGEST_WINDOWS - 1);
+        assert_eq!((d.dangling_workspace_refs, d.dangling_monitor_refs), (1, 1));
+        assert_eq!(d.mru_entries, MAX_DIGEST_WINDOWS);
+        assert_eq!(d.mru_stale, MAX_DIGEST_WINDOWS - 1);
+        assert_eq!(d.z_stale, 64);
+        assert!(d.total_window_area > 0);
+        assert!(!d.summary_line().contains("hostile"));
+        assert!(diff_wm(&wm, &wm).truncated);
+    }
+}
+
 #[cfg(test)]
 mod tests {
 
