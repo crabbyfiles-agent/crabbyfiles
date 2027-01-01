@@ -560,6 +560,22 @@ and does not imply that every planned asset shipped.
       hands-on smoke in a real desktop session plus a real
       LAN transfer are still owed, so this box stays
       unchecked.)
+      (2026-12-31 file-ops depth partial, main `e87f2202e`:
+      offline release `crabbyfiles` under Xvfb 1280x800,
+      fresh HOME, wizard suppressed, index/nearby disabled,
+      fixture `alpha.txt`/`beta.txt`/`sub`, synthetic X11
+      `XSendEvent` keys, filesystem assertions, run twice
+      with identical outcomes: 6/6 checks both runs —
+      launch alive, typeahead-select `alpha.txt` + Ctrl+X,
+      typeahead-select `sub` + Enter + Ctrl+V moved
+      `alpha.txt` into `sub` (content SHA-256 prefix
+      `c2856279ecf3` both runs), Ctrl+Z undid the move
+      (`alpha.txt` back at the fixture root), Ctrl+Y redid
+      it (`alpha.txt` back in `sub`), and Ctrl+Z +
+      BackSpace + Ctrl+Shift+N created `New Folder` at the
+      root, alive at end (RSS 29,760 / 29,728 kB).
+      Hands-on smoke in a real desktop session is still
+      owed, so this box stays unchecked.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
