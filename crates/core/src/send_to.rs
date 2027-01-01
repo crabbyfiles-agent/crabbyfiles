@@ -1074,18 +1074,17 @@ fn execute_mail_draft(plan: &SendToPlan) -> Vec<SendToItemReport> {
 /// stores written by older builds, Windows drive/UNC paths
 /// included, keep loading). A path containing CR/LF or
 /// leading/trailing space — legal in a Linux folder name —
-/// is written in escaped form: a lone `\` marker (which no
-/// raw absolute path starts with; UNC paths start with two)
-/// plus `\\`, `\/`, `\n`, `\r`, `\s` escapes for every
-/// separator and special character, so one entry can never
-/// split into two lines or smuggle in a destination the
-/// user never added. Unix, drive, and UNC paths all
-/// roundtrip through the same form.
+/// is written in escaped form: a `\e` marker (which no raw
+/// absolute path starts with) plus `\\`, `\/`, `\n`, `\r`,
+/// `\s` escapes for every separator and special character,
+/// so one entry can never split into two lines or smuggle
+/// in a destination the user never added. Unix, drive, and
+/// UNC paths all roundtrip through the same form.
 fn encode_store_line(path: &str) -> String {
     if !path.contains(['\n', '\r']) && path.trim() == path {
         return path.to_string();
     }
-    let mut out = String::from("\\");
+    let mut out = String::from("\\e");
     for c in path.chars() {
         match c {
             '\\' => out.push_str("\\\\"),
@@ -1099,19 +1098,14 @@ fn encode_store_line(path: &str) -> String {
     out
 }
 
-/// Inverse of [`encode_store_line`]; raw lines pass through.
-/// A raw UNC line (`\\server\share`) is not an escaped line:
-/// escaped UNC starts with the marker plus the escaped
-/// pair, five backslashes in a row.
+/// Inverse of [`encode_store_line`]; raw lines (Unix,
+/// drive, and UNC absolute paths included) pass through.
 fn decode_store_line(line: &str) -> Result<String, ()> {
-    let bytes = line.as_bytes();
-    let escaped_form = bytes.first() == Some(&b'\\')
-        && (bytes.get(1) != Some(&b'\\') || bytes.get(2) == Some(&b'\\'));
-    if !escaped_form {
+    let Some(escaped) = line.strip_prefix("\\e") else {
         return Ok(line.to_string());
-    }
+    };
     let mut out = String::new();
-    let mut chars = line[1..].chars();
+    let mut chars = escaped.chars();
     while let Some(c) = chars.next() {
         if c != '\\' {
             out.push(c);
@@ -1777,7 +1771,7 @@ mod tests {
         assert_eq!(parsed.entries(), [lexical_absolute(&target)]);
         // Raw legacy lines still load, invalid escapes are
         // reported without echoing the line.
-        let legacy = format!("{}\n\\/bad\\qescape\n", dir.path().display());
+        let legacy = format!("{}\n\\e/bad\\qescape\n", dir.path().display());
         let (parsed, issues) = CustomDestinations::parse(&legacy);
         assert_eq!(parsed.len(), 1);
         assert_eq!(issues.len(), 1, "{issues:?}");
