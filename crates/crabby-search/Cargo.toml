@@ -21,3 +21,6 @@ crabby-clipboard = { path = "../crabby-clipboard" }
 # Shared agent vocabulary (SessionQuota, sensitive-name checks);
 # zero-dependency internal crate, adds no external packages.
 crabby-agent-types = { path = "../crabby-agent-types" }
+# Shared secret-shape redactor (zero-dependency internal
+# crate, adds no external packages).
+crabby-redact = { path = "../crabby-redact" }

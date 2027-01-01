@@ -49,6 +49,19 @@ AI-assisted. No new dependencies.
   and Clone never carry a whole hostile part/sheet name;
   warning de-duplication distinguishes distinct warnings
   that share the bounded prefix and total length.
+### Search/notifications: bounded hostile echoes
+
+AI-assisted. No new dependencies.
+
+- Search and notifications quote hostile strings only
+  through bounded, redacted echoes routed through the
+  shared crabby-redact judgement: control/format
+  characters stripped, credential-shaped values masked,
+  truncation marked visibly at the sink. Alphabetic
+  tails behind ordinary-separator joins judge like
+  digit-bearing ones, and a value ending in a
+  credential keyword masks whole without eating its
+  list neighbour.
 
 ### Docs: campaign-tagged README app links, pinned by the manifest checker
 

@@ -35,6 +35,7 @@
 pub mod a11y;
 pub mod agent;
 pub mod banner;
+pub mod bounded;
 pub mod dbus_server;
 pub mod digest;
 pub mod digest_daemon;

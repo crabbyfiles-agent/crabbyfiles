@@ -676,7 +676,11 @@ impl AgentApi {
         self.audit.push(AuditEntry {
             at_unix: Self::wall_now(),
             action: sanitize_text(action, 64, false),
-            detail: sanitize_text(&detail, 240, false),
+            // Credential-shaped tokens in a detail (an
+            // action id like `--token=...`, a URL with
+            // userinfo) are masked before the cap, so the
+            // audit ring cannot become a secret store.
+            detail: sanitize_text(&crate::bounded::redact_secret_shaped(&detail), 240, false),
             ok,
             undo_note: sanitize_text(undo, 128, false),
         });

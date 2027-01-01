@@ -39,6 +39,7 @@
 //! agent API is a library facade, not a network endpoint.
 
 pub mod agent;
+pub mod bounded;
 pub mod calc;
 pub mod explain;
 pub mod federation;
