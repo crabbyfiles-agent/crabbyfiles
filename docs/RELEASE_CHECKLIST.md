@@ -522,12 +522,101 @@ and does not imply that every planned asset shipped.
       two-file folder, alive at 8s, RSS 29,724 kB, `--version`
       0.2.0. Hands-on smoke in a real desktop session still owed,
       so this box stays unchecked.)
+      (2026-12-31 real-binary keyboard-smoke partial, main
+      `51ba81bf8`: offline release `crabbyfiles` under Xvfb
+      1280x800, fresh HOME, wizard suppressed, index disabled,
+      three-file fixture, synthetic X11 key/button events via
+      libX11 `XSendEvent`, filesystem assertions plus
+      screenshot-hash frame changes, run twice with identical
+      frame hashes: 9/9 actions passed both runs — launch
+      alive (RSS 28,856 / 29,332 kB), Down navigation frame
+      change, Ctrl+C/Ctrl+V created `alpha (1).txt` with
+      identical content, F2 rename `alpha.txt` to
+      `renamed.txt`, Delete moved it to
+      `~/.local/share/Trash/files`, typing `beta` raised the
+      Find chip and selected `beta.txt` (typeahead, not the
+      search-box filter), Ctrl+T opened a second tab, and
+      the Dual button turned dual pane on with both panes
+      listing the fixture; alive at end. Dark mode and the
+      nearby-share dialog were not exercised in this run,
+      and hands-on smoke in a real desktop session is still
+      owed, so this box stays unchecked.)
+      (2026-12-31 dark-mode + nearby-dialog partial, main
+      `e81b23239`: offline release `crabbyfiles` (cargo-fresh
+      against this main; last code change `5cba6a9c0`) under
+      Xvfb 1280x800, fresh HOME, wizard suppressed, index
+      disabled, one-file fixture, screenshot mean luminance
+      plus frame hashes, run twice: 9/9 checks passed both
+      runs — light theme luminance 189.13 (RSS 28,600 /
+      28,652 kB), dark theme via `settings.toml` luminance
+      26.26 / 26.25, nearby-share dialog opened in-session
+      with the receiver toggled on (`CRABBY_NEARBY_OPEN` /
+      `CRABBY_NEARBY_RECEIVE`) changed the frame and the
+      receiver was measured LISTENing on an ephemeral port
+      via `ss` (46561 / 40433, RSS 28,788 / 28,852 kB),
+      and Escape closed the dialog (luminance back to
+      26.27 / 26.25, matching dark plain) with the app
+      alive at end. No peer transfer was exercised, and
+      hands-on smoke in a real desktop session plus a real
+      LAN transfer are still owed, so this box stays
+      unchecked.)
+      (2026-12-31 file-ops depth partial, main `e87f2202e`:
+      offline release `crabbyfiles` under Xvfb 1280x800,
+      fresh HOME, wizard suppressed, index/nearby disabled,
+      fixture `alpha.txt`/`beta.txt`/`sub`, synthetic X11
+      `XSendEvent` keys, filesystem assertions, run twice
+      with identical outcomes: 6/6 checks both runs —
+      launch alive, typeahead-select `alpha.txt` + Ctrl+X,
+      typeahead-select `sub` + Enter + Ctrl+V moved
+      `alpha.txt` into `sub` (content SHA-256 prefix
+      `c2856279ecf3` both runs), Ctrl+Z undid the move
+      (`alpha.txt` back at the fixture root), Ctrl+Y redid
+      it (`alpha.txt` back in `sub`), and Ctrl+Z +
+      BackSpace + Ctrl+Shift+N created `New Folder` at the
+      root, alive at end (RSS 29,760 / 29,728 kB).
+      Hands-on smoke in a real desktop session is still
+      owed, so this box stays unchecked.)
+      (2026-12-31 search-box depth partial, main `d5b3de9a9`:
+      offline release `crabbyfiles` (cargo-fresh) under Xvfb
+      1280x800, fresh HOME, wizard suppressed, index/nearby
+      disabled, three-file fixture
+      (`alpha.txt`/`beta.txt`/`gamma.txt`), synthetic X11
+      `XSendEvent` keys, raw-frame SHA-256 hashes, run twice:
+      5/5 checks both runs — Ctrl+F focused the search field
+      (frame changed), typing `beta` filtered the listing
+      (frame changed again; distinct from the #3088
+      typeahead Find chip), Ctrl+A + `zzz` showed the
+      no-match state, three Backspaces cleared the query and
+      restored the exact focused-field frame hash, and
+      Escape cleared/refiltered back to the exact baseline
+      frame hash, alive at end (RSS 28,812 / 29,004 kB).
+      Hands-on smoke in a real desktop session is still
+      owed, so this box stays unchecked.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
       stayed up as above. Real X11 desktop session and any
       Wayland session check still owed, so this box stays
       unchecked.)
+      (2026-12-31 partial, main `2a13500d9`: Wayland checked at
+      protocol level on the real binary — no compositor exists
+      on this VM, so a minimal Python Wayland server
+      (wl_compositor/wl_shm/xdg_wm_base/wl_seat/wl_output over
+      a Unix socket) stood in, named honestly as not a real
+      compositor. `CRABBY_BACKEND=wayland` release binary,
+      fresh HOME, wizard suppressed, index/nearby disabled,
+      three-file fixture, run twice with identical frame
+      hashes: registry handshake and binds completed, title
+      `fixture — CrabbyFiles` and app_id `crabbyfiles` set,
+      1180x760 configure acked, first frame presented via
+      wl_shm ARGB8888 (hash `ecd6f3a4656a`, mean blue channel
+      218.64), keyboard enter plus Down (evdev 108) produced a
+      second frame (hash `06bee910457d`, mean blue 216.63,
+      selection moved), RSS 31,152 / 31,188 kB. GPU
+      presentation is unavailable on this backend (CPU shm
+      only, as the binary itself reports). A real compositor
+      session (Mutter/wlroots) and a real X11 desktop session
+      are still owed, so this box stays unchecked.)
 
 ## Windows
 - [ ] `cargo build --release` on Windows; app launches, navigates, copies.
@@ -595,6 +684,46 @@ and does not imply that every planned asset shipped.
       evidence only; PIN match and file + folder transfer
       between a real Windows and a real Linux machine on a
       LAN are still owed, so this box stays unchecked.)
+      (2026-12-31 partial, main `dd703daa2`, workflows
+      disabled: two-process nearby loopback transfer on the
+      real release binary, run twice with identical
+      outcomes — two crabbyfiles processes under Xvfb
+      1280x800, separate fresh HOMEs, wizard suppressed,
+      index disabled; receiver listening on
+      127.0.0.1:47811 via the nearby env hooks, sender
+      device seeded via `CRABBY_NEARBY_FAKE_DEVICE`,
+      Down-selected a 1 MiB payload, opened Share Nearby
+      from the command palette, typed the PIN, clicked
+      Send, receiver Enter-accepted the incoming prompt.
+      Payload arrived byte-identical both runs (1,048,576
+      bytes, SHA-256 match; receiver RSS 29,376 / 29,596
+      kB, sender 30,596 / 30,364 kB). Wrong-PIN runs x2:
+      no payload in the receiver folder, both processes
+      alive. Loopback only, one file, no folder transfer;
+      real Windows + Linux LAN transfer is still owed, so
+      this box stays unchecked.)
+      (2026-12-31 partial, main `f00cf6e36`, workflows
+      disabled: nearby multi-file loopback transfer on the
+      real release binary, run twice with identical
+      outcomes — two crabbyfiles processes under Xvfb
+      1280x800, separate fresh HOMEs, wizard suppressed,
+      index disabled; receiver listening on
+      127.0.0.1:47812 via the nearby env hooks, sender
+      device seeded via `CRABBY_NEARBY_FAKE_DEVICE`,
+      Ctrl+A selected three files (300,000 + 1,300 +
+      700,000 bytes) plus a subdir, opened Share Nearby
+      from the command palette, Tabbed to the PIN field,
+      typed the PIN, Enter sent, receiver Enter-accepted
+      the incoming prompt. All three files arrived
+      byte-identical both runs (SHA-256 match per file;
+      receiver RSS 29,676 / 29,328 kB, sender 29,988 /
+      30,064 kB). The selected folder and its inner file
+      did not transfer — `open_nearby` filters out
+      directories, so folder transfer is an unimplemented
+      gap, named here and not fixed in this bundle.
+      Loopback only; real Windows + Linux LAN transfer
+      and folder transfer are still owed, so this box
+      stays unchecked.)
 - [ ] Settings persist across restarts on both OSes.
       (2026-12-31 partial, main `13f9620ed`, workflows
       disabled, offline: settings-filtered crabbyfiles bin
@@ -639,6 +768,42 @@ and does not imply that every planned asset shipped.
       ceremony/backup, HTTPS serving of manifest + artifacts,
       and a live previous-version update/restart smoke still
       owed, so this box stays unchecked.)
+      (2026-12-31 partial, main `dba099fe1`: live update-path
+      smoke on the real binary, run twice with identical
+      outcomes — debug build (env update overrides are
+      debug-only by design, inert in release), Xvfb 1280x800,
+      fresh HOME, wizard suppressed, loopback HTTP manifest
+      server, test seed only. Signed manifest v0.2.1, artifact
+      = same binary with appended marker (SHA-256 differs,
+      `--version` runs): startup check fetched the manifest,
+      dialog Enter downloaded + staged (manifest.json,
+      staged.bin, staged.json), restart-prompt Enter applied
+      and re-executed — stderr `updated to 0.2.1, restarting`,
+      exe SHA-256 `ca34b2ce…` → `221b1e81…` = artifact, alive
+      after re-exec, RSS 40,664 / 43,072 kB debug. Tampered
+      manifest (version edited after signing) refused both
+      runs: manifest request only, no artifact request, no
+      stage dir, exe SHA-256 unchanged, frame hash unchanged.
+      Real seed ceremony/backup and HTTPS serving of manifest
+      + artifacts still owed, so this box stays unchecked.)
+      (2026-12-31 partial, main `25b5e4635`: update refusal
+      depth on the real binary, each case run twice with
+      identical outcomes — debug build (env update overrides
+      are debug-only by design), Xvfb 1280x800, fresh HOME,
+      wizard suppressed, index/nearby disabled, loopback HTTP
+      manifest server, test seed only, manual check via
+      `CRABBY_UPDATE_CHECK`. Corrupt artifact: signed manifest
+      v0.2.1, 1 MiB artifact served with one byte flipped at
+      the same size; manifest fetched at 0.11–0.13s, dialog
+      Enter fetched the artifact at 2.41s, then hash-mismatch
+      refusal both runs — stage dir empty, exe SHA-256
+      unchanged, process alive, frame changed to the refusal
+      surface, RSS 45,824 / 46,140 kB debug. Downgrade
+      (signed v0.1.9) and equal-version (signed v0.2.0)
+      manifests: manifest fetched only, no artifact request,
+      stage empty, exe unchanged, frame stable, RSS
+      44,732–45,132 kB debug. Real seed ceremony/backup and
+      HTTPS serving still owed, so this box stays unchecked.)
 - [x] `docs/PRIVACY.md` still accurate (no new data leaves the machine
       without an opt-in documented there first).
       (2026-12-31, main `768d041a6`: audited against network
