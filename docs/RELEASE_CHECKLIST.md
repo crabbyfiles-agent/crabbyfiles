@@ -1526,6 +1526,54 @@ and does not imply that every planned asset shipped.
       this box stays unchecked; the
       icon-cache `index.theme` gap
       named earlier also remains.)
+      (2026-12-31 real-binary
+      dual-pane-depth partial,
+      main `46bf77fb0`: offline
+      release `crabbyfiles`
+      (cargo-fresh) under Xvfb
+      1280x800, fresh HOME, wizard
+      suppressed,
+      index/nearby/watch disabled,
+      `alpha.txt` / `beta.txt` /
+      `sub/inner.txt` fixture,
+      synthetic X11 `XSendEvent`
+      keys, raw-frame SHA-256
+      hashes (ffmpeg x11grab,
+      grayscale) and on-disk
+      assertions, run twice with
+      identical outcomes, 10/10
+      checks both runs — command
+      palette "Toggle Dual Pane"
+      switched the listing (frame
+      changed) and persisted
+      `dual_pane = true` in
+      `settings.toml`, F6 switched
+      the active pane (frame
+      changed), typeahead plus
+      Enter navigated the second
+      pane into `sub` (frame
+      changed), F6 back plus
+      typeahead-selected
+      `alpha.txt` and Ctrl+C, F6
+      to the second pane and
+      Ctrl+V pasted `alpha.txt`
+      into `sub` byte-identical
+      with the source intact,
+      palette toggle off changed
+      the frame and persisted
+      `dual_pane = false`, alive
+      at end (RSS 30,108 /
+      30,120 kB). Frame hashes
+      differ between runs because
+      the scratch path shown in
+      the window differs; outcomes
+      are the identical part.
+      Hands-on smoke in a real
+      desktop session is still
+      owed, so this box stays
+      unchecked; the icon-cache
+      `index.theme` gap named
+      earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
