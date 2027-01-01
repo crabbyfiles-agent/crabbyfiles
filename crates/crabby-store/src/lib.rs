@@ -2827,9 +2827,9 @@ impl SignedManifest {
                 // Canonical signed encoding only, as with the
                 // other signed lines.
                 if version_range::VersionRange::parse_signed_text(f[3]).is_none() {
-                    return invalid(format!(
-                        "range-depends range must be canonical signed encoding"
-                    ));
+                    return invalid(
+                        "range-depends range must be canonical signed encoding".to_string(),
+                    );
                 }
                 if pending_range.len() >= 1024 * MAX_RANGE_RELATIONS_PER_APP {
                     return invalid("manifest lists too many range lines");
@@ -3619,7 +3619,7 @@ pub fn hex_decode(s: &str) -> Option<Vec<u8>> {
     // instead of refusing as non-hex. Parsers of untrusted
     // catalog text must refuse by name, never panic.
     let s = s.trim().as_bytes();
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
     let nibble = |b: u8| match b {
@@ -3628,7 +3628,9 @@ pub fn hex_decode(s: &str) -> Option<Vec<u8>> {
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
     };
-    s.chunks_exact(2)
+    s.as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| Some((nibble(pair[0])? << 4) | nibble(pair[1])?))
         .collect()
 }

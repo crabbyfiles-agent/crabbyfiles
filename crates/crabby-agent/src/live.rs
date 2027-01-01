@@ -473,6 +473,7 @@ pub fn register_live_suite(
         )
         .with_reading_list(profile.reading_list)
         .with_site_permissions(profile.site_permissions)
+        .with_local_search(profile.local_search)
         .with_snapshot_store(snapshot_store)
         .with_profile_dir(paths.browser_profile.clone()),
     ));

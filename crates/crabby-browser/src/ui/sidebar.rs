@@ -69,11 +69,16 @@ pub fn layout_rail(sidebar: UiRect, slim: bool) -> RailSections {
 /// visible. Returns `(start, end, hidden_before, hidden_after)`
 /// over `heights` (cell heights in strip order). The shell
 /// paints `start..end` and, when cells are hidden, an overflow
-/// row that activates the first hidden tab.
-pub fn plan_rail_cells(
+/// row that activates the first hidden tab. `cell_gap` is the
+/// user-selected rail density's gap (see
+/// `appearance::RailDensity::metrics`); the
+/// planner and the painter must use the same gap or the
+/// overflow window disagrees with what is painted.
+pub fn plan_rail_cells_with_gap(
     heights: &[f32],
     available_h: f32,
     active_cell: usize,
+    cell_gap: f32,
 ) -> (usize, usize, usize, usize) {
     if heights.is_empty() || available_h <= 0.0 {
         return (0, 0, 0, heights.len());
@@ -81,7 +86,7 @@ pub fn plan_rail_cells(
     let active = active_cell.min(heights.len() - 1);
     // Reserve one overflow row when not everything fits.
     let total: f32 =
-        heights.iter().sum::<f32>() + CELL_GAP * heights.len().saturating_sub(1) as f32;
+        heights.iter().sum::<f32>() + cell_gap * heights.len().saturating_sub(1) as f32;
     let budget = if total > available_h {
         (available_h - 34.0).max(0.0)
     } else {
@@ -94,13 +99,13 @@ pub fn plan_rail_cells(
     let mut used = heights[active];
     loop {
         let mut grew = false;
-        if start > 0 && used + CELL_GAP + heights[start - 1] <= budget {
+        if start > 0 && used + cell_gap + heights[start - 1] <= budget {
             start -= 1;
-            used += CELL_GAP + heights[start];
+            used += cell_gap + heights[start];
             grew = true;
         }
-        if end < heights.len() && used + CELL_GAP + heights[end] <= budget {
-            used += CELL_GAP + heights[end];
+        if end < heights.len() && used + cell_gap + heights[end] <= budget {
+            used += cell_gap + heights[end];
             end += 1;
             grew = true;
         }
@@ -142,13 +147,16 @@ mod tests {
     #[test]
     fn all_cells_fit_when_room() {
         let heights = vec![TAB_CARD_H; 4];
-        assert_eq!(plan_rail_cells(&heights, 600.0, 2), (0, 4, 0, 0));
+        assert_eq!(
+            plan_rail_cells_with_gap(&heights, 600.0, 2, CELL_GAP),
+            (0, 4, 0, 0)
+        );
     }
 
     #[test]
     fn overflow_keeps_active_visible() {
         let heights = vec![TAB_CARD_H; 30];
-        let (start, end, before, after) = plan_rail_cells(&heights, 420.0, 20);
+        let (start, end, before, after) = plan_rail_cells_with_gap(&heights, 420.0, 20, CELL_GAP);
         assert!(start <= 20 && 20 < end, "{start}..{end}");
         assert_eq!(before, start);
         assert_eq!(after, 30 - end);
@@ -157,8 +165,26 @@ mod tests {
 
     #[test]
     fn empty_and_tiny_are_safe() {
-        assert_eq!(plan_rail_cells(&[], 400.0, 0), (0, 0, 0, 0));
-        let (s, e, _, _) = plan_rail_cells(&[TAB_CARD_H; 3], 10.0, 1);
+        assert_eq!(
+            plan_rail_cells_with_gap(&[], 400.0, 0, CELL_GAP),
+            (0, 0, 0, 0)
+        );
+        let (s, e, _, _) = plan_rail_cells_with_gap(&[TAB_CARD_H; 3], 10.0, 1, CELL_GAP);
         assert!(s <= 1 && 1 < e);
+    }
+
+    #[test]
+    fn density_gap_changes_overflow_window() {
+        // Compact gap fits strictly more cells than spacious
+        // gap at the same heights/budget.
+        let heights = vec![44.0; 20];
+        let compact = plan_rail_cells_with_gap(&heights, 420.0, 0, 4.0);
+        let spacious = plan_rail_cells_with_gap(&heights, 420.0, 0, 8.0);
+        assert!(compact.1 > spacious.1, "{compact:?} vs {spacious:?}");
+        // Comfortable density is exactly the legacy constants.
+        let comfortable = crabby_browser::RailDensity::Comfortable.metrics();
+        assert_eq!(comfortable.tab_card_h, TAB_CARD_H);
+        assert_eq!(comfortable.group_chip_h, GROUP_CHIP_H);
+        assert_eq!(comfortable.cell_gap, CELL_GAP);
     }
 }

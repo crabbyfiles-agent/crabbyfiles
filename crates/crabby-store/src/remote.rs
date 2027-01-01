@@ -3276,8 +3276,7 @@ mod tests {
         // Cap is enforced while streaming: declared length
         // over the cap refuses before any body is delivered.
         let err = fetch_streaming(&client, &format!("{}/big.bin", fx.base), 1024)
-            .err()
-            .expect("over-cap stream refused");
+            .expect_err("over-cap stream refused");
         assert!(err.to_string().contains("cap"), "{err}");
         let _ = fs::remove_dir_all(&dir);
     }

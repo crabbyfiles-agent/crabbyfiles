@@ -62,14 +62,14 @@ fn rasterizes_with_coverage() {
     assert_eq!(bmp.data.len(), (bmp.width * bmp.height) as usize);
     let covered: u32 = bmp.data.iter().map(|&v| v as u32).sum();
     assert!(covered > 0, "some pixels must be covered");
-    assert!(bmp.data.iter().any(|&v| v == 255), "interior fully covered");
+    assert!(bmp.data.contains(&255), "interior fully covered");
     assert!(
         bmp.data.iter().any(|&v| v > 0 && v < 255),
         "edges antialiased"
     );
     // The counter (hole) of 'A' should contain transparent pixels inside
     // the bounding box.
-    assert!(bmp.data.iter().any(|&v| v == 0));
+    assert!(bmp.data.contains(&0));
 
     // Larger size -> larger bitmap.
     let big = font.rasterize(font.glyph_id('A'), 64.0);

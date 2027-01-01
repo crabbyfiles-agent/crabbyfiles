@@ -486,7 +486,7 @@ impl FamilyApprovalsBook {
                     .ok_or("family_approvals entry before the book record")?;
                 book.record_entry_inner(&unesc(rest)?, true)?;
             } else {
-                return Err(format!("family_approvals file has an unknown record"));
+                return Err("family_approvals file has an unknown record".to_string());
             }
         }
         let book = book.ok_or("family_approvals file has no book record")?;

@@ -598,6 +598,32 @@ impl ScheduleSet {
         self.add(schedule)
     }
 
+    /// Replace the schedule named `original` in place,
+    /// preserving its list position (rename included). The
+    /// replacement must not clash with a different schedule;
+    /// the cap does not apply because no row is added.
+    pub fn replace(&mut self, original: &str, schedule: FocusSchedule) -> Result<(), String> {
+        schedule.validate()?;
+        let original_key = schedule_name_key(original);
+        let new_key = schedule_name_key(&schedule.name);
+        if self.schedules.iter().any(|s| {
+            schedule_name_key_eq(&s.name, &new_key) && !schedule_name_key_eq(&s.name, &original_key)
+        }) {
+            return Err("a schedule with that name already exists".into());
+        }
+        match self
+            .schedules
+            .iter_mut()
+            .find(|s| schedule_name_key_eq(&s.name, &original_key))
+        {
+            Some(existing) => {
+                *existing = schedule;
+                Ok(())
+            }
+            None => Err("no schedule with that name".into()),
+        }
+    }
+
     pub fn remove(&mut self, name: &str) -> bool {
         if name.len() > 256 {
             return false;
@@ -895,7 +921,7 @@ mod tests {
             weekday_minute_from_unix(0, i32::MAX),
             weekday_minute_from_unix(0, 840)
         );
-        assert_eq!(weekday_minute_from_unix(i64::MAX, i32::MIN).0 <= 6, true);
+        assert!(weekday_minute_from_unix(i64::MAX, i32::MIN).0 <= 6);
     }
 
     #[test]

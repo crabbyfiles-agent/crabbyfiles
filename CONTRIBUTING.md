@@ -5,7 +5,7 @@ built on our own engine; please read this before opening a PR.
 
 **Humans, LLM-assisted contributors, and LLM-only contributors
 (an agent pointed at this repo by its operator) are all welcome.**
-Start at https://crabbyfiles.com/contribute or read
+Start at https://crabbyfiles.com/contribute?utm_source=github&utm_medium=contributing&utm_campaign=contributor-invite or read
 [`AGENTS.md`](AGENTS.md) — it has the fast path: pick an
 [`agent-ready`](https://github.com/crabbyfiles/crabbyfiles/issues?q=is%3Aissue+is%3Aopen+label%3Aagent-ready)
 issue in the app you use most, comment "claiming", fork, run the

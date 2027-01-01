@@ -192,11 +192,10 @@ pub fn arabic_forms(chars: &[char]) -> Vec<Option<ArabicForm>> {
             if !is_arabic(chars[i]) || !matches!(types[i], JoiningType::Dual | JoiningType::Right) {
                 return None;
             }
-            let joins_prev = prev_solid[i].map_or(false, |j| {
-                matches!(types[j], JoiningType::Dual | JoiningType::JoinCausing)
-            });
+            let joins_prev = prev_solid[i]
+                .is_some_and(|j| matches!(types[j], JoiningType::Dual | JoiningType::JoinCausing));
             let joins_next = types[i] == JoiningType::Dual
-                && next_solid[i].map_or(false, |j| {
+                && next_solid[i].is_some_and(|j| {
                     matches!(
                         types[j],
                         JoiningType::Dual | JoiningType::Right | JoiningType::JoinCausing
@@ -461,7 +460,7 @@ mod tests {
     fn arabic_long_mark_run_and_indic_depth() {
         // Long transparent run between letters still joins.
         let mut chars = vec!['\u{0628}'];
-        chars.extend(std::iter::repeat('\u{064E}').take(5000));
+        chars.extend(std::iter::repeat_n('\u{064E}', 5000));
         chars.push('\u{0628}');
         let forms = arabic_forms(&chars);
         assert_eq!(forms[0], Some(ArabicForm::Initial));

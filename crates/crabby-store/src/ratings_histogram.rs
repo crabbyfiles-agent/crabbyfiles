@@ -485,6 +485,10 @@ pub fn save(dir: &Path, book: &RatingsHistogramBook) -> Result<PathBuf, String> 
         }
     }
 }
+
+pub use load as load_ratings_histogram;
+pub use path as ratings_histogram_path;
+pub use save as save_ratings_histogram;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -604,7 +608,3 @@ mod tests {
         assert!(book.validate().unwrap_err().contains("recorded twice"));
     }
 }
-
-pub use load as load_ratings_histogram;
-pub use path as ratings_histogram_path;
-pub use save as save_ratings_histogram;

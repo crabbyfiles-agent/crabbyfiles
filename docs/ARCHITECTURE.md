@@ -171,7 +171,7 @@ under the ≤30 MiB target. Details: `docs/PERFORMANCE.md`.
 ## Current status (honest)
 
 Workspace: **52 crates** (51 workspace + quarantined tls-rustls),
-**3,238 screenshots** in `screenshots/`, agent registry at
+**3,241 screenshots** in `screenshots/`, agent registry at
 **1295 typed actions** (1292 measured recount 2026-12-19
 integrator landing, +1 `search.explain_query` 2026-12-22,
 +1 `files.folder_customization` 2026-12-22;

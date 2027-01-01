@@ -4297,6 +4297,16 @@ fn normalize_xlsx_formula(formula: &str) -> Option<String> {
                     "NUMBERVALUE",
                     "SHEET",
                     "SHEETS",
+                    // 2013 statistical names (chief
+                    // 2026-12-31): export writes these with
+                    // `_xlfn.`, so import must strip it back
+                    // or the formula imports dead.
+                    "GAMMA",
+                    "GAUSS",
+                    "PHI",
+                    "SKEW.P",
+                    "PERCENTRANK.INC",
+                    "PERCENTRANK.EXC",
                 ]
                 .into_iter()
                 .find(|name| starts_ci(j, name) && chars.get(j + name.len()) == Some(&'('));
@@ -8192,6 +8202,19 @@ mod tests {
             odf_formula_to_crabby("of:=DEC2HEX([.A1];4)").as_deref(),
             Some("DEC2HEX(A1,4)")
         );
+        // 2013 statistical names (chief 2026-12-31): export
+        // writes each with `_xlfn.`, so each spelling must
+        // strip back to the live bare name on import.
+        for (stored, live) in [
+            ("_xlfn.GAMMA(5)", "GAMMA(5)"),
+            ("_xlfn.GAUSS(2)", "GAUSS(2)"),
+            ("_xlfn.PHI(0)", "PHI(0)"),
+            ("_xlfn.SKEW.P(A1:A3)", "SKEW.P(A1:A3)"),
+            ("_xlfn.PERCENTRANK.INC(A1:A4,2)", "PERCENTRANK.INC(A1:A4,2)"),
+            ("_xlfn.PERCENTRANK.EXC(A1:A4,2)", "PERCENTRANK.EXC(A1:A4,2)"),
+        ] {
+            assert_eq!(normalize_xlsx_formula(stored).as_deref(), Some(live));
+        }
         assert_eq!(normalize_xlsx_formula("_xlfn.XMATCHX(A1)"), None);
         assert_eq!(
             normalize_xlsx_formula("_xlfn._xlws.SORT(A1:A3)").as_deref(),

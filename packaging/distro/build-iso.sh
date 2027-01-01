@@ -122,6 +122,15 @@ fi
 
 if [ "${SKIP_CARGO:-}" != "1" ]; then
   echo "== building Crabby suite (release):$PKGS =="
+  # Reproducible builds: remap builder home/source prefixes to
+  # canonical paths so panic locations do not embed the
+  # builder's home (measured byte-identical cross-home,
+  # docs/RELEASE_CHECKLIST.md 2026-12-31). Caller RUSTFLAGS
+  # are preserved, remaps appended.
+  if [ -n "${HOME:-}" ]; then
+    RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=$HOME=/build-home --remap-path-prefix=$ROOT=/build-src"
+    export RUSTFLAGS
+  fi
   # shellcheck disable=SC2086
   (cd "$ROOT" && cargo build --release $PKGS)
 fi
