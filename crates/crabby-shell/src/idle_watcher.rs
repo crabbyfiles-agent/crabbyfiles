@@ -295,6 +295,403 @@ impl IdleWatcher {
     }
 }
 
+impl IdleAction {
+    /// Short user-facing label for status surfaces (for
+    /// example a power-settings "what happens when idle"
+    /// preview). Labels only; performing the action remains
+    /// the actuator's job.
+    pub fn label(self) -> &'static str {
+        match self {
+            IdleAction::DisplayOff => "Display off",
+            IdleAction::Lock => "Lock",
+            IdleAction::SleepRequest => "Sleep",
+            IdleAction::HibernateRequest => "Hibernate",
+        }
+    }
+
+    /// Whether failing to perform this action leaves the
+    /// session exposed. Only locking is security-relevant in
+    /// that sense; a missed display-off/sleep is a power
+    /// concern, not an unlocked session. Status surfaces use
+    /// this to escalate a failed lock above other failures —
+    /// it never suppresses or reorders the action itself.
+    pub fn is_security_relevant(self) -> bool {
+        matches!(self, IdleAction::Lock)
+    }
+}
+
+/// Format a delay for a status surface: `due now`,
+/// `in 45s`, `in 5m`, `in 1h 5m`, `in 2d 3h`. Negative
+/// delays read as due now. The output is bounded (at most a
+/// day count plus one smaller unit) however large `secs`
+/// is, so a hostile timeout cannot produce an unbounded
+/// string.
+pub fn format_idle_delay(secs: i64) -> String {
+    if secs <= 0 {
+        return "due now".to_string();
+    }
+    let days = secs / 86_400;
+    let hours = (secs % 86_400) / 3_600;
+    let mins = (secs % 3_600) / 60;
+    let rest = secs % 60;
+    if days > 0 {
+        if hours > 0 {
+            format!("in {days}d {hours}h")
+        } else {
+            format!("in {days}d")
+        }
+    } else if hours > 0 {
+        if mins > 0 {
+            format!("in {hours}h {mins}m")
+        } else {
+            format!("in {hours}h")
+        }
+    } else if mins > 0 {
+        if rest > 0 {
+            format!("in {mins}m {rest}s")
+        } else {
+            format!("in {mins}m")
+        }
+    } else {
+        format!("in {secs}s")
+    }
+}
+
+/// Where one action stands in an [`IdlePreview`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdleActionState {
+    /// Timeout is "never" for this action.
+    Disabled,
+    /// Already fired in this idle period.
+    Fired,
+    /// Deadline (and any retry backoff) has passed: the next
+    /// tick offers it.
+    Due,
+    /// Deadline has passed but a failed attempt is inside
+    /// its retry backoff; offered again after the wait.
+    RetryWait {
+        /// Seconds until the retry may be offered.
+        wait_secs: i64,
+    },
+    /// Armed and counting down (or waiting for a first
+    /// activity baseline, when no countdown exists yet).
+    Pending,
+}
+
+/// One action's row in an [`IdlePreview`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IdlePreviewEntry {
+    pub action: IdleAction,
+    pub state: IdleActionState,
+    /// Configured idle timeout; `None` = never.
+    pub timeout_secs: Option<i64>,
+    /// Seconds from the preview instant until the action is
+    /// offered, when that is known: `Some(0)` when due.
+    /// `None` when disabled, already fired, or no activity
+    /// baseline exists yet.
+    pub fires_in_secs: Option<i64>,
+}
+
+/// A read-only snapshot of what the watcher will do next,
+/// for a status/power surface: every action in the order it
+/// will be offered (actionable first by firing time, then
+/// already-fired, then disabled), how long the session has
+/// been idle, and which action is next.
+///
+/// Honest limits: a preview is a projection of the current
+/// timeouts, power source, and activity anchor only. New
+/// activity, a power-source switch, or a settings refresh
+/// re-derives every deadline, so a surface must re-preview
+/// rather than count down a stale snapshot; and previewing
+/// performs nothing — the actuators are still owed exactly
+/// as the module docs say.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdlePreview {
+    /// Seconds idle at the preview instant; `None` before
+    /// any activity baseline exists.
+    pub idle_secs: Option<i64>,
+    pub on_ac: bool,
+    /// The recorded activity anchor was implausibly far in
+    /// the future (see the poison rule in `tick`): the next
+    /// tick rebases it, so countdowns here are computed
+    /// from a zero idle time and the loop should tick now
+    /// rather than sleep on them.
+    pub anchor_untrusted: bool,
+    pub entries: Vec<IdlePreviewEntry>,
+    /// The next action to be offered, if any is armed.
+    pub next_action: Option<IdleAction>,
+    /// Seconds until `next_action` is offered; mirrors
+    /// `next_deadline_secs` except that an untrusted anchor
+    /// reports the rebase tick as due now.
+    pub next_fires_in_secs: Option<i64>,
+}
+
+impl IdlePreview {
+    /// One bounded line for a status surface, e.g.
+    /// `On AC · idle 5m · next: Lock in 10m · then Display
+    /// off in 25m`, or `On battery · no idle actions
+    /// pending`. At most four actions exist, so the line
+    /// stays short however hostile the timeouts are.
+    pub fn summary_line(&self) -> String {
+        let source = if self.on_ac { "On AC" } else { "On battery" };
+        let mut line = source.to_string();
+        if self.anchor_untrusted {
+            line.push_str(" · activity anchor untrusted, rechecking now");
+            return line;
+        }
+        match self.idle_secs {
+            Some(idle) if idle > 0 => {
+                // Reuse the delay formatter without its "in".
+                let idle_text = format_idle_delay(idle);
+                line.push_str(" · idle ");
+                line.push_str(idle_text.strip_prefix("in ").unwrap_or(&idle_text));
+            }
+            Some(_) => line.push_str(" · active"),
+            None => line.push_str(" · no activity baseline yet"),
+        }
+        let mut upcoming = self
+            .entries
+            .iter()
+            .filter(|entry| entry.fires_in_secs.is_some());
+        match upcoming.next() {
+            None => line.push_str(" · no idle actions pending"),
+            Some(first) => {
+                line.push_str(&format!(
+                    " · next: {} {}",
+                    first.action.label(),
+                    format_idle_delay(first.fires_in_secs.unwrap_or(0))
+                ));
+                for entry in upcoming {
+                    line.push_str(&format!(
+                        " · then {} {}",
+                        entry.action.label(),
+                        format_idle_delay(entry.fires_in_secs.unwrap_or(0))
+                    ));
+                }
+            }
+        }
+        line
+    }
+}
+
+impl IdleWatcher {
+    /// Project what will fire, in what order, and in how
+    /// long, without mutating the watcher: previewing never
+    /// fires, rearms, or rebases anything, and agrees with
+    /// `tick`/`next_deadline_secs` on due, retry-backoff,
+    /// fired, disabled, and poisoned-stamp handling, so a
+    /// surface cannot promise a lock the tick would not
+    /// offer (or hide one it would).
+    pub fn preview(&self, now_secs: i64) -> IdlePreview {
+        let anchor_untrusted = self
+            .last_activity_secs
+            .is_some_and(|last| last > now_secs.saturating_add(Self::MAX_FUTURE_SKEW_SECS));
+        // A poisoned anchor rebases to `now` on the next
+        // tick, so idle time restarts from zero there.
+        let idle_secs = if anchor_untrusted {
+            Some(0)
+        } else {
+            self.idle_secs(now_secs)
+        };
+        let mut entries: Vec<IdlePreviewEntry> = ACTIONS
+            .iter()
+            .enumerate()
+            .map(|(i, action)| {
+                let timeout_secs = self.timeout_secs(*action);
+                let Some(timeout) = timeout_secs else {
+                    return IdlePreviewEntry {
+                        action: *action,
+                        state: IdleActionState::Disabled,
+                        timeout_secs: None,
+                        fires_in_secs: None,
+                    };
+                };
+                if self.fired[i] {
+                    return IdlePreviewEntry {
+                        action: *action,
+                        state: IdleActionState::Fired,
+                        timeout_secs,
+                        fires_in_secs: None,
+                    };
+                }
+                let Some(idle) = idle_secs else {
+                    return IdlePreviewEntry {
+                        action: *action,
+                        state: IdleActionState::Pending,
+                        timeout_secs,
+                        fires_in_secs: None,
+                    };
+                };
+                let retry = self.retry_not_before[i];
+                let retry_wait = if retry
+                    > now_secs.saturating_add(Self::MAX_FUTURE_SKEW_SECS + IDLE_RETRY_BACKOFF_SECS)
+                {
+                    0
+                } else {
+                    retry.saturating_sub(now_secs).max(0)
+                };
+                let remaining = timeout.saturating_sub(idle);
+                let fires_in = remaining.max(retry_wait).max(0);
+                let state = if fires_in == 0 {
+                    IdleActionState::Due
+                } else if remaining <= 0 {
+                    IdleActionState::RetryWait {
+                        wait_secs: retry_wait,
+                    }
+                } else {
+                    IdleActionState::Pending
+                };
+                IdlePreviewEntry {
+                    action: *action,
+                    state,
+                    timeout_secs,
+                    fires_in_secs: Some(fires_in),
+                }
+            })
+            .collect();
+        // Actionable first in firing order (ties by action
+        // declaration order, as `tick` fires them), then
+        // fired, then disabled.
+        entries.sort_by_key(|entry| {
+            let rank = match entry.state {
+                IdleActionState::Due
+                | IdleActionState::RetryWait { .. }
+                | IdleActionState::Pending => 0,
+                IdleActionState::Fired => 1,
+                IdleActionState::Disabled => 2,
+            };
+            (rank, entry.fires_in_secs.unwrap_or(i64::MAX), entry.action)
+        });
+        let next = entries.iter().find(|entry| entry.fires_in_secs.is_some());
+        IdlePreview {
+            idle_secs,
+            on_ac: self.on_ac,
+            anchor_untrusted,
+            next_action: next.map(|entry| entry.action),
+            next_fires_in_secs: if anchor_untrusted && next.is_some() {
+                Some(0)
+            } else {
+                next.and_then(|entry| entry.fires_in_secs)
+            },
+            entries,
+        }
+    }
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+
+    fn timeouts(display_mins: u32, sleep_mins: u32, hibernate_mins: u32) -> EffectiveTimeouts {
+        EffectiveTimeouts {
+            display_mins,
+            sleep_mins,
+            hibernate_mins,
+        }
+    }
+
+    #[test]
+    fn preview_orders_by_firing_time_and_agrees_with_tick() {
+        let mut w = IdleWatcher::new(timeouts(30, 10, 0), 120, true);
+        w.note_activity(1_000);
+        let preview = w.preview(1_060);
+        assert_eq!(preview.idle_secs, Some(60));
+        assert_eq!(preview.next_action, Some(IdleAction::Lock));
+        assert_eq!(preview.next_fires_in_secs, Some(60));
+        assert_eq!(preview.next_fires_in_secs, w.next_deadline_secs(1_060));
+        let order: Vec<IdleAction> = preview.entries.iter().map(|e| e.action).collect();
+        assert_eq!(
+            order,
+            vec![
+                IdleAction::Lock,
+                IdleAction::SleepRequest,
+                IdleAction::DisplayOff,
+                IdleAction::HibernateRequest,
+            ],
+            "actionable by firing time, disabled last"
+        );
+        assert_eq!(preview.entries[3].state, IdleActionState::Disabled);
+        // Previewing mutated nothing: the tick still fires.
+        assert_eq!(w.tick(1_120), vec![IdleAction::Lock]);
+        let after = w.preview(1_120);
+        assert_eq!(after.next_action, Some(IdleAction::SleepRequest));
+        assert!(after
+            .entries
+            .iter()
+            .any(|e| e.action == IdleAction::Lock && e.state == IdleActionState::Fired));
+        assert!(preview.summary_line().contains("next: Lock in 1m"));
+    }
+
+    #[test]
+    fn preview_shows_due_and_retry_wait() {
+        let mut w = IdleWatcher::new(timeouts(5, 0, 0), 60, false);
+        w.note_activity(0);
+        assert_eq!(w.tick(300), vec![IdleAction::Lock, IdleAction::DisplayOff]);
+        assert!(w.rearm(IdleAction::Lock, 300));
+        let preview = w.preview(330);
+        let lock = preview
+            .entries
+            .iter()
+            .find(|e| e.action == IdleAction::Lock)
+            .unwrap();
+        assert_eq!(
+            lock.state,
+            IdleActionState::RetryWait {
+                wait_secs: IDLE_RETRY_BACKOFF_SECS - 30
+            }
+        );
+        assert_eq!(lock.fires_in_secs, Some(30));
+        assert_eq!(preview.next_action, Some(IdleAction::Lock));
+        // Once the backoff passes the preview says due, and
+        // the tick agrees.
+        assert_eq!(w.preview(360).entries[0].state, IdleActionState::Due);
+        assert_eq!(w.tick(360), vec![IdleAction::Lock]);
+    }
+
+    #[test]
+    fn preview_without_baseline_or_pending_actions() {
+        let w = IdleWatcher::new(timeouts(5, 0, 0), 60, true);
+        let preview = w.preview(10_000);
+        assert_eq!(preview.idle_secs, None);
+        assert_eq!(preview.next_action, None);
+        assert!(preview.entries.iter().all(|e| e.fires_in_secs.is_none()));
+        assert!(preview.summary_line().contains("no activity baseline"));
+
+        let mut w = IdleWatcher::new(timeouts(0, 0, 0), 0, false);
+        w.note_activity(0);
+        let preview = w.preview(999_999);
+        assert_eq!(preview.next_action, None);
+        assert!(preview
+            .entries
+            .iter()
+            .all(|e| e.state == IdleActionState::Disabled));
+        assert!(preview.summary_line().contains("no idle actions pending"));
+    }
+
+    #[test]
+    fn preview_hostile_values_never_panic_or_unbound() {
+        // Absurd timeouts and clock readings at both ends.
+        let mut w = IdleWatcher::new(timeouts(u32::MAX, u32::MAX, u32::MAX), i64::MAX, true);
+        w.note_activity(i64::MIN);
+        let preview = w.preview(i64::MAX);
+        assert!(preview.summary_line().len() < 200);
+        assert_eq!(format_idle_delay(i64::MAX).len() < 24, true);
+        assert_eq!(format_idle_delay(-5), "due now");
+        assert_eq!(format_idle_delay(3_661), "in 1h 1m");
+        // Poisoned anchor: flagged, recheck due now, and the
+        // following tick rebases instead of firing blind.
+        let mut w = IdleWatcher::new(timeouts(0, 0, 0), 300, true);
+        w.note_activity(10_000_000_000);
+        let preview = w.preview(1_000);
+        assert!(preview.anchor_untrusted);
+        assert_eq!(preview.next_fires_in_secs, Some(0));
+        assert!(w.tick(1_000).is_empty());
+        assert!(!w.preview(1_000).anchor_untrusted);
+        assert!(IdleAction::Lock.is_security_relevant());
+        assert!(!IdleAction::SleepRequest.is_security_relevant());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
