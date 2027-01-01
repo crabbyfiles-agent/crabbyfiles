@@ -105,7 +105,12 @@ where:
   every catalog binary + .desktop, shell surfaces and the
   headless agent tools NoDisplay,
   MimeType/ExecArgs/GenericName from the catalog, manifest,
-  icons, context menus; selective uninstall removes only the
+  icons, context menus; the installed hicolor tree ships an
+  index.theme (written only when none exists, removed on
+  full uninstall only when byte-identical to the generated
+  text, so a pre-existing shared index.theme survives both)
+  that gtk-update-icon-cache accepts when the tool is
+  present; selective uninstall removes only the
   selection; full uninstall removes everything it installed
   and leaves user files/settings alone; a missing binary
   fails preflight and installs nothing;
@@ -1065,6 +1070,28 @@ def test_linux(rows, tmp):
     check((prefix / "share/nautilus/scripts/"
            "Open in CrabbyFiles").is_file(),
           "linux: context menu installed")
+    # The hicolor tree must ship index.theme or
+    # gtk-update-icon-cache refuses it and no icon cache is
+    # built for the prefix.
+    index_theme = prefix / "share/icons/hicolor/index.theme"
+    check(index_theme.is_file(), "linux: index.theme installed")
+    if index_theme.is_file():
+        theme_text = index_theme.read_text()
+        check("[Icon Theme]" in theme_text and
+              "Name=Hicolor" in theme_text and
+              "Directories=scalable/apps," in theme_text and
+              "512x512/apps" in theme_text and
+              "[scalable/apps]" in theme_text and
+              "[512x512/apps]" in theme_text,
+              "linux: index.theme names the installed icon dirs")
+    if shutil.which("gtk-update-icon-cache"):
+        proc = run(["gtk-update-icon-cache",
+                    str(prefix / "share/icons/hicolor")], env=env)
+        check(proc.returncode == 0 and
+              (prefix / "share/icons/hicolor/"
+               "icon-theme.cache").is_file(),
+              "linux: gtk-update-icon-cache accepts installed "
+              f"hicolor tree ({proc.stderr.strip()})")
 
     # Selective uninstall touches only the selection.
     proc = run(install + ["--uninstall", "--apps=terminal,widgets"],
@@ -1093,6 +1120,30 @@ def test_linux(rows, tmp):
     check(not (prefix / "share/nautilus/scripts/"
                "Open in CrabbyFiles").exists(),
           "linux: full uninstall removes context menus")
+    check(not index_theme.exists() and
+          not (prefix / "share/icons/hicolor/"
+               "icon-theme.cache").exists(),
+          "linux: full uninstall removes generated index.theme "
+          "and icon cache")
+
+    # A pre-existing index.theme (the per-user hicolor dir is
+    # shared with other apps) is never overwritten on install
+    # or removed on uninstall.
+    prefix3 = tmp / "prefix3"
+    shared_theme = prefix3 / "share/icons/hicolor/index.theme"
+    shared_theme.parent.mkdir(parents=True)
+    shared_theme.write_text("[Icon Theme]\nName=Shared\n")
+    env3 = dict(os.environ, CRABBY_PREFIX=str(prefix3))
+    proc = run(install + [str(bins / "crabbyfiles")], env=env3)
+    check(proc.returncode == 0 and
+          shared_theme.read_text() ==
+          "[Icon Theme]\nName=Shared\n",
+          "linux: pre-existing index.theme left untouched")
+    proc = run(install + ["--uninstall"], env=env3)
+    check(proc.returncode == 0 and shared_theme.is_file() and
+          shared_theme.read_text() ==
+          "[Icon Theme]\nName=Shared\n",
+          "linux: pre-existing index.theme survives uninstall")
 
     # Missing binary: preflight fails, nothing installed.
     empty = tmp / "empty-bin"

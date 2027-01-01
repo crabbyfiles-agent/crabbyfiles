@@ -67,6 +67,70 @@ refresh_caches() {
         gtk-update-icon-cache -q "$ICON_BASE" 2>/dev/null || true
 }
 
+# The hicolor tree this script installs into needs an
+# index.theme or gtk-update-icon-cache refuses it and no icon
+# cache is ever built for the prefix. The per-user hicolor
+# directory is shared with other apps, so install writes this
+# file only when none exists and uninstall removes it only
+# when it is byte-identical to this generated text; a
+# pre-existing index.theme is never overwritten or removed.
+index_theme() {
+    cat <<'EOF'
+[Icon Theme]
+Name=Hicolor
+Comment=Fallback icon theme
+Hidden=true
+Directories=scalable/apps,16x16/apps,24x24/apps,32x32/apps,48x48/apps,64x64/apps,128x128/apps,256x256/apps,512x512/apps
+
+[scalable/apps]
+Size=48
+MinSize=1
+MaxSize=512
+Type=Scalable
+Context=Applications
+
+[16x16/apps]
+Size=16
+Type=Fixed
+Context=Applications
+
+[24x24/apps]
+Size=24
+Type=Fixed
+Context=Applications
+
+[32x32/apps]
+Size=32
+Type=Fixed
+Context=Applications
+
+[48x48/apps]
+Size=48
+Type=Fixed
+Context=Applications
+
+[64x64/apps]
+Size=64
+Type=Fixed
+Context=Applications
+
+[128x128/apps]
+Size=128
+Type=Fixed
+Context=Applications
+
+[256x256/apps]
+Size=256
+Type=Fixed
+Context=Applications
+
+[512x512/apps]
+Size=512
+Type=Fixed
+Context=Applications
+EOF
+}
+
 # Desktop-entry Exec quoting: an unquoted path containing spaces
 # (e.g. a prefix under "My Files") splits into bogus arguments.
 # Quote when needed, escaping the reserved characters per the
@@ -522,6 +586,15 @@ if [[ "$UNINSTALL" == 1 ]]; then
         for size in $SIZES; do
             rm -f "$ICON_BASE/${size}x${size}/apps/crabbyfiles.png"
         done
+        # Remove the index.theme only if it is the one this
+        # script generates; a pre-existing (shared) one stays.
+        if [[ -f "$ICON_BASE/index.theme" && ! -L "$ICON_BASE/index.theme" ]] &&
+            cmp -s <(index_theme) "$ICON_BASE/index.theme"; then
+            rm -f "$ICON_BASE/index.theme"
+        fi
+        # The cache names icons just removed; drop it and let
+        # refresh_caches rebuild it if an index.theme remains.
+        rm -f "$ICON_BASE/icon-theme.cache"
         rm -f "$MANIFEST"
         rmdir "$PREFIX/share/crabbyfiles" 2>/dev/null || true
     fi
@@ -606,6 +679,7 @@ done
 # guard: rm removes the link itself, never its target.)
 DESTS=("$BIN_DIR/crabbyfiles" "$APP_DIR/crabbyfiles.desktop"
        "$ICON_BASE/scalable/apps/crabbyfiles.svg"
+       "$ICON_BASE/index.theme" "$ICON_BASE/icon-theme.cache"
        "$MANIFEST" "$MANIFEST.tmp")
 for size in $SIZES; do
     # Always, not only when the source PNG exists now: missing
@@ -660,6 +734,10 @@ for size in $SIZES; do
         install -Dm644 "$icon" "$ICON_BASE/${size}x${size}/apps/crabbyfiles.png"
     fi
 done
+if [[ ! -e "$ICON_BASE/index.theme" ]]; then
+    mkdir -p "$ICON_BASE"
+    index_theme > "$ICON_BASE/index.theme"
+fi
 echo "installed CrabbyFiles (core)"
 
 for id in "${SELECTED[@]:-}"; do

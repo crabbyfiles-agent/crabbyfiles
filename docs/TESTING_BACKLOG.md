@@ -2246,8 +2246,27 @@ is not lost while they wait.
       MakeAppx + smoke (Store identity verification held by
       Roshan); signing (unsigned releases until Roshan approves
       a route)
+  - [x] Linux leg: install/uninstall/reinstall into a
+        throwaway prefix with desktop entries and icons —
+        evidence: docs/RELEASE_CHECKLIST.md "install.sh
+        --suite=all" records (2026-12-31, mains `826060f15`,
+        `db663e9da`) plus "installer-packaging evidence
+        bundle" record (2027-01-01, index.theme icon-cache
+        fix, spaces/upgrade/idempotent-uninstall edges).
+        Remainder above stays unchecked (real Windows/MSIX/
+        signing leg still owed).
 - [ ] Dependency audit (`cargo audit`) and license check per
       release; no C/framework/webview regression
+  - [x] Linux leg: dependency allowlist verified set-equal
+        (197 external in `Cargo.lock` = 197 exact-version
+        allowlist entries, 15 direct exact-pinned) —
+        evidence: docs/RELEASE_CHECKLIST.md "No new
+        external dependencies" partial (2026-12-31, main
+        `768d041a6`), re-proven 2027-01-01 by
+        `packaging/check-dependencies.py` OK (197 shipped
+        external). Remainder above stays unchecked (real
+        `cargo audit` run + license check still owed;
+        cargo-audit not installed on this VM).
 - [ ] Performance/RAM on real hardware (VM/CI numbers are not
       real-hardware proof)
 
@@ -2673,6 +2692,17 @@ is not lost while they wait.
       PCI hardware (current evidence is VM + fixtures only)
 - [ ] Update channel design + proof (gate 6): Debian +
       Crabby repo; signing/spending need Roshan
+  - [x] Linux leg: update module offline tests 6/6
+        (signed-manifest round-trip + tamper refusal,
+        loopback check-and-download, stage/verify/apply;
+        test seed only) and release dry-run tooling green —
+        evidence: docs/RELEASE_CHECKLIST.md "Update path
+        smoke-tested" partials (2026-12-31, mains
+        `6ab67367e`, `dba099fe1`, `25b5e4635`) and
+        `tools/signing/test_release_dry_run.py` inside the
+        2027-01-01 `packaging/test-packaging.py` full pass.
+        Remainder above stays unchecked (Debian + Crabby
+        repo, signing/spending still owed, Roshan-gated).
 - [ ] Real snapper snapshot + rollback proof on an installed
       btrfs root: `crabby-snapshot-setup` staging and
       `/.snapshots` subvolume creation/conversion
