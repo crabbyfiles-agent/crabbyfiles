@@ -208,7 +208,7 @@ pub fn bidi_levels(text: &str, base: BaseDirection) -> Vec<u8> {
     // time for L1.
     let chars_all: Vec<char> = text.chars().collect();
     let classes_all: Vec<BidiClass> = chars_all.iter().map(|&c| bidi_class(c)).collect();
-    if classes_all.iter().any(|&c| c == BidiClass::B) {
+    if classes_all.contains(&BidiClass::B) {
         let mut out = Vec::with_capacity(chars_all.len());
         let mut start = 0usize;
         for i in 0..=chars_all.len() {
@@ -243,7 +243,7 @@ pub fn bidi_levels(text: &str, base: BaseDirection) -> Vec<u8> {
 fn bidi_levels_for(original_classes: &[BidiClass], base: BaseDirection) -> Vec<u8> {
     let mut classes: Vec<BidiClass> = original_classes.to_vec();
     let para = paragraph_level(&classes, base);
-    let embedding = if para % 2 == 0 {
+    let embedding = if para.is_multiple_of(2) {
         BidiClass::L
     } else {
         BidiClass::R
@@ -358,7 +358,7 @@ fn bidi_levels_for(original_classes: &[BidiClass], base: BaseDirection) -> Vec<u
             if c == BidiClass::B {
                 return para;
             }
-            if para % 2 == 0 {
+            if para.is_multiple_of(2) {
                 match c {
                     BidiClass::L => para,
                     BidiClass::R => para + 1,

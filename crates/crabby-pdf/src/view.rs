@@ -171,7 +171,7 @@ impl ViewState {
     /// rotating geometry by a lie.
     pub fn normalized_rotation(&self) -> u16 {
         let r = self.rotation % 360;
-        if r % 90 == 0 {
+        if r.is_multiple_of(90) {
             r
         } else {
             0
@@ -187,7 +187,7 @@ impl ViewState {
 
     /// Page size with view rotation applied.
     pub fn rotated_size(&self, page_w: f32, page_h: f32) -> (f32, f32) {
-        if self.normalized_rotation() % 180 == 0 {
+        if self.normalized_rotation().is_multiple_of(180) {
             (page_w, page_h)
         } else {
             (page_h, page_w)

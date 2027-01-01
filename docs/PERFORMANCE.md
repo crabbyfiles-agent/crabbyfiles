@@ -11,6 +11,118 @@ well inside the audit's +0.5–1.5 MiB estimate for the TLS+crypto
 batch, before TLS itself migrates. Idle RAM not re-measured for
 this slice.
 
+## Idle RSS 2026-12-31: font mmap (52.5 -> 34.7 MiB)
+
+Re-measured small-folder idle RSS was 53,768 kB, over the
+≤30 MiB budget. Allocation attribution (malloc interposer +
+symbol build): heap 37.2 MB of the total, and the single
+largest retained allocation was 19,484,784 B — exactly
+`/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc`,
+read whole by fallback font loading on first UI text and
+retained in `Font.data`. Next: three 1180x760x4 framebuffers
+(app, previous-frame damage diff, X11 present buffer,
+3.42 MiB each), ~1.7 MiB parsed CFF + ~1.2 MiB coverage
+ranges for script faces, ~8 MiB touched binary text/rodata.
+Allocator trim/arena caps recovered only ~4.5 MiB: retained,
+not fragmentation.
+
+Fix: font files are memory-mapped read-only on Unix
+(`FontData` in `crates/text`, same size caps; heap-read
+fallback on Windows/non-Unix and on any mapping failure).
+After: 35,420/35,616/35,676 kB over three runs (~34.7 MiB),
+heap 11.0 MB, CJK collection resident 1,228 kB file-backed.
+Still over target; the next levers are the triple
+framebuffer and binary size, not fonts.
+
+## Idle RSS 2026-12-31: framebuffer lever (34.7 -> ~28.1 MiB)
+
+Two of the three 1180x760x4 framebuffers are gone. The
+explorer's previous-frame damage diff now retains one 128-bit
+hash per 16x16 tile (~56 KiB) instead of the full previous
+frame; damage is the tile-aligned bounding box of changed
+tiles, a superset of the exact pixel box, so present copies a
+few unchanged pixels and shows identical output (identical
+frames still skip present; a GPU-presented frame invalidates
+the hashes so the next CPU present is a full frame). The X11
+present path no longer keeps its own framebuffer copy:
+`XPutImage` consumes the caller's framebuffer synchronously,
+so the image points at it for the call and is nulled after.
+Wayland shm buffers and the Windows retained WM_PAINT frame
+are unchanged.
+
+After (Xvfb, small folder, fresh HOME,
+`CRABBY_INDEX_DISABLE=1 CRABBY_WIZARD=0 CRABBY_A11Y_DISABLE=1`):
+28,816/28,716/28,900 kB over three runs (~28.1 MiB), under
+the ≤30 MiB idle budget. Same-harness before/after with the
+wizard/index/a11y enabled: 36,708/36,884/36,760 kB ->
+30,008/29,624/29,476 kB. Window settle and 100k scroll fps
+remain owed on a real display.
+
+## Budgets re-measured 2026-12-31 (100k scroll/settle/RSS)
+
+Release binary built from main `bb79ee5f8` (12,343,600 B,
+11.8 MiB; `bb79ee5f8..a15495b58` is checklist-only, so the
+code is current-main identical), Xvfb 1280x800, CPU
+presentation (Vulkan unavailable), fresh `HOME`,
+`CRABBY_INDEX_DISABLE=1 CRABBY_WIZARD=0 CRABBY_A11Y_DISABLE=1`,
+100,000 empty `.txt` fixture, three runs under parallel
+machine load. Scroll input: 60 wheel + 60 Down synthetic
+X11 events at 16 ms intervals via `XSendEvent` (xdotool not
+installed on the audit VM); settle = CPU quiescence polled
+at 200 ms, so settle readings carry up to 200 ms of poll
+granularity.
+
+| Measure | Budget | Measured | Verdict |
+|---|---|---|---|
+| Binary size | single file, small | 11.8 MiB | pass (no numeric cap) |
+| Idle RSS, small folder | ≤ 30 MiB | 28,640 kB (~28.0 MiB) | pass |
+| Cold start, window | ≤ 300 ms | 11-142 ms at 100k; 9-14 ms small (x10, see below) | pass |
+| Cold start, settle | ≤ 300 ms | 110-173 ms small, index/nearby disabled; 361-516 ms small, default fresh HOME before watch-redraw fix, median 151 ms after (x10, 2 load outliers 303/506 ms); 813-1,955 ms at 100k under load | pass small both modes after fix; 100k/real-display owed |
+| RSS/PSS, 100k folder | — | 54.7-56.7 MB / 52.5-54.5 MB (was 79.6 MiB pre font-mmap/framebuffer) | improved, no cap |
+| Idle CPU | — | ~0.000-0.010 s over 2 s | pass (event-driven) |
+| 100k scroll frames | 60 fps CPU renderer | exactly 120 frames / 120 events, draw_avg 1.07-3.61 ms | draw passes; present_avg 8.1-16.5 ms is Xvfb present pacing, real-display fps still owed |
+
+Startup CPU at 100k was 0.55-1.30 s across runs (load
+dependent). Window settle and 100k scroll fps on a real
+display remain owed; nothing here is a real-display claim.
+
+Cold start re-measured 2026-12-31 with a finer method
+(same release binary, code-identical to main `3797cfdf6`;
+Xvfb CPU presentation, 5-file folder, fresh `HOME` per
+run, spawn-to-X-window via `XQueryTree` polled at 2 ms,
+settle = process utime+stime stable for 300 ms polled at
+50 ms, ten runs per mode). With
+`CRABBY_INDEX_DISABLE=1 CRABBY_NEARBY_DISABLE=1`: window
+9-12 ms (median 10), settle 110-173 ms (median 160), RSS
+28,512-28,812 kB — cold start passes ≤ 300 ms. Default
+fresh `HOME` (index + nearby on): window 9-14 ms (median
+11) still passes, but settle is 361-516 ms (median 363),
+over budget; warm-`HOME` repeats settle at 361-378 ms
+after a 620 ms first run, so recurring background startup
+activity — not one-time index building — keeps the
+process CPU-busy for ~360 ms. The window is usable in
+~10 ms either way; the settle overage is background work,
+named here rather than averaged away.
+
+Root-caused and fixed 2026-12-31: attribution x6/mode
+(same method) gave both-off median 151 ms, nearby-only
+151 ms, index-only 352 ms, default 352 ms, and
+index-on with `CRABBY_WATCH_DISABLE=1` or
+`CRABBY_WATCH_INDEX_DISABLE=1` back at 151 ms — not
+indexer CPU (index file saved ~66 ms after spawn) and
+not nearby. Recursive index-root watching sees the
+app's own startup writes in `HOME`; the coalesced batch
+landed ~350 ms after spawn and `apply_watch_changes`
+counted an index-only plan as `changed`, forcing a full
+redraw (~20 ms main-thread CPU) for invisible
+background scheduling. Index-only plans no longer ask
+for a redraw (index work, coalescing, and throttling
+unchanged; status still updates when a refresh starts).
+Re-measured default fresh `HOME` x10: settle median
+151 ms (8/10 at 151 ms; 303/506 ms outliers under
+parallel load) — pass ≤ 300 ms headless. Real-display
+settle/scroll fps remain owed.
+
 ## How to measure
 
 `CRABBY_PERF_LOG=1` prints one line on exit:

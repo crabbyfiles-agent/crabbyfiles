@@ -1081,9 +1081,9 @@ fn find_name_token(data: &[u8], from: usize, name: &str) -> Option<(usize, usize
                 // document's signature), and binary payload
                 // must not be lexed as strings/comments that
                 // could swallow a later real dictionary.
-                match find_subslice(&data[i + 6..], b"endstream") {
-                    Some(rel) => i += 6 + rel + "endstream".len(),
-                    None => return None,
+                {
+                    let rel = find_subslice(&data[i + 6..], b"endstream")?;
+                    i += 6 + rel + "endstream".len()
                 }
             }
             _ => i += 1,
@@ -1243,11 +1243,13 @@ fn decode_hex(data: &[u8]) -> Option<Vec<u8>> {
             return None;
         }
     }
-    if digits.len() % 2 != 0 {
+    if !digits.len().is_multiple_of(2) {
         digits.push(b'0');
     }
     digits
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             let text = std::str::from_utf8(pair).ok()?;
             u8::from_str_radix(text, 16).ok()

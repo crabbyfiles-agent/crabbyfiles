@@ -821,7 +821,10 @@ mod tests {
         };
         let exact = min / 5 * 6;
         assert!(
-            !book(exact).findings().iter().any(|l| l.contains("variance")),
+            !book(exact)
+                .findings()
+                .iter()
+                .any(|l| l.contains("variance")),
             "{:?}",
             book(exact).findings()
         );

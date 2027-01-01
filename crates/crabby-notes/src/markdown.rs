@@ -1164,7 +1164,7 @@ pub fn parse_markdown(src: &str) -> Vec<Block> {
         }
         // Setext heading: paragraph text underlined with === / ---.
         if !paragraph.is_empty()
-            && trimmed.len() >= 1
+            && !trimmed.is_empty()
             && (trimmed.chars().all(|c| c == '=')
                 || (trimmed.len() >= 2 && trimmed.chars().all(|c| c == '-')))
         {
@@ -1294,13 +1294,10 @@ pub fn parse_markdown(src: &str) -> Vec<Block> {
             let rest = rest.trim_start();
             let checkbox = if let Some(r) = rest.strip_prefix("[ ]") {
                 Some((false, r))
-            } else if let Some(r) = rest
-                .strip_prefix("[x]")
-                .or_else(|| rest.strip_prefix("[X]"))
-            {
-                Some((true, r))
             } else {
-                None
+                rest.strip_prefix("[x]")
+                    .or_else(|| rest.strip_prefix("[X]"))
+                    .map(|r| (true, r))
             };
             if let Some((checked, text)) = checkbox {
                 blocks.push(Block::Checkbox {

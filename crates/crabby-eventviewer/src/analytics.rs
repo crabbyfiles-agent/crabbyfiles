@@ -677,7 +677,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("shell.log"), "hello\n").unwrap();
         std::fs::write(dir.join("notes.md"), "nope\n").unwrap();
-        let found = discover_crabby_logs_in(&[dir.clone()]);
+        let found = discover_crabby_logs_in(std::slice::from_ref(&dir));
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].kind, SourceKind::CrabbyLog);
         assert!(found[0].id.starts_with("crabby:"));
@@ -734,7 +734,7 @@ mod tests {
     }
     #[test]
     fn sort_orders() {
-        let evs = vec![
+        let evs = [
             ev(1, 10, Level::Info, "zeta", "a"),
             ev(2, 30, Level::Error, "alpha", "b"),
             ev(3, 20, Level::Critical, "alpha", "c"),
@@ -750,7 +750,7 @@ mod tests {
     }
     #[test]
     fn collapse_repeats() {
-        let evs = vec![
+        let evs = [
             ev(1, 1, Level::Error, "svc", "boom"),
             ev(2, 2, Level::Error, "svc", "boom"),
             ev(3, 3, Level::Info, "svc", "ok"),
@@ -810,7 +810,7 @@ mod audit_fix_tests {
             let secret = dir.join("secret.log");
             std::fs::write(&secret, "nope\n").unwrap();
             std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
-            let found = discover_crabby_logs_in(&[dir.clone()]);
+            let found = discover_crabby_logs_in(std::slice::from_ref(&dir));
             let by_label = |needle: &str| {
                 found
                     .iter()
@@ -837,7 +837,7 @@ mod audit_fix_tests {
         for i in 0..25 {
             std::fs::write(dir.join(format!("app{i:02}.log")), "x\n").unwrap();
         }
-        let found = discover_crabby_logs_in(&[dir.clone()]);
+        let found = discover_crabby_logs_in(std::slice::from_ref(&dir));
         assert_eq!(found.len(), 20);
         assert!(
             found[0].note.contains("first 20 of 25"),
@@ -848,7 +848,7 @@ mod audit_fix_tests {
 
         let dir = temp_dir("evilname");
         std::fs::write(dir.join("evil\u{1b}[31m\nname.log"), "x\n").unwrap();
-        let found = discover_crabby_logs_in(&[dir.clone()]);
+        let found = discover_crabby_logs_in(std::slice::from_ref(&dir));
         assert_eq!(found.len(), 1);
         assert!(!found[0].label.contains('\u{1b}') && !found[0].label.contains('\n'));
         assert!(!found[0].detail.contains('\u{1b}') && !found[0].detail.contains('\n'));
@@ -871,7 +871,7 @@ mod audit_fix_tests {
 
     #[test]
     fn provider_sort_case_insensitive_newest_tiebreak() {
-        let evs = vec![
+        let evs = [
             ev(1, 10, Level::Info, "Beta", "a"),
             ev(2, 30, Level::Info, "alpha", "b"),
             ev(3, 20, Level::Info, "ALPHA", "c"),
@@ -929,7 +929,7 @@ mod depth2_tests {
         // extension is likewise not loadable, hence unavailable.
         std::fs::write(dir.join("data.bin"), "x\n").unwrap();
         std::os::unix::fs::symlink(dir.join("data.bin"), dir.join("alias.log")).unwrap();
-        let found = discover_crabby_logs_in(&[dir.clone()]);
+        let found = discover_crabby_logs_in(std::slice::from_ref(&dir));
         let by_label = |needle: &str| {
             found
                 .iter()
@@ -1037,7 +1037,7 @@ mod mustfix_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let name = format!("{}.log", "a".repeat(180));
         std::fs::write(dir.join(&name), "x\n").unwrap();
-        let found = discover_crabby_logs_in(&[dir.clone()]);
+        let found = discover_crabby_logs_in(std::slice::from_ref(&dir));
         assert_eq!(found.len(), 1);
         assert_eq!(
             found[0].label,

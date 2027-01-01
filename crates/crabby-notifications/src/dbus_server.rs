@@ -681,6 +681,7 @@ impl OwnerRecord {
     }
 }
 
+#[derive(Default)]
 pub struct NotificationServer {
     pub center: Center,
     pending_signals: VecDeque<OutgoingSignal>,
@@ -720,24 +721,6 @@ pub struct NotificationServer {
     /// could be sent (or unrepresentable ids): counted, so
     /// the loss is observable instead of silent.
     dropped_signals: u64,
-}
-
-impl Default for NotificationServer {
-    fn default() -> Self {
-        NotificationServer {
-            center: Center::default(),
-            pending_signals: VecDeque::new(),
-            mutation_seq: 0,
-            resident_ids: HashMap::new(),
-            owners: HashMap::new(),
-            credentials: HashMap::new(),
-            event_log: Vec::new(),
-            sound: None,
-            notify_times: HashMap::new(),
-            global_notify_times: VecDeque::new(),
-            dropped_signals: 0,
-        }
-    }
 }
 
 impl NotificationServer {
@@ -1096,7 +1079,7 @@ impl NotificationServer {
                 // 128-char bound, so truncation twins count.
                 let mut seen_keys: std::collections::HashSet<&str> =
                     std::collections::HashSet::new();
-                for pair in out.chunks_exact(2) {
+                for pair in out.as_chunks::<2>().0 {
                     if pair[0].is_empty() || !seen_keys.insert(pair[0].as_str()) {
                         return invalid_args("Notify action keys must be non-empty and unique");
                     }

@@ -890,7 +890,7 @@ fn shared_url_token(token: &str) -> String {
     let mut arm_next = false;
     while !rest.is_empty() {
         let delim_at = rest
-            .find(|c: char| matches!(c, '/' | '?' | '#' | '&' | ';' | '@'))
+            .find(['/', '?', '#', '&', ';', '@'])
             .unwrap_or(rest.len());
         let piece = &rest[..delim_at];
         if !piece.is_empty() {
@@ -1162,7 +1162,7 @@ fn redact_sensitive_local(input: &str) -> String {
         if input[i..].starts_with("://") {
             let rest = &input[i + 3..];
             let authority_end = rest
-                .find(|c: char| matches!(c, '/' | '?' | '#' | ' ' | '\t' | '\n' | '\r'))
+                .find(['/', '?', '#', ' ', '\t', '\n', '\r'])
                 .unwrap_or(rest.len());
             if let Some(at) = rest[..authority_end].rfind('@') {
                 if at > 0 {
@@ -1815,7 +1815,7 @@ fn value_placeholder(v: &str) -> Option<&'static str> {
     // IPv4 (optionally :port), octets validated.
     let ip_part = core
         .trim_start_matches('[')
-        .split(|c| c == ':' || c == ']')
+        .split([':', ']'])
         .next()
         .unwrap_or(core);
     let octets: Vec<&str> = ip_part.split('.').collect();

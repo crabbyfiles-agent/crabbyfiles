@@ -369,9 +369,7 @@ fn split_parent_file(path: &Path) -> Option<(PathBuf, std::ffi::OsString)> {
             }
         }
     }
-    if final_idx.is_none() {
-        return None;
-    }
+    final_idx?;
     let file = path.file_name()?.to_os_string();
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
@@ -1978,7 +1976,7 @@ mod tests {
         assert_eq!(tracker.active_inhibitors(3601).len(), 0);
         tracker.inhibit("stuck", "forever", 0, i64::MAX / 2);
         assert!(tracker.active_inhibitors(MAX_INHIBITOR_SECS + 1).is_empty());
-        assert!(tracker.release("stuck") == false);
+        assert!(!tracker.release("stuck"));
     }
 }
 

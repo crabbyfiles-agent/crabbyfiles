@@ -6,7 +6,7 @@
 //!   crabby-notifications [--theme light|dark|glass] [--demo]
 //!                        [--store PATH] [--focus off|dnd|focus]
 //!                        [--tab inbox|history|apps|platform]
-//!                        [--dialog details|clear]
+//!                        [--dialog details|clear|schedules]
 //!   crabby-notifications --render out.png  (headless screenshot)
 //! Env equivalents: CRABBY_NOTIFICATIONS_THEME / _RENDER / _STORE.
 //! Env CRABBY_NOTIFICATIONS_RENDER_STATE=history|apps|dnd renders
@@ -46,6 +46,8 @@ use render::{Framebuffer, Painter};
 use ui::ThemeKind;
 
 const TABS: [&str; 4] = ["Inbox", "History", "Apps", "Platform"];
+/// Schedule rows per dialog page (16 max schedules).
+const SCHEDULES_PER_PAGE: usize = 6;
 const DEMO_NOW_UNIX: i64 = 1_797_372_330; // Tue 2026-12-15 17:05:30 at UTC-5
 
 // ---------- shared design tokens (no local palette fork) ----------
@@ -294,6 +296,10 @@ enum Dialog {
     Details(u64),
     ClearAll(Vec<u64>),
     ClearHistory(Vec<u64>),
+    /// Focus-schedule manager: list + editor over
+    /// `schedule_gui` (the engine was enforced/persisted and
+    /// agent-reachable, but had no GUI surface).
+    Schedules,
 }
 
 /// Hit-id component encoding: app/action ids may contain
@@ -350,6 +356,16 @@ struct App {
     start: Instant,
     selected: Option<u64>,
     dialog: Dialog,
+    /// Schedules dialog state: editor draft when editing,
+    /// delete confirmation arm, list page, last refusal.
+    schedule_draft: Option<crabby_notifications::ScheduleDraft>,
+    schedule_delete_armed: Option<String>,
+    schedule_page: usize,
+    /// Rows per page at the last drawn window size (the
+    /// dialog adapts at compact heights), so paging clamps
+    /// match what is actually shown.
+    schedule_per_page: usize,
+    schedule_error: Option<String>,
     toast: Option<u64>,
     scroll: f32,
     test_counter: usize,
@@ -476,6 +492,11 @@ impl App {
             start: Instant::now(),
             selected,
             dialog: Dialog::None,
+            schedule_draft: None,
+            schedule_delete_armed: None,
+            schedule_page: 0,
+            schedule_per_page: SCHEDULES_PER_PAGE,
+            schedule_error: None,
             toast,
             scroll: 0.0,
             test_counter: 0,
@@ -840,6 +861,9 @@ impl App {
             }
             return;
         }
+        if self.activate_schedule(id) {
+            return;
+        }
         match id {
             "focus:off" => self.set_focus(FocusMode::Off),
             "focus:dnd" => self.set_focus(FocusMode::DoNotDisturb),
@@ -907,6 +931,178 @@ impl App {
             "toast-close" => self.toast = None,
             _ => self.activate_item(id, now),
         }
+    }
+
+    /// Focus-schedules dialog actions. Returns true when the
+    /// id was a schedule action. All mutations go through
+    /// the `schedule_gui` model and the normal persist path
+    /// (merge-before-save), like the quiet-hours toggle.
+    fn activate_schedule(&mut self, id: &str) -> bool {
+        use crabby_notifications::ScheduleDraft;
+        if id == "schedules-open" {
+            self.dialog = Dialog::Schedules;
+            self.schedule_draft = None;
+            self.schedule_delete_armed = None;
+            self.schedule_error = None;
+            self.schedule_page = 0;
+            self.toast = None;
+            return true;
+        }
+        let Some(rest) = id.strip_prefix("dialog-sched-") else {
+            return false;
+        };
+        if self.dialog != Dialog::Schedules {
+            return true; // stale hit behind another dialog
+        }
+        let mut parts = rest.splitn(2, ':');
+        let verb = parts.next().unwrap_or("");
+        let arg = parts.next().unwrap_or("");
+        match verb {
+            "page" => {
+                self.schedule_delete_armed = None;
+                let pages = self
+                    .center
+                    .schedules
+                    .len()
+                    .div_ceil(self.schedule_per_page.max(1))
+                    .max(1);
+                self.schedule_page = match arg {
+                    "next" => (self.schedule_page + 1).min(pages - 1),
+                    _ => self.schedule_page.saturating_sub(1),
+                };
+            }
+            "toggle" => {
+                self.schedule_delete_armed = None;
+                let name = hit_dec(arg);
+                let enabled = self
+                    .center
+                    .schedules
+                    .schedules()
+                    .iter()
+                    .find(|s| s.name == name)
+                    .map(|s| !s.enabled);
+                if let Some(enabled) = enabled {
+                    if let Some(label) =
+                        crabby_notifications::set_schedule_enabled(&mut self.center, &name, enabled)
+                    {
+                        self.status = format!("Schedule {label}.");
+                        if self.center.effective_focus() != FocusMode::Off {
+                            self.toast = None;
+                        }
+                        self.persist();
+                    }
+                }
+            }
+            "edit" => {
+                let name = hit_dec(arg);
+                if let Some(s) = self
+                    .center
+                    .schedules
+                    .schedules()
+                    .iter()
+                    .find(|s| s.name == name)
+                {
+                    self.schedule_draft = Some(ScheduleDraft::from_schedule(s));
+                    self.schedule_error = None;
+                    self.schedule_delete_armed = None;
+                }
+            }
+            "delete" => {
+                let name = hit_dec(arg);
+                if self.schedule_delete_armed.as_deref() == Some(name.as_str()) {
+                    if self.center.schedules.remove(&name) {
+                        self.status = format!("Schedule {name} deleted.");
+                        self.persist();
+                    }
+                    self.schedule_delete_armed = None;
+                } else {
+                    // First click only arms; the row button
+                    // becomes Confirm delete.
+                    self.schedule_delete_armed = Some(name);
+                }
+            }
+            "preset" => {
+                if let Ok(i) = arg.parse::<usize>() {
+                    if let Some(preset) = crabby_notifications::schedule_presets().get(i) {
+                        // Existing preset edits in place instead
+                        // of duplicating under a look-alike name;
+                        // lookup is by schedule name key, so a
+                        // case-variant existing schedule is the
+                        // one edited, not a save-time clash.
+                        self.schedule_draft = Some(
+                            match self.center.schedules.schedules().iter().find(|s| {
+                                crabby_notifications::schedule_name_key(&s.name)
+                                    == crabby_notifications::schedule_name_key(&preset.name)
+                            }) {
+                                Some(existing) => ScheduleDraft::from_schedule(existing),
+                                None => {
+                                    let mut draft = ScheduleDraft::from_schedule(preset);
+                                    draft.original_name = None;
+                                    draft
+                                }
+                            },
+                        );
+                        self.schedule_error = None;
+                    }
+                }
+            }
+            "custom" => {
+                self.schedule_draft = Some(ScheduleDraft::new_custom(&self.center));
+                self.schedule_error = None;
+            }
+            "back" => {
+                self.schedule_draft = None;
+                self.schedule_error = None;
+            }
+            "mode" => {
+                if let Some(draft) = &mut self.schedule_draft {
+                    draft.mode = if arg == "dnd" {
+                        FocusMode::DoNotDisturb
+                    } else {
+                        FocusMode::Focus
+                    };
+                }
+            }
+            "day" => {
+                if let (Some(draft), Ok(day)) = (&mut self.schedule_draft, arg.parse::<u8>()) {
+                    draft.toggle_day(day);
+                }
+            }
+            "start" | "end" => {
+                if let (Some(draft), Ok(delta)) = (&mut self.schedule_draft, arg.parse::<i32>()) {
+                    if matches!(delta, -60 | -15 | 15 | 60) {
+                        if verb == "start" {
+                            draft.step_start(delta);
+                        } else {
+                            draft.step_end(delta);
+                        }
+                    }
+                }
+            }
+            "enabled" => {
+                if let Some(draft) = &mut self.schedule_draft {
+                    draft.enabled = !draft.enabled;
+                }
+            }
+            "save" => {
+                if let Some(draft) = self.schedule_draft.clone() {
+                    match draft.save(&mut self.center) {
+                        Ok(label) => {
+                            self.schedule_draft = None;
+                            self.schedule_error = None;
+                            self.status = format!("Schedule saved: {label}.");
+                            if self.center.effective_focus() != FocusMode::Off {
+                                self.toast = None;
+                            }
+                            self.persist();
+                        }
+                        Err(e) => self.schedule_error = Some(e),
+                    }
+                }
+            }
+            _ => {}
+        }
+        true
     }
 
     fn set_focus(&mut self, mode: FocusMode) {
@@ -1770,7 +1966,10 @@ fn draw_inbox(
         panel_size::SIDE_W
     };
     // ---- left column: focus + summary + actions ----
-    let focus_card = Rect::new(x, y, side_w, panel_size::FOCUS_CARD_H);
+    // Taller than the shared token: the card now also
+    // carries the schedules door + status line below the
+    // quiet-hours toggle.
+    let focus_card = Rect::new(x, y, side_w, panel_size::FOCUS_CARD_H + 72.0);
     chrome::card(p, focus_card, pal, glass);
     chrome::heading(text, p, "Focus", x + space_token(16.0), y + 30.0, pal);
     let effective = app.center.effective_focus();
@@ -1836,26 +2035,46 @@ fn draw_inbox(
         side_w - space_token(32.0),
     );
     app.hits.push(r, "quiet-toggle");
+    // Focus schedules door + honest attribution/next-change
+    // line (a schedule-driven mode is named as such, never
+    // as quiet hours).
+    let sched_btn = Rect::new(
+        x + space_token(16.0),
+        qy + 40.0,
+        side_w - space_token(32.0),
+        control_token(34.0),
+    );
+    let sched_label = format!(
+        "{} ({})",
+        app.locale.t("focus_schedules"),
+        app.center.schedules.len()
+    );
+    chrome::button(
+        text,
+        p,
+        sched_btn,
+        &sched_label,
+        Btn::Normal,
+        pal,
+        sched_btn.contains(app.hover),
+        type_token(12.5),
+    );
+    app.hits.push(sched_btn, "schedules-open");
+    let status = crabby_notifications::status_line(&app.center);
     text.draw(
         p,
-        "Acts as do not disturb on schedule.",
+        &text.fit(&status, type_token(11.5), side_w - space_token(32.0)),
         x + space_token(16.0),
-        qy + 44.0,
+        qy + 94.0,
         type_token(11.5),
-        pal.faint,
+        if effective != app.center.focus {
+            pal.warn
+        } else {
+            pal.faint
+        },
     );
-    if effective != app.center.focus {
-        text.draw(
-            p,
-            "Quiet hours are active right now.",
-            x + space_token(16.0),
-            qy + 64.0,
-            type_token(11.5),
-            pal.warn,
-        );
-    }
     // Summary counts.
-    let sy = y + 216.0 + space_token(12.0);
+    let sy = y + 288.0 + space_token(12.0);
     let summary = Rect::new(x, sy, side_w, panel_size::SUMMARY_H);
     chrome::card(p, summary, pal, glass);
     chrome::heading(text, p, "Summary", x + space_token(16.0), sy + 30.0, pal);
@@ -3318,8 +3537,599 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal:
                 ],
             );
         }
+        Dialog::Schedules => draw_schedules_dialog(app, text, p, w, h, pal),
         Dialog::None => {}
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sched_btn(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    pal: &Pal,
+    rect: Rect,
+    label: &str,
+    style: Btn,
+    id: String,
+) {
+    chrome::button(
+        text,
+        p,
+        rect,
+        label,
+        style,
+        pal,
+        rect.contains(app.hover),
+        type_token(12.5),
+    );
+    app.hits.push(rect, id);
+}
+
+/// Geometry for the schedules dialog at a given window
+/// size. Derived from the dialog height so the supported
+/// minimum window (720x520, dialog 672x472) fits every
+/// control inside the dialog with no overlapping hit rects:
+/// rows per page and row/editor spacing shrink at compact
+/// heights instead of running under the footer or past the
+/// dialog bottom. At default heights the original spacing
+/// and six rows per page stand.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SchedulesLayout {
+    x: f32,
+    y: f32,
+    dw: f32,
+    dh: f32,
+    compact: bool,
+    per_page: usize,
+    row_h: f32,
+    row_step: f32,
+    list_top: f32,
+    paging_y: f32,
+    add_y: f32,
+    footer_y: f32,
+    editor_name_label_y: f32,
+    editor_name_rect_y: f32,
+    editor_name_h: f32,
+    editor_mode_y: f32,
+    editor_days_y: f32,
+    editor_start_y: f32,
+    editor_end_y: f32,
+    editor_toggle_y: f32,
+    editor_preview_y: f32,
+    editor_error_y: f32,
+    editor_control_h: f32,
+}
+
+fn schedules_layout(w: f32, h: f32, total_rows: usize) -> SchedulesLayout {
+    let dw = 680.0f32.min(w - space_token(dialog::EDGE_MARGIN));
+    let dh = 640.0f32.min(h - space_token(dialog::EDGE_MARGIN));
+    let x = (w - dw) / 2.0;
+    let y = (h - dh) / 2.0;
+    let compact = dh < 600.0;
+    let footer_y = y + dh - 54.0;
+    // Add-schedule label baseline; its buttons sit 12px
+    // below it and end 10px above the footer.
+    let add_y = footer_y - 56.0;
+    let list_top = y + 88.0;
+    let row_h = if compact { 44.0 } else { 52.0 };
+    let row_gap = if compact { 6.0 } else { 8.0 };
+    let row_step = row_h + row_gap;
+    let available = add_y - 12.0 - list_top;
+    let fit = |avail: f32| -> usize {
+        (((avail + row_gap) / row_step).floor() as i32).clamp(1, SCHEDULES_PER_PAGE as i32) as usize
+    };
+    let mut per_page = fit(available);
+    if total_rows > per_page {
+        // Reserve the paging controls between rows and the
+        // add doors, then refit.
+        per_page = fit(available - 44.0);
+    }
+    let paging_y = list_top + per_page as f32 * row_step + 4.0;
+    // Editor offsets: original spacing at default height,
+    // tightened at compact height so preview and the named
+    // refusal stay above the footer.
+    let (
+        editor_name_label_y,
+        editor_name_rect_y,
+        editor_name_h,
+        editor_mode_y,
+        editor_days_y,
+        editor_start_y,
+        editor_end_y,
+        editor_toggle_y,
+        editor_preview_y,
+        editor_error_y,
+        editor_control_h,
+    ) = if compact {
+        (
+            y + 80.0,
+            y + 88.0,
+            34.0,
+            y + 142.0,
+            y + 186.0,
+            y + 232.0,
+            y + 272.0,
+            y + 312.0,
+            y + 352.0,
+            y + 376.0,
+            32.0,
+        )
+    } else {
+        (
+            y + 92.0,
+            y + 102.0,
+            38.0,
+            y + 160.0,
+            y + 212.0,
+            y + 268.0,
+            y + 316.0,
+            y + 364.0,
+            y + 432.0,
+            y + 456.0,
+            34.0,
+        )
+    };
+    SchedulesLayout {
+        x,
+        y,
+        dw,
+        dh,
+        compact,
+        per_page,
+        row_h,
+        row_step,
+        list_top,
+        paging_y,
+        add_y,
+        footer_y,
+        editor_name_label_y,
+        editor_name_rect_y,
+        editor_name_h,
+        editor_mode_y,
+        editor_days_y,
+        editor_start_y,
+        editor_end_y,
+        editor_toggle_y,
+        editor_preview_y,
+        editor_error_y,
+        editor_control_h,
+    }
+}
+
+/// Focus-schedules manager dialog: list (toggle/edit/
+/// two-step delete, preset + custom doors, paging) and
+/// editor (name text field, mode, weekday chips, start/end
+/// steppers, enabled toggle, live preview, named refusals).
+/// Opaque in every theme including Glass, like Details.
+fn draw_schedules_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pal) {
+    let layout = schedules_layout(w, h, app.center.schedules.len());
+    app.schedule_per_page = layout.per_page;
+    let (x, y, dw, dh) = (layout.x, layout.y, layout.dw, layout.dh);
+    let r = Rect::new(x, y, dw, dh);
+    p.shadow(
+        r,
+        radius_token(16.0),
+        elevation::CARD.offset(),
+        elevation::CARD.blur,
+        Color::BLACK.with_alpha(shadow_alpha::CARD),
+    );
+    p.rounded_rect(
+        r,
+        radius_token(16.0),
+        app_palette(app.kind).content.with_alpha(255),
+    );
+    p.border(r, radius_token(16.0), stroke::HAIRLINE, pal.border);
+    let editing = app.schedule_draft.is_some();
+    let title = if editing {
+        app.locale.t("edit_schedule").into_owned()
+    } else {
+        app.locale.t("focus_schedules").into_owned()
+    };
+    text.draw_bold(
+        p,
+        &title,
+        x + space_token(28.0),
+        y + 40.0,
+        type_token(17.0),
+        pal.ink,
+    );
+    let status = crabby_notifications::status_line(&app.center);
+    text.draw(
+        p,
+        &text.fit(&status, type_token(12.5), dw - space_token(56.0)),
+        x + space_token(28.0),
+        y + 64.0,
+        type_token(12.5),
+        pal.muted,
+    );
+    let inner_x = x + space_token(28.0);
+    let inner_w = dw - space_token(56.0);
+    if let Some(draft) = app.schedule_draft.clone() {
+        // ---- editor ----
+        text.draw(
+            p,
+            &app.locale.t("schedule_name"),
+            inner_x,
+            layout.editor_name_label_y,
+            type_token(12.5),
+            pal.faint,
+        );
+        let name_rect = Rect::new(
+            inner_x,
+            layout.editor_name_rect_y,
+            inner_w,
+            control_token(layout.editor_name_h),
+        );
+        p.rounded_rect(name_rect, radius_token(10.0), pal.chip);
+        p.border(name_rect, radius_token(10.0), stroke::HAIRLINE, pal.border);
+        text.draw(
+            p,
+            &text.fit(
+                &format!("{}|", draft.name),
+                type_token(14.0),
+                inner_w - space_token(24.0),
+            ),
+            inner_x + space_token(12.0),
+            layout.editor_name_rect_y + if layout.compact { 23.0 } else { 25.0 },
+            type_token(14.0),
+            pal.ink,
+        );
+        // Mode segmented control.
+        let mut mx = inner_x;
+        for (label, id, mode) in [
+            (
+                app.locale.t("do_not_disturb").into_owned(),
+                "dialog-sched-mode:dnd",
+                FocusMode::DoNotDisturb,
+            ),
+            (
+                app.locale.t("focus").into_owned(),
+                "dialog-sched-mode:focus",
+                FocusMode::Focus,
+            ),
+        ] {
+            let bw = btn_w(text, &label, type_token(12.5));
+            let rect = Rect::new(
+                mx,
+                layout.editor_mode_y,
+                bw,
+                control_token(layout.editor_control_h),
+            );
+            sched_btn(
+                app,
+                text,
+                p,
+                pal,
+                rect,
+                &label,
+                if draft.mode == mode {
+                    Btn::Accent
+                } else {
+                    Btn::Normal
+                },
+                id.into(),
+            );
+            mx += bw + space_token(8.0);
+        }
+        // Weekday chips.
+        let day_names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+        let chip_w = (inner_w - space_token(48.0)) / 7.0;
+        for (day, name) in day_names.iter().enumerate() {
+            let rect = Rect::new(
+                inner_x + day as f32 * (chip_w + space_token(8.0)),
+                layout.editor_days_y,
+                chip_w,
+                control_token(layout.editor_control_h),
+            );
+            let on = draft.days & (1 << day) != 0;
+            sched_btn(
+                app,
+                text,
+                p,
+                pal,
+                rect,
+                name,
+                if on { Btn::Accent } else { Btn::Normal },
+                format!("dialog-sched-day:{day}"),
+            );
+        }
+        // Start/end steppers.
+        for (label_key, minute, verb, cy) in [
+            ("starts", draft.start_min, "start", layout.editor_start_y),
+            ("ends", draft.end_min, "end", layout.editor_end_y),
+        ] {
+            text.draw(
+                p,
+                &app.locale.t(label_key),
+                inner_x,
+                cy + 22.0,
+                type_token(12.5),
+                pal.faint,
+            );
+            text.draw_bold(
+                p,
+                &format!("{:02}:{:02}", minute / 60, minute % 60),
+                inner_x + space_token(64.0),
+                cy + 22.0,
+                type_token(15.0),
+                pal.ink,
+            );
+            let mut bx = inner_x + space_token(140.0);
+            for (label, delta) in [("-1h", -60), ("-15m", -15), ("+15m", 15), ("+1h", 60)] {
+                let bw = btn_w(text, label, type_token(12.5));
+                let rect = Rect::new(bx, cy, bw, control_token(layout.editor_control_h));
+                sched_btn(
+                    app,
+                    text,
+                    p,
+                    pal,
+                    rect,
+                    label,
+                    Btn::Normal,
+                    format!("dialog-sched-{verb}:{delta}"),
+                );
+                bx += bw + space_token(8.0);
+            }
+        }
+        let toggle_rect = toggle(
+            text,
+            p,
+            inner_x,
+            layout.editor_toggle_y + 4.0,
+            draft.enabled,
+            pal,
+            &app.locale.t("enabled"),
+            space_token(220.0),
+        );
+        app.hits.push(toggle_rect, "dialog-sched-enabled");
+        let preview = draft.preview_line(&app.center);
+        text.draw(
+            p,
+            &text.fit(&preview, type_token(12.5), inner_w),
+            inner_x,
+            layout.editor_preview_y,
+            type_token(12.5),
+            pal.muted,
+        );
+        if let Some(error) = &app.schedule_error.clone() {
+            text.draw(
+                p,
+                &text.fit(error, type_token(12.5), inner_w),
+                inner_x,
+                layout.editor_error_y,
+                type_token(12.5),
+                pal.warn,
+            );
+        }
+        // Footer: back + save.
+        let by = layout.footer_y;
+        let back_w = btn_w(text, &app.locale.t("cancel"), type_token(12.5)).max(92.0);
+        let save_w = btn_w(text, &app.locale.t("save"), type_token(12.5)).max(92.0);
+        let back = Rect::new(
+            x + dw - space_token(28.0) - save_w - space_token(8.0) - back_w,
+            by,
+            back_w,
+            control_token(36.0),
+        );
+        sched_btn(
+            app,
+            text,
+            p,
+            pal,
+            back,
+            &app.locale.t("cancel"),
+            Btn::Normal,
+            "dialog-sched-back".into(),
+        );
+        let save = Rect::new(
+            x + dw - space_token(28.0) - save_w,
+            by,
+            save_w,
+            control_token(36.0),
+        );
+        sched_btn(
+            app,
+            text,
+            p,
+            pal,
+            save,
+            &app.locale.t("save"),
+            Btn::Accent,
+            "dialog-sched-save".into(),
+        );
+        return;
+    }
+    // ---- list ----
+    let rows = crabby_notifications::schedule_rows(&app.center);
+    let pages = rows.len().div_ceil(layout.per_page).max(1);
+    let page = app.schedule_page.min(pages - 1);
+    let mut cy = layout.list_top;
+    if rows.is_empty() {
+        text.draw(
+            p,
+            "No schedules yet. Add a preset or a custom window below.",
+            inner_x,
+            cy + 20.0,
+            type_token(13.0),
+            pal.muted,
+        );
+        cy += 48.0;
+    }
+    for row in rows
+        .iter()
+        .skip(page * layout.per_page)
+        .take(layout.per_page)
+    {
+        let row_rect = Rect::new(inner_x, cy, inner_w, layout.row_h);
+        p.rounded_rect(row_rect, radius_token(12.0), pal.chip);
+        p.border(row_rect, radius_token(12.0), stroke::HAIRLINE, pal.border);
+        let name_line = if row.active_now {
+            format!("{}  ({})", row.name, app.locale.t("active_now"))
+        } else {
+            row.name.clone()
+        };
+        text.draw_bold(
+            p,
+            &text.fit(&name_line, type_token(13.5), inner_w - space_token(320.0)),
+            inner_x + space_token(14.0),
+            cy + if layout.compact { 18.0 } else { 22.0 },
+            type_token(13.5),
+            pal.ink,
+        );
+        text.draw(
+            p,
+            &text.fit(&row.label, type_token(12.0), inner_w - space_token(320.0)),
+            inner_x + space_token(14.0),
+            cy + if layout.compact { 34.0 } else { 42.0 },
+            type_token(12.0),
+            pal.muted,
+        );
+        // Row actions, right-aligned: toggle, edit, delete.
+        let delete_label = if app.schedule_delete_armed.as_deref() == Some(row.name.as_str()) {
+            app.locale.t("confirm_delete").into_owned()
+        } else {
+            app.locale.t("delete_schedule").into_owned()
+        };
+        let edit_label = app.locale.t("edit_schedule").into_owned();
+        let toggle_label = if row.enabled { "On" } else { "Off" };
+        let mut bx = x + dw - space_token(28.0);
+        for (label, style, id) in [
+            (
+                delete_label.as_str(),
+                Btn::Danger,
+                format!("dialog-sched-delete:{}", hit_enc(&row.name)),
+            ),
+            (
+                edit_label.as_str(),
+                Btn::Normal,
+                format!("dialog-sched-edit:{}", hit_enc(&row.name)),
+            ),
+            (
+                toggle_label,
+                if row.enabled {
+                    Btn::Accent
+                } else {
+                    Btn::Normal
+                },
+                format!("dialog-sched-toggle:{}", hit_enc(&row.name)),
+            ),
+        ] {
+            let bw = btn_w(text, label, type_token(12.0));
+            bx -= bw;
+            let rect = Rect::new(
+                bx,
+                cy + (layout.row_h - 34.0) / 2.0,
+                bw,
+                control_token(34.0),
+            );
+            sched_btn(app, text, p, pal, rect, label, style, id);
+            bx -= space_token(8.0);
+        }
+        cy += layout.row_step;
+    }
+    if pages > 1 {
+        let prev = Rect::new(
+            inner_x,
+            layout.paging_y,
+            btn_w(text, "<", type_token(12.5)),
+            control_token(32.0),
+        );
+        sched_btn(
+            app,
+            text,
+            p,
+            pal,
+            prev,
+            "<",
+            Btn::Normal,
+            "dialog-sched-page:prev".into(),
+        );
+        text.draw(
+            p,
+            &format!("{} / {}", page + 1, pages),
+            inner_x + space_token(64.0),
+            layout.paging_y + 22.0,
+            type_token(12.5),
+            pal.muted,
+        );
+        let next = Rect::new(
+            inner_x + space_token(120.0),
+            layout.paging_y,
+            btn_w(text, ">", type_token(12.5)),
+            control_token(32.0),
+        );
+        sched_btn(
+            app,
+            text,
+            p,
+            pal,
+            next,
+            ">",
+            Btn::Normal,
+            "dialog-sched-page:next".into(),
+        );
+    }
+    // Add doors: presets + custom, always inside the dialog
+    // above the footer (layout reserves the space).
+    let add_y = layout.add_y;
+    text.draw(
+        p,
+        &app.locale.t("add_schedule"),
+        inner_x,
+        add_y,
+        type_token(12.5),
+        pal.faint,
+    );
+    let mut bx = inner_x;
+    for (i, preset) in crabby_notifications::schedule_presets().iter().enumerate() {
+        let label = format!("+ {}", preset.name);
+        let bw = btn_w(text, &label, type_token(12.5));
+        let rect = Rect::new(bx, add_y + 12.0, bw, control_token(34.0));
+        sched_btn(
+            app,
+            text,
+            p,
+            pal,
+            rect,
+            &label,
+            Btn::Normal,
+            format!("dialog-sched-preset:{i}"),
+        );
+        bx += bw + space_token(8.0);
+    }
+    let custom_label = format!("+ {}", app.locale.t("custom"));
+    let bw = btn_w(text, &custom_label, type_token(12.5));
+    let rect = Rect::new(bx, add_y + 12.0, bw, control_token(34.0));
+    sched_btn(
+        app,
+        text,
+        p,
+        pal,
+        rect,
+        &custom_label,
+        Btn::Normal,
+        "dialog-sched-custom".into(),
+    );
+    // Footer close.
+    let by = layout.footer_y;
+    let close_w = btn_w(text, &app.locale.t("close"), type_token(12.5)).max(92.0);
+    let close = Rect::new(
+        x + dw - space_token(28.0) - close_w,
+        by,
+        close_w,
+        control_token(36.0),
+    );
+    sched_btn(
+        app,
+        text,
+        p,
+        pal,
+        close,
+        &app.locale.t("close"),
+        Btn::Accent,
+        "dialog-close".into(),
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3820,8 +4630,13 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                 dup(a.dialog.is_some(), "--dialog")?;
                 let v = value(&mut it, "--dialog", false)?;
                 match v.to_ascii_lowercase().as_str() {
-                    "details" | "clear" => a.dialog = Some(v.to_ascii_lowercase()),
-                    _ => return Err(format!("unknown dialog {} (details|clear)", echo(&v))),
+                    "details" | "clear" | "schedules" => a.dialog = Some(v.to_ascii_lowercase()),
+                    _ => {
+                        return Err(format!(
+                            "unknown dialog {} (details|clear|schedules)",
+                            echo(&v)
+                        ))
+                    }
                 }
             }
             "--locale" => {
@@ -4094,29 +4909,26 @@ fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
         if dir.as_os_str().is_empty() {
             break;
         }
-        match std::fs::symlink_metadata(dir) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    let canonical = std::fs::canonicalize(dir).unwrap_or_default();
-                    let exempt = matches!(dir.to_str(), Some("/tmp" | "/var" | "/etc"))
-                        && canonical
-                            .to_str()
-                            .map(|c| c.starts_with("/private/"))
-                            .unwrap_or(false);
-                    if !exempt {
-                        return Err(format!(
-                            "refusing symlinked render parent {}",
-                            dir.display()
-                        ));
-                    }
-                } else if !meta.is_dir() {
+        if let Ok(meta) = std::fs::symlink_metadata(dir) {
+            if meta.file_type().is_symlink() {
+                let canonical = std::fs::canonicalize(dir).unwrap_or_default();
+                let exempt = matches!(dir.to_str(), Some("/tmp" | "/var" | "/etc"))
+                    && canonical
+                        .to_str()
+                        .map(|c| c.starts_with("/private/"))
+                        .unwrap_or(false);
+                if !exempt {
                     return Err(format!(
-                        "render parent is not a directory: {}",
+                        "refusing symlinked render parent {}",
                         dir.display()
                     ));
                 }
+            } else if !meta.is_dir() {
+                return Err(format!(
+                    "render parent is not a directory: {}",
+                    dir.display()
+                ));
             }
-            Err(_) => {}
         }
         cur = dir.parent();
     }
@@ -4243,7 +5055,7 @@ Crabby Notifications - notification center with focus modes
 Usage: crabby-notifications [--theme light|dark|glass] [--demo]
                             [--store PATH] [--focus off|dnd|focus]
                             [--tab inbox|history|apps|platform]
-                            [--dialog details|clear]
+                            [--dialog details|clear|schedules]
                             [--render out.png]
                             [--serve-dbus]
 
@@ -4254,7 +5066,7 @@ Usage: crabby-notifications [--theme light|dark|glass] [--demo]
                    (env CRABBY_NOTIFICATIONS_STORE works too)
   --focus <mode>   Start with focus mode off, dnd or focus
   --tab <name>     Start on inbox, history, apps or platform
-  --dialog <name>  Open the details or clear-all dialog (QA)
+  --dialog <name>  Open the details, clear-all or focus-schedules dialog (QA)
   --render <path>  Render one frame headlessly to a PNG and exit
                    (demo state; env CRABBY_NOTIFICATIONS_RENDER;
                    env CRABBY_NOTIFICATIONS_RENDER_STATE=
@@ -5145,6 +5957,7 @@ fn main() {
                 .or_else(|| app.center.items().first())
                 .map(|n| Dialog::Details(n.id))
                 .unwrap_or(Dialog::None),
+            "schedules" => Dialog::Schedules,
             _ => Dialog::ClearAll(app.center.items().iter().map(|n| n.id).collect()),
         };
         app.toast = None;
@@ -5256,6 +6069,17 @@ fn main() {
                     pending.invalidate_region();
                 }
             }
+            Some(Event::Text(text_input)) => {
+                // Committed text goes to the schedule-name
+                // field while its editor is open; elsewhere
+                // there is no text field and it is ignored.
+                if app.dialog == Dialog::Schedules {
+                    if let Some(draft) = &mut app.schedule_draft {
+                        draft.push_name_text(&text_input);
+                    }
+                }
+                pending.request_full();
+            }
             Some(Event::MouseDown {
                 x,
                 y,
@@ -5276,7 +6100,10 @@ fn main() {
             }) => {
                 match key {
                     PKey::Escape => {
-                        if app.dialog != Dialog::None {
+                        if app.dialog == Dialog::Schedules && app.schedule_draft.is_some() {
+                            app.schedule_draft = None;
+                            app.schedule_error = None;
+                        } else if app.dialog != Dialog::None {
                             app.dialog = Dialog::None;
                         } else {
                             app.toast = None;
@@ -5307,6 +6134,14 @@ fn main() {
                     {
                         app.move_selection(-1)
                     }
+                    PKey::Backspace if app.dialog == Dialog::Schedules => {
+                        // Name-field editing wins over the
+                        // dismiss shortcut while the editor is
+                        // open (never dismisses behind it).
+                        if let Some(draft) = &mut app.schedule_draft {
+                            draft.backspace_name();
+                        }
+                    }
                     PKey::Delete | PKey::Backspace
                         if w >= breakpoint::COMPACT_W as u32
                             && h >= breakpoint::COMPACT_H as u32
@@ -5318,15 +6153,19 @@ fn main() {
                             }
                         }
                     }
+                    PKey::Enter if app.dialog == Dialog::Schedules => {
+                        if app.schedule_draft.is_some() {
+                            app.activate("dialog-sched-save");
+                        }
+                    }
                     PKey::Enter
                         if w >= breakpoint::COMPACT_W as u32
                             && h >= breakpoint::COMPACT_H as u32
-                            && app.tab == 0 =>
+                            && app.tab == 0
+                            && app.dialog == Dialog::None =>
                     {
-                        if app.dialog == Dialog::None {
-                            if let Some(id) = app.selected {
-                                app.dialog = Dialog::Details(id);
-                            }
+                        if let Some(id) = app.selected {
+                            app.dialog = Dialog::Details(id);
                         }
                     }
                     _ => {}
@@ -5398,6 +6237,110 @@ mod tests {
             LocalClock::FixedOffsetMin(-300),
             true,
         )
+    }
+
+    #[test]
+    fn schedules_dialog_add_edit_toggle_delete_flow() {
+        let mut app = demo();
+        app.activate("schedules-open");
+        assert!(matches!(app.dialog, Dialog::Schedules));
+        // Preset door opens the editor; save adds it.
+        app.activate("dialog-sched-preset:0");
+        assert!(app.schedule_draft.is_some());
+        app.activate("dialog-sched-save");
+        assert_eq!(app.center.schedules.len(), 1);
+        assert_eq!(app.center.schedules.schedules()[0].name, "Work");
+        // Same preset again edits in place, no duplicate.
+        app.activate("dialog-sched-preset:0");
+        assert_eq!(
+            app.schedule_draft
+                .as_ref()
+                .unwrap()
+                .original_name
+                .as_deref(),
+            Some("Work")
+        );
+        app.activate("dialog-sched-end:60");
+        app.activate("dialog-sched-save");
+        assert_eq!(app.center.schedules.len(), 1);
+        assert_eq!(app.center.schedules.schedules()[0].end_min, 18 * 60);
+        // Toggle off/on through the row action.
+        app.activate("dialog-sched-toggle:Work");
+        assert!(!app.center.schedules.schedules()[0].enabled);
+        app.activate("dialog-sched-toggle:Work");
+        assert!(app.center.schedules.schedules()[0].enabled);
+        // Delete needs the armed second click.
+        app.activate("dialog-sched-delete:Work");
+        assert_eq!(app.center.schedules.len(), 1);
+        app.activate("dialog-sched-delete:Work");
+        assert_eq!(app.center.schedules.len(), 0);
+        // Custom draft with no days refuses by name, stays open.
+        app.activate("dialog-sched-custom");
+        app.schedule_draft.as_mut().unwrap().days = 0;
+        app.activate("dialog-sched-save");
+        assert!(app.schedule_draft.is_some());
+        assert!(app.schedule_error.as_deref().unwrap().contains("weekday"));
+        app.activate("dialog-sched-back");
+        assert!(app.schedule_draft.is_none());
+        // Stale schedule hits behind another dialog do nothing.
+        app.dialog = Dialog::None;
+        app.activate("dialog-sched-custom");
+        assert!(app.schedule_draft.is_none());
+    }
+
+    #[test]
+    fn schedules_layout_fits_minimum_window() {
+        // 720x520 is the supported minimum (draw_clipped
+        // refuses below it): list with a full page, paging,
+        // add doors, footer, and the editor preview/refusal
+        // must all fit inside the dialog with no overlap.
+        for total in [0usize, 1, 6, 16] {
+            let l = schedules_layout(720.0, 520.0, total);
+            assert!(l.compact, "total {total}");
+            assert!(l.x >= 0.0 && l.y >= 0.0);
+            assert!(l.x + l.dw <= 720.0 && l.y + l.dh <= 520.0);
+            let dialog_bottom = l.y + l.dh;
+            // Rows end above paging (when shown) and add doors.
+            let rows_bottom = l.list_top + l.per_page as f32 * l.row_step;
+            if total > l.per_page {
+                assert!(
+                    rows_bottom <= l.paging_y,
+                    "total {total}: rows {rows_bottom} paging {}",
+                    l.paging_y
+                );
+                assert!(l.paging_y + 32.0 <= l.add_y, "total {total} paging/add");
+            }
+            assert!(rows_bottom <= l.add_y, "total {total} rows/add");
+            // Add buttons end above the footer; footer inside.
+            assert!(
+                l.add_y + 12.0 + 34.0 <= l.footer_y,
+                "total {total} add/footer"
+            );
+            assert!(l.footer_y + 36.0 <= dialog_bottom, "total {total} footer");
+            // Editor: every control and both text lines above
+            // the footer, in order, no overlap.
+            assert!(l.editor_name_rect_y + l.editor_name_h <= l.editor_mode_y);
+            assert!(l.editor_mode_y + l.editor_control_h <= l.editor_days_y);
+            assert!(l.editor_days_y + l.editor_control_h <= l.editor_start_y);
+            assert!(l.editor_start_y + l.editor_control_h <= l.editor_end_y);
+            assert!(l.editor_end_y + l.editor_control_h <= l.editor_toggle_y + 4.0);
+            assert!(l.editor_preview_y < l.editor_error_y);
+            assert!(
+                l.editor_error_y < l.footer_y,
+                "total {total}: refusal {} footer {}",
+                l.editor_error_y,
+                l.footer_y
+            );
+        }
+        // Compact page size shrinks; default size keeps six.
+        assert!(schedules_layout(720.0, 520.0, 16).per_page < SCHEDULES_PER_PAGE);
+        let l = schedules_layout(1280.0, 820.0, 16);
+        assert!(!l.compact);
+        assert_eq!(l.per_page, SCHEDULES_PER_PAGE);
+        assert!(l.list_top + l.per_page as f32 * l.row_step <= l.paging_y);
+        assert!(l.paging_y + 32.0 <= l.add_y);
+        assert!(l.editor_error_y < l.footer_y);
+        assert!(l.footer_y + 36.0 <= l.y + l.dh);
     }
 
     #[test]

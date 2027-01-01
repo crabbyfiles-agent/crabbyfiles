@@ -266,7 +266,21 @@ impl App {
         }
 
         let plan = plan_refresh(&changes, &open_folders, &index_roots, &selection);
-        let mut changed = !plan.is_noop();
+        // Only view-affecting plan parts ask for a redraw.
+        // Index-only work (incremental/full-refresh/content
+        // reindex scheduling) is invisible background state:
+        // counting it here forced a full redraw for every
+        // coalesced batch under an index root, including the
+        // app's own startup writes in HOME, which landed
+        // ~350 ms after spawn and pushed default-mode cold
+        // settle over budget. Preview/gallery staleness and
+        // active-pane row updates set `changed` themselves
+        // below; the status line still updates when a
+        // scheduled refresh actually starts.
+        let mut changed = !plan.reload_folders.is_empty()
+            || !plan.update_rows_in.is_empty()
+            || !plan.vanished_selection.is_empty()
+            || !plan.renamed_selection.is_empty();
 
         // Selection bookkeeping across every tab/pane: follow
         // renames, drop vanished paths. The shelf (a path list
@@ -454,7 +468,9 @@ impl App {
 
         // Index work: coalesce into one throttled background run.
         // Full refresh dominates incremental; content reindex is
-        // covered by the refresh's content rebuild.
+        // covered by the refresh's content rebuild. Scheduling
+        // alone does not set `changed`: nothing on screen moves
+        // until the refresh starts (status line) or lands.
         if !plan.index_full_refresh.is_empty() || !plan.index_incremental.is_empty() {
             let full = !plan.index_full_refresh.is_empty();
             let now = self.watch_now_ms();
@@ -470,7 +486,6 @@ impl App {
                         (now + INDEX_QUIET_MS).min(self.watch_index_deadline_ms);
                 }
             }
-            changed = true;
         }
 
         changed

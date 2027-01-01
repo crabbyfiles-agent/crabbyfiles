@@ -443,12 +443,9 @@ fn xdg_user_dir_with(
     // regular-only open refuses both promptly, and a symlink
     // to a regular file still loads.
     let text = {
-        let bytes = foundation::fs::read_bytes_bounded(
-            &config.join("user-dirs.dirs"),
-            64 * 1024,
-            true,
-        )
-        .ok()??;
+        let bytes =
+            foundation::fs::read_bytes_bounded(&config.join("user-dirs.dirs"), 64 * 1024, true)
+                .ok()??;
         String::from_utf8_lossy(&bytes).into_owned()
     };
     for line in text.lines() {

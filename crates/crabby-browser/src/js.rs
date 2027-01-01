@@ -4773,9 +4773,7 @@ impl<'d> Interp<'d> {
             detached: Vec::new(),
             listeners: Vec::new(),
             next_listener_id: 1,
-            session_storage: std::rc::Rc::new(std::cell::RefCell::new(
-                SessionStorage::default(),
-            )),
+            session_storage: std::rc::Rc::new(std::cell::RefCell::new(SessionStorage::default())),
             timers: Vec::new(),
             microtasks: std::collections::VecDeque::new(),
             rng_state: 0x9e37_79b9_7f4a_7c15,
@@ -20784,9 +20782,7 @@ impl SessionStorage {
     }
 }
 
-fn make_session_storage(
-    map: std::rc::Rc<std::cell::RefCell<SessionStorage>>,
-) -> Value {
+fn make_session_storage(map: std::rc::Rc<std::cell::RefCell<SessionStorage>>) -> Value {
     let (m1, m2, m3, m4, m5) = (map.clone(), map.clone(), map.clone(), map.clone(), map);
     storage_object(
         move |key| m1.borrow().map.get(key).cloned(),
@@ -20823,7 +20819,12 @@ fn object_keys(value: Option<&Value>) -> JsResult<Vec<String>> {
     match value {
         Some(Value::Object(pairs)) => {
             let pairs = pairs.borrow();
-            if pairs.iter().filter(|(k, _)| !k.starts_with("__crabby")).count() > MAX_ARRAY {
+            if pairs
+                .iter()
+                .filter(|(k, _)| !k.starts_with("__crabby"))
+                .count()
+                > MAX_ARRAY
+            {
                 return Err(object_result_cap_error());
             }
             Ok(pairs
@@ -20841,7 +20842,12 @@ fn object_keys(value: Option<&Value>) -> JsResult<Vec<String>> {
         }
         Some(other) => match collection_props(other) {
             Some(props) => {
-                if props.iter().filter(|(k, _)| !k.starts_with("__crabby")).count() > MAX_ARRAY {
+                if props
+                    .iter()
+                    .filter(|(k, _)| !k.starts_with("__crabby"))
+                    .count()
+                    > MAX_ARRAY
+                {
                     return Err(object_result_cap_error());
                 }
                 Ok(props
@@ -20894,7 +20900,12 @@ fn object_values(value: Option<&Value>) -> JsResult<Vec<Value>> {
     match value {
         Some(Value::Object(pairs)) => {
             let pairs = pairs.borrow();
-            if pairs.iter().filter(|(k, _)| !k.starts_with("__crabby")).count() > MAX_ARRAY {
+            if pairs
+                .iter()
+                .filter(|(k, _)| !k.starts_with("__crabby"))
+                .count()
+                > MAX_ARRAY
+            {
                 return Err(object_result_cap_error());
             }
             Ok(pairs
@@ -20912,7 +20923,12 @@ fn object_values(value: Option<&Value>) -> JsResult<Vec<Value>> {
         }
         Some(other) => match collection_props(other) {
             Some(props) => {
-                if props.iter().filter(|(k, _)| !k.starts_with("__crabby")).count() > MAX_ARRAY {
+                if props
+                    .iter()
+                    .filter(|(k, _)| !k.starts_with("__crabby"))
+                    .count()
+                    > MAX_ARRAY
+                {
                     return Err(object_result_cap_error());
                 }
                 Ok(props
@@ -23324,10 +23340,7 @@ fn data_view_method(this: Value, name: &str) -> Option<JsResult<Value>> {
         let at = to_length_arg(args.first());
         // Compare in f64 before casting: a huge `at` saturates
         // `as usize` and the addition then wraps.
-        if at < 0.0
-            || view_length < kind.bytes()
-            || at > (view_length - kind.bytes()) as f64
-        {
+        if at < 0.0 || view_length < kind.bytes() || at > (view_length - kind.bytes()) as f64 {
             return Err(throw_error(
                 "RangeError",
                 "offset is outside the bounds of the DataView".into(),
@@ -25240,8 +25253,7 @@ mod tests {
         // Direct import load (the graph path, past the entry
         // script gate) fails by name without network.
         let mut interp = Interp::new(&mut doc);
-        let err = match interp.load_module("https://invalid.example/m.js", "https://example.com/")
-        {
+        let err = match interp.load_module("https://invalid.example/m.js", "https://example.com/") {
             Ok(_) => panic!("module load past budget must fail"),
             Err(e) => e,
         };

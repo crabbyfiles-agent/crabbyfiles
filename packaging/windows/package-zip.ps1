@@ -101,12 +101,24 @@ if ($AllowStub) {
 
 if (-not $SkipBuild) {
     Push-Location $RepoRoot
+    $SavedRustFlags = $env:RUSTFLAGS
     try {
+        # Reproducible builds: remap builder home/source
+        # prefixes to canonical paths so panic locations do
+        # not embed the builder's home (measured
+        # byte-identical cross-home, docs/RELEASE_CHECKLIST.md
+        # 2026-12-31). Caller RUSTFLAGS preserved, remaps
+        # appended, restored after the build.
+        if ($env:USERPROFILE) {
+            $Remap = "--remap-path-prefix=$env:USERPROFILE=/build-home --remap-path-prefix=$RepoRoot=/build-src"
+            $env:RUSTFLAGS = if ($SavedRustFlags) { "$SavedRustFlags $Remap" } else { $Remap }
+        }
         # Both packages: the exe alone is an incomplete
         # distribution (no Explorer thumbnails).
         cargo build --release -p crabbyfiles -p crabby-shell-dll
         if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
     } finally {
+        $env:RUSTFLAGS = $SavedRustFlags
         Pop-Location
     }
 }

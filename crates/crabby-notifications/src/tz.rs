@@ -165,9 +165,7 @@ impl PosixTz {
     }
 
     fn next_transition_after(&self, unix_secs: i64) -> Option<i64> {
-        if self.dst.is_none() {
-            return None;
-        }
+        self.dst.as_ref()?;
         let year = civil_from_days(unix_secs.div_euclid(86_400)).0;
         let mut next: Option<i64> = None;
         for y in year.saturating_sub(1)..=year.saturating_add(2) {
@@ -1184,7 +1182,7 @@ impl LocalClock {
 pub fn format_utc_offset(offset_secs: i32) -> String {
     let sign = if offset_secs < 0 { '-' } else { '+' };
     let mag = offset_secs.unsigned_abs();
-    if mag % 60 == 0 {
+    if mag.is_multiple_of(60) {
         format!("UTC{sign}{:02}:{:02}", mag / 3600, (mag % 3600) / 60)
     } else {
         format!(
@@ -1719,7 +1717,7 @@ mod third_pass_tests {
                 .map(|s| s.success())
                 .unwrap_or(false)
             {
-                assert!(load_zone_named("UTC", &[dir.clone()]).is_none());
+                assert!(load_zone_named("UTC", std::slice::from_ref(&dir)).is_none());
             }
             let _ = std::fs::remove_dir_all(&dir);
         }

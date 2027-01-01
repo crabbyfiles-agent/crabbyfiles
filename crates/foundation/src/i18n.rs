@@ -693,7 +693,7 @@ impl MessageCatalog {
         };
         self.messages
             .get_mut(&locale.tag())
-            .map_or(false, |m| m.remove(key).is_some())
+            .is_some_and(|m| m.remove(key).is_some())
     }
     pub fn locales(&self) -> Vec<String> {
         let mut tags: Vec<String> = self.messages.keys().cloned().collect();
@@ -857,10 +857,11 @@ fn group_integer(int_part: &str, style: &NumberStyle) -> String {
     for (idx, c) in int_part.chars().enumerate() {
         let from_right = len - idx;
         let boundary = match style.grouping {
-            Grouping::Western => idx > 0 && from_right % 3 == 0,
+            Grouping::Western => idx > 0 && from_right.is_multiple_of(3),
             // Last group of 3, then groups of 2: 12,34,567.
             Grouping::Indian => {
-                idx > 0 && (from_right == 3 || (from_right > 3 && (from_right - 3) % 2 == 0))
+                idx > 0
+                    && (from_right == 3 || (from_right > 3 && (from_right - 3).is_multiple_of(2)))
             }
         };
         if boundary {
@@ -1771,7 +1772,7 @@ mod tests {
         assert_eq!(format_integer(&en, i64::MAX), "9,223,372,036,854,775,807");
         assert_eq!(format_integer(&en, i64::MIN), "-9,223,372,036,854,775,808");
         assert_eq!(format_number(&en, -0.001, 0), "0");
-        assert_eq!(format_number(&en, 1.5, usize::MAX).len() < 120, true);
+        assert!(format_number(&en, 1.5, usize::MAX).len() < 120);
         assert_eq!(format_percent(&en, 0.1234, 1), "12.3%");
         assert_eq!(format_compact(&en, 1234.0), "1.2K");
         assert_eq!(format_compact(&en, 5_600_000.0), "5.6M");

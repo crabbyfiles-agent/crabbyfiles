@@ -585,7 +585,7 @@ struct Encoder {
 
 impl Encoder {
     fn align(&mut self, alignment: usize) {
-        while self.buf.len() % alignment != 0 {
+        while !self.buf.len().is_multiple_of(alignment) {
             self.buf.push(0);
         }
     }
@@ -1394,7 +1394,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 fn hex_decode(s: &str) -> Result<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return Err(Error::InvalidAuth("odd-length hex".into()));
     }
     let nibble = |c: u8| -> Result<u8> {
@@ -1406,7 +1406,9 @@ fn hex_decode(s: &str) -> Result<Vec<u8>> {
         })
     };
     s.as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| Ok((nibble(pair[0])? << 4) | nibble(pair[1])?))
         .collect()
 }
@@ -1645,13 +1647,13 @@ mod tests {
                 Value::variant(Value::UInt32(7)).unwrap(),
             )],
         );
-        let bytes = encode_body(&[value.clone()], Endian::Little).unwrap();
+        let bytes = encode_body(std::slice::from_ref(&value), Endian::Little).unwrap();
         assert_eq!(bytes.len(), 24);
         assert_eq!(&bytes[0..4], &[16, 0, 0, 0]);
         assert_eq!(&bytes[8..14], &[1, 0, 0, 0, b'k', 0]);
         assert_eq!(&bytes[14..17], &[1, b'u', 0]);
         assert_eq!(&bytes[20..24], &[7, 0, 0, 0]);
-        assert_eq!(rt(&[value.clone()]), vec![value]);
+        assert_eq!(rt(std::slice::from_ref(&value)), vec![value]);
     }
 
     #[test]

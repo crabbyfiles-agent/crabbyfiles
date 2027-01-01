@@ -485,11 +485,8 @@ pub fn plan_repair(job: &BackupJob, snapshot_id: &str) -> Result<RepairPlan> {
     // Lazy per-sibling indexes (see SiblingFileIndexes): with
     // no damage there is no donor search, so pass no snapshots
     // and build nothing at all.
-    let mut sibling_files = SiblingFileIndexes::new(if damaged.is_empty() {
-        &[]
-    } else {
-        &snapshots
-    });
+    let mut sibling_files =
+        SiblingFileIndexes::new(if damaged.is_empty() { &[] } else { &snapshots });
     for rel in damaged {
         if let Some(link) = target_links.get(rel).copied() {
             plan.symlinks_to_recreate.push(link.clone());

@@ -270,9 +270,8 @@ pub fn read_device_specs() -> DeviceSpecs {
     let os = crate::read_text_capped(std::path::Path::new("/etc/os-release"), 64 * 1024)
         .map(|t| parse_os_release(&t))
         .unwrap_or_default();
-    let cpuinfo =
-        crate::read_text_capped(std::path::Path::new("/proc/cpuinfo"), 16 * 1024 * 1024)
-            .unwrap_or_default();
+    let cpuinfo = crate::read_text_capped(std::path::Path::new("/proc/cpuinfo"), 16 * 1024 * 1024)
+        .unwrap_or_default();
     let (mem_total_kb, mem_avail_kb) =
         crate::read_text_capped(std::path::Path::new("/proc/meminfo"), 256 * 1024)
             .map(|t| parse_meminfo(&t))
@@ -303,10 +302,9 @@ pub fn read_device_specs() -> DeviceSpecs {
         vendor: read_trimmed("/sys/devices/virtual/dmi/id/sys_vendor"),
         product: read_trimmed("/sys/devices/virtual/dmi/id/product_name"),
         bios_version: read_trimmed("/sys/devices/virtual/dmi/id/bios_version"),
-        uptime_secs:
-            crate::read_text_capped(std::path::Path::new("/proc/uptime"), 64 * 1024)
-                .map(|t| parse_uptime_secs(&t))
-                .unwrap_or(0),
+        uptime_secs: crate::read_text_capped(std::path::Path::new("/proc/uptime"), 64 * 1024)
+            .map(|t| parse_uptime_secs(&t))
+            .unwrap_or(0),
     }
 }
 
@@ -990,12 +988,10 @@ pub fn parse_tcp_listening(text: &str, port: u16) -> bool {
 }
 
 pub fn port_listening(port: u16) -> bool {
-    ["/proc/net/tcp", "/proc/net/tcp6"]
-        .iter()
-        .any(|p| {
-            crate::read_text_capped(std::path::Path::new(*p), 16 * 1024 * 1024)
-                .is_some_and(|t| parse_tcp_listening(&t, port))
-        })
+    ["/proc/net/tcp", "/proc/net/tcp6"].iter().any(|p| {
+        crate::read_text_capped(std::path::Path::new(*p), 16 * 1024 * 1024)
+            .is_some_and(|t| parse_tcp_listening(&t, port))
+    })
 }
 
 // ---------- Clipboard ----------

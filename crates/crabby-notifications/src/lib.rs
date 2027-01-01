@@ -45,6 +45,7 @@ pub mod persist;
 pub mod platform_bridge;
 pub mod post;
 pub mod schedule;
+pub mod schedule_gui;
 pub mod sound;
 pub mod tz;
 pub use crabby_suite_ui::png;
@@ -94,6 +95,10 @@ pub use post::{
 pub use schedule::{
     days_label, days_tag, discover_offset_min, parse_days, parse_env_offset_secs,
     parse_offset_hhmm, schedule_name_key, weekday_minute_from_unix, FocusSchedule, ScheduleSet,
+};
+pub use schedule_gui::{
+    presets as schedule_presets, schedule_rows, schedule_status, set_schedule_enabled, status_line,
+    ScheduleDraft, ScheduleRow, ScheduleStatus,
 };
 pub use sound::{
     chime_pcm, chime_pcm_at, chime_wav, chime_wav_at, find_in_path, find_theme_sound, host_os,

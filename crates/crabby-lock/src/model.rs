@@ -5463,7 +5463,7 @@ mod lock4_tests {
         for ch in "hunter2".chars() {
             assert!(c.entry_push_at(ch, 0));
         }
-        assert!(c.entry.len() > 0);
+        assert!(!c.entry.is_empty());
         c.set_family_gate_load_error(Some("corrupt".into()), 0);
         assert_eq!(c.entry.len(), 0);
     }

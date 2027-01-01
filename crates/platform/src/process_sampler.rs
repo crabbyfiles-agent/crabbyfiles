@@ -1804,8 +1804,8 @@ mod tests {
         assert!(parse_processor_performance_information(&vec![0u8; 48 * (MAX_CORES + 1)]).is_err());
         assert!(parse_processor_cpu_load(&vec![0u8; 16 * (MAX_CORES + 1)]).is_err());
         // vm statistics validation.
-        assert!(parse_vm_statistics64(&vec![0u8; VM_STATISTICS64_SIZE], 3, 100, 0, 0).is_none());
-        assert!(parse_vm_statistics64(&vec![0u8; VM_STATISTICS64_SIZE], 4096, 0, 0, 0).is_none());
+        assert!(parse_vm_statistics64(&[0u8; VM_STATISTICS64_SIZE], 3, 100, 0, 0).is_none());
+        assert!(parse_vm_statistics64(&[0u8; VM_STATISTICS64_SIZE], 4096, 0, 0, 0).is_none());
         // Truncation/mutation sweep on the process parser: no panic.
         let buf = vec![0xffu8; 512];
         for len in 0..buf.len() {

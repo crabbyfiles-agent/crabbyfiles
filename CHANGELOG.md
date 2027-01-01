@@ -6,6 +6,95 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Explorer: MP4/M4A/MOV tag editing
+
+AI-assisted. No new dependencies.
+
+- MP4, M4A and MOV files now carry editable Details fields
+  like MP3/FLAC/Ogg already did: Title, Artist, Album,
+  Year, Track, Genre, Composer and Comment read, edit,
+  batch-edit and strip through the iTunes-style
+  `meta/ilst` atoms (with album-artist, legacy genre-index
+  and QuickTime user-data read fallbacks), unknown atoms
+  and cover art preserved, and chunk offsets shifted with
+  the rebuilt `moov` so faststart files keep playing.
+  Fragmented MP4 files, files with more than one metadata
+  copy, and files whose chunk-offset boxes sit outside the
+  expected shape refuse rewrites by name instead of risking
+  stale copies or absolute offsets. All-tags strip also
+  drops non-structural user-data entries (including GPS
+  location), removes the XMP packet wherever it sits, and
+  zeroes free/skip padding so an old metadata copy left in
+  padding is not recoverable. Classic QuickTime MOV files
+  without an `ftyp` box are recognised too. Preview shows
+  the tag fields for faststart files of any size, and M4A
+  files report as audio. VM tests only;
+  real-producer and Windows/macOS proof owed
+  (docs/TESTING_BACKLOG.md).
+
+### Browser: appearance settings (accent palette + rail density)
+
+AI-assisted. No new dependencies.
+
+- Settings gains an Appearance card: an 8-color accent palette
+  (coral/teal/blue/violet/pink/green/amber/slate, contrast-
+  guarded filled-surface text, selected swatch checked) and a
+  tab-rail density picker (Compact/Comfortable/Spacious cell
+  heights and gaps, planner and painter sharing one metrics
+  table). Both persist in the browser profile
+  (`accent` / `rail-density` lines, strict bounded parse,
+  corrupt values skipped and counted); theme switches keep
+  the chosen accent. `CRABBY_BROWSER_ACCENT` only seeds the accent
+  until a swatch is picked (the seed is not persisted;
+  a saved pick wins over it). Filled-surface text (and
+  the toggle knob on its accent track) is chosen by WCAG
+  contrast on the painted fill, hover included. Settings lays
+  out in two columns at wide widths. `--page appearance`
+  screenshot seed, rendered/inspected in Light/Dark/Glass;
+  real-pointer proof owed (see
+  `crates/crabby-browser/GAPS.md`).
+
+### Notifications: focus-schedule manager dialog
+
+AI-assisted. No new dependencies.
+
+- Named weekday focus schedules were enforced, persisted
+  and agent-reachable but had no GUI surface, and the focus
+  card attributed schedule-driven modes to quiet hours.
+  The Inbox focus card now opens a Schedules manager
+  (list/active state, toggle, editor with name/mode/days/
+  start/end/preview, two-step delete, presets + custom,
+  paging) and shows the exact cause + next change.
+- Agent facade: `schedule_status` (read-gated) and
+  `set_schedule_enabled` (disabling an enabled schedule
+  needs confirmation), both audited; a11y tree carries the
+  schedules button + status. `--dialog schedules` for QA.
+
+### Calendar: resource booking cancellation
+
+AI-assisted. No new dependencies.
+
+- Resource bookings could be created (dialog + agent
+  `resource_book_apply`, whose undo hint said "cancel the
+  booking") but nothing could cancel one:
+  `ResourceBook::cancel_booking` had no callers. Now the
+  Rooms and resources dialog has a two-step Cancel
+  earliest booking footer action (arms with the selected
+  resource's earliest active booking named, confirms,
+  persists, frees the slot; the arm is bound to that
+  booking and row selection or any other dialog action
+  disarms it), and the agent facade gains
+  `resource_booking_list` (active bookings, titles behind
+  the details grant) and `resource_book_cancel`
+  (always-confirm, audited including unknown/already-
+  cancelled refusals, returned title likewise behind the
+  details grant, caller-supplied ids echoed bounded and
+  escaped). Cancelled rows stay as history and stop
+  blocking conflicts immediately. Chrome strings in
+  en/es/fr/de. Local records only; nothing is sent to any
+  resource server.
+
+
 ### Browser: modern-site matrix + subresource time budget
 
 AI-assisted. No new dependencies.

@@ -3379,17 +3379,9 @@ mod tests {
         assert_eq!(window.clipboard, "");
         // Dialog actions refuse when no dialog is open.
         assert!(!app.a11y_activate("dialog.confirm.confirm", 1180.0, 760.0, &mut window));
-        assert!(!app.a11y_activate(
-            "dialog.archive-password.unlock",
-            1180.0,
-            760.0,
-            &mut window
-        ));
+        assert!(!app.a11y_activate("dialog.archive-password.unlock", 1180.0, 760.0, &mut window));
         // Stale Place/Nav indices have no focus rect.
-        assert_eq!(
-            app.focus_rect(FocusTarget::Place(999), 1180.0, 760.0),
-            None
-        );
+        assert_eq!(app.focus_rect(FocusTarget::Place(999), 1180.0, 760.0), None);
         assert_eq!(app.focus_rect(FocusTarget::Nav(9), 1180.0, 760.0), None);
     }
 
@@ -3423,19 +3415,9 @@ mod tests {
         // Ghost path: not in the archive at all.
         assert!(!app.a11y_activate("archive-row:ghost.txt", 1180.0, 760.0, &mut window));
         // Real entry but not a displayed row (inside sub/).
-        assert!(!app.a11y_activate(
-            "archive-row:sub/nested.txt",
-            1180.0,
-            760.0,
-            &mut window
-        ));
+        assert!(!app.a11y_activate("archive-row:sub/nested.txt", 1180.0, 760.0, &mut window));
         assert!(
-            app.archive
-                .session
-                .as_ref()
-                .unwrap()
-                .selected
-                .is_empty(),
+            app.archive.session.as_ref().unwrap().selected.is_empty(),
             "ghost archive rows polluted the selection"
         );
         // Displayed row toggles on and off.
@@ -3448,13 +3430,7 @@ mod tests {
             .selected
             .contains("shown.txt"));
         assert!(app.a11y_activate("archive-row:shown.txt", 1180.0, 760.0, &mut window));
-        assert!(app
-            .archive
-            .session
-            .as_ref()
-            .unwrap()
-            .selected
-            .is_empty());
+        assert!(app.archive.session.as_ref().unwrap().selected.is_empty());
     }
 
     #[test]
@@ -3482,5 +3458,4 @@ mod tests {
             "suppressed preview pane announced to AT in single Columns"
         );
     }
-
 }

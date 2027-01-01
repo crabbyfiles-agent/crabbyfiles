@@ -2809,13 +2809,12 @@ mod proof15_tests {
         // A quoted empty argument is a real argv entry:
         // preserve it or refuse, never silently drop it and
         // shift the remaining arguments.
-        match parse_exec_argv("prog \"\" x") {
-            Ok(argv) => assert_eq!(
+        if let Ok(argv) = parse_exec_argv("prog \"\" x") {
+            assert_eq!(
                 argv,
                 vec!["prog".to_string(), String::new(), "x".to_string()],
                 "quoted empty arg silently dropped"
-            ),
-            Err(_) => {}
+            )
         }
     }
     // `set` hardcodes /usr/bin/orca|onboard with no
@@ -3580,10 +3579,8 @@ mod login10_tests {
     #[test]
     fn login10_clean_error_and_step_text_redact_before_cap() {
         let secret = "hunter2".repeat(40);
-        let err = std::io::Error::new(
-            std::io::ErrorKind::Other,
-            format!("connect https://alice:{secret}@example.com failed"),
-        );
+        let err =
+            std::io::Error::other(format!("connect https://alice:{secret}@example.com failed"));
         let shown = clean_error(&err);
         assert!(
             !shown.contains("hunter") && !shown.contains("alice"),

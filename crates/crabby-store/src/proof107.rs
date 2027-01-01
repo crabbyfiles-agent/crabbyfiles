@@ -72,7 +72,9 @@ fn proof107_agent_typed_id_lists_refuse_format_spoof() {
     use crate::version_range::{OptionalPolicy, RangedRelation, RelationKind};
     let mut api = AgentApi::new(None, "stable", AgentPermissions::default());
     let spoof = "com.example\u{200b}.app".to_string();
-    assert!(api.resolve_plan(&[spoof.clone()], &[], 0).is_err());
+    assert!(api
+        .resolve_plan(std::slice::from_ref(&spoof), &[], 0)
+        .is_err());
     let relations = vec![AppRelations {
         app_id: "com.example.app".into(),
         depends_on: vec![Dependency {
@@ -86,7 +88,12 @@ fn proof107_agent_typed_id_lists_refuse_format_spoof() {
         .update_plan(&UpdatePolicy::default(), &relations, 0)
         .is_err());
     assert!(api
-        .offline_bundle_plan(&[spoof.clone()], &[], &BundlePolicy::default(), 0)
+        .offline_bundle_plan(
+            std::slice::from_ref(&spoof),
+            &[],
+            &BundlePolicy::default(),
+            0
+        )
         .is_err());
     let ranged = vec![RangedRelation {
         app_id: "com.example.app".into(),

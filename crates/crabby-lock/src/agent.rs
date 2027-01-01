@@ -1029,7 +1029,7 @@ mod tests {
             signal_bars: 3,
             vpn_active: false,
         };
-        let notifications = vec![LockNotification {
+        let notifications = [LockNotification {
             id: 1,
             app: "Mail".into(),
             title: "Invoice".into(),
@@ -1766,7 +1766,7 @@ mod lock_depth2_tests {
         // over-cap node id: labels stay positional/unique
         // and the forged id is replaced, not walked whole.
         let users: Vec<_> = (0..512)
-            .map(|i| UserAccount::new(&format!("u{i}"), "Alice", "", true))
+            .map(|i| UserAccount::new(format!("u{i}"), "Alice", "", true))
             .collect();
         let controller = LockController::new(users, CredentialKind::Pin);
         let mut nodes: Vec<AccessNode> = (0..512)

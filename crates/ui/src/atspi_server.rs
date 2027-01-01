@@ -284,43 +284,37 @@ fn serve_once(
     let mut last_version = u64::MAX;
     let mut last_tree: Option<A11yNode> = None;
     while !stop.load(Ordering::SeqCst) {
-        match conn.recv_message(Duration::from_millis(200))? {
-            Some(message) => {
-                if message.message_type == MessageType::MethodCall {
-                    let (tree, _) = shared.snapshot();
-                    let reply = dispatch(
-                        config,
-                        tree.as_ref(),
-                        &bus_name,
-                        &desktop_ref,
-                        &message,
-                        Some(shared),
-                    );
-                    if message.flags & FLAG_NO_REPLY_EXPECTED == 0 {
-                        if let Some(reply) = reply {
-                            let serial = conn.next_serial();
-                            let destination = message.fields.sender.as_deref();
-                            let out = match reply {
-                                Reply::Values(values) => Message::method_return(
-                                    serial,
-                                    message.serial,
-                                    destination,
-                                    &values,
-                                ),
-                                Reply::Error(name, text) => {
-                                    Message::error(serial, message.serial, destination, name, &text)
-                                }
-                            };
-                            match out {
-                                Ok(out) => conn.send(&out)?,
-                                Err(e) => log(config, &format!("building reply failed: {e}")),
+        if let Some(message) = conn.recv_message(Duration::from_millis(200))? {
+            if message.message_type == MessageType::MethodCall {
+                let (tree, _) = shared.snapshot();
+                let reply = dispatch(
+                    config,
+                    tree.as_ref(),
+                    &bus_name,
+                    &desktop_ref,
+                    &message,
+                    Some(shared),
+                );
+                if message.flags & FLAG_NO_REPLY_EXPECTED == 0 {
+                    if let Some(reply) = reply {
+                        let serial = conn.next_serial();
+                        let destination = message.fields.sender.as_deref();
+                        let out = match reply {
+                            Reply::Values(values) => {
+                                Message::method_return(serial, message.serial, destination, &values)
                             }
+                            Reply::Error(name, text) => {
+                                Message::error(serial, message.serial, destination, name, &text)
+                            }
+                        };
+                        match out {
+                            Ok(out) => conn.send(&out)?,
+                            Err(e) => log(config, &format!("building reply failed: {e}")),
                         }
                     }
                 }
-                // Signals/replies addressed to us need no action.
             }
-            None => {}
+            // Signals/replies addressed to us need no action.
         }
 
         // Events from snapshot diffs (children/state/property/
@@ -449,7 +443,7 @@ fn emit_tree_events(
 #[cfg(test)]
 fn focused_node_id(root: &A11yNode) -> Option<u64> {
     fn walk(node: &A11yNode, depth: usize, best: &mut Option<(usize, u64)>) {
-        if node.state.focused && best.map_or(true, |(d, _)| depth >= d) {
+        if node.state.focused && best.is_none_or(|(d, _)| depth >= d) {
             *best = Some((depth, node.id));
         }
         for child in &node.children {
@@ -1524,7 +1518,7 @@ impl Ctx<'_> {
     }
 }
 
-fn deepest_at<'a>(node: &'a A11yNode, px: f32, py: f32) -> Option<&'a A11yNode> {
+fn deepest_at(node: &A11yNode, px: f32, py: f32) -> Option<&A11yNode> {
     if !node.bounds.contains(foundation::Point::new(px, py)) {
         return None;
     }

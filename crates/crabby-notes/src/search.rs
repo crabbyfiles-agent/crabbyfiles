@@ -374,10 +374,9 @@ fn parse_field_filter(raw: &str) -> Option<FieldFilter> {
                 (WordCmp::Gt, d)
             } else if let Some(d) = v.strip_prefix('<') {
                 (WordCmp::Lt, d)
-            } else if let Some(d) = v.strip_prefix('=') {
-                (WordCmp::Eq, d)
             } else {
-                return None;
+                let d = v.strip_prefix('=')?;
+                (WordCmp::Eq, d)
             };
             // Bounded, digits only: words:>999999999999 is a
             // plain term, not an overflow trap.

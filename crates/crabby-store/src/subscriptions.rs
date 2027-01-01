@@ -174,16 +174,9 @@ impl Subscription {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct SubscriptionsBook {
     pub entries: Vec<Subscription>,
-}
-impl Default for SubscriptionsBook {
-    fn default() -> Self {
-        SubscriptionsBook {
-            entries: Vec::new(),
-        }
-    }
 }
 impl SubscriptionsBook {
     pub fn validate(&self) -> Result<(), String> {

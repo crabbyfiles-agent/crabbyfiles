@@ -213,10 +213,7 @@ pub fn handle_request(
 pub fn generate_token() -> std::io::Result<String> {
     let mut bytes = [0u8; 32];
     foundation::tls::fill_random(&mut bytes).map_err(|e| {
-        std::io::Error::new(
-            std::io::ErrorKind::Other,
-            format!("OS randomness unavailable for IPC token: {e:?}"),
-        )
+        std::io::Error::other(format!("OS randomness unavailable for IPC token: {e:?}"))
     })?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }

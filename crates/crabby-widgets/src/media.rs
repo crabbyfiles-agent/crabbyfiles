@@ -362,8 +362,7 @@ impl MediaCommand {
             MediaCommand::SetPosition(secs) => {
                 session.can_seek
                     && secs.is_finite()
-                    && secs >= 0.0
-                    && secs <= 7.0 * 86_400.0
+                    && (0.0..=7.0 * 86_400.0).contains(&secs)
                     && session.duration_secs.is_none_or(|dur| secs <= dur + 1.0)
                     && session.track_id.as_deref().is_some_and(valid_track_id)
             }
@@ -496,7 +495,7 @@ fn unvariant(value: &Value) -> &Value {
 /// key → unwrapped value, count-capped. A differing duplicate
 /// key poisons that key (`None` value, proof176): order must
 /// not mint which reading wins. Identical repeat is fine.
-fn dict_entries<'a>(value: &'a Value, cap: usize) -> Vec<(&'a str, Option<&'a Value>)> {
+fn dict_entries(value: &Value, cap: usize) -> Vec<(&str, Option<&Value>)> {
     let Value::Array { items, .. } = unvariant(value) else {
         return Vec::new();
     };
@@ -709,7 +708,7 @@ pub fn session_from_properties(
         return None;
     }
     let props = dict_entries(player_props, MAX_PROPERTIES);
-    let state = PlaybackState::from_mpris(&prop_str(&props, "PlaybackStatus")?)?;
+    let state = PlaybackState::from_mpris(prop_str(&props, "PlaybackStatus")?)?;
     // Poisoned Metadata/title is an ambiguous track: no
     // session rather than a fabricated "Unknown title".
     // A non-dict Metadata or conflicting duplicate known
@@ -1488,7 +1487,7 @@ fn mpris_current() -> Option<MediaState> {
                         .map(|(_, value)| value)
                         .collect();
                     let already_poisoned = retained.len() > 1;
-                    let identical = retained.iter().any(|prev| *prev == &**v);
+                    let identical = retained.contains(&&**v);
                     if !already_poisoned && !identical {
                         props.push((key.clone(), (**v).clone()));
                     }
@@ -1757,7 +1756,7 @@ mod tests {
             for item in items.iter_mut() {
                 if let Value::DictEntry(k, v) = item {
                     if **k == Value::String("Position".into()) {
-                        *v = Box::new(Value::variant(Value::Int64(999_000_000)).unwrap());
+                        **v = Value::variant(Value::Int64(999_000_000)).unwrap();
                     }
                 }
             }
