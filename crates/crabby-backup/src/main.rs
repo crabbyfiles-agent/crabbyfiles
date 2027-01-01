@@ -496,6 +496,12 @@ impl EditorState {
 /// on what the author typed (saving dedups silently). The
 /// verdict/trace/diagnostic wording is the core report's, the
 /// same lines `--exclude-check` prints; chrome is localized.
+/// GUI line order differs from the CLI on purpose: verdict,
+/// deciding trace step and summary come first, then warnings,
+/// then the remaining trace steps, so the front-capped drawn
+/// lines and semantic label always carry the answer even when
+/// there are hundreds of warnings. A refused test spec puts
+/// its error line first for the same reason.
 #[derive(Clone)]
 struct ExcludeCheckView {
     patterns: usize,
@@ -603,7 +609,52 @@ fn exclude_check_view(excludes_text: &str, test_path: &str) -> ExcludeCheckView 
     }
     match set.check_paths(&[test_path.to_string()]) {
         Ok(report) => {
-            let (lines, total_lines) = cap_view_lines(report.lines());
+            // Prioritize, do not just truncate: draw shows at
+            // most 14 lines and the semantic label joins at
+            // most 14, both from the front, so verdict +
+            // deciding step + summary lead and warnings and
+            // the remaining trace steps follow. Same line set
+            // and exact total as the core report; only the GUI
+            // order changes (CLI order is untouched).
+            let mut lines: Vec<String> = Vec::new();
+            for check in &report.checks {
+                let kind = if check.is_dir { "directory" } else { "file" };
+                lines.push(format!(
+                    "{:?} ({kind}): {}",
+                    check.path,
+                    if check.excluded {
+                        "excluded"
+                    } else {
+                        "backed up"
+                    }
+                ));
+                match check.trace.iter().find(|step| step.deciding) {
+                    Some(step) => lines.push(format!("  {}", step.line())),
+                    None => lines.push("  no pattern matches".to_string()),
+                }
+            }
+            lines.push(format!(
+                "{} path(s) checked, {} excluded, {} warning(s)",
+                report.checks.len(),
+                report.excluded_count(),
+                report.diagnostics.len()
+            ));
+            lines.extend(
+                report
+                    .diagnostics
+                    .iter()
+                    .map(|d| format!("warning: {}", d.message)),
+            );
+            for check in &report.checks {
+                lines.extend(
+                    check
+                        .trace
+                        .iter()
+                        .filter(|step| !step.deciding)
+                        .map(|step| format!("  {}", step.line())),
+                );
+            }
+            let (lines, total_lines) = cap_view_lines(lines);
             ExcludeCheckView {
                 patterns: count,
                 warnings: report.diagnostics.len(),
@@ -613,14 +664,17 @@ fn exclude_check_view(excludes_text: &str, test_path: &str) -> ExcludeCheckView 
             }
         }
         Err(e) => {
-            // A refused test spec still shows the pattern
-            // warnings above the refusal, never silently.
+            // A refused test spec leads with the refusal so
+            // the front caps can never bury it, and still
+            // shows the pattern warnings after it, never
+            // silently.
             let diagnostics = set.diagnose();
-            let mut lines: Vec<String> = diagnostics
-                .iter()
-                .map(|d| format!("warning: {}", d.message))
-                .collect();
-            lines.push(format!("error: {e}"));
+            let mut lines: Vec<String> = vec![format!("error: {e}")];
+            lines.extend(
+                diagnostics
+                    .iter()
+                    .map(|d| format!("warning: {}", d.message)),
+            );
             let (lines, total_lines) = cap_view_lines(lines);
             ExcludeCheckView {
                 patterns: count,
@@ -15542,9 +15596,10 @@ mod gui_wiring_tests {
             "bounded lines: {:?}",
             view.lines.iter().map(|l| l.len()).collect::<Vec<_>>()
         );
-        // Refused test spec still shows pattern warnings.
-        assert!(view.lines[0].starts_with("warning:"), "{:?}", view.lines);
-        assert!(view.lines.last().unwrap().starts_with("error:"));
+        // Refused test spec leads with the refusal (front
+        // caps can never bury it) and still shows warnings.
+        assert!(view.lines[0].starts_with("error:"), "{:?}", view.lines);
+        assert!(view.lines[1].starts_with("warning:"), "{:?}", view.lines);
         // Valid-max shape: lines and semantic label capped,
         // exact total kept.
         let patterns: Vec<String> = (0..MAX_EXCLUDE_PATTERNS)
@@ -15610,6 +15665,66 @@ mod gui_wiring_tests {
         let view = cached_exclude_view(app.editor.as_ref().unwrap(), "");
         assert!(view.parse_error.is_some());
         assert!(view.patterns > MAX_EXCLUDE_PATTERNS);
+    }
+    #[test]
+    fn editor_exclude_check_verdict_survives_many_warnings() {
+        // 201 copies of one pattern: 200 duplicate warnings,
+        // all 201 patterns match the test path. The verdict
+        // and deciding pattern must lead the view so the
+        // 14-line draw/label caps and the 128-line view cap
+        // can never bury them behind warnings.
+        let excludes = vec!["*.tmp"; 201].join(",");
+        let view = exclude_check_view(&excludes, "a.tmp");
+        assert_eq!(view.warnings, 200, "{:?}", view.lines);
+        // verdict + deciding + summary + 200 warnings +
+        // 200 non-deciding trace steps, exact total kept.
+        assert_eq!(view.total_lines, 403);
+        assert!(view.lines.len() <= MAX_EXCLUDE_VIEW_LINES);
+        assert!(
+            view.lines[0].contains("\"a.tmp\" (file): excluded"),
+            "{:?}",
+            view.lines[0]
+        );
+        assert!(
+            view.lines[1].contains("pattern 201") && view.lines[1].contains("(deciding)"),
+            "{:?}",
+            view.lines[1]
+        );
+        assert!(
+            view.lines[2].contains("1 path(s) checked, 1 excluded, 200 warning(s)"),
+            "{:?}",
+            view.lines[2]
+        );
+        // Drawn window (13 lines + more-line at this height)
+        // and semantic label both carry verdict + deciding.
+        let (shown, more) = exclude_report_visible(view.total_lines, 560.0);
+        assert_eq!((shown, more), (13, 390));
+        let drawn = view.lines[..shown].join("\n");
+        assert!(drawn.contains("excluded") && drawn.contains("(deciding)"));
+        let label = exclude_report_label(&view);
+        assert!(
+            label.contains("excluded") && label.contains("(deciding)"),
+            "{label}"
+        );
+        assert!(label.contains("and 389 more line(s)"), "{label}");
+        // Refused spec with the same 200 warnings: the error
+        // leads and survives draw window and label alike.
+        let refused = exclude_check_view(&excludes, "../escape.txt");
+        assert_eq!(refused.warnings, 200);
+        assert_eq!(refused.total_lines, 201);
+        assert!(
+            refused.lines[0].starts_with("error:"),
+            "{:?}",
+            refused.lines[0]
+        );
+        assert!(refused.lines[1].starts_with("warning:"));
+        let (shown, _) = exclude_report_visible(refused.total_lines, 560.0);
+        assert!(refused.lines[..shown]
+            .iter()
+            .any(|l| l.starts_with("error:")));
+        let label = exclude_report_label(&refused);
+        assert!(label.starts_with("error:"), "{label}");
+        assert!(label.contains("and 187 more line(s)"), "{label}");
     }
     #[test]
     fn shared_store_dialog_plan_confirm_and_gc() {

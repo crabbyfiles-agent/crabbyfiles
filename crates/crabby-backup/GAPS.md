@@ -418,7 +418,12 @@ Honest limits / not yet:
   before materializing (borrowed pattern slices, 1,024-
   pattern cap, capped lines/label/error echoes, oversized
   SetText refused) and cached per change, never recomputed
-  per frame. Core report wording stays English, as with
+  per frame. Dialog lines lead with the verdict, deciding
+  pattern and summary (a refused spec leads with its error),
+  then warnings and the remaining trace, so the capped
+  drawn lines and semantic label always carry the answer;
+  the CLI keeps its warnings-first order. Core report
+  wording stays English, as with
   the timeline report; real screen-reader + pointer proof
   still owed (owner: chief, in docs/TESTING_BACKLOG.md).
 - **GUI limits.** No folder picker (paths typed or AT SetText);
