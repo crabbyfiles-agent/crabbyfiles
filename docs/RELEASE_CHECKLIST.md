@@ -2545,6 +2545,48 @@ and does not imply that every planned asset shipped.
       stays unchecked; the icon-cache
       `index.theme` gap named earlier
       also remains.)
+      (2027-01-01 archive-extract-to-
+      existing-folder-depth proof, main
+      `0b0610a76`: offline release
+      `crabbyfiles` (cargo-fresh) under
+      Xvfb 1280x800, fresh HOME, wizard
+      suppressed, index/nearby/watch
+      disabled, seeded `bundle.zip` with
+      `alpha.txt` and `beta.txt` entries
+      beside an existing `bundle/` folder
+      holding a longer stale `alpha.txt`
+      and `keeper.txt`, synthetic X11
+      `XSendEvent` keys, raw-frame SHA-256
+      hashes (ffmpeg x11grab, grayscale)
+      and on-disk assertions, run twice
+      with identical outcomes, 9/9 checks
+      both runs — baseline frame stable
+      across two captures, command palette
+      (Ctrl+Shift+P) opened (frame
+      changed), "Extract Archive to
+      Folder" did not overwrite the
+      existing folder: it created
+      uniquified `bundle (2)/` holding
+      `alpha.txt` and `beta.txt` byte-
+      identical to their entries, the
+      existing `bundle/alpha.txt` stale
+      content and `keeper.txt` were
+      untouched, ZIP byte-identical, frame
+      changed, alive at end (RSS 29,828 /
+      29,812 kB). This closes the extract-
+      to-folder-onto-existing-folder gap
+      named in #3169 and corrects the
+      claim's overwrite expectation: the
+      measured behavior is uniquification,
+      not overwrite. Frame hashes differ
+      between runs because the scratch
+      path shown in the window differs;
+      outcomes are the identical part.
+      Hands-on smoke in a real desktop
+      session is still owed, so this box
+      stays unchecked; the icon-cache
+      `index.theme` gap named earlier also
+      remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
