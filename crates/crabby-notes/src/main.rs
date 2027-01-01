@@ -8169,6 +8169,25 @@ mod gui_wiring_tests {
         assert!(!app.status.contains('\n'), "{:?}", app.status);
         assert!(!app.status.contains('\u{1b}'), "{:?}", app.status);
         assert!(!app.status.contains('\r'), "{:?}", app.status);
+
+        // Separator / bidi-mark / invisible-format neighbours
+        // escape on the notebook-name status surface too, and
+        // an apostrophe-bearing benign name stands verbatim.
+        let mut app = demo_app();
+        for nb in &mut app.store.notebooks {
+            nb.name = "Work\u{2028}Forged\u{2029}\u{61c}\u{e0001}".into();
+        }
+        app.apply_render_state(Some("notebook"));
+        for raw in ['\u{2028}', '\u{2029}', '\u{61c}', '\u{e0001}'] {
+            assert!(!app.status.contains(raw), "{:?}", app.status);
+        }
+        assert!(app.status.contains("Work"), "{:?}", app.status);
+        let mut app = demo_app();
+        for nb in &mut app.store.notebooks {
+            nb.name = "Ada's notebook".into();
+        }
+        app.apply_render_state(Some("notebook"));
+        assert!(app.status.contains("Ada's notebook"), "{:?}", app.status);
     }
 
     #[test]

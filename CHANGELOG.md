@@ -20,7 +20,14 @@ AI-assisted. No new dependencies.
   tag-merge and rename status lines, and CLI argument
   errors. Short values stand verbatim inside the existing
   Debug quotes; ENEX warnings already had their own
-  snippet bound and are unchanged.
+  snippet bound and are unchanged. Plain-surface status
+  lines use the plain variant, which escapes every
+  character the Debug twin would (controls, separators,
+  bidi/format/invisible class) by a generative judgement,
+  exempting only apostrophe/quote/backslash so benign
+  names stand verbatim; the 128-char cap is on the input
+  and escaping expands output by a bounded constant.
+
 ### Docs: campaign-tagged README app links, pinned by the manifest checker
 
 AI-assisted. No new dependencies.
