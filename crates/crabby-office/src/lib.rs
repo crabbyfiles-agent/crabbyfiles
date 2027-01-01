@@ -158,6 +158,118 @@ pub use writer::{
 /// mirroring the Backup/Store posture.
 pub(crate) use foundation::fs::open_regular_nofollow as open_regular_no_follow;
 
+/// Byte cap for one single-record `parse_spec` input.
+/// Record fields are individually capped at a few
+/// hundred chars, so a legitimate spec is far below
+/// this; the gate keeps a hostile spec from being
+/// split, scanned and echoed into an error unbounded
+/// before any field cap gets a chance to refuse it.
+/// Book-level `parse_spec` (many entries) keeps its
+/// own larger text cap and is not gated by this.
+pub(crate) const MAX_SPEC_BYTES: usize = 64 * 1024;
+
+/// The shared generative credential-shape judgement, layered
+/// over the finite marker lists in the sidecar modules. One
+/// home in foundation so backup/office/store cannot drift
+/// apart by keeping private copies; see
+/// `foundation::text::credential_shaped` for the categories
+/// judged and the benign neighbours that stand.
+pub(crate) use foundation::text::credential_shaped;
+
+#[cfg(test)]
+mod credential_shaped_tests {
+    use super::credential_shaped;
+
+    #[test]
+    fn oversized_single_record_spec_refuses_without_echo() {
+        let huge = "x".repeat(super::MAX_SPEC_BYTES + 1);
+        let err = crate::autocorrect::AutocorrectEntry::parse_spec(&huge).unwrap_err();
+        assert!(err.contains("refusing, not truncating"), "{err}");
+        assert!(
+            err.len() < 200,
+            "error echoed the spec: {} bytes",
+            err.len()
+        );
+    }
+
+    #[test]
+    fn generative_spellings_refuse_and_benign_neighbours_stand() {
+        for bad in [
+            "password: hunter2",
+            "Passwd = hunter2",
+            "pwd=hunter2",
+            "api-key: abc",
+            "api key = abc",
+            "APIKEY=abc",
+            "x-api-key: abc",
+            "access token: abc",
+            "refresh-token=abc",
+            "client secret: abc",
+            "db_password=hunter2",
+            "\"password\": \"hunter2\"",
+            "token%3Dabc",
+            "token%3Aabc",
+            "ｔｏｋｅｎ＝abc",
+            "pass\u{200b}word=hunter2",
+            "Authorization: Bearer abc123def456",
+            "bearer abc123def456ghi",
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "https://user:pass@example.com/x",
+            "//user:pass@example.com/x",
+            "session_key: abc",
+            "seed phrase: word word word",
+            "cookie: session=abc",
+            // Generative tails, encoded assignments, scheme
+            // values, confusables, bare userinfo: the shared
+            // foundation judgement, pinned at this sink too.
+            "secretkey=abc",
+            "secret-key=abc",
+            "token-value=abc",
+            "credentials=abc",
+            "cookies=abc",
+            "password123=abc",
+            "passwd123=abc",
+            "password&#61;abc",
+            "password&equals;abc",
+            "password%253dabc",
+            "token%09=abc",
+            "token%0a=abc",
+            "bearer abc",
+            "bearer abcdefghijkl",
+            "basic dXNlcg==",
+            "p\u{0430}ssword=hunter2",
+            "pass\u{2060}word=hunter2",
+            "pass\u{fe0f}word=hunter2",
+            "user:pass@example.com",
+            "https:\\\\user:pass@example.com/x",
+        ] {
+            assert!(credential_shaped(bad), "{bad}");
+        }
+        for ok in [
+            "password policy",
+            "token count",
+            "secretary: Jane",
+            "tokenizer: fast",
+            "api key management",
+            "cookie recipe",
+            "bearer bonds",
+            "basic training",
+            "https://example.com/path@version",
+            "private key management policy",
+            "recovery key ceremony notes",
+            "Quarterly report",
+            "basic training123456",
+            "begin private key management",
+            "beginner private key notes",
+            "notes // see @home",
+            "a//b@c",
+            "mailto:team@example.invalid",
+        ] {
+            assert!(!credential_shaped(ok), "{ok}");
+        }
+    }
+}
+
 /// Escape a field for the line-oriented own formats
 /// (`\` -> `\\`, newline -> `\n`, tab -> `\t`, `|` -> `\|`).
 pub(crate) fn esc(s: &str) -> String {

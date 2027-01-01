@@ -43,6 +43,11 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
             ));
         }
     }
+    if crate::credential_shaped(text) {
+        return Err(format!(
+            "sandbox grants {what} carries credential-shaped material; refusing to store secrets"
+        ));
+    }
     Ok(())
 }
 
@@ -213,6 +218,12 @@ impl SandboxGrant {
     }
     /// Spec: `app_id|permission|scope|state|expires_day`.
     pub fn parse_spec(spec: &str) -> Result<SandboxGrant, String> {
+        if spec.len() > crate::MAX_SPEC_BYTES {
+            return Err(format!(
+                "spec over {} bytes; refusing, not truncating",
+                crate::MAX_SPEC_BYTES
+            ));
+        }
         let parts: Vec<&str> = spec.split('|').collect();
         if parts.len() != 5 {
             return Err(format!(

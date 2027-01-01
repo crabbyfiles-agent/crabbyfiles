@@ -854,6 +854,11 @@ fn valid_label_max(text: &str, what: &str, max: usize) -> Result<(), String> {
             ));
         }
     }
+    if crate::credential_shaped(text) {
+        return Err(format!(
+            "merge job {what} carries credential-shaped material; refusing to store secrets"
+        ));
+    }
     // URL credentials, with or without a scheme: an authority
     // carrying '@' (or an encoded separator) before the path.
     for marker in ["://", "//"] {

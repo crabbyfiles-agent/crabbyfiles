@@ -39,6 +39,11 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
             ));
         }
     }
+    if crate::credential_shaped(text) {
+        return Err(format!(
+            "{what} carries credential-shaped material; refusing to store secrets"
+        ));
+    }
     Ok(())
 }
 fn num(text: &str, what: &str) -> Result<u64, String> {
@@ -125,6 +130,12 @@ impl FacetEntry {
     }
     /// Spec: `app-id|category|rating-x10|price-cents|size-mb|age|platform,platform`.
     pub fn parse_spec(spec: &str) -> Result<FacetEntry, String> {
+        if spec.len() > crate::MAX_SPEC_BYTES {
+            return Err(format!(
+                "spec over {} bytes; refusing, not truncating",
+                crate::MAX_SPEC_BYTES
+            ));
+        }
         let p: Vec<&str> = spec.split('|').collect();
         if p.len() != 7 {
             return Err(format!("search facet spec {spec:?} wants app-id|category|rating-x10|price-cents|size-mb|age|platforms"));
@@ -181,6 +192,12 @@ impl Default for FacetFilter {
 }
 impl FacetFilter {
     pub fn parse_spec(spec: &str) -> Result<FacetFilter, String> {
+        if spec.len() > crate::MAX_SPEC_BYTES {
+            return Err(format!(
+                "spec over {} bytes; refusing, not truncating",
+                crate::MAX_SPEC_BYTES
+            ));
+        }
         if spec.is_empty() || spec == "-" {
             return Ok(FacetFilter::default());
         }

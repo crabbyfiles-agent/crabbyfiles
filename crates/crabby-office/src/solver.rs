@@ -97,6 +97,12 @@ impl SolverModel {
         Ok(())
     }
     pub fn parse_spec(spec: &str) -> Result<Self, String> {
+        if spec.len() > crate::MAX_SPEC_BYTES {
+            return Err(format!(
+                "spec over {} bytes; refusing, not truncating",
+                crate::MAX_SPEC_BYTES
+            ));
+        }
         let p: Vec<&str> = spec.split('|').collect();
         if p.len() != 8 {
             return Err(format!("solver spec {spec:?} wants name|objective(max|min|value)|target|variable|low|high|method(simplex|grg|evolutionary)|state(ready|stale|solved)"));

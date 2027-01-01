@@ -110,6 +110,12 @@ impl UpdateSchedule {
     }
     /// Spec: `app|window|metered|battery-pct|mode|next-day`.
     pub fn parse_spec(spec: &str) -> Result<UpdateSchedule, String> {
+        if spec.len() > crate::MAX_SPEC_BYTES {
+            return Err(format!(
+                "spec over {} bytes; refusing, not truncating",
+                crate::MAX_SPEC_BYTES
+            ));
+        }
         let parts: Vec<&str> = spec.split('|').collect();
         if parts.len() != 6 {
             return Err(format!(

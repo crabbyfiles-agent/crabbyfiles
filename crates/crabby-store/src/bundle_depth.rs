@@ -143,6 +143,12 @@ impl BundleDepthEntry {
     /// Spec: `id|title|currency|paid-cents|owned,owned|total|state|pending|pending-cents`
     /// (owned may be `-`, pending may be `-`).
     pub fn parse_spec(spec: &str) -> Result<BundleDepthEntry, String> {
+        if spec.len() > crate::MAX_SPEC_BYTES {
+            return Err(format!(
+                "spec over {} bytes; refusing, not truncating",
+                crate::MAX_SPEC_BYTES
+            ));
+        }
         let parts: Vec<&str> = spec.split('|').collect();
         if parts.len() != 9 {
             return Err(format!(

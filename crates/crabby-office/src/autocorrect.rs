@@ -108,6 +108,11 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
             ));
         }
     }
+    if crate::credential_shaped(text) {
+        return Err(format!(
+            "autocorrect {what} carries credential-shaped material; refusing to store secrets"
+        ));
+    }
     // URL credentials, with or without a scheme: an authority
     // carrying '@' (or an encoded separator) before the path.
     for marker in ["://", "//"] {
@@ -184,6 +189,12 @@ impl AutocorrectEntry {
     /// (replacement may hold colons; last three fields parse
     /// from the right when they match the known shapes).
     pub fn parse_spec(spec: &str) -> Result<AutocorrectEntry, String> {
+        if spec.len() > crate::MAX_SPEC_BYTES {
+            return Err(format!(
+                "spec over {} bytes; refusing, not truncating",
+                crate::MAX_SPEC_BYTES
+            ));
+        }
         let (trigger, rest) = spec.split_once('>').ok_or_else(|| {
             format!("autocorrect spec {spec:?} wants trigger>replacement:kind:enabled:uses")
         })?;
@@ -403,6 +414,12 @@ impl AutocorrectBook {
                     "autocorrect preview text carries {marker} material; refusing"
                 ));
             }
+        }
+        if crate::credential_shaped(text) {
+            return Err(
+                "autocorrect preview text carries credential-shaped material; refusing to analyse secrets"
+                    .to_string(),
+            );
         }
         let mut changes: Vec<String> = Vec::new();
         let mut out = String::with_capacity(text.len());

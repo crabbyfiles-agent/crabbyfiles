@@ -114,6 +114,12 @@ impl SlideAnimation {
     }
     /// Spec: `slide|object|effect|trigger|start-ms|duration-ms|order`.
     pub fn parse_spec(spec: &str) -> Result<SlideAnimation, String> {
+        if spec.len() > crate::MAX_SPEC_BYTES {
+            return Err(format!(
+                "spec over {} bytes; refusing, not truncating",
+                crate::MAX_SPEC_BYTES
+            ));
+        }
         let parts: Vec<&str> = spec.split('|').collect();
         if parts.len() != 7 {
             return Err(format!(

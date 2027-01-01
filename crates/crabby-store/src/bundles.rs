@@ -44,6 +44,11 @@ fn valid_label(text: &str, what: &str) -> Result<(), String> {
     {
         return Err(format!("bundle {what} holds control characters"));
     }
+    if crate::credential_shaped(text) {
+        return Err(format!(
+            "bundle {what} carries credential-shaped material; refusing to store secrets"
+        ));
+    }
     Ok(())
 }
 
@@ -118,6 +123,12 @@ impl Bundle {
 
     /// Parse `id|title|USD|bundle_cents|app:cents,app:cents`.
     pub fn parse_spec(spec: &str) -> Result<Bundle, String> {
+        if spec.len() > crate::MAX_SPEC_BYTES {
+            return Err(format!(
+                "spec over {} bytes; refusing, not truncating",
+                crate::MAX_SPEC_BYTES
+            ));
+        }
         let parts: Vec<&str> = spec.split('|').collect();
         if parts.len() != 5 {
             return Err("bundle spec is id|title|USD|bundle_cents|app:cents,app:cents".into());
