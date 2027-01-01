@@ -2890,6 +2890,328 @@ and does not imply that every planned asset shipped.
       owed, so this box stays unchecked;
       the icon-cache `index.theme` gap
       named earlier also remains.)
+      (2027-01-01 archive multi-select
+      extract depth proof, main
+      `2285442e4`: offline release
+      `crabbyfiles` (cargo-fresh) under
+      Xvfb 1280x800, fresh HOME, wizard
+      suppressed, index/nearby/watch
+      disabled, seeded `bundle.zip`
+      scratch fixture holding
+      `alpha.txt` (124,000 B),
+      `beta.txt` (120,000 B) and
+      `gamma.txt` (124,000 B) marker
+      entries, synthetic X11
+      `XSendEvent` keys with modifier
+      state, raw-frame SHA-256 hashes
+      (ffmpeg x11grab, grayscale) and
+      on-disk assertions, run twice
+      with identical outcomes, 13/13
+      checks both runs — baseline
+      frame stable across two
+      captures, typeahead changed the
+      frame, Enter opened the archive
+      browser (frame changed), Down
+      then Up set the selection anchor
+      on alpha (frame changed),
+      Shift+Down extended the
+      selection to alpha+beta (frame
+      changed), Ctrl+E extracted
+      exactly the two selected entries
+      beside the archive,
+      byte-identical to the seeded
+      contents, gamma withheld (not
+      on disk), ZIP byte-identical,
+      frame changed after extraction,
+      Escape closed the archive
+      browser (frame changed), alive
+      at end (RSS 30,292 / 30,416
+      kB). This closes the multi-row
+      archive selection gap named in
+      the extract-selected proof
+      (#3160). Ctrl+click toggling
+      and Ctrl+A select-all in the
+      archive browser were not
+      exercised. Frame hashes differ
+      between runs because the
+      scratch path shown in the window
+      differs; outcomes are the
+      identical part. Hands-on smoke
+      in a real desktop session is
+      still owed, so this box stays
+      unchecked; the icon-cache
+      `index.theme` gap named earlier
+      also remains.)
+      (2027-01-01 archive select-all/
+      toggle extract depth proof, main
+      `7b2e2f2d8`: offline release
+      `crabbyfiles` (cargo-fresh) under
+      Xvfb 1280x800, fresh HOME, wizard
+      suppressed, index/nearby/watch
+      disabled, seeded `bundle.zip`
+      scratch fixture holding
+      `alpha.txt`, `beta.txt` and
+      `gamma.txt` marker entries
+      (104,000 B each), synthetic X11
+      `XSendEvent` keys and button
+      with modifier state, raw-frame
+      SHA-256 hashes (ffmpeg x11grab,
+      grayscale) and on-disk
+      assertions, run twice with
+      identical outcomes, 13/13
+      checks both runs — baseline
+      frame stable across two
+      captures, typeahead changed the
+      frame, Enter opened the archive
+      browser (frame changed), Ctrl+A
+      select-all changed the frame,
+      Ctrl+click on the beta row
+      toggled it off (frame changed),
+      Ctrl+E extracted exactly alpha
+      and gamma beside the archive,
+      byte-identical to the seeded
+      contents, beta withheld (not on
+      disk), ZIP byte-identical,
+      frame changed after extraction,
+      Escape closed the archive
+      browser (frame changed), alive
+      at end (RSS 29,776 / 29,936
+      kB). This closes the Ctrl+A
+      select-all and Ctrl+click
+      toggling gaps named in the
+      archive multi-select proof
+      (#3182). Frame hashes differ
+      between runs because the
+      scratch path shown in the window
+      differs; outcomes are the
+      identical part. Hands-on smoke
+      in a real desktop session is
+      still owed, so this box stays
+      unchecked; the icon-cache
+      `index.theme` gap named earlier
+      also remains.)
+      (2027-01-01 group-by remaining-
+      keys depth proof, main
+      `4439731c2`: offline release
+      `crabbyfiles` (cargo-fresh)
+      under Xvfb 1280x800, fresh
+      HOME, wizard suppressed,
+      index/nearby/watch disabled,
+      mixed scratch fixture
+      (`apple.txt` 100 B/2020,
+      `banana.md` 5,000 B/2023,
+      `cherry.txt` 200,000 B/2026,
+      `date.png` 50,000 B/2025,
+      `egg.md` 900,000 B/2024,
+      extensionless `fig` 3,000
+      B/2022, plus `sub/keeper.txt`),
+      synthetic X11 `XSendEvent`
+      right-click and keys (End/Up/
+      Enter through the background
+      context menu), raw-frame
+      SHA-256 hashes (ffmpeg
+      x11grab, grayscale) and
+      on-disk assertions, run twice
+      with identical outcomes, 10/10
+      checks both runs — baseline
+      frame stable across two
+      captures, Group by Name, Size,
+      Date modified and Extension
+      each changed the frame, the
+      four grouped frames were
+      pairwise distinct, and each
+      persisted its key
+      (`group_by = "name"` / `"size"`
+      / `"modified"` / `"extension"`)
+      in `folder-views.toml`, Group
+      by None restored the exact
+      baseline frame hash, fixture
+      byte-identical, alive at end
+      (RSS 29,528 / 29,488 kB). This
+      closes the other-group-keys
+      gap named in the group-by-
+      depth proof (#3158; Type was
+      already measured there). Frame
+      hashes differ between runs
+      because the scratch path shown
+      in the window differs;
+      outcomes are the identical
+      part. Hands-on smoke in a real
+      desktop session is still owed,
+      so this box stays unchecked;
+      the icon-cache `index.theme`
+      gap named earlier also
+      remains.)
+      (2027-01-01 settings-value-
+      change-depth proof, main
+      `45a4a4beb`: offline release
+      `crabbyfiles` (cargo-fresh)
+      under Xvfb 1280x800, fresh
+      HOME, wizard suppressed,
+      index/nearby/watch disabled,
+      `alpha.txt` 104,000 B /
+      `beta.txt` 84,000 B marker
+      scratch fixture, synthetic
+      X11 `XSendEvent` keys and
+      button click, raw-frame
+      SHA-256 hashes (ffmpeg
+      x11grab, grayscale) and
+      on-disk assertions, run twice
+      with identical outcomes, 14/14
+      checks both runs — baseline
+      frame stable across two
+      captures, command palette
+      "Settings" opened the dialog
+      (frame changed), Down moved
+      Appearance to Behavior (frame
+      changed), no `settings.toml`
+      existed in the scratch HOME
+      before the first toggle, a
+      layout-derived click on the
+      Confirm-delete toggle changed
+      the frame and wrote
+      `settings.toml` with
+      `[behavior] confirm_delete =
+      true`, clicking again changed
+      the frame back, restored the
+      exact Behavior-section frame
+      hash and persisted
+      `confirm_delete = false`,
+      Escape closed the dialog,
+      fixture byte-identical, alive
+      at end (RSS 28,996 / 28,904
+      kB). This closes the
+      changing-any-setting-value gap
+      named in the settings-dialog-
+      depth proof (#3153). Frame
+      hashes differ between runs
+      because the scratch path shown
+      in the window differs;
+      outcomes are the identical
+      part. Hands-on smoke in a real
+      desktop session is still owed,
+      so this box stays unchecked;
+      the icon-cache `index.theme`
+      gap named earlier also
+      remains.)
+      (2027-01-01 index-delete-depth proof, main
+      `93528e7f9`: offline release `crabbyfiles`
+      (cargo-fresh) under Xvfb 1280x800, fresh
+      HOME, wizard suppressed, nearby/watch
+      disabled, index bounded to the scratch
+      fixture via `CRABBY_INDEX_ROOT` with
+      `CRABBY_INDEX_FILE` in scratch,
+      `alpha.txt`/`beta.txt`/`sub/inner.txt`
+      marker fixture, synthetic X11 `XSendEvent`
+      keys and button clicks, raw-frame SHA-256
+      hashes (ffmpeg x11grab, grayscale) and
+      on-disk assertions, run twice with identical
+      outcomes, 12/12 checks both runs —
+      background index built the scratch index
+      file (3,897 bytes both runs), baseline frame
+      stable across two captures, command palette
+      "Search Index" opened the Search Index &
+      Thumbnail Cache dialog (frame changed), a
+      layout-derived click on the Delete index
+      button armed the confirmation (frame
+      changed) with the scratch index file still
+      on disk, a second click deleted the scratch
+      index file (externally asserted gone, frame
+      changed again), Escape closed the dialog,
+      fixture byte-identical, alive at end (RSS
+      41,280 / 41,136 kB, index resident). This
+      closes the delete-index gap named in the
+      index-cache-depth proof (#3148); cancel of a
+      long build was not exercised. Frame hashes
+      differ between runs because the scratch path
+      shown in the window differs; outcomes are
+      the identical part. Hands-on smoke in a real
+      desktop session is still owed, so this box
+      stays unchecked; the icon-cache
+      `index.theme` gap named earlier also
+      remains.)
+      (2027-01-01 broken-link-repair-depth
+      proof, main `56449d4ef`: offline release
+      `crabbyfiles` (cargo-fresh) under Xvfb
+      1280x800, fresh HOME, wizard suppressed,
+      index/nearby/watch disabled, scratch
+      fixture with keeper `alpha.txt` (84,000
+      B), real `moved/target.txt` (104,000 B),
+      and `link.txt` symlink to the missing
+      `gone/target.txt`, synthetic X11
+      `XSendEvent` keys and button clicks,
+      raw-frame SHA-256 hashes (ffmpeg x11grab,
+      grayscale) and on-disk assertions, run
+      twice with identical outcomes, 14/14
+      checks both runs — baseline frame stable,
+      command palette "Links and shortcuts"
+      opened the dialog on the Scan tab (a Scan
+      segment click changed nothing, as
+      measured), Enter ran the folder scan
+      (frame changed) with the broken link
+      still pointing at `gone/target.txt`
+      externally asserted, a layout-derived
+      click on Find repair candidates listed
+      the `moved/target.txt` candidate (frame
+      changed), a Repoint to candidate click
+      armed the confirmation (frame changed)
+      with the link still pointing at the
+      missing target, a second Repoint click
+      repointed it (frame changed) so the
+      stored target is the relative
+      `moved/target.txt` and the content read
+      through the link is byte-identical to
+      `moved/target.txt`, keeper byte-identical,
+      Escape closed the dialog, alive at end
+      (RSS 29,372 / 29,308 kB). This closes
+      the repair/repoint gap named in the
+      links-depth proof (#3129). Frame hashes
+      differ between runs because the scratch
+      path shown in the window differs;
+      outcomes are the identical part. Hands-on
+      smoke in a real desktop session is still
+      owed, so this box stays unchecked; the
+      icon-cache `index.theme` gap named
+      earlier also remains.)
+      (2027-01-01 migration-import-depth
+      proof, main `4d838b780`: offline release
+      `crabbyfiles` (cargo-fresh) under Xvfb
+      1280x800, fresh HOME, wizard suppressed,
+      index/nearby/watch disabled, scratch
+      fixture `alpha.txt`/`beta.txt` plus an
+      `importme/` folder, with seeded GTK
+      bookmarks in the scratch HOME pointing
+      at `importme`, synthetic X11
+      `XSendEvent` keys and button clicks,
+      raw-frame SHA-256 hashes (ffmpeg x11grab,
+      grayscale) and on-disk assertions, run
+      twice with identical outcomes, 14/14
+      checks both runs — baseline frame stable,
+      no `library.toml` before the import,
+      Ctrl+Shift+P command palette opened
+      (frame changed), typing "Migration
+      Assistant" changed the frame, Enter
+      opened the migration dialog on step 1
+      with the seeded candidate (frame
+      changed), layout-derived Next clicks
+      advanced through steps 2, 3 and 4 (frame
+      changed each), a Finish click closed the
+      dialog (frame changed, settled frame
+      stable), `library.toml` externally
+      contains the `importme` favorite,
+      `wizard_done = true` persisted in
+      settings, fixture byte-identical, alive
+      at end (RSS 30,364 / 30,408 kB). This
+      closes the completing/importing gap
+      named in the migration-assistant proof
+      (#3155). Frame hashes differ between
+      runs because the scratch path shown in
+      the window differs; outcomes are the
+      identical part. Hands-on smoke in a real
+      desktop session is still owed, so this
+      box stays unchecked; the icon-cache
+      `index.theme` gap named earlier also
+      remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
