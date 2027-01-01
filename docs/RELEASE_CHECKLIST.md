@@ -1938,6 +1938,48 @@ and does not imply that every planned asset shipped.
       unchecked; the icon-cache
       `index.theme` gap named earlier
       also remains.)
+      (2026-12-31 listing-refresh-depth
+      proof, main `5c638157f`: offline
+      release `crabbyfiles`
+      (cargo-fresh) under Xvfb
+      1280x800, fresh HOME, wizard
+      suppressed, index/nearby/watch
+      disabled, `alpha.txt`/`beta.txt`
+      fixture, synthetic X11
+      `XSendEvent` keys, raw-frame
+      SHA-256 hashes (ffmpeg x11grab,
+      grayscale) and on-disk
+      assertions, run twice with
+      identical outcomes, 12/12 checks
+      both runs — baseline frame
+      stable across two captures,
+      external create of `gamma.txt`
+      left the frame unchanged with
+      watch disabled, F5 refresh
+      changed the frame listing it,
+      external delete of `beta.txt`
+      again left the frame unchanged,
+      command palette "Refresh"
+      changed the frame, external
+      rename `gamma.txt` to
+      `delta.txt` plus F5 changed the
+      frame, Ctrl+A select-all
+      changed the frame, `alpha.txt`
+      and `delta.txt` byte-identical,
+      `beta.txt` gone, alive at end
+      (RSS 25,496 / 28,708 kB). Frame
+      hashes differ between runs
+      because the scratch path shown
+      in the window differs; outcomes
+      are the identical part. Watcher
+      auto-refresh was disabled for
+      this proof and was not
+      exercised. Hands-on smoke in a
+      real desktop session is still
+      owed, so this box stays
+      unchecked; the icon-cache
+      `index.theme` gap named earlier
+      also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
