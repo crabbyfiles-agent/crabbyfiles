@@ -4234,6 +4234,39 @@ and does not imply that every planned asset shipped.
       session is still owed, so this box stays
       unchecked; the icon-cache `index.theme` gap
       named earlier also remains.)
+      (2027-01-01 inline-rename-editing-depth
+      partial, main `a5038ace8`: offline release
+      `crabbyfiles` cargo-fresh under Xvfb 1280x800
+      (window 1180x760), fresh HOME, wizard
+      suppressed, index/nearby/watch disabled,
+      scratch fixture alpha-report.txt 104,000 B /
+      beta.txt 84,000 B + sub/inner.txt 97,500 B,
+      synthetic X11 `XSendEvent` button-1 row clicks
+      and key events, raw-frame SHA-256 hashes
+      (ffmpeg x11grab grayscale) and on-disk
+      assertions, run twice with identical outcomes:
+      10/10 checks both runs — baseline stable, F2
+      rename field distinct (name select-all on
+      open), Home + typed `final-` prefix distinct,
+      End + Backspace x4 + typed `-v2.txt` distinct,
+      Escape cancelled with no rename on disk, same
+      edit repeated and Enter committed
+      `final-alpha-report-v2.txt` content
+      byte-identical, then beta.txt F2 + Home +
+      Delete x4 forward-delete + typed `gamma`
+      committed `gamma.txt` byte-identical, keeper
+      inner.txt untouched, alive at end (RSS 29,788
+      / 29,984 kB). Correction to the claim: no
+      word-delete exists in the rename field handler
+      (Home/End/Backspace/Delete measured instead);
+      frame hashes differ between runs because the
+      scratch path shown differs, outcomes are the
+      identical part. This closes the inline rename
+      cursor-editing gap (basic F2 rename measured
+      earlier). Hands-on smoke in a real desktop
+      session is still owed, so this box stays
+      unchecked; the icon-cache `index.theme` gap
+      named earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
