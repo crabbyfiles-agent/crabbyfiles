@@ -319,13 +319,19 @@ fn sanitize_render(text: &str, max_chars: usize) -> String {
 /// floods stay distinct without unbounded output and a
 /// truncated or sanitized spelling never collides silently
 /// with a benign one. Only bounded prefix/tail windows are
-/// scanned, however large the forged input.
+/// scanned, however large the forged input. A prefix window
+/// that ends inside an authority (no terminator seen, text
+/// continues) fails closed: the whole possibly-unterminated
+/// authority segment is redacted, so no part of a userinfo
+/// value straddling the window is ever emitted, however
+/// long that value is.
 fn bounded_render(text: &str, max_chars: usize) -> String {
     let prefix: String = text
         .chars()
         .take(max_chars.saturating_mul(4).saturating_add(256))
         .collect();
-    let redacted = redact_credentials(&prefix);
+    let (redacted, authority_straddle) =
+        redact_credentials_window(&prefix, prefix.len() < text.len());
     let clean = sanitize_render(&redacted, max_chars);
     if prefix.len() == text.len()
         && text.chars().take(max_chars + 1).count() <= max_chars
@@ -339,7 +345,38 @@ fn bounded_render(text: &str, max_chars: usize) -> String {
     while tail_start < text.len() && !text.is_char_boundary(tail_start) {
         tail_start += 1;
     }
-    let tail_full = sanitize_render(&redact_credentials(&text[tail_start..]), 512);
+    let tail_redacted = redact_credentials(&text[tail_start..]);
+    // When the head window ended inside an authority, the
+    // tail window may start inside that same userinfo value:
+    // hash only from its first terminator/@ onward, never
+    // the possibly-secret fragment before it.
+    let tail_source: &str = if authority_straddle {
+        match tail_redacted.find(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '@' | '/'
+                        | '\\'
+                        | '?'
+                        | '#'
+                        | ','
+                        | ';'
+                        | ')'
+                        | ']'
+                        | '}'
+                        | '"'
+                        | '\''
+                        | '<'
+                        | '>'
+                )
+        }) {
+            Some(pos) => &tail_redacted[pos..],
+            None => "",
+        }
+    } else {
+        &tail_redacted
+    };
+    let tail_full = sanitize_render(tail_source, 512);
     let tail_clean: String = tail_full
         .chars()
         .skip(tail_full.chars().count().saturating_sub(256))
@@ -590,9 +627,58 @@ fn folded_word(word: &str) -> String {
     word.chars().filter_map(fold_char).collect()
 }
 
+/// Encoded spellings of authority/value terminators (and
+/// `@`/`&`) decode to private-use sentinels, not the literal
+/// character: an encoded terminator inside a userinfo or
+/// credential value is data, not a boundary
+/// (`https://hunter%2Fsecret@host` is one userinfo), while
+/// the same sentinel still counts as an authority
+/// introducer slash/backslash or a glued separator in
+/// those positions. Sentinels are mapped back to the
+/// literal character in any redacted output and never
+/// emitted; unredacted text returns byte-exact original.
+const ENCODED_SPACE: char = '\u{f0020}';
+const ENCODED_SLASH: char = '\u{f002f}';
+const ENCODED_AT: char = '\u{f0040}';
+const ENCODED_BACKSLASH: char = '\u{f005c}';
+
+fn encoded_sentinel(c: char) -> char {
+    match c {
+        ' ' | '"' | '#' | '&' | '\'' | ')' | ',' | '/' | ';' | '<' | '>' | '?' | '@' | '\\'
+        | ']' | '}' => char::from_u32(0xf0000 + c as u32).unwrap_or(c),
+        _ => c,
+    }
+}
+
+fn sentinel_original(c: char) -> Option<char> {
+    match c {
+        '\u{f0020}' => Some(' '),
+        '\u{f0022}' => Some('"'),
+        '\u{f0023}' => Some('#'),
+        '\u{f0026}' => Some('&'),
+        '\u{f0027}' => Some('\''),
+        '\u{f0029}' => Some(')'),
+        '\u{f002c}' => Some(','),
+        '\u{f002f}' => Some('/'),
+        '\u{f003b}' => Some(';'),
+        '\u{f003c}' => Some('<'),
+        '\u{f003e}' => Some('>'),
+        '\u{f003f}' => Some('?'),
+        '\u{f0040}' => Some('@'),
+        '\u{f005c}' => Some('\\'),
+        '\u{f005d}' => Some(']'),
+        '\u{f007d}' => Some('}'),
+        _ => None,
+    }
+}
+
+fn is_encoded_sentinel(c: char) -> bool {
+    sentinel_original(c).is_some()
+}
+
 /// Decode encoded joiners for credential judgement, bounded:
-/// two passes over an already-bounded input, each pass no
-/// longer than its input, so double-encoded shapes
+/// repeated passes over an already-bounded input, each pass
+/// no longer than its input, so double-encoded shapes
 /// (password%253Dhunter2) judge like literal twins. Percent
 /// escapes, numeric/named entities, and backslash u/x
 /// escapes decode when they spell printable ASCII; a
@@ -615,7 +701,7 @@ fn decode_judgement(text: &str) -> String {
                 if hex.len() == 2 && hex.chars().all(|h| h.is_ascii_hexdigit()) {
                     let byte = u8::from_str_radix(hex, 16).unwrap_or(0);
                     if (0x20..0x7f).contains(&byte) {
-                        out.push(byte as char);
+                        out.push(encoded_sentinel(byte as char));
                         i += 3;
                         continue;
                     }
@@ -667,7 +753,7 @@ fn decode_judgement(text: &str) -> String {
                         }
                     };
                     if let Some(decoded) = decoded.filter(|d| !d.is_control()) {
-                        out.push(decoded);
+                        out.push(encoded_sentinel(decoded));
                         i += semi + 1;
                         continue;
                     }
@@ -711,7 +797,7 @@ fn decode_judgement(text: &str) -> String {
                         .and_then(char::from_u32)
                     {
                         if !decoded.is_control() && !is_invisible_char(decoded) {
-                            out.push(decoded);
+                            out.push(encoded_sentinel(decoded));
                             i += width;
                             continue;
                         }
@@ -750,6 +836,23 @@ fn decode_judgement(text: &str) -> String {
 /// cookie banner, require-password true, password policy)
 /// stay byte-exact. Input is bounded by callers.
 fn redact_credentials(text: &str) -> String {
+    redact_credentials_window(text, false).0
+}
+
+/// As [`redact_credentials`], for a scan window cut from a
+/// longer text (`window_truncated`): an authority segment
+/// that reaches the window end with no terminator may be a
+/// userinfo value whose `@host` lies beyond the window, so
+/// it is redacted whole (fail closed) instead of judged
+/// benign for lack of a visible `@`. Returns the redacted
+/// text and whether such a straddling authority was cut.
+/// Authority introducers judge as one category: a scheme
+/// colon followed by any run of slashes/backslashes
+/// (`https://`, `https:\`, `https:\\`, `https:\/`), or a
+/// leading run of two or more slashes/backslashes
+/// (`//host`, `\\host`, `\/host`) — encoded spellings reach
+/// here already decoded by [`decode_judgement`].
+fn redact_credentials_window(text: &str, window_truncated: bool) -> (String, bool) {
     const TOPIC_VALUES: [&str; 28] = [
         "policy", "policies", "banner", "timeout", "count", "recipe", "recipes", "settings",
         "status", "menu", "guide", "help", "info", "page", "expiry", "limit", "feature", "drop",
@@ -777,6 +880,7 @@ fn redact_credentials(text: &str) -> String {
     let copy = decode_judgement(text);
     let is_delim = |c: char| {
         c.is_whitespace()
+            || is_encoded_sentinel(c)
             || matches!(
                 c,
                 ',' | ';'
@@ -847,12 +951,28 @@ fn redact_credentials(text: &str) -> String {
     };
     let mut out = String::with_capacity(copy.len());
     let mut rest = copy.as_str();
+    let mut authority_straddle = false;
     while !rest.is_empty() {
-        // URL userinfo: scheme://userinfo@host or //userinfo@host.
-        let authority = if let Some(pos) = rest.find("://").filter(|pos| *pos <= word_end(rest)) {
-            Some(pos + 3)
-        } else if rest.starts_with("//") {
-            Some(2)
+        // URL userinfo authority introducer, as one category:
+        // scheme colon + any slash/backslash run (https://,
+        // https:\, https:\\, https:\/, :\token@host), or a
+        // leading run of 2+ slashes/backslashes (//, \\, \/).
+        // (char count, byte length) of a slash/backslash run,
+        // literal or encoded-sentinel spelling.
+        let slash_run = |s: &str| {
+            s.chars()
+                .take_while(|c| matches!(*c, '/' | '\\' | ENCODED_SLASH | ENCODED_BACKSLASH))
+                .fold((0usize, 0usize), |(count, bytes), c| {
+                    (count + 1, bytes + c.len_utf8())
+                })
+        };
+        let (leading_count, leading_bytes) = slash_run(rest);
+        let first_word_end = word_end(rest);
+        let authority = if leading_count >= 2 {
+            Some(leading_bytes)
+        } else if rest[first_word_end..].starts_with(':') {
+            let (count, bytes) = slash_run(&rest[first_word_end + 1..]);
+            (count >= 1).then_some(first_word_end + 1 + bytes)
         } else {
             None
         };
@@ -860,10 +980,40 @@ fn redact_credentials(text: &str) -> String {
             let after = &rest[start..];
             let authority_end = after
                 .find(|c: char| {
-                    c.is_whitespace() || matches!(c, '/' | '?' | '#' | ',' | ';' | ')' | ']' | '}')
+                    c.is_whitespace()
+                        || matches!(
+                            c,
+                            '/' | '\\'
+                                | '?'
+                                | '#'
+                                | ','
+                                | ';'
+                                | ')'
+                                | ']'
+                                | '}'
+                                | '"'
+                                | '\''
+                                | '<'
+                                | '>'
+                        )
                 })
                 .unwrap_or(after.len());
-            if let Some(at) = after[..authority_end].rfind('@').filter(|at| *at > 0) {
+            if window_truncated && authority_end == after.len() {
+                // Window ends inside the authority with text
+                // beyond it: the segment may be (or contain)
+                // a userinfo value whose `@` — or a further
+                // `@` making the visible tail userinfo too —
+                // lies past the window. Redact it whole.
+                out.push_str(&rest[..start]);
+                out.push_str("[redacted]");
+                authority_straddle = true;
+                rest = "";
+                continue;
+            }
+            if let Some(at) = after[..authority_end]
+                .rfind(|c: char| c == '@' || c == ENCODED_AT)
+                .filter(|at| *at > 0)
+            {
                 out.push_str(&rest[..start]);
                 out.push_str("[redacted]");
                 rest = &after[at..];
@@ -885,15 +1035,21 @@ fn redact_credentials(text: &str) -> String {
         let at_key_end = first
             .find('@')
             .filter(|pos| *pos > 0 && credential_key(&first[..*pos]) && !credential_key(first));
-        // Split-word key (api key, seed phrase, pass word):
-        // join one following word when the joined form is a
+        // Split-word key (api key, seed phrase, pass word,
+        // seed\phrase): join one following word across a
+        // space or backslash gap when the joined form is a
         // credential key and the following word is material
         // or completes an exact needle.
         let mut key_end = at_key_end.unwrap_or(first_end);
         let mut is_key = at_key_end.is_some() || credential_key(first);
         if !marker && at_key_end.is_none() {
             let after = &rest[first_end..];
-            let gap_len = after.len() - after.trim_start_matches([' ', '\t']).len();
+            let gap_len = after.len()
+                - after
+                    .trim_start_matches(|c: char| {
+                        matches!(c, ' ' | '\t' | '\\' | ENCODED_SPACE | ENCODED_BACKSLASH)
+                    })
+                    .len();
             if gap_len > 0 && first_end + gap_len < rest.len() {
                 let next = &rest[first_end + gap_len..];
                 let next_end = word_end(next);
@@ -918,16 +1074,18 @@ fn redact_credentials(text: &str) -> String {
             let sep_len = after_key.len()
                 - after_key
                     .trim_start_matches(|c: char| {
-                        c.is_whitespace() || matches!(c, '=' | ':' | '+' | '|' | '#' | '@' | '~')
+                        c.is_whitespace()
+                            || is_encoded_sentinel(c)
+                            || matches!(c, '=' | ':' | '+' | '|' | '#' | '@' | '~' | '\\')
                     })
                     .len();
             let sep = &after_key[..sep_len];
             let has_assignment_sep = sep.chars().any(|c| matches!(c, '=' | ':'));
             let glued_sep = sep_len > 0
                 && !sep.chars().any(|c| c.is_whitespace())
-                && sep
-                    .chars()
-                    .any(|c| matches!(c, '+' | '|' | '#' | '@' | '~'));
+                && sep.chars().any(|c| {
+                    is_encoded_sentinel(c) || matches!(c, '+' | '|' | '#' | '@' | '~' | '\\')
+                });
             let value = &after_key[sep_len..];
             if sep_len > 0 && !value.is_empty() && !value.starts_with(is_delim) {
                 let v_end = value_end(value);
@@ -984,12 +1142,19 @@ fn redact_credentials(text: &str) -> String {
         out.push_str(first);
         rest = &rest[first_end..];
     }
-    if out == copy {
+    if out == copy && !authority_straddle {
         // Nothing credential-shaped: the original spelling,
         // encoding, and unicode stay byte-exact.
-        text.to_string()
+        (text.to_string(), false)
     } else {
-        out
+        // Encoded-terminator sentinels in the surviving text
+        // map back to their literal character; they are a
+        // judgement device, never an output spelling.
+        let out: String = out
+            .chars()
+            .map(|c| sentinel_original(c).unwrap_or(c))
+            .collect();
+        (out, authority_straddle)
     }
 }
 
@@ -1693,7 +1858,14 @@ impl OptimizePlan {
 /// Normalized path component for parent/separator judgement:
 /// fullwidth and encoded spellings judge like literal ones.
 fn normalized_component(component: &str) -> String {
-    decode_judgement(component).to_ascii_lowercase()
+    // Encoded-separator sentinels judge as their literal
+    // character here: an encoded slash/backslash inside a
+    // path component is a separator spelling, refused.
+    decode_judgement(component)
+        .chars()
+        .map(|c| sentinel_original(c).unwrap_or(c))
+        .collect::<String>()
+        .to_ascii_lowercase()
 }
 
 /// A mount this planner will name as a TRIM/defrag target:
@@ -4231,6 +4403,217 @@ mod hardening_tests {
         // Aggregate render is linear in the inventory cap:
         // at most 5 bounded refusals per capped member.
         assert!(format!("{refusals:?}").len() < 128 * 1024);
+    }
+
+    #[test]
+    fn authority_cap_straddle_and_backslash_spellings_fail_closed() {
+        // Long token-only userinfo straddling the scan window:
+        // the `@host` lies past the 4*max+256 prefix, so the
+        // authority segment must redact whole at every cap,
+        // in every introducer spelling, either order around
+        // benign text. No secret fragment may be emitted.
+        let secret = "hunter2zz".repeat(80);
+        for max in [0usize, 1, 8, 32, 64, 128, 256] {
+            for input in [
+                format!("https://{secret}@host.example"),
+                format!("https:\\{secret}@host.example"),
+                format!("https:\\\\{secret}@host.example"),
+                format!("https:\\/{secret}@host.example"),
+                format!("https:/\\{secret}@host.example"),
+                format!("//{secret}@host.example"),
+                format!("\\\\{secret}@host.example"),
+                format!("\\/{secret}@host.example"),
+                format!("https%3A%2F%2F{secret}@host.example"),
+                format!("https%3A%5C{secret}@host.example"),
+                format!("%2F%2F{secret}@host.example"),
+                format!("%5C%5C{secret}@host.example"),
+                // A visible `@` does not save the tail: a
+                // further `@` past the window would make the
+                // visible segment userinfo too.
+                format!("https://user@{secret}@host.example"),
+                // Encoded terminator inside the userinfo is
+                // data, not an authority boundary.
+                format!("https://{secret}%2Fmore@host.example"),
+                format!("keyboard author https://{secret}@host.example"),
+                format!("https://{secret}@host.example keyboard author"),
+            ] {
+                let rendered = bounded_render(&input, max);
+                assert!(!rendered.contains("hunter"), "max={max} -> {rendered}");
+                if max >= 32 {
+                    assert!(rendered.contains("[redact"), "max={max} -> {rendered}");
+                }
+            }
+        }
+        // Boundary lengths around the bounded_echo window
+        // (384 chars: `@` just inside, at, and past the cut).
+        for token_len in [100usize, 300, 375, 376, 377, 500, 2000] {
+            let token: String = "hunter2zz".chars().cycle().take(token_len).collect();
+            let rendered = bounded_echo(&format!("https://{token}@host.example"));
+            assert!(
+                !rendered.contains("hunter"),
+                "len={token_len} -> {rendered}"
+            );
+            assert!(
+                rendered.contains("[redacted]"),
+                "len={token_len} -> {rendered}"
+            );
+        }
+        // Two long userinfos differing only in the secret
+        // render identically: secret distinctness is not
+        // preserved through the head or the tail hash.
+        let a = bounded_echo(&format!("https://{}@host.example", "hunter2zz".repeat(60)));
+        let b = bounded_echo(&format!(
+            "https://{}hunter2zy@host.example",
+            "hunter2zz".repeat(59)
+        ));
+        assert_eq!(a, b);
+        // Short backslash/encoded authority spellings and
+        // glued-backslash assignments redact and refuse.
+        for input in [
+            "https:\\hunter2zz@host.example",
+            "https:\\\\hunter2zz@host.example",
+            "https:\\/hunter2zz@host.example",
+            "https:/\\hunter2zz@host.example",
+            "https:/hunter2zz@host.example",
+            "\\\\hunter2zz@host.example",
+            "\\/hunter2zz@host.example",
+            "/\\hunter2zz@host.example",
+            "//hunter2zz@host.example",
+            "https%3A%2F%2Fhunter2zz@host.example",
+            "https%3A%5Chunter2zz@host.example",
+            "%5C%5Chunter2zz@host.example",
+            "https://hunter2zz%2Fmore@host.example",
+            "https://hunter2zz%20more@host.example",
+            "https://hunter2zz%3Fmore@host.example",
+            "password\\hunter2zz",
+            "password\\\\hunter2zz",
+            "seed\\phrase\\hunter2zz",
+            "api\\key\\hunter2zz",
+            "bearer\\hunter2zz",
+            "password=hunter2zz%2Fmore",
+            "password=%22hunter2zz%22",
+            "HTTPS:\\hunter2zz@host.example",
+            "https\u{ff1a}\u{ff3c}hunter2zz@host.example",
+            "https:\u{200b}\\hunter2zz@host.example",
+            "https:&bsol;hunter2zz@host.example",
+            "https&#58;&#92;hunter2zz@host.example",
+            "https%253A%255Chunter2zz@host.example",
+            "keyboardhttps:\\hunter2zz@host.example",
+            "(https:\\hunter2zz@host.example)",
+            "https://hunter%40host.example",
+            "https://user%3Ahunter2zz@host.example",
+            "https://hunter2zz%252Fmore@host.example",
+            "password \\ hunter2zz",
+            "password\\ hunter2zz",
+            "password \\hunter2zz",
+            "auth\\hunter2zz",
+            "cookie\\hunter2zz",
+            "session\\hunter2zz",
+        ] {
+            for shaped in [
+                input.to_string(),
+                format!("keyboard author {input}"),
+                format!("{input} keyboard author"),
+            ] {
+                let rendered = redact_credentials(&shaped);
+                assert!(!rendered.contains("hunter"), "{shaped:?} -> {rendered:?}");
+                assert!(
+                    rendered.contains("[redacted]"),
+                    "{shaped:?} -> {rendered:?}"
+                );
+                assert!(contains_credential_material(&shaped), "{shaped:?}");
+            }
+        }
+        for name in [
+            "https:\\hunter2zz@host.example",
+            "//hunter2zz@host.example",
+            "https%3A%2F%2Fhunter2zz@host.example",
+            "password\\hunter2zz",
+        ] {
+            assert!(
+                color(
+                    vec![display("DP-1", name)],
+                    vec![profile("srgb", "/x.icc")],
+                    vec![assign("DP-1", "srgb")],
+                )
+                .is_err(),
+                "{name:?}"
+            );
+            assert!(plan_optimize(&[drive(name, "ext4")]).is_err(), "{name:?}");
+        }
+        // Benign twins stay byte-exact, including benign
+        // URLs/paths without userinfo and email-like text.
+        for benign in [
+            "keyboard",
+            "author",
+            "tokenizer",
+            "secretary",
+            "passage=west",
+            "session timeout",
+            "cookie banner",
+            "require-password true",
+            "password policy",
+            "https://host.example/path",
+            "https://host.example",
+            "https:/host.example/path",
+            "//host.example/path",
+            "https://host.example/@alice",
+            "alice@example.com",
+            "author@host.example",
+            "keyboard@host.example",
+            "\\\\server\\share",
+            "C:\\Users\\alice",
+            "session\\timeout",
+            "cookie\\banner",
+            "password\\policy",
+            "require-password\\true",
+            "seed\\phrase",
+            "api\\key",
+            "12:30",
+            "note:/path",
+            "https://host.example:8080/path",
+            "\\\\server\\share@alice",
+            "C:\\Users\\alice@host\\file",
+        ] {
+            assert_eq!(redact_credentials(benign), benign, "{benign:?}");
+            assert_eq!(bounded_echo(benign), benign, "{benign:?}");
+            assert!(!contains_credential_material(benign), "{benign:?}");
+        }
+        for benign in ["https%3A%2F%2Fhost.example%2Fpath", "keyboard%20author"] {
+            assert_eq!(redact_credentials(benign), benign, "{benign:?}");
+        }
+        // Long credential values and invisible padding that
+        // pulls a straddling authority into the clean head
+        // redact at bounded_echo too.
+        for input in [
+            format!("password={secret}"),
+            format!("password\\{secret}"),
+            format!("bearer {secret}"),
+            format!("api key {secret}"),
+            format!("https://user:{secret}@host.example"),
+            format!("{}https://{secret}@host.example", "\u{200b}".repeat(300)),
+            format!("{}password={secret}", "\u{200b}".repeat(300)),
+        ] {
+            let rendered = bounded_echo(&input);
+            assert!(!rendered.contains("hunter"), "{rendered}");
+            assert!(rendered.contains("[redacted]"), "{rendered}");
+        }
+        // Benign long text keeps head and tail distinctness
+        // when the authority terminates inside the window.
+        let a = bounded_render(&format!("https://host.example/{}a", "x".repeat(500)), 32);
+        let b = bounded_render(&format!("https://host.example/{}b", "x".repeat(500)), 32);
+        assert_ne!(a, b);
+        assert!(a.contains("https://host.example/"), "{a}");
+        assert!(!a.contains("[redacted]"), "{a}");
+        let a = bounded_render(&format!("keyboard {}a", "x".repeat(500)), 32);
+        let b = bounded_render(&format!("keyboard {}b", "x".repeat(500)), 32);
+        assert_ne!(a, b);
+        // A benign host alone straddling the window also
+        // fails closed: past the cut it could still gain an
+        // `@` and become userinfo.
+        let rendered = bounded_echo(&format!("https://{}.example/path", "a".repeat(500)));
+        assert!(rendered.contains("[redacted]"), "{rendered}");
+        assert!(!rendered.contains("aaaa"), "{rendered}");
     }
 
     #[test]

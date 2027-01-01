@@ -319,15 +319,24 @@ fn sanitize_head(text: &str, max_chars: usize) -> String {
     out.trim().to_string()
 }
 
-fn tail_hash(text: &str) -> u64 {
-    let bytes = text.as_bytes();
+/// Hash of the already-redacted head/tail windows only, so
+/// the overflow hash never covers raw credential material
+/// while distinct benign floods stay distinct.
+fn redacted_windows_hash(redacted_head_window: &str, text: &str) -> u64 {
+    // Tail window at a char boundary, sanitized and redacted
+    // before hashing like the head window.
+    let mut tail_start = text.len().saturating_sub(512);
+    while tail_start < text.len() && !text.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    let redacted_tail = redact_credentials(&sanitize_head(&text[tail_start..], 512));
     let mut hash: u64 = 0xcbf29ce484222325;
-    for b in bytes
-        .iter()
-        .take(256)
-        .chain(bytes[bytes.len().saturating_sub(256)..].iter())
+    for b in redacted_head_window
+        .bytes()
+        .chain(std::iter::once(0xff))
+        .chain(redacted_tail.bytes())
     {
-        hash ^= u64::from(*b);
+        hash ^= u64::from(b);
         hash = hash.wrapping_mul(0x100000001b3);
     }
     hash
@@ -335,11 +344,17 @@ fn tail_hash(text: &str) -> u64 {
 
 /// Render at most `max_chars` clean chars for an echo sink;
 /// overflow keeps the head, the true byte length, and a
-/// head+tail hash so distinct floods stay distinct without
-/// unbounded output. Benign in-cap text with no forbidden or
-/// credential-shaped material is exact; credential values
-/// redact (see `redact_credentials`). Judged by length
-/// before any scan or clone.
+/// hash of the redacted head/tail windows so distinct
+/// floods stay distinct without unbounded output. Benign
+/// in-cap text with no forbidden or credential-shaped
+/// material is exact; credential values redact (see
+/// `redact_credentials`). Overflow judgement runs over a
+/// window wider than the rendered head, and an authority
+/// still unterminated at that window's end (more input
+/// follows, so its userinfo is not yet determined) fails
+/// closed whole: a long userinfo straddling the cap can
+/// never echo a partial secret. Judged by length before
+/// any scan or clone; only bounded windows are scanned.
 fn bounded_render(text: &str, max_chars: usize) -> String {
     if text.len() <= max_chars.saturating_mul(4).saturating_add(128)
         && text.chars().take(max_chars + 1).count() <= max_chars
@@ -347,8 +362,17 @@ fn bounded_render(text: &str, max_chars: usize) -> String {
     {
         return redact_credentials(text);
     }
-    let head = redact_credentials(&sanitize_head(text, max_chars));
-    format!("{head}...({} bytes, {:016x})", text.len(), tail_hash(text))
+    let window_chars = max_chars.saturating_mul(4).saturating_add(256);
+    let truncated = text.chars().take(window_chars + 1).count() > window_chars;
+    let window = sanitize_head(text, window_chars);
+    let redacted_window = redact_credentials_window(&window, truncated);
+    let head: String = redacted_window.chars().take(max_chars).collect();
+    format!(
+        "{}...({} bytes, {:016x})",
+        head.trim_end(),
+        text.len(),
+        redacted_windows_hash(&redacted_window, text)
+    )
 }
 
 /// Bound a hostile string before echoing it in a
@@ -678,6 +702,12 @@ fn decode_encoded_joiners(text: &str) -> String {
                 '\u{ff0e}' => Some('.'),
                 '\u{ff05}' => Some('%'),
                 '\u{ff06}' => Some('&'),
+                '\u{ff0f}' => Some('/'),
+                '\u{ff3c}' => Some('\\'),
+                '\u{ff20}' => Some('@'),
+                '\u{ff03}' => Some('#'),
+                '\u{ff5c}' => Some('|'),
+                '\u{ff5e}' => Some('~'),
                 '\u{3000}' => Some(' '),
                 _ => None,
             };
@@ -747,6 +777,8 @@ fn decode_encoded_joiners(text: &str) -> String {
                     "percnt" => Some('%'),
                     "amp" => Some('&'),
                     "num" => Some('#'),
+                    "bsol" => Some('\\'),
+                    "vert" => Some('|'),
                     _ => None,
                 };
                 if let Some(decoded) = named {
@@ -786,18 +818,103 @@ fn decode_encoded_joiners(text: &str) -> String {
     current
 }
 
+/// Byte offset where an authority begins in `rest`, if the
+/// cursor sits on one: a scheme-relative pair of separators
+/// (`//`, `\\`, `/\`, `\/`) or a scheme, a colon, and one
+/// or two separators (`https://`, `https:\`, `https:/`).
+/// Backslash is a separator like slash, so a backslash
+/// authority cannot launder userinfo. Invisible padding
+/// inside the scheme or between separators drops for
+/// judgement. A bare email and a host path (`host/@user`)
+/// have no authority introducer and stay exact.
+fn authority_start(rest: &str) -> Option<usize> {
+    let mut chars = rest.char_indices().peekable();
+    // Skip invisible padding before the first real char.
+    while matches!(chars.peek(), Some((_, c)) if is_invisible_char(*c)) {
+        chars.next();
+    }
+    let separator_run = |chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>| {
+        let mut count = 0usize;
+        let mut end = 0usize;
+        while count < 2 {
+            match chars.peek() {
+                Some((idx, c)) if matches!(c, '/' | '\\') => {
+                    end = idx + c.len_utf8();
+                    chars.next();
+                    count += 1;
+                    while matches!(chars.peek(), Some((_, c)) if is_invisible_char(*c)) {
+                        chars.next();
+                    }
+                }
+                _ => break,
+            }
+        }
+        (count, end)
+    };
+    if matches!(chars.peek(), Some((_, '/' | '\\'))) {
+        let (count, end) = separator_run(&mut chars);
+        return (count == 2).then_some(end);
+    }
+    // Scheme: a letter, then letters/digits/+/-/. (invisible
+    // padding drops), then ':' and one or two separators.
+    let mut scheme_chars = 0usize;
+    loop {
+        match chars.peek() {
+            Some((_, c)) if is_invisible_char(*c) => {
+                chars.next();
+            }
+            Some((_, c)) if c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.') => {
+                if scheme_chars == 0 && !c.is_ascii_alphabetic() {
+                    return None;
+                }
+                scheme_chars += 1;
+                chars.next();
+            }
+            _ => break,
+        }
+    }
+    if scheme_chars == 0 || !matches!(chars.peek(), Some((_, ':'))) {
+        return None;
+    }
+    chars.next();
+    while matches!(chars.peek(), Some((_, c)) if is_invisible_char(*c)) {
+        chars.next();
+    }
+    let (count, end) = separator_run(&mut chars);
+    (count >= 1).then_some(end)
+}
+
 /// Redact credential material in an echo: credential-key
 /// assignments (glued, spaced, split across words, or
 /// whitespace-joined), bearer/basic marker values, and URL
 /// userinfo. Judged on bounded, sanitized, joiner-decoded
-/// text. An assignment value runs to a real delimiter or
-/// the next assignment field, whatever its word shapes, so
-/// a multi-word passphrase cannot leak its tail; the plain
+/// text; text with no credential material returns in its
+/// original spelling, so benign encoded/fullwidth forms
+/// stay exact. Any non-empty userinfo is credential
+/// material, token-only included; an empty userinfo
+/// (`//@host`) is benign. Glued separators (`@`, `#`, `|`,
+/// `~`, `\`, and the malformed-escape `%`/`&`/`+`) after a
+/// credential key or marker judge like an assignment, so
+/// `password#value` redacts while a benign prefix
+/// (`keyboard#layout`, `passage@west`) stays exact and a
+/// leet key (`p@ssword=value`) still judges as the key. An
+/// assignment value runs to a real delimiter or the next
+/// assignment field, whatever its word shapes, so a
+/// multi-word passphrase cannot leak its tail; the plain
 /// tail after an assignment is eaten whole, pinned as the
 /// accepted fail-closed boundary. Boolean/policy values
 /// (require-password true) and topic prose stay exact.
 fn redact_credentials(text: &str) -> String {
-    let text = decode_encoded_joiners(text);
+    redact_credentials_window(text, false)
+}
+
+/// `redact_credentials` over a possibly truncated window:
+/// when more input follows the window (`truncated`), an
+/// authority still unterminated at the window end fails
+/// closed whole, because a later `@` could still make (or
+/// extend) its userinfo; no partial secret echoes.
+fn redact_credentials_window(original: &str, truncated: bool) -> String {
+    let text = decode_encoded_joiners(original);
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let byte_at = |i: usize| chars.get(i).map(|(b, _)| *b).unwrap_or(text.len());
     let slice = |a: usize, b: usize| &text[byte_at(a)..byte_at(b)];
@@ -882,40 +999,53 @@ fn redact_credentials(text: &str) -> String {
     };
 
     let mut out = String::new();
+    let mut redacted_any = false;
     let mut i = 0usize;
     while i < chars.len() {
-        // URL userinfo: scheme://user:password@host and the
-        // scheme-relative //user:password@host shape. The
-        // whole userinfo redacts; a bare email (no scheme)
-        // and a host with no userinfo stay exact.
+        // URL userinfo: any non-empty userinfo in an
+        // authority (scheme or scheme-relative, slash or
+        // backslash separators, token-only included)
+        // redacts whole. An empty userinfo, a bare email,
+        // and a host/path with no userinfo stay exact. An
+        // authority unterminated at a truncated window's
+        // end fails closed whole: more input could still
+        // supply or extend the userinfo.
         let rest = slice(i, chars.len());
-        let authority_at = if rest.starts_with("//") {
-            Some(2)
-        } else if let Some(pos) = rest.find("://") {
-            // Only when the scheme is the word at the cursor.
-            let scheme_ok = pos > 0
-                && rest[..pos]
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
-            if scheme_ok {
-                Some(pos + 3)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        if let Some(authority_at) = authority_at {
+        if let Some(authority_at) = authority_start(rest) {
             let after = &rest[authority_at..];
             let authority_end = after
                 .find(|c: char| {
-                    c.is_whitespace() || matches!(c, '/' | '?' | '#' | ',' | ';' | ')' | ']' | '}')
+                    c.is_whitespace()
+                        || matches!(
+                            c,
+                            '/' | '\\'
+                                | '?'
+                                | '#'
+                                | ','
+                                | ';'
+                                | ')'
+                                | ']'
+                                | '}'
+                                | '>'
+                                | '<'
+                                | '"'
+                                | '\''
+                                | '|'
+                        )
                 })
                 .unwrap_or(after.len());
+            if truncated && authority_end == after.len() && !after.is_empty() {
+                out.push_str(&rest[..authority_at]);
+                out.push_str("[redacted]");
+                redacted_any = true;
+                i = chars.len();
+                continue;
+            }
             if let Some(at) = after[..authority_end].rfind('@') {
-                if at > 0 && after[..at].contains(':') {
+                if at > 0 {
                     out.push_str(&rest[..authority_at]);
                     out.push_str("[redacted]");
+                    redacted_any = true;
                     // Advance past the userinfo, keep @host.
                     let consumed = authority_at + at;
                     i += text[byte_at(i)..byte_at(i) + consumed].chars().count();
@@ -937,15 +1067,34 @@ fn redact_credentials(text: &str) -> String {
             continue;
         }
         let word = slice(start, end);
-        let marker = cred_marker(word);
+        let mut marker = cred_marker(word);
         let mut is_key = credential_key(word);
+        // Word-internal glued separators (@, $, !): when the
+        // prefix before one is itself a credential key or
+        // marker, the separator is an assignment joiner and
+        // what follows is its value (password@value,
+        // p@ssword@value, bearer@value). A leet key whose
+        // prefix is no key (p@ssword=value) stays one key,
+        // and a benign prefix (passage@west) stays exact.
+        let glued_word_split = (start + 1..end).find(|pos| {
+            matches!(chars[*pos].1, '@' | '$' | '!')
+                && *pos + 1 < end
+                && (credential_key(slice(start, *pos)) || cred_marker(slice(start, *pos)))
+        });
+        if let Some(split) = glued_word_split {
+            is_key = credential_key(slice(start, split));
+            marker = cred_marker(slice(start, split));
+            end = split;
+        }
         // Split-word keys: pass word, api key, private key,
         // auth token. Join up to two following words when
         // the joined form is a needle or a stem plus a
         // material word; a following credential word is
         // judged on its own, never swallowed, and a marker
         // never joins (Basic password is marker plus value).
-        if !marker {
+        // The completing word may itself carry a glued
+        // value (api key@value): only its prefix joins.
+        if !marker && glued_word_split.is_none() {
             let mut joined = fold_token(word, 48).unwrap_or_default();
             let mut cursor = end;
             for _ in 0..2 {
@@ -961,7 +1110,15 @@ fn redact_credentials(text: &str) -> String {
                     break;
                 }
                 let next_word = slice(gap, next_end);
-                let next_folded = fold_token(next_word, 48).unwrap_or_default();
+                // Only the prefix before a glued separator
+                // can complete the split key; the rest is
+                // that key's glued value (api key@value).
+                let next_segment = next_word
+                    .char_indices()
+                    .find(|(idx, c)| *idx > 0 && matches!(c, '@' | '$' | '!'))
+                    .map(|(idx, _)| &next_word[..idx])
+                    .unwrap_or(next_word);
+                let next_folded = fold_token(next_segment, 48).unwrap_or_default();
                 let candidate = format!("{joined}{next_folded}");
                 // A material word completes a split key only
                 // over a known stem fragment (api key, master
@@ -1009,7 +1166,7 @@ fn redact_credentials(text: &str) -> String {
                         || cred_folded(&joined)
                         || material_join)
                 {
-                    end = next_end;
+                    end = gap + next_segment.chars().count();
                     is_key = true;
                     break;
                 }
@@ -1026,11 +1183,15 @@ fn redact_credentials(text: &str) -> String {
             continue;
         }
         // Separator: spaces, an assignment char, a glued
-        // malformed-escape marker (% / & in credential
-        // position fails closed), or whitespace alone.
+        // separator run (@ # | ~ \ $ !, plus the malformed-
+        // escape % / & / + in credential position failing
+        // closed), or whitespace alone. A glued run judges
+        // like an assignment: topic/weak prose guards do
+        // not exempt its value, while a benign prefix never
+        // reaches here (keyboard#layout, passage@west).
         let mut sep = end;
         let mut assignment = false;
-        let mut glued_escape = false;
+        let mut glued = false;
         while sep < chars.len() && matches!(chars[sep].1, ' ' | '\t') {
             sep += 1;
         }
@@ -1041,9 +1202,25 @@ fn redact_credentials(text: &str) -> String {
             while sep < chars.len() && matches!(chars[sep].1, ' ' | '\t') {
                 sep += 1;
             }
-        } else if sep == end && sep < chars.len() && matches!(chars[sep].1, '%' | '&' | '+') {
-            glued_escape = true;
-            sep += 1;
+        } else if sep == end
+            && sep < chars.len()
+            && matches!(
+                chars[sep].1,
+                '@' | '#' | '|' | '~' | '\\' | '$' | '!' | '%' | '&' | '+'
+            )
+        {
+            glued = true;
+            while sep < chars.len()
+                && matches!(
+                    chars[sep].1,
+                    '@' | '#' | '|' | '~' | '\\' | '$' | '!' | '%' | '&' | '+'
+                )
+            {
+                sep += 1;
+            }
+            while sep < chars.len() && matches!(chars[sep].1, ' ' | '\t') {
+                sep += 1;
+            }
         }
         let value_at = sep;
         if value_at >= chars.len()
@@ -1051,7 +1228,7 @@ fn redact_credentials(text: &str) -> String {
                 chars[value_at].1,
                 ',' | ';' | ')' | ']' | '}' | '>' | ' ' | '\t'
             )
-            || (!assignment && !had_space && !glued_escape)
+            || (!assignment && !had_space && !glued)
         {
             out.push_str(slice(start, end));
             i = end;
@@ -1096,7 +1273,7 @@ fn redact_credentials(text: &str) -> String {
             || raw_value.starts_with("[redacted")
             || CRED_BOOLEAN.contains(&value_folded.as_str())
             || (!assignment
-                && !glued_escape
+                && !glued
                 && !quoted
                 && (CRED_TOPIC.contains(&value_folded.as_str())
                     || (marker
@@ -1126,8 +1303,10 @@ fn redact_credentials(text: &str) -> String {
                         && !credential_key(value_word))));
         if prose {
             // Copy the key (and a prose credential noun, so
-            // it is not re-judged over the copula) and move on.
-            if credential_key(value_word) && !assignment {
+            // it is not re-judged over the copula) and move
+            // on. A value that is the next field's key is
+            // not copied: it is judged on its own assignment.
+            if credential_key(value_word) && !assignment && !value_is_next_key {
                 out.push_str(slice(start, v_end));
                 i = v_end;
             } else {
@@ -1154,9 +1333,16 @@ fn redact_credentials(text: &str) -> String {
         } else {
             out.push_str("[redacted]");
         }
+        redacted_any = true;
         i = extent;
     }
-    out
+    if redacted_any {
+        out
+    } else {
+        // Nothing credential-shaped: the original spelling,
+        // encoding, and unicode stay byte-exact.
+        original.to_string()
+    }
 }
 
 /// True when the bounded text carries credential material
@@ -4164,6 +4350,14 @@ mod hardening_tests {
             "Require Password True",
             "English (America)",
             "Sierra Wireless",
+            // Benign glued/email/empty-userinfo twins: the
+            // prefix is no credential key, or there is no
+            // userinfo at all.
+            "passage@west",
+            "keyboard#layout",
+            "alice@host.example",
+            "//@host.example",
+            "https://@host.example",
         ] {
             assert!(voice(name).validate().is_ok(), "voice {name:?}");
             assert!(modem(name, "EC25").validate().is_ok(), "modem {name:?}");
@@ -4187,6 +4381,28 @@ mod hardening_tests {
             "monkey=banana",
             "barcode=123",
             "unknown key in modem block",
+            // Glued separators over a benign prefix, a bare
+            // email, a host path, an empty userinfo, and a
+            // benign URL (plain or encoded) stay exact.
+            "keyboard#layout",
+            "keyboard|layout",
+            "keyboard~layout",
+            "keyboard\\layout",
+            "passage@west",
+            "passage#west",
+            "author@host.example",
+            "tokenizer#fast",
+            "secretary|bob",
+            "alice@host.example",
+            "host.example/@alice",
+            "https://host.example/@alice",
+            "https://host.example/path",
+            "https:\\host.example\\path",
+            "//@host.example",
+            "https://@host.example",
+            "https%3A%2F%2Fhost.example",
+            "p@ssword policy",
+            "require-password#true",
         ] {
             assert_eq!(bounded_echo(text), text, "benign echo {text:?}");
         }
@@ -4224,6 +4440,33 @@ mod hardening_tests {
             format!("b4sic {SECRET}"),
             format!("Bearer {SECRET}"),
             format!("https://user:{SECRET}@example.com/x"),
+            // Token-only userinfo is credential material,
+            // scheme-relative, encoded, and backslash
+            // authorities included.
+            format!("https://{SECRET}@host.example"),
+            format!("//{SECRET}@host.example"),
+            format!("https%3A%2F%2F{SECRET}@host.example"),
+            format!("https:\\{SECRET}@host.example"),
+            format!("https:/{SECRET}@host.example"),
+            format!("\\\\{SECRET}@host.example"),
+            // Glued separators after a credential key or
+            // marker, word-internal @ included; a leet key
+            // prefix still judges as the key.
+            format!("password@{SECRET}"),
+            format!("p@ssword@{SECRET}"),
+            format!("password#{SECRET}"),
+            format!("password|{SECRET}"),
+            format!("password~{SECRET}"),
+            format!("password\\{SECRET}"),
+            format!("token@{SECRET}"),
+            format!("session#{SECRET}"),
+            format!("bearer#{SECRET}"),
+            format!("api key@{SECRET}"),
+            format!("password%23{SECRET}"),
+            format!("password%40{SECRET}"),
+            format!("password\u{ff03}{SECRET}"),
+            format!("password&#35;{SECRET}"),
+            format!("https\u{ff1a}\u{ff0f}\u{ff0f}{SECRET}@host.example"),
             format!("password%3D{SECRET}"),
             format!("pass%77ord={SECRET}"),
             format!("password%253D{SECRET}"),
@@ -4280,6 +4523,101 @@ mod hardening_tests {
         let err = plan_dial(&modem("Quectel", "EC25"), &format!("password={SECRET}")).unwrap_err();
         assert!(!err.to_string().contains(SECRET));
         assert!(!format!("{err:?}").contains(SECRET));
+    }
+
+    #[test]
+    fn userinfo_glued_cap_straddle_and_hash_residuals() {
+        // Long userinfo straddling the 32-char echo cap: no
+        // partial secret echoes, on any sink.
+        let secret30 = "hunter2zzhunter2zzhunter2zz123";
+        assert_eq!(secret30.len(), 30);
+        let shape = format!("https://user:{secret30}@host.example");
+        let echo = bounded_echo(&shape);
+        assert!(
+            echo.starts_with("https://[redacted]@host.example...("),
+            "{echo:?}"
+        );
+        assert!(!echo.contains(&secret30[..8]), "{echo:?}");
+        assert!(voice(&shape).validate().is_err());
+        assert!(!format!("{:?}", modem(&shape, "EC25")).contains("hunter"));
+        assert!(!format!("{:?}", voice(&shape)).contains("hunter"));
+        let err = ProbeError::InvalidPhoneNumber(shape.clone());
+        assert!(!err.to_string().contains("hunter"), "{err}");
+        assert!(!format!("{err:?}").contains("hunter"));
+        // Userinfo longer than the whole judgement window:
+        // the unterminated authority fails closed whole,
+        // token-only, encoded, and backslash forms included.
+        let long_secret = SECRET.repeat(60);
+        for shape in [
+            format!("https://user:{long_secret}@host.example"),
+            format!("https://{long_secret}@host.example"),
+            format!("https%3A%2F%2F{long_secret}@host.example"),
+            format!("https:\\{long_secret}@host.example"),
+            format!("password#{long_secret}"),
+            format!("password@{long_secret}"),
+            format!("password|{long_secret}"),
+            format!("password~{long_secret}"),
+            format!("password\\{long_secret}"),
+        ] {
+            let echo = bounded_echo(&shape);
+            assert!(
+                !echo.contains("hunter"),
+                "cap leak {shape:.40?} -> {echo:?}"
+            );
+            assert!(!format!("{:?}", voice(&shape)).contains("hunter"));
+            let err = ProbeError::InvalidPhoneNumber(shape);
+            assert!(!err.to_string().contains("hunter"), "{err}");
+            assert!(!format!("{err:?}").contains("hunter"));
+        }
+        // The overflow hash covers only redacted windows:
+        // texts differing only in a credential value hash
+        // alike, while benign flood tails stay distinct.
+        let filler = "x".repeat(600);
+        let a = bounded_echo(&format!("password={} {filler}", "a".repeat(40)));
+        let b = bounded_echo(&format!("password={} {filler}", "b".repeat(40)));
+        assert_eq!(a, b);
+        let a = bounded_echo(&format!("https://{}@host.example {filler}", "a".repeat(40)));
+        let b = bounded_echo(&format!("https://{}@host.example {filler}", "b".repeat(40)));
+        assert_eq!(a, b);
+        let a = bounded_echo(&format!("{filler} password={}", "a".repeat(40)));
+        let b = bounded_echo(&format!("{filler} password={}", "b".repeat(40)));
+        assert_eq!(a, b);
+        assert_ne!(
+            bounded_echo(&format!("{filler}a")),
+            bounded_echo(&format!("{filler}b"))
+        );
+        // Both orders: the shape refuses/redacts before or
+        // after benign material, and the benign twin stands.
+        for shape in [
+            format!("https://{SECRET}@host.example"),
+            format!("password#{SECRET}"),
+            format!("password@{SECRET}"),
+            format!("https:\\{SECRET}@host.example"),
+        ] {
+            for text in [format!("keyboard, {shape}"), format!("{shape}, keyboard")] {
+                let echo = bounded_echo(&text);
+                assert!(!echo.contains(SECRET), "{text:?} -> {echo:?}");
+                let wide = bounded_render(&text, 64);
+                assert!(!wide.contains(SECRET), "{text:?} -> {wide:?}");
+                assert!(wide.contains("keyboard"), "{text:?} -> {wide:?}");
+            }
+            assert!(voice(&format!("English {shape}")).validate().is_err());
+            assert!(voice(&format!("{shape} English")).validate().is_err());
+            assert!(modem(&format!("English {shape}"), "EC25")
+                .validate()
+                .is_err());
+            assert!(modem(&format!("{shape} English"), "EC25")
+                .validate()
+                .is_err());
+        }
+        // A leet key is still a key, and a value that is the
+        // next field's key judges on its own assignment.
+        assert_eq!(
+            bounded_echo(&format!("p@ssword={SECRET}")),
+            "p@ssword=[redacted]"
+        );
+        assert!(!bounded_echo(&format!("password#token={SECRET}")).contains(SECRET));
+        assert!(!bounded_echo(&format!("bearer token={SECRET}")).contains(SECRET));
     }
 
     #[test]

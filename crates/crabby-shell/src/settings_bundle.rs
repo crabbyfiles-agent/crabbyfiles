@@ -154,7 +154,23 @@ fn tail_hash(text: &str) -> u64 {
 /// material keeps head, true byte length, and a tail hash so
 /// distinct floods stay distinct. Benign in-cap text with no
 /// control/invisible material is exact, padding included.
+/// Every render is detail-judged first: a credential
+/// assignment, bearer/basic value or URL userinfo anywhere in
+/// the judged window redacts, whatever sink asked for the
+/// render (history id, forged Debug key/module/program,
+/// picker label, echo), while an identity key alone
+/// (`account.password`, no value) and benign twins stay
+/// exact. The overflow hash is taken over redacted material
+/// only, never the raw tail.
 fn bounded_render(text: &str, max_chars: usize) -> String {
+    // Judged on the redacted window, not the truncated
+    // render: a marker past the render cap must not let a
+    // secret fragment inside the cap render exact.
+    let (detail, marked) = bounded_detail_marked(text, max_chars);
+    if marked {
+        let count = detail.chars().count();
+        return sanitize(&detail, count);
+    }
     if text.len() <= max_chars.saturating_mul(4).saturating_add(128)
         && text.chars().take(max_chars + 1).count() <= max_chars
         && !has_forbidden_text_char(text)
@@ -162,7 +178,11 @@ fn bounded_render(text: &str, max_chars: usize) -> String {
         return text.to_string();
     }
     let head = sanitize(text, max_chars);
-    format!("{head}...({} bytes, {:016x})", text.len(), tail_hash(text))
+    format!(
+        "{head}...({} bytes, {:016x})",
+        text.len(),
+        redacted_overflow_hash(text, max_chars)
+    )
 }
 
 /// Bound a hostile string before echoing it in a message/Debug.
@@ -704,7 +724,11 @@ pub fn fold(s: &str) -> String {
         }
     }
     if truncated {
-        out.push_str(&format!("...({} bytes, {:016x})", s.len(), tail_hash(s)));
+        out.push_str(&format!(
+            "...({} bytes, {:016x})",
+            s.len(),
+            redacted_overflow_hash(s, 256)
+        ));
     }
     out
 }
@@ -1489,55 +1513,85 @@ fn key_segments(key: &str) -> Vec<String> {
     segments
 }
 
+/// Longest folded segment that can equal a needle, material
+/// or topic form. Longer segments judge generatively (glued
+/// endings, reduced short bases) and never materialize a
+/// form per reduction step: a plural flood (`es` repeated)
+/// is one linear chain, not a quadratic pile of owned bases.
+const MAX_SEGMENT_FORM_BYTES: usize = 64;
+
+/// Visit every digit-suffix/plural base of `start` in one
+/// iterative chain over a single owned buffer, truncating in
+/// place. The reduction is a chain, never a tree: a digit
+/// suffix and a plural suffix cannot both apply to one form.
+fn bases_chain(start: &str, visit: &mut impl FnMut(&str)) {
+    let mut cur = start.to_string();
+    loop {
+        visit(&cur);
+        let no_digits = cur.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+        if no_digits < cur.len() {
+            if no_digits == 0 {
+                break;
+            }
+            cur.truncate(no_digits);
+            continue;
+        }
+        if cur.ends_with("ies") {
+            if cur.len() - 3 < 2 {
+                break;
+            }
+            cur.truncate(cur.len() - 3);
+            cur.push('y');
+        } else if cur.ends_with("es") {
+            if cur.len() - 2 < 2 {
+                break;
+            }
+            cur.truncate(cur.len() - 2);
+        } else if cur.ends_with('s') && !cur.ends_with("ss") && cur.len() > 2 {
+            cur.truncate(cur.len() - 1);
+        } else {
+            break;
+        }
+    }
+}
+
+fn leet_reading(s: &str, one: char) -> String {
+    s.chars()
+        .map(|c| match c {
+            '0' => 'o',
+            '1' => one,
+            '3' => 'e',
+            '4' => 'a',
+            '5' => 's',
+            '6' => 'g',
+            '7' => 't',
+            '8' => 'b',
+            other => other,
+        })
+        .collect()
+}
+
 /// Judgement forms of one folded segment: itself, digit-
 /// suffix and plural bases (`passwords`, `pwd2`, `cookies`),
 /// and leet readings (`p4ssw0rd`, `t0ken`, `p1n`). Forms are
-/// judgement only, never an output rewrite.
+/// judgement only, never an output rewrite. Only bounded
+/// forms are returned: callers compare against short needle/
+/// material/topic lists, and a long segment's short reduced
+/// base (`key` under a plural flood) still surfaces, while
+/// its long glued endings judge in `credential_segment_core`
+/// without materializing forms.
 fn segment_forms(seg: &str) -> Vec<String> {
-    fn bases(s: &str, out: &mut Vec<String>) {
-        if !out.iter().any(|f| f == s) {
-            out.push(s.to_string());
+    let mut forms: Vec<String> = Vec::new();
+    let mut collect = |form: &str| {
+        if form.len() <= MAX_SEGMENT_FORM_BYTES && !forms.iter().any(|f| f == form) {
+            forms.push(form.to_string());
         }
-        let no_digits = s.trim_end_matches(|c: char| c.is_ascii_digit());
-        if no_digits.len() < s.len() && !no_digits.is_empty() {
-            bases(no_digits, out);
-        }
-        if let Some(stem) = s.strip_suffix("ies") {
-            if stem.len() >= 2 {
-                bases(&format!("{stem}y"), out);
-            }
-        } else if let Some(stem) = s.strip_suffix("es") {
-            if stem.len() >= 2 {
-                bases(stem, out);
-            }
-        } else if s.ends_with('s') && !s.ends_with("ss") && s.len() > 2 {
-            bases(&s[..s.len() - 1], out);
-        }
-    }
-    let mut forms = Vec::new();
-    bases(seg, &mut forms);
-    let leet = |s: &str, one: char| -> String {
-        s.chars()
-            .map(|c| match c {
-                '0' => 'o',
-                '1' => one,
-                '3' => 'e',
-                '4' => 'a',
-                '5' => 's',
-                '6' => 'g',
-                '7' => 't',
-                '8' => 'b',
-                other => other,
-            })
-            .collect()
     };
-    let snapshot = forms.clone();
-    for form in &snapshot {
-        for one in ['i', 'l'] {
-            let mapped = leet(form, one);
-            if mapped != *form {
-                bases(&mapped, &mut forms);
-            }
+    bases_chain(seg, &mut collect);
+    for one in ['i', 'l'] {
+        let mapped = leet_reading(seg, one);
+        if mapped != seg {
+            bases_chain(&mapped, &mut collect);
         }
     }
     forms
@@ -1622,7 +1676,86 @@ fn credential_segment_core(seg: &str) -> bool {
             || k.strip_suffix("phrase")
                 .is_some_and(|stem| stem.len() >= 3 && !matches!(stem, "catch" | "para"))
     }
-    segment_forms(seg).iter().any(|form| core(form))
+    if segment_forms(seg).iter().any(|form| core(form)) {
+        return true;
+    }
+    if seg.len() <= MAX_SEGMENT_FORM_BYTES {
+        return false;
+    }
+    // Long segment: only glued endings can judge (every
+    // prefix-anchored form is short and covered above), so
+    // judge the reduced suffix window generatively, plain
+    // and leet readings alike, without materializing forms.
+    // A stem seen through a truncated window is never the
+    // short benign bearer it resembles (`<long>monkey`).
+    fn ending_core(k: &str, truncated: bool) -> bool {
+        CREDENTIAL_NEEDLES
+            .iter()
+            .any(|needle| needle.len() >= 5 && k.len() > needle.len() && k.ends_with(needle))
+            || ["pwd", "otp", "auth", "mfa", "2fa"]
+                .iter()
+                .any(|ending| k.len() > ending.len() && k.ends_with(ending))
+            || k.strip_suffix("key").is_some_and(|stem| {
+                stem.len() >= 2
+                    && (truncated
+                        || !matches!(
+                            stem,
+                            "mon"
+                                | "hoc"
+                                | "don"
+                                | "tur"
+                                | "whis"
+                                | "turn"
+                                | "low"
+                                | "sticky"
+                                | "filter"
+                                | "mouse"
+                                | "hot"
+                        ))
+            })
+            || k.strip_suffix("code").is_some_and(|stem| {
+                stem.len() >= 3
+                    && (truncated
+                        || !matches!(
+                            stem,
+                            "bar"
+                                | "zip"
+                                | "post"
+                                | "area"
+                                | "country"
+                                | "source"
+                                | "dress"
+                                | "html"
+                                | "uni"
+                                | "morse"
+                        ))
+            })
+            || k.strip_suffix("phrase").is_some_and(|stem| {
+                stem.len() >= 3 && (truncated || !matches!(stem, "catch" | "para"))
+            })
+    }
+    let window_start = seg
+        .char_indices()
+        .rev()
+        .nth(127)
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let window = &seg[window_start..];
+    let truncated = window_start > 0;
+    let mut found = false;
+    let mut check = |form: &str| {
+        if !found && ending_core(form, truncated) {
+            found = true;
+        }
+    };
+    bases_chain(window, &mut check);
+    for one in ['i', 'l'] {
+        let mapped = leet_reading(window, one);
+        if mapped != window {
+            bases_chain(&mapped, &mut check);
+        }
+    }
+    found
 }
 
 fn weak_segment(seg: &str) -> bool {
@@ -1828,14 +1961,20 @@ pub fn value_has_url_credentials(value: &str) -> bool {
         })
         .collect();
     let mut rest = normalized.as_str();
-    while let Some(pos) = rest.find("//") {
-        let after = &rest[pos + 2..];
+    while let Some(pos) = rest.find('/') {
+        // Authority introducers by category: a slash run
+        // (`//`, and backslash spellings normalized to it)
+        // at a boundary, or a scheme colon with a single
+        // slash/backslash (`https:/token@host`,
+        // `https:\token@host` before normalization).
+        let run = rest[pos..].len() - rest[pos..].trim_start_matches('/').len();
         let before = &rest[..pos];
         let boundary = before.is_empty()
             || before.ends_with(':')
             || before.ends_with(|c: char| {
                 c.is_whitespace() || matches!(c, '"' | '\'' | '(' | '[' | '{' | '=' | '<')
             });
+        let after = &rest[pos + run..];
         if boundary {
             let authority = after
                 .split(['/', '?', '#', ' ', '\t', '"', '\'', ',', ';', ')', ']', '}'])
@@ -1921,20 +2060,38 @@ fn redact_detail(text: &str) -> String {
         }
     }
     fn userinfo_range(rest: &str) -> Option<(usize, usize)> {
-        let authority_start = if let Some(pos) = rest.find("://") {
-            if pos > word_end(rest) {
+        // Authority introducers by category, matching
+        // `value_has_url_credentials`: a scheme colon with
+        // any slash/backslash run (`https://`, `https:\\`,
+        // `https:\`, `https:/\`), or a leading slash/
+        // backslash run (`//`, `\\`, `\/`). A bare host
+        // authority with no `@` is exact.
+        let slash_run = |s: &str| {
+            s.chars()
+                .take_while(|c| matches!(c, '/' | '\\'))
+                .map(char::len_utf8)
+                .sum::<usize>()
+        };
+        let lead_run = slash_run(rest);
+        let authority_start = if lead_run > 0 {
+            lead_run
+        } else {
+            let colon = word_end(rest);
+            if !rest[colon..].starts_with(':') || !rest[..colon].chars().any(|c| c.is_alphabetic())
+            {
                 return None;
             }
-            pos + 3
-        } else if rest.starts_with("//") {
-            2
-        } else {
-            return None;
+            let run = slash_run(&rest[colon + 1..]);
+            if run == 0 {
+                return None;
+            }
+            colon + 1 + run
         };
         let after = &rest[authority_start..];
         let authority_end = after
             .find(|c: char| {
-                c.is_whitespace() || matches!(c, '/' | '?' | '#' | ',' | ';' | ')' | ']' | '}')
+                c.is_whitespace()
+                    || matches!(c, '/' | '\\' | '?' | '#' | ',' | ';' | ')' | ']' | '}')
             })
             .unwrap_or(after.len());
         let at = after[..authority_end].rfind('@')?;
@@ -1943,11 +2100,108 @@ fn redact_detail(text: &str) -> String {
         }
         Some((authority_start, authority_start + at))
     }
+    /// Glued-separator assignment (`password@hunter`,
+    /// `password#hunter`, `password|hunter`,
+    /// `password~hunter`, `password\hunter`): the separator
+    /// is an assignment joiner when the left side judges
+    /// credential material, exactly like `=`. Leet keys
+    /// (`p@ssword=hunter`) never split at the leet symbol:
+    /// their left side (`p`) does not judge, and the whole
+    /// token falls through to the assignment judgement.
+    /// Benign bearers (`passage@west`, `keyboard#layout`)
+    /// and topic twins (`session@timeout`, `cookie@banner`)
+    /// stay exact. Returns (value start, value end).
+    fn glued_range(rest: &str) -> Option<(usize, usize)> {
+        fn left_judges(left: &str) -> bool {
+            if credential_name(left) {
+                return true;
+            }
+            if !is_sensitive_key(left) {
+                return false;
+            }
+            // Require-prefixed policy flags stay exact even
+            // though config judgement restricts them
+            // (`require-password@true`).
+            let segs = key_segments(left);
+            let n = segs.len();
+            let require_at = |i: usize| {
+                segs.get(i)
+                    .is_some_and(|s| matches!(s.as_str(), "require" | "requires" | "required"))
+            };
+            if n >= 2 && require_at(n - 2) && credential_segment_core(&segs[n - 1]) {
+                return false;
+            }
+            if n >= 3
+                && require_at(n - 3)
+                && credential_segment_core(&segs[n - 2])
+                && TOPIC_SEGMENTS.contains(&segs[n - 1].as_str())
+            {
+                return false;
+            }
+            true
+        }
+        let token_end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ')' | ']' | '}'))
+            .unwrap_or(rest.len());
+        let mut sep_count = 0usize;
+        let mut prev_sep_end = 0usize;
+        let mut prev_component = "";
+        for (i, c) in rest[..token_end].char_indices() {
+            if !matches!(c, '@' | '#' | '|' | '~' | '\\') {
+                continue;
+            }
+            sep_count += 1;
+            let component = &rest[prev_sep_end..i];
+            // Whole-left judgement for the first few
+            // separators (compound keys), then the trailing
+            // component/pair only, so a separator flood
+            // stays linear instead of rejudging every prefix.
+            let judges = if sep_count <= 8 {
+                i > 0 && left_judges(&rest[..i])
+            } else {
+                left_judges(component)
+                    || (!prev_component.is_empty()
+                        && prev_component.len() + component.len() <= MAX_KEY_BYTES
+                        && left_judges(&format!("{prev_component}.{component}")))
+            };
+            prev_component = component;
+            prev_sep_end = i + c.len_utf8();
+            if !judges {
+                continue;
+            }
+            let after_sep = &rest[i + c.len_utf8()..];
+            let gap = after_sep.len() - after_sep.trim_start_matches([' ', '\t']).len();
+            let value = &after_sep[gap..];
+            if value.is_empty() {
+                continue;
+            }
+            let v_end = value_end(value);
+            if quoted_end(value).is_none()
+                && TOPIC_SEGMENTS.contains(&folded(&value[..v_end]).as_str())
+            {
+                continue;
+            }
+            let extent = if quoted_end(value).is_none() {
+                passphrase_end(value, v_end)
+            } else {
+                v_end
+            };
+            let value_start = i + c.len_utf8() + gap;
+            return Some((value_start, value_start + extent));
+        }
+        None
+    }
 
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while !rest.is_empty() {
         if let Some((start, end)) = userinfo_range(rest) {
+            out.push_str(&rest[..start]);
+            out.push_str("[redacted]");
+            rest = &rest[end..];
+            continue;
+        }
+        if let Some((start, end)) = glued_range(rest) {
             out.push_str(&rest[..start]);
             out.push_str("[redacted]");
             rest = &rest[end..];
@@ -2043,11 +2297,16 @@ fn redact_detail(text: &str) -> String {
                     && quoted_end(value).is_none();
                 let after_word_end = word_end(after_value);
                 let first_folded = folded(first);
+                // Hoisted once: segment forms of a flood token
+                // are computed a single time, not per weak stem.
+                let first_forms = if is_key && key_end == first_end {
+                    segment_forms(&first_folded)
+                } else {
+                    Vec::new()
+                };
                 let weak_context = is_key
                     && key_end == first_end
-                    && (WEAK_STEMS
-                        .iter()
-                        .any(|stem| segment_forms(&first_folded).iter().any(|f| f == stem))
+                    && (form_in(&first_forms, WEAK_STEMS)
                         || (first_folded.ends_with('s') && credential_segment_core(&first_folded)));
                 // Whitespace-joined prose guard: a credential
                 // word followed by a topic/status phrase is
@@ -2121,14 +2380,18 @@ fn redact_detail(text: &str) -> String {
     out
 }
 
-/// Bounded audit/detail rendering: control/invisible material
-/// becomes a separator before judgement (so filler-joined
-/// credential shapes judge like their spaced twins), encoded
-/// joiners decode, credential material redacts, and only a
-/// bounded window is ever read or copied, so a secret past
-/// the window cannot leak through truncation. Benign in-cap
-/// detail is exact.
-fn bounded_detail(text: &str, max_chars: usize) -> String {
+/// Redact one bounded window of detail: control/invisible
+/// material becomes a separator before judgement (so
+/// filler-joined credential shapes judge like their spaced
+/// twins), encoded joiners decode, credential material
+/// redacts, and only a bounded window is ever read or
+/// copied. Returns the redacted window and whether more
+/// input exists past it. An authority still unterminated at
+/// the window end with more input past it fails closed: it
+/// may be userinfo whose `@` sits past the window
+/// (`https://<2000-char token>@host`), so no fragment of it
+/// renders. Benign in-cap detail is exact.
+fn redact_window(text: &str, max_chars: usize) -> (String, bool) {
     let window: String = text
         .chars()
         .take(max_chars.saturating_mul(4).saturating_add(64))
@@ -2191,16 +2454,123 @@ fn bounded_detail(text: &str, max_chars: usize) -> String {
             rest = &rest[pos + c.len_utf8()..];
         }
     }
-    let redacted = redact_detail(&judged);
+    let mut redacted = redact_detail(&judged);
+    if truncated {
+        // Fail closed on an unterminated authority at the
+        // window end (see above): scan for an authority
+        // introducer whose authority runs to the end of the
+        // window with no terminator and no `@` yet judged.
+        let bytes = redacted.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let authority_start = if bytes[i] == b':'
+                && i > 0
+                && (bytes[i - 1].is_ascii_alphabetic() || bytes[i - 1] >= 0x80)
+                && matches!(bytes.get(i + 1), Some(b'/' | b'\\'))
+            {
+                let mut j = i + 1;
+                while matches!(bytes.get(j), Some(b'/' | b'\\')) {
+                    j += 1;
+                }
+                Some(j)
+            } else if matches!(bytes[i], b'/' | b'\\')
+                && (i == 0
+                    || matches!(
+                        bytes[i - 1],
+                        b' ' | b'\t'
+                            | b'\n'
+                            | b'\r'
+                            | b'"'
+                            | b'\''
+                            | b'('
+                            | b'['
+                            | b'{'
+                            | b'='
+                            | b'<'
+                    ))
+            {
+                let mut j = i;
+                while matches!(bytes.get(j), Some(b'/' | b'\\')) {
+                    j += 1;
+                }
+                Some(j)
+            } else {
+                None
+            };
+            if let Some(start) = authority_start {
+                let authority = &redacted[start..];
+                if !authority.is_empty()
+                    && !authority.contains('@')
+                    && !authority.chars().any(|c| {
+                        c.is_whitespace()
+                            || matches!(c, '/' | '\\' | '?' | '#' | ',' | ';' | ')' | ']' | '}')
+                    })
+                {
+                    redacted.truncate(start);
+                    redacted.push_str("[redacted]");
+                    break;
+                }
+                i = start;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    (redacted, truncated)
+}
+
+/// Overflow hash over redacted material only, never the raw
+/// tail: within the credential-shape budget the whole text
+/// redacts before hashing (distinct benign floods stay
+/// distinct, distinct secrets collide by design); past it,
+/// the redacted head window plus the redacted tail window
+/// with its first token fragment dropped (a continuation
+/// fragment may be a secret value whose key sits before the
+/// tail window).
+fn redacted_overflow_hash(text: &str, max_chars: usize) -> u64 {
+    if text.len() <= 16 * 1024 {
+        let (redacted, _) = redact_window(text, 4096);
+        return tail_hash(&redacted);
+    }
+    let (head, _) = redact_window(text, max_chars);
+    let tail_start = text
+        .char_indices()
+        .rev()
+        .nth(1023)
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let tail = &text[tail_start..];
+    let tail_fragment = match tail.find(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | ';' | ')' | ']' | '}' | '/' | '\\' | '?' | '#')
+    }) {
+        Some(i) => &tail[i..],
+        None => "",
+    };
+    let (tail_redacted, _) = redact_window(tail_fragment, 256);
+    tail_hash(&format!("{head}\u{1}{tail_redacted}"))
+}
+
+/// Bounded audit/detail rendering over [`redact_window`]:
+/// at most `max_chars` redacted chars, with true byte length
+/// and a redacted-material hash on overflow.
+fn bounded_detail(text: &str, max_chars: usize) -> String {
+    bounded_detail_marked(text, max_chars).0
+}
+
+/// [`bounded_detail`] plus whether the redacted window
+/// carried a marker, judged before render truncation.
+fn bounded_detail_marked(text: &str, max_chars: usize) -> (String, bool) {
+    let (redacted, truncated) = redact_window(text, max_chars);
+    let marked = redacted.contains("[redacted]");
     let mut out: String = redacted.chars().take(max_chars).collect();
     if truncated || redacted.chars().count() > max_chars {
         out.push_str(&format!(
             "...({} bytes, {:016x})",
             text.len(),
-            tail_hash(text)
+            redacted_overflow_hash(text, max_chars)
         ));
     }
-    out
+    (out, marked)
 }
 
 /// True when a string value carries credential-shaped
@@ -2212,7 +2582,9 @@ fn value_has_credential_shape(value: &str) -> bool {
     if value.len() > 16 * 1024 {
         return true;
     }
-    value_has_url_credentials(value) || bounded_detail(value, 4096).contains("[redacted]")
+    // Judge the whole redacted window, not the truncated
+    // render: a marker past the render cap still counts.
+    value_has_url_credentials(value) || redact_window(value, 4096).0.contains("[redacted]")
 }
 
 /// Recursive credential judgement for typed config values,
@@ -2235,11 +2607,19 @@ fn config_value_has_credentials(value: &ConfigValue) -> bool {
                 }
             }
             ConfigValue::Array(items) => {
+                // Budget-check before extending: a forged wide
+                // vec never materializes an unbounded stack.
+                if nodes + stack.len() + items.len() > 4096 {
+                    return true;
+                }
                 stack.extend(items.iter().map(|item| (item, depth + 1)));
             }
             ConfigValue::Table(table) => {
                 for (key, inner) in table {
                     if credential_name(key) || is_sensitive_key(key) {
+                        return true;
+                    }
+                    if nodes + stack.len() + 1 > 4096 {
                         return true;
                     }
                     stack.push((inner, depth + 1));
@@ -2328,7 +2708,7 @@ fn export_value_must_redact(key: &str, value: &ConfigValue) -> bool {
             }
             ConfigValue::Float(f) if !f.is_finite() => return true,
             ConfigValue::Array(items) => {
-                if items.len() > 1024 {
+                if items.len() > 1024 || nodes + stack.len() + items.len() > 4096 {
                     return true;
                 }
                 stack.extend(items.iter().map(|item| (item, depth + 1)));
@@ -2341,6 +2721,7 @@ fn export_value_must_redact(key: &str, value: &ConfigValue) -> bool {
                     if inner_key.len() > MAX_KEY_BYTES
                         || !has_visible_alphanumeric(inner_key)
                         || has_forbidden_text_char(inner_key)
+                        || nodes + stack.len() + 1 > 4096
                     {
                         return true;
                     }
@@ -2383,12 +2764,15 @@ pub fn export_text(cfg: &Config) -> String {
         // overlong segment) is omitted with the honest count,
         // so the export always reparses; its value never
         // leaves either way.
+        // Aligned with import key validation exactly: a
+        // backslash key segment import refuses is omitted
+        // here too, never exported un-reparseable.
         let key_reparses = key.len() <= MAX_KEY_BYTES
             && key.split('.').all(|seg| {
                 seg.chars().any(|c| c.is_ascii_alphanumeric())
                     && seg
                         .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '\\'))
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
             });
         if index >= MAX_IMPORT_KEYS || approx_bytes > MAX_IMPORT_BYTES / 2 || !key_reparses {
             omitted += 1;
@@ -2410,7 +2794,7 @@ pub fn export_text(cfg: &Config) -> String {
             // budget; over budget counts as the whole budget.
             let mut stack: Vec<&ConfigValue> = vec![&value];
             let mut nodes = 0usize;
-            while let Some(item) = stack.pop() {
+            'size: while let Some(item) = stack.pop() {
                 nodes += 1;
                 if nodes > 4096 {
                     approx_bytes = MAX_IMPORT_BYTES;
@@ -2418,9 +2802,21 @@ pub fn export_text(cfg: &Config) -> String {
                 }
                 match item {
                     ConfigValue::String(s) => approx_bytes += s.len() * 2 + 2,
-                    ConfigValue::Array(items) => stack.extend(items.iter()),
+                    ConfigValue::Array(items) => {
+                        // Budget-check before extending, as in
+                        // the credential traversals above.
+                        if nodes + stack.len() + items.len() > 4096 {
+                            approx_bytes = MAX_IMPORT_BYTES;
+                            break 'size;
+                        }
+                        stack.extend(items.iter());
+                    }
                     ConfigValue::Table(table) => {
                         for (inner_key, inner) in table {
+                            if nodes + stack.len() + 1 > 4096 {
+                                approx_bytes = MAX_IMPORT_BYTES;
+                                break 'size;
+                            }
                             approx_bytes += inner_key.len() + 4;
                             stack.push(inner);
                         }
@@ -5528,5 +5924,335 @@ mod bundle_hardening_tests {
         }
         let cfg = applet_state_config(&state);
         assert_eq!(load_applet_state(&cfg), applets::UserState::default());
+    }
+}
+
+#[cfg(test)]
+mod bundle_residual_tests {
+    use super::*;
+
+    fn import_line(key: &str, value: &str) -> String {
+        format!(
+            "{key} = \"{}\"\n",
+            value.replace('\\', "\\\\").replace('"', "\\\"")
+        )
+    }
+
+    fn export_with(value: &str) -> String {
+        let mut cfg = Config::new();
+        cfg.set("note.text", ConfigValue::String(value.into()));
+        export_text(&cfg)
+    }
+
+    #[test]
+    fn bounded_render_sinks_redact_and_benign_exact() {
+        assert_eq!(bounded_echo("password=hunter2zz"), "password=[redacted]");
+        // A marker past the render cap must not let the
+        // secret fragment inside the cap render exact.
+        let padded = format!("{} password=hunter2zz", "x".repeat(20));
+        assert!(!bounded_echo(&padded).contains("password=hu"));
+        assert!(!bounded_echo(&padded).contains("hunter2zz"));
+        for benign in [
+            "keyboard",
+            "author",
+            "tokenizer",
+            "secretary",
+            "passage=west",
+            "session timeout",
+            "cookie banner",
+            "require-password=true",
+            "password policy",
+            "account.password",
+            "session.timeout",
+            "cookie.banner",
+            "sticky_keys",
+            "passage@west",
+            "keyboard#layout",
+        ] {
+            assert_eq!(bounded_echo(benign), benign, "benign echo {benign}");
+        }
+        // History id sinks: line, planted parse, Debug.
+        let line = history_line(1, "password=hunter2zz", "west");
+        assert!(!line.contains("hunter2zz"), "{line}");
+        let entries = parse_history("1\tpassword=hunter2zz\twest\n");
+        assert_eq!(entries.len(), 1);
+        assert!(!entries[0].id.contains("hunter2zz"), "{entries:?}");
+        let entry = HistoryEntry {
+            unix_secs: 1,
+            id: "password=hunter2zz".into(),
+            value: "west".into(),
+        };
+        assert!(!format!("{entry:?}").contains("hunter2zz"));
+        // Forged preview/resync/outcome keys and modules, in
+        // both orders; the identity key alone stays exact.
+        for changed in [
+            vec!["note.text".to_string(), "password=hunter2zz".to_string()],
+            vec!["password=hunter2zz".to_string(), "note.text".to_string()],
+        ] {
+            let preview = ImportPreview {
+                changed,
+                unchanged: 0,
+                refused: vec!["account.password".into()],
+            };
+            let shown = format!("{preview:?}");
+            assert!(!shown.contains("hunter2zz"), "{shown}");
+            assert!(shown.contains("account.password"), "{shown}");
+        }
+        let resync = ImportAppletResync {
+            module: "password=hunter2zz".into(),
+            changed_keys: vec!["password=hunter2zz".into()],
+            stored_only_keys: vec!["token=hunter2zz".into()],
+            overrides: vec![("password=hunter2zz".into(), "west".into())],
+        };
+        assert!(!format!("{resync:?}").contains("hunter2zz"));
+        let outcome = ImportResyncOutcome {
+            module: "password=hunter2zz".into(),
+            ok: true,
+            note: "stored-only: token=hunter2zz".into(),
+        };
+        assert!(!format!("{outcome:?}").contains("hunter2zz"));
+        let activation = AppletActivation::LaunchSibling {
+            program: "password=hunter2zz".into(),
+            args: vec!["west".into()],
+            requires_confirmation: false,
+        };
+        assert!(!format!("{activation:?}").contains("hunter2zz"));
+        // Language picker label sink.
+        let label = language_picker_label("ja", "password=hunter2zz");
+        assert!(!label.contains("hunter2zz"), "{label}");
+        assert!(label.contains("(partial)"), "{label}");
+        assert!(!language_picker_label_for_name("password=hunter2zz").contains("hunter2zz"));
+        // Overflow hash is over redacted material: secrets
+        // differing only in the tail collide, benign tails
+        // stay distinct.
+        let a = format!("{} password=hunter2zz", "x".repeat(500));
+        let b = format!("{} password=correctzz", "x".repeat(500));
+        assert_eq!(bounded_render(&a, 64), bounded_render(&b, 64));
+        let c = format!("{} west", "x".repeat(500));
+        let d = format!("{} east", "x".repeat(500));
+        assert_ne!(bounded_render(&c, 64), bounded_render(&d, 64));
+    }
+
+    #[test]
+    fn userinfo_token_long_and_backslash_spellings() {
+        for shape in [
+            "https://hunter2zz@host.example/",
+            "https:\\hunter2zz@host.example",
+            "https:\\\\hunter2zz@host.example",
+            "https:/\\hunter2zz@host.example",
+            "https:\\/hunter2zz@host.example",
+            "//hunter2zz@host.example/",
+            "\\\\hunter2zz@host.example",
+            "/hunter2zz@host.example",
+        ] {
+            assert!(value_has_url_credentials(shape), "{shape}");
+            assert!(!bounded_echo(shape).contains("hunter2zz"), "{shape}");
+            assert!(
+                !history_line(1, "note.text", shape).contains("hunter2zz"),
+                "{shape}"
+            );
+            assert!(
+                !history_line(1, shape, "west").contains("hunter2zz"),
+                "{shape}"
+            );
+            assert!(!export_with(shape).contains("hunter2zz"), "{shape}");
+            let preview = import_preview(&Config::new(), &import_line("note.text", shape)).unwrap();
+            assert_eq!(preview.refused, vec!["note.text"], "{shape}");
+            assert!(preview.changed.is_empty(), "{shape}");
+        }
+        // Both orders on import and export.
+        let hostile = "https:\\hunter2zz@host.example";
+        for text in [
+            format!(
+                "{}{}",
+                import_line("note.a", "west"),
+                import_line("note.b", hostile)
+            ),
+            format!(
+                "{}{}",
+                import_line("note.b", hostile),
+                import_line("note.a", "west")
+            ),
+        ] {
+            let preview = import_preview(&Config::new(), &text).unwrap();
+            assert_eq!(preview.changed, vec!["note.a"]);
+            assert_eq!(preview.refused, vec!["note.b"]);
+        }
+        // Long userinfo straddling the detail window: no
+        // token fragment renders at any cap.
+        let token = format!("hunter2zz{}", "x".repeat(2000));
+        let long = format!("https://{token}@host.example/");
+        for shown in [
+            bounded_detail(&long, 256),
+            bounded_echo(&long),
+            history_line(1, "note.text", &long),
+            history_line(1, &long, "west"),
+        ] {
+            assert!(!shown.contains("hunter2zz"), "{shown}");
+            assert!(!shown.contains("xxxxxxxx"), "{shown}");
+        }
+        let anonymous = format!("https://{}@host.example/", "a".repeat(2000));
+        let shown = bounded_detail(&anonymous, 256);
+        assert!(shown.starts_with("https://[redacted]"), "{shown}");
+        assert!(!shown.contains("aaaaaaaa"), "{shown}");
+        // Confusable scheme spelling, same straddle.
+        let confusable =
+            format!("https://{}@host.example/", "a".repeat(2000)).replacen('h', "\u{04bb}", 1);
+        let shown = bounded_detail(&confusable, 256);
+        assert!(!shown.contains("aaaaaaaa"), "{shown}");
+        // Benign twins: bare host, path `@`, long terminated
+        // authority with a long path.
+        assert_eq!(
+            bounded_echo("https://host.example/@user"),
+            "https://host.example/@user"
+        );
+        assert!(!value_has_url_credentials("https://host.example/"));
+        let long_path = format!("https://host.example/{}", "a".repeat(2000));
+        assert!(bounded_detail(&long_path, 256).contains("host.example"));
+    }
+
+    #[test]
+    fn glued_separator_assignments_judge_like_equals() {
+        for shape in [
+            "password@hunter2zz",
+            "password#hunter2zz",
+            "password|hunter2zz",
+            "password~hunter2zz",
+            "password\\hunter2zz",
+            "account.password@hunter2zz",
+            "p@ssword=hunter2zz",
+            "p@ssword@hunter2zz",
+        ] {
+            assert!(value_has_credential_shape(shape), "{shape}");
+            assert!(!bounded_echo(shape).contains("hunter2zz"), "{shape}");
+            assert!(
+                !history_line(1, "note.text", shape).contains("hunter2zz"),
+                "{shape}"
+            );
+            assert!(
+                !history_line(1, shape, "west").contains("hunter2zz"),
+                "{shape}"
+            );
+            assert!(!export_with(shape).contains("hunter2zz"), "{shape}");
+            let preview = import_preview(&Config::new(), &import_line("note.text", shape)).unwrap();
+            assert_eq!(preview.refused, vec!["note.text"], "{shape}");
+            assert!(argv_has_credentials(&[shape.to_string()]), "{shape}");
+        }
+        // Both orders on import.
+        for text in [
+            format!(
+                "{}{}",
+                import_line("note.a", "west"),
+                import_line("note.b", "password@hunter2zz")
+            ),
+            format!(
+                "{}{}",
+                import_line("note.b", "password@hunter2zz"),
+                import_line("note.a", "west")
+            ),
+        ] {
+            let preview = import_preview(&Config::new(), &text).unwrap();
+            assert_eq!(preview.changed, vec!["note.a"]);
+            assert_eq!(preview.refused, vec!["note.b"]);
+        }
+        for benign in [
+            "passage@west",
+            "keyboard#layout",
+            "session@timeout",
+            "cookie@banner",
+            "require-password@true",
+            "author@west",
+            "tokenizer@fast",
+            "secretary@west",
+        ] {
+            assert_eq!(bounded_echo(benign), benign, "benign glued {benign}");
+            assert!(!value_has_credential_shape(benign), "{benign}");
+        }
+        // Benign config twins stay exportable.
+        let mut cfg = Config::new();
+        cfg.set("accessibility.sticky_keys", ConfigValue::Bool(true));
+        cfg.set("session.timeout", ConfigValue::Integer(30));
+        cfg.set("cookie.banner", ConfigValue::String("shown".into()));
+        let text = export_text(&cfg);
+        assert!(text.contains("sticky_keys"), "{text}");
+        assert!(text.contains("timeout"), "{text}");
+        assert!(text.contains("shown"), "{text}");
+        assert!(import_preview(&Config::new(), &text).is_ok(), "{text}");
+    }
+
+    #[test]
+    fn segment_forms_flood_is_bounded_and_endings_judge() {
+        // The quadratic flood shape completes with bounded
+        // forms and a bounded judgement.
+        let flood = format!("{}=x", "es".repeat(8000));
+        assert!(value_has_credential_shape(&flood));
+        assert!(redact_window(&flood, 4096).0.contains("[redacted]"));
+        assert!(bounded_detail(&flood, 256).len() < 320);
+        let forms = segment_forms(&"es".repeat(8000));
+        assert!(forms.iter().all(|f| f.len() <= MAX_SEGMENT_FORM_BYTES));
+        assert!(forms.iter().any(|f| f == "es"));
+        // Long glued endings still judge, plain, plural and
+        // leet alike; benign long endings stand.
+        let long = "x".repeat(500);
+        for ending in [
+            "password",
+            "passwords",
+            "p4ssw0rd",
+            "auth",
+            "key",
+            "secretkey",
+        ] {
+            assert!(
+                credential_segment_core(&format!("{long}{ending}")),
+                "{ending}"
+            );
+        }
+        for ending in ["keyboard", "passage", "secretary", "tokenizer", "author"] {
+            assert!(
+                !credential_segment_core(&format!("{long}{ending}")),
+                "{ending}"
+            );
+        }
+        // A short base under a plural flood still surfaces.
+        let flooded_key = format!("key{}", "es".repeat(500));
+        assert!(segment_forms(&flooded_key).iter().any(|f| f == "key"));
+        assert!(credential_segment_core(&flooded_key));
+        assert!(credential_name(&format!("{long}.password")));
+        assert!(is_sensitive_key(&format!("{long}.password")));
+        assert!(!is_sensitive_key("session.timeout"));
+        assert!(!is_sensitive_key("cookie.banner"));
+    }
+
+    #[test]
+    fn wide_traversals_and_backslash_key_alignment() {
+        let wide = ConfigValue::Array(vec![ConfigValue::String("west".into()); 10_000]);
+        assert!(config_value_has_credentials(&wide));
+        assert!(export_value_must_redact("note.text", &wide));
+        let nested = ConfigValue::Array(vec![
+            ConfigValue::Array(vec![
+                ConfigValue::String(
+                    "west".into()
+                );
+                100
+            ]);
+            100
+        ]);
+        assert!(config_value_has_credentials(&nested));
+        let benign = ConfigValue::Array(vec![ConfigValue::String("west".into()); 100]);
+        assert!(!config_value_has_credentials(&benign));
+        // Export omits a backslash key segment exactly as
+        // import refuses it, so the export reparses. The
+        // segment arrives via a quoted key; flatten escapes
+        // the literal backslash.
+        let quoted = "\"note\\\\west\".text = \"westvalue\"\n";
+        let mut cfg = Config::parse(quoted).unwrap();
+        assert!(cfg.flatten().iter().any(|(k, _)| k.contains('\\')));
+        cfg.set("note.text", ConfigValue::String("east".into()));
+        let text = export_text(&cfg);
+        assert!(!text.contains("westvalue"), "{text}");
+        assert!(text.contains("east"), "{text}");
+        assert!(text.contains("omitted"), "{text}");
+        assert!(import_preview(&Config::new(), &text).is_ok(), "{text}");
+        assert!(import_preview(&Config::new(), quoted).is_err());
     }
 }
