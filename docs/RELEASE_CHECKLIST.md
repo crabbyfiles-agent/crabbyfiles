@@ -3448,6 +3448,51 @@ and does not imply that every planned asset shipped.
       owed, so this box stays unchecked;
       the icon-cache `index.theme` gap
       named earlier also remains.)
+      (2027-01-01 index-cancel-build-depth
+      proof, main `4caff7b17`: offline
+      release `crabbyfiles` (cargo-fresh)
+      under Xvfb 1280x800, fresh HOME,
+      wizard suppressed, nearby/watch
+      disabled, index bounded to scratch
+      via `CRABBY_INDEX_ROOT`/
+      `CRABBY_INDEX_FILE` over a scratch
+      tree of 200,001 entries (250 dirs x
+      800 hardlinked 4,096-byte files plus
+      seed), synthetic X11 `XSendEvent`
+      keys, raw-frame SHA-256 hashes
+      (ffmpeg x11grab, grayscale) and
+      external index-file hash/size
+      assertions, run twice with identical
+      outcomes, 13/13 checks both runs —
+      initial background index built
+      15,216,710 bytes both runs, baseline
+      frame stable, palette Search Index
+      dialog opened, `r` armed rebuild,
+      second `r` started the crawl
+      (building frame distinct), `c`
+      cancelled it in flight: cancel frame
+      distinct and settled stable, and the
+      previous index file was preserved
+      byte-identical (external SHA-256
+      unchanged, same 15,216,710 bytes);
+      control `r`/`r` rebuild then ran to
+      completion (fresh index mtime,
+      same 15,216,710-byte size, dialog
+      frame restored), fixture
+      byte-identical, alive at end (RSS
+      76,484 / 76,372 kB with the
+      200k-entry index resident). This
+      closes the cancel of a long index
+      build gap named in the index-cache
+      (#3148) and index-delete (#3187)
+      proofs. Frame hashes differ between
+      runs because the scratch path shown
+      in the window differs; outcomes are
+      the identical part. Hands-on smoke
+      in a real desktop session is still
+      owed, so this box stays unchecked;
+      the icon-cache `index.theme` gap
+      named earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
