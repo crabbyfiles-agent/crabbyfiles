@@ -3,7 +3,9 @@
 //! The store file is a small line-oriented text format
 //! (`crabby-notes-store v2`; v1 files without revision records
 //! still load, and v2 files written before revision attachment
-//! records load with empty revision attachments): one record
+//! records load with empty revision attachments; `saved-search`
+//! records are likewise optional, so older v2 files load with
+//! no saved searches): one record
 //! per line, tab-separated
 //! fields, backslash escaping for tabs/newlines/backslashes inside
 //! field values. It is diff-friendly, needs no dependencies, and
@@ -25,6 +27,10 @@ use std::path::{Path, PathBuf};
 use crate::model::{
     normalize_tag, valid_reminder_at, Attachment, Id, Note, NoteRevision, Notebook, Reminder,
     ReminderRepeat, Store,
+};
+use crate::saved::{
+    saved_search_name_key, validate_saved_search_name, validate_saved_search_query, SavedSearch,
+    MAX_SAVED_SEARCHES,
 };
 
 #[derive(Debug)]
@@ -339,6 +345,18 @@ pub fn serialize_store(store: &Store) -> String {
             escape(&nb.name)
         ));
     }
+    for saved in &store.saved_searches {
+        // Optional record (older v2 files lack it): display
+        // order is file order.
+        out.push_str(&format!(
+            "saved-search\t{}\t{}\t{}\t{}\t{}\n",
+            saved.id,
+            saved.created_at,
+            saved.updated_at,
+            escape(&saved.name),
+            escape(&saved.query),
+        ));
+    }
     for note in &store.notes {
         out.push_str(&format!(
             "note\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
@@ -547,6 +565,48 @@ pub fn deserialize_store(text: &str) -> Result<Store> {
                     id,
                     name,
                     color_rgb,
+                });
+            }
+            "saved-search" if fields.len() == 6 => {
+                if store.saved_searches.len() >= MAX_SAVED_SEARCHES {
+                    return Err(at(format!("more than {MAX_SAVED_SEARCHES} saved searches")));
+                }
+                let id = parse_u64(fields[1], "saved-search id")?;
+                claim_id(id, &mut seen_ids)?;
+                let created_at = parse_i64(fields[2], "saved-search created_at")?;
+                let updated_at = parse_i64(fields[3], "saved-search updated_at")?;
+                if !valid_reminder_at(created_at)
+                    || !valid_reminder_at(updated_at)
+                    || updated_at < created_at
+                {
+                    return Err(at(format!("saved-search {id} timestamps out of range")));
+                }
+                // Stored form must already be canonical: a
+                // padded/control/over-cap name or a clauseless
+                // query is corruption, never silently rewritten
+                // (the next autosave would make it permanent).
+                let name = unescape(fields[4])?;
+                if validate_saved_search_name(&name).map(|v| v == name) != Ok(true) {
+                    return Err(at(format!("bad saved-search name for {id}")));
+                }
+                let query = unescape(fields[5])?;
+                if validate_saved_search_query(&query).map(|v| v == query) != Ok(true) {
+                    return Err(at(format!("bad saved-search query for {id}")));
+                }
+                let key = saved_search_name_key(&name);
+                if store
+                    .saved_searches
+                    .iter()
+                    .any(|s| saved_search_name_key(&s.name) == key)
+                {
+                    return Err(at(format!("duplicate saved-search name {:?}", name)));
+                }
+                store.saved_searches.push(SavedSearch {
+                    id,
+                    name,
+                    query,
+                    created_at,
+                    updated_at,
                 });
             }
             "note" if fields.len() == 10 => {
@@ -940,6 +1000,7 @@ fn validate_revision_attachment_ids(store: &Store) -> Result<()> {
     record_ids.extend(store.notebooks.iter().map(|n| n.id));
     record_ids.extend(store.notes.iter().map(|n| n.id));
     record_ids.extend(store.revisions.iter().map(|r| r.id));
+    record_ids.extend(store.saved_searches.iter().map(|s| s.id));
     let mut note_att_owner: HashMap<Id, Id> = HashMap::new();
     for note in &store.notes {
         for att in &note.attachments {
@@ -982,6 +1043,7 @@ fn validate_store_for_save(store: &Store) -> Result<()> {
     if store.notebooks.len() > MAX_NOTEBOOKS
         || store.notes.len() > MAX_NOTES
         || store.revisions.len() > MAX_REVISIONS
+        || store.saved_searches.len() > MAX_SAVED_SEARCHES
     {
         return Err(fmt_err("store record count over cap; refusing to save"));
     }
@@ -1017,6 +1079,21 @@ fn validate_store_for_save(store: &Store) -> Result<()> {
     for nb in &store.notebooks {
         claim(nb.id)?;
         check_len("notebook name", &nb.name, MAX_SHORT_FIELD_BYTES)?;
+    }
+    let mut saved_name_keys: HashSet<String> = HashSet::new();
+    for saved in &store.saved_searches {
+        claim(saved.id)?;
+        if validate_saved_search_name(&saved.name).map(|v| v == saved.name) != Ok(true)
+            || validate_saved_search_query(&saved.query).map(|v| v == saved.query) != Ok(true)
+            || !valid_reminder_at(saved.created_at)
+            || !valid_reminder_at(saved.updated_at)
+            || saved.updated_at < saved.created_at
+            || !saved_name_keys.insert(saved_search_name_key(&saved.name))
+        {
+            return Err(fmt_err(
+                "invalid saved-search record; refusing to save a store the loader would reject",
+            ));
+        }
     }
     let notebook_ids: HashSet<Id> = store.notebooks.iter().map(|n| n.id).collect();
     for note in &store.notes {
@@ -2728,6 +2805,61 @@ mod tests {
         let back = deserialize_store(&serialize_store(&s)).unwrap();
         assert_eq!(back.note(id).unwrap().title, "Tab\tand\\slash");
         assert_eq!(back.note(id).unwrap().body, "line1\nline2\t\\end");
+    }
+
+    #[test]
+    fn saved_searches_roundtrip_and_corrupt_records_refuse() {
+        let mut s = Store::new();
+        let a = s
+            .create_saved_search("Tabs\\and\\slashes", "#work \"exact phrase\" -draft", 1_000)
+            .unwrap();
+        let b = s
+            .create_saved_search("Open checklists", "has:incomplete-checklist", 1_100)
+            .unwrap();
+        assert!(s.move_saved_search(b, -1));
+        let back = deserialize_store(&serialize_store(&s)).unwrap();
+        assert_eq!(back, s);
+        assert_eq!(back.saved_searches[0].id, b, "display order is file order");
+        assert_eq!(
+            back.saved_search(a).unwrap().query,
+            "#work \"exact phrase\" -draft"
+        );
+
+        // Older v2 files without saved-search records load empty.
+        let old = format!("{HEADER}\nnext-id\t2\nnotebook\t1\t2f6fed\tWork\n");
+        assert!(deserialize_store(&old).unwrap().saved_searches.is_empty());
+
+        // Corrupt variants refuse the whole store: duplicate
+        // name (case-insensitive), clauseless query, padded
+        // name, reversed timestamps, id colliding with a note.
+        for bad in [
+            "saved-search\t5\t100\t100\tWork\t#work\nsaved-search\t6\t100\t100\twork\t#home\n",
+            "saved-search\t5\t100\t100\tEmpty\t-\n",
+            "saved-search\t5\t100\t100\t Padded \t#work\n",
+            "saved-search\t5\t200\t100\tBackwards\t#work\n",
+        ] {
+            let text = format!("{HEADER}\nnext-id\t9\n{bad}");
+            assert!(deserialize_store(&text).is_err(), "{bad}");
+        }
+        // Save-side mirror: an in-memory invalid record (pushed
+        // directly, bypassing the model verbs) refuses to save.
+        let mut bad = Store::new();
+        bad.saved_searches.push(SavedSearch {
+            id: 1,
+            name: "Dup".into(),
+            query: "#a".into(),
+            created_at: 100,
+            updated_at: 100,
+        });
+        bad.saved_searches.push(SavedSearch {
+            id: 2,
+            name: "dup".into(),
+            query: "#b".into(),
+            created_at: 100,
+            updated_at: 100,
+        });
+        bad.next_id = 3;
+        assert!(validate_store_for_save(&bad).is_err());
     }
 
     #[test]

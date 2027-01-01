@@ -283,6 +283,16 @@ fn erf(x: f64) -> f64 {
 }
 
 fn erfc(x: f64) -> f64 {
+    // Saturation: beyond |x| = 40 the true value is 0 or 2
+    // to f64 precision, and x*x would overflow to inf for
+    // huge |x|, sending gamma_q into a NaN-producing
+    // iteration cap instead of the exact limit.
+    if x >= 40.0 {
+        return 0.0;
+    }
+    if x <= -40.0 {
+        return 2.0;
+    }
     if x < 0.0 {
         2.0 - gamma_q(0.5, x * x)
     } else {
@@ -295,6 +305,15 @@ fn norm_pdf(z: f64) -> f64 {
 }
 
 fn norm_cdf(z: f64) -> f64 {
+    // Beyond |z| = 40 the CDF is exactly 0/1 in f64;
+    // guarding here also keeps huge |z| (GAUSS(1e308))
+    // out of the erfc/gamma_q overflow path.
+    if z >= 40.0 {
+        return 1.0;
+    }
+    if z <= -40.0 {
+        return 0.0;
+    }
     0.5 * erfc(-z / std::f64::consts::SQRT_2)
 }
 
@@ -484,6 +503,41 @@ pub fn eval_dist_family(name: &str, values: &[CellValue]) -> R {
             arity(values, 1, 1)?;
             finite(norm_cdf(num(&values[0])?))
         }
+        "GAUSS" => {
+            // GAUSS(z) = Phi(z) - 0.5 (2013 name).
+            arity(values, 1, 1)?;
+            finite(norm_cdf(num(&values[0])?) - 0.5)
+        }
+        "PHI" => {
+            // PHI(z): standard normal density (2013 name).
+            arity(values, 1, 1)?;
+            finite(norm_pdf(num(&values[0])?))
+        }
+        "GAMMA" => {
+            // GAMMA(x) (2013 name): the gamma function.
+            // Zero and negative integers are poles (#NUM!);
+            // negative non-integers evaluate through the
+            // reflection formula inside ln_gamma, with the
+            // sign carried separately because ln_gamma
+            // returns the log of the absolute value there.
+            arity(values, 1, 1)?;
+            let x = num(&values[0])?;
+            if x == 0.0 || (x < 0.0 && x.fract() == 0.0) {
+                return num_err();
+            }
+            if x < 0.0 {
+                // Reflection: Gamma(x) = pi / (sin(pi x)
+                // Gamma(1-x)). ln_gamma itself cannot be
+                // used here: its reflection takes ln(pi /
+                // sin(pi x)), which is NaN where sin is
+                // negative (it is only ever called with
+                // positive arguments elsewhere).
+                let s = (std::f64::consts::PI * x).sin();
+                finite(std::f64::consts::PI / (s * ln_gamma(1.0 - x).exp()))
+            } else {
+                finite(ln_gamma(x).exp())
+            }
+        }
         "NORM.INV" | "NORMINV" => {
             arity(values, 3, 3)?;
             let p = prob_open(num(&values[0])?)?;
@@ -518,7 +572,7 @@ pub fn eval_dist_family(name: &str, values: &[CellValue]) -> R {
             }
             finite(norm_cdf((x.ln() - mean) / sd))
         }
-        "LOGNORM.INV" => {
+        "LOGNORM.INV" | "LOGINV" => {
             arity(values, 3, 3)?;
             let p = prob_open(num(&values[0])?)?;
             let (mean, sd) = (num(&values[1])?, num(&values[2])?);

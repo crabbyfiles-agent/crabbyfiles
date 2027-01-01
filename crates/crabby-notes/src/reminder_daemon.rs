@@ -889,6 +889,7 @@ mod tests {
             notebooks: Vec::new(),
             notes,
             revisions: Vec::new(),
+            saved_searches: Vec::new(),
             next_id: 100,
         }
     }

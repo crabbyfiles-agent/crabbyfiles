@@ -84,6 +84,7 @@ pub enum PanelPref {
     Organize,
     Remind,
     Health,
+    Saved,
 }
 
 impl PanelPref {
@@ -95,6 +96,7 @@ impl PanelPref {
             PanelPref::Organize => "organize",
             PanelPref::Remind => "remind",
             PanelPref::Health => "health",
+            PanelPref::Saved => "saved",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
@@ -105,6 +107,7 @@ impl PanelPref {
             "organize" => Some(Self::Organize),
             "remind" => Some(Self::Remind),
             "health" => Some(Self::Health),
+            "saved" => Some(Self::Saved),
             _ => None,
         }
     }

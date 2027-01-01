@@ -13,7 +13,7 @@
 //! data, and composed mail is never shown as sent before the
 //! server accepts it. HTML-only mail shows as safe text.
 //!
-//!   crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de] [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads|listactions|autocrypt|composecrypto|certs|templates|reminders|contacts32|importexport|smart32|diagnostics|smartedit|retention|sourceprint|identities]
+//!   crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de] [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads|listactions|autocrypt|composecrypto|certs|templates|reminders|contacts32|importexport|smart32|diagnostics|smartedit|retention|sourceprint|identities|focus|waiting|attachaudit|forecast|senders|senderblock|senderrescue|senderenforce]
 //!   crabby-mail --render out.png   (headless screenshot, demo data)
 //!   crabby-mail --once             (text summary, then exit)
 
@@ -33,6 +33,7 @@ mod leap31_gui;
 mod leap32_gui;
 mod leap33_gui;
 mod leap34_gui;
+mod leap35_gui;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, Hits, SuiteA11y};
 use crabby_text::{AlphaBitmap, Font};
@@ -43,6 +44,7 @@ use leap31_gui::*;
 use leap32_gui::*;
 use leap33_gui::*;
 use leap34_gui::*;
+use leap35_gui::*;
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
 use ui::{LiveRegion, Role, Theme, ThemeKind};
@@ -1306,6 +1308,8 @@ struct App {
     leap33: Option<Leap33Dialog>,
     /// Leap-34 focus/waiting/attachment-audit/forecast dialog.
     leap34: Option<Leap34Dialog>,
+    /// Leap-35 sender allow/block dialog.
+    leap35: Option<Leap35Dialog>,
     /// Text queued for the OS clipboard (drained by the
     /// event loop, which owns the window).
     pending_clipboard: Option<String>,
@@ -1466,6 +1470,7 @@ impl App {
             leap32: None,
             leap33: None,
             leap34: None,
+            leap35: None,
             pending_clipboard: None,
             contacts_carddav_rx: None,
             carddav_rx: None,
@@ -4745,20 +4750,24 @@ impl SidebarMetrics {
         mini_gap: 3.0,
         mini_h: 17.0,
     };
+    // Leap-35 added a fourth mini door row; the minimum stop
+    // absorbs it by trimming gaps/heights a few px each so
+    // all folders still fit a 660px-tall window instead of
+    // windowing the folder list.
     const MINIMUM: SidebarMetrics = SidebarMetrics {
         account_h: 56.0,
-        folders_top: 84.0,
+        folders_top: 80.0,
         folder_pitch: 24.0,
         folder_h: 22.0,
-        stack_gap: 6.0,
-        tool_h: 24.0,
+        stack_gap: 5.0,
+        tool_h: 23.0,
         tool_gap: 3.0,
         carddav_gap: 4.0,
-        carddav_h: 28.0,
+        carddav_h: 27.0,
         door_gap: 3.0,
-        door_h: 28.0,
+        door_h: 27.0,
         mini_gap: 2.0,
-        mini_h: 15.0,
+        mini_h: 14.5,
     };
 
     fn lerp(a: SidebarMetrics, b: SidebarMetrics, t: f32) -> SidebarMetrics {
@@ -4781,14 +4790,14 @@ impl SidebarMetrics {
     }
 
     /// Height of the tool stack from Smart folders through the
-    /// last mini door row (leap32/33/34).
+    /// last mini door row (leap32/33/34/35).
     pub(crate) fn tools_h(&self) -> f32 {
         self.tool_h * 3.0
             + self.tool_gap * 2.0
             + self.carddav_gap
             + self.carddav_h
             + (self.door_gap + self.door_h) * 3.0
-            + (self.mini_gap + self.mini_h) * 3.0
+            + (self.mini_gap + self.mini_h) * 4.0
     }
 
     /// Sidebar height this stop needs for `folders` rows,
@@ -5950,6 +5959,9 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     if app.leap34.is_some() {
         draw_leap34_dialog(app, text, &mut p, w, h);
     }
+    if app.leap35.is_some() {
+        draw_leap35_dialog(app, text, &mut p, w, h);
+    }
     // Keyboard focus ring from the shared a11y wiring (only
     // visible for keyboard modality / always-visible setting).
     app.a11y.draw_focus_ring(&mut p, &suite::palette(t.kind));
@@ -6552,6 +6564,8 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     draw_leap33_doors(app, text, p, l);
     // Leap-34: Focus + Waiting + Attach + Forecast doors.
     draw_leap34_doors(app, text, p, l);
+    // Leap-35: Senders + Block + Rescue + Enforce doors.
+    draw_leap35_doors(app, text, p, l);
 
     // Rules + queue summary in its reserved bottom band; the
     // tool stack above is laid out to end before this rect,
@@ -12644,6 +12658,27 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
         }
         return hits;
     }
+    if app.leap35.is_some() {
+        let card = Rect::new(
+            (w - 920.0f32.min(w - 48.0)) / 2.0,
+            (h - 660.0f32.min(h - 48.0)) / 2.0,
+            920.0f32.min(w - 48.0),
+            660.0f32.min(h - 48.0),
+        );
+        let count = 3;
+        let x = card.x() + 28.0;
+        let width = card.width() - 56.0;
+        let bw = (width - (count - 1) as f32 * 10.0) / count as f32;
+        for i in 0..count {
+            btn(
+                &mut hits,
+                Rect::new(x + i as f32 * (bw + 10.0), card.bottom() - 62.0, bw, 38.0),
+                format!("leap35-btn-{i}"),
+                format!("Sender allow/block action {}", i + 1),
+            );
+        }
+        return hits;
+    }
     if app.leap34.is_some() {
         let card = Rect::new(
             (w - 920.0f32.min(w - 48.0)) / 2.0,
@@ -13317,6 +13352,9 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     let pt = Point::new(x, y);
     let l = layout(w, h);
 
+    if click_leap35(app, pt, w, h) {
+        return;
+    }
     if click_leap34(app, pt, w, h) {
         return;
     }
@@ -14325,6 +14363,25 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             return;
         }
     }
+    {
+        let doors = leap35_door_rects(app, &l);
+        if doors[0].contains(pt) {
+            app.open_senders();
+            return;
+        }
+        if doors[1].contains(pt) {
+            app.open_sender_block();
+            return;
+        }
+        if doors[2].contains(pt) {
+            app.open_sender_rescue();
+            return;
+        }
+        if doors[3].contains(pt) {
+            app.open_sender_enforce();
+            return;
+        }
+    }
     if click_threaded(app, pt, &l) {
         return;
     }
@@ -14960,6 +15017,18 @@ fn main() {
         if args.view == ViewChoice::Forecast {
             app.seed_demo_forecast();
         }
+        if args.view == ViewChoice::Senders {
+            app.seed_demo_senders();
+        }
+        if args.view == ViewChoice::SenderBlock {
+            app.seed_demo_sender_block();
+        }
+        if args.view == ViewChoice::SenderRescue {
+            app.seed_demo_sender_rescue();
+        }
+        if args.view == ViewChoice::SenderEnforce {
+            app.seed_demo_sender_enforce();
+        }
         if args.view == ViewChoice::Threads {
             app.store.conversation_view.enabled = true;
             app.status = "Conversation view - threaded message list (screenshot demo)".into();
@@ -15298,6 +15367,8 @@ fn main() {
                 Key::Escape => {
                     if app.carddav_open {
                         app.carddav_open = false;
+                    } else if app.leap35.is_some() {
+                        app.leap35 = None;
                     } else if app.leap34.is_some() {
                         app.leap34 = None;
                     } else if app.leap33.is_some() {
@@ -15609,6 +15680,7 @@ mod tests {
         surfaces.extend(leap32_door_rects(app, l).map(|r| ("leap32 door", r)));
         surfaces.extend(leap33_door_rects(app, l).map(|r| ("leap33 door", r)));
         surfaces.extend(leap34_door_rects(app, l).map(|r| ("leap34 door", r)));
+        surfaces.extend(leap35_door_rects(app, l).map(|r| ("leap35 door", r)));
         surfaces.push(("rules/outbox summary", sidebar_summary_rect(l)));
         surfaces
     }

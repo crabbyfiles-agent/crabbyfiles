@@ -105,10 +105,32 @@ pub struct ExcludeSet {
     patterns: Vec<ExcludePattern>,
 }
 
+/// Bounded echo of untrusted pattern/spec text for error
+/// lines: at most 80 chars quoted, plus the byte count when
+/// truncated, so an oversized input cannot produce an
+/// oversized error (or semantic label) echoing it whole.
+pub fn bounded_echo(text: &str) -> String {
+    const MAX_ECHO_CHARS: usize = 80;
+    if text.chars().count() <= MAX_ECHO_CHARS {
+        format!("{text:?}")
+    } else {
+        let head: String = text.chars().take(MAX_ECHO_CHARS).collect();
+        format!("{head:?}... ({} bytes total)", text.len())
+    }
+}
+
 impl ExcludeSet {
     /// Parse and validate every pattern. The error names the
-    /// offending pattern so a jobs-file author can find it.
+    /// offending pattern (bounded echo) so a jobs-file author
+    /// can find it.
     pub fn parse_all(patterns: &[String]) -> Result<Self> {
+        Self::parse_all_refs(&patterns.iter().map(String::as_str).collect::<Vec<_>>())
+    }
+
+    /// Borrowed-text form of [`ExcludeSet::parse_all`]: the
+    /// editor's live view parses the field as typed without
+    /// cloning every pattern first.
+    pub fn parse_all_refs(patterns: &[&str]) -> Result<Self> {
         if patterns.len() > MAX_EXCLUDE_PATTERNS {
             return Err(crate::BackupError::Invalid(format!(
                 "more than {MAX_EXCLUDE_PATTERNS} exclude patterns"
@@ -117,7 +139,7 @@ impl ExcludeSet {
         let mut parsed = Vec::with_capacity(patterns.len());
         for raw in patterns {
             parsed.push(ExcludePattern::parse(raw).map_err(|why| {
-                crate::BackupError::Invalid(format!("exclude pattern {raw:?}: {why}"))
+                crate::BackupError::Invalid(format!("exclude pattern {}: {why}", bounded_echo(raw)))
             })?);
         }
         Ok(Self { patterns: parsed })
@@ -551,8 +573,9 @@ impl ExcludeCheckReport {
 /// trailing `/` for a directory. Refuses anything that
 /// cannot name an entry under a source root.
 pub fn parse_check_path(spec: &str) -> Result<(String, bool)> {
-    let invalid =
-        |why: &str| crate::BackupError::Invalid(format!("--exclude-path {spec:?}: {why}"));
+    let invalid = |why: &str| {
+        crate::BackupError::Invalid(format!("--exclude-path {}: {why}", bounded_echo(spec)))
+    };
     if spec.len() > MAX_EXCLUDE_CHECK_PATH_LEN {
         return Err(invalid("path is too long"));
     }
