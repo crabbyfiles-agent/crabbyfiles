@@ -2794,6 +2794,56 @@ and does not imply that every planned asset shipped.
       owed, so this box stays unchecked;
       the icon-cache `index.theme` gap
       named earlier also remains.)
+      (2027-01-01 file-tools attributes
+      stamp/verify-depth proof, main
+      `25bf2c460`: offline release
+      `crabbyfiles` (cargo-fresh) under
+      Xvfb 1280x800, fresh HOME, wizard
+      suppressed, index/nearby/watch
+      disabled, `alpha.txt` marker
+      fixture (248,000 B) plus keeper,
+      synthetic X11 `XSendEvent` keys
+      and button clicks, raw-frame
+      SHA-256 hashes (ffmpeg x11grab,
+      grayscale) and on-disk/xattr
+      assertions, run twice with
+      identical outcomes, 13/13 checks
+      both runs — baseline frame stable
+      across two captures, context menu
+      opened, File tools dialog opened
+      on the Split tab, `4` switched to
+      the Attributes tab (frame
+      changed), no stamp present
+      before, the primary action button
+      stamped the file and external
+      `os.getxattr` read
+      `user.checksum.sha256` exactly
+      equal to the external SHA-256 of
+      the contents with the content
+      unchanged, the secondary Verify
+      button changed the frame (match),
+      a one-byte external tamper in the
+      scratch fixture made Verify show
+      a distinct frame (mismatch), and
+      restoring the byte made Verify
+      show a frame distinct from the
+      mismatch frame again (not the
+      exact first match frame, as
+      measured), content restored
+      byte-identical, keeper untouched,
+      alive at end (RSS 30,532 / 30,244
+      kB). This closes the
+      attributes-tab gap named in the
+      split/join proof (#3178);
+      secure-erase was not exercised.
+      Frame hashes differ between runs
+      because the scratch path shown in
+      the window differs; outcomes are
+      the identical part. Hands-on smoke
+      in a real desktop session is still
+      owed, so this box stays unchecked;
+      the icon-cache `index.theme` gap
+      named earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
