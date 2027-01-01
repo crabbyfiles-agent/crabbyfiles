@@ -125,10 +125,29 @@ for var in AZURE_TENANT_ID AZURE_CLIENT_ID AZURE_CLIENT_SECRET \
            SIGNPATH_API_TOKEN; do
   check_env "$var"
 done
-if command -v signtool >/dev/null 2>&1; then
-  ok "signtool found: $(command -v signtool)"
+# A bare `signtool` on PATH is not necessarily the Windows SDK
+# Authenticode tool: on Linux it is normally the NSS jar signer
+# (observed /usr/bin/signtool, "Signing Tool 3.98 - a signing
+# tool for jar files"), which cannot Authenticode-sign anything
+# and must never read as [ready]. Count signtool only as a .exe
+# or under a Windows shell (MINGW/MSYS/CYGWIN); on POSIX the
+# Authenticode tool is osslsigncode.
+signtool_path=$(command -v signtool 2>/dev/null || true)
+case "$signtool_path" in
+  *.exe|*.EXE) signtool_authenticode=1 ;;
+  "") signtool_authenticode=0 ;;
+  *)
+    case "$(uname -s 2>/dev/null)" in
+      MINGW*|MSYS*|CYGWIN*) signtool_authenticode=1 ;;
+      *) signtool_authenticode=0 ;;
+    esac ;;
+esac
+if [ "$signtool_authenticode" -eq 1 ]; then
+  ok "signtool (Windows SDK) found: $signtool_path"
 elif command -v osslsigncode >/dev/null 2>&1; then
   ok "osslsigncode found: $(command -v osslsigncode)"
+elif [ -n "$signtool_path" ]; then
+  no "signtool at $signtool_path is not counted as Authenticode tooling (on POSIX that name is the NSS jar signer; need Windows SDK signtool.exe or osslsigncode)"
 else
   no "neither signtool (Windows SDK) nor osslsigncode found on PATH"
 fi
@@ -138,8 +157,12 @@ say "3. macOS Developer ID + notarization (Gatekeeper)"
 for var in APPLE_DEVELOPER_ID_CERT APPLE_ID APPLE_TEAM_ID APPLE_NOTARY_PASSWORD; do
   check_env "$var"
 done
-if command -v codesign >/dev/null 2>&1; then
+# Same name-collision guard: only Apple's codesign on Darwin
+# can Developer ID sign; a same-named tool elsewhere is not it.
+if command -v codesign >/dev/null 2>&1 && [ "$(uname -s 2>/dev/null)" = "Darwin" ]; then
   ok "codesign found: $(command -v codesign)"
+elif command -v codesign >/dev/null 2>&1; then
+  no "codesign at $(command -v codesign) is not counted (not Darwin; Developer ID signing needs a Mac with Xcode command line tools)"
 else
   no "codesign not found (needs a Mac with Xcode command line tools)"
 fi

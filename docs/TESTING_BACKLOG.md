@@ -142,6 +142,13 @@ the workflows are currently disabled (last runs 2026-12-26).
       JNI rotation, dependency allowlist, and distro count the
       fix touched; plus on-device proof of the nearby-sharing
       JNI path.
+  - [x] Linux leg: local packaging gate green —
+        `packaging/test-packaging.py` all checks passed
+        rc=0 and `packaging/check-dependencies.py` OK
+        (197 shipped external) (2027-01-01 signing/packaging evidence bundle, base main `8ef17aee8`; no workflow
+        triggered by this bundle). Remainder above stays
+        unchecked (a real Packaging workflow run and
+        on-device nearby-sharing JNI proof still owed).
 - [ ] Shared redactor crate (`crates/crabby-redact`, added
       2026-12-27; Firewall migrated in #2391): confirm secrets
       are actually redacted in real logs and support bundles on
