@@ -1236,6 +1236,47 @@ and does not imply that every planned asset shipped.
       unchecked; the icon-cache
       `index.theme` gap named earlier
       also remains.)
+      (2026-12-31 real-binary
+      links-depth partial, main
+      `0d935fcd1`: offline release
+      `crabbyfiles` (cargo-fresh) under
+      Xvfb 1280x800, fresh HOME, wizard
+      suppressed, index/nearby/watch
+      disabled, alpha/beta fixture plus
+      a seeded broken symlink,
+      synthetic X11 `XSendEvent` keys,
+      raw-frame SHA-256 hashes and
+      on-disk assertions, run twice
+      with identical outcomes, 12/12
+      checks both runs — typeahead
+      selected `alpha.txt`, command
+      palette "Links and shortcuts"
+      opened the dialog (frame
+      changed), clearing the suggested
+      name and typing `link58.txt`
+      plus Enter created a symlink
+      whose stored target is the
+      relative `alpha.txt` and whose
+      content read through the link
+      matched the source bytes,
+      pressing Enter again with the
+      same name created the
+      unique-name `link58 (1).txt`
+      link without replacing the
+      first, Tab switched to Inspect
+      (frame changed), Tab to Scan
+      plus Enter ran the folder scan
+      (frame changed) with the seeded
+      broken link left in place,
+      Escape closed the dialog, alive
+      at end (RSS 29,608 / 30,020
+      kB). Repair/repoint of the
+      broken link was not exercised.
+      Hands-on smoke in a real desktop
+      session is still owed, so this
+      box stays unchecked; the
+      icon-cache `index.theme` gap
+      named earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
