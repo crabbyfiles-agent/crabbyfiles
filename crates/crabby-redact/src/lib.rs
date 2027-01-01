@@ -4735,9 +4735,10 @@ fn parse_key_value(
     // Explicit separator: `=`/`:`/`=>`/`->`, plus any
     // separator-joined or buried punctuation (`password/…`,
     // `password(…)`, `Digest:response=…`, `token|…`).
-    // `-_.` joins are gated on a credential-shaped tail:
+    // Marker-glyph joins (`-_.#~…`) are gated on a
+    // credential-shaped or long secret-ish tail:
     // `password-hunter2secret` / `token.hunter2secret` /
-    // `Bearer-hunter2secret` redact, while prose joins
+    // `password-correcthorse` redact, while prose joins
     // (`password-rotation`, `secret.txt`, `bearer-token`)
     // survive.
     let identity_sep_ok =
@@ -4854,11 +4855,22 @@ fn parse_key_value(
         // Join runs (`password--x`, `token..x`,
         // `api﹍x`, `password★x`), a join then space
         // (`password- x`), and identity slash joins
-        // (`user/x`) — all gated on a credential-shaped,
-        // non-prose tail so `password-rotation`,
-        // `api﹍menu`, `password-reset123` and
-        // `/run/media/user/USB` survive. A bare `/` join
-        // for non-identity keys is the buried separator
+        // (`user/x`) — all gated on a non-prose tail
+        // that is credential-shaped or a long
+        // secret-ish word, so `password-rotation`,
+        // `api﹍menu`, `password-reset123`,
+        // `secret.txt` and `/run/media/user/USB`
+        // survive while an alphabetic tail
+        // (`password-correcthorse`, whatever marker
+        // glyph, encoding or entity spells the join)
+        // judges like its digit-bearing twin. The
+        // long-word category is the same 7+ invariant
+        // as the crossed-newline tail: short compound
+        // names (`password-menu`, `token-based`) are
+        // the documented benign class, and a long
+        // compound name behind a credential key arms
+        // fail-closed. A bare `/` join for
+        // non-identity keys is the buried separator
         // above; here it only adds the identity case.
         let mut tail = pos;
         while tail < norm.len() && (is_marker_glyph(norm[tail].ch) || norm[tail].ch == '/') {
@@ -4871,7 +4883,11 @@ fn parse_key_value(
             && peek_word(norm, tail)
                 .map(|(_, _, word)| !is_stopword(&word) && !is_stopword_digit_word(&word))
                 .unwrap_or(false)
-            && credential_shaped_token(norm, tail)
+            && (credential_shaped_token(norm, tail)
+                || (peek_word(norm, tail)
+                    .map(|(start, end, _)| end - start >= 7)
+                    .unwrap_or(false)
+                    && secret_ish_value(norm, tail, class.kind)))
             && (norm[pos].ch != '/' || class.identity)
             && {
                 pos = tail;
@@ -6161,6 +6177,55 @@ fn match_key_value(norm: &[Norm], i: usize, ctx: &Ctx) -> Option<(usize, usize, 
             }
         }
     }
+    // Value position in an assignment list: a word
+    // directly behind a label's `=`/`:` and directly
+    // before a list separator (`x=plainsecret&page=2`,
+    // `foo: secret;page=2`) is that label's value, not
+    // a key of its own — re-judging it as one shields
+    // the value (it ends in a credential keyword) and
+    // eats the benign neighbour behind the separator.
+    // The label's own judgement, if it is a credential
+    // key, already consumed the value whole; a generic
+    // label's value and its neighbour both stand. A
+    // word followed by its own assignment
+    // (`a=password=hunter`) or a spaced follower
+    // (`X-Custom: Bearer xyz`) is not in this position
+    // and judges as before.
+    if norm[i].ch.is_alphanumeric() {
+        // The whole word containing `i`: a buried keyword
+        // suffix (`plain|secret`) is judged at its own
+        // position, but its value position is the whole
+        // word's. The lookback is bounded so a keyword
+        // flood inside one long word stays linear.
+        let mut word_start = i;
+        while word_start > 0 && i - word_start < 128 && norm[word_start - 1].ch.is_alphanumeric() {
+            word_start -= 1;
+        }
+        if let Some((_, word_end, _)) = peek_word(norm, word_start) {
+            let after = skip_spaces(norm, word_end);
+            if matches!(
+                norm.get(after).map(|n| n.ch),
+                Some('&') | Some(';') | Some(',')
+            ) {
+                let mut prev = word_start;
+                while prev > 0 && norm[prev - 1].ch == ' ' {
+                    prev -= 1;
+                }
+                if prev > 0 && matches!(norm[prev - 1].ch, '=' | ':') {
+                    let mut label = prev - 1;
+                    while label > 0 && norm[label - 1].ch == ' ' {
+                        label -= 1;
+                    }
+                    if label > 0
+                        && (norm[label - 1].ch.is_alphanumeric()
+                            || matches!(norm[label - 1].ch, '"' | '\'' | '`'))
+                    {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
     let mut pos = i;
     let mut quoted_key = false;
     if norm[pos].ch == '\\'
@@ -6208,6 +6273,11 @@ fn match_key_value(norm: &[Norm], i: usize, ctx: &Ctx) -> Option<(usize, usize, 
     // below only re-judges a shorter prefix when the
     // winning phrase actually crossed one past it.
     let mut terminator_after = [false; MAX_EXTRA_KEY_CHARS];
+    // Separator run after each word contained an
+    // assignment terminator (`=`/`:`): a fused phrase
+    // that crossed one before its final word is
+    // key+value, not a longer key (below).
+    let mut assignment_after = [false; MAX_EXTRA_KEY_CHARS];
     let mut word_count = 0usize;
     let mut phrase_chars = 0usize;
     while word_count < word_cap {
@@ -6240,6 +6310,9 @@ fn match_key_value(norm: &[Norm], i: usize, ctx: &Ctx) -> Option<(usize, usize, 
         while pos < norm.len() && is_key_separator(norm[pos].ch) {
             if matches!(norm[pos].ch, ':' | '=' | '"' | '\'' | '`' | '<' | '>') {
                 terminator_after[word_count - 1] = true;
+            }
+            if matches!(norm[pos].ch, ':' | '=') {
+                assignment_after[word_count - 1] = true;
             }
             pos += 1;
         }
@@ -6294,6 +6367,45 @@ fn match_key_value(norm: &[Norm], i: usize, ctx: &Ctx) -> Option<(usize, usize, 
         let Some(class) = classify_key(prefix, norm, &words[..k], ctx) else {
             continue;
         };
+        // A compound phrase that crossed an assignment
+        // terminator before its final word is key+value,
+        // not a longer key, when the final word has no
+        // assignment of its own: in
+        // `bindpw=plainsecret&page=2` the fused
+        // `bindpwplainsecret` classifies on its secret
+        // suffix, shields the value it ends in, and its
+        // explicit `&` then eats the benign neighbour.
+        // Skipping the fused prefix lets the shorter key
+        // judge the value whole (`bindpw=[redacted]&
+        // page=2`); a generic label's value stands with
+        // its neighbour via the value-position guard
+        // above. A final word followed by its own
+        // assignment is a spelled compound key
+        // (`config:password=…`) and still judges fused,
+        // as do qualifier compounds whose final word
+        // takes a spaced follower (`api:key abc123`,
+        // `cookie: session=…`) and admitted extra keys.
+        // A qualifier compound whose final word sits
+        // before a list separator is the same
+        // value-plus-neighbour shape (`login=token&
+        // page=2`, `api=secret&page=2`): the fused
+        // phrase shields the value and eats the
+        // neighbour, so it is skipped there too.
+        if k > 1
+            && class.compound
+            && (!class.qualifier_ok
+                || matches!(
+                    norm.get(skip_spaces(norm, words[k - 1].1)).map(|n| n.ch),
+                    Some('&') | Some(';') | Some(',')
+                ))
+            && (0..k - 1).any(|j| assignment_after[j])
+            && !matches!(
+                norm.get(skip_spaces(norm, words[k - 1].1)).map(|n| n.ch),
+                Some('=') | Some(':')
+            )
+        {
+            continue;
+        }
         // A numbered/plural tail across a terminator is the
         // shorter key's value, not part of its name:
         // `tokens: 5 remaining` is a count (the shorter
@@ -7384,6 +7496,95 @@ mod tests {
                 contains_secret(case),
                 "contains_secret missed[{idx}]: {case:?}"
             );
+        }
+    }
+
+    #[test]
+    fn joined_alpha_tail_and_value_neighbour_shapes() {
+        // Alphabetic tail behind an ordinary-separator
+        // join judges like its digit-bearing twin,
+        // whatever glyph, encoding or entity spells the
+        // join; short/stopword compound names stand.
+        for case in [
+            "password#correcthorse",
+            "password~correcthorse",
+            "password-correcthorse",
+            "password.correcthorse",
+            "password!correcthorse",
+            "password$correcthorse",
+            "password%correcthorse",
+            "password*correcthorse",
+            "password^correcthorse",
+            "bindpw-correcthorse",
+            "bindpw#correcthorse",
+            "password%23correcthorse",
+            "password%7ecorrecthorse",
+            "password%2dcorrecthorse",
+            "password\u{ff03}correcthorse",
+            "password\u{ff5e}correcthorse",
+            "password&num;correcthorse",
+            "bindpw%2dcorrecthorse",
+            "bindpw\u{ff0d}correcthorse",
+            "bindpw&hyphen;correcthorse",
+            "token-correcthorse",
+            "login-correcthorse",
+        ] {
+            let out = redact(case);
+            assert!(!out.contains("correcthorse"), "{case:?} -> {out:?}");
+            assert!(contains_secret(case), "missed: {case:?}");
+            assert!(
+                !redact_capped(case, 500).contains("correcthorse"),
+                "capped leaked: {case:?}"
+            );
+        }
+        for benign in [
+            "password-rotation",
+            "secret.txt",
+            "bearer-token",
+            "api_menu",
+            "password\u{2605}menu",
+            "password-reset123",
+            "token-based",
+            "secret-santa",
+            "login-page",
+            "username-field",
+            "password-menu",
+        ] {
+            assert_eq!(redact(benign), benign, "over-redacted: {benign:?}");
+        }
+        // A value ending in a credential keyword is not
+        // re-judged as a key: the credential key masks
+        // it whole and the list neighbour stands exact,
+        // in every sink.
+        for (case, expected) in [
+            ("bindpw=plainsecret&page=2", "bindpw=[redacted]&page=2"),
+            ("login=plainsecret&page=2", "login=[redacted]&page=2"),
+            ("username=plainsecret&page=2", "username=[redacted]&page=2"),
+            ("login=plainpassword&page=2", "login=[redacted]&page=2"),
+            ("bindpw=mytoken&page=2", "bindpw=[redacted]&page=2"),
+            ("bindpw=plainsecret;page=2", "bindpw=[redacted];page=2"),
+            ("bindpw=plainsecret,page=2", "bindpw=[redacted],page=2"),
+            (
+                "https://example.com/?bindpw=plainsecret&page=2",
+                "https://example.com/?bindpw=[redacted]&page=2",
+            ),
+            ("token=plainsecret&page=2", "token=[redacted]&page=2"),
+            ("login=token&page=2", "login=[redacted]&page=2"),
+            ("secret=secret&page=2", "secret=[redacted]&page=2"),
+            // A generic label's keyword-ending value and
+            // its neighbour both stand.
+            ("x=plainsecret&page=2", "x=plainsecret&page=2"),
+            ("foo=secret&page=2", "foo=secret&page=2"),
+            ("api=secret&page=2", "api=secret&page=2"),
+            // Spelled compound keys still judge fused.
+            (
+                "config:password=hunter2secret",
+                "config:password=[redacted]",
+            ),
+            ("password:key: hunter2secret", "password:key: [redacted]"),
+        ] {
+            assert_eq!(redact(case), expected, "{case:?}");
+            assert_eq!(redact_capped(case, 500), expected, "capped {case:?}");
         }
     }
 

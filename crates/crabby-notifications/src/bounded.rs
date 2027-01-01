@@ -171,6 +171,54 @@ mod tests {
     }
 
     #[test]
+    fn joined_alpha_tail_and_value_neighbour_shapes() {
+        // Alphabetic tail behind an ordinary-separator
+        // join masks in both sinks, whatever glyph or
+        // encoding spells the join.
+        for shape in [
+            "password#correcthorse",
+            "password~correcthorse",
+            "password-correcthorse",
+            "password.correcthorse",
+            "bindpw-correcthorse",
+            "password%23correcthorse",
+            "password&num;correcthorse",
+            "bindpw\u{ff0d}correcthorse",
+        ] {
+            assert!(
+                !redact_secret_shaped(shape).contains("correcthorse"),
+                "{shape}"
+            );
+            assert!(
+                !echo_bounded(shape, 128).contains("correcthorse"),
+                "{shape}"
+            );
+        }
+        for benign in ["password-rotation", "secret.txt", "api_menu", "login-page"] {
+            assert_eq!(redact_secret_shaped(benign), benign, "{benign}");
+            assert_eq!(echo_bounded(benign, 128), benign, "{benign}");
+        }
+        // A value ending in a credential keyword masks
+        // whole and its list neighbour stands exact.
+        for (shape, expected) in [
+            ("bindpw=plainsecret&page=2", "bindpw=[redacted]&page=2"),
+            ("login=plainsecret&page=2", "login=[redacted]&page=2"),
+            (
+                "username=plainpassword&page=2",
+                "username=[redacted]&page=2",
+            ),
+            ("bindpw=mytoken;page=2", "bindpw=[redacted];page=2"),
+            (
+                "https://example.com/?bindpw=plainsecret&page=2",
+                "https://example.com/?bindpw=[redacted]&page=2",
+            ),
+        ] {
+            assert_eq!(redact_secret_shaped(shape), expected, "{shape}");
+            assert_eq!(echo_bounded(shape, 128), expected, "{shape}");
+        }
+    }
+
+    #[test]
     fn benign_neighbours_stand_exact() {
         for benign in [
             "monkey=banana",
