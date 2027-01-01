@@ -3257,6 +3257,49 @@ and does not imply that every planned asset shipped.
       stays unchecked; the icon-cache
       `index.theme` gap named earlier also
       remains.)
+      (2027-01-01 pointer-tab-clicks-depth
+      proof, main `fbf1c6d0e`: offline release
+      `crabbyfiles` (cargo-fresh) under Xvfb
+      1280x800, fresh HOME, wizard suppressed,
+      index/nearby/watch disabled, scratch
+      fixture `alpha.txt` 104,000 B /
+      `beta.txt` 84,000 B plus
+      `sub/inner.txt`, synthetic X11
+      `XSendEvent` button clicks at
+      layout-derived tab-strip coordinates
+      plus typeahead keys, raw-frame SHA-256
+      hashes (ffmpeg x11grab, grayscale) and
+      on-disk assertions, run twice with
+      identical outcomes, 12/12 checks both
+      runs — baseline frame stable, a click
+      on the "+" new-tab button changed the
+      frame, typeahead plus Enter navigated
+      the second tab into `sub` (frame
+      changed), a click on the first tab
+      changed the frame back, a click on the
+      second tab changed the frame again
+      (distinct from both the first-tab and
+      baseline frames; measured correction:
+      it did not reproduce the exact
+      navigated frame, focus state differs),
+      a click on the second tab's close
+      button changed the frame and restored
+      the exact baseline frame hash, settled
+      frame stable, fixture byte-identical,
+      alive at end (RSS 29,160 / 29,312 kB).
+      This closes the pointer tab clicks gap
+      named in the tabs proof (#3162); tab
+      pinning/locking were not exercised (no
+      UI entry found read-only; the state is
+      session-restore only). Frame hashes
+      differ between runs because the scratch
+      path shown in the window differs;
+      outcomes are the identical part.
+      Hands-on smoke in a real desktop
+      session is still owed, so this box
+      stays unchecked; the icon-cache
+      `index.theme` gap named earlier also
+      remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
