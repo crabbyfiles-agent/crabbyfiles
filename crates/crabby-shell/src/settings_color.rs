@@ -12,10 +12,236 @@
 //! class does not match the device is refused here so the UI
 //! cannot offer a printer profile for a monitor.
 
+/// Owed verification, named in every bundle report:
+/// real-hardware color smoke on Windows/macOS/Linux (ICC
+/// profile assignment per device class, rendering intent).
+/// Owner: chief/hardware. Not claimed done.
+pub const TESTING_BACKLOG_OWED: &str =
+    "real-hardware color smoke on Windows/macOS/Linux; owner chief/hardware";
 pub const MAX_PROFILES: usize = 256;
 pub const MAX_DEVICES: usize = 64;
 pub const MAX_NAME_LEN: usize = 96;
 pub const MAX_TEXT_BYTES: usize = 64 * 1024;
+/// Bounded scan windows over forged pub-field vecs: entries
+/// past the window are never served or serialized
+/// (fail-closed), so floods stay bounded linear.
+const MAX_PROFILE_SCAN: usize = 1024;
+const MAX_ASSIGNMENT_SCAN: usize = 256;
+const MAX_DEFAULT_SCAN: usize = 64;
+
+/// Unicode general category Cf (format) characters, by range.
+pub fn is_format_char(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}'
+        | '\u{0600}'..='\u{0605}'
+        | '\u{061c}'
+        | '\u{06dd}'
+        | '\u{070f}'
+        | '\u{0890}'..='\u{0891}'
+        | '\u{08e2}'
+        | '\u{180e}'
+        | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{206f}'
+        | '\u{feff}'
+        | '\u{fff9}'..='\u{fffb}'
+        | '\u{110bd}'
+        | '\u{110cd}'
+        | '\u{13430}'..='\u{1343f}'
+        | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d182}'
+        | '\u{e0001}'
+        | '\u{e0020}'..='\u{e007f}'
+    )
+}
+
+/// Whole invisible/default-ignorable class: Cf, variation
+/// selectors, tags (whole U+E0000..=U+E0FFF block), alphanumeric
+/// fillers (U+115F/U+1160/U+3164/U+FFA0), Braille blank U+2800,
+/// Khmer inherent, grapheme joiner, unassigned Specials, and
+/// Zl/Zp separators.
+pub fn is_invisible_char(c: char) -> bool {
+    is_format_char(c)
+        || matches!(c,
+            '\u{034f}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180d}'
+            | '\u{2028}'..='\u{2029}'
+            | '\u{2065}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fff8}'
+            | '\u{e0000}'..='\u{e0fff}'
+        )
+}
+
+fn has_forbidden_text_char(text: &str) -> bool {
+    text.chars().any(|c| c.is_control() || is_invisible_char(c))
+}
+
+/// Identity judgement: at least one visible alphanumeric, judged
+/// on a bounded prefix only (callers cap length first where the
+/// identity has a tighter bound). Invisible-only or
+/// punctuation-only identities are refused, never sanitized into
+/// a different identity.
+fn has_visible_alphanumeric(text: &str) -> bool {
+    text.chars()
+        .take(512)
+        .any(|c| c.is_alphanumeric() && !is_invisible_char(c))
+}
+
+fn sanitize(s: &str, max_chars: usize) -> String {
+    s.chars()
+        .take(max_chars.saturating_mul(4).saturating_add(64))
+        .filter(|c| !c.is_control() && !is_invisible_char(*c))
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn tail_hash(text: &str) -> u64 {
+    // Hash only bounded head/tail material plus length is in the
+    // rendered suffix, so distinct floods stay distinct.
+    let bytes = text.as_bytes();
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in bytes
+        .iter()
+        .take(256)
+        .chain(bytes[bytes.len().saturating_sub(256)..].iter())
+    {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// Render at most `max_chars` clean chars; overflow keeps head,
+/// true byte length, and a tail hash. Benign in-cap text with no
+/// control/invisible material is exact.
+fn bounded_render(text: &str, max_chars: usize) -> String {
+    if text.len() <= max_chars.saturating_mul(4).saturating_add(128)
+        && text.chars().take(max_chars + 1).count() <= max_chars
+        && !has_forbidden_text_char(text)
+    {
+        return text.to_string();
+    }
+    let head = sanitize(text, max_chars);
+    format!("{head}...({} bytes, {:016x})", text.len(), tail_hash(text))
+}
+
+/// Bound a hostile string before echoing it in a message/Debug.
+pub fn bounded_echo(text: &str) -> String {
+    bounded_render(text, 32)
+}
+
+fn bounded_debug_items<T>(items: &[T], render: impl Fn(&T) -> String) -> Vec<String> {
+    let mut out: Vec<String> = items.iter().take(8).map(|i| render(i)).collect();
+    if items.len() > 8 {
+        out.push(format!("...({} total)", items.len()));
+    }
+    out
+}
+
+fn fold_config_key(key: &str) -> String {
+    let mut out = String::new();
+    for c in key.chars() {
+        if c.is_control() || is_invisible_char(c) {
+            continue;
+        }
+        // Combining marks: a mark on a visible base folds to the
+        // base; a combining-only spelling folds to nothing.
+        if matches!(c,
+            '\u{0300}'..='\u{036f}' | '\u{0483}'..='\u{0489}'
+            | '\u{0591}'..='\u{05bd}' | '\u{0610}'..='\u{061a}'
+            | '\u{064b}'..='\u{065f}' | '\u{0670}'
+            | '\u{06d6}'..='\u{06dc}' | '\u{0e31}'
+            | '\u{0e34}'..='\u{0e3a}' | '\u{0e47}'..='\u{0e4e}'
+            | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}'
+            | '\u{20d0}'..='\u{20ff}' | '\u{fe20}'..='\u{fe2f}')
+        {
+            continue;
+        }
+        let mapped = match c {
+            '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+            '\u{24b6}'..='\u{24cf}' => {
+                char::from_u32(c as u32 - 0x24b6 + u32::from(b'a')).unwrap_or(c)
+            }
+            '\u{24d0}'..='\u{24e9}' => {
+                char::from_u32(c as u32 - 0x24d0 + u32::from(b'a')).unwrap_or(c)
+            }
+            // Cyrillic / Greek lookalikes of Latin letters.
+            '\u{0430}' | '\u{03b1}' => 'a',
+            '\u{0435}' | '\u{03b5}' => 'e',
+            '\u{043e}' | '\u{03bf}' => 'o',
+            '\u{0440}' | '\u{03c1}' => 'p',
+            '\u{0441}' => 'c',
+            '\u{0445}' | '\u{03c7}' => 'x',
+            '\u{0443}' => 'y',
+            '\u{0456}' | '\u{0458}' => 'i',
+            '\u{0455}' => 's',
+            '\u{04bb}' => 'h',
+            '\u{043a}' => 'k',
+            '\u{043c}' => 'm',
+            '\u{043d}' => 'h',
+            '\u{0442}' => 't',
+            '\u{0432}' => 'b',
+            '\u{0433}' => 'r',
+            '\u{0434}' => 'd',
+            '\u{0437}' => '3',
+            '\u{043b}' => 'n',
+            '\u{043f}' => 'n',
+            '\u{0444}' => 'o',
+            '\u{0446}' => 'u',
+            '\u{0447}' => '4',
+            '\u{0448}' => 'w',
+            '\u{0449}' => 'w',
+            '\u{044a}' => 'b',
+            '\u{044b}' => 'b',
+            '\u{044c}' => 'b',
+            '\u{044d}' => 'e',
+            '\u{044e}' => 'o',
+            '\u{044f}' => 'r',
+            '\u{0410}' => 'a',
+            '\u{0412}' => 'b',
+            '\u{0415}' => 'e',
+            '\u{041a}' => 'k',
+            '\u{041c}' => 'm',
+            '\u{041d}' => 'h',
+            '\u{041e}' => 'o',
+            '\u{0420}' => 'p',
+            '\u{0421}' => 'c',
+            '\u{0422}' => 't',
+            '\u{0425}' => 'x',
+            // Accented Latin folds to its base letter.
+            '\u{00e0}'..='\u{00e5}' | '\u{00c0}'..='\u{00c5}' => 'a',
+            '\u{00e8}'..='\u{00eb}' | '\u{00c8}'..='\u{00cb}' => 'e',
+            '\u{00ec}'..='\u{00ef}' | '\u{00cc}'..='\u{00cf}' => 'i',
+            '\u{00f2}'..='\u{00f6}' | '\u{00d2}'..='\u{00d6}' => 'o',
+            '\u{00f9}'..='\u{00fc}' | '\u{00d9}'..='\u{00dc}' => 'u',
+            '\u{00fd}' | '\u{00ff}' | '\u{00dd}' => 'y',
+            '\u{00f1}' | '\u{00d1}' => 'n',
+            '\u{00e7}' | '\u{00c7}' => 'c',
+            _ => c,
+        };
+        if mapped.is_ascii_alphanumeric() {
+            out.push(mapped.to_ascii_lowercase());
+        }
+        // Every separator / punctuation spelling is dropped.
+    }
+    out
+}
+
+/// Bounded echo for error construction: valid names (at most
+/// MAX_NAME_LEN) stay exact; floods keep head, true length,
+/// and tail hash.
+fn bounded_name(text: &str) -> String {
+    bounded_render(text, 128)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceClass {
@@ -92,7 +318,7 @@ impl RenderingIntent {
     ];
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct IccProfile {
     /// File name as installed, e.g. `sRGB.icc`.
     pub file: String,
@@ -101,7 +327,17 @@ pub struct IccProfile {
     pub class: DeviceClass,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl std::fmt::Debug for IccProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IccProfile")
+            .field("file", &bounded_render(&self.file, 128))
+            .field("description", &bounded_render(&self.description, 128))
+            .field("class", &self.class)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub enum ColorError {
     InvalidName(String),
     DuplicateProfile(String),
@@ -115,19 +351,57 @@ pub enum ColorError {
     TextTooLong(usize),
 }
 
+impl std::fmt::Debug for ColorError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ColorError::InvalidName(n) => f
+                .debug_tuple("InvalidName")
+                .field(&bounded_render(n, 128))
+                .finish(),
+            ColorError::DuplicateProfile(n) => f
+                .debug_tuple("DuplicateProfile")
+                .field(&bounded_render(n, 128))
+                .finish(),
+            ColorError::UnknownProfile(n) => f
+                .debug_tuple("UnknownProfile")
+                .field(&bounded_render(n, 128))
+                .finish(),
+            ColorError::ClassMismatch {
+                profile,
+                profile_class,
+                device_class,
+            } => f
+                .debug_struct("ClassMismatch")
+                .field("profile", &bounded_render(profile, 128))
+                .field("profile_class", profile_class)
+                .field("device_class", device_class)
+                .finish(),
+            ColorError::InventoryFull => write!(f, "InventoryFull"),
+            ColorError::TextTooLong(n) => f.debug_tuple("TextTooLong").field(n).finish(),
+        }
+    }
+}
+
 impl std::fmt::Display for ColorError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ColorError::InvalidName(n) => write!(f, "invalid profile name: {n:?}"),
-            ColorError::DuplicateProfile(n) => write!(f, "profile {n} is already installed"),
-            ColorError::UnknownProfile(n) => write!(f, "unknown profile: {n}"),
+            ColorError::InvalidName(n) => {
+                write!(f, "invalid profile name: {}", bounded_render(n, 128))
+            }
+            ColorError::DuplicateProfile(n) => {
+                write!(f, "profile {} is already installed", bounded_render(n, 128))
+            }
+            ColorError::UnknownProfile(n) => {
+                write!(f, "unknown profile: {}", bounded_render(n, 128))
+            }
             ColorError::ClassMismatch {
                 profile,
                 profile_class,
                 device_class,
             } => write!(
                 f,
-                "profile {profile} is a {} profile and cannot be assigned to a {}",
+                "profile {} is a {} profile and cannot be assigned to a {}",
+                bounded_render(profile, 128),
                 profile_class.label(),
                 device_class.label()
             ),
@@ -139,20 +413,39 @@ impl std::fmt::Display for ColorError {
 impl std::error::Error for ColorError {}
 
 fn spoof_free(s: &str) -> bool {
-    s.chars()
-        .all(|c| !c.is_control() && !crate::settings_bundle::is_bidi_or_zero_width(c))
+    !has_forbidden_text_char(s)
+}
+
+/// Identity judgement for a device id: bounded, spoof-free,
+/// no separator that breaks the text form, at least one
+/// visible alphanumeric, and no leading/trailing whitespace
+/// ambiguity. Refused outright, never sanitized into a
+/// different identity.
+fn valid_device_id(device: &str) -> bool {
+    !device.is_empty()
+        && device.len() <= MAX_NAME_LEN
+        && device.trim() == device
+        && !device.contains('=')
+        && spoof_free(device)
+        && has_visible_alphanumeric(device)
 }
 
 fn valid_profile_file(file: &str) -> bool {
+    // Judge length before any clone/fold/scan of the name.
+    if file.len() > MAX_NAME_LEN || file.len() <= 4 || file.trim() != file {
+        return false;
+    }
     let lower = file.to_ascii_lowercase();
     (lower.ends_with(".icc") || lower.ends_with(".icm"))
-        && file.len() <= MAX_NAME_LEN
         && !file.contains(['/', '\\', '=', ':'])
         && spoof_free(file)
-        && file.len() > 4
+        // The stem itself must carry a visible alphanumeric:
+        // "..icc", " .icc", and invisible-filler stems are
+        // refused, never sanitized into another profile.
+        && has_visible_alphanumeric(&file[..file.len() - 4])
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ColorSettings {
     pub profiles: Vec<IccProfile>,
     /// (device id, device class, assigned profile file).
@@ -160,6 +453,34 @@ pub struct ColorSettings {
     /// Default profile file per class, used for new devices.
     pub class_defaults: Vec<(DeviceClass, String)>,
     pub intent: RenderingIntent,
+}
+
+impl std::fmt::Debug for ColorSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ColorSettings")
+            .field(
+                "profiles",
+                &bounded_debug_items(&self.profiles, |p| format!("{p:?}")),
+            )
+            .field(
+                "assignments",
+                &bounded_debug_items(&self.assignments, |(d, c, file)| {
+                    format!(
+                        "({}, {c:?}, {})",
+                        bounded_render(d, 128),
+                        bounded_render(file, 128)
+                    )
+                }),
+            )
+            .field(
+                "class_defaults",
+                &bounded_debug_items(&self.class_defaults, |(c, file)| {
+                    format!("({c:?}, {})", bounded_render(file, 128))
+                }),
+            )
+            .field("intent", &self.intent)
+            .finish()
+    }
 }
 
 impl Default for RenderingIntent {
@@ -174,7 +495,12 @@ impl ColorSettings {
             || profile.description.len() > MAX_NAME_LEN
             || !spoof_free(&profile.description)
         {
-            return Err(ColorError::InvalidName(profile.file));
+            return Err(ColorError::InvalidName(bounded_name(&profile.file)));
+        }
+        // Forged over-cap inventory: refuse before scanning it
+        // for duplicates (bounded linear, fail-closed).
+        if self.profiles.len() > MAX_PROFILES {
+            return Err(ColorError::InventoryFull);
         }
         // Case-insensitive: "sRGB.icc" and "SRGB.ICC" are the same
         // file on case-insensitive filesystems and would make
@@ -184,7 +510,7 @@ impl ColorSettings {
             .iter()
             .any(|p| p.file.eq_ignore_ascii_case(&profile.file))
         {
-            return Err(ColorError::DuplicateProfile(profile.file));
+            return Err(ColorError::DuplicateProfile(bounded_name(&profile.file)));
         }
         if self.profiles.len() >= MAX_PROFILES {
             return Err(ColorError::InventoryFull);
@@ -200,11 +526,15 @@ impl ColorSettings {
         // Case-insensitive, matching install's uniqueness:
         // "SRGB.ICC" is the installed "sRGB.icc". Assignments
         // and defaults pointing at it under any case clear too.
+        if file.len() > MAX_NAME_LEN {
+            return Err(ColorError::UnknownProfile(bounded_name(file)));
+        }
         let idx = self
             .profiles
             .iter()
+            .take(MAX_PROFILE_SCAN)
             .position(|p| p.file.eq_ignore_ascii_case(file))
-            .ok_or_else(|| ColorError::UnknownProfile(file.into()))?;
+            .ok_or_else(|| ColorError::UnknownProfile(bounded_name(file)))?;
         let removed = self.profiles.remove(idx);
         self.assignments
             .retain(|(_, _, f)| !f.eq_ignore_ascii_case(&removed.file));
@@ -214,7 +544,11 @@ impl ColorSettings {
     }
 
     pub fn profiles_for(&self, class: DeviceClass) -> Vec<&IccProfile> {
-        self.profiles.iter().filter(|p| p.class == class).collect()
+        self.profiles
+            .iter()
+            .take(MAX_PROFILES)
+            .filter(|p| p.class == class)
+            .collect()
     }
 
     pub fn assign(
@@ -223,27 +557,29 @@ impl ColorSettings {
         class: DeviceClass,
         file: &str,
     ) -> Result<(), ColorError> {
-        if device.is_empty()
-            || device.len() > MAX_NAME_LEN
-            || device.chars().any(|c| c == '=')
-            || !spoof_free(device)
-        {
-            return Err(ColorError::InvalidName(device.into()));
+        if !valid_device_id(device) {
+            return Err(ColorError::InvalidName(bounded_name(device)));
+        }
+        if file.len() > MAX_NAME_LEN || self.profiles.len() > MAX_PROFILES {
+            return Err(ColorError::UnknownProfile(bounded_name(file)));
         }
         let profile = self
             .profiles
             .iter()
             .find(|p| p.file.eq_ignore_ascii_case(file))
-            .ok_or_else(|| ColorError::UnknownProfile(file.into()))?;
+            .ok_or_else(|| ColorError::UnknownProfile(bounded_name(file)))?;
         if profile.class != class {
             return Err(ColorError::ClassMismatch {
-                profile: file.into(),
+                profile: bounded_name(file),
                 profile_class: profile.class,
                 device_class: class,
             });
         }
         // Store the installed spelling, not the caller's case.
         let canonical_file = profile.file.clone();
+        if self.assignments.len() > MAX_DEVICES {
+            return Err(ColorError::InventoryFull);
+        }
         // Capacity check BEFORE mutating: a failed assign must
         // not destroy the device's prior assignment.
         let existing = self
@@ -261,14 +597,20 @@ impl ColorSettings {
     }
 
     pub fn set_class_default(&mut self, class: DeviceClass, file: &str) -> Result<(), ColorError> {
+        if file.len() > MAX_NAME_LEN
+            || self.profiles.len() > MAX_PROFILES
+            || self.class_defaults.len() > MAX_DEFAULT_SCAN
+        {
+            return Err(ColorError::UnknownProfile(bounded_name(file)));
+        }
         let profile = self
             .profiles
             .iter()
             .find(|p| p.file.eq_ignore_ascii_case(file))
-            .ok_or_else(|| ColorError::UnknownProfile(file.into()))?;
+            .ok_or_else(|| ColorError::UnknownProfile(bounded_name(file)))?;
         if profile.class != class {
             return Err(ColorError::ClassMismatch {
-                profile: file.into(),
+                profile: bounded_name(file),
                 profile_class: profile.class,
                 device_class: class,
             });
@@ -291,6 +633,13 @@ impl ColorSettings {
         // the referenced profile must exist and match the
         // class; conflicting duplicates are ambiguous and
         // serve nothing.
+        if !valid_device_id(device)
+            || self.profiles.len() > MAX_PROFILES
+            || self.assignments.len() > MAX_DEVICES
+            || self.class_defaults.len() > MAX_DEFAULT_SCAN
+        {
+            return None;
+        }
         let valid = |file: &str| {
             // Exactly one profile with this identity
             // (proof24): a duplicate under another class
@@ -346,11 +695,11 @@ impl ColorSettings {
         // x kept-profiles. ASCII folding is exactly
         // eq_ignore_ascii_case equivalence.
         let mut seen_files: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for p in &self.profiles {
+        for p in self.profiles.iter().take(MAX_PROFILE_SCAN) {
             if profiles.len() >= MAX_PROFILES
                 || !valid_profile_file(&p.file)
                 || p.description.len() > MAX_NAME_LEN
-                || p.description.chars().any(|c| c.is_control())
+                || !spoof_free(&p.description)
                 || seen_files.contains(&p.file.to_ascii_lowercase())
             {
                 continue;
@@ -374,11 +723,9 @@ impl ColorSettings {
         let installed =
             |class: DeviceClass, file: &str| installed_set.contains(&(class.slug(), file));
         let mut seen_devices: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        for (device, class, file) in &self.assignments {
+        for (device, class, file) in self.assignments.iter().take(MAX_ASSIGNMENT_SCAN) {
             if seen_devices.len() >= MAX_DEVICES
-                || device.is_empty()
-                || device.len() > MAX_NAME_LEN
-                || device.chars().any(|c| c.is_control() || c == '=')
+                || !valid_device_id(device)
                 || seen_devices.contains(device.as_str())
                 || !installed(*class, file)
             {
@@ -393,7 +740,7 @@ impl ColorSettings {
             ));
         }
         let mut seen_defaults: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        for (class, file) in &self.class_defaults {
+        for (class, file) in self.class_defaults.iter().take(MAX_DEFAULT_SCAN) {
             if seen_defaults.contains(class.slug()) || !installed(*class, file) {
                 continue;
             }
@@ -404,16 +751,30 @@ impl ColorSettings {
     }
 
     pub fn from_text(text: &str) -> Result<(ColorSettings, usize), ColorError> {
+        // Aggregate budget first: the whole config is capped
+        // before any line is folded, cloned, or scanned.
         if text.len() > MAX_TEXT_BYTES {
             return Err(ColorError::TextTooLong(text.len()));
         }
         let mut s = ColorSettings::default();
         let mut skipped = 0usize;
-        // Duplicate intent/assign/default lines: first valid
-        // wins, later copies counted instead of silently
-        // re-pointing the intent, device or class default.
+        // Duplicate intent/assign/default/profile lines: the
+        // first exact occurrence judges, later copies are
+        // counted instead of silently re-pointing the intent,
+        // device, class default, or profile. A wrong-typed
+        // first occurrence fails closed (it still claims the
+        // identity, so a later valid copy cannot grant), and
+        // a folded (respelled) key restricts and never grants:
+        // it poisons its identity and revokes any grant an
+        // exact line already made, so duplicates combine
+        // most-restrictive regardless of order.
         let mut seen_intent = false;
+        let mut seen_profiles: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut poisoned_profiles: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         let mut seen_assigns: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut poisoned_assigns: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         let mut seen_defaults: std::collections::HashSet<&str> = std::collections::HashSet::new();
         // Profiles first so assignments validate against them.
         for pass in 0..2 {
@@ -427,9 +788,23 @@ impl ColorSettings {
                     continue;
                 }
                 let ok = (|| {
-                    let (key, value) = line.split_once('=')?;
+                    let (key, value) = match line.split_once('=') {
+                        Some(pair) => pair,
+                        None => (line, ""),
+                    };
                     if let Some(file) = key.strip_prefix("color.profile.") {
+                        if file.len() > MAX_NAME_LEN
+                            || !seen_profiles.insert(fold_config_key(file))
+                            || poisoned_profiles.contains(&fold_config_key(file))
+                        {
+                            return None;
+                        }
                         let (class, desc) = value.split_once(':')?;
+                        // Judge the escaped length before the
+                        // unescape clone (esc expands at most 3x).
+                        if desc.len() > MAX_NAME_LEN * 3 {
+                            return None;
+                        }
                         s.install(IccProfile {
                             file: file.to_string(),
                             description: unesc(desc),
@@ -437,28 +812,70 @@ impl ColorSettings {
                         })
                         .ok()?;
                     } else if let Some(device) = key.strip_prefix("color.assign.") {
-                        let (class, file) = value.split_once(':')?;
-                        let device = unesc(device);
-                        if seen_assigns.contains(&device) {
+                        if device.len() > MAX_NAME_LEN * 3 {
                             return None;
                         }
+                        let device = unesc(device);
+                        if device.len() > MAX_NAME_LEN
+                            || poisoned_assigns.contains(&fold_config_key(&device))
+                            || !seen_assigns.insert(device.clone())
+                        {
+                            return None;
+                        }
+                        let (class, file) = value.split_once(':')?;
                         s.assign(&device, DeviceClass::from_slug(class)?, file)
                             .ok()?;
-                        seen_assigns.insert(device);
                     } else if let Some(class) = key.strip_prefix("color.default.") {
                         let class = DeviceClass::from_slug(class)?;
-                        if seen_defaults.contains(class.slug()) {
+                        if !seen_defaults.insert(class.slug()) {
                             return None;
                         }
                         s.set_class_default(class, value).ok()?;
-                        seen_defaults.insert(class.slug());
                     } else if key == "color.intent" {
                         if seen_intent {
                             return None;
                         }
-                        s.intent = RenderingIntent::from_slug(value)?;
                         seen_intent = true;
+                        s.intent = RenderingIntent::from_slug(value)?;
                     } else {
+                        // Folded/respelled key judgement: case,
+                        // separator, fullwidth, combining,
+                        // invisible, and confusable spellings of
+                        // a known key restrict, never grant.
+                        // The key part is bounded before folding.
+                        let key_part = line.split(['=', '\u{ff1d}', ':']).next().unwrap_or(line);
+                        if key_part.len() > 512 {
+                            return None;
+                        }
+                        let folded = fold_config_key(key_part);
+                        if folded == "colorintent" {
+                            s.intent = RenderingIntent::default();
+                            seen_intent = true;
+                        } else if let Some(rest) = folded.strip_prefix("colorprofile") {
+                            poisoned_profiles.insert(rest.to_string());
+                            if let Some(installed) = s
+                                .profiles
+                                .iter()
+                                .find(|p| fold_config_key(&p.file) == rest)
+                                .map(|p| p.file.clone())
+                            {
+                                let _ = s.remove(&installed);
+                            }
+                        } else if let Some(rest) = folded.strip_prefix("colorassign") {
+                            poisoned_assigns.insert(rest.to_string());
+                            s.assignments.retain(|(d, _, _)| fold_config_key(d) != rest);
+                        } else if let Some(rest) = folded.strip_prefix("colordefault") {
+                            let class = match rest {
+                                "display" => Some(DeviceClass::Display),
+                                "printer" => Some(DeviceClass::Printer),
+                                "scanner" => Some(DeviceClass::Scanner),
+                                _ => None,
+                            };
+                            if let Some(class) = class {
+                                seen_defaults.insert(class.slug());
+                                s.class_defaults.retain(|(c, _)| *c != class);
+                            }
+                        }
                         return None;
                     }
                     Some(())
@@ -574,15 +991,15 @@ impl ColorSettings {
                 "color.profile_count",
                 "Installed profiles",
                 "ICC profiles available for assignment",
-                format!("{} profiles", self.profiles.len()),
+                format!("{} profiles", self.profiles.len().min(MAX_PROFILE_SCAN)),
             ),
         ];
         for (device, class, file) in self.assignments.iter().take(32) {
             rows.push(row_info(
-                &format!("color.assignment.{device}"),
-                device,
+                &format!("color.assignment.{}", bounded_render(device, 128)),
+                &bounded_render(device, 128),
                 class.label(),
-                file.clone(),
+                bounded_render(file, 128),
             ));
         }
         for (class, file) in self.class_defaults.iter().take(16) {
@@ -590,7 +1007,7 @@ impl ColorSettings {
                 &format!("color.default.{}", class.slug()),
                 &format!("{} default", class.label()),
                 "Profile used for new devices of this class",
-                file.clone(),
+                bounded_render(file, 128),
             ));
         }
         rows
@@ -871,5 +1288,253 @@ mod chief0311_tests {
             description: file.trim_end_matches(".icc").into(),
             class,
         }
+    }
+}
+
+#[cfg(test)]
+mod hardening_pin_tests {
+    use super::*;
+
+    fn profile(file: &str, class: DeviceClass) -> IccProfile {
+        IccProfile {
+            file: file.into(),
+            description: "d".into(),
+            class,
+        }
+    }
+
+    #[test]
+    fn pin_invisible_class_identity_and_benign_twins() {
+        for c in [
+            '\u{00ad}',
+            '\u{034f}',
+            '\u{061c}',
+            '\u{115f}',
+            '\u{1160}',
+            '\u{17b4}',
+            '\u{180e}',
+            '\u{200b}',
+            '\u{2028}',
+            '\u{202e}',
+            '\u{2060}',
+            '\u{2065}',
+            '\u{2800}',
+            '\u{3164}',
+            '\u{fe0f}',
+            '\u{feff}',
+            '\u{ffa0}',
+            '\u{fff9}',
+            '\u{e0001}',
+            '\u{e0020}',
+            '\u{e007f}',
+            '\u{e0fff}',
+        ] {
+            assert!(is_invisible_char(c), "U+{:04X}", c as u32);
+            let mut s = ColorSettings::default();
+            assert!(
+                s.install(profile(&format!("a{c}b.icc"), DeviceClass::Display))
+                    .is_err(),
+                "invisible profile U+{:04X}",
+                c as u32
+            );
+            s.install(profile("ok.icc", DeviceClass::Display)).unwrap();
+            assert!(
+                s.assign(&format!("Mon{c}"), DeviceClass::Display, "ok.icc")
+                    .is_err(),
+                "invisible device U+{:04X}",
+                c as u32
+            );
+            let mut bad_desc = profile("x.icc", DeviceClass::Display);
+            bad_desc.description = format!("d{c}");
+            assert!(s.install(bad_desc).is_err());
+        }
+        assert!(!is_invisible_char('a'));
+        // Punctuation/invisible-only identities are refused,
+        // never sanitized into another identity.
+        let mut s = ColorSettings::default();
+        for file in ["..icc", " .icc", "---.icc", "\u{3164}.icc"] {
+            assert!(
+                s.install(profile(file, DeviceClass::Display)).is_err(),
+                "{file:?}"
+            );
+        }
+        s.install(profile("sRGB.icc", DeviceClass::Display))
+            .unwrap();
+        for device in ["", "!!!", "   ", " Monitor 1", "Monitor 1 "] {
+            assert!(
+                s.assign(device, DeviceClass::Display, "sRGB.icc").is_err(),
+                "{device:?}"
+            );
+        }
+        // Benign twins stay exact.
+        s.assign("Monitor 1", DeviceClass::Display, "sRGB.icc")
+            .unwrap();
+        assert_eq!(
+            s.effective_profile("Monitor 1", DeviceClass::Display),
+            Some("sRGB.icc")
+        );
+    }
+
+    #[test]
+    fn pin_bounded_render_debug_display_and_floods() {
+        assert_eq!(bounded_render("Monitor 1", 128), "Monitor 1");
+        let flood = "z".repeat(100_000);
+        let rendered = bounded_render(&flood, 32);
+        assert!(rendered.len() < 80, "{rendered}");
+        assert!(rendered.contains("100000 bytes"), "{rendered}");
+        assert_ne!(
+            bounded_render(&format!("{}a", "z".repeat(1000)), 32),
+            bounded_render(&format!("{}b", "z".repeat(1000)), 32)
+        );
+        assert!(!bounded_render("a\u{202e}b\u{3164}c", 128)
+            .chars()
+            .any(is_invisible_char));
+        // Benign error text exact; forged flood error bounded.
+        assert_eq!(
+            ColorError::UnknownProfile("nope.icc".into()).to_string(),
+            "unknown profile: nope.icc"
+        );
+        let dbg = format!("{:?}", profile(&flood, DeviceClass::Display));
+        assert!(dbg.len() < 512, "{}", dbg.len());
+        let mut s = ColorSettings::default();
+        s.assignments = (0..10_000)
+            .map(|i| {
+                (
+                    format!("dev{i}{flood}"),
+                    DeviceClass::Display,
+                    flood.clone(),
+                )
+            })
+            .collect();
+        let dbg = format!("{s:?}");
+        assert!(dbg.len() < 4096, "{}", dbg.len());
+        assert!(dbg.contains("10000 total"), "{dbg}");
+        // Forged over-cap state serves nothing and rows stay bounded.
+        assert_eq!(s.effective_profile("dev0", DeviceClass::Display), None);
+        for row in s.rows() {
+            assert!(row.id.len() < 256 && row.label.len() < 256);
+        }
+        // Serializer output is capped despite forged floods.
+        s.profiles = (0..5000)
+            .map(|i| profile(&format!("p{i}.icc"), DeviceClass::Display))
+            .collect();
+        s.assignments = (0..5000)
+            .map(|i| (format!("dev{i}"), DeviceClass::Display, "p0.icc".into()))
+            .collect();
+        let text = s.to_text();
+        assert!(text.len() <= MAX_TEXT_BYTES, "{}", text.len());
+        assert!(text.matches("color.profile.").count() <= MAX_PROFILES);
+        assert!(text.matches("color.assign.").count() <= MAX_DEVICES);
+        assert_eq!(s.profiles_for(DeviceClass::Display).len(), MAX_PROFILES);
+    }
+
+    #[test]
+    fn pin_folded_wrong_typed_and_duplicate_keys_restrict() {
+        let base = "color.profile.sRGB.icc=display:sRGB\n";
+        // Folded intent spellings reset/block, never grant.
+        for folded in [
+            "COLOR.INTENT=perceptual",
+            "color_intent=perceptual",
+            "\u{ff43}\u{ff4f}\u{ff4c}\u{ff4f}\u{ff52}\u{ff0e}\u{ff49}\u{ff4e}\u{ff54}\u{ff45}\u{ff4e}\u{ff54}=perceptual",
+            "color.inte\u{301}nt=perceptual",
+            "color\u{200b}.intent=perceptual",
+            "c\u{43e}lor.intent=perceptual",
+        ] {
+            let (s, skipped) =
+                ColorSettings::from_text(&format!("{base}color.intent=saturation\n{folded}\n"))
+                    .unwrap();
+            assert_eq!(s.intent, RenderingIntent::default(), "{folded:?}");
+            assert!(skipped >= 1);
+            let (s, _) =
+                ColorSettings::from_text(&format!("{base}{folded}\ncolor.intent=saturation\n"))
+                    .unwrap();
+            assert_eq!(s.intent, RenderingIntent::default(), "poison {folded:?}");
+        }
+        // Wrong-typed first intent claims the identity.
+        let (s, _) = ColorSettings::from_text(&format!(
+            "{base}color.intent=wat\ncolor.intent=saturation\n"
+        ))
+        .unwrap();
+        assert_eq!(s.intent, RenderingIntent::default());
+        // Folded assign/default/profile revoke and poison.
+        let (s, _) = ColorSettings::from_text(&format!(
+            "{base}color.assign.Mon=display:sRGB.icc\ncolor-assign-Mon=display:sRGB.icc\n"
+        ))
+        .unwrap();
+        assert_eq!(s.effective_profile("Mon", DeviceClass::Display), None);
+        let (s, _) = ColorSettings::from_text(&format!(
+            "{base}color.default.display=sRGB.icc\nCOLOR_DEFAULT_DISPLAY=sRGB.icc\n"
+        ))
+        .unwrap();
+        assert!(s.class_defaults.is_empty());
+        let (s, _) = ColorSettings::from_text(&format!(
+            "{base}color.assign.Mon=display:sRGB.icc\nCOLOR.PROFILE.sRGB.icc=display:X\n"
+        ))
+        .unwrap();
+        assert!(s.profiles.is_empty() && s.assignments.is_empty());
+        // Wrong-typed first assign/default/profile poison later grants.
+        let (s, _) = ColorSettings::from_text(&format!(
+            "{base}color.assign.Mon=wat:sRGB.icc\ncolor.assign.Mon=display:sRGB.icc\n"
+        ))
+        .unwrap();
+        assert!(s.assignments.is_empty());
+        let (s, _) = ColorSettings::from_text(&format!(
+            "{base}color.default.display=nope.icc\ncolor.default.display=sRGB.icc\n"
+        ))
+        .unwrap();
+        assert!(s.class_defaults.is_empty());
+        let (s, _) =
+            ColorSettings::from_text("color.profile.a.icc=wat:X\ncolor.profile.a.icc=display:X\n")
+                .unwrap();
+        assert!(s.profiles.is_empty());
+        // Benign exact twins still grant exactly.
+        let (s, skipped) = ColorSettings::from_text(&format!(
+            "{base}color.intent=perceptual\ncolor.assign.Mon=display:sRGB.icc\ncolor.default.display=sRGB.icc\n"
+        ))
+        .unwrap();
+        assert_eq!(skipped, 0);
+        assert_eq!(s.intent, RenderingIntent::Perceptual);
+        assert_eq!(
+            s.effective_profile("Mon", DeviceClass::Display),
+            Some("sRGB.icc")
+        );
+    }
+
+    #[test]
+    fn pin_serializer_injection_proof_benign_exact_and_backlog() {
+        assert!(TESTING_BACKLOG_OWED.contains("Windows/macOS/Linux"));
+        assert!(TESTING_BACKLOG_OWED.contains("chief/hardware"));
+        let mut s = ColorSettings::default();
+        s.install(IccProfile {
+            file: "Adobe.icc".into(),
+            description: "Adobe RGB (1998): 100% = wide. gamut".into(),
+            class: DeviceClass::Display,
+        })
+        .unwrap();
+        s.assign("DELL U2723QE: rev.2 %1", DeviceClass::Display, "Adobe.icc")
+            .unwrap();
+        s.set_class_default(DeviceClass::Display, "Adobe.icc")
+            .unwrap();
+        s.intent = RenderingIntent::AbsoluteColorimetric;
+        let (back, skipped) = ColorSettings::from_text(&s.to_text()).unwrap();
+        assert_eq!(skipped, 0);
+        assert_eq!(back, s);
+        // Forged injection material is never emitted or granted.
+        let mut forged = s.clone();
+        forged.profiles.push(IccProfile {
+            file: "evil.icc\ncolor.intent=saturation".into(),
+            description: "x\u{202e}".into(),
+            class: DeviceClass::Display,
+        });
+        forged.assignments.push((
+            "Mon\ncolor.intent=saturation".into(),
+            DeviceClass::Display,
+            "Adobe.icc".into(),
+        ));
+        let text = forged.to_text();
+        assert!(!text.chars().any(is_invisible_char), "{text}");
+        let (back, _) = ColorSettings::from_text(&text).unwrap();
+        assert_eq!(back.intent, RenderingIntent::AbsoluteColorimetric);
+        assert_eq!(back.assignments.len(), 1);
     }
 }
