@@ -147,93 +147,141 @@ fn bounded_debug_items<T>(items: &[T], render: impl Fn(&T) -> String) -> Vec<Str
     out
 }
 
+/// One folded config character, or `None` for a scan drop:
+/// invisible/control material, combining marks, and every
+/// separator / punctuation spelling.
+fn fold_config_char(c: char) -> Option<char> {
+    if c.is_control() || is_invisible_char(c) {
+        return None;
+    }
+    // Combining marks: a mark on a visible base folds to the
+    // base; a combining-only spelling folds to nothing.
+    if matches!(c,
+        '\u{0300}'..='\u{036f}' | '\u{0483}'..='\u{0489}'
+        | '\u{0591}'..='\u{05bd}' | '\u{0610}'..='\u{061a}'
+        | '\u{064b}'..='\u{065f}' | '\u{0670}'
+        | '\u{06d6}'..='\u{06dc}' | '\u{0e31}'
+        | '\u{0e34}'..='\u{0e3a}' | '\u{0e47}'..='\u{0e4e}'
+        | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}'
+        | '\u{20d0}'..='\u{20ff}' | '\u{fe20}'..='\u{fe2f}')
+    {
+        return None;
+    }
+    let mapped = match c {
+        '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+        '\u{24b6}'..='\u{24cf}' => char::from_u32(c as u32 - 0x24b6 + u32::from(b'a')).unwrap_or(c),
+        '\u{24d0}'..='\u{24e9}' => char::from_u32(c as u32 - 0x24d0 + u32::from(b'a')).unwrap_or(c),
+        // Cyrillic / Greek lookalikes of Latin letters.
+        '\u{0430}' | '\u{03b1}' => 'a',
+        '\u{0435}' | '\u{03b5}' => 'e',
+        '\u{043e}' | '\u{03bf}' => 'o',
+        '\u{0440}' | '\u{03c1}' => 'p',
+        '\u{0441}' => 'c',
+        '\u{0445}' | '\u{03c7}' => 'x',
+        '\u{0443}' => 'y',
+        '\u{0456}' | '\u{0458}' => 'i',
+        '\u{0455}' => 's',
+        '\u{04bb}' => 'h',
+        '\u{043a}' => 'k',
+        '\u{043c}' => 'm',
+        '\u{043d}' => 'h',
+        '\u{0442}' => 't',
+        '\u{0432}' => 'b',
+        '\u{0433}' => 'r',
+        '\u{0434}' => 'd',
+        '\u{0437}' => '3',
+        '\u{043b}' => 'n',
+        '\u{043f}' => 'n',
+        '\u{0444}' => 'o',
+        '\u{0446}' => 'u',
+        '\u{0447}' => '4',
+        '\u{0448}' => 'w',
+        '\u{0449}' => 'w',
+        '\u{044a}' => 'b',
+        '\u{044b}' => 'b',
+        '\u{044c}' => 'b',
+        '\u{044d}' => 'e',
+        '\u{044e}' => 'o',
+        '\u{044f}' => 'r',
+        '\u{0410}' => 'a',
+        '\u{0412}' => 'b',
+        '\u{0415}' => 'e',
+        '\u{041a}' => 'k',
+        '\u{041c}' => 'm',
+        '\u{041d}' => 'h',
+        '\u{041e}' => 'o',
+        '\u{0420}' => 'p',
+        '\u{0421}' => 'c',
+        '\u{0422}' => 't',
+        '\u{0425}' => 'x',
+        // Accented Latin folds to its base letter.
+        '\u{00e0}'..='\u{00e5}' | '\u{00c0}'..='\u{00c5}' => 'a',
+        '\u{00e8}'..='\u{00eb}' | '\u{00c8}'..='\u{00cb}' => 'e',
+        '\u{00ec}'..='\u{00ef}' | '\u{00cc}'..='\u{00cf}' => 'i',
+        '\u{00f2}'..='\u{00f6}' | '\u{00d2}'..='\u{00d6}' => 'o',
+        '\u{00f9}'..='\u{00fc}' | '\u{00d9}'..='\u{00dc}' => 'u',
+        '\u{00fd}' | '\u{00ff}' | '\u{00dd}' => 'y',
+        '\u{00f1}' | '\u{00d1}' => 'n',
+        '\u{00e7}' | '\u{00c7}' => 'c',
+        _ => c,
+    };
+    if mapped.is_ascii_alphanumeric() {
+        Some(mapped.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
 fn fold_config_key(key: &str) -> String {
+    fold_config_key_bounded(key, usize::MAX).unwrap_or_default()
+}
+
+/// Fold with a cap on the folded output only. Scan drops
+/// (invisible padding, separators, combining marks) never
+/// count toward the cap, so padding cannot shield a
+/// restrictive respelling from judgement; the scan itself is
+/// bounded by the aggregate text cap at the parse entry, and
+/// stops as soon as the folded output exceeds the cap.
+fn fold_config_key_bounded(key: &str, max_out: usize) -> Option<String> {
     let mut out = String::new();
     for c in key.chars() {
-        if c.is_control() || is_invisible_char(c) {
-            continue;
-        }
-        // Combining marks: a mark on a visible base folds to the
-        // base; a combining-only spelling folds to nothing.
-        if matches!(c,
-            '\u{0300}'..='\u{036f}' | '\u{0483}'..='\u{0489}'
-            | '\u{0591}'..='\u{05bd}' | '\u{0610}'..='\u{061a}'
-            | '\u{064b}'..='\u{065f}' | '\u{0670}'
-            | '\u{06d6}'..='\u{06dc}' | '\u{0e31}'
-            | '\u{0e34}'..='\u{0e3a}' | '\u{0e47}'..='\u{0e4e}'
-            | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}'
-            | '\u{20d0}'..='\u{20ff}' | '\u{fe20}'..='\u{fe2f}')
-        {
-            continue;
-        }
-        let mapped = match c {
-            '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
-            '\u{24b6}'..='\u{24cf}' => {
-                char::from_u32(c as u32 - 0x24b6 + u32::from(b'a')).unwrap_or(c)
+        if let Some(mapped) = fold_config_char(c) {
+            if out.len() >= max_out {
+                return None;
             }
-            '\u{24d0}'..='\u{24e9}' => {
-                char::from_u32(c as u32 - 0x24d0 + u32::from(b'a')).unwrap_or(c)
-            }
-            // Cyrillic / Greek lookalikes of Latin letters.
-            '\u{0430}' | '\u{03b1}' => 'a',
-            '\u{0435}' | '\u{03b5}' => 'e',
-            '\u{043e}' | '\u{03bf}' => 'o',
-            '\u{0440}' | '\u{03c1}' => 'p',
-            '\u{0441}' => 'c',
-            '\u{0445}' | '\u{03c7}' => 'x',
-            '\u{0443}' => 'y',
-            '\u{0456}' | '\u{0458}' => 'i',
-            '\u{0455}' => 's',
-            '\u{04bb}' => 'h',
-            '\u{043a}' => 'k',
-            '\u{043c}' => 'm',
-            '\u{043d}' => 'h',
-            '\u{0442}' => 't',
-            '\u{0432}' => 'b',
-            '\u{0433}' => 'r',
-            '\u{0434}' => 'd',
-            '\u{0437}' => '3',
-            '\u{043b}' => 'n',
-            '\u{043f}' => 'n',
-            '\u{0444}' => 'o',
-            '\u{0446}' => 'u',
-            '\u{0447}' => '4',
-            '\u{0448}' => 'w',
-            '\u{0449}' => 'w',
-            '\u{044a}' => 'b',
-            '\u{044b}' => 'b',
-            '\u{044c}' => 'b',
-            '\u{044d}' => 'e',
-            '\u{044e}' => 'o',
-            '\u{044f}' => 'r',
-            '\u{0410}' => 'a',
-            '\u{0412}' => 'b',
-            '\u{0415}' => 'e',
-            '\u{041a}' => 'k',
-            '\u{041c}' => 'm',
-            '\u{041d}' => 'h',
-            '\u{041e}' => 'o',
-            '\u{0420}' => 'p',
-            '\u{0421}' => 'c',
-            '\u{0422}' => 't',
-            '\u{0425}' => 'x',
-            // Accented Latin folds to its base letter.
-            '\u{00e0}'..='\u{00e5}' | '\u{00c0}'..='\u{00c5}' => 'a',
-            '\u{00e8}'..='\u{00eb}' | '\u{00c8}'..='\u{00cb}' => 'e',
-            '\u{00ec}'..='\u{00ef}' | '\u{00cc}'..='\u{00cf}' => 'i',
-            '\u{00f2}'..='\u{00f6}' | '\u{00d2}'..='\u{00d6}' => 'o',
-            '\u{00f9}'..='\u{00fc}' | '\u{00d9}'..='\u{00dc}' => 'u',
-            '\u{00fd}' | '\u{00ff}' | '\u{00dd}' => 'y',
-            '\u{00f1}' | '\u{00d1}' => 'n',
-            '\u{00e7}' | '\u{00c7}' => 'c',
-            _ => c,
-        };
-        if mapped.is_ascii_alphanumeric() {
-            out.push(mapped.to_ascii_lowercase());
+            out.push(mapped);
         }
-        // Every separator / punctuation spelling is dropped.
     }
-    out
+    Some(out)
+}
+
+/// Folded identity of an escaped assign device id, with the
+/// same output-only cap. The exact escapes `unesc` decodes
+/// (`%0A`/`%3D`/`%2E`/`%25`) all decode to fold drops, so
+/// they are skipped in place without cloning the identity.
+fn folded_unescaped_bounded(text: &str, max_out: usize) -> Option<String> {
+    let mut out = String::new();
+    let mut skip_until = 0usize;
+    for (idx, c) in text.char_indices() {
+        if idx < skip_until {
+            continue;
+        }
+        if c == '%'
+            && ["%0A", "%3D", "%2E", "%25"]
+                .iter()
+                .any(|esc| text[idx..].starts_with(esc))
+        {
+            skip_until = idx + 3;
+            continue;
+        }
+        if let Some(mapped) = fold_config_char(c) {
+            if out.len() >= max_out {
+                return None;
+            }
+            out.push(mapped);
+        }
+    }
+    Some(out)
 }
 
 /// Bounded echo for error construction: valid names (at most
@@ -445,6 +493,31 @@ fn valid_profile_file(file: &str) -> bool {
         && has_visible_alphanumeric(&file[..file.len() - 4])
 }
 
+/// A class slug respelling (case, invisible padding,
+/// separator, combining, fullwidth, confusable) that folds
+/// to a known class. Callers check the exact slug first, so
+/// a hit here is always a variant, never the benign exact
+/// spelling. Padding drops do not count toward the cap.
+fn variant_device_class(slug: &str) -> Option<DeviceClass> {
+    match fold_config_key_bounded(slug, 16)?.as_str() {
+        "display" => Some(DeviceClass::Display),
+        "printer" => Some(DeviceClass::Printer),
+        "scanner" => Some(DeviceClass::Scanner),
+        _ => None,
+    }
+}
+
+/// An intent slug respelling folding to a known intent;
+/// callers check the exact slug first.
+fn variant_intent_slug(value: &str) -> bool {
+    fold_config_key_bounded(value, 16).map_or(false, |folded| {
+        matches!(
+            folded.as_str(),
+            "perceptual" | "relative" | "saturation" | "absolute"
+        )
+    })
+}
+
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct ColorSettings {
     pub profiles: Vec<IccProfile>,
@@ -528,6 +601,16 @@ impl ColorSettings {
         // and defaults pointing at it under any case clear too.
         if file.len() > MAX_NAME_LEN {
             return Err(ColorError::UnknownProfile(bounded_name(file)));
+        }
+        // Forged over-cap vecs: refuse before the position
+        // scan, the Vec::remove shift, or either retain can
+        // walk a whole forged flood. No mutation on refusal,
+        // matching install/assign's over-cap judgement.
+        if self.profiles.len() > MAX_PROFILES
+            || self.assignments.len() > MAX_DEVICES
+            || self.class_defaults.len() > MAX_DEFAULT_SCAN
+        {
+            return Err(ColorError::InventoryFull);
         }
         let idx = self
             .profiles
@@ -687,7 +770,17 @@ impl ColorSettings {
         // Re-validate at serialization (proof20): forged
         // pub-field entries must not inject lines or grant
         // assignments install/assign would refuse. Only
-        // entries that round-trip honestly are emitted.
+        // entries that round-trip honestly are emitted. The
+        // serializer must also not grant what
+        // effective_profile withholds: conflicting duplicate
+        // assignments/defaults, assignments/defaults naming
+        // an ambiguous duplicate profile identity, and any
+        // grant at all from over-cap forged vecs (which
+        // effective_profile refuses wholesale) are withheld,
+        // never first-wins. Exact duplicates still emit once.
+        let grants_withheld = self.profiles.len() > MAX_PROFILES
+            || self.assignments.len() > MAX_DEVICES
+            || self.class_defaults.len() > MAX_DEFAULT_SCAN;
         let mut lines = vec![format!("color.intent={}", self.intent.slug())];
         let mut profiles: Vec<&IccProfile> = Vec::new();
         // Folded-file set: the per-profile
@@ -722,30 +815,125 @@ impl ColorSettings {
             .collect();
         let installed =
             |class: DeviceClass, file: &str| installed_set.contains(&(class.slug(), file));
-        let mut seen_devices: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        for (device, class, file) in self.assignments.iter().take(MAX_ASSIGNMENT_SCAN) {
-            if seen_devices.len() >= MAX_DEVICES
-                || !valid_device_id(device)
-                || seen_devices.contains(device.as_str())
-                || !installed(*class, file)
-            {
-                continue;
+        // Ambiguous profile identities: a case-insensitive
+        // duplicate anywhere in the inventory (valid or not)
+        // makes effective_profile refuse that identity, so
+        // no assignment/default naming it is emitted either.
+        // Only bounded-length files can name an installed
+        // profile, so only those are folded/counted.
+        let mut profile_identity_counts: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        // Conflicting duplicates, judged on the serializer
+        // identity (device alone for assignments, class for
+        // defaults): any second entry that is not an exact
+        // duplicate withholds the whole identity. Overlong
+        // files are never compared byte-wise; a duplicate
+        // naming one is a conflict, restrictively.
+        let mut assignment_first: std::collections::HashMap<&str, (DeviceClass, &str)> =
+            std::collections::HashMap::new();
+        let mut conflicted_devices: std::collections::HashSet<&str> =
+            std::collections::HashSet::new();
+        let mut conflicted_assignment_classes: std::collections::HashSet<&str> =
+            std::collections::HashSet::new();
+        let mut default_first: std::collections::HashMap<&str, &str> =
+            std::collections::HashMap::new();
+        let mut conflicted_defaults: std::collections::HashSet<&str> =
+            std::collections::HashSet::new();
+        if !grants_withheld {
+            for p in &self.profiles {
+                if p.file.len() <= MAX_NAME_LEN {
+                    *profile_identity_counts
+                        .entry(p.file.to_ascii_lowercase())
+                        .or_insert(0) += 1;
+                }
             }
-            seen_devices.insert(device);
-            lines.push(format!(
-                "color.assign.{}={}:{}",
-                esc(device),
-                class.slug(),
-                file
-            ));
+            for (device, class, file) in &self.assignments {
+                if !valid_device_id(device) {
+                    continue;
+                }
+                match assignment_first.get(device.as_str()).copied() {
+                    None => {
+                        assignment_first.insert(device.as_str(), (*class, file.as_str()));
+                    }
+                    Some((first_class, first_file)) => {
+                        let exact = first_class == *class
+                            && first_file.len() <= MAX_NAME_LEN
+                            && file.len() <= MAX_NAME_LEN
+                            && first_file == file.as_str();
+                        if !exact {
+                            conflicted_devices.insert(device.as_str());
+                            conflicted_assignment_classes.insert(first_class.slug());
+                            conflicted_assignment_classes.insert(class.slug());
+                        }
+                    }
+                }
+            }
+            for (class, file) in &self.class_defaults {
+                match default_first.get(class.slug()).copied() {
+                    None => {
+                        default_first.insert(class.slug(), file.as_str());
+                    }
+                    Some(first_file) => {
+                        let exact = first_file.len() <= MAX_NAME_LEN
+                            && file.len() <= MAX_NAME_LEN
+                            && first_file == file.as_str();
+                        if !exact {
+                            conflicted_defaults.insert(class.slug());
+                        }
+                    }
+                }
+            }
         }
-        let mut seen_defaults: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        for (class, file) in self.class_defaults.iter().take(MAX_DEFAULT_SCAN) {
-            if seen_defaults.contains(class.slug()) || !installed(*class, file) {
-                continue;
+        if !grants_withheld {
+            let mut seen_devices: std::collections::HashSet<&str> =
+                std::collections::HashSet::new();
+            for (device, class, file) in self.assignments.iter().take(MAX_ASSIGNMENT_SCAN) {
+                if seen_devices.len() >= MAX_DEVICES
+                    || !valid_device_id(device)
+                    || conflicted_devices.contains(device.as_str())
+                    || seen_devices.contains(device.as_str())
+                    || file.len() > MAX_NAME_LEN
+                    || profile_identity_counts
+                        .get(&file.to_ascii_lowercase())
+                        .copied()
+                        .unwrap_or(0)
+                        > 1
+                    || !installed(*class, file)
+                {
+                    continue;
+                }
+                seen_devices.insert(device);
+                lines.push(format!(
+                    "color.assign.{}={}:{}",
+                    esc(device),
+                    class.slug(),
+                    file
+                ));
             }
-            seen_defaults.insert(class.slug());
-            lines.push(format!("color.default.{}={file}", class.slug()));
+            let mut seen_defaults: std::collections::HashSet<&str> =
+                std::collections::HashSet::new();
+            for (class, file) in self.class_defaults.iter().take(MAX_DEFAULT_SCAN) {
+                // A class default is also withheld when a
+                // conflicting assignment names that class:
+                // effective_profile returns none for that
+                // device rather than falling back, so emitting
+                // the default would grant it on reparse.
+                if seen_defaults.contains(class.slug())
+                    || conflicted_defaults.contains(class.slug())
+                    || conflicted_assignment_classes.contains(class.slug())
+                    || file.len() > MAX_NAME_LEN
+                    || profile_identity_counts
+                        .get(&file.to_ascii_lowercase())
+                        .copied()
+                        .unwrap_or(0)
+                        > 1
+                    || !installed(*class, file)
+                {
+                    continue;
+                }
+                seen_defaults.insert(class.slug());
+                lines.push(format!("color.default.{}={file}", class.slug()));
+            }
         }
         lines.join("\n")
     }
@@ -767,7 +955,14 @@ impl ColorSettings {
         // a folded (respelled) key restricts and never grants:
         // it poisons its identity and revokes any grant an
         // exact line already made, so duplicates combine
-        // most-restrictive regardless of order.
+        // most-restrictive regardless of order. The same
+        // tombstone judgement applies to exact-prefix
+        // respellings inside the identity part (invisible
+        // material in an assign device id or profile file, a
+        // variant class slug in a default/assign/profile
+        // line, a variant intent value), and invisible
+        // padding never shields a restrictive spelling:
+        // scan drops do not count toward any bound.
         let mut seen_intent = false;
         let mut seen_profiles: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut poisoned_profiles: std::collections::HashSet<String> =
@@ -793,13 +988,59 @@ impl ColorSettings {
                         None => (line, ""),
                     };
                     if let Some(file) = key.strip_prefix("color.profile.") {
-                        if file.len() > MAX_NAME_LEN
-                            || !seen_profiles.insert(fold_config_key(file))
-                            || poisoned_profiles.contains(&fold_config_key(file))
-                        {
+                        if file.len() > MAX_NAME_LEN {
+                            // Overlong cannot be benign exact;
+                            // padding drops must not shield the
+                            // folded identity it respells.
+                            if let Some(folded) = fold_config_key_bounded(file, MAX_NAME_LEN) {
+                                if !folded.is_empty() {
+                                    poisoned_profiles.insert(folded.clone());
+                                    revoke_profile_folded(&mut s, &folded);
+                                }
+                            }
                             return None;
                         }
-                        let (class, desc) = value.split_once(':')?;
+                        let folded_file = fold_config_key(file);
+                        if poisoned_profiles.contains(&folded_file) {
+                            return None;
+                        }
+                        if !valid_profile_file(file) {
+                            // Invisible/respelled file identity
+                            // tombstones its exact twin.
+                            if !folded_file.is_empty() {
+                                poisoned_profiles.insert(folded_file.clone());
+                                revoke_profile_folded(&mut s, &folded_file);
+                            }
+                            return None;
+                        }
+                        let Some((class_slug, desc)) = value.split_once(':') else {
+                            seen_profiles.insert(folded_file);
+                            return None;
+                        };
+                        let Some(class) = DeviceClass::from_slug(class_slug) else {
+                            if variant_device_class(class_slug).is_some() {
+                                poisoned_profiles.insert(folded_file.clone());
+                                revoke_profile_folded(&mut s, &folded_file);
+                            } else {
+                                seen_profiles.insert(folded_file);
+                            }
+                            return None;
+                        };
+                        if seen_profiles.contains(&folded_file) {
+                            // A respelled identity (case variant)
+                            // revokes; an exact duplicate line
+                            // stays first-wins.
+                            let respelled = s
+                                .profiles
+                                .iter()
+                                .any(|p| fold_config_key(&p.file) == folded_file && p.file != file);
+                            if respelled {
+                                poisoned_profiles.insert(folded_file.clone());
+                                revoke_profile_folded(&mut s, &folded_file);
+                            }
+                            return None;
+                        }
+                        seen_profiles.insert(folded_file);
                         // Judge the escaped length before the
                         // unescape clone (esc expands at most 3x).
                         if desc.len() > MAX_NAME_LEN * 3 {
@@ -808,30 +1049,83 @@ impl ColorSettings {
                         s.install(IccProfile {
                             file: file.to_string(),
                             description: unesc(desc),
-                            class: DeviceClass::from_slug(class)?,
+                            class,
                         })
                         .ok()?;
                     } else if let Some(device) = key.strip_prefix("color.assign.") {
                         if device.len() > MAX_NAME_LEN * 3 {
+                            // Overlong cannot be benign exact
+                            // (esc expands at most 3x); invisible
+                            // padding must not shield the folded
+                            // device identity it respells.
+                            if let Some(folded) = folded_unescaped_bounded(device, MAX_NAME_LEN) {
+                                if !folded.is_empty() {
+                                    poisoned_assigns.insert(folded.clone());
+                                    revoke_assignment_folded(&mut s, &folded);
+                                }
+                            }
                             return None;
                         }
                         let device = unesc(device);
-                        if device.len() > MAX_NAME_LEN
-                            || poisoned_assigns.contains(&fold_config_key(&device))
-                            || !seen_assigns.insert(device.clone())
-                        {
+                        if !valid_device_id(&device) {
+                            // Invisible/respelled device identity
+                            // tombstones its exact twin, both
+                            // orders. A valid distinct device
+                            // that merely folds alike is benign
+                            // and never reaches this branch.
+                            let folded = fold_config_key(&device);
+                            if !folded.is_empty() {
+                                poisoned_assigns.insert(folded.clone());
+                                revoke_assignment_folded(&mut s, &folded);
+                            }
                             return None;
                         }
-                        let (class, file) = value.split_once(':')?;
-                        s.assign(&device, DeviceClass::from_slug(class)?, file)
-                            .ok()?;
-                    } else if let Some(class) = key.strip_prefix("color.default.") {
-                        let class = DeviceClass::from_slug(class)?;
+                        let folded_device = fold_config_key(&device);
+                        if poisoned_assigns.contains(&folded_device) {
+                            return None;
+                        }
+                        let Some((class_slug, file)) = value.split_once(':') else {
+                            seen_assigns.insert(device);
+                            return None;
+                        };
+                        let Some(class) = DeviceClass::from_slug(class_slug) else {
+                            if variant_device_class(class_slug).is_some() {
+                                poisoned_assigns.insert(folded_device.clone());
+                                revoke_assignment_folded(&mut s, &folded_device);
+                            } else {
+                                seen_assigns.insert(device);
+                            }
+                            return None;
+                        };
+                        if !seen_assigns.insert(device.clone()) {
+                            return None;
+                        }
+                        s.assign(&device, class, file).ok()?;
+                    } else if let Some(class_slug) = key.strip_prefix("color.default.") {
+                        let Some(class) = DeviceClass::from_slug(class_slug) else {
+                            // Variant class slug tombstones the
+                            // exact default, both orders; padding
+                            // drops do not count toward the fold
+                            // cap, so a padded slug still judges.
+                            if let Some(class) = variant_device_class(class_slug) {
+                                seen_defaults.insert(class.slug());
+                                s.class_defaults.retain(|(c, _)| *c != class);
+                            }
+                            return None;
+                        };
                         if !seen_defaults.insert(class.slug()) {
                             return None;
                         }
                         s.set_class_default(class, value).ok()?;
                     } else if key == "color.intent" {
+                        if RenderingIntent::from_slug(value).is_none() && variant_intent_slug(value)
+                        {
+                            // Variant intent value resets and
+                            // blocks, like a folded intent key.
+                            s.intent = RenderingIntent::default();
+                            seen_intent = true;
+                            return None;
+                        }
                         if seen_intent {
                             return None;
                         }
@@ -842,12 +1136,16 @@ impl ColorSettings {
                         // separator, fullwidth, combining,
                         // invisible, and confusable spellings of
                         // a known key restrict, never grant.
-                        // The key part is bounded before folding.
+                        // Only the folded output is capped:
+                        // invisible/separator padding drops in
+                        // the scan and must not count toward
+                        // the bound or shield a restrictive
+                        // spelling. The aggregate text cap
+                        // bounds the scan itself.
                         let key_part = line.split(['=', '\u{ff1d}', ':']).next().unwrap_or(line);
-                        if key_part.len() > 512 {
+                        let Some(folded) = fold_config_key_bounded(key_part, 512) else {
                             return None;
-                        }
-                        let folded = fold_config_key(key_part);
+                        };
                         if folded == "colorintent" {
                             s.intent = RenderingIntent::default();
                             seen_intent = true;
@@ -887,6 +1185,25 @@ impl ColorSettings {
         }
         Ok((s, skipped))
     }
+}
+
+/// Revoke the installed profile whose folded identity
+/// matches, clearing assignments/defaults naming it.
+fn revoke_profile_folded(s: &mut ColorSettings, folded: &str) {
+    if let Some(installed) = s
+        .profiles
+        .iter()
+        .find(|p| fold_config_key(&p.file) == folded)
+        .map(|p| p.file.clone())
+    {
+        let _ = s.remove(&installed);
+    }
+}
+
+/// Revoke assignments whose folded device identity matches.
+fn revoke_assignment_folded(s: &mut ColorSettings, folded: &str) {
+    s.assignments
+        .retain(|(d, _, _)| fold_config_key(d) != folded);
 }
 
 fn esc(s: &str) -> String {
@@ -1267,11 +1584,18 @@ mod chief0311_tests {
             (DeviceClass::Display, "sRGB.icc".into()),
             (DeviceClass::Display, "SRGB.ICC".into()),
         ];
+        // Conflicting duplicate assignment/default identities
+        // are withheld whole, never first-wins: effective
+        // judgement refuses them, so the serializer must not
+        // grant either on reparse. Profile inventory still
+        // deduplicates case-insensitively.
+        assert_eq!(s.effective_profile("Mon", DeviceClass::Display), None);
         let text = s.to_text();
         assert_eq!(text.matches("color.profile.").count(), 2, "{text}");
-        assert_eq!(text.matches("color.assign.").count(), 1, "{text}");
-        assert!(text.contains("color.assign.Mon=display:sRGB.icc"), "{text}");
-        assert_eq!(text.matches("color.default.").count(), 1, "{text}");
+        assert_eq!(text.matches("color.assign.").count(), 0, "{text}");
+        assert_eq!(text.matches("color.default.").count(), 0, "{text}");
+        let (back, _) = ColorSettings::from_text(&text).unwrap();
+        assert_eq!(back.effective_profile("Mon", DeviceClass::Display), None);
         // Parse: duplicate assign/default lines counted, first wins.
         let (back, skipped) = ColorSettings::from_text(
             "color.profile.sRGB.icc=display:sRGB\ncolor.assign.Mon=display:sRGB.icc\ncolor.assign.Mon=display:sRGB.icc\ncolor.default.display=sRGB.icc\ncolor.default.display=sRGB.icc\n",
@@ -1536,5 +1860,299 @@ mod hardening_pin_tests {
         let (back, _) = ColorSettings::from_text(&text).unwrap();
         assert_eq!(back.intent, RenderingIntent::AbsoluteColorimetric);
         assert_eq!(back.assignments.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod supplement3261_tests {
+    use super::*;
+
+    fn profile(file: &str, class: DeviceClass) -> IccProfile {
+        IccProfile {
+            file: file.into(),
+            description: "d".into(),
+            class,
+        }
+    }
+
+    fn base() -> ColorSettings {
+        let mut s = ColorSettings::default();
+        s.install(profile("sRGB.icc", DeviceClass::Display))
+            .unwrap();
+        s.install(profile("Adobe.icc", DeviceClass::Display))
+            .unwrap();
+        s.install(profile("CMYK.icc", DeviceClass::Printer))
+            .unwrap();
+        s
+    }
+
+    #[test]
+    fn supplement_serializer_withholds_conflicting_duplicates() {
+        // Conflicting assignments, both orders, with a class
+        // default that must not grant the device on reparse
+        // by fallback.
+        for files in [["sRGB.icc", "Adobe.icc"], ["Adobe.icc", "sRGB.icc"]] {
+            let mut s = base();
+            s.assignments = files
+                .iter()
+                .map(|f| ("Mon".into(), DeviceClass::Display, (*f).into()))
+                .collect();
+            s.class_defaults = vec![(DeviceClass::Display, "sRGB.icc".into())];
+            assert_eq!(s.effective_profile("Mon", DeviceClass::Display), None);
+            let text = s.to_text();
+            assert!(!text.contains("color.assign."), "{text}");
+            assert!(!text.contains("color.default.display"), "{text}");
+            let (back, _) = ColorSettings::from_text(&text).unwrap();
+            assert_eq!(
+                back.effective_profile("Mon", DeviceClass::Display),
+                None,
+                "reparse granted conflicting assignment: {text}"
+            );
+        }
+        // Conflicting defaults, both orders; an unrelated
+        // exact assignment still grants exactly.
+        for files in [["sRGB.icc", "Adobe.icc"], ["Adobe.icc", "sRGB.icc"]] {
+            let mut s = base();
+            s.assignments = vec![("Mon".into(), DeviceClass::Display, "Adobe.icc".into())];
+            s.class_defaults = files
+                .iter()
+                .map(|f| (DeviceClass::Display, (*f).into()))
+                .collect();
+            assert_eq!(s.effective_profile("Other", DeviceClass::Display), None);
+            let text = s.to_text();
+            assert!(!text.contains("color.default."), "{text}");
+            let (back, _) = ColorSettings::from_text(&text).unwrap();
+            assert_eq!(back.effective_profile("Other", DeviceClass::Display), None);
+            assert_eq!(
+                back.effective_profile("Mon", DeviceClass::Display),
+                Some("Adobe.icc")
+            );
+        }
+        // Ambiguous duplicate profile identity: neither the
+        // assignment nor the default naming it is emitted.
+        let mut s = ColorSettings::default();
+        s.profiles = vec![
+            profile("sRGB.icc", DeviceClass::Display),
+            profile("SRGB.ICC", DeviceClass::Printer),
+        ];
+        s.assignments = vec![("Mon".into(), DeviceClass::Display, "sRGB.icc".into())];
+        s.class_defaults = vec![(DeviceClass::Display, "sRGB.icc".into())];
+        assert_eq!(s.effective_profile("Mon", DeviceClass::Display), None);
+        let text = s.to_text();
+        assert!(!text.contains("color.assign."), "{text}");
+        assert!(!text.contains("color.default."), "{text}");
+        let (back, _) = ColorSettings::from_text(&text).unwrap();
+        assert_eq!(back.effective_profile("Mon", DeviceClass::Display), None);
+        // Over-cap forged vecs grant nothing through the
+        // serializer, matching effective judgement.
+        let mut s = base();
+        s.assignments = (0..=MAX_DEVICES)
+            .map(|i| (format!("dev{i}"), DeviceClass::Display, "sRGB.icc".into()))
+            .collect();
+        s.class_defaults = vec![(DeviceClass::Display, "sRGB.icc".into())];
+        assert_eq!(s.effective_profile("dev0", DeviceClass::Display), None);
+        let text = s.to_text();
+        assert!(!text.contains("color.assign."), "{text}");
+        assert!(!text.contains("color.default."), "{text}");
+        // Exact duplicates emit once and grant exactly.
+        let mut s = base();
+        s.assignments = vec![
+            ("Mon".into(), DeviceClass::Display, "sRGB.icc".into()),
+            ("Mon".into(), DeviceClass::Display, "sRGB.icc".into()),
+        ];
+        s.class_defaults = vec![
+            (DeviceClass::Display, "Adobe.icc".into()),
+            (DeviceClass::Display, "Adobe.icc".into()),
+        ];
+        let text = s.to_text();
+        assert_eq!(text.matches("color.assign.").count(), 1, "{text}");
+        assert_eq!(text.matches("color.default.").count(), 1, "{text}");
+        let (back, skipped) = ColorSettings::from_text(&text).unwrap();
+        assert_eq!(skipped, 0);
+        assert_eq!(
+            back.effective_profile("Mon", DeviceClass::Display),
+            Some("sRGB.icc")
+        );
+        assert_eq!(
+            back.effective_profile("Other", DeviceClass::Display),
+            Some("Adobe.icc")
+        );
+    }
+
+    #[test]
+    fn supplement_invisible_padding_cannot_shield_restrictive_keys() {
+        let padding = "\u{200b}\u{2060}\u{feff}\u{3164}".repeat(200);
+        let base = "color.profile.sRGB.icc=display:sRGB\n";
+        // Padded restrictive intent, both orders and padding
+        // before, inside, and after the key.
+        for restrictive in [
+            format!("{padding}COLOR.INTENT=perceptual"),
+            format!("color{padding}.intent=perceptual"),
+            format!("color.intent{padding}=perceptual"),
+        ] {
+            for text in [
+                format!("{base}color.intent=saturation\n{restrictive}\n"),
+                format!("{base}{restrictive}\ncolor.intent=saturation\n"),
+            ] {
+                let (s, skipped) = ColorSettings::from_text(&text).unwrap();
+                assert_eq!(s.intent, RenderingIntent::default(), "{text:?}");
+                assert!(skipped >= 1, "{text:?}");
+            }
+        }
+        // Padded folded assign/default/profile keys revoke
+        // and poison the same way, both orders.
+        let exact_assign = "color.assign.Mon=display:sRGB.icc\n";
+        let padded_assign = format!("{padding}COLOR.ASSIGN.Mon=display:sRGB.icc\n");
+        for text in [
+            format!("{base}{exact_assign}{padded_assign}"),
+            format!("{base}{padded_assign}{exact_assign}"),
+        ] {
+            let (s, _) = ColorSettings::from_text(&text).unwrap();
+            assert_eq!(s.effective_profile("Mon", DeviceClass::Display), None);
+        }
+        let exact_default = "color.default.display=sRGB.icc\n";
+        let padded_default = format!("{padding}COLOR.DEFAULT.DISPLAY=sRGB.icc\n");
+        for text in [
+            format!("{base}{exact_default}{padded_default}"),
+            format!("{base}{padded_default}{exact_default}"),
+        ] {
+            let (s, _) = ColorSettings::from_text(&text).unwrap();
+            assert!(s.class_defaults.is_empty(), "{text:?}");
+        }
+        let padded_profile = format!("{padding}COLOR.PROFILE.sRGB.icc=display:X\n");
+        for text in [
+            format!("{base}{exact_assign}{padded_profile}"),
+            format!("{base}{padded_profile}{exact_assign}"),
+        ] {
+            let (s, _) = ColorSettings::from_text(&text).unwrap();
+            assert!(
+                s.profiles.is_empty() && s.assignments.is_empty(),
+                "{text:?}"
+            );
+        }
+        // Benign exact twins still grant exactly.
+        let (s, skipped) = ColorSettings::from_text(&format!(
+            "{base}color.intent=saturation\n{exact_assign}{exact_default}"
+        ))
+        .unwrap();
+        assert_eq!(skipped, 0);
+        assert_eq!(s.intent, RenderingIntent::Saturation);
+        assert_eq!(
+            s.effective_profile("Mon", DeviceClass::Display),
+            Some("sRGB.icc")
+        );
+    }
+
+    #[test]
+    fn supplement_exact_prefix_respellings_tombstone_both_orders() {
+        let padding = "\u{200b}".repeat(600);
+        let base = "color.profile.sRGB.icc=display:sRGB\n";
+        // Invisible in the assign device id, short and
+        // padded past the raw length bound.
+        let exact_assign = "color.assign.Mon=display:sRGB.icc\n";
+        for restrictive in [
+            "color.assign.Mon\u{200b}=display:sRGB.icc\n".to_string(),
+            format!("color.assign.{padding}Mon=display:sRGB.icc\n"),
+            "color.assign.Mon=DISPLAY:sRGB.icc\n".to_string(),
+        ] {
+            for text in [
+                format!("{base}{exact_assign}{restrictive}"),
+                format!("{base}{restrictive}{exact_assign}"),
+            ] {
+                let (s, skipped) = ColorSettings::from_text(&text).unwrap();
+                assert!(s.assignments.is_empty(), "{text:?}");
+                assert_eq!(s.effective_profile("Mon", DeviceClass::Display), None);
+                assert!(skipped >= 1, "{text:?}");
+            }
+        }
+        // Variant class slug in the default line, short and
+        // padded past any head bound.
+        let exact_default = "color.default.display=sRGB.icc\n";
+        for restrictive in [
+            "color.default.DISPLAY=sRGB.icc\n".to_string(),
+            "color.default.disp\u{301}lay=sRGB.icc\n".to_string(),
+            format!("color.default.display{padding}=sRGB.icc\n"),
+        ] {
+            for text in [
+                format!("{base}{exact_default}{restrictive}"),
+                format!("{base}{restrictive}{exact_default}"),
+            ] {
+                let (s, skipped) = ColorSettings::from_text(&text).unwrap();
+                assert!(s.class_defaults.is_empty(), "{text:?}");
+                assert!(skipped >= 1, "{text:?}");
+            }
+        }
+        // Invisible in the profile file identity.
+        for restrictive in [
+            "color.profile.sRGB\u{200b}.icc=display:X\n".to_string(),
+            format!("color.profile.{padding}sRGB.icc=display:X\n"),
+            "color.profile.SRGB.ICC=display:X\n".to_string(),
+        ] {
+            for text in [
+                format!("{base}{restrictive}{exact_assign}"),
+                format!("{restrictive}{base}{exact_assign}"),
+            ] {
+                let (s, _) = ColorSettings::from_text(&text).unwrap();
+                assert!(
+                    s.profiles.is_empty() && s.assignments.is_empty(),
+                    "{text:?}"
+                );
+            }
+        }
+        // Variant intent value.
+        for text in [
+            format!("{base}color.intent=saturation\ncolor.intent=PERCEPTUAL\n"),
+            format!("{base}color.intent=PERCEPTUAL\ncolor.intent=saturation\n"),
+        ] {
+            let (s, _) = ColorSettings::from_text(&text).unwrap();
+            assert_eq!(s.intent, RenderingIntent::default(), "{text:?}");
+        }
+        // Benign exact round-trip with % . : = twins exact.
+        let mut s = ColorSettings::default();
+        s.install(IccProfile {
+            file: "Adobe.icc".into(),
+            description: "Adobe RGB (1998): 100% = wide. gamut".into(),
+            class: DeviceClass::Display,
+        })
+        .unwrap();
+        s.assign("DELL U2723QE: rev.2 %1", DeviceClass::Display, "Adobe.icc")
+            .unwrap();
+        s.set_class_default(DeviceClass::Display, "Adobe.icc")
+            .unwrap();
+        s.intent = RenderingIntent::Saturation;
+        let (back, skipped) = ColorSettings::from_text(&s.to_text()).unwrap();
+        assert_eq!(skipped, 0);
+        assert_eq!(back, s);
+    }
+
+    #[test]
+    fn supplement_remove_refuses_forged_over_cap_vecs() {
+        // Benign remove still works and clears references.
+        let mut s = base();
+        s.assign("Mon", DeviceClass::Display, "sRGB.icc").unwrap();
+        s.remove("sRGB.icc").unwrap();
+        assert_eq!(s.effective_profile("Mon", DeviceClass::Display), None);
+        // Forged floods: refused before any whole-vec scan,
+        // shift, or retain, with no mutation.
+        let mut s = base();
+        s.assignments = (0..10_000)
+            .map(|i| (format!("dev{i}"), DeviceClass::Display, "sRGB.icc".into()))
+            .collect();
+        assert!(s.remove("sRGB.icc").is_err());
+        assert_eq!(s.profiles.len(), 3);
+        assert_eq!(s.assignments.len(), 10_000);
+        let mut s = base();
+        s.profiles = (0..1_000)
+            .map(|_| profile("sRGB.icc", DeviceClass::Display))
+            .collect();
+        assert!(s.remove("sRGB.icc").is_err());
+        assert_eq!(s.profiles.len(), 1_000);
+        let mut s = base();
+        s.class_defaults = (0..1_000)
+            .map(|_| (DeviceClass::Display, "sRGB.icc".into()))
+            .collect();
+        assert!(s.remove("sRGB.icc").is_err());
+        assert_eq!(s.class_defaults.len(), 1_000);
+        assert!(TESTING_BACKLOG_OWED.contains("chief/hardware"));
     }
 }
