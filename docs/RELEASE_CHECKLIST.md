@@ -1092,6 +1092,38 @@ and does not imply that every planned asset shipped.
       stays unchecked; the icon-cache
       `index.theme` gap named earlier also
       remains.)
+      (2026-12-31 real-binary
+      copy-path/paste-as-file-depth partial,
+      main `10eece5b5`: offline release
+      `crabbyfiles` (cargo-fresh) under Xvfb
+      1280x800, fresh HOME, wizard
+      suppressed, index/nearby/watch
+      disabled, `alpha.txt`/`beta.txt`
+      fixture, synthetic X11 `XSendEvent`
+      keys, external X CLIPBOARD selection
+      read/write by the probe, raw-frame
+      SHA-256 hashes and on-disk
+      assertions, run twice with identical
+      outcomes, 11/11 checks both runs —
+      typeahead-selected `alpha.txt` plus
+      Ctrl+Shift+C put the exact absolute
+      path on the X CLIPBOARD selection
+      (read back externally), Ctrl+A plus
+      Ctrl+Shift+C put both absolute paths
+      newline-joined on the selection, an
+      externally owned prose clipboard plus
+      Ctrl+Alt+V created `Clipboard.txt`
+      with the exact prose bytes, pasting
+      again created `Clipboard (1).txt`
+      with the same exact bytes and left
+      the first file unchanged, the fixture
+      files stayed byte-identical, the
+      frame changed, alive at end (RSS
+      29,580 / 29,896 kB). Hands-on smoke
+      in a real desktop session is still
+      owed, so this box stays unchecked;
+      the icon-cache `index.theme` gap
+      named earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
