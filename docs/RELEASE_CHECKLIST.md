@@ -2093,6 +2093,50 @@ and does not imply that every planned asset shipped.
       this box stays unchecked; the icon-
       cache `index.theme` gap named earlier
       also remains.)
+      (2027-01-01 migration-assistant-depth
+      proof, main `37fa71cd0`: offline
+      release `crabbyfiles` (cargo-fresh)
+      under Xvfb 1280x800, fresh HOME,
+      wizard suppressed, index/nearby/watch
+      disabled, `alpha.txt`/`beta.txt`/`sub`
+      fixture with a seeded GTK bookmark
+      candidate for `sub`, synthetic X11
+      `XSendEvent` keys, raw-frame SHA-256
+      hashes (ffmpeg x11grab, grayscale)
+      and on-disk assertions, run twice
+      with identical outcomes, 12/12 checks
+      both runs — baseline frame stable
+      across two captures, command palette
+      "Migration Assistant" opened the
+      dialog (frame changed), Tab toggled
+      the registry-export field focus
+      (frame changed) and Tab again
+      restored the exact dialog frame,
+      Enter advanced to the next step
+      (frame changed), Escape closed the
+      dialog without importing (seeded
+      candidate absent from any
+      `library.toml` favorites), reopening
+      changed the frame again, second
+      Escape restored the exact post-close
+      frame, fixture byte-identical, alive
+      at end (RSS 28,804 / 28,792 kB).
+      Correction to the claim recorded:
+      Escape does not restore the original
+      baseline frame (post-close status
+      state differs); the exact-restore
+      measured is second Escape to the
+      first post-close frame. Frame hashes
+      differ between runs because the
+      scratch path shown in the window
+      differs; outcomes are the identical
+      part. Completing the assistant and
+      importing candidates were not
+      exercised. Hands-on smoke in a real
+      desktop session is still owed, so
+      this box stays unchecked; the icon-
+      cache `index.theme` gap named earlier
+      also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
