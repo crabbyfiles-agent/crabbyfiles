@@ -3970,6 +3970,38 @@ and does not imply that every planned asset shipped.
       desktop session is still owed, so this box stays
       unchecked; the icon-cache `index.theme` gap named
       earlier also remains.)
+      (2027-01-01 search-field-pointer-depth partial,
+      main `39f082b4f`: offline release `crabbyfiles`
+      cargo-fresh under Xvfb 1280x800, fresh HOME, wizard
+      suppressed, index/nearby/watch disabled, scratch
+      fixture alpha 104,000 B / beta 84,000 B + sub/inner
+      97,500 B, synthetic X11 `XSendEvent` button-1
+      click in the layout-derived search rect (x=1028,
+      width 236 at 1280 wide, y=49, height 36; click
+      x=1146, y=67) plus keys, raw-frame SHA-256 hashes
+      (ffmpeg x11grab grayscale), external X CLIPBOARD
+      readback, and on-disk assertions, run twice with
+      identical outcomes: 10/10 checks both runs —
+      baseline stable, search click focused the field
+      (frame distinct), typing "alpha" filtered the
+      listing distinct, Ctrl+A/Ctrl+C field copy read
+      back exactly "alpha" externally, Escape distinct
+      from the filter frame, search click again plus
+      typing "zzqq" no-match distinct, second Escape
+      distinct from the no-match frame, settled stable,
+      fixture byte-identical, alive at end (RSS 26,264 /
+      29,128 kB). Correction to the claim plan: Escape
+      does not restore the exact baseline frame in
+      either run (distinct from baseline and from the
+      focus frame), recorded as measured. Frame hashes
+      differ between runs because the scratch path shown
+      differs; outcomes are the identical part. This
+      closes the search-field pointer entry gap (Ctrl+F
+      keyboard filter and address-bar pointer measured
+      earlier). Hands-on smoke in a real desktop session
+      is still owed, so this box stays unchecked; the
+      icon-cache `index.theme` gap named earlier also
+      remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
