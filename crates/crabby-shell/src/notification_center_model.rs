@@ -1410,3 +1410,279 @@ mod scope_tests {
         assert!(plan.ids.is_empty());
     }
 }
+
+// ---------------------------------------------------------------- retention triage
+
+/// Most notifications one retention plan examines. The store
+/// is app-controlled over D-Bus, so a burst must not make a
+/// housekeeping preview scan (or allocate) without limit;
+/// items past the cap are reported as unscanned, never
+/// silently judged.
+pub const MAX_RETENTION_SCAN: usize = 4_096;
+/// Most expire-candidate ids one plan carries. Counts stay
+/// exact for the scanned window even when the id list is
+/// truncated, so a confirmation surface can say how much
+/// more there is instead of acting on a partial list blind.
+pub const MAX_RETENTION_EXPIRE_IDS: usize = 1_024;
+/// Ceiling for a retention TTL: a year. Larger requests clamp
+/// here rather than overflowing age arithmetic.
+pub const MAX_RETENTION_TTL_SECS: i64 = 365 * 86_400;
+
+/// Housekeeping thresholds for [`plan_retention`]. A TTL of
+/// zero or less disables that rule outright — it never means
+/// "expire everything", mirroring the toast TTL guard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetentionPolicy {
+    /// Read items older than this are expire candidates.
+    pub read_ttl_secs: i64,
+    /// Unread *low-urgency* items older than this are expire
+    /// candidates. Normal/critical unread items never expire
+    /// on age alone.
+    pub low_unread_ttl_secs: i64,
+}
+
+impl Default for RetentionPolicy {
+    fn default() -> Self {
+        RetentionPolicy {
+            read_ttl_secs: 7 * 86_400,
+            low_unread_ttl_secs: 30 * 86_400,
+        }
+    }
+}
+
+/// Why one scanned notification was kept or made an expire
+/// candidate. Categories only: a plan never carries app,
+/// title, or body text, so it is safe to log or summarise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetentionReason {
+    /// Unread critical: kept regardless of age or expiry.
+    CriticalUnread,
+    /// `expires_at_ms` has passed.
+    Expired,
+    /// Transient item whose expiry has passed.
+    TransientExpired,
+    /// Read and past the read TTL.
+    ReadStale,
+    /// Unread low-urgency past the low-unread TTL.
+    LowUnreadStale,
+    /// A later copy of an id already seen (first copy wins).
+    Duplicate,
+    /// Timestamped in the future (clock skew): kept, counted.
+    FutureDated,
+    /// Nothing in the policy applies.
+    WithinPolicy,
+}
+
+impl RetentionReason {
+    pub const ALL: [RetentionReason; 8] = [
+        RetentionReason::CriticalUnread,
+        RetentionReason::Expired,
+        RetentionReason::TransientExpired,
+        RetentionReason::ReadStale,
+        RetentionReason::LowUnreadStale,
+        RetentionReason::Duplicate,
+        RetentionReason::FutureDated,
+        RetentionReason::WithinPolicy,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            RetentionReason::CriticalUnread => "critical unread",
+            RetentionReason::Expired => "expired",
+            RetentionReason::TransientExpired => "transient expired",
+            RetentionReason::ReadStale => "read stale",
+            RetentionReason::LowUnreadStale => "low unread stale",
+            RetentionReason::Duplicate => "duplicate",
+            RetentionReason::FutureDated => "future dated",
+            RetentionReason::WithinPolicy => "within policy",
+        }
+    }
+    fn expires(self) -> bool {
+        matches!(
+            self,
+            RetentionReason::Expired
+                | RetentionReason::TransientExpired
+                | RetentionReason::ReadStale
+                | RetentionReason::LowUnreadStale
+                | RetentionReason::Duplicate
+        )
+    }
+}
+
+/// Counts-only outcome of [`plan_retention`]. `expire_ids`
+/// are in store order (newest first, as supplied), capped at
+/// [`MAX_RETENTION_EXPIRE_IDS`]; `reason_counts` is in
+/// [`RetentionReason::ALL`] order and exact for the scanned
+/// window. The integrator applies the plan; this model never
+/// mutates the store.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RetentionPlan {
+    pub scanned: usize,
+    /// Items past [`MAX_RETENTION_SCAN`] that were not judged.
+    pub unscanned: usize,
+    pub keep: usize,
+    pub expire: usize,
+    pub expire_ids: Vec<u64>,
+    /// Expire candidates beyond the id cap (counted, not listed).
+    pub expire_ids_truncated: usize,
+    pub reason_counts: Vec<(RetentionReason, usize)>,
+}
+
+impl RetentionPlan {
+    pub fn count(&self, reason: RetentionReason) -> usize {
+        self.reason_counts
+            .iter()
+            .find(|(r, _)| *r == reason)
+            .map(|(_, n)| *n)
+            .unwrap_or(0)
+    }
+    /// One bounded counts-only line; no notification text.
+    pub fn summary(&self) -> String {
+        let mut line = format!(
+            "retention: keep {}, expire {} of {} scanned",
+            self.keep, self.expire, self.scanned
+        );
+        if self.unscanned > 0 {
+            line.push_str(&format!(", {} unscanned", self.unscanned));
+        }
+        if self.expire_ids_truncated > 0 {
+            line.push_str(&format!(
+                ", {} expire ids not listed",
+                self.expire_ids_truncated
+            ));
+        }
+        line
+    }
+}
+
+/// Plan housekeeping over `items` (store order) at
+/// `now_unix`. Precedence is fixed and total: duplicate ids
+/// first (first copy wins, later copies are candidates),
+/// then unread-critical protection, then passed expiry
+/// (transient labelled separately), then the age TTLs, then
+/// future-dated, then within-policy. Ages saturate, TTLs
+/// clamp to [`MAX_RETENTION_TTL_SECS`], and at most
+/// [`MAX_RETENTION_SCAN`] items are examined, so hostile
+/// timestamps or a flooded store cannot panic or stall it.
+pub fn plan_retention(
+    items: &[Notification],
+    now_unix: i64,
+    policy: RetentionPolicy,
+) -> RetentionPlan {
+    let read_ttl = policy.read_ttl_secs.min(MAX_RETENTION_TTL_SECS);
+    let low_ttl = policy.low_unread_ttl_secs.min(MAX_RETENTION_TTL_SECS);
+    let now_ms = now_unix.saturating_mul(1_000);
+    let mut plan = RetentionPlan {
+        scanned: items.len().min(MAX_RETENTION_SCAN),
+        unscanned: items.len().saturating_sub(MAX_RETENTION_SCAN),
+        reason_counts: RetentionReason::ALL.iter().map(|r| (*r, 0)).collect(),
+        ..RetentionPlan::default()
+    };
+    let mut seen: HashSet<u64> = HashSet::new();
+    for item in items.iter().take(MAX_RETENTION_SCAN) {
+        let age = now_unix.saturating_sub(item.created_unix);
+        let expired = item.expires_at_ms.is_some_and(|at| at <= now_ms);
+        let reason = if !seen.insert(item.id) {
+            RetentionReason::Duplicate
+        } else if !item.read && item.urgency == Urgency::Critical {
+            RetentionReason::CriticalUnread
+        } else if expired && item.transient {
+            RetentionReason::TransientExpired
+        } else if expired {
+            RetentionReason::Expired
+        } else if item.read && read_ttl > 0 && age > read_ttl {
+            RetentionReason::ReadStale
+        } else if !item.read && item.urgency == Urgency::Low && low_ttl > 0 && age > low_ttl {
+            RetentionReason::LowUnreadStale
+        } else if item.created_unix > now_unix {
+            RetentionReason::FutureDated
+        } else {
+            RetentionReason::WithinPolicy
+        };
+        if let Some(slot) = plan.reason_counts.iter_mut().find(|(r, _)| *r == reason) {
+            slot.1 = slot.1.saturating_add(1);
+        }
+        if reason.expires() {
+            plan.expire = plan.expire.saturating_add(1);
+            if plan.expire_ids.len() < MAX_RETENTION_EXPIRE_IDS {
+                plan.expire_ids.push(item.id);
+            } else {
+                plan.expire_ids_truncated = plan.expire_ids_truncated.saturating_add(1);
+            }
+        } else {
+            plan.keep = plan.keep.saturating_add(1);
+        }
+    }
+    plan
+}
+
+#[cfg(test)]
+mod notify_search_session_scope_tests {
+    use super::*;
+    fn item(id: u64, urgency: Urgency, read: bool, created: i64) -> Notification {
+        let mut n = Notification::new(id, "App", "secret-title", "secret-body", urgency, created);
+        n.read = read;
+        n
+    }
+    #[test]
+    fn retention_precedence_and_reasons() {
+        let now = 100 * 86_400;
+        let mut crit_expired = item(1, Urgency::Critical, false, 0);
+        crit_expired.expires_at_ms = Some(1);
+        let mut transient = item(2, Urgency::Normal, false, now - 10);
+        transient.transient = true;
+        transient.expires_at_ms = Some(now.saturating_mul(1_000));
+        let items = vec![
+            crit_expired,
+            transient,
+            item(3, Urgency::Normal, true, 0),
+            item(4, Urgency::Low, false, 0),
+            item(5, Urgency::Normal, false, 0),
+            item(6, Urgency::Normal, false, now + 3_600),
+        ];
+        let plan = plan_retention(&items, now, RetentionPolicy::default());
+        assert_eq!((plan.keep, plan.expire), (3, 3));
+        assert_eq!(plan.expire_ids, [2, 3, 4]);
+        assert_eq!(plan.count(RetentionReason::CriticalUnread), 1);
+        assert_eq!(plan.count(RetentionReason::TransientExpired), 1);
+        assert_eq!(plan.count(RetentionReason::ReadStale), 1);
+        assert_eq!(plan.count(RetentionReason::LowUnreadStale), 1);
+        assert_eq!(plan.count(RetentionReason::FutureDated), 1);
+        assert!(!plan.summary().contains("secret"));
+    }
+    #[test]
+    fn retention_duplicates_and_disabled_ttls() {
+        let now = 100 * 86_400;
+        let items = vec![
+            item(7, Urgency::Normal, true, 0),
+            item(7, Urgency::Normal, true, 0),
+            item(8, Urgency::Low, false, 0),
+        ];
+        let off = RetentionPolicy {
+            read_ttl_secs: 0,
+            low_unread_ttl_secs: -5,
+        };
+        let plan = plan_retention(&items, now, off);
+        assert_eq!(plan.expire_ids, [7]);
+        assert_eq!(plan.count(RetentionReason::Duplicate), 1);
+        assert_eq!(plan.count(RetentionReason::WithinPolicy), 2);
+    }
+    #[test]
+    fn retention_flood_and_extreme_times_are_bounded() {
+        let items: Vec<Notification> = (0..(MAX_RETENTION_SCAN as u64 + 500))
+            .map(|id| item(id, Urgency::Normal, true, i64::MIN))
+            .collect();
+        let plan = plan_retention(&items, i64::MAX, RetentionPolicy::default());
+        assert_eq!(plan.scanned, MAX_RETENTION_SCAN);
+        assert_eq!(plan.unscanned, 500);
+        assert_eq!(plan.expire, MAX_RETENTION_SCAN);
+        assert_eq!(plan.expire_ids.len(), MAX_RETENTION_EXPIRE_IDS);
+        assert_eq!(
+            plan.expire_ids_truncated,
+            MAX_RETENTION_SCAN - MAX_RETENTION_EXPIRE_IDS
+        );
+        assert_eq!(
+            plan_retention(&[], 0, RetentionPolicy::default()).scanned,
+            0
+        );
+    }
+}
