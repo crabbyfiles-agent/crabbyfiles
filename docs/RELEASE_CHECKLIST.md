@@ -3708,6 +3708,38 @@ and does not imply that every planned asset shipped.
       Hands-on smoke in a real desktop session is still
       owed, so this box stays unchecked; the icon-cache
       `index.theme` gap named earlier also remains.)
+      (2027-01-01 breadcrumb-pointer-navigation-depth
+      partial, main `26ee84bef`: offline release
+      `crabbyfiles` cargo-fresh under Xvfb 1280x800, fresh
+      HOME, wizard suppressed, index/nearby/watch disabled,
+      scratch fixture `alpha.txt` 104,000 B / `beta.txt`
+      84,000 B + `sub/inner.txt` 97,500 B starting in
+      `sub`, synthetic X11 `XSendEvent` button-1 clicks at
+      layout-derived breadcrumb segment coordinates
+      (address rect x=182 y=49 h=36, segments from x=192
+      h=26, segment centers calibrated from text clusters
+      in the captured frame: parent `fixture` center x=372,
+      current `sub` center x=427, both y=67), raw-frame
+      SHA-256 hashes (ffmpeg x11grab grayscale) and
+      on-disk assertions, run twice with identical
+      outcomes: 10/10 checks both runs — baseline stable
+      in `sub` with 5 breadcrumb segments, click on the
+      parent `fixture` segment navigated up (frame
+      distinct, 4 segments), double-click on the `sub`
+      folder row navigated back in (frame distinct, 5
+      segments restored), click on the current `sub`
+      segment stayed put (exact frame), click on the
+      parent segment again navigated up (frame distinct),
+      settled stable, fixture byte-identical, alive at end
+      (RSS 29,192 / 28,624 kB). Breadcrumb pointer
+      navigation (parent/current) is now measured;
+      breadcrumb-overflow ellipsis dropdown was not
+      exercised. Frame hashes differ between runs because
+      the scratch path shown differs; outcomes are the
+      identical part. Hands-on smoke in a real desktop
+      session is still owed, so this box stays unchecked;
+      the icon-cache `index.theme` gap named earlier also
+      remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
