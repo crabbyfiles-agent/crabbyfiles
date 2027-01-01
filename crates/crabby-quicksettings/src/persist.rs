@@ -1602,3 +1602,175 @@ mod proof156_tests {
         );
     }
 }
+
+// ---------- state diff + store inspection (scope) ----------
+
+/// Field-level diff between two states: changed field *names*
+/// only, in store-record order, so a "what changed?" surface
+/// never has to quote values. Battery is a live readout and is
+/// deliberately not diffed, matching persistence.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StateDiff {
+    pub changed: Vec<&'static str>,
+}
+
+impl StateDiff {
+    pub fn is_empty(&self) -> bool {
+        self.changed.is_empty()
+    }
+    pub fn summary(&self) -> String {
+        if self.changed.is_empty() {
+            "No persisted settings changed".into()
+        } else {
+            format!(
+                "{} persisted setting{} changed: {}",
+                self.changed.len(),
+                if self.changed.len() == 1 { "" } else { "s" },
+                self.changed.join(", ")
+            )
+        }
+    }
+}
+
+pub fn diff_states(before: &QuickState, after: &QuickState) -> StateDiff {
+    let mut changed = Vec::new();
+    for t in Toggle::ALL {
+        if before.get(t) != after.get(t) {
+            changed.push(t.id());
+        }
+    }
+    // Compare through the slider accessor: a forged 200 and a
+    // stored 100 are the same representable value, not a change
+    // the next save would record.
+    if before.slider(Slider::Brightness) != after.slider(Slider::Brightness) {
+        changed.push(Slider::Brightness.id());
+    }
+    if before.slider(Slider::Volume) != after.slider(Slider::Volume) {
+        changed.push(Slider::Volume.id());
+    }
+    if before.muted != after.muted {
+        changed.push("muted");
+    }
+    if before.power_profile != after.power_profile {
+        changed.push("profile");
+    }
+    let schedule = |s: Option<DaySchedule>| s.filter(|s| !s.is_empty());
+    if schedule(before.night_schedule) != schedule(after.night_schedule) {
+        changed.push("schedule night-light");
+    }
+    if schedule(before.dnd_schedule) != schedule(after.dnd_schedule) {
+        changed.push("schedule dnd");
+    }
+    if before.saved_radios() != after.saved_radios() {
+        changed.push("saved-radios");
+    }
+    StateDiff { changed }
+}
+
+/// Read-only inspection of store text for a diagnostics surface:
+/// whether it loads, how many repairs/pins it carries, and
+/// whether it is already in canonical writer form. Input text is
+/// never quoted back; oversized input is refused by size before
+/// any parsing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoreInspection {
+    pub loads: bool,
+    /// Bounded, input-free reason when `loads` is false.
+    pub error: Option<&'static str>,
+    pub repairs: usize,
+    pub tray_pins: usize,
+    /// True when re-serializing the loaded state reproduces the
+    /// input byte for byte (no rewrite would change anything).
+    pub canonical: bool,
+    pub summary: String,
+}
+
+pub fn inspect_store_text(text: &str) -> StoreInspection {
+    if text.len() > MAX_STORE_BYTES {
+        return StoreInspection {
+            loads: false,
+            error: Some("store exceeds the size cap"),
+            repairs: 0,
+            tray_pins: 0,
+            canonical: false,
+            summary: "Store does not load: exceeds the size cap".into(),
+        };
+    }
+    match deserialize_with_tray_pins(text) {
+        Ok((state, repairs, pins)) => {
+            let canonical = serialize_with_tray_pins(&state, &pins) == text;
+            let summary = format!(
+                "Store loads with {} repair{}, {} tray pin{}, {}",
+                repairs.len(),
+                if repairs.len() == 1 { "" } else { "s" },
+                pins.len(),
+                if pins.len() == 1 { "" } else { "s" },
+                if canonical {
+                    "already canonical"
+                } else {
+                    "would be rewritten on save"
+                }
+            );
+            StoreInspection {
+                loads: true,
+                error: None,
+                repairs: repairs.len(),
+                tray_pins: pins.len(),
+                canonical,
+                summary,
+            }
+        }
+        Err(_) => StoreInspection {
+            loads: false,
+            error: Some("missing or unsupported store header"),
+            repairs: 0,
+            tray_pins: 0,
+            canonical: false,
+            summary: "Store does not load: missing or unsupported header".into(),
+        },
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    #[test]
+    fn scope_diff_names_only_and_forged_slider_is_no_change() {
+        let before = QuickState::default();
+        let mut after = before.clone();
+        after.dnd = true;
+        after.brightness = 200; // representable value still differs from 70
+        after.muted = true;
+        after.battery = None;
+        let diff = diff_states(&before, &after);
+        assert_eq!(diff.changed, vec!["dnd", "brightness", "muted"]);
+        assert!(diff.summary().contains("3 persisted settings changed"));
+        let mut forged = before.clone();
+        forged.volume = 100;
+        let mut stored = before.clone();
+        stored.volume = 250; // clamps to the same 100
+        assert!(diff_states(&forged, &stored).is_empty());
+        assert!(diff_states(&before, &before).is_empty());
+    }
+
+    #[test]
+    fn scope_inspect_canonical_repairs_and_refusals() {
+        let state = QuickState::default();
+        let text = serialize(&state);
+        let ok = inspect_store_text(&text);
+        assert!(ok.loads && ok.canonical && ok.repairs == 0, "{ok:?}");
+        let messy = format!("{text}toggle bogus on\n");
+        let insp = inspect_store_text(&messy);
+        assert!(
+            insp.loads && !insp.canonical && insp.repairs >= 1,
+            "{insp:?}"
+        );
+        let bad = inspect_store_text("not a store\ntoggle wifi on\n");
+        assert!(!bad.loads && bad.error.is_some());
+        assert!(!bad.summary.contains("toggle wifi"));
+        let huge = "x".repeat(MAX_STORE_BYTES + 1);
+        let insp = inspect_store_text(&huge);
+        assert!(!insp.loads && insp.error == Some("store exceeds the size cap"));
+    }
+}
