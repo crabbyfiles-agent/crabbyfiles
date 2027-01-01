@@ -1201,3 +1201,156 @@ mod remy_2610_tests {
         assert!(health.empty_notes_ids.is_empty());
     }
 }
+
+// ---- scope: board search + selection announcement ----
+
+/// One board-search hit, in reading order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoardSearchHit {
+    pub id: u64,
+    /// Spoken label (same wording as the access descriptor).
+    pub label: String,
+    pub kind_title: &'static str,
+    /// 1-based position in reading order.
+    pub position: usize,
+    pub set_size: usize,
+}
+
+/// Type-ahead search over the board for a shell launcher /
+/// keyboard jump: case-insensitive substring over the
+/// sanitised spoken label, kind title and kind id, returned
+/// in reading order. An empty (or all-spoof) query lists the
+/// whole board, so the same call drives a "jump to card"
+/// palette. The query is sanitised and capped before use;
+/// hits come from the bounded access descriptors, so a
+/// forged board cannot expand the result set.
+pub fn board_search(board: &Board, columns: usize, query: &str) -> Vec<BoardSearchHit> {
+    let needle: String = crate::model::sanitise_title(query)
+        .chars()
+        .take(64)
+        .collect::<String>()
+        .to_lowercase();
+    access_descriptors(board, columns)
+        .into_iter()
+        .filter(|d| {
+            needle.is_empty()
+                || d.label.to_lowercase().contains(&needle)
+                || d.data_source.to_lowercase().contains(&needle)
+                || board
+                    .get(d.id)
+                    .map(|w| {
+                        w.kind.title().to_lowercase().contains(&needle)
+                            || w.kind.id().contains(&needle)
+                    })
+                    .unwrap_or(false)
+        })
+        .map(|d| BoardSearchHit {
+            id: d.id,
+            label: d.label,
+            kind_title: board.get(d.id).map(|w| w.kind.title()).unwrap_or("Widget"),
+            position: d.position,
+            set_size: d.set_size,
+        })
+        .collect()
+}
+
+/// Next hit after `current` for repeated type-ahead / F3-style
+/// cycling, wrapping at the end. A stale or non-hit current
+/// lands on the first hit; no hits is `None`.
+pub fn next_search_hit(
+    board: &Board,
+    columns: usize,
+    query: &str,
+    current: Option<u64>,
+) -> Option<u64> {
+    let hits = board_search(board, columns, query);
+    let first = hits.first()?;
+    match current.and_then(|id| hits.iter().position(|h| h.id == id)) {
+        Some(pos) => Some(hits[(pos + 1) % hits.len()].id),
+        None => Some(first.id),
+    }
+}
+
+/// Spoken announcement for a selection change, built from the
+/// same descriptor a screen reader sees, so the shell never
+/// announces a different name/position than the card carries.
+/// `None` for an id that is not on the board.
+pub fn selection_announcement(board: &Board, columns: usize, id: u64) -> Option<String> {
+    let d = access_descriptors(board, columns)
+        .into_iter()
+        .find(|d| d.id == id)?;
+    Some(format!(
+        "{}, {} of {}, row {}, column {}, {}. {} {}",
+        d.label,
+        d.position,
+        d.set_size,
+        d.grid_row,
+        d.grid_col,
+        d.size_label,
+        d.description,
+        d.refresh_label
+    ))
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+    use crate::model::{WidgetKind, WidgetSize};
+
+    fn board_with_titles() -> (Board, u64, u64, u64) {
+        let mut board = Board::new();
+        let clock = board.add(WidgetKind::Clock).unwrap();
+        board.resize(clock, WidgetSize::Small).unwrap();
+        let notes = board.add(WidgetKind::Notes).unwrap();
+        board.resize(notes, WidgetSize::Small).unwrap();
+        let weather = board.add(WidgetKind::Weather).unwrap();
+        board.resize(weather, WidgetSize::Small).unwrap();
+        board.get_mut(notes).unwrap().config.title = "Trip packing".into();
+        (board, clock, notes, weather)
+    }
+
+    #[test]
+    fn search_matches_label_kind_and_id_in_reading_order() {
+        let (board, clock, notes, weather) = board_with_titles();
+        let all = board_search(&board, 4, "");
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].position, 1);
+        assert_eq!(all[0].set_size, 3);
+        // Custom title, case-insensitive.
+        let hits = board_search(&board, 4, "PACKING");
+        assert_eq!(hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![notes]);
+        assert!(hits[0].label.contains("Trip packing"), "{}", hits[0].label);
+        // Kind title and kind id both match.
+        assert_eq!(board_search(&board, 4, "weather")[0].id, weather);
+        assert_eq!(board_search(&board, 4, "clock")[0].id, clock);
+        assert!(board_search(&board, 4, "no-such-card").is_empty());
+        assert!(board_search(&Board::new(), 4, "clock").is_empty());
+    }
+
+    #[test]
+    fn search_query_is_sanitised_and_capped() {
+        let (board, clock, _, _) = board_with_titles();
+        // Bidi/control padding cannot hide or fake a match.
+        let hits = board_search(&board, 4, "\u{202e}clo\u{200b}ck\u{0007}");
+        assert_eq!(hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![clock]);
+        // A huge query is capped, not scanned whole per card.
+        let huge = "x".repeat(100_000);
+        assert!(board_search(&board, 4, &huge).is_empty());
+    }
+
+    #[test]
+    fn next_hit_cycles_and_announcement_matches_descriptor() {
+        let (board, clock, notes, weather) = board_with_titles();
+        assert_eq!(next_search_hit(&board, 4, "", None), Some(clock));
+        assert_eq!(next_search_hit(&board, 4, "", Some(clock)), Some(notes));
+        assert_eq!(next_search_hit(&board, 4, "", Some(weather)), Some(clock));
+        // Stale current recovers to the first hit.
+        assert_eq!(next_search_hit(&board, 4, "", Some(999_999)), Some(clock));
+        assert_eq!(next_search_hit(&board, 4, "zzz", None), None);
+        let spoken = selection_announcement(&board, 4, notes).unwrap();
+        assert!(spoken.contains("Trip packing"), "{spoken}");
+        assert!(spoken.contains("2 of 3"), "{spoken}");
+        assert!(spoken.contains("row 1, column 2"), "{spoken}");
+        assert_eq!(selection_announcement(&board, 4, 999_999), None);
+    }
+}
