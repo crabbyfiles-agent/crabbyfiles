@@ -3352,6 +3352,56 @@ and does not imply that every planned asset shipped.
       owed, so this box stays unchecked;
       the icon-cache `index.theme` gap
       named earlier also remains.)
+      (2027-01-01 network-connect-loopback-depth
+      proof, main `429d21071`: offline
+      release `crabbyfiles` (cargo-fresh)
+      under Xvfb 1280x800, fresh HOME,
+      wizard suppressed, index/nearby/watch
+      disabled, scratch fixture
+      `alpha.txt`/`beta.txt` plus a
+      loopback-only WebDAV server in the
+      scratch probe serving a PROPFIND
+      multistatus with `remotefile.txt` and
+      `remotedir/` entries, synthetic X11
+      `XSendEvent` keys, raw-frame SHA-256
+      hashes (ffmpeg x11grab, grayscale),
+      server-side request recording and
+      on-disk assertions, run twice with
+      identical outcomes, 13/13 checks
+      both runs — baseline frame stable,
+      command palette opened, typing
+      "Connect to Network Location" and
+      Enter opened the dialog, typing
+      `dav://127.0.0.1:<port>/dav/` changed
+      the frame, Enter actually connected:
+      the server externally recorded
+      `PROPFIND /dav/ HTTP/1.1` with
+      `Depth: 1`, the remote listing frame
+      was distinct from baseline, dialog
+      and typed frames, the saved
+      connection persisted externally in
+      scratch HOME
+      `.config/crabbyfiles/network.toml`,
+      Down selection changed the frame, F5
+      refresh issued a second PROPFIND
+      recorded by the server and settled
+      distinct from baseline, Escape
+      disconnected (frame changed), fixture
+      byte-identical, alive at end (RSS
+      24,256 / 29,396 kB). This closes the
+      actually-connecting gap named in the
+      network-connect-dialog proof
+      (#3154); loopback WebDAV only, so
+      the LAN box stays unchecked and real
+      LAN/SMB/SFTP servers remain owed.
+      Frame hashes differ between runs
+      because the scratch path shown in
+      the window differs; outcomes are the
+      identical part. Hands-on smoke in a
+      real desktop session is still owed,
+      so this box stays unchecked; the
+      icon-cache `index.theme` gap named
+      earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
