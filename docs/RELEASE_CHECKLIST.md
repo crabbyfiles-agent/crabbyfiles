@@ -2317,6 +2317,44 @@ and does not imply that every planned asset shipped.
       owed, so this box stays unchecked;
       the icon-cache `index.theme` gap
       named earlier also remains.)
+      (2027-01-01 tabs-depth proof, main
+      `d51875d76`: offline release
+      `crabbyfiles` (cargo-fresh) under
+      Xvfb 1280x800, fresh HOME, wizard
+      suppressed, index/nearby/watch
+      disabled, `alpha.txt`/`beta.txt`/
+      `sub/inner.txt` fixture, synthetic
+      X11 `XSendEvent` keys, raw-frame
+      SHA-256 hashes (ffmpeg x11grab,
+      grayscale) and on-disk assertions,
+      run twice with identical outcomes,
+      9/9 checks both runs — baseline
+      frame stable across two captures,
+      Ctrl+T opened a second tab (frame
+      changed), typeahead plus Enter
+      navigated that tab into `sub`
+      (frame changed), Ctrl+Tab switched
+      back to the first tab (frame
+      distinct from `sub`), Ctrl+Tab
+      again switched forward (frame
+      distinct from both the first tab
+      and the initial `sub` navigation
+      frame), Ctrl+W closed the second
+      tab (frame changed), Ctrl+Shift+T
+      reopened it restoring the exact
+      switch-forward frame hash, fixture
+      byte-identical, alive at end (RSS
+      28,568 / 28,628 kB). Frame hashes
+      differ between runs because the
+      scratch path shown in the window
+      differs; outcomes are the identical
+      part. Tab pinning/locking and
+      pointer tab clicks were not
+      exercised here. Hands-on smoke in
+      a real desktop session is still
+      owed, so this box stays unchecked;
+      the icon-cache `index.theme` gap
+      named earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
