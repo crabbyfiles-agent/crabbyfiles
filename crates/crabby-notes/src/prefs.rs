@@ -341,15 +341,20 @@ impl NotesPrefs {
                 continue;
             }
             if seen.contains(&key) {
-                return Err(format!("duplicate prefs key {key:?}"));
+                return Err(format!(
+                    "duplicate prefs key {key:?}",
+                    key = crate::bounded::bounded_echo(key)
+                ));
             }
             seen.push(key);
             match key {
                 "theme" => {
-                    prefs.theme = Some(
-                        ThemePref::parse(value)
-                            .ok_or_else(|| format!("invalid theme {value:?}"))?,
-                    )
+                    prefs.theme = Some(ThemePref::parse(value).ok_or_else(|| {
+                        format!(
+                            "invalid theme {value:?}",
+                            value = crate::bounded::bounded_echo(value)
+                        )
+                    })?)
                 }
                 "sort" => {
                     // Exact ids only: SortOrder::parse is lenient
@@ -358,17 +363,24 @@ impl NotesPrefs {
                         SortOrder::all()
                             .into_iter()
                             .find(|o| o.id() == value)
-                            .ok_or_else(|| format!("invalid sort {value:?}"))?,
+                            .ok_or_else(|| {
+                                format!(
+                                    "invalid sort {value:?}",
+                                    value = crate::bounded::bounded_echo(value)
+                                )
+                            })?,
                     )
                 }
                 "panel" => {
                     prefs.panel = Some(if value == "none" {
                         None
                     } else {
-                        Some(
-                            PanelPref::parse(value)
-                                .ok_or_else(|| format!("invalid panel {value:?}"))?,
-                        )
+                        Some(PanelPref::parse(value).ok_or_else(|| {
+                            format!(
+                                "invalid panel {value:?}",
+                                value = crate::bounded::bounded_echo(value)
+                            )
+                        })?)
                     })
                 }
                 "view" => prefs.view = Some(parse_view(value)?),
@@ -378,7 +390,12 @@ impl NotesPrefs {
                         "fr" => Locale::Fr,
                         "de" => Locale::De,
                         "es" => Locale::Es,
-                        _ => return Err(format!("invalid locale {value:?}")),
+                        _ => {
+                            return Err(format!(
+                                "invalid locale {value:?}",
+                                value = crate::bounded::bounded_echo(value)
+                            ))
+                        }
                     })
                 }
                 "selected" => {
@@ -389,16 +406,23 @@ impl NotesPrefs {
                     })
                 }
                 "window" => {
-                    prefs.window = Some(
-                        WindowSize::parse(value)
-                            .ok_or_else(|| format!("invalid window {value:?}"))?,
-                    )
+                    prefs.window = Some(WindowSize::parse(value).ok_or_else(|| {
+                        format!(
+                            "invalid window {value:?}",
+                            value = crate::bounded::bounded_echo(value)
+                        )
+                    })?)
                 }
                 "list-scroll" => {
                     let scroll = parse_canonical_u32(value)
                         .map(|v| v as usize)
                         .filter(|v| *v <= MAX_LIST_SCROLL)
-                        .ok_or_else(|| format!("invalid list-scroll {value:?}"))?;
+                        .ok_or_else(|| {
+                            format!(
+                                "invalid list-scroll {value:?}",
+                                value = crate::bounded::bounded_echo(value)
+                            )
+                        })?;
                     prefs.list_scroll = Some(scroll);
                 }
                 _ => unreachable!(),
@@ -436,9 +460,17 @@ fn parse_id(value: &str) -> Result<Id, String> {
         || !value.bytes().all(|b| b.is_ascii_digit())
         || (value.len() > 1 && value.starts_with('0'))
     {
-        return Err(format!("invalid id {value:?}"));
+        return Err(format!(
+            "invalid id {value:?}",
+            value = crate::bounded::bounded_echo(value)
+        ));
     }
-    let id: Id = value.parse().map_err(|_| format!("invalid id {value:?}"))?;
+    let id: Id = value.parse().map_err(|_| {
+        format!(
+            "invalid id {value:?}",
+            value = crate::bounded::bounded_echo(value)
+        )
+    })?;
     if id == 0 {
         return Err("id must be positive".into());
     }
@@ -464,11 +496,17 @@ fn parse_view(value: &str) -> Result<View, String> {
                     || normalize_tag(tag) != tag
                     || tag.contains(['=', '\t'])
                 {
-                    return Err(format!("invalid tag view {value:?}"));
+                    return Err(format!(
+                        "invalid tag view {value:?}",
+                        value = crate::bounded::bounded_echo(value)
+                    ));
                 }
                 Ok(View::Tag(tag.to_string()))
             } else {
-                Err(format!("invalid view {value:?}"))
+                Err(format!(
+                    "invalid view {value:?}",
+                    value = crate::bounded::bounded_echo(value)
+                ))
             }
         }
     }
@@ -553,6 +591,17 @@ mod tests {
             list_scroll: Some(17),
             preserved: vec!["future-key=whatever".into(), "future record".into()],
         }
+    }
+
+    #[test]
+    fn hostile_value_echoes_are_bounded() {
+        // Under the whole-prefs byte cap, over the echo cap.
+        let huge = "z".repeat(500);
+        let err = NotesPrefs::parse(&format!("{HEADER}\ntheme={huge}\n")).unwrap_err();
+        assert!(err.chars().count() < 200, "bounded: {}", err.len());
+        assert!(err.contains('…'));
+        let err = NotesPrefs::parse(&format!("{HEADER}\ntheme=nope\n")).unwrap_err();
+        assert!(err.contains("\"nope\""), "{err}");
     }
 
     #[test]

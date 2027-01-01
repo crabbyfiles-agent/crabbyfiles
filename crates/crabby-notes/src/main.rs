@@ -1307,7 +1307,7 @@ impl App {
         self.sync_buffers();
         self.status = format!(
             "Saved search {}: {} matching note(s), live as notes change.",
-            saved.name,
+            crabby_notes::bounded::bounded_echo_plain(&saved.name),
             ids.len()
         );
     }
@@ -1342,7 +1342,10 @@ impl App {
         let succeeded = if let Some(id) = self.saved_rename {
             match self.store.rename_saved_search(id, &name, now) {
                 Ok(()) => {
-                    self.after_change(format!("Saved search renamed to {}.", name.trim()));
+                    self.after_change(format!(
+                        "Saved search renamed to {}.",
+                        crabby_notes::bounded::bounded_echo_plain(name.trim())
+                    ));
                     true
                 }
                 Err(e) => {
@@ -1356,7 +1359,7 @@ impl App {
                     self.active_saved = Some(id);
                     self.after_change(format!(
                         "Saved search {} added to the sidebar.",
-                        name.trim()
+                        crabby_notes::bounded::bounded_echo_plain(name.trim())
                     ));
                     self.active_saved = Some(id);
                     true
@@ -1583,7 +1586,8 @@ impl App {
                     self.sync_buffers();
                     self.panel = Some(Panel::Library);
                     self.status = format!(
-                        "Export the {name} notebook's live notes as markdown from Library."
+                        "Export the {name} notebook's live notes as markdown from Library.",
+                        name = crabby_notes::bounded::bounded_echo_plain(name)
                     );
                 }
             }
@@ -1690,7 +1694,10 @@ impl App {
                     self.query.clear();
                     self.selected = self.visible_ids().first().copied();
                     self.sync_buffers();
-                    self.status = format!("{name} notebook: notes filed under {name}.");
+                    self.status = format!(
+                        "{name} notebook: notes filed under {name}.",
+                        name = crabby_notes::bounded::bounded_echo_plain(name)
+                    );
                 }
             }
             Some("phrase-search") => {
@@ -2077,7 +2084,8 @@ impl App {
                                             self.active_saved = None;
                                         }
                                         self.after_change(format!(
-                                            "Saved search {name} deleted; notes untouched."
+                                            "Saved search {} deleted; notes untouched.",
+                                            crabby_notes::bounded::bounded_echo_plain(&name)
                                         ));
                                     }
                                 } else {
@@ -2108,7 +2116,9 @@ impl App {
                             Ok(changed) => {
                                 let keep = self.selected;
                                 self.after_change(format!(
-                                    "Merged #{from} into #{to} on {changed} note(s); trashed notes untouched."
+                                    "Merged #{from} into #{to} on {changed} note(s); trashed notes untouched.",
+                                    from = crabby_notes::bounded::bounded_echo_plain(from),
+                                    to = crabby_notes::bounded::bounded_echo_plain(to)
                                 ));
                                 self.selected = keep;
                                 self.panel = Some(Panel::Health);
@@ -2118,7 +2128,9 @@ impl App {
                     } else {
                         self.health_merge_armed = Some((from.to_string(), to.to_string()));
                         self.status = format!(
-                            "Merge #{from} into #{to}? Click the same suggestion again to confirm."
+                            "Merge #{from} into #{to}? Click the same suggestion again to confirm.",
+                            from = crabby_notes::bounded::bounded_echo_plain(from),
+                            to = crabby_notes::bounded::bounded_echo_plain(to)
                         );
                         self.panel = Some(Panel::Health);
                     }
@@ -2171,7 +2183,7 @@ impl App {
                     self.reminder_input = self.picker.format_input();
                     self.status = format!(
                         "Picked {} UTC. Set custom reminder applies it.",
-                        self.reminder_input
+                        crabby_notes::bounded::bounded_echo_plain(&self.reminder_input)
                     );
                 } else {
                     self.status = "That date is outside the reminder range (1970 to 2100).".into();
@@ -2333,7 +2345,10 @@ impl App {
                                 .and_then(|nb| self.store.notebook(nb))
                                 .map(|nb| nb.name.clone())
                                 .unwrap_or_else(|| "Unfiled".into());
-                            self.after_change(format!("Moved to {name}."));
+                            self.after_change(format!(
+                                "Moved to {name}.",
+                                name = crabby_notes::bounded::bounded_echo_plain(name)
+                            ));
                             self.selected = Some(note_id);
                             self.panel = Some(Panel::Organize);
                         }
@@ -2357,13 +2372,17 @@ impl App {
                     let keep = self.selected;
                     self.after_change(format!(
                         "Tag #{tag} removed from {} note(s).",
-                        report.notes_changed
+                        report.notes_changed,
+                        tag = crabby_notes::bounded::bounded_echo_plain(&tag)
                     ));
                     self.selected = keep.filter(|id| self.store.note(*id).is_some());
                     self.panel = Some(Panel::Organize);
                 } else {
                     self.confirm_delete_tag = Some(tag.clone());
-                    self.status = format!("Click Delete again to remove #{tag} from every note.");
+                    self.status = format!(
+                        "Click Delete again to remove #{tag} from every note.",
+                        tag = crabby_notes::bounded::bounded_echo_plain(&tag)
+                    );
                 }
             }
             _ if id.starts_with("notebook-delete:") => {
@@ -2380,7 +2399,8 @@ impl App {
                                 self.view = View::All;
                             }
                             self.after_change(format!(
-                                "Notebook {name} deleted; its notes are now Unfiled."
+                                "Notebook {name} deleted; its notes are now Unfiled.",
+                                name = crabby_notes::bounded::bounded_echo_plain(name)
                             ));
                             self.panel = Some(Panel::Organize);
                         }
@@ -2463,7 +2483,8 @@ impl App {
                                             ", {} missing on disk",
                                             report.attachments_missing.len()
                                         )
-                                    }
+                                    },
+                                    name = crabby_notes::bounded::bounded_echo_plain(&name)
                                 )
                             }
                             Err(e) => self.status = format!("Export notebook failed: {e}"),
@@ -3277,7 +3298,10 @@ impl App {
                 if let Some(id) = self.selected {
                     let tag = self.tag_input.trim().trim_start_matches('#').to_string();
                     if !tag.is_empty() && self.store.add_tag(id, &tag, now_unix()) {
-                        self.after_change(format!("Tag #{tag} added."));
+                        self.after_change(format!(
+                            "Tag #{tag} added.",
+                            tag = crabby_notes::bounded::bounded_echo_plain(&tag)
+                        ));
                         self.selected = Some(id);
                         self.sync_buffers();
                     } else {
@@ -3296,14 +3320,17 @@ impl App {
                             self.view = View::Tag(crabby_notes::model::normalize_tag(&new));
                         }
                         self.after_change(format!(
-                            "Tag #{old} renamed to #{} on {} note(s){}.",
-                            crabby_notes::model::normalize_tag(&new),
+                            "Tag #{old} renamed to #{new_tag} on {} note(s){}.",
                             report.notes_changed,
                             if report.merged > 0 {
                                 format!(" ({} merged)", report.merged)
                             } else {
                                 String::new()
-                            }
+                            },
+                            old = crabby_notes::bounded::bounded_echo_plain(&old),
+                            new_tag = crabby_notes::bounded::bounded_echo_plain(
+                                crabby_notes::model::normalize_tag(&new)
+                            )
                         ));
                     } else {
                         self.status = "Tag not renamed (empty, unchanged, or not in use).".into();
@@ -7126,17 +7153,24 @@ fn parse_args() -> Result<Args, String> {
                     "light" => ThemeKind::Light,
                     "dark" => ThemeKind::Dark,
                     "glass" => ThemeKind::Glass,
-                    _ => return Err(format!("unknown theme {v:?} (light|dark|glass)")),
+                    _ => {
+                        return Err(format!(
+                            "unknown theme {v:?} (light|dark|glass)",
+                            v = crabby_notes::bounded::bounded_echo(v)
+                        ))
+                    }
                 });
             }
             "--render" => a.render = Some(value(&mut it, "--render")?),
             "--store" => a.store = Some(PathBuf::from(value(&mut it, "--store")?)),
             "--locale" => {
                 let v = value(&mut it, "--locale")?;
-                a.locale = Some(
-                    Locale::parse(&v)
-                        .ok_or_else(|| format!("unknown locale {v:?} (en|fr|de|es)"))?,
-                );
+                a.locale = Some(Locale::parse(&v).ok_or_else(|| {
+                    format!(
+                        "unknown locale {v:?} (en|fr|de|es)",
+                        v = crabby_notes::bounded::bounded_echo(v)
+                    )
+                })?);
             }
             "--window" => {
                 let v = value(&mut it, "--window")?;
@@ -7146,7 +7180,8 @@ fn parse_args() -> Result<Args, String> {
                         crabby_notes::MIN_WINDOW_WIDTH,
                         crabby_notes::MIN_WINDOW_HEIGHT,
                         crabby_notes::MAX_WINDOW_DIMENSION,
-                        crabby_notes::MAX_WINDOW_DIMENSION
+                        crabby_notes::MAX_WINDOW_DIMENSION,
+                        v = crabby_notes::bounded::bounded_echo(v)
                     )
                 })?);
             }
@@ -7167,20 +7202,31 @@ fn parse_args() -> Result<Args, String> {
             }
             "--reminder-interval-secs" => {
                 let v = value(&mut it, "--reminder-interval-secs")?;
-                a.reminder_interval_secs = v
-                    .parse()
-                    .map_err(|_| format!("invalid --reminder-interval-secs {v:?} (5 to 3600)"))?;
+                a.reminder_interval_secs = v.parse().map_err(|_| {
+                    format!(
+                        "invalid --reminder-interval-secs {v:?} (5 to 3600)",
+                        v = crabby_notes::bounded::bounded_echo(v)
+                    )
+                })?;
             }
             "--catch-up-days" => {
                 let v = value(&mut it, "--catch-up-days")?;
-                a.catch_up_days = v
-                    .parse()
-                    .map_err(|_| format!("invalid --catch-up-days {v:?} (0 to 365)"))?;
+                a.catch_up_days = v.parse().map_err(|_| {
+                    format!(
+                        "invalid --catch-up-days {v:?} (0 to 365)",
+                        v = crabby_notes::bounded::bounded_echo(v)
+                    )
+                })?;
             }
             "--include-excerpt" => a.include_excerpt = true,
             "--generic-title" => a.generic_title = true,
             "--dry-run" => a.dry_run = true,
-            other => return Err(format!("unknown argument {other:?} (try --help)")),
+            other => {
+                return Err(format!(
+                    "unknown argument {other:?} (try --help)",
+                    other = crabby_notes::bounded::bounded_echo(other)
+                ))
+            }
         }
     }
     Ok(a)
@@ -7609,7 +7655,10 @@ fn main() {
             Ok(v) => match suite::parse_render_size(&v) {
                 Some(size) => size,
                 None => {
-                    eprintln!("invalid CRABBY_NOTES_RENDER_SIZE {v:?} (want WxH)");
+                    eprintln!(
+                        "invalid CRABBY_NOTES_RENDER_SIZE {v:?} (want WxH)",
+                        v = crabby_notes::bounded::bounded_echo(v)
+                    );
                     std::process::exit(2);
                 }
             },
@@ -7937,6 +7986,229 @@ mod gui_wiring_tests {
             None,
             true,
         )
+    }
+
+    #[test]
+    fn gui_status_echoes_bound_hostile_names_tags_and_reminder() {
+        // Short values stand verbatim on the plain status surface.
+        let mut app = demo_app();
+        app.apply_render_state(Some("notebook"));
+        assert_eq!(app.status, "Work notebook: notes filed under Work.");
+        app.apply_render_state(Some("export-notebook"));
+        assert_eq!(
+            app.status,
+            "Export the Work notebook's live notes as markdown from Library."
+        );
+        let mut app = demo_app();
+        app.selected = app.store.notes.iter().find(|n| !n.trashed).map(|n| n.id);
+        app.focus = Focus::Tag;
+        app.tag_input = "fresh".into();
+        app.confirm_field();
+        assert_eq!(app.status, "Tag #fresh added.");
+
+        // Hostile notebook name: notebook view, export prompt,
+        // move, delete, and export result all bound the echo.
+        let hostile_name = "n".repeat(5_000);
+        let bounded_name = format!("{}…", "n".repeat(128));
+        for state in ["notebook", "export-notebook"] {
+            let mut app = demo_app();
+            for nb in &mut app.store.notebooks {
+                nb.name = hostile_name.clone();
+            }
+            app.apply_render_state(Some(state));
+            assert!(app.status.contains(&bounded_name), "{}", app.status);
+            assert!(!app.status.contains(&"n".repeat(129)), "{}", app.status);
+        }
+        let mut app = demo_app();
+        for nb in &mut app.store.notebooks {
+            nb.name = hostile_name.clone();
+        }
+        let nb_id = app.store.notebooks[0].id;
+        app.selected = app.store.notes.iter().find(|n| !n.trashed).map(|n| n.id);
+        app.panel_action(&format!("move:{nb_id}"));
+        assert_eq!(app.status, format!("Moved to {bounded_name}."));
+        let mut app = demo_app();
+        for nb in &mut app.store.notebooks {
+            nb.name = hostile_name.clone();
+        }
+        let nb_id = app.store.notebooks[0].id;
+        app.panel_action(&format!("notebook-delete:{nb_id}"));
+        app.panel_action(&format!("notebook-delete:{nb_id}"));
+        assert_eq!(
+            app.status,
+            format!("Notebook {bounded_name} deleted; its notes are now Unfiled.")
+        );
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-notes-gui-export-hostile-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = demo_app();
+        for nb in &mut app.store.notebooks {
+            nb.name = hostile_name.clone();
+        }
+        app.view = View::Notebook(app.store.notebooks[0].id);
+        app.store_path = Some(dir.join("store.txt"));
+        app.panel_action("export-notebook");
+        assert!(app.status.contains(&bounded_name), "{}", app.status);
+        assert!(!app.status.contains(&"n".repeat(129)), "{}", app.status);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Hostile tags: add, delete confirm/result, merge
+        // confirm/result, and rename bound every echo.
+        let hostile_tag = "t".repeat(5_000);
+        let bounded_tag = format!("{}…", "t".repeat(128));
+        let mut app = demo_app();
+        app.selected = app.store.notes.iter().find(|n| !n.trashed).map(|n| n.id);
+        app.focus = Focus::Tag;
+        app.tag_input = hostile_tag.clone();
+        app.confirm_field();
+        assert_eq!(app.status, format!("Tag #{bounded_tag} added."));
+        let mut app = demo_app();
+        app.panel_action(&format!("tag-delete:{hostile_tag}"));
+        assert_eq!(
+            app.status,
+            format!("Click Delete again to remove #{bounded_tag} from every note.")
+        );
+        app.panel_action(&format!("tag-delete:{hostile_tag}"));
+        assert!(
+            app.status
+                .starts_with(&format!("Tag #{bounded_tag} removed from ")),
+            "{}",
+            app.status
+        );
+        let from = "a".repeat(5_000);
+        let to = "b".repeat(5_000);
+        let mut app = demo_app();
+        if let Some(note) = app.store.notes.iter_mut().find(|n| !n.trashed) {
+            note.tags = vec![from.clone()];
+        }
+        app.panel_action(&format!("tagmerge:{from}>{to}"));
+        assert!(
+            app.status.contains(&format!("#{}…", "a".repeat(128))),
+            "{}",
+            app.status
+        );
+        assert!(
+            app.status.contains(&format!("#{}…", "b".repeat(128))),
+            "{}",
+            app.status
+        );
+        assert!(!app.status.contains(&"a".repeat(129)), "{}", app.status);
+        app.panel_action(&format!("tagmerge:{from}>{to}"));
+        assert!(app.status.starts_with("Merged #"), "{}", app.status);
+        assert!(!app.status.contains(&"a".repeat(129)), "{}", app.status);
+        assert!(!app.status.contains(&"b".repeat(129)), "{}", app.status);
+        let old = "o".repeat(5_000);
+        let mut app = demo_app();
+        if let Some(note) = app.store.notes.iter_mut().find(|n| !n.trashed) {
+            note.tags = vec![old.clone()];
+        }
+        app.tag_rename = Some(old);
+        app.tag_input = "p".repeat(5_000);
+        app.focus = Focus::TagRename;
+        app.confirm_field();
+        assert!(
+            app.status.contains(&format!("#{}…", "o".repeat(128))),
+            "{}",
+            app.status
+        );
+        assert!(
+            app.status.contains(&format!("#{}…", "p".repeat(128))),
+            "{}",
+            app.status
+        );
+        assert!(!app.status.contains(&"o".repeat(129)), "{}", app.status);
+        assert!(!app.status.contains(&"p".repeat(129)), "{}", app.status);
+
+        // Reminder: a hostile typed value never reaches the
+        // status line; the picker value stands verbatim.
+        let mut app = demo_app();
+        app.reminder_input = "r".repeat(5_000);
+        app.panel_action("picker:hour-up");
+        assert!(!app.status.contains("rrr"), "{}", app.status);
+        assert_eq!(
+            app.status,
+            format!(
+                "Picked {} UTC. Set custom reminder applies it.",
+                app.reminder_input
+            )
+        );
+    }
+
+    #[test]
+    fn gui_status_echoes_escape_hostile_controls() {
+        // Notebook-name status: newline/ESC in the name are
+        // escaped, never raw, on the plain status surface.
+        let mut app = demo_app();
+        for nb in &mut app.store.notebooks {
+            nb.name = "Work\nForged\u{1b}[31m".into();
+        }
+        app.apply_render_state(Some("notebook"));
+        assert!(!app.status.contains('\n'), "{:?}", app.status);
+        assert!(!app.status.contains('\u{1b}'), "{:?}", app.status);
+        assert!(app.status.contains("Work\\nForged"), "{:?}", app.status);
+
+        // Tag status: delete confirm escapes controls.
+        let mut app = demo_app();
+        app.panel_action("tag-delete:fresh\nForged\u{1b}[31m");
+        assert!(!app.status.contains('\n'), "{:?}", app.status);
+        assert!(!app.status.contains('\u{1b}'), "{:?}", app.status);
+        assert!(app.status.contains("#fresh\\nForged"), "{:?}", app.status);
+
+        // Tag-merge confirm and result escape controls.
+        let from = "old-forged\u{1b}[31m";
+        let to = "new\rForged";
+        let mut app = demo_app();
+        if let Some(note) = app.store.notes.iter_mut().find(|n| !n.trashed) {
+            note.tags = vec![from.to_string()];
+        }
+        app.panel_action(&format!("tagmerge:{from}>{to}"));
+        assert!(!app.status.contains('\n'), "{:?}", app.status);
+        assert!(!app.status.contains('\u{1b}'), "{:?}", app.status);
+        assert!(app.status.contains("#old-forged"), "{:?}", app.status);
+        app.panel_action(&format!("tagmerge:{from}>{to}"));
+        assert!(app.status.starts_with("Merged #"), "{:?}", app.status);
+        assert!(!app.status.contains('\n'), "{:?}", app.status);
+        assert!(!app.status.contains('\u{1b}'), "{:?}", app.status);
+        assert!(!app.status.contains('\r'), "{:?}", app.status);
+
+        // Separator / bidi-mark / invisible-format neighbours
+        // escape on the notebook-name status surface too, and
+        // an apostrophe-bearing benign name stands verbatim.
+        let mut app = demo_app();
+        for nb in &mut app.store.notebooks {
+            nb.name = "Work\u{2028}Forged\u{2029}\u{61c}\u{e0001}".into();
+        }
+        app.apply_render_state(Some("notebook"));
+        for raw in ['\u{2028}', '\u{2029}', '\u{61c}', '\u{e0001}'] {
+            assert!(!app.status.contains(raw), "{:?}", app.status);
+        }
+        assert!(app.status.contains("Work"), "{:?}", app.status);
+        let mut app = demo_app();
+        for nb in &mut app.store.notebooks {
+            nb.name = "Ada's notebook".into();
+        }
+        app.apply_render_state(Some("notebook"));
+        assert!(app.status.contains("Ada's notebook"), "{:?}", app.status);
+
+        // Saved-search status: separator/bidi/invisible
+        // characters in the name escape on open, and a
+        // benign name stands verbatim.
+        let mut app = demo_app();
+        let saved_id = app.store.saved_searches[0].id;
+        app.store.saved_searches[0].name = "Work\u{2028}Forged\u{202e}\u{e0001}".into();
+        app.activate(&format!("saved:{saved_id}"));
+        for raw in ['\u{2028}', '\u{202e}', '\u{e0001}'] {
+            assert!(!app.status.contains(raw), "{:?}", app.status);
+        }
+        assert!(app.status.contains("Work"), "{:?}", app.status);
+        let mut app = demo_app();
+        let saved_id = app.store.saved_searches[0].id;
+        app.store.saved_searches[0].name = "Ada's search".into();
+        app.activate(&format!("saved:{saved_id}"));
+        assert!(app.status.contains("Ada's search"), "{:?}", app.status);
     }
 
     #[test]
