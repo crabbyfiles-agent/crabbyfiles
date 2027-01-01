@@ -1574,6 +1574,66 @@ and does not imply that every planned asset shipped.
       unchecked; the icon-cache
       `index.theme` gap named
       earlier also remains.)
+      (2026-12-31 real-binary
+      name-audit-depth partial,
+      main `67521ed3e`: offline
+      release `crabbyfiles`
+      (cargo-fresh) under Xvfb
+      1280x800, fresh HOME, wizard
+      suppressed,
+      index/nearby/watch disabled,
+      fixture with `CON.txt`
+      (reserved device name),
+      `trailing. ` (trailing dot
+      and space), ` leading.txt`
+      (leading space),
+      `bad:name.txt` (invalid
+      character) and a clean
+      `keeper.txt`, synthetic X11
+      `XSendEvent` keys, raw-frame
+      SHA-256 hashes (ffmpeg
+      x11grab, grayscale),
+      external X CLIPBOARD
+      selection reads and on-disk
+      assertions, run twice with
+      identical outcomes, 12/12
+      checks both runs — command
+      palette "Check Filename
+      Portability in Folder"
+      scanned and opened the
+      dialog (frame changed) with
+      nothing renamed, Tab cycled
+      the All/Fixable/Unfixable
+      filters through distinct
+      frames, C copied the report
+      and the external selection
+      read back `scanned 5` with
+      the leading-space,
+      reserved-device and
+      invalid-char issues and
+      their suggestions, F armed
+      fix-all (frame changed) with
+      nothing renamed while armed,
+      F again executed: the four
+      problem names became
+      `CON_.txt`, `trailing`,
+      `leading.txt` and
+      `bad_name.txt` with every
+      file's contents preserved
+      byte-identical and
+      `keeper.txt` intact, Escape
+      closed, alive at end (RSS
+      26,512 / 29,280 kB). Frame
+      hashes differ between runs
+      because the scratch path
+      shown in the window differs;
+      outcomes are the identical
+      part. Hands-on smoke in a
+      real desktop session is
+      still owed, so this box
+      stays unchecked; the
+      icon-cache `index.theme` gap
+      named earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
