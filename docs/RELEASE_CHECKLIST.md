@@ -1833,6 +1833,61 @@ and does not imply that every planned asset shipped.
       unchecked; the icon-cache
       `index.theme` gap named earlier
       also remains.)
+      (2026-12-31 real-binary speed-
+      test-depth partial, main
+      `d53ca7bec`: offline release
+      `crabbyfiles` (cargo-fresh) under
+      Xvfb 1280x800, fresh HOME, wizard
+      suppressed, index/nearby/watch
+      disabled, `alpha.txt`/`beta.txt`
+      fixture, synthetic X11 `XSendEvent`
+      keys, external X CLIPBOARD
+      selection reads, raw-frame
+      SHA-256 hashes (ffmpeg x11grab,
+      grayscale) and on-disk
+      assertions, run twice with
+      identical outcomes, 14/14 checks
+      both runs — baseline frame stable
+      across two captures, command
+      palette query `speed` opened the
+      Speed Test dialog, Enter ran the
+      bounded fixture
+      (`CRABBY_SPEEDTEST_ENTRIES=10000`,
+      `CRABBY_SPEEDTEST_COPY_FILES=1000`),
+      the report frame stabilized, and
+      C copied the measured report to
+      the X CLIPBOARD selection read
+      back externally. Measured run 1 /
+      run 2: folder open 10,000 entries
+      in 58.1 / 76.9 ms median of 3
+      (best 54.9 / 48.9 ms; 172,176 /
+      130,104 entries/s), search
+      `file-0050` over 10,000 names in
+      312 / 310 µs median of 21 (100
+      matches; about 32.0M names/s),
+      small-file copy 1,000 x 4 KiB in
+      50 folders in 157.0 / 112.5 ms
+      (6,371 / 8,889 files/s; 24.9 /
+      34.7 MiB/s; 8 workers), fixture
+      setup 185.3 / 214.8 ms and total
+      535.1 / 550.4 ms. The copied
+      methodology states warm cache,
+      synthetic temp fixtures deleted
+      after, enumerate+metadata+sort
+      before first paint, same-volume
+      parallel copy with no fsync and
+      verification after timing; these
+      are not cold-disk or cross-app
+      comparable numbers. Escape closed
+      the dialog restoring the exact
+      baseline frame hash, fixture
+      files byte-identical, alive at
+      end (RSS 32,748 / 33,704 kB).
+      Hands-on smoke in a real desktop
+      session is still owed, so this box
+      stays unchecked; the icon-cache
+      `index.theme` gap named earlier
+      also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
