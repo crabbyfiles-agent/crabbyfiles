@@ -2481,3 +2481,252 @@ mod refinement_tests {
         assert_eq!(plan.next.stripped, 1);
     }
 }
+
+// ------------------------------------------------------------ result-set diff
+
+/// Scan bound for a hand-built plan's flat list: a real
+/// plan keeps at most [`MAX_TOTAL_CAP`] results, so
+/// anything past this is hostile or corrupt.
+pub const MAX_RESULT_DIFF_SCAN: usize = 256;
+
+/// What happened to the user's selection across a re-plan.
+/// Indices are flat-list positions; no title or id is
+/// echoed back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionOutcome {
+    /// No selection was supplied.
+    None,
+    /// The selected id was over-long or empty and was
+    /// refused before any comparison walked it.
+    Invalid,
+    Kept {
+        index: usize,
+    },
+    Moved {
+        from: usize,
+        to: usize,
+    },
+    Gone,
+}
+
+/// Counts-only diff between the previous and next result
+/// sets, for keeping keyboard focus and the selection
+/// stable while the user types. Duplicate (source, id)
+/// rows resolve first-wins; over-long ids are skipped by
+/// byte length before any string comparison, so a forged
+/// plan cannot turn the diff into unbounded work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResultDiff {
+    pub previous_shown: usize,
+    pub next_shown: usize,
+    pub added: usize,
+    pub removed: usize,
+    pub kept: usize,
+    pub rank_changed: usize,
+    pub duplicates_ignored: usize,
+    pub top_changed: bool,
+    pub selection: SelectionOutcome,
+    /// Flat index the panel should focus next: the
+    /// selection's new home, else the clamped old rank,
+    /// else the top result. `None` when nothing shows.
+    pub suggested_focus: Option<usize>,
+    pub truncated: bool,
+}
+
+/// Valid (source, id, flat index) rows of one plan,
+/// first duplicate wins.
+fn diff_rows<'a>(plan: &'a FederationPlan) -> (Vec<(Source, &'a str, usize)>, usize, bool) {
+    let mut rows: Vec<(Source, &str, usize)> = Vec::new();
+    let mut duplicates = 0usize;
+    let mut truncated = plan.flat.len() > MAX_RESULT_DIFF_SCAN;
+    for (index, result) in plan.flat.iter().take(MAX_RESULT_DIFF_SCAN).enumerate() {
+        // Byte-length refusal first: comparing or hashing
+        // a megabyte id is the unbounded scan the caps
+        // exist to prevent.
+        if result.id.is_empty() || result.id.len() > MAX_FED_ID_CHARS * 4 {
+            truncated = true;
+            continue;
+        }
+        if rows
+            .iter()
+            .any(|(s, id, _)| *s == result.source && *id == result.id.as_str())
+        {
+            duplicates = duplicates.saturating_add(1);
+            continue;
+        }
+        rows.push((result.source, result.id.as_str(), index));
+    }
+    (rows, duplicates, truncated)
+}
+
+/// Diff `next` against `previous`; `selected` is the
+/// (source, id) the user had highlighted, if any.
+pub fn plan_result_diff(
+    previous: &FederationPlan,
+    next: &FederationPlan,
+    selected: Option<(Source, &str)>,
+) -> ResultDiff {
+    let (prev_rows, prev_dupes, prev_trunc) = diff_rows(previous);
+    let (next_rows, next_dupes, next_trunc) = diff_rows(next);
+
+    let find = |rows: &[(Source, &str, usize)], source: Source, id: &str| {
+        rows.iter()
+            .find(|(s, row_id, _)| *s == source && *row_id == id)
+            .map(|(_, _, index)| *index)
+    };
+
+    let (mut added, mut kept, mut rank_changed) = (0usize, 0usize, 0usize);
+    for (source, id, next_index) in &next_rows {
+        match find(&prev_rows, *source, id) {
+            None => added = added.saturating_add(1),
+            Some(prev_index) => {
+                kept = kept.saturating_add(1);
+                if prev_index != *next_index {
+                    rank_changed = rank_changed.saturating_add(1);
+                }
+            }
+        }
+    }
+    let removed = prev_rows.len().saturating_sub(kept);
+
+    let top_changed = match (prev_rows.first(), next_rows.first()) {
+        (None, None) => false,
+        (Some((ps, pid, _)), Some((ns, nid, _))) => ps != ns || pid != nid,
+        _ => true,
+    };
+
+    let (selection, selected_from) = match selected {
+        None => (SelectionOutcome::None, None),
+        Some((_, id)) if id.is_empty() || id.len() > MAX_FED_ID_CHARS * 4 => {
+            (SelectionOutcome::Invalid, None)
+        }
+        Some((source, id)) => {
+            let from = find(&prev_rows, source, id);
+            let to = find(&next_rows, source, id);
+            let outcome = match (from, to) {
+                (Some(f), Some(t)) if f == t => SelectionOutcome::Kept { index: t },
+                (Some(f), Some(t)) => SelectionOutcome::Moved { from: f, to: t },
+                (_, Some(t)) => SelectionOutcome::Kept { index: t },
+                _ => SelectionOutcome::Gone,
+            };
+            (outcome, from)
+        }
+    };
+
+    let suggested_focus = match selection {
+        SelectionOutcome::Kept { index } => Some(index),
+        SelectionOutcome::Moved { to, .. } => Some(to),
+        _ => next_rows.last().map(|(_, _, last)| {
+            let want = selected_from.unwrap_or(0);
+            next_rows
+                .iter()
+                .map(|(_, _, index)| *index)
+                .find(|index| *index >= want)
+                .unwrap_or(*last)
+        }),
+    };
+
+    ResultDiff {
+        previous_shown: prev_rows.len(),
+        next_shown: next_rows.len(),
+        added,
+        removed,
+        kept,
+        rank_changed,
+        duplicates_ignored: prev_dupes.saturating_add(next_dupes),
+        top_changed,
+        selection,
+        suggested_focus,
+        truncated: prev_trunc || next_trunc,
+    }
+}
+
+impl ResultDiff {
+    pub fn summary_lines(&self) -> Vec<String> {
+        vec![format!(
+            "results: {} added, {} removed, {} kept ({} moved){}",
+            self.added,
+            self.removed,
+            self.kept,
+            self.rank_changed,
+            if self.top_changed {
+                ", top changed"
+            } else {
+                ""
+            }
+        )]
+    }
+}
+
+#[cfg(test)]
+mod result_diff_tests {
+    use super::*;
+
+    fn plan(ids: &[&str]) -> FederationPlan {
+        let candidates: Vec<Candidate> = ids
+            .iter()
+            .map(|id| {
+                let mut c = Candidate::new(Source::Apps, *id, format!("App {id}"));
+                // Browse (empty query) shows pinned + recent.
+                c.pinned = true;
+                c
+            })
+            .collect();
+        plan_federation(
+            "",
+            &candidates,
+            &PrivacyPolicy::default(),
+            Caps::default(),
+            1_000,
+        )
+    }
+
+    #[test]
+    fn diff_counts_added_removed_and_rank_moves() {
+        let prev = plan(&["alpha", "beta", "gamma"]);
+        let next = plan(&["beta", "delta", "gamma"]);
+        let d = plan_result_diff(&prev, &next, Some((Source::Apps, "beta")));
+        assert_eq!((d.added, d.removed, d.kept), (1, 1, 2));
+        assert!(d.top_changed);
+        // Browse order is deterministic; beta either kept
+        // or moved, but must land on its next flat index.
+        let beta_next = next
+            .flat
+            .iter()
+            .position(|r| r.id == "beta")
+            .expect("beta shown");
+        assert_eq!(d.suggested_focus, Some(beta_next));
+        assert!(matches!(
+            d.selection,
+            SelectionOutcome::Kept { .. } | SelectionOutcome::Moved { .. }
+        ));
+    }
+
+    #[test]
+    fn gone_selection_clamps_focus_to_a_shown_row() {
+        let prev = plan(&["alpha", "beta", "gamma"]);
+        let next = plan(&["alpha"]);
+        let d = plan_result_diff(&prev, &next, Some((Source::Apps, "gamma")));
+        assert_eq!(d.selection, SelectionOutcome::Gone);
+        assert_eq!(d.suggested_focus, Some(0));
+        let empty = plan(&[]);
+        let d = plan_result_diff(&prev, &empty, None);
+        assert_eq!(d.suggested_focus, None);
+        assert!(d.top_changed);
+    }
+
+    #[test]
+    fn forged_plan_flood_and_megabyte_ids_are_bounded() {
+        let mut prev = plan(&["alpha"]);
+        let row = prev.flat[0].clone();
+        prev.flat = vec![row; 100_000];
+        let mut next = plan(&["alpha", "beta"]);
+        next.flat[1].id = "x".repeat(1_000_000);
+        let d = plan_result_diff(&prev, &next, Some((Source::Apps, &"y".repeat(1_000_000))));
+        assert!(d.truncated);
+        assert_eq!(d.previous_shown, 1);
+        assert_eq!(d.duplicates_ignored, MAX_RESULT_DIFF_SCAN - 1);
+        assert_eq!(d.selection, SelectionOutcome::Invalid);
+        assert_eq!(d.next_shown, 1);
+    }
+}
