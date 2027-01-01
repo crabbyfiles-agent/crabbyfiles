@@ -330,6 +330,12 @@ pub fn format_idle_delay(secs: i64) -> String {
     if secs <= 0 {
         return "due now".to_string();
     }
+    if secs > 365 * 86_400 {
+        // Beyond a year the exact count is noise on a
+        // status surface (and a hostile timeout would
+        // otherwise print a 12-digit day count).
+        return "in over a year".to_string();
+    }
     let days = secs / 86_400;
     let hours = (secs % 86_400) / 3_600;
     let mins = (secs % 3_600) / 60;
