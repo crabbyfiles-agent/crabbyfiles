@@ -1124,6 +1124,42 @@ and does not imply that every planned asset shipped.
       owed, so this box stays unchecked;
       the icon-cache `index.theme` gap
       named earlier also remains.)
+      (2026-12-31 real-binary
+      storage-analyzer/treemap-depth
+      partial, main `e8a81a069`: offline
+      release `crabbyfiles` (cargo-fresh)
+      under Xvfb 1280x800, fresh HOME,
+      wizard suppressed,
+      index/nearby/watch disabled, sized
+      fixture (`big.bin` 300,000 bytes,
+      `small.txt` 2,000 bytes,
+      `sub/mid.bin` 50,000 bytes),
+      synthetic X11 `XSendEvent` keys,
+      raw-frame SHA-256 hashes and
+      on-disk assertions, run twice with
+      identical outcomes, 11/11 checks
+      both runs — command palette
+      "Storage analyzer" opened the
+      dialog (frame changed), Enter ran
+      the scan (results frame changed),
+      S saved a snapshot under
+      `~/.config/crabbyfiles/storage-snapshots/`
+      whose root line named the fixture
+      and whose totals recorded 3 files
+      and at least 352,000 logical bytes,
+      Right cycled the dialog tab (frame
+      changed), Escape closed back to
+      the exact baseline frame hash,
+      command palette "Disk Usage
+      Treemap" opened the treemap (frame
+      changed), Escape restored the
+      exact baseline frame hash again,
+      alive at end (RSS 29,644 / 29,816
+      kB). Hands-on smoke in a real
+      desktop session is still owed, so
+      this box stays unchecked; the
+      icon-cache `index.theme` gap named
+      earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
