@@ -4,6 +4,61 @@ Testing is deferred behind implementation, so it must be recorded
 or it will be forgotten. This file is that record: per app, the
 testing still owed before the app can be called done.
 
+## Accessibility settings transitions (2026-12-31, chief/settings-accessibility-1511)
+
+Owner: chief lane (settings). Validated numeric types, atomic
+transitions, bounded config parse/serialize, whole-surface rows,
+and deny-by-default agent verbs landed in
+`settings_accessibility` with registry wiring; offline unit
+tests only, no CI (workflows disabled). The items below are
+owed real-host/screen-reader/photosensitivity/audit proof; the
+chief lane owns scheduling them and recording the outcome here.
+
+- [ ] Real-host proof per OS: change text scale, cursor size,
+      magnifier zoom, contrast, sticky/filter/mouse keys, visual
+      alerts, and on-screen keyboard from the Accessibility page
+      on GNOME, Windows, and macOS; confirm the host executor
+      outcome matches what the system actually shows, and that
+      refused legs (narrator/magnifier on Windows, captions,
+      colour filter, mono/balance) stay refused by name.
+- [ ] Screen-reader and magnifier session with the new rows:
+      narrator rate/pitch/volume and caption size/opacity/
+      position are stored/shell-applied today; verify with Orca
+      (Linux) and Narrator (Windows) once a speech/caption
+      consumer reads them, and record which legs remain stored.
+- [ ] Photosensitivity check: flash-for-alerts confirmation and
+      flash behaviour reviewed with the visual-alerts backend on
+      real hardware before enabling by default anywhere.
+- [ ] Agent-access audit trail on a real session: grant/ask/deny
+      transitions recorded, wake-phrase content absent from audit
+      details, retention cap honoured after restart.
+
+## Office GAMMA/GAUSS/PHI/SKEW.P/PERCENTRANK/FREQUENCY/LOGINV proof owed (2026-12-31, owner: chief, #3066)
+
+Offline unit tests pin the evaluated semantics (including
+the review fix-forward: xlsx `_xlfn.` import stripping for
+GAMMA/GAUSS/PHI/SKEW.P/PERCENTRANK.INC/PERCENTRANK.EXC,
+elementwise broadcast of GAMMA/GAUSS/PHI/LOGINV, FREQUENCY
+given-order counts with error-cell propagation,
+PERCENTRANK truncation/interpolation at extremes, SKEW.P
+scale invariance, GAUSS saturation at huge |z|). Still
+owed, owner chief:
+
+- [ ] Excel and LibreOffice recalculation of edge
+      semantics: PERCENTRANK duplicate-rank and
+      single-element INC/EXC results, significance
+      capping, FREQUENCY with empty/text bins and error
+      cells in data/bins, SKEW.P/GAMMA/GAUSS/PHI/LOGINV
+      boundary refusals.
+- [ ] ODS `COM.MICROSOFT.*` import stripping for these
+      names (GAMMA/GAUSS/PHI/SKEW.P/PERCENTRANK.INC/
+      PERCENTRANK.EXC), which LibreOffice may write;
+      currently only the xlsx `_xlfn.` spelling strips
+      back to a live formula.
+- [ ] GUI function-picker entries for the seven names.
+- [ ] Real Windows and macOS proof of the functions in
+      the shipped Office app.
+
 ## Proof owed for work merged 2026-12-27 to 2026-12-29
 
 Audit on 2026-12-29 against `main` through PR #2601: hundreds of
@@ -3588,6 +3643,13 @@ is not lost while they wait.
       attacker (no O_NOFOLLOW/openat2 equivalent in use)
 - [ ] Shell/Search/notifications: real-input + live D-Bus
       toast/snooze proof on a real session
+- [ ] Notifications focus schedules (owner: chief lane):
+      real-desktop proof of the Schedules dialog (name text
+      input/IME, steppers, Light/Dark/Glass screenshots at
+      default size and the 720x520 minimum, populated list
+      and editor-with-refusal), schedule boundary crossing
+      in a live session incl. DST nights, agent-bus catalog
+      wiring for schedule_status/set_schedule_enabled
 - [ ] Security vault/TOTP (Glint landings): live GUI session
       proof, screenshot verification Light/Dark/Glass
 - [ ] Full workspace test suite + CI re-enable only at
@@ -6986,3 +7048,11 @@ is not lost while they wait.
       sender_apply/sender_enforce_apply): bus-catalog
       wiring outside crabby-mail. Owner: chief. Owed
       2026-12-31.
+
+## Browser appearance settings (2026-12-31, chief lane)
+- [ ] Real-pointer proof for `--page appearance` Settings
+      accent swatches + rail density (Light/Dark/Glass renders
+      inspected locally at 1280x800; hits must land where
+      painted) on
+      Windows/macOS/Linux compositors; narrow (<680px column)
+      stacked Settings overflow on short windows.
