@@ -3647,6 +3647,36 @@ and does not imply that every planned asset shipped.
       unchecked; the icon-cache
       `index.theme` gap named earlier
       also remains.)
+      (2027-01-01 context-menu-right-click-depth partial, main
+      `6ea40ada7`: offline release `crabbyfiles` cargo-fresh
+      under Xvfb 1280x800, fresh HOME, wizard suppressed,
+      index/nearby/watch disabled, scratch fixture `alpha.txt`
+      104,000 B / `beta.txt` 84,000 B + `sub/inner.txt` 97,500
+      B, synthetic X11 `XSendEvent` button-3 clicks at layout-
+      derived row coordinates (content top 134, row height 40,
+      folders first) plus keys, raw-frame SHA-256 hashes
+      (ffmpeg x11grab grayscale) and on-disk assertions, run
+      twice with identical outcomes: 10/10 checks both runs —
+      baseline stable, right-click on `alpha.txt` opened the
+      context menu (frame distinct from baseline), Down moved
+      menu selection (frame changed), Up restored the exact
+      menu frame, Escape closed it (frame distinct from menu
+      and baseline, since right-click had selected alpha —
+      measured correction to the claim plan, which expected
+      exact baseline), right-click alpha again reopened the
+      exact menu frame, Escape restored the exact post-close
+      frame, right-click on `sub` opened a distinct menu,
+      Escape closed it (frame distinct from baseline, menu and
+      prior post-close), settled stable at that exact frame,
+      fixture byte-identical, alive at end (RSS 29,596 /
+      29,544 kB). Pointer right-click context-menu
+      open/select/close/reopen is now measured; executing a
+      menu item by pointer click was not exercised. Frame
+      hashes differ between runs because the scratch path
+      shown in the window differs; outcomes are the identical
+      part. Hands-on smoke in a real desktop session is still
+      owed, so this box stays unchecked; the icon-cache
+      `index.theme` gap named earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
