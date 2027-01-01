@@ -5014,6 +5014,61 @@ and does not imply that every planned asset shipped.
       owed, so this box stays unchecked;
       the icon-cache `index.theme` gap
       named earlier also remains.)
+      (2027-01-01 partial, main `04f7fbd6e`:
+      send-to-depth partial: offline
+      release `crabbyfiles` cargo-fresh
+      under Xvfb 1280x800 (window
+      1180x760), fresh HOME with list
+      view seeded, preview pane off and
+      scratch Desktop/Documents places,
+      wizard suppressed, index/nearby/
+      watch disabled, scratch fixture
+      alpha.txt 104,000 B / beta.txt
+      84,000 B + sub/inner.txt 97,500 B,
+      synthetic X11 `XSendEvent`
+      button-1 clicks with pointer
+      warp/motion and key events,
+      raw-frame SHA-256 hashes (ffmpeg
+      x11grab grayscale), external X
+      CLIPBOARD readback and on-disk
+      assertions, run twice with
+      identical outcomes: 19/19 checks
+      both runs — baseline stable, alpha
+      click distinct with copy-path
+      exactly the alpha path externally,
+      palette "Send selection to..."
+      dialog distinct, Down to Documents
+      distinct, Enter copied alpha into
+      scratch Documents byte-identical
+      with source intact and dialog
+      closed distinct, reopen distinct,
+      Enter on the default Desktop row
+      created `alpha - Shortcut.txt.
+      desktop` in scratch Desktop whose
+      URL points at the alpha path
+      externally, reopen with no custom
+      store before, `A` added the
+      current folder as a custom
+      destination distinct with the
+      fixture path persisted in scratch
+      `send-to-destinations.txt`,
+      Delete removed it distinct and
+      from the store externally, reopen
+      Down Down Enter created alpha.zip
+      beside the source whose single
+      alpha.txt entry is byte-identical
+      (external zip read), fixture
+      intact, alive at end (RSS 29,276 /
+      29,308 kB). Frame hashes differ
+      between runs because the scratch
+      path shown differs; outcomes are
+      the identical part. Mail-draft and
+      removable-drive rows were not
+      exercised. Hands-on smoke in a
+      real desktop session is still
+      owed, so this box stays unchecked;
+      the icon-cache `index.theme` gap
+      named earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
