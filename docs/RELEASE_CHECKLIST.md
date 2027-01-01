@@ -3869,6 +3869,38 @@ and does not imply that every planned asset shipped.
       desktop session is still owed, so this box stays
       unchecked; the icon-cache `index.theme` gap named
       earlier also remains.)
+      (2027-01-01 sidebar-pointer-navigation-depth partial,
+      main `ddb38006b`: offline release `crabbyfiles`
+      cargo-fresh under Xvfb 1280x800, fresh scratch HOME
+      seeded with Desktop/Documents/Downloads/Pictures/
+      Music/Videos each holding one marker file
+      (Documents 104,000 B / Downloads 84,000 B /
+      Pictures 96,000 B), wizard suppressed,
+      index/nearby/watch disabled, start in scratch
+      fixture, synthetic X11 `XSendEvent` button-1 clicks
+      at layout-derived sidebar place rows (sidebar width
+      232, rows y=38+58+48+i*42, row height 36, x=110;
+      Documents i=2, Downloads i=3, Pictures i=4),
+      raw-frame SHA-256 hashes (ffmpeg x11grab grayscale),
+      external X CLIPBOARD readback of Ctrl+Shift+C
+      copy-path after clicking the marker row, and on-disk
+      assertions, run twice with identical outcomes:
+      11/11 checks both runs — baseline stable, Documents
+      place click navigated (frame distinct, clipboard
+      exactly the Documents marker path), Downloads place
+      click navigated (frame distinct, clipboard exactly
+      the Downloads marker path), Pictures place click
+      navigated (frame distinct, clipboard exactly the
+      Pictures marker path), Documents place click again
+      returned (clipboard exactly the Documents marker
+      path again), settled stable, fixture and markers
+      byte-identical, alive at end (RSS 30,344 /
+      30,220 kB). Frame hashes differ between runs because
+      the scratch path shown differs; outcomes are the
+      identical part. Hands-on smoke in a real desktop
+      session is still owed, so this box stays unchecked;
+      the icon-cache `index.theme` gap named earlier also
+      remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
