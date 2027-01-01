@@ -235,6 +235,22 @@ is not lost while they wait.
       comments-only strip, on Linux VM and real
       Windows/macOS hardware.
 
+## Explorer MP4/M4A/MOV tag editing owed (2026-12-31, chief lane)
+- [ ] Real producer corpus: ffmpeg, iTunes/Apple Music,
+      QuickTime and phone-camera .mp4/.m4a/.mov files incl.
+      faststart (moov-first) and moov-at-end layouts, cover
+      art (`covr`), classic no-`ftyp` QuickTime .mov,
+      multi-copy metadata files (second `meta`/`ilst` must
+      refuse rewrites untouched), GPS `©xyz`/XMP-bearing
+      files for EXIF/all-tags strip, and fragmented MP4
+      (must refuse rewrites untouched); edit/strip Title/Artist/Track/Genre,
+      verify playback/seeking and tag round-trip in
+      ffprobe/VLC/Windows Explorer/macOS Finder, and chunk
+      offsets still land on media data.
+- [ ] Live Properties dialog proof (Light/Dark/Glass)
+      editing an M4A file's Details fields and all-tags
+      strip, on Linux VM and real Windows/macOS hardware.
+
 ## How agents use this file
 
 - Every whole-app run **adds** its owed testing here as it builds

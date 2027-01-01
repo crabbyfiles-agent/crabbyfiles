@@ -95,7 +95,11 @@
 //!   metadata, text + hex preview
 //! - [`properties`]: Explorer Properties service (general-tab
 //!   snapshots + selection aggregates, attributes editor with undo,
-//!   embedded-metadata editors ID3v2/FLAC/PNG/JPEG + privacy strip)
+//!   embedded-metadata editors ID3v2/FLAC/PNG/JPEG/PDF/Ogg/MP4 +
+//!   privacy strip)
+//! - [`mp4_tags`]: MP4/M4A/MOV iTunes-style `meta/ilst` atom
+//!   editing behind the Properties dispatch (chunk-offset-safe
+//!   `moov` rebuilds, QuickTime user-data read fallback)
 //! - [`watch`]: native filesystem watcher per platform (inotify
 //!   on Linux, ReadDirectoryChangesW on Windows, FSEvents on
 //!   macOS; direct OS FFI, recursive index-root watching), with
@@ -184,6 +188,7 @@ pub mod links;
 pub mod loader;
 pub mod lz4;
 pub mod lzma;
+pub mod mp4_tags;
 pub mod namecheck;
 pub mod nearby;
 pub mod net;
