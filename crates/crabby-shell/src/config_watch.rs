@@ -258,14 +258,14 @@ impl ConfigWatcher {
             Fingerprint::Missing => ConfigReload::Deleted,
             Fingerprint::Unreadable => ConfigReload::Corrupt {
                 detail: format!(
-                    "{} is present but unreadable (not a regular file, or no permission); keeping current settings",
-                    self.path.display()
+                    "{:?} is present but unreadable (not a regular file, or no permission); keeping current settings",
+                    crate::core::bounded_path_echo(&self.path)
                 ),
             },
             Fingerprint::Oversized { len, .. } => ConfigReload::Corrupt {
                 detail: format!(
-                    "{} exceeds {MAX_CONFIG_BYTES} bytes ({len}); keeping current settings",
-                    self.path.display()
+                    "{:?} exceeds {MAX_CONFIG_BYTES} bytes ({len}); keeping current settings",
+                    crate::core::bounded_path_echo(&self.path)
                 ),
             },
             Fingerprint::Present { .. } => {
@@ -273,17 +273,17 @@ impl ConfigWatcher {
                 match String::from_utf8(bytes) {
                     Err(_) => ConfigReload::Corrupt {
                         detail: format!(
-                            "{} is not valid UTF-8; keeping current settings",
-                            self.path.display()
+                            "{:?} is not valid UTF-8; keeping current settings",
+                            crate::core::bounded_path_echo(&self.path)
                         ),
                     },
                     Ok(text) => match Config::parse(&text) {
                         Ok(cfg) => ConfigReload::Changed(cfg),
                         Err(e) => ConfigReload::Corrupt {
                             detail: format!(
-                                "{} changed on disk but is corrupt ({e}); \
+                                "{:?} changed on disk but is corrupt ({e}); \
                                  keeping current settings",
-                                self.path.display()
+                                crate::core::bounded_path_echo(&self.path)
                             ),
                         },
                     },
@@ -1112,6 +1112,49 @@ mod proof20_tests {
         assert!(
             matches!(second, Some(ConfigReload::Corrupt { .. })),
             "same-length distinct oversized content never re-reported"
+        );
+    }
+}
+
+#[cfg(test)]
+mod path_echo_pin_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn hostile_path() -> PathBuf {
+        PathBuf::from(format!("/tmp/\n\u{1b}{}", "x".repeat(100_000)))
+    }
+
+    fn assert_bounded_row(row: &str) {
+        assert!(row.len() < 600, "row grew to {} bytes", row.len());
+        assert!(row.contains('…'), "missing truncation marker: {row}");
+        assert!(!row.contains('\u{1b}'), "raw ESC in row: {row:?}");
+        assert!(!row.contains('\n'), "raw LF in row: {row:?}");
+    }
+
+    #[test]
+    fn corrupt_detail_bounds_hostile_path() {
+        let mut watcher = ConfigWatcher::new(PathBuf::from("/tmp/crabby-config-watch-pin-absent"));
+        watcher.path = hostile_path();
+        assert!(watcher.poll(0, false).is_none());
+        let detail = match watcher.poll(CONFIG_DEBOUNCE_MS + 1, false) {
+            Some(ConfigReload::Corrupt { detail }) => detail,
+            other => panic!("expected corrupt detail, got {other:?}"),
+        };
+        assert_bounded_row(&detail);
+        // Fresh watcher: /tmp shares the hostile path's
+        // Unreadable fingerprint, so reusing the first watcher
+        // would (correctly) report no change.
+        let mut watcher = ConfigWatcher::new(PathBuf::from("/tmp/crabby-config-watch-pin-absent"));
+        watcher.path = PathBuf::from("/tmp");
+        assert!(watcher.poll(10_000, false).is_none());
+        let detail = match watcher.poll(10_000 + CONFIG_DEBOUNCE_MS + 1, false) {
+            Some(ConfigReload::Corrupt { detail }) => detail,
+            other => panic!("expected corrupt detail, got {other:?}"),
+        };
+        assert!(
+            detail.starts_with("\"/tmp\" is present but unreadable"),
+            "{detail}"
         );
     }
 }

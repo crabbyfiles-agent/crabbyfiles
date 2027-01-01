@@ -3400,8 +3400,8 @@ impl LayoutSurface {
         if let Some(e) = &self.load_error {
             if self.data_dir.is_some() {
                 return SurfaceOutcome::refused(format!(
-                    "workspace layouts store is unreadable ({e}); fix or remove {} before writing",
-                    layouts_path(self.data_dir.as_deref().unwrap()).display()
+                    "workspace layouts store is unreadable ({e}); fix or remove {:?} before writing",
+                    crate::core::bounded_path_echo(&layouts_path(self.data_dir.as_deref().unwrap()))
                 ));
             }
         }
@@ -5144,8 +5144,8 @@ impl FamilySurface {
                 Ok(report) => {
                     self.settings = next;
                     SurfaceOutcome::applied(format!(
-                        "{message}; saved to {} (atomic, 0600)",
-                        report.state_file.display()
+                        "{message}; saved to {:?} (atomic, 0600)",
+                        crate::core::bounded_path_echo(&report.state_file)
                     ))
                 }
                 Err(e) => SurfaceOutcome::refused(format!("family write refused: {e}")),
@@ -5291,8 +5291,8 @@ impl PolicySurface {
                 Ok(report) => {
                     self.settings = next;
                     SurfaceOutcome::applied(format!(
-                        "{message}; saved to {} (atomic, 0600)",
-                        report.state_file.display()
+                        "{message}; saved to {:?} (atomic, 0600)",
+                        crate::core::bounded_path_echo(&report.state_file)
                     ))
                 }
                 Err(e) => SurfaceOutcome::refused(format!("policy write refused: {e}")),
@@ -6447,8 +6447,8 @@ impl SoundSurface {
                 Ok(report) => {
                     self.settings = next;
                     SurfaceOutcome::applied(format!(
-                        "{message}; saved to {} (atomic, 0600); host audio backend leg owed",
-                        report.state_file.display()
+                        "{message}; saved to {:?} (atomic, 0600); host audio backend leg owed",
+                        crate::core::bounded_path_echo(&report.state_file)
                     ))
                 }
                 Err(e) => SurfaceOutcome::refused(format!("sound write refused: {e}")),
@@ -6852,8 +6852,8 @@ impl PowerSurface {
                 Ok(report) => {
                     self.settings = next;
                     SurfaceOutcome::applied(format!(
-                        "{message}; saved to {} (atomic, 0600); host power backend leg owed",
-                        report.state_file.display()
+                        "{message}; saved to {:?} (atomic, 0600); host power backend leg owed",
+                        crate::core::bounded_path_echo(&report.state_file)
                     ))
                 }
                 Err(e) => SurfaceOutcome::refused(format!("power write refused: {e}")),
@@ -7394,8 +7394,8 @@ impl FocusSurface {
                 Ok(report) => {
                     self.settings = next;
                     SurfaceOutcome::applied(format!(
-                        "{message}; saved to {} (atomic, 0600); daemon enforcement leg owed",
-                        report.state_file.display()
+                        "{message}; saved to {:?} (atomic, 0600); daemon enforcement leg owed",
+                        crate::core::bounded_path_echo(&report.state_file)
                     ))
                 }
                 Err(e) => SurfaceOutcome::refused(format!("focus write refused: {e}")),
@@ -7720,8 +7720,8 @@ impl DevicesSurface {
                 Ok(report) => {
                     self.config = next;
                     SurfaceOutcome::applied(format!(
-                        "{message}; saved to {} (atomic, 0600); host device backend leg owed",
-                        report.state_file.display()
+                        "{message}; saved to {:?} (atomic, 0600); host device backend leg owed",
+                        crate::core::bounded_path_echo(&report.state_file)
                     ))
                 }
                 Err(e) => SurfaceOutcome::refused(format!("devices write refused: {e}")),
@@ -7925,8 +7925,8 @@ fn commit18<T: Clone>(
             Ok(report) => {
                 *slot = next;
                 SurfaceOutcome::applied(format!(
-                    "{message}; saved to {} (atomic, 0600); {owed}",
-                    report.state_file.display()
+                    "{message}; saved to {:?} (atomic, 0600); {owed}",
+                    crate::core::bounded_path_echo(&report.state_file)
                 ))
             }
             Err(e) => SurfaceOutcome::refused(format!("{module} write refused: {e}")),
@@ -22655,5 +22655,48 @@ mod hostile_echo_pin_tests {
         assert!(err.contains('…'));
         let benign = surface.id_of("bogus").unwrap_err();
         assert!(benign.contains("\"bogus\""), "{benign}");
+    }
+}
+
+#[cfg(test)]
+mod path_echo_pin_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn hostile_path() -> PathBuf {
+        PathBuf::from(format!("/tmp/\n\u{1b}{}", "x".repeat(100_000)))
+    }
+
+    fn assert_bounded_row(row: &str) {
+        assert!(row.len() < 600, "row grew to {} bytes", row.len());
+        assert!(row.contains('…'), "missing truncation marker: {row}");
+        assert!(!row.contains('\u{1b}'), "raw ESC in row: {row:?}");
+        assert!(!row.contains('\n'), "raw LF in row: {row:?}");
+    }
+
+    #[test]
+    fn layout_refusal_bounds_hostile_data_dir() {
+        let mut surface = LayoutSurface {
+            store: crate::workspace_layouts::LayoutStore::new(),
+            data_dir: Some(hostile_path()),
+            load_error: Some("corrupt".into()),
+        };
+        let out = surface.apply(
+            LayoutAction::Delete { name: "x".into() },
+            None,
+            &std::collections::BTreeSet::new(),
+        );
+        assert_bounded_row(&out.message);
+        surface.data_dir = Some(PathBuf::from("/tmp"));
+        let out = surface.apply(
+            LayoutAction::Delete { name: "x".into() },
+            None,
+            &std::collections::BTreeSet::new(),
+        );
+        assert!(
+            out.message.contains("\"/tmp/workspace-layouts.txt\""),
+            "{}",
+            out.message
+        );
     }
 }

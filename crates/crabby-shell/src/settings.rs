@@ -852,29 +852,39 @@ fn load_config_file_checked_at(path: &Path) -> Result<Config, String> {
     let mut f = match crate::core::open_regular_nonblocking(path, true) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Config::new()),
-        Err(e) => return Err(format!("could not read {}: {e}", path.display())),
+        Err(e) => {
+            return Err(format!(
+                "could not read {:?}: {e}",
+                crate::core::bounded_path_echo(&path)
+            ))
+        }
     };
     let mut buf = Vec::new();
     f.by_ref()
         .take(MAX_SETTINGS_BYTES + 1)
         .read_to_end(&mut buf)
-        .map_err(|e| format!("could not read {}: {e}", path.display()))?;
+        .map_err(|e| {
+            format!(
+                "could not read {:?}: {e}",
+                crate::core::bounded_path_echo(&path)
+            )
+        })?;
     if buf.len() as u64 > MAX_SETTINGS_BYTES {
         return Err(format!(
-            "{} exceeds {MAX_SETTINGS_BYTES} bytes; refusing whole-document operation",
-            path.display()
+            "{:?} exceeds {MAX_SETTINGS_BYTES} bytes; refusing whole-document operation",
+            crate::core::bounded_path_echo(&path)
         ));
     }
     let text = String::from_utf8(buf).map_err(|_| {
         format!(
-            "{} is not valid UTF-8; refusing to overwrite it",
-            path.display()
+            "{:?} is not valid UTF-8; refusing to overwrite it",
+            crate::core::bounded_path_echo(&path)
         )
     })?;
     Config::parse(&text).map_err(|e| {
         format!(
-            "{} is corrupt ({e}); refusing to overwrite it",
-            path.display()
+            "{:?} is corrupt ({e}); refusing to overwrite it",
+            crate::core::bounded_path_echo(&path)
         )
     })
 }
@@ -5801,7 +5811,10 @@ pub fn empty_dir_contents(path: &Path) -> std::io::Result<(u64, u64)> {
     if canon == Path::new("/") || canon == home || canon.components().count() < 3 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
-            format!("refusing to empty {}", canon.display()),
+            format!(
+                "refusing to empty {:?}",
+                crate::core::bounded_path_echo(&canon)
+            ),
         ));
     }
     let (bytes, items, _) = dir_size_bounded(&canon, 100_000);
@@ -9068,5 +9081,30 @@ mod chief1541_lane5b_tests {
         );
         assert_eq!(json_str(""), "\"\"");
         assert_eq!(json_str("plain"), foundation::text::json_quote("plain"));
+    }
+}
+
+#[cfg(test)]
+mod path_echo_pin_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    fn hostile_path() -> PathBuf {
+        PathBuf::from(format!("/tmp/\n\u{1b}{}", "x".repeat(100_000)))
+    }
+
+    fn assert_bounded_row(row: &str) {
+        assert!(row.len() < 600, "row grew to {} bytes", row.len());
+        assert!(row.contains('…'), "missing truncation marker: {row}");
+        assert!(!row.contains('\u{1b}'), "raw ESC in row: {row:?}");
+        assert!(!row.contains('\n'), "raw LF in row: {row:?}");
+    }
+
+    #[test]
+    fn checked_load_row_bounds_hostile_path() {
+        let row = load_config_file_checked_at(&hostile_path()).unwrap_err();
+        assert_bounded_row(&row);
+        let row = load_config_file_checked_at(Path::new("/tmp")).unwrap_err();
+        assert!(row.contains("\"/tmp\""), "{row}");
     }
 }

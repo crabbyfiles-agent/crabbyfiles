@@ -1581,6 +1581,8 @@ impl Shell {
             self.desktop_entries
                 .iter()
                 .map(|e| search_model::RecentItem {
+                    // Intentional exact path: search-result identity
+                    // for opening the entry, not a printed row.
                     id: format!("path:{}", e.path.display()),
                     title: e.name.clone(),
                     subtitle: format!("Desktop · {}", e.detail_label()),
@@ -2286,6 +2288,8 @@ impl Shell {
             let _ = self.taskbar.apply(
                 TaskbarPinAction::RecordRecent {
                     app_id: "crabbyfiles".into(),
+                    // Intentional exact path: recent-item identity
+                    // for reopening, not a printed row.
                     item: entry.path.display().to_string(),
                 },
                 &known,
@@ -3888,8 +3892,11 @@ impl Shell {
                 let dir = settings::autostart_dir();
                 let _ = std::fs::create_dir_all(&dir);
                 status = match Command::new("crabbyfiles").arg(&dir).spawn() {
-                    Ok(_) => format!("Opened {}", dir.display()),
-                    Err(e) => format!("Could not open {}: {e}", dir.display()),
+                    Ok(_) => format!("Opened {:?}", crabby_shell::core::bounded_path_echo(&dir)),
+                    Err(e) => format!(
+                        "Could not open {:?}: {e}",
+                        crabby_shell::core::bounded_path_echo(&dir)
+                    ),
                 };
             }
             ("update.check", Action::Press) => {
@@ -16169,6 +16176,8 @@ fn execute_menu(shell: &mut Shell, id: &str, target: CtxTarget) {
         "copy_path" => {
             if let CtxTarget::File(i) = target {
                 if let Some(entry) = shell.desktop_entries.get(i).cloned() {
+                    // Intentional exact path: copy-path puts the
+                    // entry's real path on the clipboard.
                     let path = entry.path.display().to_string();
                     shell.pending_clipboard_set = Some(path.clone());
                     shell.clipboard.push(&path);
@@ -17487,6 +17496,8 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                 let target = if i < DESKTOP_ICONS.len() {
                     format!("suite:{i}")
                 } else {
+                    // Intentional exact path: internal click-target
+                    // id for a desktop entry, never a printed row.
                     format!(
                         "file:{}",
                         shell.desktop_entries[i - DESKTOP_ICONS.len()]
@@ -22559,8 +22570,8 @@ fn touch_activity_seam(path: &std::path::Path) -> Result<(), String> {
     use std::io::Write;
     if path.file_name().is_none() {
         return Err(format!(
-            "{} does not name a file; refusing to touch it",
-            path.display()
+            "{:?} does not name a file; refusing to touch it",
+            crabby_shell::core::bounded_path_echo(&path)
         ));
     }
     let parent = path.parent().unwrap_or_else(|| std::path::Path::new(""));
@@ -22569,27 +22580,38 @@ fn touch_activity_seam(path: &std::path::Path) -> Result<(), String> {
         for comp in parent.components() {
             if comp == std::path::Component::ParentDir {
                 return Err(format!(
-                    "{} contains a parent-directory component; refusing",
-                    parent.display()
+                    "{:?} contains a parent-directory component; refusing",
+                    crabby_shell::core::bounded_path_echo(&parent)
                 ));
             }
             cur.push(comp.as_os_str());
             match std::fs::symlink_metadata(&cur) {
                 Ok(md) => {
                     if md.file_type().is_symlink() {
-                        return Err(format!("{} is a symlink; refusing", cur.display()));
+                        return Err(format!(
+                            "{:?} is a symlink; refusing",
+                            crabby_shell::core::bounded_path_echo(&cur)
+                        ));
                     }
                     if !md.is_dir() {
-                        return Err(format!("{} is not a directory; refusing", cur.display()));
+                        return Err(format!(
+                            "{:?} is not a directory; refusing",
+                            crabby_shell::core::bounded_path_echo(&cur)
+                        ));
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     return Err(format!(
-                        "parent directory {} does not exist; refusing to create it",
-                        parent.display()
+                        "parent directory {:?} does not exist; refusing to create it",
+                        crabby_shell::core::bounded_path_echo(&parent)
                     ));
                 }
-                Err(e) => return Err(format!("could not stat {}: {e}", cur.display())),
+                Err(e) => {
+                    return Err(format!(
+                        "could not stat {:?}: {e}",
+                        crabby_shell::core::bounded_path_echo(&cur)
+                    ))
+                }
             }
         }
     }
@@ -22597,19 +22619,24 @@ fn touch_activity_seam(path: &std::path::Path) -> Result<(), String> {
         Ok(md) => {
             if md.file_type().is_symlink() {
                 return Err(format!(
-                    "{} is a symlink; refusing to write through it",
-                    path.display()
+                    "{:?} is a symlink; refusing to write through it",
+                    crabby_shell::core::bounded_path_echo(&path)
                 ));
             }
             if !md.is_file() {
                 return Err(format!(
-                    "{} is not a regular file; refusing",
-                    path.display()
+                    "{:?} is not a regular file; refusing",
+                    crabby_shell::core::bounded_path_echo(&path)
                 ));
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("could not stat {}: {e}", path.display())),
+        Err(e) => {
+            return Err(format!(
+                "could not stat {:?}: {e}",
+                crabby_shell::core::bounded_path_echo(&path)
+            ))
+        }
     }
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
@@ -22626,21 +22653,32 @@ fn touch_activity_seam(path: &std::path::Path) -> Result<(), String> {
         const FLAGS: i32 = 0x0100 | 0x0004; // O_NOFOLLOW | O_NONBLOCK
         opts.custom_flags(FLAGS);
     }
-    let mut file = opts
-        .open(path)
-        .map_err(|e| format!("could not open {}: {e}", path.display()))?;
-    let md = file
-        .metadata()
-        .map_err(|e| format!("could not stat {}: {e}", path.display()))?;
+    let mut file = opts.open(path).map_err(|e| {
+        format!(
+            "could not open {:?}: {e}",
+            crabby_shell::core::bounded_path_echo(&path)
+        )
+    })?;
+    let md = file.metadata().map_err(|e| {
+        format!(
+            "could not stat {:?}: {e}",
+            crabby_shell::core::bounded_path_echo(&path)
+        )
+    })?;
     if !md.is_file() {
         return Err(format!(
-            "{} is not a regular file; refusing",
-            path.display()
+            "{:?} is not a regular file; refusing",
+            crabby_shell::core::bounded_path_echo(&path)
         ));
     }
     file.write_all(b"\n")
         .and_then(|()| file.sync_all())
-        .map_err(|e| format!("could not write {}: {e}", path.display()))
+        .map_err(|e| {
+            format!(
+                "could not write {:?}: {e}",
+                crabby_shell::core::bounded_path_echo(&path)
+            )
+        })
 }
 
 /// One-token label for a family decision (no spaces, so the
@@ -22905,8 +22943,8 @@ fn session_services_cli(args: &[String]) -> i32 {
             }
             Err(error) => {
                 eprintln!(
-                    "crabby-shell session-services: --status {}: {}",
-                    path.display(),
+                    "crabby-shell session-services: --status {:?}: {}",
+                    crabby_shell::core::bounded_path_echo(&path),
                     session_services_one_line(&error)
                 );
                 1
@@ -22924,7 +22962,10 @@ fn session_services_cli(args: &[String]) -> i32 {
         };
         return match touch_activity_seam(path) {
             Ok(()) => {
-                println!("activity seam touched: {}", path.display());
+                println!(
+                    "activity seam touched: {:?}",
+                    crabby_shell::core::bounded_path_echo(&path)
+                );
                 0
             }
             Err(error) => {
@@ -22941,8 +22982,8 @@ fn session_services_cli(args: &[String]) -> i32 {
             Ok(database) => Some(std::sync::Arc::new(database)),
             Err(error) => {
                 eprintln!(
-                    "crabby-shell session-services: --tz-file {}: {error}",
-                    path.display()
+                    "crabby-shell session-services: --tz-file {:?}: {error}",
+                    crabby_shell::core::bounded_path_echo(&path)
                 );
                 eprintln!("{SESSION_SERVICES_USAGE}");
                 return 2;
@@ -23186,6 +23227,8 @@ fn family_gate_cli(args: &[String]) -> i32 {
     let decision = if parsed.publish {
         match publish_family_gate(&roots, &parsed.child, hour, &date, category) {
             Ok(decision) => {
+                // Intentional exact-path CLI output: internal
+                // family-gate state file, named for the caller.
                 println!("path={}", family_gate_file(&roots).display());
                 decision
             }
@@ -23339,6 +23382,8 @@ fn foreground_app_cli(args: &[String]) -> i32 {
             let now = unix_now().max(0) as u64;
             match publish_foreground_app(&path, app.as_deref(), std::process::id(), now) {
                 Ok(_) => {
+                    // Intentional exact-path CLI output: the caller
+                    // asked for this seam file path on stdout.
                     println!("path={}", path.display());
                     println!("app={}", app.as_deref().unwrap_or("none"));
                     0
@@ -23352,6 +23397,8 @@ fn foreground_app_cli(args: &[String]) -> i32 {
         ForegroundAppMode::Show => {
             let mut source = FileForegroundAppSource::new(path.clone());
             let reading = source.current_foreground_app(unix_now());
+            // Intentional exact-path CLI output: the caller
+            // asked for this seam file path on stdout.
             println!("path={}", path.display());
             println!("app={}", reading.app.as_deref().unwrap_or("none"));
             match reading.error {
@@ -23543,6 +23590,8 @@ fn foreground_app_alias_cli(args: &[String]) -> i32 {
     match parsed.mode {
         ForegroundAppAliasMode::List => match load_foreground_app_aliases(&path) {
             Ok(aliases) => {
+                // Intentional exact-path CLI output: the caller
+                // asked for this alias file path on stdout.
                 println!("path={}", path.display());
                 println!("present={}", u8::from(aliases.is_some()));
                 let aliases = aliases.unwrap_or_default();
@@ -23581,6 +23630,8 @@ fn print_foreground_app_alias_change(
 ) -> i32 {
     match change {
         Ok(change) => {
+            // Intentional exact-path CLI output: the caller
+            // asked for this alias file path on stdout.
             println!("path={}", change.path.display());
             println!("action={action}");
             println!("producer={producer}");
@@ -27191,8 +27242,8 @@ fn main() {
         match capture_to_file(mode, &screenshot_dir(), unix_now(), tz_offset()) {
             Ok(out) => {
                 println!(
-                    "screenshot saved: {} ({}x{}, {:?})",
-                    out.path.display(),
+                    "screenshot saved: {:?} ({}x{}, {:?})",
+                    crabby_shell::core::bounded_path_echo(&out.path),
                     out.width,
                     out.height,
                     out.backend
@@ -28693,8 +28744,8 @@ fn main() {
                 match result {
                     Ok(out) => {
                         shell.status = format!(
-                            "Screenshot saved: {} ({}x{}, {:?})",
-                            out.path.display(),
+                            "Screenshot saved: {:?} ({}x{}, {:?})",
+                            crabby_shell::core::bounded_path_echo(&out.path),
                             out.width,
                             out.height,
                             out.backend
@@ -28723,8 +28774,8 @@ fn main() {
                         ) {
                             Ok(path) => {
                                 shell.status = format!(
-                                    "Screen capture unavailable ({e}); saved shell window instead: {}",
-                                    path.display()
+                                    "Screen capture unavailable ({e}); saved shell window instead: {:?}",
+                                    crabby_shell::core::bounded_path_echo(&path)
                                 );
                                 let msg = shell.status.clone();
                                 shell.notify(
@@ -31163,5 +31214,30 @@ mod session_services_cli_tests {
             session_services_status_exit_code(&StatusFreshness::Legacy, true),
             1
         );
+    }
+}
+
+#[cfg(test)]
+mod path_echo_pin_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    fn hostile_path() -> PathBuf {
+        PathBuf::from(format!("/tmp/\n\u{1b}{}", "x".repeat(100_000)))
+    }
+
+    fn assert_bounded_row(row: &str) {
+        assert!(row.len() < 600, "row grew to {} bytes", row.len());
+        assert!(row.contains('…'), "missing truncation marker: {row}");
+        assert!(!row.contains('\u{1b}'), "raw ESC in row: {row:?}");
+        assert!(!row.contains('\n'), "raw LF in row: {row:?}");
+    }
+
+    #[test]
+    fn activity_seam_row_bounds_hostile_path() {
+        let row = touch_activity_seam(&hostile_path()).unwrap_err();
+        assert_bounded_row(&row);
+        let row = touch_activity_seam(Path::new("/tmp")).unwrap_err();
+        assert!(row.contains("\"/tmp\""), "{row}");
     }
 }

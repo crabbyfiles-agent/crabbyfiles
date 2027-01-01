@@ -1779,21 +1779,33 @@ impl LayoutStore {
                     .by_ref()
                     .take(1024 * 1024 + 1)
                     .read_to_end(&mut buf)
-                    .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+                    .map_err(|e| {
+                        format!(
+                            "cannot read {:?}: {e}",
+                            crate::core::bounded_path_echo(&path)
+                        )
+                    })?;
                 if read > 1024 * 1024 {
                     return Err(format!(
-                        "{} is too large to be a layout store",
-                        path.display()
+                        "{:?} is too large to be a layout store",
+                        crate::core::bounded_path_echo(&path)
                     ));
                 }
-                let text = String::from_utf8(buf)
-                    .map_err(|_| format!("{} is not valid UTF-8", path.display()))?;
+                let text = String::from_utf8(buf).map_err(|_| {
+                    format!(
+                        "{:?} is not valid UTF-8",
+                        crate::core::bounded_path_echo(&path)
+                    )
+                })?;
                 let mut store = Self::new();
                 store.import_text(&text, ImportOptions::default())?;
                 Ok(store)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::new()),
-            Err(e) => Err(format!("cannot read {}: {e}", path.display())),
+            Err(e) => Err(format!(
+                "cannot read {:?}: {e}",
+                crate::core::bounded_path_echo(&path)
+            )),
         }
     }
 }
@@ -3078,5 +3090,30 @@ mod hostile_echo_pin_tests {
         assert!(super::Hotkey::parse("Ctrl+Alt+1").is_ok());
         assert!(super::Hotkey::parse("  Control + Shift + F5  ").is_ok());
         assert!(super::Hotkey::parse("Super+Shift+Escape").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod path_echo_pin_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    fn hostile_path() -> PathBuf {
+        PathBuf::from(format!("/tmp/\n\u{1b}{}", "x".repeat(100_000)))
+    }
+
+    fn assert_bounded_row(row: &str) {
+        assert!(row.len() < 600, "row grew to {} bytes", row.len());
+        assert!(row.contains('…'), "missing truncation marker: {row}");
+        assert!(!row.contains('\u{1b}'), "raw ESC in row: {row:?}");
+        assert!(!row.contains('\n'), "raw LF in row: {row:?}");
+    }
+
+    #[test]
+    fn load_row_bounds_hostile_path() {
+        let row = LayoutStore::load_from_path(&hostile_path()).unwrap_err();
+        assert_bounded_row(&row);
+        let row = LayoutStore::load_from_path(Path::new("/tmp")).unwrap_err();
+        assert!(row.contains("\"/tmp\""), "{row}");
     }
 }

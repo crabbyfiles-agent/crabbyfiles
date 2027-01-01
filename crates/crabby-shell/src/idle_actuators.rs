@@ -610,6 +610,9 @@ impl CommandExecutor {
         program_path: &std::path::Path,
         args: &[String],
     ) -> Result<(), String> {
+        // Intentional exact path: the resolved program
+        // string for spawn; error rows below echo it
+        // through bounded_echo, never plain.
         let program = program_path.display().to_string();
         let program = &program;
         if self.timeout_secs == 0 {

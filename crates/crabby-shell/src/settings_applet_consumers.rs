@@ -627,11 +627,14 @@ pub fn run_probes(roots: &BackendRoots, probe: &ProbeRoots) -> Vec<ProbeResult> 
         id: "settings-state-dir",
         ok: state_ok,
         detail: if state_ok {
-            format!("{} is a plain directory", roots.state_dir.display())
+            format!(
+                "{:?} is a plain directory",
+                crate::core::bounded_path_echo(&roots.state_dir)
+            )
         } else {
             format!(
-                "{} missing or not a plain directory",
-                roots.state_dir.display()
+                "{:?} missing or not a plain directory",
+                crate::core::bounded_path_echo(&roots.state_dir)
             )
         },
     });
@@ -1433,5 +1436,38 @@ mod proof15_tests {
             (11, 30, 12),
             "non-canonical synced timeouts adopted"
         );
+    }
+}
+
+#[cfg(test)]
+mod path_echo_pin_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn hostile_path() -> PathBuf {
+        PathBuf::from(format!("/tmp/\n\u{1b}{}", "x".repeat(100_000)))
+    }
+
+    fn assert_bounded_row(row: &str) {
+        assert!(row.len() < 600, "row grew to {} bytes", row.len());
+        assert!(row.contains('…'), "missing truncation marker: {row}");
+        assert!(!row.contains('\u{1b}'), "raw ESC in row: {row:?}");
+        assert!(!row.contains('\n'), "raw LF in row: {row:?}");
+    }
+
+    #[test]
+    fn probe_detail_bounds_hostile_state_dir() {
+        let roots = BackendRoots {
+            state_dir: hostile_path(),
+            config_home: hostile_path(),
+        };
+        let probes = run_probes(&roots, &ProbeRoots::default());
+        assert_bounded_row(&probes[0].detail);
+        let roots = BackendRoots {
+            state_dir: PathBuf::from("/tmp"),
+            config_home: PathBuf::from("/tmp"),
+        };
+        let probes = run_probes(&roots, &ProbeRoots::default());
+        assert_eq!(probes[0].detail, "\"/tmp\" is a plain directory");
     }
 }

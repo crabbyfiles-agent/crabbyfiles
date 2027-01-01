@@ -204,22 +204,33 @@ fn refuse_symlinked_components(dir: &Path) -> Result<(), String> {
         // when every named component is a plain directory.
         if comp == std::path::Component::ParentDir {
             return Err(format!(
-                "{} contains a parent-directory component; refusing",
-                dir.display()
+                "{:?} contains a parent-directory component; refusing",
+                crate::core::bounded_path_echo(&dir)
             ));
         }
         cur.push(comp.as_os_str());
         match std::fs::symlink_metadata(&cur) {
             Ok(md) => {
                 if md.file_type().is_symlink() {
-                    return Err(format!("{} is a symlink; refusing", cur.display()));
+                    return Err(format!(
+                        "{:?} is a symlink; refusing",
+                        crate::core::bounded_path_echo(&cur)
+                    ));
                 }
                 if !md.is_dir() {
-                    return Err(format!("{} is not a directory; refusing", cur.display()));
+                    return Err(format!(
+                        "{:?} is not a directory; refusing",
+                        crate::core::bounded_path_echo(&cur)
+                    ));
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("could not stat {}: {e}", cur.display())),
+            Err(e) => {
+                return Err(format!(
+                    "could not stat {:?}: {e}",
+                    crate::core::bounded_path_echo(&cur)
+                ))
+            }
         }
     }
     Ok(())
@@ -240,41 +251,58 @@ pub(crate) fn read_bounded_regular(path: &Path) -> Result<Option<String>, String
         Ok(md) => {
             if md.file_type().is_symlink() {
                 return Err(format!(
-                    "{} is a symlink; refusing to read it",
-                    path.display()
+                    "{:?} is a symlink; refusing to read it",
+                    crate::core::bounded_path_echo(&path)
                 ));
             }
             if !md.is_file() {
                 return Err(format!(
-                    "{} is not a regular file; refusing",
-                    path.display()
+                    "{:?} is not a regular file; refusing",
+                    crate::core::bounded_path_echo(&path)
                 ));
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("could not stat {}: {e}", path.display())),
+        Err(e) => {
+            return Err(format!(
+                "could not stat {:?}: {e}",
+                crate::core::bounded_path_echo(&path)
+            ))
+        }
     }
     // Shared no-follow non-blocking regular-only open: even
     // if the path was swapped for a symlink or fifo after
     // the stat above, the open refuses the link and cannot
     // block. The stat keeps the steady-state wording; a
     // swapped-in non-regular file reads "could not open".
-    let mut f = crate::core::open_regular_nonblocking(path, false)
-        .map_err(|e| format!("could not open {}: {e}", path.display()))?;
+    let mut f = crate::core::open_regular_nonblocking(path, false).map_err(|e| {
+        format!(
+            "could not open {:?}: {e}",
+            crate::core::bounded_path_echo(&path)
+        )
+    })?;
     let mut buf = Vec::new();
     f.by_ref()
         .take(MAX_STATE_BYTES + 1)
         .read_to_end(&mut buf)
-        .map_err(|e| format!("could not read {}: {e}", path.display()))?;
+        .map_err(|e| {
+            format!(
+                "could not read {:?}: {e}",
+                crate::core::bounded_path_echo(&path)
+            )
+        })?;
     if buf.len() as u64 > MAX_STATE_BYTES {
         return Err(format!(
-            "{} exceeds {MAX_STATE_BYTES} bytes; refusing whole",
-            path.display()
+            "{:?} exceeds {MAX_STATE_BYTES} bytes; refusing whole",
+            crate::core::bounded_path_echo(&path)
         ));
     }
-    String::from_utf8(buf)
-        .map(Some)
-        .map_err(|_| format!("{} is not valid UTF-8; refusing", path.display()))
+    String::from_utf8(buf).map(Some).map_err(|_| {
+        format!(
+            "{:?} is not valid UTF-8; refusing",
+            crate::core::bounded_path_echo(&path)
+        )
+    })
 }
 
 /// Atomic owner-only write: parent components must be plain
@@ -284,19 +312,24 @@ pub fn write_atomic_0600(path: &Path, text: &str) -> Result<(), String> {
     use std::io::Write;
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     refuse_symlinked_components(dir)?;
-    std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+    std::fs::create_dir_all(dir).map_err(|e| {
+        format!(
+            "could not create {:?}: {e}",
+            crate::core::bounded_path_echo(&dir)
+        )
+    })?;
     refuse_symlinked_components(dir)?;
     if let Ok(md) = std::fs::symlink_metadata(path) {
         if md.file_type().is_symlink() {
             return Err(format!(
-                "{} is a symlink; refusing to write through it",
-                path.display()
+                "{:?} is a symlink; refusing to write through it",
+                crate::core::bounded_path_echo(&path)
             ));
         }
         if !md.is_file() {
             return Err(format!(
-                "{} is not a regular file; refusing",
-                path.display()
+                "{:?} is not a regular file; refusing",
+                crate::core::bounded_path_echo(&path)
             ));
         }
     }
@@ -321,7 +354,12 @@ pub fn write_atomic_0600(path: &Path, text: &str) -> Result<(), String> {
                 last_err = Some(e);
                 continue;
             }
-            Err(e) => return Err(format!("could not write {}: {e}", tmp.display())),
+            Err(e) => {
+                return Err(format!(
+                    "could not write {:?}: {e}",
+                    crate::core::bounded_path_echo(&tmp)
+                ))
+            }
         };
         let write_result = (|| -> std::io::Result<()> {
             // Pin 0600 after open as well: mode() is masked
@@ -337,7 +375,10 @@ pub fn write_atomic_0600(path: &Path, text: &str) -> Result<(), String> {
         })();
         if let Err(e) = write_result {
             let _ = std::fs::remove_file(&tmp);
-            return Err(format!("could not write {}: {e}", tmp.display()));
+            return Err(format!(
+                "could not write {:?}: {e}",
+                crate::core::bounded_path_echo(&tmp)
+            ));
         }
         drop(f);
         return match std::fs::rename(&tmp, path) {
@@ -354,13 +395,16 @@ pub fn write_atomic_0600(path: &Path, text: &str) -> Result<(), String> {
             }
             Err(e) => {
                 let _ = std::fs::remove_file(&tmp);
-                Err(format!("could not rename onto {}: {e}", path.display()))
+                Err(format!(
+                    "could not rename onto {:?}: {e}",
+                    crate::core::bounded_path_echo(&path)
+                ))
             }
         };
     }
     Err(format!(
-        "could not create a temp file beside {}: {}",
-        path.display(),
+        "could not create a temp file beside {:?}: {}",
+        crate::core::bounded_path_echo(&path),
         last_err.map(|e| e.to_string()).unwrap_or_default()
     ))
 }
@@ -394,15 +438,23 @@ pub(crate) fn remove_regular(path: &Path) -> Result<bool, String> {
         }
     }
     match std::fs::symlink_metadata(path) {
-        Ok(md) if md.is_file() && !md.file_type().is_symlink() => std::fs::remove_file(path)
-            .map(|()| true)
-            .map_err(|e| format!("could not remove {}: {e}", path.display())),
+        Ok(md) if md.is_file() && !md.file_type().is_symlink() => {
+            std::fs::remove_file(path).map(|()| true).map_err(|e| {
+                format!(
+                    "could not remove {:?}: {e}",
+                    crate::core::bounded_path_echo(&path)
+                )
+            })
+        }
         Ok(_) => Err(format!(
-            "{} is not a plain regular file; leaving it alone",
-            path.display()
+            "{:?} is not a plain regular file; leaving it alone",
+            crate::core::bounded_path_echo(&path)
         )),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(format!("could not stat {}: {e}", path.display())),
+        Err(e) => Err(format!(
+            "could not stat {:?}: {e}",
+            crate::core::bounded_path_echo(&path)
+        )),
     }
 }
 
@@ -1250,9 +1302,15 @@ pub struct SyncReport {
 impl SyncReport {
     /// Honest one-line suffix for the apply status.
     pub fn suffix(&self) -> String {
-        let mut s = format!("backend state applied to {}", self.state_file.display());
+        let mut s = format!(
+            "backend state applied to {:?}",
+            crate::core::bounded_path_echo(&self.state_file)
+        );
         for p in &self.external {
-            s.push_str(&format!("; synced {}", p.display()));
+            s.push_str(&format!(
+                "; synced {:?}",
+                crate::core::bounded_path_echo(&p)
+            ));
         }
         if self.unmerged > 0 {
             s.push_str(&format!(
@@ -4113,5 +4171,30 @@ mod chief1111_tests {
             out,
             "enabled=true\n monitor.a =1\n monitor.a =2\nmonitor.b=5\nmonitor.b=x=4"
         );
+    }
+}
+
+#[cfg(test)]
+mod path_echo_pin_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    fn hostile_path() -> PathBuf {
+        PathBuf::from(format!("/tmp/\n\u{1b}{}", "x".repeat(100_000)))
+    }
+
+    fn assert_bounded_row(row: &str) {
+        assert!(row.len() < 600, "row grew to {} bytes", row.len());
+        assert!(row.contains('…'), "missing truncation marker: {row}");
+        assert!(!row.contains('\u{1b}'), "raw ESC in row: {row:?}");
+        assert!(!row.contains('\n'), "raw LF in row: {row:?}");
+    }
+
+    #[test]
+    fn bounded_read_row_bounds_hostile_path() {
+        let row = read_bounded_regular(&hostile_path()).unwrap_err();
+        assert_bounded_row(&row);
+        let row = read_bounded_regular(Path::new("/tmp")).unwrap_err();
+        assert!(row.contains("\"/tmp\""), "{row}");
     }
 }

@@ -3214,7 +3214,10 @@ impl AgentApi {
         self.log(
             now,
             "request_screenshot",
-            format!("screenshot authorised into {}", dir.display()),
+            format!(
+                "screenshot authorised into {:?}",
+                crate::core::bounded_path_echo(&dir)
+            ),
             true,
             "delete the saved PNG to undo",
         );
@@ -9645,5 +9648,53 @@ mod hostile_echo_pin_tests {
         )
         .unwrap_err();
         assert!(benign.contains("\"bogus\""), "{benign}");
+    }
+}
+
+#[cfg(test)]
+mod path_echo_pin_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn hostile_path() -> PathBuf {
+        PathBuf::from(format!("/tmp/\n\u{1b}{}", "x".repeat(100_000)))
+    }
+
+    fn assert_bounded_row(row: &str) {
+        assert!(row.len() < 600, "row grew to {} bytes", row.len());
+        assert!(row.contains('…'), "missing truncation marker: {row}");
+        assert!(!row.contains('\u{1b}'), "raw ESC in row: {row:?}");
+        assert!(!row.contains('\n'), "raw LF in row: {row:?}");
+    }
+
+    #[test]
+    fn screenshot_grant_log_bounds_hostile_dir() {
+        let mut api = AgentApi::new(
+            NotificationCenter::default(),
+            ClipboardHistory::new(30),
+            Vec::new(),
+            AgentPermissions {
+                can_screenshot: true,
+                require_confirmation: false,
+                ..AgentPermissions::default()
+            },
+        );
+        let previous = std::env::var_os("CRABBY_SCREENSHOT_DIR");
+        std::env::set_var("CRABBY_SCREENSHOT_DIR", hostile_path());
+        let granted = api.request_screenshot(true, 1);
+        std::env::set_var("CRABBY_SCREENSHOT_DIR", "/tmp");
+        let benign = api.request_screenshot(true, 2);
+        match previous {
+            Some(value) => std::env::set_var("CRABBY_SCREENSHOT_DIR", value),
+            None => std::env::remove_var("CRABBY_SCREENSHOT_DIR"),
+        }
+        assert!(granted.is_ok() && benign.is_ok());
+        let rows: Vec<&str> = api
+            .audit()
+            .iter()
+            .map(|entry| entry.detail.as_str())
+            .collect();
+        assert_bounded_row(rows[rows.len() - 2]);
+        assert_eq!(rows[rows.len() - 1], "screenshot authorised into \"/tmp\"");
     }
 }

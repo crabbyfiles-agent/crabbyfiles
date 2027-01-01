@@ -68,10 +68,13 @@ fn read_scoped_text(path: &Path, cap: usize) -> Result<Option<String>, String> {
         crate::core::BoundedReadError::Symlink
         | crate::core::BoundedReadError::NotRegularOrOversize => format!(
             "scoped read refused: {:?} is not a plain file within {cap} byte cap",
-            crate::core::bounded_echo(&path.display().to_string())
+            crate::core::bounded_path_echo(path)
         ),
         crate::core::BoundedReadError::Io(e) => {
-            format!("could not read {}: {e}", path.display())
+            format!(
+                "could not read {:?}: {e}",
+                crate::core::bounded_path_echo(&path)
+            )
         }
     })
 }
@@ -2210,5 +2213,30 @@ mod hostile_echo_pin_tests {
         assert!(err.contains('…'));
         let benign = super::dbus_parse_match_rule("bogus='x'").unwrap_err();
         assert_eq!(benign, "match rule refused: unknown key \"bogus\"");
+    }
+}
+
+#[cfg(test)]
+mod path_echo_pin_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    fn hostile_path() -> PathBuf {
+        PathBuf::from(format!("/tmp/\n\u{1b}{}", "x".repeat(100_000)))
+    }
+
+    fn assert_bounded_row(row: &str) {
+        assert!(row.len() < 600, "row grew to {} bytes", row.len());
+        assert!(row.contains('…'), "missing truncation marker: {row}");
+        assert!(!row.contains('\u{1b}'), "raw ESC in row: {row:?}");
+        assert!(!row.contains('\n'), "raw LF in row: {row:?}");
+    }
+
+    #[test]
+    fn scoped_read_row_bounds_hostile_path() {
+        let row = read_scoped_text(&hostile_path(), 1024).unwrap_err();
+        assert_bounded_row(&row);
+        let row = read_scoped_text(Path::new("/tmp"), 1024).unwrap_err();
+        assert!(row.contains("\"/tmp\""), "{row}");
     }
 }

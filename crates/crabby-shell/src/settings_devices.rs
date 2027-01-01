@@ -2390,6 +2390,8 @@ pub fn effect_argv(
                 "-d".into(),
                 id.clone(),
                 "--format=png".into(),
+                // Intentional exact path: scanimage argv
+                // argument, not a printed row.
                 format!("--output-file={}", out.display()),
             ]),
             _ => Ok(argv(&["scanimage", "-L"])),
@@ -2708,9 +2710,9 @@ pub fn execute_effect(
                 }
             } else {
                 format!(
-                    "Scanned with {id} to {}",
+                    "Scanned with {id} to {:?}",
                     scan_output
-                        .map(|p| p.display().to_string())
+                        .map(|p| crate::core::bounded_path_echo(p))
                         .unwrap_or_default()
                 )
             }
@@ -4428,5 +4430,68 @@ mod chief0741_tests {
         assert_eq!(errors[20_001].key, "devices.unknown0");
         assert_eq!(errors[20_001].message, "duplicate key; first value wins");
         assert!(DevicesConfig::parse(&text).bluetooth_enabled);
+    }
+}
+
+#[cfg(test)]
+mod path_echo_pin_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    fn hostile_path() -> PathBuf {
+        PathBuf::from(format!("/tmp/\n\u{1b}{}", "x".repeat(100_000)))
+    }
+
+    fn assert_bounded_row(row: &str) {
+        assert!(row.len() < 600, "row grew to {} bytes", row.len());
+        assert!(row.contains('…'), "missing truncation marker: {row}");
+        assert!(!row.contains('\u{1b}'), "raw ESC in row: {row:?}");
+        assert!(!row.contains('\n'), "raw LF in row: {row:?}");
+    }
+
+    #[test]
+    fn scan_row_bounds_hostile_output_path() {
+        use crate::settings_backends::{CommandOutput, MockRunner};
+        let hostile = hostile_path();
+        let argv = format!("--output-file={}", hostile.display());
+        let runner = MockRunner::new().on(
+            &[
+                "scanimage",
+                "-d",
+                "epson2:libusb:001:002",
+                "--format=png",
+                &argv,
+            ],
+            CommandOutput::ok(""),
+        );
+        let out = execute_effect(
+            &Effect::SaneScan {
+                id: "epson2:libusb:001:002".into(),
+            },
+            &runner,
+            Path::new("/nonexistent"),
+            Some(&hostile),
+        );
+        assert!(out.applied(), "{}", out.message);
+        assert_bounded_row(&out.message);
+        let runner = MockRunner::new().on(
+            &[
+                "scanimage",
+                "-d",
+                "epson2:libusb:001:002",
+                "--format=png",
+                "--output-file=/tmp/scan.png",
+            ],
+            CommandOutput::ok(""),
+        );
+        let out = execute_effect(
+            &Effect::SaneScan {
+                id: "epson2:libusb:001:002".into(),
+            },
+            &runner,
+            Path::new("/nonexistent"),
+            Some(Path::new("/tmp/scan.png")),
+        );
+        assert!(out.message.contains("\"/tmp/scan.png\""), "{}", out.message);
     }
 }

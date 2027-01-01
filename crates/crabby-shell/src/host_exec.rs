@@ -135,8 +135,8 @@ fn check_token(plan_hash: &str, token: &str, what: &str) -> Result<(), String> {
 pub fn scoped_dir(dir: &Path) -> Result<PathBuf, String> {
     if !dir.is_absolute() {
         return Err(format!(
-            "scoped dir refused: {} is not absolute",
-            dir.display()
+            "scoped dir refused: {:?} is not absolute",
+            crate::core::bounded_path_echo(&dir)
         ));
     }
     if dir.components().any(|c| c == Component::ParentDir) {
@@ -148,14 +148,14 @@ pub fn scoped_dir(dir: &Path) -> Result<PathBuf, String> {
         if let Ok(md) = std::fs::symlink_metadata(&cur) {
             if md.file_type().is_symlink() {
                 return Err(format!(
-                    "scoped dir refused: {} is a symlink",
-                    cur.display()
+                    "scoped dir refused: {:?} is a symlink",
+                    crate::core::bounded_path_echo(&cur)
                 ));
             }
             if !md.is_dir() {
                 return Err(format!(
-                    "scoped dir refused: {} is not a directory",
-                    cur.display()
+                    "scoped dir refused: {:?} is not a directory",
+                    crate::core::bounded_path_echo(&cur)
                 ));
             }
         }
@@ -167,7 +167,12 @@ pub fn scoped_dir(dir: &Path) -> Result<PathBuf, String> {
 /// and after creation). Shared by the host-leg modules.
 pub(crate) fn ensure_dir(dir: &Path) -> Result<(), String> {
     scoped_dir(dir)?;
-    std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+    std::fs::create_dir_all(dir).map_err(|e| {
+        format!(
+            "could not create {:?}: {e}",
+            crate::core::bounded_path_echo(&dir)
+        )
+    })?;
     scoped_dir(dir)?;
     Ok(())
 }
@@ -552,8 +557,8 @@ pub fn execute_repair(dir: &Path, token: &str, now: i64) -> Result<Vec<String>, 
                 let aside = dir.join(format!("{module}.txt.quarantine-{now}"));
                 if aside.exists() {
                     return Err(format!(
-                        "quarantine refused: {} already exists; nothing overwritten",
-                        aside.display()
+                        "quarantine refused: {:?} already exists; nothing overwritten",
+                        crate::core::bounded_path_echo(&aside)
                     ));
                 }
                 std::fs::rename(&path, &aside).map_err(|e| {
@@ -2514,8 +2519,8 @@ pub fn build_index(state_dir: &Path, root: &Path, now: i64) -> Result<IndexBuild
     let root = scoped_dir(root)?;
     if !root.is_dir() {
         return Err(format!(
-            "indexer refused: {} is not a readable directory",
-            root.display()
+            "indexer refused: {:?} is not a readable directory",
+            crate::core::bounded_path_echo(&root)
         ));
     }
     ensure_dir(&state_dir.join("indexer"))?;
@@ -4178,5 +4183,27 @@ mod hostile_echo_pin_tests {
         assert!(err.contains('…'));
         let benign = super::agent_assess("bogus").unwrap_err();
         assert!(benign.contains("\"bogus\""));
+    }
+}
+
+#[cfg(test)]
+mod path_echo_pin_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    fn assert_bounded_row(row: &str) {
+        assert!(row.len() < 600, "row grew to {} bytes", row.len());
+        assert!(row.contains('…'), "missing truncation marker: {row}");
+        assert!(!row.contains('\u{1b}'), "raw ESC in row: {row:?}");
+        assert!(!row.contains('\n'), "raw LF in row: {row:?}");
+    }
+
+    #[test]
+    fn scoped_dir_row_bounds_hostile_path() {
+        let hostile = PathBuf::from(format!("\n\u{1b}{}", "x".repeat(100_000)));
+        let row = scoped_dir(&hostile).unwrap_err();
+        assert_bounded_row(&row);
+        let row = scoped_dir(Path::new("relative")).unwrap_err();
+        assert_eq!(row, "scoped dir refused: \"relative\" is not absolute");
     }
 }

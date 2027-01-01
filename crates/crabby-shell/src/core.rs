@@ -85,6 +85,19 @@ pub fn bounded_echo_join<'a>(
     out
 }
 
+/// Bound a path before echoing it in an error, refusal, or
+/// status row: the lossy path text capped by [`bounded_echo`]
+/// (128 chars plus the `…` marker). Callers keep `{:?}`
+/// formatting on the result so control characters in a
+/// caller-, config-, or CLI-supplied path stay escaped and a
+/// hostile path cannot forge extra rows. Functional uses that
+/// need the exact path (opening, copying, argv, a `path=`
+/// CLI line the caller asked for) do not go through here;
+/// those sites name their provenance in a comment instead.
+pub fn bounded_path_echo(path: &Path) -> String {
+    bounded_echo(path.to_string_lossy())
+}
+
 // ---------- panels / flyouts ----------
 
 /// A shell surface that can be open over the desktop.
@@ -3386,6 +3399,11 @@ impl Chord {
                         .is_ok_and(|n| (1..=24).contains(&n))))
     }
     /// Canonical display: "Ctrl+Alt+Left", "Alt+Shift+Tab", "F5".
+    /// Intentional plain display at every call site: chords are
+    /// built through `Chord::new`/`parse`, which normalise the
+    /// key to at most 16 ASCII alphanumerics, `-`, or `_`, and
+    /// the key rendering below is capped and control-scrubbed
+    /// regardless, so no call site needs its own bound.
     pub fn display(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
         if self.ctrl {
@@ -3400,7 +3418,12 @@ impl Chord {
         if self.super_key {
             parts.push("Super".into());
         }
-        parts.push(display_key_name(&self.key));
+        parts.push(
+            bounded_echo(&display_key_name(&self.key))
+                .chars()
+                .map(|c| if c.is_control() { '�' } else { c })
+                .collect(),
+        );
         parts.join("+")
     }
 }
@@ -4819,5 +4842,45 @@ mod lane3_1511_tests {
         assert!(out.ends_with('…'));
         let huge = vec!["x".repeat(100_000)];
         assert_eq!(bounded_echo_join(&huge, " ").chars().count(), 129);
+    }
+}
+
+#[cfg(test)]
+mod path_echo_pin_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    fn hostile_path() -> PathBuf {
+        PathBuf::from(format!("/tmp/\n\u{1b}{}", "x".repeat(100_000)))
+    }
+
+    fn assert_bounded_row(row: &str) {
+        assert!(row.len() < 600, "row grew to {} bytes", row.len());
+        assert!(row.contains('…'), "missing truncation marker: {row}");
+        assert!(!row.contains('\u{1b}'), "raw ESC in row: {row:?}");
+        assert!(!row.contains('\n'), "raw LF in row: {row:?}");
+    }
+
+    #[test]
+    fn bounded_path_echo_caps_hostile_path() {
+        let row = format!("{:?}", bounded_path_echo(&hostile_path()));
+        assert_bounded_row(&row);
+        assert_eq!(bounded_path_echo(Path::new("/tmp")), "/tmp");
+        assert_eq!(
+            format!("{:?}", bounded_path_echo(Path::new("/tmp"))),
+            "\"/tmp\""
+        );
+        // A directly constructed chord with a hostile key is
+        // capped and control-scrubbed by display() itself.
+        let chord = Chord {
+            ctrl: true,
+            alt: false,
+            shift: false,
+            super_key: false,
+            key: format!("\n\u{1b}{}", "x".repeat(100_000)),
+        };
+        let shown = chord.display();
+        assert!(shown.len() < 600, "chord row grew to {}", shown.len());
+        assert!(!shown.contains('\u{1b}') && !shown.contains('\n'));
     }
 }

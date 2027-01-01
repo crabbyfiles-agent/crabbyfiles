@@ -465,6 +465,8 @@ impl ConfigTree {
         self.entries
             .iter()
             .filter(|(p, v)| {
+                // Intentional display: search matching only,
+                // the value text is compared, never echoed.
                 p.to_lowercase().contains(&q) || v.display().to_lowercase().contains(&q)
             })
             .take(limit)

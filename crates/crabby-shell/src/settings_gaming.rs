@@ -3179,7 +3179,10 @@ pub fn enforce_fps_limit_with(
     if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, &text)) {
         return ExecOutcome::new(
             ExecStatus::Failed,
-            format!("could not write {}: {e}", path.display()),
+            format!(
+                "could not write {:?}: {e}",
+                crate::core::bounded_path_echo(&path)
+            ),
             Vec::new(),
         );
     }
@@ -3188,16 +3191,16 @@ pub fn enforce_fps_limit_with(
             ExecStatus::Applied,
             match cap {
                 Some(fps) => format!(
-                    "FPS cap {fps} written to {} (MangoHud enforces it for games launched with mangohud)",
-                    path.display()
+                    "FPS cap {fps} written to {:?} (MangoHud enforces it for games launched with mangohud)",
+                    crate::core::bounded_path_echo(&path)
                 ),
-                None => format!("FPS cap removed in {}", path.display()),
+                None => format!("FPS cap removed in {:?}", crate::core::bounded_path_echo(&path)),
             },
             Vec::new(),
         ),
         _ => ExecOutcome::new(
             ExecStatus::Failed,
-            format!("MangoHud config read-back disagrees at {}", path.display()),
+            format!("MangoHud config read-back disagrees at {:?}", crate::core::bounded_path_echo(&path)),
             Vec::new(),
         ),
     }
@@ -3298,7 +3301,10 @@ pub fn start_capture_with(
     if let Err(e) = std::fs::create_dir_all(&folder) {
         return ExecOutcome::new(
             ExecStatus::Failed,
-            format!("could not create capture folder {}: {e}", folder.display()),
+            format!(
+                "could not create capture folder {:?}: {e}",
+                crate::core::bounded_path_echo(&folder)
+            ),
             Vec::new(),
         );
     }
@@ -3310,7 +3316,11 @@ pub fn start_capture_with(
         Ok(argv) => argv,
         Err(reason) => return ExecOutcome::new(ExecStatus::Unavailable, reason, Vec::new()),
     };
-    spawn_detached(&argv, &[], &format!("recording to {}", output.display()))
+    spawn_detached(
+        &argv,
+        &[],
+        &format!("recording to {:?}", crate::core::bounded_path_echo(&output)),
+    )
 }
 
 /// Screenshot argv chain (grim -> scrot -> import), pure planning.
@@ -4367,5 +4377,39 @@ mod chief1111_tests {
         ];
         let errors = forged.validate();
         assert_eq!(errors.iter().filter(|e| e.field == "game.id").count(), 2);
+    }
+}
+
+#[cfg(test)]
+mod path_echo_pin_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn hostile_path() -> PathBuf {
+        PathBuf::from(format!("/tmp/\n\u{1b}{}", "x".repeat(100_000)))
+    }
+
+    fn assert_bounded_row(row: &str) {
+        assert!(row.len() < 600, "row grew to {} bytes", row.len());
+        assert!(row.contains('…'), "missing truncation marker: {row}");
+        assert!(!row.contains('\u{1b}'), "raw ESC in row: {row:?}");
+        assert!(!row.contains('\n'), "raw LF in row: {row:?}");
+    }
+
+    #[test]
+    fn mangohud_row_bounds_hostile_config_home() {
+        let out = enforce_fps_limit_with(&FpsLimiterSettings::default(), None, &hostile_path());
+        assert_bounded_row(&out.message);
+        let home =
+            std::env::temp_dir().join(format!("crabby-gaming-path-pin-{}", std::process::id()));
+        let out = enforce_fps_limit_with(&FpsLimiterSettings::default(), None, &home);
+        let expected = home.join("MangoHud").join("MangoHud.conf");
+        assert!(
+            out.message
+                .contains(&format!("{:?}", expected.to_string_lossy())),
+            "{}",
+            out.message
+        );
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

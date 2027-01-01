@@ -969,6 +969,10 @@ impl PlannedCommand {
         }
     }
     /// Display form for a confirmation dialog / audit detail.
+    /// Intentional plain display at call sites: at most
+    /// MAX_ARGV argv entries, each bounded_render-capped at
+    /// 128 chars with controls neutralised, so the row is
+    /// bounded by construction.
     pub fn display(&self) -> String {
         let mut out: Vec<String> = self
             .argv
