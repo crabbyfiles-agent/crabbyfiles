@@ -3934,6 +3934,42 @@ and does not imply that every planned asset shipped.
       smoke in a real desktop session is still owed, so
       this box stays unchecked; the icon-cache
       `index.theme` gap named earlier also remains.)
+      (2027-01-01 address-bar-pointer-edit-depth partial,
+      main `83996c1be`: offline release `crabbyfiles`
+      cargo-fresh under Xvfb 1280x800, fresh HOME, wizard
+      suppressed, index/watch disabled, scratch fixture
+      alpha 104,000 B / beta 84,000 B + sub/inner
+      97,500 B, synthetic X11 `XSendEvent` button-1
+      clicks on the empty part of the layout-derived
+      address rect (x=182, width 830 at 1280 wide,
+      y=49, height 36; click x=950, y=67 beyond the
+      breadcrumb segments) plus keys, raw-frame SHA-256
+      hashes (ffmpeg x11grab grayscale), external X
+      CLIPBOARD readback, and on-disk assertions, run
+      twice with identical outcomes: 12/12 checks both
+      runs — baseline stable, address click entered
+      edit mode (frame distinct), Ctrl+A + typed sub
+      path distinct, Enter navigated into sub (frame
+      distinct, re-entering edit + Ctrl+A/Ctrl+C field
+      copy read back exactly the sub path externally),
+      address click entered edit again distinct, typed
+      nonexistent scratch path distinct, Escape
+      cancelled (distinct from edit frame, field copy
+      again exactly the sub path, so still in sub),
+      settled stable, fixture byte-identical, alive at
+      end (RSS 28,980 / 29,412 kB). Correction to the
+      claim plan: navigation was verified by address
+      field copy, not row-click copy-path, because
+      copy-path requires listing focus while the address
+      field held focus. Frame hashes differ between
+      runs because the scratch path shown differs;
+      outcomes are the identical part. This closes the
+      address-bar pointer edit-entry gap (breadcrumb
+      pointer measured earlier, Ctrl+L keyboard
+      measured earlier). Hands-on smoke in a real
+      desktop session is still owed, so this box stays
+      unchecked; the icon-cache `index.theme` gap named
+      earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
