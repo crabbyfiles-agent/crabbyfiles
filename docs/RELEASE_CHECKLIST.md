@@ -3402,6 +3402,52 @@ and does not imply that every planned asset shipped.
       so this box stays unchecked; the
       icon-cache `index.theme` gap named
       earlier also remains.)
+      (2027-01-01 transfer-pause-cancel-depth
+      proof, main `e84de9272`: offline
+      release `crabbyfiles` (cargo-fresh)
+      under Xvfb 1280x800, fresh HOME,
+      wizard suppressed, index/nearby/watch
+      disabled, scratch fixture with two
+      payload folders of 2,000 marker files
+      each (262,144 bytes per file) plus
+      `sub`/`sub2` destinations, synthetic
+      X11 `XSendEvent` keys, raw-frame
+      SHA-256 hashes (ffmpeg x11grab,
+      grayscale) and external on-disk file
+      counts, run twice with identical
+      outcomes, 11/11 checks both runs —
+      baseline frame stable, Ctrl+C on
+      `payload`, navigate into `sub`,
+      Ctrl+V started the copy job with the
+      transfer queue shown, `p` paused it
+      in flight: destination count held
+      stable and partial over 1.5 s
+      (277 files run 1, 177 run 2; the
+      exact partial count is timing, the
+      stability is the outcome), paused
+      frame distinct from baseline, `p`
+      resumed and the copy completed
+      2,000/2,000 files with sampled bytes
+      identical and source intact; then a
+      second job copied `payload2` into
+      `sub2` and `c` cancelled it in
+      flight: destination count held stable
+      and partial (687 files run 1, 341
+      run 2 — a partial destination remains
+      on disk after cancel, named honestly),
+      source intact, cancel frame distinct
+      from baseline, alive at end (RSS
+      32,932 / 33,024 kB). This closes the
+      pause/cancel of an in-flight transfer
+      job gap named in the transfer-queue
+      proof (#3141). Frame hashes differ
+      between runs because the scratch path
+      shown in the window differs; outcomes
+      are the identical part. Hands-on smoke
+      in a real desktop session is still
+      owed, so this box stays unchecked;
+      the icon-cache `index.theme` gap
+      named earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
