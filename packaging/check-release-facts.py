@@ -55,6 +55,13 @@ Guards the counts that silently stale between releases:
   adjacent long lines in those docs (the same merge artifact
   class) and a second current claim stacked into the gallery
   header paragraph fail too.
+- Registry-count honesty: the facade CATALOG_PIN in
+  crates/crabby-agent/src/apps.rs vs the bus-asserted size;
+  while they differ, README and ARCHITECTURE must state the
+  count as unreconciled naming both numbers, and every
+  facade-descriptor/pin claim must equal CATALOG_PIN.
+  Neither doc may claim the ISO is boot-tested while
+  docs/DISTRO.md records no green QEMU run observed yet.
 - ARCHITECTURE action counts in every form ("(N actions",
   "Registry N actions", typed actions), standalone-app count
   (apps/*/app.toml minus the core Files app), and direct /
@@ -173,6 +180,63 @@ def catalog_size(root):
         bus, r"assert_eq!\(reg\.descriptors\(\)\.len\(\), (\d+)\)")
     # Contradictory asserts are not a source truth to pin to.
     return values.pop() if len(values) == 1 else None
+
+
+def facade_catalog_pin(root):
+    """CATALOG_PIN in crates/crabby-agent/src/apps.rs, or
+    None when the file is absent (self-test fixtures) or the
+    pin is missing/contradictory."""
+    path = root / "crates/crabby-agent/src/apps.rs"
+    if not path.exists():
+        return None
+    values = _assert_values(
+        read_text_bounded(path),
+        r"const CATALOG_PIN: usize = (\d+);")
+    return values.pop() if len(values) == 1 else None
+
+
+def registry_honesty_problems(root, size):
+    """The facade catalog pin and the bus-asserted registry
+    size diverged (facade 1318 vs bus/host/ttev 1295) while
+    ARCHITECTURE stated 1295 as settled. While they differ,
+    README and ARCHITECTURE must say unreconciled and name
+    both numbers; facade claims must equal the pin. Also
+    guards the ISO boot claim: DISTRO.md records no green
+    QEMU run observed yet, so boot-tested must not appear
+    in README/ARCHITECTURE until that record changes."""
+    problems = []
+    pin = facade_catalog_pin(root)
+    docs = {}
+    for label, rel in (("README", "README.md"),
+                       ("ARCHITECTURE", "docs/ARCHITECTURE.md")):
+        path = root / rel
+        if path.exists():
+            docs[label] = read_md_bounded(path)
+    for label, text in docs.items():
+        if "boot-tested" in text.lower():
+            problems.append(
+                f"{label} claims the ISO is boot-tested; "
+                "docs/DISTRO.md records no green QEMU run "
+                "observed yet")
+        if pin is not None:
+            for pattern in (r"([0-9,]+) facade descriptors",
+                            r"facade (?:catalog )?pin ([0-9,]+)"):
+                for n in re.findall(pattern, text):
+                    if _num(n) != pin:
+                        problems.append(
+                            f"{label} claims {n} facade "
+                            f"descriptors, CATALOG_PIN is {pin}")
+    if pin is not None and size is not None and pin != size:
+        for label, text in docs.items():
+            named = all(
+                re.search(rf"\b{n:,}\b|\b{n}\b", text)
+                for n in (pin, size))
+            if "unreconciled" not in text.lower() or not named:
+                problems.append(
+                    f"{label} does not state the registry "
+                    f"count as unreconciled naming both "
+                    f"facade pin {pin} and bus size {size}")
+    return problems
 
 
 def _suite_data_rows(root):
@@ -412,6 +476,7 @@ def check(root):
     problems.extend(license_security_problems(root))
     problems.extend(duplicate_adjacent_problems(root))
     problems.extend(architecture_claim_problems(root, size, crates))
+    problems.extend(registry_honesty_problems(root, size))
     problems.extend(readme_claim_problems(root, shots, crates))
     problems.extend(download_problems(root))
     return problems
@@ -642,8 +707,10 @@ def architecture_claim_problems(root, size, crates):
     problems = []
     if size is not None:
         for label, pattern in (
-                ("parenthesised", r"\(([0-9,]+) actions\b"),
-                ("Registry", r"Registry ([0-9,]+) actions\b")):
+                ("parenthesised",
+                 r"\(([0-9,]+) (?:typed )?actions\b"),
+                ("Registry",
+                 r"Registry ([0-9,]+) (?:typed )?actions\b")):
             for n in re.findall(pattern, arch):
                 if _num(n) != size:
                     problems.append(
@@ -1910,6 +1977,32 @@ def self_test():
         # 2 action forms, standalone, total+workspace crates,
         # foundation+workspace direct, external
         assert len(problems) == 8, problems
+        # Registry honesty: divergent facade pin must be
+        # stated unreconciled with both numbers in README
+        # and ARCHITECTURE; stale facade claims and an ISO
+        # boot-tested claim fail.
+        honesty = root / "honesty"
+        (honesty / "docs").mkdir(parents=True)
+        agent_src = honesty / "crates/crabby-agent/src"
+        agent_src.mkdir(parents=True)
+        (agent_src / "apps.rs").write_text(
+            "const CATALOG_PIN: usize = 9;\n")
+        (honesty / "README.md").write_text(
+            "count unreconciled: 9 facade descriptors vs "
+            "3 in the bus\n")
+        (honesty / "docs/ARCHITECTURE.md").write_text(
+            "facade pin 9 descriptors, bus asserts 3 typed "
+            "actions, unreconciled\n")
+        assert registry_honesty_problems(honesty, 3) == []
+        (honesty / "docs/ARCHITECTURE.md").write_text(
+            "Registry 3 typed actions; ISO boot-tested\n")
+        problems = registry_honesty_problems(honesty, 3)
+        assert len(problems) == 2, problems
+        (honesty / "README.md").write_text(
+            "count unreconciled: 8 facade descriptors vs "
+            "3 in the bus\n")
+        problems = registry_honesty_problems(honesty, 3)
+        assert len(problems) == 4, problems
         download = (
             "\n## Download\n\n`crabbyfiles-0.2.0-windows-x64.zip`"
             " `crabbyfiles-linux-x86_64.zip`"

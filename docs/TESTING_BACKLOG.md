@@ -164,10 +164,12 @@ the workflows are currently disabled (last runs 2026-12-26).
       and Glass, since unit equivalence does not prove the
       rendered result is unchanged.
 - [ ] Agent catalog count reconciliation: `CATALOG_PIN` in
-      `crates/crabby-agent/src/apps.rs` is 1305 (measured
-      2026-12-26; its own comment calls the +10 over 1295
-      provisional facade descriptor drift, with the providers
-      count unchanged manual-to-facade), while the bus, host,
+      `crates/crabby-agent/src/apps.rs` is 1318 (1305 measured
+      2026-12-26, then +1 `files.send_to`, +8 notes
+      saved-search and +4 browser local-search verbs; its own
+      comment calls the original +10 over 1295 provisional
+      facade descriptor drift, with the providers count
+      unchanged manual-to-facade), while the bus, host,
       and ttev tests still assert 1295 descriptors. Document
       which registry each number describes, or fix the stale
       assertions, and verify the count a real MCP/IPC client
