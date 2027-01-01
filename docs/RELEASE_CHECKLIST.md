@@ -4541,6 +4541,46 @@ and does not imply that every planned asset shipped.
       this box stays unchecked; the icon-cache
       `index.theme` gap named earlier also
       remains.)
+      (2027-01-01 spring-loaded-folder-drag-
+      pointer-depth partial, main `21c27fb17`:
+      offline release `crabbyfiles` cargo-fresh
+      under Xvfb 1280x800 (window 1180x760),
+      fresh HOME, wizard suppressed,
+      index/nearby/watch disabled, scratch
+      fixture alpha.txt 104,000 B / beta.txt
+      84,000 B + sub/inner.txt 97,500 B,
+      synthetic X11 `XSendEvent` button-1 drag
+      with pointer warp/motion, raw-frame
+      SHA-256 hashes (ffmpeg x11grab
+      grayscale) and on-disk assertions, run
+      twice with identical outcomes: 11/11
+      checks both runs — baseline stable,
+      pressing alpha.txt and dragging onto the
+      sub folder row showed a distinct hover
+      frame, dwelling there with jitter motion
+      past the 700 ms spring-load delay opened
+      sub mid-drag (frame distinct from hover
+      and baseline), no alpha.txt in sub and
+      alpha.txt still in the fixture before
+      release, but moving inside the opened
+      folder and releasing transferred
+      nothing: alpha.txt stayed in the fixture
+      byte-identical, no alpha.txt appeared in
+      sub, beta/inner untouched, settled
+      stable, alive at end (RSS 29,616 /
+      29,676 kB). Correction to the claim,
+      measured honestly: spring-load opens the
+      folder but navigation cancels the drag,
+      so the drop cannot complete today; this
+      names that gap rather than closing it
+      (direct folder-entry drop measured
+      earlier). Frame hashes differ between
+      runs because the scratch path shown
+      differs; outcomes are the identical
+      part. Hands-on smoke in a real desktop
+      session is still owed, so this box stays
+      unchecked; the icon-cache `index.theme`
+      gap named earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
