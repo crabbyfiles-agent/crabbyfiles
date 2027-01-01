@@ -265,7 +265,10 @@ pub fn execute_net_plan(runner: &dyn CommandRunner, plan: &NetPlan, confirmed: b
                     break;
                 }
                 Err(e) => {
-                    last_reason = format!("{via} unavailable ({e})");
+                    last_reason = format!(
+                        "{via:?} unavailable ({e})",
+                        via = crate::core::bounded_echo(&via)
+                    );
                     ok = false;
                     break;
                 }
@@ -310,7 +313,17 @@ pub fn execute_net_plan(runner: &dyn CommandRunner, plan: &NetPlan, confirmed: b
                         NetOutcome::Unverified {
                             via,
                             detail: format!(
-                                "missing {missing:?}, unexpected {present:?} in read-back"
+                                "missing {missing:?}, unexpected {present:?} in read-back",
+                                missing = missing
+                                    .iter()
+                                    .take(8)
+                                    .map(|a| crate::core::bounded_echo(a))
+                                    .collect::<Vec<_>>(),
+                                present = present
+                                    .iter()
+                                    .take(8)
+                                    .map(|a| crate::core::bounded_echo(a))
+                                    .collect::<Vec<_>>()
                             ),
                         }
                     }

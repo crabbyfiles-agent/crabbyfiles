@@ -367,9 +367,12 @@ pub fn dbus_validate_match_rule(rule: &str) -> Result<MatchRule, String> {
     let mut parsed = MatchRule::default();
     let mut seen_type = false;
     for part in rule.split(',') {
-        let (key, raw) = part
-            .split_once('=')
-            .ok_or_else(|| format!("match rule refused: malformed component {part:?}"))?;
+        let (key, raw) = part.split_once('=').ok_or_else(|| {
+            format!(
+                "match rule refused: malformed component {part:?}",
+                part = crate::core::bounded_echo(part)
+            )
+        })?;
         let value = raw
             .strip_prefix('\'')
             .and_then(|v| v.strip_suffix('\''))
@@ -402,7 +405,7 @@ pub fn dbus_validate_match_rule(rule: &str) -> Result<MatchRule, String> {
             }
             other => {
                 return Err(format!(
-                    "match rule refused: key {other:?} is not allowed (no eavesdrop/arg/namespace rules)"
+                    "match rule refused: key {other:?} is not allowed (no eavesdrop/arg/namespace rules)", other = crate::core::bounded_echo(other)
                 ));
             }
         }
@@ -415,8 +418,9 @@ pub fn dbus_validate_match_rule(rule: &str) -> Result<MatchRule, String> {
         .any(|(i, m)| *i == parsed.interface && *m == parsed.member)
     {
         return Err(format!(
-            "match rule refused: {}.{} is not allowlisted",
-            parsed.interface, parsed.member
+            "match rule refused: {:?}.{:?} is not allowlisted",
+            crate::core::bounded_echo(&parsed.interface),
+            crate::core::bounded_echo(&parsed.member)
         ));
     }
     Ok(parsed)
@@ -876,11 +880,15 @@ impl ClipboardOfferModel {
     pub fn accept(&mut self, mime: &str, announced_bytes: usize) -> Result<usize, String> {
         if !CLIPBOARD_MIME_ALLOWLIST.contains(&mime) {
             return Err(format!(
-                "clipboard accept refused: {mime} is not allowlisted"
+                "clipboard accept refused: {mime:?} is not allowlisted",
+                mime = crate::core::bounded_echo(mime)
             ));
         }
         if !self.mimes.iter().any(|m| m == mime) {
-            return Err(format!("clipboard accept refused: {mime} was not offered"));
+            return Err(format!(
+                "clipboard accept refused: {mime:?} was not offered",
+                mime = crate::core::bounded_echo(mime)
+            ));
         }
         if announced_bytes > CLIPBOARD_MAX_BYTES {
             return Err("clipboard accept refused: announced size over cap".into());
@@ -1047,7 +1055,11 @@ impl std::fmt::Display for WasmTrap {
             WasmTrap::OutOfFuel => write!(f, "out-of-fuel"),
             WasmTrap::Unreachable => write!(f, "unreachable"),
             WasmTrap::DivideByZero => write!(f, "divide-by-zero"),
-            WasmTrap::CapabilityDenied(cap) => write!(f, "capability-denied:{cap}"),
+            WasmTrap::CapabilityDenied(cap) => write!(
+                f,
+                "capability-denied:{cap:?}",
+                cap = crate::core::bounded_echo(&cap)
+            ),
             WasmTrap::MemoryCap => write!(f, "memory-cap"),
             WasmTrap::UnsupportedOpcode(op) => write!(f, "unsupported-opcode:{op:#04x}"),
             WasmTrap::StackUnderflow => write!(f, "stack-underflow"),
@@ -1792,10 +1804,16 @@ pub const INHIBITOR_DELAY_TIMEOUT_SECS: i64 = 5;
 impl InhibitorFdModel {
     pub fn take(&mut self, what: &str, mode: &str, now: i64) -> Result<i32, String> {
         if !matches!(what, "sleep" | "shutdown" | "idle" | "handle-power-key") {
-            return Err(format!("inhibitor refused: what={what} is not allowlisted"));
+            return Err(format!(
+                "inhibitor refused: what={what:?} is not allowlisted",
+                what = crate::core::bounded_echo(what)
+            ));
         }
         if !matches!(mode, "block" | "delay") {
-            return Err(format!("inhibitor refused: mode={mode} is not allowlisted"));
+            return Err(format!(
+                "inhibitor refused: mode={mode:?} is not allowlisted",
+                mode = crate::core::bounded_echo(mode)
+            ));
         }
         if self.fds.len() >= 64 {
             return Err("inhibitor refused: fd cap reached".into());
@@ -1894,26 +1912,41 @@ impl SeatModel {
     }
     pub fn attach(&mut self, seat: &str, class: &str) -> Result<usize, String> {
         if !SEAT_DEVICE_CLASSES.contains(&class) {
-            return Err(format!("seat attach refused: class {class} is not known"));
+            return Err(format!(
+                "seat attach refused: class {class:?} is not known",
+                class = crate::core::bounded_echo(class)
+            ));
         }
-        let devices = self
-            .seats
-            .get_mut(seat)
-            .ok_or_else(|| format!("seat attach refused: unknown seat {seat}"))?;
+        let devices = self.seats.get_mut(seat).ok_or_else(|| {
+            format!(
+                "seat attach refused: unknown seat {seat:?}",
+                seat = crate::core::bounded_echo(seat)
+            )
+        })?;
         let count = devices.entry(class.to_string()).or_insert(0);
         *count += 1;
         Ok(*count)
     }
     pub fn detach(&mut self, seat: &str, class: &str) -> Result<usize, String> {
-        let devices = self
-            .seats
-            .get_mut(seat)
-            .ok_or_else(|| format!("seat detach refused: unknown seat {seat}"))?;
-        let count = devices
-            .get_mut(class)
-            .ok_or_else(|| format!("seat detach refused: no {class} on {seat}"))?;
+        let devices = self.seats.get_mut(seat).ok_or_else(|| {
+            format!(
+                "seat detach refused: unknown seat {seat:?}",
+                seat = crate::core::bounded_echo(seat)
+            )
+        })?;
+        let count = devices.get_mut(class).ok_or_else(|| {
+            format!(
+                "seat detach refused: no {class:?} on {seat:?}",
+                class = crate::core::bounded_echo(class),
+                seat = crate::core::bounded_echo(seat)
+            )
+        })?;
         if *count == 0 {
-            return Err(format!("seat detach refused: no {class} left on {seat}"));
+            return Err(format!(
+                "seat detach refused: no {class:?} left on {seat:?}",
+                class = crate::core::bounded_echo(class),
+                seat = crate::core::bounded_echo(seat)
+            ));
         }
         *count -= 1;
         Ok(*count)
@@ -1954,7 +1987,8 @@ pub fn session_lock_advance(
         (Unlocking, "unlock-complete") => Ok(Unlocked),
         (Unlocking, "unlock-failed") => Ok(Locked),
         _ => Err(format!(
-            "session lock transition refused: {event} is not legal from {state:?}"
+            "session lock transition refused: {event:?} is not legal from {state:?}",
+            event = crate::core::bounded_echo(event)
         )),
     }
 }
@@ -2185,12 +2219,14 @@ pub fn atspi_action_plan(actions: &[&str], requested: &str) -> Result<Vec<String
     if !actions.contains(&requested) {
         return Err(format!(
             "atspi action refused: {requested:?} is not an action of this node ({} available)",
-            actions.len()
+            actions.len(),
+            requested = crate::core::bounded_echo(requested)
         ));
     }
     Ok(vec![
         format!(
-            "plan:action {requested:?} would be invoked via org.a11y.atspi.Action.DoAction on the host"
+            "plan:action {requested:?} would be invoked via org.a11y.atspi.Action.DoAction on the host",
+            requested = crate::core::bounded_echo(requested)
         ),
         "plan:execution is host/screen-reader owned; this leg never performs actions or injects input".to_string(),
     ])
@@ -2727,7 +2763,10 @@ mod tests {
         let dir = temp_dir("wasm-interp");
         let rows = wasm_interp_proof(&dir, 3300).unwrap();
         assert!(rows[0].contains("result=42"), "{rows:?}");
-        assert!(rows[1].contains("capability-denied:announce"), "{rows:?}");
+        assert!(
+            rows[1].contains("capability-denied:\"announce\""),
+            "{rows:?}"
+        );
         assert!(rows[2].contains("out-of-fuel"), "{rows:?}");
         #[cfg(unix)]
         {
@@ -2971,6 +3010,26 @@ mod tests {
             r.gate("org.example.App").0,
             "deny",
             "garbage-then-allowed allowlisted"
+        );
+    }
+}
+
+#[cfg(test)]
+mod hostile_echo_pin_tests {
+    #[test]
+    fn clipboard_refusal_bounds_hostile_mime() {
+        let hostile = "x".repeat(100_000);
+        let mut model = super::ClipboardOfferModel {
+            mimes: Vec::new(),
+            accepted: None,
+        };
+        let err = model.accept(&hostile, 1).unwrap_err();
+        assert!(err.len() < 300, "row grew to {}", err.len());
+        assert!(err.contains('…'));
+        let benign = model.accept("bogus/mime", 1).unwrap_err();
+        assert_eq!(
+            benign,
+            "clipboard accept refused: \"bogus/mime\" is not allowlisted"
         );
     }
 }

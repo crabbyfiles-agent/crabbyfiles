@@ -105,13 +105,21 @@ impl Flow {
     pub fn validate(&self) -> Vec<String> {
         let mut errs = Vec::new();
         if self.steps.is_empty() || self.steps.len() > MAX_STEPS_PER_FLOW {
-            errs.push(format!("flow {} has {} steps", self.id, self.steps.len()));
+            errs.push(format!(
+                "flow {:?} has {} steps",
+                crate::core::bounded_echo(self.id),
+                self.steps.len()
+            ));
             return errs;
         }
         let mut ids: Vec<&str> = Vec::new();
         for step in self.steps {
             if ids.contains(&step.id) {
-                errs.push(format!("flow {} duplicate step {}", self.id, step.id));
+                errs.push(format!(
+                    "flow {:?} duplicate step {:?}",
+                    crate::core::bounded_echo(self.id),
+                    crate::core::bounded_echo(step.id)
+                ));
             }
             ids.push(step.id);
             let want = match step.kind {
@@ -122,24 +130,27 @@ impl Flow {
             };
             if step.branches.len() != want {
                 errs.push(format!(
-                    "flow {} step {} has {} branches, want {want}",
-                    self.id,
-                    step.id,
+                    "flow {:?} step {:?} has {} branches, want {want}",
+                    crate::core::bounded_echo(self.id),
+                    crate::core::bounded_echo(step.id),
                     step.branches.len()
                 ));
             }
             for target in step.branches.iter().flatten() {
                 if self.step(target).is_none() {
                     errs.push(format!(
-                        "flow {} step {} branches to missing {target}",
-                        self.id, step.id
+                        "flow {:?} step {:?} branches to missing {target:?}",
+                        crate::core::bounded_echo(self.id),
+                        crate::core::bounded_echo(step.id),
+                        target = crate::core::bounded_echo(target)
                     ));
                 }
             }
             if matches!(step.kind, StepKind::Info) && step.outcome.is_none() {
                 errs.push(format!(
-                    "flow {} info step {} has no outcome",
-                    self.id, step.id
+                    "flow {:?} info step {:?} has no outcome",
+                    crate::core::bounded_echo(self.id),
+                    crate::core::bounded_echo(step.id)
                 ));
             }
         }
@@ -158,7 +169,11 @@ impl Flow {
         }
         for step in self.steps {
             if !seen.contains(&step.id) {
-                errs.push(format!("flow {} step {} unreachable", self.id, step.id));
+                errs.push(format!(
+                    "flow {:?} step {:?} unreachable",
+                    crate::core::bounded_echo(self.id),
+                    crate::core::bounded_echo(step.id)
+                ));
             }
         }
         errs
@@ -887,6 +902,36 @@ mod tests {
         assert_eq!(FLOWS.len(), 5);
         for f in FLOWS {
             assert_eq!(f.validate(), Vec::<String>::new(), "flow {}", f.id);
+        }
+    }
+
+    #[test]
+    fn validate_rows_bound_hostile_ids() {
+        let hostile: &'static str = Box::leak("x\n\u{1b}".repeat(25_000).into_boxed_str());
+        let step = Step {
+            id: hostile,
+            title: "t",
+            detail: "d",
+            kind: StepKind::Info,
+            branches: &[],
+            outcome: Some(Outcome::Fixed),
+        };
+        let steps: &'static [Step] = Box::leak(vec![step, step].into_boxed_slice());
+        let flow = Flow {
+            id: hostile,
+            title: "t",
+            category: "c",
+            description: "d",
+            steps,
+        };
+        let errs = flow.validate();
+        assert!(
+            errs.iter().any(|e| e.contains("duplicate step")),
+            "{errs:?}"
+        );
+        for e in &errs {
+            assert!(e.len() < 1_200, "row {} bytes", e.len());
+            assert!(!e.contains('\u{1b}'), "{e:?}");
         }
     }
 

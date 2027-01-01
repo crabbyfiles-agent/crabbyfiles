@@ -204,22 +204,33 @@ fn refuse_symlinked_components(dir: &Path) -> Result<(), String> {
         // when every named component is a plain directory.
         if comp == std::path::Component::ParentDir {
             return Err(format!(
-                "{} contains a parent-directory component; refusing",
-                dir.display()
+                "{:?} contains a parent-directory component; refusing",
+                crate::core::bounded_path_echo(&dir)
             ));
         }
         cur.push(comp.as_os_str());
         match std::fs::symlink_metadata(&cur) {
             Ok(md) => {
                 if md.file_type().is_symlink() {
-                    return Err(format!("{} is a symlink; refusing", cur.display()));
+                    return Err(format!(
+                        "{:?} is a symlink; refusing",
+                        crate::core::bounded_path_echo(&cur)
+                    ));
                 }
                 if !md.is_dir() {
-                    return Err(format!("{} is not a directory; refusing", cur.display()));
+                    return Err(format!(
+                        "{:?} is not a directory; refusing",
+                        crate::core::bounded_path_echo(&cur)
+                    ));
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("could not stat {}: {e}", cur.display())),
+            Err(e) => {
+                return Err(format!(
+                    "could not stat {:?}: {e}",
+                    crate::core::bounded_path_echo(&cur)
+                ))
+            }
         }
     }
     Ok(())
@@ -240,41 +251,58 @@ pub(crate) fn read_bounded_regular(path: &Path) -> Result<Option<String>, String
         Ok(md) => {
             if md.file_type().is_symlink() {
                 return Err(format!(
-                    "{} is a symlink; refusing to read it",
-                    path.display()
+                    "{:?} is a symlink; refusing to read it",
+                    crate::core::bounded_path_echo(&path)
                 ));
             }
             if !md.is_file() {
                 return Err(format!(
-                    "{} is not a regular file; refusing",
-                    path.display()
+                    "{:?} is not a regular file; refusing",
+                    crate::core::bounded_path_echo(&path)
                 ));
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("could not stat {}: {e}", path.display())),
+        Err(e) => {
+            return Err(format!(
+                "could not stat {:?}: {e}",
+                crate::core::bounded_path_echo(&path)
+            ))
+        }
     }
     // Shared no-follow non-blocking regular-only open: even
     // if the path was swapped for a symlink or fifo after
     // the stat above, the open refuses the link and cannot
     // block. The stat keeps the steady-state wording; a
     // swapped-in non-regular file reads "could not open".
-    let mut f = crate::core::open_regular_nonblocking(path, false)
-        .map_err(|e| format!("could not open {}: {e}", path.display()))?;
+    let mut f = crate::core::open_regular_nonblocking(path, false).map_err(|e| {
+        format!(
+            "could not open {:?}: {e}",
+            crate::core::bounded_path_echo(&path)
+        )
+    })?;
     let mut buf = Vec::new();
     f.by_ref()
         .take(MAX_STATE_BYTES + 1)
         .read_to_end(&mut buf)
-        .map_err(|e| format!("could not read {}: {e}", path.display()))?;
+        .map_err(|e| {
+            format!(
+                "could not read {:?}: {e}",
+                crate::core::bounded_path_echo(&path)
+            )
+        })?;
     if buf.len() as u64 > MAX_STATE_BYTES {
         return Err(format!(
-            "{} exceeds {MAX_STATE_BYTES} bytes; refusing whole",
-            path.display()
+            "{:?} exceeds {MAX_STATE_BYTES} bytes; refusing whole",
+            crate::core::bounded_path_echo(&path)
         ));
     }
-    String::from_utf8(buf)
-        .map(Some)
-        .map_err(|_| format!("{} is not valid UTF-8; refusing", path.display()))
+    String::from_utf8(buf).map(Some).map_err(|_| {
+        format!(
+            "{:?} is not valid UTF-8; refusing",
+            crate::core::bounded_path_echo(&path)
+        )
+    })
 }
 
 /// Atomic owner-only write: parent components must be plain
@@ -284,19 +312,24 @@ pub fn write_atomic_0600(path: &Path, text: &str) -> Result<(), String> {
     use std::io::Write;
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     refuse_symlinked_components(dir)?;
-    std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+    std::fs::create_dir_all(dir).map_err(|e| {
+        format!(
+            "could not create {:?}: {e}",
+            crate::core::bounded_path_echo(&dir)
+        )
+    })?;
     refuse_symlinked_components(dir)?;
     if let Ok(md) = std::fs::symlink_metadata(path) {
         if md.file_type().is_symlink() {
             return Err(format!(
-                "{} is a symlink; refusing to write through it",
-                path.display()
+                "{:?} is a symlink; refusing to write through it",
+                crate::core::bounded_path_echo(&path)
             ));
         }
         if !md.is_file() {
             return Err(format!(
-                "{} is not a regular file; refusing",
-                path.display()
+                "{:?} is not a regular file; refusing",
+                crate::core::bounded_path_echo(&path)
             ));
         }
     }
@@ -321,7 +354,12 @@ pub fn write_atomic_0600(path: &Path, text: &str) -> Result<(), String> {
                 last_err = Some(e);
                 continue;
             }
-            Err(e) => return Err(format!("could not write {}: {e}", tmp.display())),
+            Err(e) => {
+                return Err(format!(
+                    "could not write {:?}: {e}",
+                    crate::core::bounded_path_echo(&tmp)
+                ))
+            }
         };
         let write_result = (|| -> std::io::Result<()> {
             // Pin 0600 after open as well: mode() is masked
@@ -337,7 +375,10 @@ pub fn write_atomic_0600(path: &Path, text: &str) -> Result<(), String> {
         })();
         if let Err(e) = write_result {
             let _ = std::fs::remove_file(&tmp);
-            return Err(format!("could not write {}: {e}", tmp.display()));
+            return Err(format!(
+                "could not write {:?}: {e}",
+                crate::core::bounded_path_echo(&tmp)
+            ));
         }
         drop(f);
         return match std::fs::rename(&tmp, path) {
@@ -354,13 +395,16 @@ pub fn write_atomic_0600(path: &Path, text: &str) -> Result<(), String> {
             }
             Err(e) => {
                 let _ = std::fs::remove_file(&tmp);
-                Err(format!("could not rename onto {}: {e}", path.display()))
+                Err(format!(
+                    "could not rename onto {:?}: {e}",
+                    crate::core::bounded_path_echo(&path)
+                ))
             }
         };
     }
     Err(format!(
-        "could not create a temp file beside {}: {}",
-        path.display(),
+        "could not create a temp file beside {:?}: {}",
+        crate::core::bounded_path_echo(&path),
         last_err.map(|e| e.to_string()).unwrap_or_default()
     ))
 }
@@ -394,15 +438,23 @@ pub(crate) fn remove_regular(path: &Path) -> Result<bool, String> {
         }
     }
     match std::fs::symlink_metadata(path) {
-        Ok(md) if md.is_file() && !md.file_type().is_symlink() => std::fs::remove_file(path)
-            .map(|()| true)
-            .map_err(|e| format!("could not remove {}: {e}", path.display())),
+        Ok(md) if md.is_file() && !md.file_type().is_symlink() => {
+            std::fs::remove_file(path).map(|()| true).map_err(|e| {
+                format!(
+                    "could not remove {:?}: {e}",
+                    crate::core::bounded_path_echo(&path)
+                )
+            })
+        }
         Ok(_) => Err(format!(
-            "{} is not a plain regular file; leaving it alone",
-            path.display()
+            "{:?} is not a plain regular file; leaving it alone",
+            crate::core::bounded_path_echo(&path)
         )),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(format!("could not stat {}: {e}", path.display())),
+        Err(e) => Err(format!(
+            "could not stat {:?}: {e}",
+            crate::core::bounded_path_echo(&path)
+        )),
     }
 }
 
@@ -684,13 +736,19 @@ fn canonical_text(module: &str, text: &str) -> Result<(String, usize), String> {
                     continue;
                 }
                 let Some((key, value)) = line.split_once('=') else {
-                    return Err(format!("power state refused: malformed line {line:?}"));
+                    return Err(format!(
+                        "power state refused: malformed line {line:?}",
+                        line = crate::core::bounded_echo(&line)
+                    ));
                 };
                 // Repeated wake_timer / app_policy rows are in
                 // the canonical key set whenever they parse.
                 let (key, value) = (key.trim(), value.trim());
                 if !known.contains(key) {
-                    return Err(format!("power state refused: unknown key {key:?}"));
+                    return Err(format!(
+                        "power state refused: unknown key {key:?}",
+                        key = crate::core::bounded_echo(key)
+                    ));
                 }
                 if matches!(key, "wake_timer" | "app_policy") {
                     let row = format!("{key}={value}");
@@ -700,18 +758,25 @@ fn canonical_text(module: &str, text: &str) -> Result<(String, usize), String> {
                         }
                         None => {
                             return Err(format!(
-                                "power state refused: unrecognised {key} row {value:?}"
+                                "power state refused: unrecognised {key:?} row {value:?}",
+                                value = crate::core::bounded_echo(value),
+                                key = crate::core::bounded_echo(&key)
                             ));
                         }
                     }
                     continue;
                 }
                 if !seen_scalars.insert(key) {
-                    return Err(format!("power state refused: duplicate key {key:?}"));
+                    return Err(format!(
+                        "power state refused: duplicate key {key:?}",
+                        key = crate::core::bounded_echo(key)
+                    ));
                 }
                 if bool_keys.contains(key) && !matches!(value, "true" | "false") {
                     return Err(format!(
-                        "power state refused: {key} is not a boolean: {value:?}"
+                        "power state refused: {key:?} is not a boolean: {value:?}",
+                        value = crate::core::bounded_echo(value),
+                        key = crate::core::bounded_echo(&key)
                     ));
                 }
                 // Every scalar must survive verbatim (proof28):
@@ -723,7 +788,9 @@ fn canonical_text(module: &str, text: &str) -> Result<(String, usize), String> {
                 // backend refuses instead of laundering it.
                 if canonical_scalars.get(key) != Some(&value) {
                     return Err(format!(
-                        "power state refused: {key}={value:?} does not survive canonicalisation"
+                        "power state refused: {key:?}={value:?} does not survive canonicalisation",
+                        value = crate::core::bounded_echo(value),
+                        key = crate::core::bounded_echo(&key)
                     ));
                 }
             }
@@ -1071,7 +1138,12 @@ fn canonical_text(module: &str, text: &str) -> Result<(String, usize), String> {
             .to_text_for(crate::shell_panels::PanelKind::GuestSession),
             0,
         ),
-        _ => return Err(format!("{module} has no applet backend")),
+        _ => {
+            return Err(format!(
+                "{module:?} has no applet backend",
+                module = crate::core::bounded_echo(&module)
+            ))
+        }
     })
 }
 
@@ -1142,7 +1214,10 @@ pub fn write_state_text(
     text: &str,
 ) -> Result<SyncReport, String> {
     if !has_state_backend(module) {
-        return Err(format!("{module} has no applet backend"));
+        return Err(format!(
+            "{module:?} has no applet backend",
+            module = crate::core::bounded_echo(&module)
+        ));
     }
     let (canonical, skipped) = canonical_text(module, text)?;
     // Partially-dropped input refuses before writing
@@ -1151,7 +1226,8 @@ pub fn write_state_text(
     // overwrite good state under a clean success report.
     if skipped > 0 {
         return Err(format!(
-            "{module} state text has {skipped} dropped line(s); refusing to overwrite"
+            "{module:?} state text has {skipped} dropped line(s); refusing to overwrite",
+            module = crate::core::bounded_echo(&module)
         ));
     }
     let mut report = SyncReport {
@@ -1198,7 +1274,10 @@ pub fn state_scalars(roots: &BackendRoots, module: &str) -> Vec<(String, String)
 /// refuses to overwrite one.
 pub fn reset_module_state(roots: &BackendRoots, module: &str) -> Result<bool, String> {
     if !has_backend(module) {
-        return Err(format!("{module} has no applet backend"));
+        return Err(format!(
+            "{module:?} has no applet backend",
+            module = crate::core::bounded_echo(&module)
+        ));
     }
     remove_regular(&state_file(roots, module))
 }
@@ -1223,9 +1302,15 @@ pub struct SyncReport {
 impl SyncReport {
     /// Honest one-line suffix for the apply status.
     pub fn suffix(&self) -> String {
-        let mut s = format!("backend state applied to {}", self.state_file.display());
+        let mut s = format!(
+            "backend state applied to {:?}",
+            crate::core::bounded_path_echo(&self.state_file)
+        );
         for p in &self.external {
-            s.push_str(&format!("; synced {}", p.display()));
+            s.push_str(&format!(
+                "; synced {:?}",
+                crate::core::bounded_path_echo(&p)
+            ));
         }
         if self.unmerged > 0 {
             s.push_str(&format!(
@@ -1265,25 +1350,29 @@ pub fn sync_module(
     overrides: &[(String, String)],
 ) -> Result<SyncReport, String> {
     if !has_backend(module) {
-        return Err(format!("{module} has no applet backend"));
+        return Err(format!(
+            "{module:?} has no applet backend",
+            module = crate::core::bounded_echo(&module)
+        ));
     }
     let base = match load_state(roots, module) {
-        StateLoad::Missing => {
-            default_text(module).ok_or_else(|| format!("{module} has no applet backend"))?
-        }
+        StateLoad::Missing => default_text(module).ok_or_else(|| {
+            format!(
+                "{module:?} has no applet backend",
+                module = crate::core::bounded_echo(&module)
+            )
+        })?,
         StateLoad::Present {
             canonical,
             skipped: 0,
         } => canonical,
         StateLoad::Present { skipped, .. } => {
             return Err(format!(
-                "{module} backend state is partially corrupt ({skipped} line(s) the parser                  drops); refusing to overwrite it — reset the module state explicitly to recover"
-            ));
+                "{module:?} backend state is partially corrupt ({skipped} line(s) the parser                  drops); refusing to overwrite it — reset the module state explicitly to recover", module = crate::core::bounded_echo(&module)));
         }
         StateLoad::Corrupt(reason) => {
             return Err(format!(
-                "{module} backend state is corrupt ({reason}); refusing to overwrite it —                  reset the module state explicitly to recover"
-            ));
+                "{module:?} backend state is corrupt ({reason}); refusing to overwrite it —                  reset the module state explicitly to recover", module = crate::core::bounded_echo(&module)));
         }
     };
     // Dedupe override keys, last occurrence wins.
@@ -1425,9 +1514,17 @@ pub fn clear_module_keys(
     keys: &[String],
 ) -> Result<SyncReport, String> {
     if !has_backend(module) {
-        return Err(format!("{module} has no applet backend"));
+        return Err(format!(
+            "{module:?} has no applet backend",
+            module = crate::core::bounded_echo(&module)
+        ));
     }
-    let default = default_text(module).ok_or_else(|| format!("{module} has no applet backend"))?;
+    let default = default_text(module).ok_or_else(|| {
+        format!(
+            "{module:?} has no applet backend",
+            module = crate::core::bounded_echo(&module)
+        )
+    })?;
     let base = match load_state(roots, module) {
         StateLoad::Missing => default.clone(),
         StateLoad::Present {
@@ -1436,14 +1533,16 @@ pub fn clear_module_keys(
         } => canonical,
         StateLoad::Present { skipped, .. } => {
             return Err(format!(
-                "{module} backend state is partially corrupt ({skipped} line(s) the parser \
-                 drops); refusing to overwrite it — reset the module state explicitly to recover"
+                "{module:?} backend state is partially corrupt ({skipped} line(s) the parser \
+                 drops); refusing to overwrite it — reset the module state explicitly to recover",
+                module = crate::core::bounded_echo(&module)
             ));
         }
         StateLoad::Corrupt(reason) => {
             return Err(format!(
-                "{module} backend state is corrupt ({reason}); refusing to overwrite it — \
-                 reset the module state explicitly to recover"
+                "{module:?} backend state is corrupt ({reason}); refusing to overwrite it — \
+                 reset the module state explicitly to recover",
+                module = crate::core::bounded_echo(&module)
             ));
         }
     };
@@ -1468,7 +1567,8 @@ pub fn clear_module_keys(
     let (canonical, skipped) = canonical_text(module, &lines.join("\n"))?;
     if skipped > 0 {
         return Err(format!(
-            "{module} resync after clear dropped {skipped} line(s); state left unchanged"
+            "{module:?} resync after clear dropped {skipped} line(s); state left unchanged",
+            module = crate::core::bounded_echo(&module)
         ));
     }
     let mut report = SyncReport {
@@ -1702,7 +1802,8 @@ fn refused_outcome(module: &str, reason: &str) -> crate::settings_backends::Host
 fn corrupt(module: &str, key: &str, value: &str, what: &str) -> String {
     format!(
         "{module} override {key}={value:?} is not {what}; \
-         refusing to apply the page to the host"
+         refusing to apply the page to the host",
+        value = crate::core::bounded_echo(&value)
     )
 }
 
@@ -1725,13 +1826,18 @@ impl StoredOverrides {
         ) -> Result<(), String> {
             if depth > 8 {
                 return Err(format!(
-                    "{module} overrides nest too deeply at {prefix}; refusing"
+                    "{module:?} overrides nest too deeply at {prefix:?}; refusing",
+                    module = crate::core::bounded_echo(&module),
+                    prefix = crate::core::bounded_echo(&prefix)
                 ));
             }
             for (k, v) in table {
                 if k.is_empty() || k.len() > 128 || k.chars().any(|c| c.is_control()) {
                     return Err(format!(
-                        "{module} override key {prefix}{k:?} is malformed; refusing"
+                        "{module:?} override key {prefix:?}{k:?} is malformed; refusing",
+                        module = crate::core::bounded_echo(&module),
+                        prefix = crate::core::bounded_echo(&prefix),
+                        k = crate::core::bounded_echo(&k)
                     ));
                 }
                 let native = if prefix.is_empty() {
@@ -1743,7 +1849,8 @@ impl StoredOverrides {
                     foundation::ConfigValue::String(s) => {
                         if out.len() >= MAX_OVERRIDES {
                             return Err(format!(
-                                "{module} has over {MAX_OVERRIDES} overrides; refusing"
+                                "{module:?} has over {MAX_OVERRIDES} overrides; refusing",
+                                module = crate::core::bounded_echo(&module)
                             ));
                         }
                         if s.len() > MAX_VALUE_BYTES || s.chars().any(|c| c.is_control()) {
@@ -1761,8 +1868,10 @@ impl StoredOverrides {
                     }
                     _ => {
                         return Err(format!(
-                            "{module} override {native} is not a stored string; \
-                             refusing to apply the page to the host"
+                            "{module:?} override {native:?} is not a stored string; \
+                             refusing to apply the page to the host",
+                            module = crate::core::bounded_echo(&module),
+                            native = crate::core::bounded_echo(&native)
                         ));
                     }
                 }
@@ -1777,7 +1886,8 @@ impl StoredOverrides {
             walk(module, table, "", 0, &mut out)?;
         } else if cfg.get(&format!("ext.{module}")).is_some() {
             return Err(format!(
-                "{module} overrides are not a table; refusing to apply the page to the host"
+                "{module:?} overrides are not a table; refusing to apply the page to the host",
+                module = crate::core::bounded_echo(&module)
             ));
         }
         Ok(Self(out))
@@ -2803,9 +2913,10 @@ fn sync_scheduler(
                 || task.name.chars().any(|c| c.is_control())
                 || task.args.iter().any(|a| a.chars().any(|c| c.is_control()))
             {
-                report
-                    .notes
-                    .push(format!("task {} refused (invalid id/program)", task.id));
+                report.notes.push(format!(
+                    "task {:?} refused (invalid id/program)",
+                    crate::core::bounded_echo(&task.id)
+                ));
                 continue;
             }
             let base = format!("crabby-task-{}", task.id);
@@ -4060,5 +4171,30 @@ mod chief1111_tests {
             out,
             "enabled=true\n monitor.a =1\n monitor.a =2\nmonitor.b=5\nmonitor.b=x=4"
         );
+    }
+}
+
+#[cfg(test)]
+mod path_echo_pin_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    fn hostile_path() -> PathBuf {
+        PathBuf::from(format!("/tmp/\n\u{1b}{}", "x".repeat(100_000)))
+    }
+
+    fn assert_bounded_row(row: &str) {
+        assert!(row.len() < 600, "row grew to {} bytes", row.len());
+        assert!(row.contains('…'), "missing truncation marker: {row}");
+        assert!(!row.contains('\u{1b}'), "raw ESC in row: {row:?}");
+        assert!(!row.contains('\n'), "raw LF in row: {row:?}");
+    }
+
+    #[test]
+    fn bounded_read_row_bounds_hostile_path() {
+        let row = read_bounded_regular(&hostile_path()).unwrap_err();
+        assert_bounded_row(&row);
+        let row = read_bounded_regular(Path::new("/tmp")).unwrap_err();
+        assert!(row.contains("\"/tmp\""), "{row}");
     }
 }

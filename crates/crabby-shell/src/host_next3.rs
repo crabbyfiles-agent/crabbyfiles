@@ -1098,8 +1098,9 @@ impl BufferLifecycle {
             (BufferState::Released, "destroy") => BufferState::Destroyed,
             _ => {
                 return Err(format!(
-                    "buffer lifecycle refused: {event} from {:?} is not legal",
-                    self.state
+                    "buffer lifecycle refused: {event:?} from {:?} is not legal",
+                    self.state,
+                    event = crate::core::bounded_echo(event)
                 ))
             }
         };
@@ -3176,7 +3177,8 @@ impl IppSubscriptionModel {
         for event in events {
             if !IPP_EVENT_ALLOWLIST.contains(event) {
                 return Err(format!(
-                    "ipp subscription refused: event {event} not allowlisted"
+                    "ipp subscription refused: event {event:?} not allowlisted",
+                    event = crate::core::bounded_echo(event)
                 ));
             }
         }
@@ -3228,7 +3230,8 @@ pub fn ipp_job_hold_release_plan(
         "release" => (0x000du16, 5), // Release-Job -> processing
         _ => {
             return Err(format!(
-                "ipp job plan refused: {action} is not hold|release"
+                "ipp job plan refused: {action:?} is not hold|release",
+                action = crate::core::bounded_echo(action)
             ))
         }
     };
@@ -3240,8 +3243,9 @@ pub fn ipp_job_hold_release_plan(
     };
     if !legal {
         return Err(format!(
-            "ipp job plan refused: {action} from job-state {} is not legal",
-            host_next::job_state_label(job_state)
+            "ipp job plan refused: {action:?} from job-state {} is not legal",
+            host_next::job_state_label(job_state),
+            action = crate::core::bounded_echo(action)
         ));
     }
     let plan_hash = hash_hex(format!("ipp-{action}-{job_state}-{target}").as_bytes());
@@ -3602,21 +3606,23 @@ impl AtSpiRegistry {
     pub fn add_node(&mut self, node: AtSpiNode) -> Result<(), String> {
         if !ATSPI_ROLE_ALLOWLIST.contains(&node.role.as_str()) {
             return Err(format!(
-                "at-spi registry refused: role {} not allowlisted",
-                node.role
+                "at-spi registry refused: role {:?} not allowlisted",
+                crate::core::bounded_echo(&node.role)
             ));
         }
         for state in &node.states {
             if !ATSPI_STATE_ALLOWLIST.contains(&state.as_str()) {
                 return Err(format!(
-                    "at-spi registry refused: state {state} not allowlisted"
+                    "at-spi registry refused: state {state:?} not allowlisted",
+                    state = crate::core::bounded_echo(state)
                 ));
             }
         }
         for (relation, _) in &node.relations {
             if !ATSPI_RELATION_ALLOWLIST.contains(&relation.as_str()) {
                 return Err(format!(
-                    "at-spi registry refused: relation {relation} not allowlisted"
+                    "at-spi registry refused: relation {relation:?} not allowlisted",
+                    relation = crate::core::bounded_echo(relation)
                 ));
             }
         }
@@ -3940,7 +3946,9 @@ pub fn kiosk_launch_plan(
     let (decision, reason) = registry.gate(app_id);
     if decision != "allow" {
         return Err(format!(
-            "kiosk launch plan refused: {app_id} denied ({reason})"
+            "kiosk launch plan refused: {app_id:?} denied ({reason:?})",
+            app_id = crate::core::bounded_echo(app_id),
+            reason = crate::core::bounded_echo(reason)
         ));
     }
     if !KIOSK_EXEC_PREFIX_ALLOWLIST
@@ -4807,5 +4815,25 @@ mod tests {
         let m = parse_logind_fixture("Class=garbage\nClass=user\nSeat=bad seat!\nSeat=seat0\n");
         assert_eq!(m.session_class, "", "invalid-then-valid class accepted");
         assert_eq!(m.seat, "", "invalid-then-valid seat accepted");
+    }
+}
+
+#[cfg(test)]
+mod hostile_echo_pin_tests {
+    #[test]
+    fn ipp_subscription_refusal_bounds_hostile_event() {
+        let hostile = "x".repeat(100_000);
+        let err = super::IppSubscriptionModel::new(&[&hostile], 3600, 0)
+            .err()
+            .unwrap();
+        assert!(err.len() < 300, "row grew to {}", err.len());
+        assert!(err.contains('…'));
+        let benign = super::IppSubscriptionModel::new(&["bogus"], 3600, 0)
+            .err()
+            .unwrap();
+        assert_eq!(
+            benign,
+            "ipp subscription refused: event \"bogus\" not allowlisted"
+        );
     }
 }

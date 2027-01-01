@@ -1505,18 +1505,27 @@ impl SearchSettings {
             {
                 err!(
                     "index.roots",
-                    format!("Index root '{}' must be an absolute or ~/ path", root.path),
+                    format!(
+                        "Index root {:?} must be an absolute or ~/ path",
+                        crate::core::bounded_echo(&root.path)
+                    ),
                 );
             }
             if !seen.insert(root.path.clone()) {
-                err!("index.roots", format!("Duplicate index root {}", root.path));
+                err!(
+                    "index.roots",
+                    format!(
+                        "Duplicate index root {:?}",
+                        crate::core::bounded_echo(&root.path)
+                    )
+                );
             }
             if root.path == "/" || root.path == "~" {
                 warn!(
                     "index.roots",
                     format!(
-                        "Indexing {} covers almost everything; expect a large index",
-                        root.path
+                        "Indexing {:?} covers almost everything; expect a large index",
+                        crate::core::bounded_echo(&root.path)
                     ),
                 );
             }

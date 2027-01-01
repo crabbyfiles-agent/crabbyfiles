@@ -184,44 +184,58 @@ impl TzDatabase {
             Ok(md) => {
                 if md.file_type().is_symlink() {
                     return Err(format!(
-                        "{} is a symlink; refusing to read it",
-                        path.display()
+                        "{:?} is a symlink; refusing to read it",
+                        crate::core::bounded_path_echo(&path)
                     ));
                 }
                 if !md.is_file() {
                     return Err(format!(
-                        "{} is not a regular file; refusing",
-                        path.display()
+                        "{:?} is not a regular file; refusing",
+                        crate::core::bounded_path_echo(&path)
                     ));
                 }
                 if md.len() > MAX_TZIF_BYTES {
                     return Err(format!(
-                        "{} exceeds {MAX_TZIF_BYTES} bytes; refusing whole",
-                        path.display()
+                        "{:?} exceeds {MAX_TZIF_BYTES} bytes; refusing whole",
+                        crate::core::bounded_path_echo(&path)
                     ));
                 }
             }
-            Err(e) => return Err(format!("could not stat {}: {e}", path.display())),
+            Err(e) => {
+                return Err(format!(
+                    "could not stat {:?}: {e}",
+                    crate::core::bounded_path_echo(&path)
+                ))
+            }
         }
         // Shared no-follow non-blocking regular-only open:
         // a swap after the stat above cannot redirect or
         // stall the read. The stat keeps the steady-state
         // wording; a swapped-in non-regular file reads
         // "could not open".
-        let mut file = crate::core::open_regular_nonblocking(path, false)
-            .map_err(|e| format!("could not open {}: {e}", path.display()))?;
+        let mut file = crate::core::open_regular_nonblocking(path, false).map_err(|e| {
+            format!(
+                "could not open {:?}: {e}",
+                crate::core::bounded_path_echo(&path)
+            )
+        })?;
         let mut bytes = Vec::new();
         file.by_ref()
             .take(MAX_TZIF_BYTES + 1)
             .read_to_end(&mut bytes)
-            .map_err(|e| format!("could not read {}: {e}", path.display()))?;
+            .map_err(|e| {
+                format!(
+                    "could not read {:?}: {e}",
+                    crate::core::bounded_path_echo(&path)
+                )
+            })?;
         if bytes.len() as u64 > MAX_TZIF_BYTES {
             return Err(format!(
-                "{} exceeds {MAX_TZIF_BYTES} bytes; refusing whole",
-                path.display()
+                "{:?} exceeds {MAX_TZIF_BYTES} bytes; refusing whole",
+                crate::core::bounded_path_echo(&path)
             ));
         }
-        Self::parse(&bytes).map_err(|e| format!("{}: {e}", path.display()))
+        Self::parse(&bytes).map_err(|e| format!("{:?}: {e}", crate::core::bounded_path_echo(&path)))
     }
 
     /// Seconds east of UTC in effect at `epoch_secs`.
@@ -2085,5 +2099,30 @@ mod proof13_tests {
             TzDatabase::parse(&v1_with_pool(b"E\x01ST\0")).is_err(),
             "control abbreviation accepted"
         );
+    }
+}
+
+#[cfg(test)]
+mod path_echo_pin_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    fn hostile_path() -> PathBuf {
+        PathBuf::from(format!("/tmp/\n\u{1b}{}", "x".repeat(100_000)))
+    }
+
+    fn assert_bounded_row(row: &str) {
+        assert!(row.len() < 600, "row grew to {} bytes", row.len());
+        assert!(row.contains('…'), "missing truncation marker: {row}");
+        assert!(!row.contains('\u{1b}'), "raw ESC in row: {row:?}");
+        assert!(!row.contains('\n'), "raw LF in row: {row:?}");
+    }
+
+    #[test]
+    fn load_row_bounds_hostile_path() {
+        let row = TzDatabase::load(&hostile_path()).unwrap_err();
+        assert_bounded_row(&row);
+        let row = TzDatabase::load(Path::new("/tmp")).unwrap_err();
+        assert!(row.contains("\"/tmp\""), "{row}");
     }
 }

@@ -97,7 +97,7 @@ impl std::fmt::Display for ProbeError {
                 write!(f, "at most {max} {kind} entries are accepted")
             }
             ProbeError::DuplicateEntry { kind, key } => {
-                write!(f, "duplicate {kind} entry: {key}")
+                write!(f, "duplicate {kind} entry: {key:?}", key = crate::core::bounded_echo(&key))
             }
             ProbeError::PrivilegedPort(p) => write!(
                 f,
@@ -111,16 +111,16 @@ impl std::fmt::Display for ProbeError {
                 f,
                 "password-only authentication is refused when the host is reachable beyond the LAN"
             ),
-            ProbeError::InvalidModemEntry(m) => write!(f, "invalid modem entry: {m}"),
-            ProbeError::InvalidPhoneNumber(n) => write!(f, "invalid phone number: {n:?}"),
+            ProbeError::InvalidModemEntry(m) => write!(f, "invalid modem entry: {m:?}", m = crate::core::bounded_echo(&m)),
+            ProbeError::InvalidPhoneNumber(n) => write!(f, "invalid phone number: {n:?}", n = crate::core::bounded_echo(&n)),
             ProbeError::ModemNotReady { state } => write!(
                 f,
                 "modem state {} cannot dial; registered or connected is required",
                 state.slug()
             ),
-            ProbeError::InvalidVoiceEntry(m) => write!(f, "invalid voice entry: {m}"),
+            ProbeError::InvalidVoiceEntry(m) => write!(f, "invalid voice entry: {m:?}", m = crate::core::bounded_echo(&m)),
             ProbeError::UnknownVoice(n) => {
-                write!(f, "selected voice is not in the inventory: {n}")
+                write!(f, "selected voice is not in the inventory: {n:?}", n = crate::core::bounded_echo(&n))
             }
             ProbeError::InvalidRateWpm(r) => write!(
                 f,
@@ -731,7 +731,8 @@ impl ModemEntry {
         if self.path != format!("{MODEM_PATH_PREFIX}{}", self.index) {
             return Err(ProbeError::InvalidModemEntry(format!(
                 "path {:?} does not match index {}",
-                self.path, self.index
+                crate::core::bounded_echo(&self.path),
+                self.index
             )));
         }
         if !valid_field(&self.manufacturer, MAX_MODEM_FIELD_LEN)
@@ -739,13 +740,13 @@ impl ModemEntry {
         {
             return Err(ProbeError::InvalidModemEntry(format!(
                 "bad manufacturer {:?}",
-                self.manufacturer
+                crate::core::bounded_echo(&self.manufacturer)
             )));
         }
         if !valid_field(&self.model, MAX_MODEM_FIELD_LEN) {
             return Err(ProbeError::InvalidModemEntry(format!(
                 "bad model {:?}",
-                self.model
+                crate::core::bounded_echo(&self.model)
             )));
         }
         Ok(())
@@ -1203,19 +1204,20 @@ impl VoiceEntry {
         if !valid_voice_language(&self.language) {
             return Err(ProbeError::InvalidVoiceEntry(format!(
                 "bad language {:?}",
-                self.language
+                crate::core::bounded_echo(&self.language)
             )));
         }
         if !valid_field(&self.name, MAX_VOICE_NAME_LEN) {
             return Err(ProbeError::InvalidVoiceEntry(format!(
                 "bad voice name {:?}",
-                self.name
+                crate::core::bounded_echo(&self.name)
             )));
         }
         if let Some(variant) = &self.variant {
             if !valid_voice_variant(variant) {
                 return Err(ProbeError::InvalidVoiceEntry(format!(
-                    "bad voice variant {variant:?}"
+                    "bad voice variant {variant:?}",
+                    variant = crate::core::bounded_echo(&variant)
                 )));
             }
         }

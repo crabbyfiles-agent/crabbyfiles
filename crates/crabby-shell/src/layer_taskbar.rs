@@ -73,9 +73,9 @@ pub fn requested(flag: bool, env: Option<&str>, backend: Option<&str>) -> Result
     match backend {
         Some("wayland") => Ok(true),
         other => Err(format!(
-            "{ENV_ENABLE} needs CRABBY_BACKEND=wayland (backend is {}); \
+            "{ENV_ENABLE} needs CRABBY_BACKEND=wayland (backend is {:?}); \
              taskbar stays in the ordinary shell window",
-            other.unwrap_or("x11 (default)")
+            crate::core::bounded_echo(other.unwrap_or("x11 (default)"))
         )),
     }
 }

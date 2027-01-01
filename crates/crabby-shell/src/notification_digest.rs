@@ -640,39 +640,52 @@ pub fn validate_digest_policy(policy: &DigestPolicy, clock: &DigestClock) -> Vec
     for s in &policy.schedules {
         let id = s.id.trim();
         if id.is_empty() || id.chars().count() > MAX_SCHEDULE_ID_CHARS {
-            errors.push(format!("schedule id {id:?} is empty or too long"));
+            errors.push(format!(
+                "schedule id {id:?} is empty or too long",
+                id = crate::core::bounded_echo(&id)
+            ));
         } else if s.id != id {
-            errors.push(format!("schedule id {:?} is padded", s.id));
+            errors.push(format!(
+                "schedule id {:?} is padded",
+                crate::core::bounded_echo(&s.id)
+            ));
         } else if id
             .chars()
             .any(|c| c.is_control() || crate::notification_center_model::is_spoof_char(c))
         {
             errors.push(format!(
-                "schedule id {id:?} contains control or spoof characters"
+                "schedule id {id:?} contains control or spoof characters",
+                id = crate::core::bounded_echo(&id)
             ));
         } else if !seen_ids.insert(id.to_ascii_lowercase()) {
             // Insert-as-test folds once (chief0211); a
             // duplicate still reports and stays in the set,
             // exactly as contains+insert behaved.
-            errors.push(format!("duplicate schedule id {id:?}"));
+            errors.push(format!(
+                "duplicate schedule id {id:?}",
+                id = crate::core::bounded_echo(&id)
+            ));
         }
         if s.minute_of_day >= 1_440 {
             errors.push(format!(
                 "schedule {id:?} minute_of_day {} is out of range 0..1440",
-                s.minute_of_day
+                s.minute_of_day,
+                id = crate::core::bounded_echo(&id)
             ));
         }
         if s.weekday_mask == 0 || s.weekday_mask & !0b0111_1111 != 0 {
             errors.push(format!(
                 "schedule {id:?} weekday_mask {:#010b} must select 1-7 weekdays",
-                s.weekday_mask
+                s.weekday_mask,
+                id = crate::core::bounded_echo(&id)
             ));
         }
         if s.enabled {
             let slot = (s.minute_of_day, s.weekday_mask);
             if !seen_slots.insert(slot) {
                 errors.push(format!(
-                    "schedule {id:?} duplicates another enabled release slot"
+                    "schedule {id:?} duplicates another enabled release slot",
+                    id = crate::core::bounded_echo(&id)
                 ));
             }
         }
@@ -681,9 +694,15 @@ pub fn validate_digest_policy(policy: &DigestPolicy, clock: &DigestClock) -> Vec
     for r in &policy.app_rules {
         let app = r.app.trim();
         if app.is_empty() || app.chars().count() > MAX_APP_CHARS {
-            errors.push(format!("app rule {app:?} is empty or too long"));
+            errors.push(format!(
+                "app rule {app:?} is empty or too long",
+                app = crate::core::bounded_echo(&app)
+            ));
         } else if r.app != app {
-            errors.push(format!("app rule {:?} is padded", r.app));
+            errors.push(format!(
+                "app rule {:?} is padded",
+                crate::core::bounded_echo(&r.app)
+            ));
         } else if app
             .chars()
             .any(crate::notification_center_model::is_spoof_char)
@@ -691,9 +710,15 @@ pub fn validate_digest_policy(policy: &DigestPolicy, clock: &DigestClock) -> Vec
             // Escaped control chars in an app name round-trip
             // by design (proof32) and stay legal; invisible
             // spoof chars never do (proof34).
-            errors.push(format!("app rule {app:?} contains spoof characters"));
+            errors.push(format!(
+                "app rule {app:?} contains spoof characters",
+                app = crate::core::bounded_echo(&app)
+            ));
         } else if !seen_apps.insert(app.to_ascii_lowercase()) {
-            errors.push(format!("duplicate app rule for {app:?}"));
+            errors.push(format!(
+                "duplicate app rule for {app:?}",
+                app = crate::core::bounded_echo(&app)
+            ));
         }
     }
     if policy.max_items == 0 || policy.max_items > MAX_DIGEST_ITEMS {

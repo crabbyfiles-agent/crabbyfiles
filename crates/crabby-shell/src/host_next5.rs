@@ -135,7 +135,10 @@ pub fn query_parse(raw: &str) -> Result<QueryKind, String> {
     }
     if let Some((field, value)) = raw.split_once(':') {
         if !QUERY_FIELDS.contains(&field) {
-            return Err(format!("query refused: field {field:?} not allowlisted"));
+            return Err(format!(
+                "query refused: field {field:?} not allowlisted",
+                field = crate::core::bounded_echo(field)
+            ));
         }
         let value = value.to_lowercase();
         if value.is_empty() || value.len() > 32 || !value.chars().all(|c| c.is_ascii_alphanumeric())
@@ -484,7 +487,9 @@ pub fn dbus_encode_signal(
 ) -> Result<Vec<u8>, String> {
     if !DBUS_SIGNAL_ALLOWLIST.contains(&(interface, member)) {
         return Err(format!(
-            "signal refused: {interface}.{member} not in emission allowlist"
+            "signal refused: {interface:?}.{member:?} not in emission allowlist",
+            interface = crate::core::bounded_echo(interface),
+            member = crate::core::bounded_echo(member)
         ));
     }
     if !crate::host_next4::dbus_valid_object_path(path) {
@@ -924,7 +929,10 @@ pub struct DragModel {
 impl DragModel {
     pub fn offer(&mut self, mime: &str) -> Result<(), String> {
         if !DND_MIME_ALLOWLIST.contains(&mime) {
-            return Err(format!("drag offer refused: mime {mime:?} not allowlisted"));
+            return Err(format!(
+                "drag offer refused: mime {mime:?} not allowlisted",
+                mime = crate::core::bounded_echo(mime)
+            ));
         }
         if self.offered.len() >= 16 {
             return Err("drag offer refused: mime cap".into());
@@ -1219,7 +1227,8 @@ pub fn wayland_fake_dnd_roundtrip(state_dir: &Path) -> Result<(usize, usize), St
                 }
                 _ => {
                     return Err(format!(
-                        "fake compositor refused: op {op:?} not allowlisted"
+                        "fake compositor refused: op {op:?} not allowlisted",
+                        op = crate::core::bounded_echo(op)
                     ))
                 }
             }
@@ -2170,7 +2179,7 @@ impl JobTemplate {
         {
             return Err(format!(
                 "job template refused: sides {:?} not supported",
-                self.sides
+                crate::core::bounded_echo(&self.sides)
             ));
         }
         if !IPP_MEDIA_ALLOWLIST.contains(&self.media.as_str())
@@ -2178,7 +2187,7 @@ impl JobTemplate {
         {
             return Err(format!(
                 "job template refused: media {:?} not supported",
-                self.media
+                crate::core::bounded_echo(&self.media)
             ));
         }
         if !IPP_QUALITY_ALLOWLIST.contains(&self.quality)
@@ -2540,13 +2549,13 @@ impl SessionClassType {
         if !SESSION_CLASSES.contains(&self.class.as_str()) {
             return Err(format!(
                 "session refused: class {:?} not allowlisted",
-                self.class
+                crate::core::bounded_echo(&self.class)
             ));
         }
         if !SESSION_TYPES.contains(&self.session_type.as_str()) {
             return Err(format!(
                 "session refused: type {:?} not allowlisted",
-                self.session_type
+                crate::core::bounded_echo(&self.session_type)
             ));
         }
         match self.class.as_str() {
@@ -2774,7 +2783,8 @@ pub fn hyperlink_model(uri: &str, anchors: usize) -> Result<HyperlinkModel, Stri
         .ok_or("hyperlink refused: no scheme")?;
     if !HYPERLINK_SCHEMES.contains(&scheme.as_str()) {
         return Err(format!(
-            "hyperlink refused: scheme {scheme:?} not allowlisted"
+            "hyperlink refused: scheme {scheme:?} not allowlisted",
+            scheme = crate::core::bounded_echo(scheme)
         ));
     }
     if anchors == 0 || anchors > 64 || uri.len() > 2048 {
@@ -2856,7 +2866,12 @@ pub fn document_attrs_model(attrs: &[(&str, &str)]) -> Result<Vec<(&'static str,
         let canonical = DOCUMENT_ATTR_ALLOWLIST
             .iter()
             .find(|a| *a == name)
-            .ok_or_else(|| format!("document attr refused: {name:?} not allowlisted"))?;
+            .ok_or_else(|| {
+                format!(
+                    "document attr refused: {name:?} not allowlisted",
+                    name = crate::core::bounded_echo(name)
+                )
+            })?;
         if value.len() > 4096 {
             return Err("document attr refused: value oversize".into());
         }
@@ -3071,7 +3086,8 @@ impl MultiAppPolicy {
         for app in apps {
             if !KIOSK_APP_ALLOWLIST.contains(app) {
                 return Err(format!(
-                    "kiosk multi-app refused: app {app:?} not allowlisted"
+                    "kiosk multi-app refused: app {app:?} not allowlisted",
+                    app = crate::core::bounded_echo(app)
                 ));
             }
         }
@@ -3086,7 +3102,8 @@ impl MultiAppPolicy {
         if !self.allowed.iter().any(|a| a == app) {
             self.denied += 1;
             return Err(format!(
-                "kiosk launch denied: {app:?} not in session policy"
+                "kiosk launch denied: {app:?} not in session policy",
+                app = crate::core::bounded_echo(app)
             ));
         }
         if self.running.iter().any(|a| a == app) {
@@ -3129,7 +3146,10 @@ impl ImeLanguages {
         }
         for lang in languages {
             if !IME_LANGUAGE_ALLOWLIST.contains(lang) {
-                return Err(format!("ime languages refused: {lang:?} not allowlisted"));
+                return Err(format!(
+                    "ime languages refused: {lang:?} not allowlisted",
+                    lang = crate::core::bounded_echo(lang)
+                ));
             }
         }
         Ok(ImeLanguages {
@@ -3698,5 +3718,21 @@ mod proof12_tests {
         };
         assert_eq!(lease.expires_at(), i64::MAX, "lease expiry overflowed");
         assert_eq!(lease.state(0), "active");
+    }
+}
+
+#[cfg(test)]
+mod hostile_echo_pin_tests {
+    #[test]
+    fn hyperlink_refusal_bounds_hostile_scheme() {
+        let hostile = format!("{}:x", "x".repeat(100_000));
+        let err = super::hyperlink_model(&hostile, 1).err().unwrap();
+        assert!(err.len() < 300, "row grew to {}", err.len());
+        assert!(err.contains('…'));
+        let benign = super::hyperlink_model("bogus:x", 1).err().unwrap();
+        assert_eq!(
+            benign,
+            "hyperlink refused: scheme \"bogus\" not allowlisted"
+        );
     }
 }

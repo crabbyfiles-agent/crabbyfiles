@@ -67,11 +67,14 @@ fn read_scoped_text(path: &Path, cap: usize) -> Result<Option<String>, String> {
     crate::core::read_text_no_follow_bounded(path, cap as u64).map_err(|e| match e {
         crate::core::BoundedReadError::Symlink
         | crate::core::BoundedReadError::NotRegularOrOversize => format!(
-            "scoped read refused: {} is not a plain file within {cap} byte cap",
-            path.display()
+            "scoped read refused: {:?} is not a plain file within {cap} byte cap",
+            crate::core::bounded_path_echo(path)
         ),
         crate::core::BoundedReadError::Io(e) => {
-            format!("could not read {}: {e}", path.display())
+            format!(
+                "could not read {:?}: {e}",
+                crate::core::bounded_path_echo(&path)
+            )
         }
     })
 }
@@ -302,7 +305,8 @@ pub fn dbus_parse_signature(sig: &str) -> Result<Vec<String>, String> {
                         "y" | "b" | "n" | "q" | "i" | "u" | "x" | "t" | "d" | "h" | "s" | "o" | "g"
                     ) {
                         return Err(format!(
-                            "signature refused: dict key type {key} is not basic"
+                            "signature refused: dict key type {key:?} is not basic",
+                            key = crate::core::bounded_echo(key)
                         ));
                     }
                     let val = parse_one(chars, pos, depth + 1)?;
@@ -427,24 +431,36 @@ pub fn dbus_parse_match_rule(rule: &str) -> Result<Vec<(String, String)>, String
         if part.is_empty() {
             return Err("match rule refused: empty component".into());
         }
-        let (key, value) = part
-            .split_once('=')
-            .ok_or_else(|| format!("match rule refused: {part:?} has no ="))?;
+        let (key, value) = part.split_once('=').ok_or_else(|| {
+            format!(
+                "match rule refused: {part:?} has no =",
+                part = crate::core::bounded_echo(part)
+            )
+        })?;
         if !DBUS_MATCH_KEYS.contains(&key) && !key.starts_with("arg") {
-            return Err(format!("match rule refused: unknown key {key}"));
+            return Err(format!(
+                "match rule refused: unknown key {key:?}",
+                key = crate::core::bounded_echo(key)
+            ));
         }
         let value = value
             .strip_prefix('\'')
             .and_then(|v| v.strip_suffix('\''))
             .ok_or("match rule refused: value not single-quoted")?;
         if key == "type" && !matches!(value, "signal" | "method_call" | "method_return" | "error") {
-            return Err(format!("match rule refused: unknown message type {value}"));
+            return Err(format!(
+                "match rule refused: unknown message type {value:?}",
+                value = crate::core::bounded_echo(value)
+            ));
         }
         if key == "eavesdrop" && !matches!(value, "true" | "false") {
             return Err("match rule refused: eavesdrop must be true/false".into());
         }
         if pairs.iter().any(|(k, _): &(String, String)| k == key) {
-            return Err(format!("match rule refused: duplicate key {key}"));
+            return Err(format!(
+                "match rule refused: duplicate key {key:?}",
+                key = crate::core::bounded_echo(key)
+            ));
         }
         pairs.push((key.to_string(), value.to_string()));
     }
@@ -995,8 +1011,14 @@ pub fn wasm7_interpret(
         Some(expected) if *expected == hash_hex(body) => {
             wasm7_execute_body(body, machine).map_err(|t| format!("wasm trap: {t:?}"))
         }
-        Some(_) => Err(format!("wasm refused: checksum mismatch for {name}")),
-        None => Err(format!("wasm refused: {name} is not a first-party module")),
+        Some(_) => Err(format!(
+            "wasm refused: checksum mismatch for {name:?}",
+            name = crate::core::bounded_echo(name)
+        )),
+        None => Err(format!(
+            "wasm refused: {name:?} is not a first-party module",
+            name = crate::core::bounded_echo(name)
+        )),
     }
 }
 
@@ -1336,7 +1358,10 @@ impl Inhibitor {
         }
         for w in &self.what {
             if !LOGIND_INHIBIT_WHAT.contains(&w.as_str()) {
-                return Err(format!("inhibitor refused: unknown what {w}"));
+                return Err(format!(
+                    "inhibitor refused: unknown what {w:?}",
+                    w = crate::core::bounded_echo(w)
+                ));
             }
         }
         if self.mode == InhibitMode::Delay && self.delay_cap_secs > 3600 {
@@ -2175,5 +2200,43 @@ mod proof12_tests {
             ipp_encode_readonly(IPP_OP_GET_PRINTER_ATTRS, "ipp://127.0.0.1@evil.example/ipp")
                 .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod hostile_echo_pin_tests {
+    #[test]
+    fn match_rule_refusal_bounds_hostile_key() {
+        let hostile = format!("{}='x'", "x".repeat(500));
+        let err = super::dbus_parse_match_rule(&hostile).unwrap_err();
+        assert!(err.len() < 300, "row grew to {}", err.len());
+        assert!(err.contains('…'));
+        let benign = super::dbus_parse_match_rule("bogus='x'").unwrap_err();
+        assert_eq!(benign, "match rule refused: unknown key \"bogus\"");
+    }
+}
+
+#[cfg(test)]
+mod path_echo_pin_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    fn hostile_path() -> PathBuf {
+        PathBuf::from(format!("/tmp/\n\u{1b}{}", "x".repeat(100_000)))
+    }
+
+    fn assert_bounded_row(row: &str) {
+        assert!(row.len() < 600, "row grew to {} bytes", row.len());
+        assert!(row.contains('…'), "missing truncation marker: {row}");
+        assert!(!row.contains('\u{1b}'), "raw ESC in row: {row:?}");
+        assert!(!row.contains('\n'), "raw LF in row: {row:?}");
+    }
+
+    #[test]
+    fn scoped_read_row_bounds_hostile_path() {
+        let row = read_scoped_text(&hostile_path(), 1024).unwrap_err();
+        assert_bounded_row(&row);
+        let row = read_scoped_text(Path::new("/tmp"), 1024).unwrap_err();
+        assert!(row.contains("\"/tmp\""), "{row}");
     }
 }

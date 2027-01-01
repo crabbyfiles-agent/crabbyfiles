@@ -220,11 +220,21 @@ pub enum ConfigError {
 impl std::fmt::Display for ConfigError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ConfigError::InvalidPath(p) => write!(f, "invalid key path: {p:?}"),
+            ConfigError::InvalidPath(p) => write!(
+                f,
+                "invalid key path: {p:?}",
+                p = crate::core::bounded_echo(&p)
+            ),
             ConfigError::Protected(p) => {
-                write!(f, "key {p} is system-owned; edit it from its settings page")
+                write!(
+                    f,
+                    "key {p:?} is system-owned; edit it from its settings page",
+                    p = crate::core::bounded_echo(&p)
+                )
             }
-            ConfigError::NotFound(p) => write!(f, "no such key: {p}"),
+            ConfigError::NotFound(p) => {
+                write!(f, "no such key: {p:?}", p = crate::core::bounded_echo(&p))
+            }
             ConfigError::TreeFull => write!(f, "configuration tree holds {MAX_KEYS} keys"),
             ConfigError::ValueTooLong(n) => write!(f, "value is {n} bytes (max {MAX_VALUE_LEN})"),
             ConfigError::TextTooLong(n) => write!(f, "text is {n} bytes (max {MAX_TEXT_BYTES})"),
@@ -455,6 +465,8 @@ impl ConfigTree {
         self.entries
             .iter()
             .filter(|(p, v)| {
+                // Intentional display: search matching only,
+                // the value text is compared, never echoed.
                 p.to_lowercase().contains(&q) || v.display().to_lowercase().contains(&q)
             })
             .take(limit)

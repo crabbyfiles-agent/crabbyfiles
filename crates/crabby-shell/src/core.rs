@@ -25,6 +25,79 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+/// Bound a hostile string before echoing it in an error or
+/// refusal row: at most 128 chars on a char boundary, with an
+/// explicit `…` marker so a truncated value never looks
+/// complete. Callers keep `{:?}` formatting on the result so
+/// control characters stay escaped.
+pub fn bounded_echo(s: impl AsRef<str>) -> String {
+    let s = s.as_ref();
+    const MAX_ECHO_CHARS: usize = 128;
+    // Decide from a bounded prefix only: take at most
+    // MAX_ECHO_CHARS + 1 chars, so the work is constant no
+    // matter how large the hostile input is. A 129th char
+    // means truncation; without one the input stands verbatim.
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i == MAX_ECHO_CHARS {
+            out.push('…');
+            return out;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Bounded join for refusal rows: exactly
+/// `bounded_echo(items.join(separator))`, but the joined string
+/// is never materialised. Iteration stops as soon as a 129th
+/// char proves truncation, so a hostile member list (20,000 ids,
+/// a 100k-char argv element) costs constant work and memory
+/// instead of building megabytes only to cap them at 128 chars.
+/// Callers keep `{:?}` formatting on the result so control
+/// characters stay escaped.
+pub fn bounded_echo_join<'a>(
+    items: impl IntoIterator<Item = &'a String>,
+    separator: &str,
+) -> String {
+    const MAX_ECHO_CHARS: usize = 128;
+    let mut out = String::new();
+    let mut chars = 0usize;
+    let mut first = true;
+    for item in items {
+        let pieces: [&str; 2] = if first {
+            first = false;
+            ["", item.as_str()]
+        } else {
+            [separator, item.as_str()]
+        };
+        for piece in pieces {
+            for c in piece.chars() {
+                if chars == MAX_ECHO_CHARS {
+                    out.push('…');
+                    return out;
+                }
+                out.push(c);
+                chars += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Bound a path before echoing it in an error, refusal, or
+/// status row: the lossy path text capped by [`bounded_echo`]
+/// (128 chars plus the `…` marker). Callers keep `{:?}`
+/// formatting on the result so control characters in a
+/// caller-, config-, or CLI-supplied path stay escaped and a
+/// hostile path cannot forge extra rows. Functional uses that
+/// need the exact path (opening, copying, argv, a `path=`
+/// CLI line the caller asked for) do not go through here;
+/// those sites name their provenance in a comment instead.
+pub fn bounded_path_echo(path: &Path) -> String {
+    bounded_echo(path.to_string_lossy())
+}
+
 // ---------- panels / flyouts ----------
 
 /// A shell surface that can be open over the desktop.
@@ -1291,13 +1364,19 @@ impl ApprovalInbox {
             .pending
             .iter()
             .position(|p| p.id == id)
-            .ok_or_else(|| format!("no pending approval request {id}"))?;
+            .ok_or_else(|| {
+                format!(
+                    "no pending approval request {id:?}",
+                    id = crate::core::bounded_echo(&id)
+                )
+            })?;
         // A planted future-dated request cannot be decided
         // before it was supposedly requested (proof26): refuse
         // and leave it pending, with no audit entry.
         if now < self.pending[pos].requested_at {
             return Err(format!(
-                "approval request {id} is dated in the future; not decidable yet"
+                "approval request {id:?} is dated in the future; not decidable yet",
+                id = crate::core::bounded_echo(&id)
             ));
         }
         let req = self.pending.remove(pos);
@@ -3320,6 +3399,11 @@ impl Chord {
                         .is_ok_and(|n| (1..=24).contains(&n))))
     }
     /// Canonical display: "Ctrl+Alt+Left", "Alt+Shift+Tab", "F5".
+    /// Intentional plain display at every call site: chords are
+    /// built through `Chord::new`/`parse`, which normalise the
+    /// key to at most 16 ASCII alphanumerics, `-`, or `_`, and
+    /// the key rendering below is capped and control-scrubbed
+    /// regardless, so no call site needs its own bound.
     pub fn display(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
         if self.ctrl {
@@ -3334,7 +3418,12 @@ impl Chord {
         if self.super_key {
             parts.push("Super".into());
         }
-        parts.push(display_key_name(&self.key));
+        parts.push(
+            bounded_echo(&display_key_name(&self.key))
+                .chars()
+                .map(|c| if c.is_control() { '�' } else { c })
+                .collect(),
+        );
         parts.join("+")
     }
 }
@@ -4703,5 +4792,95 @@ mod lane3_1511_tests {
         r.cols = 0;
         r.index = usize::MAX;
         assert_eq!(r.down(), Some(1));
+    }
+
+    #[test]
+    fn bounded_echo_caps_hostile_strings_with_marker() {
+        assert_eq!(bounded_echo("short"), "short");
+        let exact = "a".repeat(128);
+        assert_eq!(bounded_echo(&exact), exact);
+        let long = "b".repeat(100_000);
+        let out = bounded_echo(&long);
+        assert_eq!(out.chars().count(), 129);
+        assert!(out.ends_with('…'));
+        // Multibyte input truncates on a char boundary.
+        let wide = "é".repeat(500);
+        assert_eq!(bounded_echo(&wide).chars().count(), 129);
+        // Debug formatting at call sites still escapes controls.
+        let ctrl = format!("{:?}", bounded_echo("a\nb\u{1b}[31m"));
+        assert!(!ctrl.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn bounded_echo_join_matches_bounded_join_without_materialising() {
+        let v = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Benign inputs stand exactly as the plain join did.
+        assert_eq!(bounded_echo_join(&v(&[]), ", "), "");
+        assert_eq!(bounded_echo_join(&v(&["a"]), ", "), "a");
+        assert_eq!(bounded_echo_join(&v(&["a", "b", "c"]), ", "), "a, b, c");
+        assert_eq!(bounded_echo_join(&v(&["", ""]), " "), " ");
+        // Equivalence with bounded_echo(join) across the cap,
+        // including separators and empty members straddling it.
+        for items in [
+            v(&["x".repeat(200).as_str()]),
+            v(&["a".repeat(127).as_str(), "b"]),
+            v(&["a".repeat(126).as_str(), "b"]),
+            v(&["a".repeat(128).as_str(), ""]),
+            v(&["a".repeat(128).as_str()]),
+            v(&["é".repeat(100).as_str(), "é".repeat(100).as_str()]),
+        ] {
+            assert_eq!(
+                bounded_echo_join(&items, ", "),
+                bounded_echo(items.join(", ")),
+                "{items:?}"
+            );
+        }
+        // Hostile member count: output stays capped with marker.
+        let many = v(&vec!["member"; 20_000]);
+        let out = bounded_echo_join(&many, ", ");
+        assert_eq!(out.chars().count(), 129);
+        assert!(out.ends_with('…'));
+        let huge = vec!["x".repeat(100_000)];
+        assert_eq!(bounded_echo_join(&huge, " ").chars().count(), 129);
+    }
+}
+
+#[cfg(test)]
+mod path_echo_pin_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    fn hostile_path() -> PathBuf {
+        PathBuf::from(format!("/tmp/\n\u{1b}{}", "x".repeat(100_000)))
+    }
+
+    fn assert_bounded_row(row: &str) {
+        assert!(row.len() < 600, "row grew to {} bytes", row.len());
+        assert!(row.contains('…'), "missing truncation marker: {row}");
+        assert!(!row.contains('\u{1b}'), "raw ESC in row: {row:?}");
+        assert!(!row.contains('\n'), "raw LF in row: {row:?}");
+    }
+
+    #[test]
+    fn bounded_path_echo_caps_hostile_path() {
+        let row = format!("{:?}", bounded_path_echo(&hostile_path()));
+        assert_bounded_row(&row);
+        assert_eq!(bounded_path_echo(Path::new("/tmp")), "/tmp");
+        assert_eq!(
+            format!("{:?}", bounded_path_echo(Path::new("/tmp"))),
+            "\"/tmp\""
+        );
+        // A directly constructed chord with a hostile key is
+        // capped and control-scrubbed by display() itself.
+        let chord = Chord {
+            ctrl: true,
+            alt: false,
+            shift: false,
+            super_key: false,
+            key: format!("\n\u{1b}{}", "x".repeat(100_000)),
+        };
+        let shown = chord.display();
+        assert!(shown.len() < 600, "chord row grew to {}", shown.len());
+        assert!(!shown.contains('\u{1b}') && !shown.contains('\n'));
     }
 }

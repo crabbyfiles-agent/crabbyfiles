@@ -1223,7 +1223,10 @@ pub fn plan_timezone_for(
     zone: &str,
 ) -> Result<BackendPlan, String> {
     if !valid_timezone(zone) {
-        return Err(format!("invalid time zone: {zone}"));
+        return Err(format!(
+            "invalid time zone: {zone:?}",
+            zone = crate::core::bounded_echo(&zone)
+        ));
     }
     Ok(match platform {
         Platform::Linux => plan_set_timezone(&caps.linux, zone)?,
@@ -1241,8 +1244,12 @@ pub fn plan_timezone_for(
             true,
         ),
         Platform::Windows => {
-            let win = windows_tz_for_iana(zone)
-                .ok_or_else(|| format!("no Windows time-zone mapping for {zone}"))?;
+            let win = windows_tz_for_iana(zone).ok_or_else(|| {
+                format!(
+                    "no Windows time-zone mapping for {zone:?}",
+                    zone = crate::core::bounded_echo(&zone)
+                )
+            })?;
             plan(
                 "time.timezone",
                 format!("Time zone {zone}"),
@@ -1332,7 +1339,10 @@ pub fn plan_locale_for(
     tag: &str,
 ) -> Result<BackendPlan, String> {
     if !valid_locale_tag(tag) {
-        return Err(format!("invalid locale tag: {tag}"));
+        return Err(format!(
+            "invalid locale tag: {tag:?}",
+            tag = crate::core::bounded_echo(&tag)
+        ));
     }
     let normalized = normalize_locale_tag(tag);
     let tag = normalized.as_str();
@@ -1603,7 +1613,10 @@ pub fn plan_default_browser_mac(caps: &ToolCaps, bundle_id: &str) -> Result<Back
         && !bundle_id.starts_with('.')
         && !bundle_id.contains("..");
     if !valid {
-        return Err(format!("invalid bundle id: {bundle_id}"));
+        return Err(format!(
+            "invalid bundle id: {bundle_id:?}",
+            bundle_id = crate::core::bounded_echo(&bundle_id)
+        ));
     }
     Ok(plan(
         "default_apps.browser",
@@ -1793,7 +1806,12 @@ pub fn plan_lid_action_for(
         "lock" => ("blank", None),
         "hibernate" => ("hibernate", Some("2")),
         "nothing" => ("nothing", Some("0")),
-        other => return Err(format!("unknown lid action: {other}")),
+        other => {
+            return Err(format!(
+                "unknown lid action: {other:?}",
+                other = crate::core::bounded_echo(&other)
+            ))
+        }
     };
     let label = format!("Lid close: {action}");
     Ok(match platform {
@@ -2195,11 +2213,16 @@ pub fn plan_printer_option_for(
         ("print-color-mode", &["color", "monochrome"]),
     ];
     let Some((_, values)) = allowed.iter().find(|(k, _)| *k == key) else {
-        return Err(format!("printer option not allowlisted: {key}"));
+        return Err(format!(
+            "printer option not allowlisted: {key:?}",
+            key = crate::core::bounded_echo(&key)
+        ));
     };
     if !values.contains(&value) {
         return Err(format!(
-            "printer option value not allowlisted: {key}={value}"
+            "printer option value not allowlisted: {key:?}={value:?}",
+            key = crate::core::bounded_echo(&key),
+            value = crate::core::bounded_echo(&value)
         ));
     }
     if let Some(pr) = printer {
@@ -2208,7 +2231,10 @@ pub fn plan_printer_option_for(
             || pr.starts_with('-')
             || pr.chars().any(|c| c.is_control())
         {
-            return Err(format!("invalid printer name: {pr}"));
+            return Err(format!(
+                "invalid printer name: {pr:?}",
+                pr = crate::core::bounded_echo(&pr)
+            ));
         }
     }
     let has_lpoptions =
@@ -2242,7 +2268,10 @@ pub fn plan_keyboard_layout_for(
     layout: &str,
 ) -> Result<BackendPlan, String> {
     if layout.len() < 2 || layout.len() > 3 || !layout.chars().all(|c| c.is_ascii_lowercase()) {
-        return Err(format!("invalid keyboard layout: {layout}"));
+        return Err(format!(
+            "invalid keyboard layout: {layout:?}",
+            layout = crate::core::bounded_echo(&layout)
+        ));
     }
     let xkb = if layout == "uk" { "gb" } else { layout };
     let alts = if platform == Platform::Linux && caps.linux.localectl {

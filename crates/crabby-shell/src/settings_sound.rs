@@ -6612,7 +6612,10 @@ pub fn play_test_sound_with(runner: Runner<'_>, roots: &[PathBuf]) -> ExecOutcom
             Ok(out) if out.success => {
                 return ExecOutcome::new(
                     ExecStatus::Applied,
-                    format!("Test sound played via {player} ({})", file.display()),
+                    format!(
+                        "Test sound played via {player} ({:?})",
+                        crate::core::bounded_path_echo(&file)
+                    ),
                     attempted,
                 )
             }
@@ -7182,8 +7185,8 @@ fn load_spatial_sink(
                     return ExecOutcome::new(
                         ExecStatus::Applied,
                         format!(
-                            "Spatial sink {sink_name} loaded via module-virtual-surround-sink (HRIR {}, read back, set as default)",
-                            hrir.display()
+                            "Spatial sink {sink_name} loaded via module-virtual-surround-sink (HRIR {:?}, read back, set as default)",
+                            crate::core::bounded_path_echo(&hrir)
                         ),
                         std::mem::take(attempted),
                     );
@@ -10382,5 +10385,55 @@ mod sound6_review_tests {
             "output device [redacted] (stored; unverified, not currently enumerated)"
         );
         assert!(TESTING_BACKLOG_OWED.contains("owner chief/hardware"));
+    }
+}
+
+#[cfg(test)]
+mod path_echo_pin_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn assert_bounded_row(row: &str) {
+        assert!(row.len() < 600, "row grew to {} bytes", row.len());
+        assert!(row.contains('…'), "missing truncation marker: {row}");
+        assert!(!row.contains('\u{1b}'), "raw ESC in row: {row:?}");
+        assert!(!row.contains('\n'), "raw LF in row: {row:?}");
+    }
+
+    #[test]
+    fn test_sound_row_bounds_long_control_path() {
+        use crate::settings_backends::{CommandOutput, MockRunner};
+        // A real file cannot carry a 100k component (the
+        // filesystem caps components), so the hostile leg is a
+        // real nested path past the 128-char echo cap with LF
+        // and ESC in a component.
+        let base =
+            std::env::temp_dir().join(format!("crabby-sound-path-pin-{}", std::process::id()));
+        let long_root = base.join(format!("\n\u{1b}{}", "x".repeat(160)));
+        let bell = long_root.join("freedesktop/stereo");
+        std::fs::create_dir_all(&bell).unwrap();
+        std::fs::write(bell.join("bell.oga"), b"fake").unwrap();
+        let file = long_root.join("freedesktop/stereo/bell.oga");
+        let runner =
+            MockRunner::new().on(&["paplay", &file.to_string_lossy()], CommandOutput::ok(""));
+        let out = play_test_sound_with(&runner, std::slice::from_ref(&long_root));
+        assert!(out.applied(), "{}", out.message);
+        assert_bounded_row(&out.message);
+        let short_bell = base.join("freedesktop/stereo");
+        std::fs::create_dir_all(&short_bell).unwrap();
+        std::fs::write(short_bell.join("bell.oga"), b"fake").unwrap();
+        let short_file = base.join("freedesktop/stereo/bell.oga");
+        let runner = MockRunner::new().on(
+            &["paplay", &short_file.to_string_lossy()],
+            CommandOutput::ok(""),
+        );
+        let out = play_test_sound_with(&runner, std::slice::from_ref(&base));
+        assert!(
+            out.message
+                .contains(&format!("{:?}", short_file.to_string_lossy())),
+            "{}",
+            out.message
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

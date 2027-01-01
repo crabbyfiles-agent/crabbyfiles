@@ -135,8 +135,8 @@ fn check_token(plan_hash: &str, token: &str, what: &str) -> Result<(), String> {
 pub fn scoped_dir(dir: &Path) -> Result<PathBuf, String> {
     if !dir.is_absolute() {
         return Err(format!(
-            "scoped dir refused: {} is not absolute",
-            dir.display()
+            "scoped dir refused: {:?} is not absolute",
+            crate::core::bounded_path_echo(&dir)
         ));
     }
     if dir.components().any(|c| c == Component::ParentDir) {
@@ -148,14 +148,14 @@ pub fn scoped_dir(dir: &Path) -> Result<PathBuf, String> {
         if let Ok(md) = std::fs::symlink_metadata(&cur) {
             if md.file_type().is_symlink() {
                 return Err(format!(
-                    "scoped dir refused: {} is a symlink",
-                    cur.display()
+                    "scoped dir refused: {:?} is a symlink",
+                    crate::core::bounded_path_echo(&cur)
                 ));
             }
             if !md.is_dir() {
                 return Err(format!(
-                    "scoped dir refused: {} is not a directory",
-                    cur.display()
+                    "scoped dir refused: {:?} is not a directory",
+                    crate::core::bounded_path_echo(&cur)
                 ));
             }
         }
@@ -167,7 +167,12 @@ pub fn scoped_dir(dir: &Path) -> Result<PathBuf, String> {
 /// and after creation). Shared by the host-leg modules.
 pub(crate) fn ensure_dir(dir: &Path) -> Result<(), String> {
     scoped_dir(dir)?;
-    std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+    std::fs::create_dir_all(dir).map_err(|e| {
+        format!(
+            "could not create {:?}: {e}",
+            crate::core::bounded_path_echo(&dir)
+        )
+    })?;
     scoped_dir(dir)?;
     Ok(())
 }
@@ -552,12 +557,16 @@ pub fn execute_repair(dir: &Path, token: &str, now: i64) -> Result<Vec<String>, 
                 let aside = dir.join(format!("{module}.txt.quarantine-{now}"));
                 if aside.exists() {
                     return Err(format!(
-                        "quarantine refused: {} already exists; nothing overwritten",
-                        aside.display()
+                        "quarantine refused: {:?} already exists; nothing overwritten",
+                        crate::core::bounded_path_echo(&aside)
                     ));
                 }
-                std::fs::rename(&path, &aside)
-                    .map_err(|e| format!("quarantine rename failed for {module}: {e}"))?;
+                std::fs::rename(&path, &aside).map_err(|e| {
+                    format!(
+                        "quarantine rename failed for {module:?}: {e}",
+                        module = crate::core::bounded_echo(&module)
+                    )
+                })?;
                 quarantined += 1;
                 rows.push(format!(
                     "quarantined:{module}:renamed aside to {module}.txt.quarantine-{now} (never deleted, backup copy kept)"
@@ -573,8 +582,12 @@ pub fn execute_repair(dir: &Path, token: &str, now: i64) -> Result<Vec<String>, 
                         .unwrap_or_default(),
                     None => text.clone(),
                 };
-                let parsed = PanelState::parse_checked(kind, &body)
-                    .map_err(|e| format!("migration refused for {module}: {e}"))?;
+                let parsed = PanelState::parse_checked(kind, &body).map_err(|e| {
+                    format!(
+                        "migration refused for {module:?}: {e}",
+                        module = crate::core::bounded_echo(&module)
+                    )
+                })?;
                 write_atomic_0600(&path, &format!("{}\n", parsed.to_text_for(kind)))?;
                 migrated += 1;
                 rows.push(format!(
@@ -607,7 +620,12 @@ pub fn reset_plan(dir: &Path, module: &str) -> Result<(PanelKind, String), Strin
     let kind = all_panel_kinds()
         .into_iter()
         .find(|k| k.module() == module)
-        .ok_or_else(|| format!("reset refused: unknown state module {module:?}"))?;
+        .ok_or_else(|| {
+            format!(
+                "reset refused: unknown state module {module:?}",
+                module = crate::core::bounded_echo(module)
+            )
+        })?;
     let current = read_scoped_file(&dir.join(format!("{module}.txt")))
         .unwrap_or(None)
         .unwrap_or_default();
@@ -1000,7 +1018,12 @@ fn parse_bundle(bundle: &str) -> Result<Vec<(PanelKind, String)>, String> {
             let kind = layout_kinds()
                 .into_iter()
                 .find(|k| k.module() == module)
-                .ok_or_else(|| format!("layout bundle refused: unknown module {module:?}"))?;
+                .ok_or_else(|| {
+                    format!(
+                        "layout bundle refused: unknown module {module:?}",
+                        module = crate::core::bounded_echo(module)
+                    )
+                })?;
             let bytes: usize = parts
                 .next()
                 .and_then(|p| p.strip_prefix("bytes="))
@@ -1197,7 +1220,8 @@ pub fn rollback_plan(dir: &Path, backup_name: &str) -> Result<String, String> {
     }
     if found == 0 {
         return Err(format!(
-            "rollback refused: backup {backup_name} holds no layout state files"
+            "rollback refused: backup {backup_name:?} holds no layout state files",
+            backup_name = crate::core::bounded_echo(backup_name)
         ));
     }
     Ok(hash_hex(plan.as_bytes()))
@@ -1435,16 +1459,20 @@ pub fn verify_extension(ext_dir: &Path) -> Result<ExtensionVerify, String> {
         if line.is_empty() {
             continue;
         }
-        let (key, value) = line
-            .split_once('=')
-            .ok_or_else(|| format!("extension verify refused: malformed manifest line {line:?}"))?;
+        let (key, value) = line.split_once('=').ok_or_else(|| {
+            format!(
+                "extension verify refused: malformed manifest line {line:?}",
+                line = crate::core::bounded_echo(line)
+            )
+        })?;
         let (key, value) = (key.trim(), value.trim());
         // Duplicate keys flip identity/capabilities
         // last-wins (id=ext-demo ... id=other): refuse the
         // manifest outright instead of guessing which wins.
         if seen_keys.iter().any(|seen| seen == key) {
             return Err(format!(
-                "extension verify refused: duplicate manifest key {key:?}"
+                "extension verify refused: duplicate manifest key {key:?}",
+                key = crate::core::bounded_echo(key)
             ));
         }
         seen_keys.push(key.to_string());
@@ -1473,7 +1501,8 @@ pub fn verify_extension(ext_dir: &Path) -> Result<ExtensionVerify, String> {
             "signature" => signature = Some(value.to_string()),
             other => {
                 return Err(format!(
-                    "extension verify refused: unknown manifest key {other:?}"
+                    "extension verify refused: unknown manifest key {other:?}",
+                    other = crate::core::bounded_echo(other)
                 ))
             }
         }
@@ -1500,7 +1529,8 @@ pub fn verify_extension(ext_dir: &Path) -> Result<ExtensionVerify, String> {
         }
         if !EXTENSION_CAPABILITIES.contains(&cap.as_str()) {
             return Err(format!(
-                "extension verify refused: unknown capability {cap:?}"
+                "extension verify refused: unknown capability {cap:?}",
+                cap = crate::core::bounded_echo(cap)
             ));
         }
     }
@@ -1519,19 +1549,26 @@ pub fn verify_extension(ext_dir: &Path) -> Result<ExtensionVerify, String> {
     for (name, declared) in &files {
         if name.contains('/') || name.contains('\\') || name == ".." || name.is_empty() {
             return Err(format!(
-                "extension verify refused: declared file {name:?} escapes the extension dir"
+                "extension verify refused: declared file {name:?} escapes the extension dir",
+                name = crate::core::bounded_echo(name)
             ));
         }
         match read_scoped_file(&ext_dir.join(name)) {
             Ok(Some(text)) => {
                 if hash_hex(text.as_bytes()) != *declared {
                     chain_ok = false;
-                    chain_detail = format!("declared file {name} checksum mismatch");
+                    chain_detail = format!(
+                        "declared file {name:?} checksum mismatch",
+                        name = crate::core::bounded_echo(name)
+                    );
                 }
             }
             _ => {
                 chain_ok = false;
-                chain_detail = format!("declared file {name} missing or refused");
+                chain_detail = format!(
+                    "declared file {name:?} missing or refused",
+                    name = crate::core::bounded_echo(name)
+                );
             }
         }
     }
@@ -1605,7 +1642,7 @@ pub fn record_grant(
     }
     if capability == "credentials" || !verify.capabilities.iter().any(|c| c == capability) {
         return Err(format!(
-            "grant refused: capability {capability:?} was not declared by the manifest (credentials are never grantable)"
+            "grant refused: capability {capability:?} was not declared by the manifest (credentials are never grantable)", capability = crate::core::bounded_echo(capability)
         ));
     }
     let decision = if grant { "grant" } else { "revoke" };
@@ -1735,22 +1772,23 @@ fn guest_files(guest_dir: &Path) -> Result<Vec<(String, String)>, String> {
     {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
-        let md = std::fs::symlink_metadata(&path)
-            .map_err(|e| format!("guest entry {name} unreadable: {e}"))?;
+        let md = std::fs::symlink_metadata(&path).map_err(|e| {
+            format!(
+                "guest entry {name:?} unreadable: {e}",
+                name = crate::core::bounded_echo(&name)
+            )
+        })?;
         if md.file_type().is_symlink() {
             return Err(format!(
-                "guest isolation refused: {name} is a symlink; wipe and proof refuse symlinked guest state"
-            ));
+                "guest isolation refused: {name:?} is a symlink; wipe and proof refuse symlinked guest state", name = crate::core::bounded_echo(name)));
         }
         if md.is_dir() {
             return Err(format!(
-                "guest isolation refused: {name} is a subdirectory; only flat guest state files are in scope"
-            ));
+                "guest isolation refused: {name:?} is a subdirectory; only flat guest state files are in scope", name = crate::core::bounded_echo(name)));
         }
         if !name.ends_with(".txt") {
             return Err(format!(
-                "guest isolation refused: {name} is not a guest state (.txt) file; left untouched"
-            ));
+                "guest isolation refused: {name:?} is not a guest state (.txt) file; left untouched", name = crate::core::bounded_echo(name)));
         }
         let text = read_scoped_file(&path)?.unwrap_or_default();
         out.push((name, hash_hex(text.as_bytes())));
@@ -1818,8 +1856,12 @@ pub fn guest_wipe(users_root: &Path, token: &str, now: i64) -> Result<Vec<String
     check_token(&plan_hash, token, "guest wipe execute")?;
     let mut wiped = 0usize;
     for (name, _) in &entries {
-        std::fs::remove_file(guest.join(name))
-            .map_err(|e| format!("guest wipe failed for {name}: {e}"))?;
+        std::fs::remove_file(guest.join(name)).map_err(|e| {
+            format!(
+                "guest wipe failed for {name:?}: {e}",
+                name = crate::core::bounded_echo(name)
+            )
+        })?;
         wiped += 1;
     }
     journal(
@@ -2477,8 +2519,8 @@ pub fn build_index(state_dir: &Path, root: &Path, now: i64) -> Result<IndexBuild
     let root = scoped_dir(root)?;
     if !root.is_dir() {
         return Err(format!(
-            "indexer refused: {} is not a readable directory",
-            root.display()
+            "indexer refused: {:?} is not a readable directory",
+            crate::core::bounded_path_echo(&root)
         ));
     }
     ensure_dir(&state_dir.join("indexer"))?;
@@ -3005,7 +3047,10 @@ pub fn kiosk_proof(state_dir: &Path, now: i64) -> Result<Vec<String>, String> {
             ));
         } else {
             denied += 1;
-            rows.push(format!("launch-plan:{id}:denied (not on the allowed list)"));
+            rows.push(format!(
+                "launch-plan:{id:?}:denied (not on the allowed list)",
+                id = crate::core::bounded_echo(id)
+            ));
         }
     }
     denied += 1;
@@ -3276,7 +3321,7 @@ pub fn agent_assess(op: &str) -> Result<Vec<String>, String> {
             "assess:guest wipe is host-confirmed only inside the scoped guest dir; agents cannot wipe guest state, switch users or handle credentials".into(),
         ]),
         other => Err(format!(
-            "hostexec assess refused: {other:?} is not an assess op (repair-plan|probe-plan|layout-plan|perf-plan|extension-plan|guest-plan|session-plan|cups-plan|indexer-plan|ime-plan|compositor-plan|kiosk-plan|sandbox-plan); execution verbs do not exist for agents"
+            "hostexec assess refused: {other:?} is not an assess op (repair-plan|probe-plan|layout-plan|perf-plan|extension-plan|guest-plan|session-plan|cups-plan|indexer-plan|ime-plan|compositor-plan|kiosk-plan|sandbox-plan); execution verbs do not exist for agents", other = crate::core::bounded_echo(other)
         )),
     }
 }
@@ -3831,7 +3876,7 @@ mod tests {
             .any(|r| r.starts_with("launch-plan:browser:allowed")));
         assert!(rows
             .iter()
-            .any(|r| r.starts_with("launch-plan:terminal:denied")));
+            .any(|r| r.starts_with("launch-plan:\"terminal\":denied")));
         assert!(rows
             .iter()
             .any(|r| r.starts_with("launch-plan:unknown-app:denied")));
@@ -4125,5 +4170,40 @@ mod proof26_tests {
         assert_eq!(tokens[1], "beta");
         assert_eq!(tokens.len(), 4, "{tokens:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod hostile_echo_pin_tests {
+    #[test]
+    fn assess_refusal_bounds_hostile_op() {
+        let hostile = "x".repeat(100_000);
+        let err = super::agent_assess(&hostile).unwrap_err();
+        assert!(err.len() < 600, "row grew to {}", err.len());
+        assert!(err.contains('…'));
+        let benign = super::agent_assess("bogus").unwrap_err();
+        assert!(benign.contains("\"bogus\""));
+    }
+}
+
+#[cfg(test)]
+mod path_echo_pin_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    fn assert_bounded_row(row: &str) {
+        assert!(row.len() < 600, "row grew to {} bytes", row.len());
+        assert!(row.contains('…'), "missing truncation marker: {row}");
+        assert!(!row.contains('\u{1b}'), "raw ESC in row: {row:?}");
+        assert!(!row.contains('\n'), "raw LF in row: {row:?}");
+    }
+
+    #[test]
+    fn scoped_dir_row_bounds_hostile_path() {
+        let hostile = PathBuf::from(format!("\n\u{1b}{}", "x".repeat(100_000)));
+        let row = scoped_dir(&hostile).unwrap_err();
+        assert_bounded_row(&row);
+        let row = scoped_dir(Path::new("relative")).unwrap_err();
+        assert_eq!(row, "scoped dir refused: \"relative\" is not absolute");
     }
 }

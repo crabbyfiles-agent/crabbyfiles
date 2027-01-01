@@ -254,9 +254,26 @@ pub const RESERVED_HOTKEYS: [&str; 6] = [
 
 impl Hotkey {
     pub fn parse(s: &str) -> Result<Self, String> {
-        let parts: Vec<&str> = s.split('+').map(str::trim).collect();
+        // Bound the scan before splitting: a valid hotkey is
+        // at most four modifiers plus a key (well under 128
+        // bytes even padded), so anything longer is refused
+        // from its length alone instead of collecting a
+        // million split parts (or lower-casing a huge modifier)
+        // only to refuse it. `take(6)` likewise caps the part
+        // count the collect can materialise; six parts already
+        // prove the over-five refusal below.
+        if s.len() > 128 {
+            return Err(format!(
+                "hotkey {s:?} must look like Ctrl+Alt+1",
+                s = crate::core::bounded_echo(&s)
+            ));
+        }
+        let parts: Vec<&str> = s.split('+').take(6).map(str::trim).collect();
         if parts.len() < 2 || parts.len() > 5 {
-            return Err(format!("hotkey {s:?} must look like Ctrl+Alt+1"));
+            return Err(format!(
+                "hotkey {s:?} must look like Ctrl+Alt+1",
+                s = crate::core::bounded_echo(&s)
+            ));
         }
         let (mods, key) = parts.split_at(parts.len() - 1);
         let mut modifiers = Modifiers::default();
@@ -266,15 +283,28 @@ impl Hotkey {
                 "alt" => &mut modifiers.alt,
                 "shift" => &mut modifiers.shift,
                 "super" | "meta" | "win" => &mut modifiers.super_key,
-                _ => return Err(format!("unknown modifier {m:?} in hotkey {s:?}")),
+                _ => {
+                    return Err(format!(
+                        "unknown modifier {m:?} in hotkey {s:?}",
+                        m = crate::core::bounded_echo(&m),
+                        s = crate::core::bounded_echo(&s)
+                    ))
+                }
             };
             if *slot {
-                return Err(format!("repeated modifier {m:?} in hotkey {s:?}"));
+                return Err(format!(
+                    "repeated modifier {m:?} in hotkey {s:?}",
+                    m = crate::core::bounded_echo(&m),
+                    s = crate::core::bounded_echo(&s)
+                ));
             }
             *slot = true;
         }
         if !modifiers.any() {
-            return Err(format!("hotkey {s:?} needs at least one modifier"));
+            return Err(format!(
+                "hotkey {s:?} needs at least one modifier",
+                s = crate::core::bounded_echo(&s)
+            ));
         }
         let raw = key[0];
         let key = if raw.len() == 1 && raw.bytes().all(|b| b.is_ascii_alphanumeric()) {
@@ -290,7 +320,11 @@ impl Hotkey {
         } else if raw.eq_ignore_ascii_case("delete") || raw.eq_ignore_ascii_case("del") {
             "Delete".to_string()
         } else {
-            return Err(format!("unsupported key {raw:?} in hotkey {s:?}"));
+            return Err(format!(
+                "unsupported key {raw:?} in hotkey {s:?}",
+                raw = crate::core::bounded_echo(&raw),
+                s = crate::core::bounded_echo(&s)
+            ));
         };
         let hotkey = Self { modifiers, key };
         if RESERVED_HOTKEYS.contains(&hotkey.canonical().as_str()) {
@@ -362,7 +396,7 @@ impl MonitorRef {
         match self {
             Self::Primary => "primary monitor".into(),
             Self::Index(i) => format!("monitor {}", i.saturating_add(1)),
-            Self::Named(n) => format!("monitor {n:?}"),
+            Self::Named(n) => format!("monitor {n:?}", n = crate::core::bounded_echo(&n)),
         }
     }
 }
@@ -475,21 +509,22 @@ impl Placement {
         if self.app_id.chars().any(char::is_control) {
             return Err(format!(
                 "placement app_id {:?} has control chars",
-                self.app_id
+                crate::core::bounded_echo(&self.app_id)
             ));
         }
         if let PlacementGeometry::Relative(r) = self.geometry {
             if !r.is_valid() {
                 return Err(format!(
                     "placement for {:?} has invalid geometry",
-                    self.app_id
+                    crate::core::bounded_echo(&self.app_id)
                 ));
             }
         }
         if self.workspace > 63 {
             return Err(format!(
                 "placement for {:?} workspace {} out of range",
-                self.app_id, self.workspace
+                crate::core::bounded_echo(&self.app_id),
+                self.workspace
             ));
         }
         // Monitor index is bounded like workspace (proof32):
@@ -498,7 +533,7 @@ impl Placement {
             if i > 63 {
                 return Err(format!(
                     "placement for {:?} monitor index {i} out of range",
-                    self.app_id
+                    crate::core::bounded_echo(&self.app_id)
                 ));
             }
         }
@@ -506,7 +541,7 @@ impl Placement {
             if n.trim().is_empty() || n.chars().any(char::is_control) {
                 return Err(format!(
                     "placement for {:?} has invalid monitor name",
-                    self.app_id
+                    crate::core::bounded_echo(&self.app_id)
                 ));
             }
         }
@@ -549,7 +584,7 @@ impl WorkspaceLayout {
         if self.placements.len() > MAX_PLACEMENTS_PER_LAYOUT {
             return Err(format!(
                 "layout {:?} has more than {MAX_PLACEMENTS_PER_LAYOUT} placements",
-                self.name
+                crate::core::bounded_echo(&self.name)
             ));
         }
         for p in &self.placements {
@@ -639,7 +674,10 @@ impl LayoutStore {
     ) -> Result<u64, String> {
         let name = validate_layout_name(name)?;
         if self.name_taken(&name, None) {
-            return Err(format!("a layout named {name:?} already exists"));
+            return Err(format!(
+                "a layout named {name:?} already exists",
+                name = crate::core::bounded_echo(&name)
+            ));
         }
         if self.layouts.len() >= MAX_LAYOUTS {
             return Err(format!("layout limit reached ({MAX_LAYOUTS})"));
@@ -691,7 +729,10 @@ impl LayoutStore {
     pub fn rename(&mut self, id: u64, new_name: &str, now: i64) -> Result<(), String> {
         let new_name = validate_layout_name(new_name)?;
         if self.name_taken(&new_name, Some(id)) {
-            return Err(format!("a layout named {new_name:?} already exists"));
+            return Err(format!(
+                "a layout named {new_name:?} already exists",
+                new_name = crate::core::bounded_echo(&new_name)
+            ));
         }
         let layout = self
             .layouts
@@ -718,7 +759,10 @@ impl LayoutStore {
             Some(n) => {
                 let n = validate_layout_name(n)?;
                 if self.name_taken(&n, None) {
-                    return Err(format!("a layout named {n:?} already exists"));
+                    return Err(format!(
+                        "a layout named {n:?} already exists",
+                        n = crate::core::bounded_echo(&n)
+                    ));
                 }
                 n
             }
@@ -769,7 +813,7 @@ impl LayoutStore {
             if let Some(other) = self.hotkey_taken(h, Some(id)) {
                 return Err(format!(
                     "hotkey {h} is already bound to layout {:?}",
-                    other.name
+                    crate::core::bounded_echo(&other.name)
                 ));
             }
         }
@@ -1228,7 +1272,7 @@ impl RestorePlan {
     pub fn summary(&self) -> String {
         format!(
             "restore {:?}: {} move(s), {} launch(es), {} skip(s), {} warning(s)",
-            self.layout_name,
+            crate::core::bounded_echo(&self.layout_name),
             self.moves(),
             self.launches(),
             self.skips(),
@@ -1261,7 +1305,8 @@ fn resolve_monitor_indexed(
             Some(&i) => i,
             None => {
                 warnings.push(format!(
-                    "monitor {name:?} is not connected; using the primary monitor"
+                    "monitor {name:?} is not connected; using the primary monitor",
+                    name = crate::core::bounded_echo(&name)
                 ));
                 primary
             }
@@ -1355,7 +1400,7 @@ pub fn plan_restore(
         let workspace = if p.workspace >= workspace_count {
             plan.warnings.push(format!(
                 "{:?} targets workspace {} but only {workspace_count} exist; using workspace {}",
-                p.app_id,
+                crate::core::bounded_echo(&p.app_id),
                 p.workspace,
                 workspace_count - 1
             ));
@@ -1435,7 +1480,7 @@ pub fn plan_restore(
                     MissingAppPolicy::ReportOnly => {
                         plan.warnings.push(format!(
                             "no live window for {:?}{}",
-                            p.app_id,
+                            crate::core::bounded_echo(&p.app_id),
                             if installed {
                                 " (installed, could launch)"
                             } else {
@@ -1495,7 +1540,7 @@ pub fn plan_restore(
                 if shifted != rect_j {
                     plan.warnings.push(format!(
                         "{:?} overlapped another window; cascaded to {},{}",
-                        plan.steps[step_j].app_id(),
+                        crate::core::bounded_echo(plan.steps[step_j].app_id()),
                         shifted.x,
                         shifted.y
                     ));
@@ -1511,7 +1556,7 @@ pub fn plan_restore(
             let _ = casc_i;
             plan.warnings.push(format!(
                 "{:?} overlaps another window on workspace {ws_j} (kept as saved)",
-                plan.steps[step_j].app_id()
+                crate::core::bounded_echo(plan.steps[step_j].app_id())
             ));
         }
     }
@@ -1734,21 +1779,33 @@ impl LayoutStore {
                     .by_ref()
                     .take(1024 * 1024 + 1)
                     .read_to_end(&mut buf)
-                    .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+                    .map_err(|e| {
+                        format!(
+                            "cannot read {:?}: {e}",
+                            crate::core::bounded_path_echo(&path)
+                        )
+                    })?;
                 if read > 1024 * 1024 {
                     return Err(format!(
-                        "{} is too large to be a layout store",
-                        path.display()
+                        "{:?} is too large to be a layout store",
+                        crate::core::bounded_path_echo(&path)
                     ));
                 }
-                let text = String::from_utf8(buf)
-                    .map_err(|_| format!("{} is not valid UTF-8", path.display()))?;
+                let text = String::from_utf8(buf).map_err(|_| {
+                    format!(
+                        "{:?} is not valid UTF-8",
+                        crate::core::bounded_path_echo(&path)
+                    )
+                })?;
                 let mut store = Self::new();
                 store.import_text(&text, ImportOptions::default())?;
                 Ok(store)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::new()),
-            Err(e) => Err(format!("cannot read {}: {e}", path.display())),
+            Err(e) => Err(format!(
+                "cannot read {:?}: {e}",
+                crate::core::bounded_path_echo(&path)
+            )),
         }
     }
 }
@@ -1820,7 +1877,8 @@ pub fn parse_layouts_text(text: &str) -> Result<Vec<WorkspaceLayout>, Vec<String
         Some((_, header)) if header.trim() == EXPORT_HEADER => {}
         Some((_, other)) => {
             return Err(vec![format!(
-                "line 1: expected header {EXPORT_HEADER:?}, found {other:?}"
+                "line 1: expected header {EXPORT_HEADER:?}, found {other:?}",
+                other = crate::core::bounded_echo(other)
             )]);
         }
         None => return Err(vec!["empty layout file".into()]),
@@ -1859,7 +1917,10 @@ pub fn parse_layouts_text(text: &str) -> Result<Vec<WorkspaceLayout>, Vec<String
                 };
                 let parse_i64 = |s: &str, what: &str, errors: &mut Vec<String>| -> i64 {
                     s.parse::<i64>().unwrap_or_else(|_| {
-                        errors.push(format!("line {lineno}: bad {what} {s:?}"));
+                        errors.push(format!(
+                            "line {lineno}: bad {what} {s:?}",
+                            s = crate::core::bounded_echo(&s)
+                        ));
                         0
                     })
                 };
@@ -1877,7 +1938,10 @@ pub fn parse_layouts_text(text: &str) -> Result<Vec<WorkspaceLayout>, Vec<String
                         Some(parse_i64(fields[6], "last_restored_unix", &mut errors))
                     },
                     restore_count: fields[7].parse::<u64>().unwrap_or_else(|_| {
-                        errors.push(format!("line {lineno}: bad restore_count {:?}", fields[7]));
+                        errors.push(format!(
+                            "line {lineno}: bad restore_count {:?}",
+                            crate::core::bounded_echo(&fields[7])
+                        ));
                         0
                     }),
                 });
@@ -1944,7 +2008,10 @@ pub fn parse_layouts_text(text: &str) -> Result<Vec<WorkspaceLayout>, Vec<String
                 Some(layout) => layouts.push(layout),
                 None => errors.push(format!("line {lineno}: 'end' without a layout")),
             },
-            other => errors.push(format!("line {lineno}: unknown record {other:?}")),
+            other => errors.push(format!(
+                "line {lineno}: unknown record {other:?}",
+                other = crate::core::bounded_echo(other)
+            )),
         }
     }
     if current.is_some() {
@@ -1959,7 +2026,10 @@ pub fn parse_layouts_text(text: &str) -> Result<Vec<WorkspaceLayout>, Vec<String
     // Per-layout validation + duplicates inside the file.
     for layout in &layouts {
         if let Err(e) = layout.validate() {
-            errors.push(format!("layout {:?}: {e}", layout.name));
+            errors.push(format!(
+                "layout {:?}: {e}",
+                crate::core::bounded_echo(&layout.name)
+            ));
         }
     }
     // Duplicate detection via hash grouping: the pairwise
@@ -2005,14 +2075,14 @@ pub fn parse_layouts_text(text: &str) -> Result<Vec<WorkspaceLayout>, Vec<String
             if kind == 0 {
                 errors.push(format!(
                     "duplicate layout name {:?} in file",
-                    layouts[i].name
+                    crate::core::bounded_echo(&layouts[i].name)
                 ));
             } else {
                 errors.push(format!(
                     "hotkey {} bound to both {:?} and {:?} in file",
                     layouts[i].hotkey.as_ref().unwrap(),
-                    layouts[i].name,
-                    layouts[j].name
+                    crate::core::bounded_echo(&layouts[i].name),
+                    crate::core::bounded_echo(&layouts[j].name)
                 ));
             }
         }
@@ -2054,7 +2124,10 @@ impl LayoutStore {
             if taken_names.contains(&name_key) {
                 match options.names {
                     ImportNamePolicy::Reject => {
-                        return Err(format!("a layout named {:?} already exists", layout.name));
+                        return Err(format!(
+                            "a layout named {:?} already exists",
+                            crate::core::bounded_echo(&layout.name)
+                        ));
                     }
                     ImportNamePolicy::Rename => {
                         let original = layout.name.clone();
@@ -2090,9 +2163,11 @@ impl LayoutStore {
                             return Err(format!("hotkey {hotkey} is already bound"));
                         }
                         ImportHotkeyPolicy::DropConflicting => {
-                            report
-                                .dropped_hotkeys
-                                .push(format!("{} (from {:?})", hotkey, layout.name));
+                            report.dropped_hotkeys.push(format!(
+                                "{} (from {:?})",
+                                hotkey,
+                                crate::core::bounded_echo(&layout.name)
+                            ));
                             layout.hotkey = None;
                         }
                     }
@@ -2990,5 +3065,55 @@ mod chief1111_tests {
         let diff = diff_placements(b, &a);
         assert_eq!(diff.added.len(), 1);
         assert_eq!(diff.removed.len(), 0);
+    }
+}
+
+#[cfg(test)]
+mod hostile_echo_pin_tests {
+    #[test]
+    fn hotkey_parse_refusal_bounds_hostile_input() {
+        let hostile = "x".repeat(100_000);
+        let err = super::Hotkey::parse(&hostile).unwrap_err();
+        assert!(err.len() < 600, "row grew to {}", err.len());
+        assert!(err.contains('…'));
+        let benign = super::Hotkey::parse("bogus").unwrap_err();
+        assert!(benign.contains("\"bogus\""), "{benign}");
+        // A million separators refuse from length alone, with
+        // the same bounded row, instead of collecting a
+        // million parts first.
+        let many = "+".repeat(1_000_000);
+        let err = super::Hotkey::parse(&many).unwrap_err();
+        assert!(err.len() < 600, "row grew to {}", err.len());
+        assert!(err.contains('…'));
+        // Benign hotkeys, including padded spellings inside
+        // the length bound, still parse.
+        assert!(super::Hotkey::parse("Ctrl+Alt+1").is_ok());
+        assert!(super::Hotkey::parse("  Control + Shift + F5  ").is_ok());
+        assert!(super::Hotkey::parse("Super+Shift+Escape").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod path_echo_pin_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    fn hostile_path() -> PathBuf {
+        PathBuf::from(format!("/tmp/\n\u{1b}{}", "x".repeat(100_000)))
+    }
+
+    fn assert_bounded_row(row: &str) {
+        assert!(row.len() < 600, "row grew to {} bytes", row.len());
+        assert!(row.contains('…'), "missing truncation marker: {row}");
+        assert!(!row.contains('\u{1b}'), "raw ESC in row: {row:?}");
+        assert!(!row.contains('\n'), "raw LF in row: {row:?}");
+    }
+
+    #[test]
+    fn load_row_bounds_hostile_path() {
+        let row = LayoutStore::load_from_path(&hostile_path()).unwrap_err();
+        assert_bounded_row(&row);
+        let row = LayoutStore::load_from_path(Path::new("/tmp")).unwrap_err();
+        assert!(row.contains("\"/tmp\""), "{row}");
     }
 }

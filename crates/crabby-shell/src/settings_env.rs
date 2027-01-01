@@ -73,12 +73,24 @@ pub enum EnvError {
 impl std::fmt::Display for EnvError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            EnvError::InvalidName(n) => write!(f, "invalid variable name: {n:?}"),
+            EnvError::InvalidName(n) => write!(
+                f,
+                "invalid variable name: {n:?}",
+                n = crate::core::bounded_echo(&n)
+            ),
             EnvError::ValueTooLong { name, len } => {
-                write!(f, "value for {name} is {len} bytes (max {MAX_VALUE_LEN})")
+                write!(
+                    f,
+                    "value for {name:?} is {len} bytes (max {MAX_VALUE_LEN})",
+                    name = crate::core::bounded_echo(&name)
+                )
             }
             EnvError::ValueHasControl { name } => {
-                write!(f, "value for {name} contains control characters")
+                write!(
+                    f,
+                    "value for {name:?} contains control characters",
+                    name = crate::core::bounded_echo(&name)
+                )
             }
             EnvError::ScopeFull(s) => {
                 write!(
@@ -88,7 +100,12 @@ impl std::fmt::Display for EnvError {
                 )
             }
             EnvError::NotFound { scope, name } => {
-                write!(f, "no {} variable named {name}", scope.slug())
+                write!(
+                    f,
+                    "no {} variable named {name:?}",
+                    scope.slug(),
+                    name = crate::core::bounded_echo(&name)
+                )
             }
         }
     }

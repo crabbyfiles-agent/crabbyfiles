@@ -110,7 +110,10 @@ fn validate_child(child: &str) -> io::Result<()> {
     if ok {
         Ok(())
     } else {
-        Err(invalid_input(format!("invalid child name: {child:?}")))
+        Err(invalid_input(format!(
+            "invalid child name: {child:?}",
+            child = crate::core::bounded_echo(&child)
+        )))
     }
 }
 
@@ -162,7 +165,12 @@ fn parse_date(date: &str) -> Option<i64> {
 }
 
 fn validate_date(date: &str) -> io::Result<i64> {
-    parse_date(date).ok_or_else(|| invalid_input(format!("invalid date: {date:?} (YYYY-MM-DD)")))
+    parse_date(date).ok_or_else(|| {
+        invalid_input(format!(
+            "invalid date: {date:?} (YYYY-MM-DD)",
+            date = crate::core::bounded_echo(&date)
+        ))
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -182,8 +190,8 @@ fn refuse_symlinked_parent(dir: &Path) -> io::Result<()> {
     for comp in dir.components() {
         if comp == std::path::Component::ParentDir {
             return Err(io::Error::other(format!(
-                "{} contains a parent-directory component; refusing",
-                dir.display()
+                "{:?} contains a parent-directory component; refusing",
+                crate::core::bounded_path_echo(&dir)
             )));
         }
         cur.push(comp.as_os_str());
@@ -191,22 +199,22 @@ fn refuse_symlinked_parent(dir: &Path) -> io::Result<()> {
             Ok(md) => {
                 if md.file_type().is_symlink() {
                     return Err(io::Error::other(format!(
-                        "{} is a symlink; refusing",
-                        cur.display()
+                        "{:?} is a symlink; refusing",
+                        crate::core::bounded_path_echo(&cur)
                     )));
                 }
                 if !md.is_dir() {
                     return Err(io::Error::other(format!(
-                        "{} is not a directory; refusing",
-                        cur.display()
+                        "{:?} is not a directory; refusing",
+                        crate::core::bounded_path_echo(&cur)
                     )));
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => {
                 return Err(io::Error::other(format!(
-                    "could not stat {}: {e}",
-                    cur.display()
+                    "could not stat {:?}: {e}",
+                    crate::core::bounded_path_echo(&cur)
                 )))
             }
         }
@@ -228,8 +236,8 @@ fn load_entries(roots: &BackendRoots) -> io::Result<Vec<Entry>> {
     for line in text.lines() {
         let corrupt = |why: &str| {
             invalid_data(format!(
-                "{} is corrupt ({why}); refusing to guess usage",
-                path.display()
+                "{:?} is corrupt ({why}); refusing to guess usage",
+                crate::core::bounded_path_echo(&path)
             ))
         };
         let mut fields = line.split('\t');
@@ -865,5 +873,39 @@ mod proof36_tests {
                 "non-canonical usage row trusted: {body:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod path_echo_pin_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn hostile_path() -> PathBuf {
+        PathBuf::from(format!("/tmp/\n\u{1b}{}", "x".repeat(100_000)))
+    }
+
+    fn assert_bounded_row(row: &str) {
+        assert!(row.len() < 600, "row grew to {} bytes", row.len());
+        assert!(row.contains('…'), "missing truncation marker: {row}");
+        assert!(!row.contains('\u{1b}'), "raw ESC in row: {row:?}");
+        assert!(!row.contains('\n'), "raw LF in row: {row:?}");
+    }
+
+    #[test]
+    fn refusal_row_bounds_hostile_path() {
+        let row = refuse_symlinked_parent(&hostile_path())
+            .unwrap_err()
+            .to_string();
+        assert_bounded_row(&row);
+        let file =
+            std::env::temp_dir().join(format!("crabby-family-path-pin-{}", std::process::id()));
+        std::fs::write(&file, b"x").unwrap();
+        let row = refuse_symlinked_parent(&file).unwrap_err().to_string();
+        let _ = std::fs::remove_file(&file);
+        assert!(
+            row.contains(&format!("{:?} is not a directory", file.to_string_lossy())),
+            "{row}"
+        );
     }
 }

@@ -714,7 +714,10 @@ impl AgentApi {
         if self.permissions.can_read {
             Ok(())
         } else {
-            Err(format!("permission denied: agent may not read {what}"))
+            Err(format!(
+                "permission denied: agent may not read {what:?}",
+                what = crate::core::bounded_echo(what)
+            ))
         }
     }
 
@@ -1536,11 +1539,17 @@ impl AgentApi {
                 self.log(
                     now,
                     "activate_notification_action",
-                    format!("no action {action_id:?} on notification {id}"),
+                    format!(
+                        "no action {action_id:?} on notification {id}",
+                        action_id = crate::core::bounded_echo(&action_id)
+                    ),
                     false,
                     "no state changed",
                 );
-                Err(format!("no action {action_id:?} on notification {id}"))
+                Err(format!(
+                    "no action {action_id:?} on notification {id}",
+                    action_id = crate::core::bounded_echo(&action_id)
+                ))
             }
         }
     }
@@ -1659,11 +1668,14 @@ impl AgentApi {
             self.log(
                 now,
                 "launch_app",
-                format!("no app {name:?}"),
+                format!("no app {name:?}", name = crate::core::bounded_echo(&name)),
                 false,
                 "no state changed",
             );
-            return Err(format!("no app named {name:?}"));
+            return Err(format!(
+                "no app named {name:?}",
+                name = crate::core::bounded_echo(&name)
+            ));
         };
         if app.exec.trim() == "@screenshot" && !self.permissions.can_screenshot {
             self.log(
@@ -1680,16 +1692,25 @@ impl AgentApi {
             self.log(
                 now,
                 "launch_app",
-                format!("app {name:?} has empty exec"),
+                format!(
+                    "app {name:?} has empty exec",
+                    name = crate::core::bounded_echo(&name)
+                ),
                 false,
                 "no state changed",
             );
-            return Err(format!("app {name:?} has no executable"));
+            return Err(format!(
+                "app {name:?} has no executable",
+                name = crate::core::bounded_echo(&name)
+            ));
         }
         self.log(
             now,
             "launch_app",
-            format!("launch {name:?} handed to host"),
+            format!(
+                "launch {name:?} handed to host",
+                name = crate::core::bounded_echo(&name)
+            ),
             true,
             "close the launched app to undo",
         );
@@ -1817,11 +1838,18 @@ impl AgentApi {
             "all" => fed::ForgetScope::All,
             "query" => fed::ForgetScope::Query(value.to_string()),
             "result" => fed::ForgetScope::Result(value.to_string()),
-            "source" => fed::ForgetScope::Source(
-                fed::Source::from_id(value)
-                    .ok_or_else(|| format!("invalid input: unknown source {value:?}"))?,
-            ),
-            other => return Err(format!("invalid input: unknown forget scope {other:?}")),
+            "source" => fed::ForgetScope::Source(fed::Source::from_id(value).ok_or_else(|| {
+                format!(
+                    "invalid input: unknown source {value:?}",
+                    value = crate::core::bounded_echo(value)
+                )
+            })?),
+            other => {
+                return Err(format!(
+                    "invalid input: unknown forget scope {other:?}",
+                    other = crate::core::bounded_echo(other)
+                ))
+            }
         };
         let plan = fed::plan_forget(&scope);
         Ok(StartForgetPlanView {
@@ -1906,16 +1934,18 @@ impl AgentApi {
     ) -> Result<crate::workspace_layouts::LayoutDiff, String> {
         self.read_gate("workspace layouts")?;
         self.layouts.reload();
-        let a = self
-            .layouts
-            .store
-            .get_by_name(a_name)
-            .ok_or_else(|| format!("no layout named {a_name:?}"))?;
-        let b = self
-            .layouts
-            .store
-            .get_by_name(b_name)
-            .ok_or_else(|| format!("no layout named {b_name:?}"))?;
+        let a = self.layouts.store.get_by_name(a_name).ok_or_else(|| {
+            format!(
+                "no layout named {a_name:?}",
+                a_name = crate::core::bounded_echo(&a_name)
+            )
+        })?;
+        let b = self.layouts.store.get_by_name(b_name).ok_or_else(|| {
+            format!(
+                "no layout named {b_name:?}",
+                b_name = crate::core::bounded_echo(&b_name)
+            )
+        })?;
         Ok(crate::workspace_layouts::diff_layouts(a, b))
     }
 
@@ -1967,7 +1997,12 @@ impl AgentApi {
             .store
             .get_by_name(name)
             .map(|l| l.id)
-            .ok_or_else(|| format!("layout {name:?} missing after save"))
+            .ok_or_else(|| {
+                format!(
+                    "layout {name:?} missing after save",
+                    name = crate::core::bounded_echo(&name)
+                )
+            })
     }
 
     pub fn rename_workspace_layout(
@@ -2091,7 +2126,10 @@ impl AgentApi {
         let layout = match self.layouts.store.get_by_name(name) {
             Some(l) => l.clone(),
             None => {
-                let e = format!("no layout named {name:?}");
+                let e = format!(
+                    "no layout named {name:?}",
+                    name = crate::core::bounded_echo(&name)
+                );
                 self.log(
                     now,
                     "plan_workspace_layout_restore",
@@ -2327,8 +2365,12 @@ impl AgentApi {
             let mut set = std::collections::BTreeSet::new();
             for id in pages {
                 set.insert(
-                    crate::settings_migration::SettingsPage::from_id(id)
-                        .ok_or_else(|| format!("unknown settings page {id:?}"))?,
+                    crate::settings_migration::SettingsPage::from_id(id).ok_or_else(|| {
+                        format!(
+                            "unknown settings page {id:?}",
+                            id = crate::core::bounded_echo(id)
+                        )
+                    })?,
                 );
             }
             Some(set)
@@ -2359,8 +2401,12 @@ impl AgentApi {
     ) -> Result<crate::settings_migration::MigrationPlan, String> {
         self.read_gate("settings bundle")?;
         self.bundle_gate()?;
-        let policy = crate::settings_migration::MergePolicy::from_id(policy)
-            .ok_or_else(|| format!("unknown merge policy {policy:?}"))?;
+        let policy = crate::settings_migration::MergePolicy::from_id(policy).ok_or_else(|| {
+            format!(
+                "unknown merge policy {policy:?}",
+                policy = crate::core::bounded_echo(policy)
+            )
+        })?;
         let parsed = crate::settings_migration::parse_bundle(text)?;
         let mut options = crate::settings_migration::PlanOptions::new(policy);
         options.allow_deletions = allow_deletions;
@@ -3028,9 +3074,10 @@ impl AgentApi {
                         module: module.clone(),
                         ok: false,
                         note: format!(
-                            "{module}: backend resync failed: {e}; deleted values are \
+                            "{module:?}: backend resync failed: {e}; deleted values are \
                              removed from settings but the applet backend still \
-                             serves them"
+                             serves them",
+                            module = crate::core::bounded_echo(&module)
                         ),
                     },
                 }
@@ -3045,8 +3092,13 @@ impl AgentApi {
     ) -> Result<crate::settings_migration::ProfileMigrationPlan, String> {
         self.read_gate("settings profiles")?;
         self.bundle_gate()?;
-        let policy = crate::settings_migration::ProfileConflictPolicy::from_id(policy)
-            .ok_or_else(|| format!("unknown profile conflict policy {policy:?}"))?;
+        let policy =
+            crate::settings_migration::ProfileConflictPolicy::from_id(policy).ok_or_else(|| {
+                format!(
+                    "unknown profile conflict policy {policy:?}",
+                    policy = crate::core::bounded_echo(policy)
+                )
+            })?;
         let parsed = crate::settings_migration::parse_bundle(text)?;
         Ok(crate::settings_migration::plan_profile_migration(
             &self.settings_profiles,
@@ -3162,7 +3214,10 @@ impl AgentApi {
         self.log(
             now,
             "request_screenshot",
-            format!("screenshot authorised into {}", dir.display()),
+            format!(
+                "screenshot authorised into {:?}",
+                crate::core::bounded_path_echo(&dir)
+            ),
             true,
             "delete the saved PNG to undo",
         );
@@ -3227,8 +3282,12 @@ impl AgentApi {
         }
         let kind = match kind_key {
             Some(k) => Some(
-                crate::settings_privacy_security::PermissionKind::from_key(k)
-                    .ok_or_else(|| format!("unknown permission kind {k:?}"))?,
+                crate::settings_privacy_security::PermissionKind::from_key(k).ok_or_else(|| {
+                    format!(
+                        "unknown permission kind {k:?}",
+                        k = crate::core::bounded_echo(&k)
+                    )
+                })?,
             ),
             None => None,
         };
@@ -3265,7 +3324,12 @@ impl AgentApi {
     ) -> Result<bool, String> {
         self.gate("revoke_app_permission", confirmed, now)?;
         let kind = crate::settings_privacy_security::PermissionKind::from_key(kind_key)
-            .ok_or_else(|| format!("unknown permission kind {kind_key:?}"))?;
+            .ok_or_else(|| {
+                format!(
+                    "unknown permission kind {kind_key:?}",
+                    kind_key = crate::core::bounded_echo(kind_key)
+                )
+            })?;
         let removed = self.privacy.revoke_app_permission(app_id, kind);
         let temp_removed = self.privacy.revoke_temporary(app_id, kind);
         self.log(
@@ -3299,7 +3363,12 @@ impl AgentApi {
     ) -> Result<(), String> {
         self.gate("set_default_permission_policy", confirmed, now)?;
         let kind = crate::settings_privacy_security::PermissionKind::from_key(kind_key)
-            .ok_or_else(|| format!("unknown permission kind {kind_key:?}"))?;
+            .ok_or_else(|| {
+                format!(
+                    "unknown permission kind {kind_key:?}",
+                    kind_key = crate::core::bounded_echo(kind_key)
+                )
+            })?;
         match self.privacy.set_default_policy_key(kind, policy_key) {
             Ok(()) => {
                 self.log(
@@ -4235,8 +4304,12 @@ impl AgentApi {
         use crate::settings_system_update::{RestartPolicy, UpdateChannel};
         Ok(match op {
             "channel" => UpdateAction::SetChannel {
-                channel: UpdateChannel::from_key(value)
-                    .ok_or_else(|| format!("channel must be stable, beta or dev, not {value:?}"))?,
+                channel: UpdateChannel::from_key(value).ok_or_else(|| {
+                    format!(
+                        "channel must be stable, beta or dev, not {value:?}",
+                        value = crate::core::bounded_echo(value)
+                    )
+                })?,
             },
             "auto_check" => UpdateAction::SetAutoCheck { on },
             "auto_download" => UpdateAction::SetAutoDownload { on },
@@ -4252,7 +4325,10 @@ impl AgentApi {
             },
             "restart_policy" => UpdateAction::SetRestartPolicy {
                 policy: RestartPolicy::from_key(value).ok_or_else(|| {
-                    format!("restart policy must be manual, schedule or notify_only, not {value:?}")
+                    format!(
+                        "restart policy must be manual, schedule or notify_only, not {value:?}",
+                        value = crate::core::bounded_echo(value)
+                    )
                 })?,
             },
             "allow_metered" => UpdateAction::SetAllowMetered { on },
@@ -4275,7 +4351,8 @@ impl AgentApi {
                     "no-lan" | "" => false,
                     other => {
                         return Err(format!(
-                            "delivery LAN flag must be lan or no-lan, not {other:?}"
+                            "delivery LAN flag must be lan or no-lan, not {other:?}",
+                            other = crate::core::bounded_echo(other)
                         ))
                     }
                 },
@@ -4296,7 +4373,12 @@ impl AgentApi {
                 id: name.to_string(),
                 on,
             },
-            other => return Err(format!("unknown update action {other:?}")),
+            other => {
+                return Err(format!(
+                    "unknown update action {other:?}",
+                    other = crate::core::bounded_echo(other)
+                ))
+            }
         })
     }
 
@@ -4319,7 +4401,7 @@ impl AgentApi {
             // name = id, value = Name|exec|exts|protocols|mimes
             // (comma lists, "-" for none).
             "register_app" => {
-                let f: Vec<&str> = value.split('|').collect();
+                let f: Vec<&str> = value.split('|').take(6).collect();
                 if f.len() != 5 {
                     return Err("register_app value must be Name|exec|exts|protocols|mimes".into());
                 }
@@ -4362,7 +4444,7 @@ impl AgentApi {
             },
             // name = id, value = Name|command|low|medium|high
             "startup_add" => {
-                let f: Vec<&str> = value.split('|').collect();
+                let f: Vec<&str> = value.split('|').take(4).collect();
                 if f.len() != 3 {
                     return Err("startup_add value must be Name|command|impact".into());
                 }
@@ -4380,7 +4462,8 @@ impl AgentApi {
                             "high" => StartupImpact::High,
                             other => {
                                 return Err(format!(
-                                    "startup impact must be low, medium or high, not {other:?}"
+                                    "startup impact must be low, medium or high, not {other:?}",
+                                    other = crate::core::bounded_echo(other)
                                 ))
                             }
                         },
@@ -4403,7 +4486,12 @@ impl AgentApi {
                 id: name.to_string(),
                 on,
             },
-            other => return Err(format!("unknown apps action {other:?}")),
+            other => {
+                return Err(format!(
+                    "unknown apps action {other:?}",
+                    other = crate::core::bounded_echo(other)
+                ))
+            }
         })
     }
 
@@ -4457,7 +4545,7 @@ impl AgentApi {
             "orientation" => DisplayAction::SetOrientation {
                 id: name.to_string(),
                 orientation: Orientation::from_name(value).ok_or_else(|| {
-                    format!("orientation must be landscape, portrait, landscape-flipped or portrait-flipped, not {value:?}")
+                    format!("orientation must be landscape, portrait, landscape-flipped or portrait-flipped, not {value:?}", value = crate::core::bounded_echo(value))
                 })?,
             },
             // value = "x,y"
@@ -4481,8 +4569,7 @@ impl AgentApi {
             "arrangement" => DisplayAction::SetArrangement {
                 mode: ArrangementMode::from_name(value).ok_or_else(|| {
                     format!(
-                        "arrangement must be extend, mirror or primary-only, not {value:?}"
-                    )
+                        "arrangement must be extend, mirror or primary-only, not {value:?}", value = crate::core::bounded_echo(value))
                 })?,
             },
             "night_light" => DisplayAction::SetNightLight {
@@ -4519,7 +4606,7 @@ impl AgentApi {
             "hdr" => DisplayAction::SetHdr {
                 id: name.to_string(),
                 mode: HdrMode::from_name(value).ok_or_else(|| {
-                    format!("HDR mode must be off, auto or always, not {value:?}")
+                    format!("HDR mode must be off, auto or always, not {value:?}", value = crate::core::bounded_echo(value))
                 })?,
             },
             // value = space or custom-icc:profile-name
@@ -4531,7 +4618,7 @@ impl AgentApi {
                 DisplayAction::SetColorProfile {
                     id: name.to_string(),
                     space: ColorSpace::from_name(space).ok_or_else(|| {
-                        format!("colour space must be srgb, display-p3, adobe-rgb, bt2020 or custom-icc, not {space:?}")
+                        format!("colour space must be srgb, display-p3, adobe-rgb, bt2020 or custom-icc, not {space:?}", space = crate::core::bounded_echo(&space))
                     })?,
                     icc_profile: icc,
                 }
@@ -4551,7 +4638,7 @@ impl AgentApi {
                 minutes: u16::try_from(number).map_err(|_| "minutes too large".to_string())?,
                 lock_on_sleep: on,
             },
-            other => return Err(format!("unknown display action {other:?}")),
+            other => return Err(format!("unknown display action {other:?}", other = crate::core::bounded_echo(other))),
         })
     }
 
@@ -4607,7 +4694,10 @@ impl AgentApi {
                     label: name.to_string(),
                     address: address.to_string(),
                     provider: EmailProvider::from_name(provider).ok_or_else(|| {
-                        format!("provider must be imap, gmail, outlook or other, not {provider:?}")
+                        format!(
+                            "provider must be imap, gmail, outlook or other, not {provider:?}",
+                            provider = crate::core::bounded_echo(&provider)
+                        )
                     })?,
                 }
             }
@@ -4620,7 +4710,8 @@ impl AgentApi {
             },
             other => {
                 return Err(format!(
-                    "unknown accounts action {other:?} (no credential or unlock action exists)"
+                    "unknown accounts action {other:?} (no credential or unlock action exists)",
+                    other = crate::core::bounded_echo(other)
                 ))
             }
         })
@@ -5492,7 +5583,10 @@ impl AgentApi {
     ) -> Result<Vec<String>, String> {
         self.gate("hostexec_assess", confirmed, now)?;
         let rows = crate::host_exec::agent_assess(op)?;
-        self.log(now, "hostexec_assess", format!("assessed {op} plan only"), true, "execution is host-confirmed CLI/panel only; no probe, repair, reset, apply, wipe or grant ran");
+        self.log(now, "hostexec_assess", format!(
+                "assessed {op:?} plan only",
+                op = crate::core::bounded_echo(&op)
+            ), true, "execution is host-confirmed CLI/panel only; no probe, repair, reset, apply, wipe or grant ran");
         Ok(rows)
     }
 
@@ -5529,10 +5623,12 @@ impl AgentApi {
         self.gate("hostlegs2_assess", confirmed, now)?;
         let rows = crate::host_exec::agent_assess2(op).ok_or_else(|| {
             format!(
-                "hostlegs2 assess refused: {op:?} is not an assess op (session-plan|cups-plan|indexer-plan|ime-plan|compositor-plan|kiosk-plan|sandbox-plan); execution verbs do not exist for agents"
-            )
+                "hostlegs2 assess refused: {op:?} is not an assess op (session-plan|cups-plan|indexer-plan|ime-plan|compositor-plan|kiosk-plan|sandbox-plan); execution verbs do not exist for agents", op = crate::core::bounded_echo(op))
         })??;
-        self.log(now, "hostlegs2_assess", format!("assessed {op} plan only"), true, "execution is host-confirmed CLI/panel only; no probe, power action, print, index build, composition, compositor control, kiosk lockdown or third-party code ran");
+        self.log(now, "hostlegs2_assess", format!(
+                "assessed {op:?} plan only",
+                op = crate::core::bounded_echo(&op)
+            ), true, "execution is host-confirmed CLI/panel only; no probe, power action, print, index build, composition, compositor control, kiosk lockdown or third-party code ran");
         Ok(rows)
     }
 
@@ -5569,10 +5665,12 @@ impl AgentApi {
         self.gate("hostlegs3_assess", confirmed, now)?;
         let rows = crate::host_deep::agent_assess3(op).ok_or_else(|| {
             format!(
-                "hostlegs3 assess refused: {op:?} is not an assess op (indexer-deep-plan|dbus-plan|ipp-plan|ext-runtime-plan|compositor-deep-plan|session-deep-plan|a11y-deep-plan); execution verbs do not exist for agents"
-            )
+                "hostlegs3 assess refused: {op:?} is not an assess op (indexer-deep-plan|dbus-plan|ipp-plan|ext-runtime-plan|compositor-deep-plan|session-deep-plan|a11y-deep-plan); execution verbs do not exist for agents", op = crate::core::bounded_echo(op))
         })??;
-        self.log(now, "hostlegs3_assess", format!("assessed {op} plan only"), true, "execution is host-confirmed CLI/panel only; no index build/query, bus call, print, extension run, compositor control, session lock or input injection ran");
+        self.log(now, "hostlegs3_assess", format!(
+                "assessed {op:?} plan only",
+                op = crate::core::bounded_echo(&op)
+            ), true, "execution is host-confirmed CLI/panel only; no index build/query, bus call, print, extension run, compositor control, session lock or input injection ran");
         Ok(rows)
     }
 
@@ -5609,10 +5707,12 @@ impl AgentApi {
         self.gate("hostlegs4_assess", confirmed, now)?;
         let rows = crate::host_next::agent_assess4(op).ok_or_else(|| {
             format!(
-                "hostlegs4 assess refused: {op:?} is not an assess op (indexer-watch-plan|dbus-props-plan|wayland-proto-plan|wasm-deep-plan|ipp-hardened-plan|session-inhibit-plan|a11y-tree-plan); execution verbs do not exist for agents"
-            )
+                "hostlegs4 assess refused: {op:?} is not an assess op (indexer-watch-plan|dbus-props-plan|wayland-proto-plan|wasm-deep-plan|ipp-hardened-plan|session-inhibit-plan|a11y-tree-plan); execution verbs do not exist for agents", op = crate::core::bounded_echo(op))
         })??;
-        self.log(now, "hostlegs4_assess", format!("assessed {op} plan only"), true, "execution is host-confirmed CLI/panel only; no index watch/query, bus call, compositor bind, extension run, print, inhibitor lock, session switch or input injection ran");
+        self.log(now, "hostlegs4_assess", format!(
+                "assessed {op:?} plan only",
+                op = crate::core::bounded_echo(&op)
+            ), true, "execution is host-confirmed CLI/panel only; no index watch/query, bus call, compositor bind, extension run, print, inhibitor lock, session switch or input injection ran");
         Ok(rows)
     }
 
@@ -5650,10 +5750,12 @@ impl AgentApi {
         self.gate("hostlegs5_assess", confirmed, now)?;
         let rows = crate::host_next2::agent_assess5(op).ok_or_else(|| {
             format!(
-                "hostlegs5 assess refused: {op:?} is not an assess op (indexer-inotify-plan|dbus-signals-plan|wayland-xdg-plan|wasm-interp-plan|ipp-localhost-plan|session-lockseat-plan|a11y-events-plan|kiosk-gate-plan); execution verbs do not exist for agents"
-            )
+                "hostlegs5 assess refused: {op:?} is not an assess op (indexer-inotify-plan|dbus-signals-plan|wayland-xdg-plan|wasm-interp-plan|ipp-localhost-plan|session-lockseat-plan|a11y-events-plan|kiosk-gate-plan); execution verbs do not exist for agents", op = crate::core::bounded_echo(op))
         })??;
-        self.log(now, "hostlegs5_assess", format!("assessed {op} plan only"), true, "execution is host-confirmed CLI/panel only; no index watch/query, signal subscription, compositor ack, clipboard read, extension execution, print, inhibitor lock, session lock/unlock, accessibility action, kiosk launch or input injection ran");
+        self.log(now, "hostlegs5_assess", format!(
+                "assessed {op:?} plan only",
+                op = crate::core::bounded_echo(&op)
+            ), true, "execution is host-confirmed CLI/panel only; no index watch/query, signal subscription, compositor ack, clipboard read, extension execution, print, inhibitor lock, session lock/unlock, accessibility action, kiosk launch or input injection ran");
         Ok(rows)
     }
 
@@ -5691,10 +5793,12 @@ impl AgentApi {
         self.gate("hostlegs6_assess", confirmed, now)?;
         let rows = crate::host_next3::agent_assess6(op).ok_or_else(|| {
             format!(
-                "hostlegs6 assess refused: {op:?} is not an assess op (indexer-recursive-plan|dbus-live-plan|wayland-live-plan|wasm-control-plan|ipp-attrs-plan|session-logind-plan|a11y-registry-plan|kiosk-ime-plan); execution verbs do not exist for agents"
-            )
+                "hostlegs6 assess refused: {op:?} is not an assess op (indexer-recursive-plan|dbus-live-plan|wayland-live-plan|wasm-control-plan|ipp-attrs-plan|session-logind-plan|a11y-registry-plan|kiosk-ime-plan); execution verbs do not exist for agents", op = crate::core::bounded_echo(op))
         })??;
-        self.log(now, "hostlegs6_assess", format!("assessed {op} plan only"), true, "execution is host-confirmed CLI/panel only; no index watch/query, bus connection, compositor binding, extension execution, print/hold/release, inhibitor lock, user switch, session lock/unlock, accessibility action, kiosk launch or input injection ran");
+        self.log(now, "hostlegs6_assess", format!(
+                "assessed {op:?} plan only",
+                op = crate::core::bounded_echo(&op)
+            ), true, "execution is host-confirmed CLI/panel only; no index watch/query, bus connection, compositor binding, extension execution, print/hold/release, inhibitor lock, user switch, session lock/unlock, accessibility action, kiosk launch or input injection ran");
         Ok(rows)
     }
 
@@ -5732,10 +5836,12 @@ impl AgentApi {
         self.gate("hostlegs7_assess", confirmed, now)?;
         let rows = crate::host_next4::agent_assess7(op).ok_or_else(|| {
             format!(
-                "hostlegs7 assess refused: {op:?} is not an assess op (indexer-persist-plan|dbus-introspect-plan|wayland-surface-plan|wasm-bulk-plan|ipp-jobs-plan|logind-inhibit-plan|a11y-component-plan|kiosk-policy-plan); execution verbs do not exist for agents"
-            )
+                "hostlegs7 assess refused: {op:?} is not an assess op (indexer-persist-plan|dbus-introspect-plan|wayland-surface-plan|wasm-bulk-plan|ipp-jobs-plan|logind-inhibit-plan|a11y-component-plan|kiosk-policy-plan); execution verbs do not exist for agents", op = crate::core::bounded_echo(op))
         })??;
-        self.log(now, "hostlegs7_assess", format!("assessed {op} plan only"), true, "execution is host-confirmed CLI/panel only; no index build/query/delete, bus connection, compositor binding, extension execution, print/job creation, inhibitor lock, session lock/unlock, accessibility action, kiosk launch or input injection ran");
+        self.log(now, "hostlegs7_assess", format!(
+                "assessed {op:?} plan only",
+                op = crate::core::bounded_echo(&op)
+            ), true, "execution is host-confirmed CLI/panel only; no index build/query/delete, bus connection, compositor binding, extension execution, print/job creation, inhibitor lock, session lock/unlock, accessibility action, kiosk launch or input injection ran");
         Ok(rows)
     }
 
@@ -5773,10 +5879,12 @@ impl AgentApi {
         self.gate("hostlegs8_assess", confirmed, now)?;
         let rows = crate::host_next5::agent_assess8(op).ok_or_else(|| {
             format!(
-                "hostlegs8 assess refused: {op:?} is not an assess op (indexer-query-plan|dbus-signal-plan|wayland-dnd-plan|wasm-simd-plan|ipp-template-plan|logind-session-plan|a11y-hyperlink-plan|kiosk-multi-plan); execution verbs do not exist for agents"
-            )
+                "hostlegs8 assess refused: {op:?} is not an assess op (indexer-query-plan|dbus-signal-plan|wayland-dnd-plan|wasm-simd-plan|ipp-template-plan|logind-session-plan|a11y-hyperlink-plan|kiosk-multi-plan); execution verbs do not exist for agents", op = crate::core::bounded_echo(op))
         })??;
-        self.log(now, "hostlegs8_assess", format!("assessed {op} plan only"), true, "execution is host-confirmed CLI/panel only; no index query/build/delete, bus connection or signal emission, compositor binding or drag, extension execution, print/job/subscription creation, session creation or power change, link following or accessibility action, kiosk launch or input injection ran");
+        self.log(now, "hostlegs8_assess", format!(
+                "assessed {op:?} plan only",
+                op = crate::core::bounded_echo(&op)
+            ), true, "execution is host-confirmed CLI/panel only; no index query/build/delete, bus connection or signal emission, compositor binding or drag, extension execution, print/job/subscription creation, session creation or power change, link following or accessibility action, kiosk launch or input injection ran");
         Ok(rows)
     }
 
@@ -5814,10 +5922,12 @@ impl AgentApi {
         self.gate("hostlegs9_assess", confirmed, now)?;
         let rows = crate::host_next6::agent_assess9(op).ok_or_else(|| {
             format!(
-                "hostlegs9 assess refused: {op:?} is not an assess op (indexer-scale-plan|dbus-fd-plan|wayland-output-plan|wasm-vector-plan|ipp-progress-plan|logind-users-plan|a11y-action-plan|kiosk-watchdog-plan); execution verbs do not exist for agents"
-            )
+                "hostlegs9 assess refused: {op:?} is not an assess op (indexer-scale-plan|dbus-fd-plan|wayland-output-plan|wasm-vector-plan|ipp-progress-plan|logind-users-plan|a11y-action-plan|kiosk-watchdog-plan); execution verbs do not exist for agents", op = crate::core::bounded_echo(op))
         })??;
-        self.log(now, "hostlegs9_assess", format!("assessed {op} plan only"), true, "execution is host-confirmed CLI/panel only; no index query/build/delete, bus connection or fd passing, compositor binding or mode change, extension execution, print/job cancel, session switch or power change, accessibility action, kiosk launch or input injection ran");
+        self.log(now, "hostlegs9_assess", format!(
+                "assessed {op:?} plan only",
+                op = crate::core::bounded_echo(&op)
+            ), true, "execution is host-confirmed CLI/panel only; no index query/build/delete, bus connection or fd passing, compositor binding or mode change, extension execution, print/job cancel, session switch or power change, accessibility action, kiosk launch or input injection ran");
         Ok(rows)
     }
 
@@ -5855,10 +5965,12 @@ impl AgentApi {
         self.gate("hostlegs10_assess", confirmed, now)?;
         let rows = crate::host_next7::agent_assess10(op).ok_or_else(|| {
             format!(
-                "hostlegs10 assess refused: {op:?} is not an assess op (indexer-rank-plan|dbus-variant-plan|wayland-input-plan|wasm-global-plan|ipp-finish-plan|logind-schedule-plan|a11y-collection-plan|kiosk-allowlist-plan); execution verbs do not exist for agents"
-            )
+                "hostlegs10 assess refused: {op:?} is not an assess op (indexer-rank-plan|dbus-variant-plan|wayland-input-plan|wasm-global-plan|ipp-finish-plan|logind-schedule-plan|a11y-collection-plan|kiosk-allowlist-plan); execution verbs do not exist for agents", op = crate::core::bounded_echo(op))
         })??;
-        self.log(now, "hostlegs10_assess", format!("assessed {op} plan only"), true, "execution is host-confirmed CLI/panel only; no index query/build/delete, bus connection or subscription, compositor binding or input injection, extension execution, print/job cancel, inhibitor take/schedule or power change, accessibility action, kiosk launch or URL fetch ran");
+        self.log(now, "hostlegs10_assess", format!(
+                "assessed {op:?} plan only",
+                op = crate::core::bounded_echo(&op)
+            ), true, "execution is host-confirmed CLI/panel only; no index query/build/delete, bus connection or subscription, compositor binding or input injection, extension execution, print/job cancel, inhibitor take/schedule or power change, accessibility action, kiosk launch or URL fetch ran");
         Ok(rows)
     }
 
@@ -5902,8 +6014,7 @@ impl AgentApi {
             "reset" => GroupAction21::Reset,
             other => {
                 return Err(format!(
-                    "unknown {group} action {other:?} (no credential, unlock, remote-secret, PIN, install, dial, delete or run action exists)"
-                ))
+                    "unknown {group:?} action {other:?} (no credential, unlock, remote-secret, PIN, install, dial, delete or run action exists)", group = crate::core::bounded_echo(group), other = crate::core::bounded_echo(other)))
             }
         })
     }
@@ -5926,7 +6037,7 @@ impl AgentApi {
                 value: canon_bool20(value),
             },
             "add_game" => {
-                let f: Vec<&str> = value.split('|').collect();
+                let f: Vec<&str> = value.split('|').take(5).collect();
                 if f.len() != 4 {
                     return Err("add_game value must be title|executable|gpu|compat-or--".into());
                 }
@@ -5946,8 +6057,7 @@ impl AgentApi {
             "reset" => GamingAction::Reset,
             other => {
                 return Err(format!(
-                    "unknown gaming action {other:?} (no launch, recording or credential action exists)"
-                ))
+                    "unknown gaming action {other:?} (no launch, recording or credential action exists)", other = crate::core::bounded_echo(other)))
             }
         })
     }
@@ -5970,8 +6080,9 @@ impl AgentApi {
             "reset" => AccessibilityAction::Reset,
             other => {
                 return Err(format!(
-                    "unknown accessibility action {other:?} (no credential or unlock action exists)"
-                ))
+                "unknown accessibility action {other:?} (no credential or unlock action exists)",
+                other = crate::core::bounded_echo(other)
+            ))
             }
         })
     }
@@ -6000,8 +6111,7 @@ impl AgentApi {
             "reset" => MultitaskingAction::Reset,
             other => {
                 return Err(format!(
-                    "unknown multitasking action {other:?} (no window-move, desktop-switch or credential action exists)"
-                ))
+                    "unknown multitasking action {other:?} (no window-move, desktop-switch or credential action exists)", other = crate::core::bounded_echo(other)))
             }
         })
     }
@@ -6034,8 +6144,7 @@ impl AgentApi {
             "reset" => InputAction::Reset,
             other => {
                 return Err(format!(
-                    "unknown input action {other:?} (no credential, unlock or remote-secret action exists)"
-                ))
+                    "unknown input action {other:?} (no credential, unlock or remote-secret action exists)", other = crate::core::bounded_echo(other)))
             }
         })
     }
@@ -6053,9 +6162,14 @@ impl AgentApi {
             TaskbarAlignment, TaskbarPosition, ThemeMode, WallpaperFit,
         };
         let fields = |n: usize| -> Result<Vec<&str>, String> {
-            let f: Vec<&str> = value.split('|').collect();
+            // Cap before collecting: a separator flood must not
+            // materialise a part per separator before refusal.
+            let f: Vec<&str> = value.split('|').take(n + 1).collect();
             if f.len() != n {
-                return Err(format!("{op} value must have {n} |-separated fields"));
+                return Err(format!(
+                    "{op:?} value must have {n} |-separated fields",
+                    op = crate::core::bounded_echo(&op)
+                ));
             }
             Ok(f)
         };
@@ -6063,13 +6177,19 @@ impl AgentApi {
             match v {
                 "true" | "on" => Ok(true),
                 "false" | "off" => Ok(false),
-                other => Err(format!("boolean must be on or off, not {other:?}")),
+                other => Err(format!(
+                    "boolean must be on or off, not {other:?}",
+                    other = crate::core::bounded_echo(other)
+                )),
             }
         };
         Ok(match op {
             "theme" => PersonalizationAction::SetTheme {
                 mode: ThemeMode::parse(value).ok_or_else(|| {
-                    format!("theme must be light, dark, system or glass, not {value:?}")
+                    format!(
+                        "theme must be light, dark, system or glass, not {value:?}",
+                        value = crate::core::bounded_echo(value)
+                    )
                 })?,
             },
             "accent" => PersonalizationAction::SetAccent {
@@ -6079,8 +6199,12 @@ impl AgentApi {
                 source: value.into(),
             },
             "wallpaper_fit" => PersonalizationAction::SetWallpaperFit {
-                fit: WallpaperFit::parse(value)
-                    .ok_or_else(|| format!("wallpaper fit {value:?} refused"))?,
+                fit: WallpaperFit::parse(value).ok_or_else(|| {
+                    format!(
+                        "wallpaper fit {value:?} refused",
+                        value = crate::core::bounded_echo(value)
+                    )
+                })?,
             },
             "slideshow" => PersonalizationAction::SetSlideshow {
                 secs: u32::try_from(number).map_err(|_| "seconds too large".to_string())?,
@@ -6111,12 +6235,20 @@ impl AgentApi {
             "lock_status_app" => PersonalizationAction::SetLockStatusApp { name: value.into() },
             "lock_fun_facts" => PersonalizationAction::SetLockFunFacts { on },
             "start_style" => PersonalizationAction::SetStartStyle {
-                style: StartMenuStyle::parse(value)
-                    .ok_or_else(|| format!("Start style {value:?} refused"))?,
+                style: StartMenuStyle::parse(value).ok_or_else(|| {
+                    format!(
+                        "Start style {value:?} refused",
+                        value = crate::core::bounded_echo(value)
+                    )
+                })?,
             },
             "start_layout" => PersonalizationAction::SetStartLayout {
-                layout: PersStartLayout::parse(value)
-                    .ok_or_else(|| format!("Start layout {value:?} refused"))?,
+                layout: PersStartLayout::parse(value).ok_or_else(|| {
+                    format!(
+                        "Start layout {value:?} refused",
+                        value = crate::core::bounded_echo(value)
+                    )
+                })?,
             },
             "start_bool" => PersonalizationAction::SetStartBool {
                 which: name.into(),
@@ -6127,10 +6259,18 @@ impl AgentApi {
                     .split_once(':')
                     .ok_or_else(|| "taskbar_place value must be position:alignment".to_string())?;
                 PersonalizationAction::SetTaskbarPlace {
-                    position: TaskbarPosition::parse(pos)
-                        .ok_or_else(|| format!("taskbar position {pos:?} refused"))?,
-                    alignment: TaskbarAlignment::parse(align)
-                        .ok_or_else(|| format!("taskbar alignment {align:?} refused"))?,
+                    position: TaskbarPosition::parse(pos).ok_or_else(|| {
+                        format!(
+                            "taskbar position {pos:?} refused",
+                            pos = crate::core::bounded_echo(&pos)
+                        )
+                    })?,
+                    alignment: TaskbarAlignment::parse(align).ok_or_else(|| {
+                        format!(
+                            "taskbar alignment {align:?} refused",
+                            align = crate::core::bounded_echo(&align)
+                        )
+                    })?,
                 }
             }
             "taskbar_bool" => PersonalizationAction::SetTaskbarBool {
@@ -6151,8 +6291,9 @@ impl AgentApi {
                 PersonalizationAction::SetFont {
                     family: f[0].into(),
                     mono: f[1].into(),
-                    weight: FontWeight::parse(f[2])
-                        .ok_or_else(|| format!("font weight {:?} refused", f[2]))?,
+                    weight: FontWeight::parse(f[2]).ok_or_else(|| {
+                        format!("font weight {:?} refused", crate::core::bounded_echo(&f[2]))
+                    })?,
                     text_scale: f[3]
                         .parse()
                         .map_err(|_| "text scale must be a percent".to_string())?,
@@ -6188,8 +6329,12 @@ impl AgentApi {
             "color_filter" => {
                 let f = fields(2)?;
                 PersonalizationAction::SetColorFilter {
-                    kind: ColorFilterKind::parse(f[0])
-                        .ok_or_else(|| format!("colour filter {:?} refused", f[0]))?,
+                    kind: ColorFilterKind::parse(f[0]).ok_or_else(|| {
+                        format!(
+                            "colour filter {:?} refused",
+                            crate::core::bounded_echo(&f[0])
+                        )
+                    })?,
                     intensity: f[1]
                         .parse()
                         .map_err(|_| "intensity must be a percent".to_string())?,
@@ -6224,7 +6369,12 @@ impl AgentApi {
             "reset_section" => PersonalizationAction::ResetSection {
                 section: value.into(),
             },
-            other => return Err(format!("unknown personalization action {other:?}")),
+            other => {
+                return Err(format!(
+                    "unknown personalization action {other:?}",
+                    other = crate::core::bounded_echo(other)
+                ))
+            }
         })
     }
 
@@ -6240,9 +6390,14 @@ impl AgentApi {
             ProxyMode, VpnKind, WifiSecurity,
         };
         let fields = |n: usize| -> Result<Vec<&str>, String> {
-            let f: Vec<&str> = value.split('|').collect();
+            // Cap before collecting: a separator flood must not
+            // materialise a part per separator before refusal.
+            let f: Vec<&str> = value.split('|').take(n + 1).collect();
             if f.len() != n {
-                return Err(format!("{op} value must have {n} |-separated fields"));
+                return Err(format!(
+                    "{op:?} value must have {n} |-separated fields",
+                    op = crate::core::bounded_echo(&op)
+                ));
             }
             Ok(f)
         };
@@ -6250,7 +6405,10 @@ impl AgentApi {
             match v {
                 "true" | "on" => Ok(true),
                 "false" | "off" => Ok(false),
-                other => Err(format!("boolean must be on or off, not {other:?}")),
+                other => Err(format!(
+                    "boolean must be on or off, not {other:?}",
+                    other = crate::core::bounded_echo(other)
+                )),
             }
         };
         let opt = |v: &str| -> Option<String> {
@@ -6274,16 +6432,24 @@ impl AgentApi {
             "mobile_data" => NetworkAction::SetMobileData { on },
             "wifi_auto_connect" => NetworkAction::SetWifiAutoConnect { on },
             "mac_randomization" => NetworkAction::SetMacRandomization {
-                mode: MacRandomization::from_str(value)
-                    .ok_or_else(|| format!("MAC randomization {value:?} refused"))?,
+                mode: MacRandomization::from_str(value).ok_or_else(|| {
+                    format!(
+                        "MAC randomization {value:?} refused",
+                        value = crate::core::bounded_echo(value)
+                    )
+                })?,
             },
             // name = ssid, value = security|auto|metered|hidden
             "add_wifi" => {
                 let f = fields(4)?;
                 NetworkAction::AddSavedWifi {
                     ssid: name.into(),
-                    security: WifiSecurity::from_str(f[0])
-                        .ok_or_else(|| format!("Wi-Fi security {:?} refused", f[0]))?,
+                    security: WifiSecurity::from_str(f[0]).ok_or_else(|| {
+                        format!(
+                            "Wi-Fi security {:?} refused",
+                            crate::core::bounded_echo(&f[0])
+                        )
+                    })?,
                     auto_connect: boolean(f[1])?,
                     metered: boolean(f[2])?,
                     hidden: boolean(f[3])?,
@@ -6301,8 +6467,9 @@ impl AgentApi {
                 NetworkAction::AddVpn {
                     id: name.into(),
                     name: f[0].into(),
-                    kind: VpnKind::from_str(f[1])
-                        .ok_or_else(|| format!("VPN kind {:?} refused", f[1]))?,
+                    kind: VpnKind::from_str(f[1]).ok_or_else(|| {
+                        format!("VPN kind {:?} refused", crate::core::bounded_echo(&f[1]))
+                    })?,
                     endpoint: f[2].into(),
                 }
             }
@@ -6318,8 +6485,9 @@ impl AgentApi {
             "proxy" => {
                 let f = fields(5)?;
                 NetworkAction::SetProxy {
-                    mode: ProxyMode::from_str(f[0])
-                        .ok_or_else(|| format!("proxy mode {:?} refused", f[0]))?,
+                    mode: ProxyMode::from_str(f[0]).ok_or_else(|| {
+                        format!("proxy mode {:?} refused", crate::core::bounded_echo(&f[0]))
+                    })?,
                     http: opt(f[1]),
                     https: opt(f[2]),
                     socks: opt(f[3]),
@@ -6334,8 +6502,9 @@ impl AgentApi {
             "dns" => {
                 let f = fields(4)?;
                 NetworkAction::SetDns {
-                    mode: DnsMode::from_str(f[0])
-                        .ok_or_else(|| format!("DNS mode {:?} refused", f[0]))?,
+                    mode: DnsMode::from_str(f[0]).ok_or_else(|| {
+                        format!("DNS mode {:?} refused", crate::core::bounded_echo(&f[0]))
+                    })?,
                     servers: csv(f[1]),
                     search_domains: csv(f[2]),
                     encrypted_url: opt(f[3]),
@@ -6346,12 +6515,14 @@ impl AgentApi {
                 let f = fields(7)?;
                 NetworkAction::SetIp {
                     interface: opt(f[0]),
-                    v4_mode: IpMode::from_str(f[1])
-                        .ok_or_else(|| format!("IPv4 mode {:?} refused", f[1]))?,
+                    v4_mode: IpMode::from_str(f[1]).ok_or_else(|| {
+                        format!("IPv4 mode {:?} refused", crate::core::bounded_echo(&f[1]))
+                    })?,
                     v4_address: opt(f[2]),
                     v4_gateway: opt(f[3]),
-                    v6_mode: IpMode::from_str(f[4])
-                        .ok_or_else(|| format!("IPv6 mode {:?} refused", f[4]))?,
+                    v6_mode: IpMode::from_str(f[4]).ok_or_else(|| {
+                        format!("IPv6 mode {:?} refused", crate::core::bounded_echo(&f[4]))
+                    })?,
                     v6_address: opt(f[5]),
                     v6_gateway: opt(f[6]),
                 }
@@ -6361,12 +6532,24 @@ impl AgentApi {
                 let f = fields(5)?;
                 NetworkAction::SetFirewall {
                     enabled: boolean(f[0])?,
-                    profile: FirewallProfile::from_str(f[1])
-                        .ok_or_else(|| format!("firewall profile {:?} refused", f[1]))?,
-                    inbound: FirewallDefault::from_str(f[2])
-                        .ok_or_else(|| format!("firewall inbound {:?} refused", f[2]))?,
-                    outbound: FirewallDefault::from_str(f[3])
-                        .ok_or_else(|| format!("firewall outbound {:?} refused", f[3]))?,
+                    profile: FirewallProfile::from_str(f[1]).ok_or_else(|| {
+                        format!(
+                            "firewall profile {:?} refused",
+                            crate::core::bounded_echo(&f[1])
+                        )
+                    })?,
+                    inbound: FirewallDefault::from_str(f[2]).ok_or_else(|| {
+                        format!(
+                            "firewall inbound {:?} refused",
+                            crate::core::bounded_echo(&f[2])
+                        )
+                    })?,
+                    outbound: FirewallDefault::from_str(f[3]).ok_or_else(|| {
+                        format!(
+                            "firewall outbound {:?} refused",
+                            crate::core::bounded_echo(&f[3])
+                        )
+                    })?,
                     notify: boolean(f[4])?,
                 }
             }
@@ -6376,8 +6559,12 @@ impl AgentApi {
                 NetworkAction::SetHotspot {
                     enabled: boolean(f[0])?,
                     ssid: f[1].into(),
-                    band: HotspotBand::from_str(f[2])
-                        .ok_or_else(|| format!("hotspot band {:?} refused", f[2]))?,
+                    band: HotspotBand::from_str(f[2]).ok_or_else(|| {
+                        format!(
+                            "hotspot band {:?} refused",
+                            crate::core::bounded_echo(&f[2])
+                        )
+                    })?,
                     channel: if f[3] == "-" {
                         None
                     } else {
@@ -6386,8 +6573,12 @@ impl AgentApi {
                                 .map_err(|_| "channel must be a number".to_string())?,
                         )
                     },
-                    security: WifiSecurity::from_str(f[4])
-                        .ok_or_else(|| format!("hotspot security {:?} refused", f[4]))?,
+                    security: WifiSecurity::from_str(f[4]).ok_or_else(|| {
+                        format!(
+                            "hotspot security {:?} refused",
+                            crate::core::bounded_echo(&f[4])
+                        )
+                    })?,
                     max_clients: f[5]
                         .parse()
                         .map_err(|_| "max clients must be a number".to_string())?,
@@ -6420,7 +6611,12 @@ impl AgentApi {
                 },
                 on,
             },
-            other => return Err(format!("unknown network action {other:?}")),
+            other => {
+                return Err(format!(
+                    "unknown network action {other:?}",
+                    other = crate::core::bounded_echo(other)
+                ))
+            }
         })
     }
 
@@ -6436,21 +6632,31 @@ impl AgentApi {
             MeasurementUnits, PaperSize, TemperatureUnit, Weekday as TlWeekday,
         };
         let fields = |n: usize| -> Result<Vec<&str>, String> {
-            let f: Vec<&str> = value.split('|').collect();
+            // Cap before collecting: a separator flood must not
+            // materialise a part per separator before refusal.
+            let f: Vec<&str> = value.split('|').take(n + 1).collect();
             if f.len() != n {
-                return Err(format!("{op} value must have {n} |-separated fields"));
+                return Err(format!(
+                    "{op:?} value must have {n} |-separated fields",
+                    op = crate::core::bounded_echo(&op)
+                ));
             }
             Ok(f)
         };
         let locale = |v: &str| -> Result<Locale, String> {
-            Locale::from_code(v).ok_or_else(|| format!("locale {v:?} refused"))
+            Locale::from_code(v)
+                .ok_or_else(|| format!("locale {v:?} refused", v = crate::core::bounded_echo(&v)))
         };
         Ok(match op {
             "timezone" => TimeLanguageAction::SetTimezone { tz: value.into() },
             "auto_timezone" => TimeLanguageAction::SetAutoTimezone { on },
             "sync" => TimeLanguageAction::SetSync {
-                mode: ClockSync::from_str(value)
-                    .ok_or_else(|| format!("sync mode {value:?} refused"))?,
+                mode: ClockSync::from_str(value).ok_or_else(|| {
+                    format!(
+                        "sync mode {value:?} refused",
+                        value = crate::core::bounded_echo(value)
+                    )
+                })?,
             },
             "ntp_servers" => TimeLanguageAction::SetNtpServers {
                 servers: value.split(',').map(|x| x.trim().to_string()).collect(),
@@ -6469,16 +6675,28 @@ impl AgentApi {
                 },
             },
             "hour_cycle" => TimeLanguageAction::SetHourCycle {
-                cycle: HourCycle::from_str(value)
-                    .ok_or_else(|| format!("hour cycle {value:?} refused: use 12h or 24h"))?,
+                cycle: HourCycle::from_str(value).ok_or_else(|| {
+                    format!(
+                        "hour cycle {value:?} refused: use 12h or 24h",
+                        value = crate::core::bounded_echo(value)
+                    )
+                })?,
             },
             "date_format" => TimeLanguageAction::SetDateFormat {
-                format: DateFormat::from_str(value)
-                    .ok_or_else(|| format!("date format {value:?} refused"))?,
+                format: DateFormat::from_str(value).ok_or_else(|| {
+                    format!(
+                        "date format {value:?} refused",
+                        value = crate::core::bounded_echo(value)
+                    )
+                })?,
             },
             "first_weekday" => TimeLanguageAction::SetFirstWeekday {
-                day: TlWeekday::from_str(value)
-                    .ok_or_else(|| format!("weekday {value:?} refused"))?,
+                day: TlWeekday::from_str(value).ok_or_else(|| {
+                    format!(
+                        "weekday {value:?} refused",
+                        value = crate::core::bounded_echo(value)
+                    )
+                })?,
             },
             "time_bool" => TimeLanguageAction::SetTimeBool {
                 which: name.into(),
@@ -6491,12 +6709,15 @@ impl AgentApi {
                     country: f[0].into(),
                     format_locale: locale(f[1])?,
                     currency: f[2].into(),
-                    units: MeasurementUnits::from_str(f[3])
-                        .ok_or_else(|| format!("units {:?} refused", f[3]))?,
-                    temperature: TemperatureUnit::from_str(f[4])
-                        .ok_or_else(|| format!("temperature {:?} refused", f[4]))?,
-                    paper: PaperSize::from_str(f[5])
-                        .ok_or_else(|| format!("paper {:?} refused", f[5]))?,
+                    units: MeasurementUnits::from_str(f[3]).ok_or_else(|| {
+                        format!("units {:?} refused", crate::core::bounded_echo(&f[3]))
+                    })?,
+                    temperature: TemperatureUnit::from_str(f[4]).ok_or_else(|| {
+                        format!("temperature {:?} refused", crate::core::bounded_echo(&f[4]))
+                    })?,
+                    paper: PaperSize::from_str(f[5]).ok_or_else(|| {
+                        format!("paper {:?} refused", crate::core::bounded_echo(&f[5]))
+                    })?,
                 }
             }
             "add_language" => TimeLanguageAction::AddLanguage {
@@ -6529,14 +6750,19 @@ impl AgentApi {
                 on,
             },
             "switch_shortcut" => TimeLanguageAction::SetSwitchShortcut {
-                shortcut: LayoutSwitchShortcut::from_str(value)
-                    .ok_or_else(|| format!("switch shortcut {value:?} refused"))?,
+                shortcut: LayoutSwitchShortcut::from_str(value).ok_or_else(|| {
+                    format!(
+                        "switch shortcut {value:?} refused",
+                        value = crate::core::bounded_echo(value)
+                    )
+                })?,
             },
             "ime" => {
                 let f = fields(2)?;
                 TimeLanguageAction::SetIme {
-                    engine: ImeEngine::from_str(f[0])
-                        .ok_or_else(|| format!("IME engine {:?} refused", f[0]))?,
+                    engine: ImeEngine::from_str(f[0]).ok_or_else(|| {
+                        format!("IME engine {:?} refused", crate::core::bounded_echo(&f[0]))
+                    })?,
                     page_size: f[1]
                         .parse()
                         .map_err(|_| "page size must be a number".to_string())?,
@@ -6582,7 +6808,12 @@ impl AgentApi {
                 tz: value.into(),
             },
             "remove_clock" => TimeLanguageAction::RemoveClock { label: name.into() },
-            other => return Err(format!("unknown time-language action {other:?}")),
+            other => {
+                return Err(format!(
+                    "unknown time-language action {other:?}",
+                    other = crate::core::bounded_echo(other)
+                ))
+            }
         })
     }
 
@@ -6595,9 +6826,14 @@ impl AgentApi {
         now_unix: i64,
     ) -> Result<PrivacyAction, String> {
         let fields = |n: usize| -> Result<Vec<&str>, String> {
-            let f: Vec<&str> = value.split('|').collect();
+            // Cap before collecting: a separator flood must not
+            // materialise a part per separator before refusal.
+            let f: Vec<&str> = value.split('|').take(n + 1).collect();
             if f.len() != n {
-                return Err(format!("{op} value must have {n} |-separated fields"));
+                return Err(format!(
+                    "{op:?} value must have {n} |-separated fields",
+                    op = crate::core::bounded_echo(&op)
+                ));
             }
             Ok(f)
         };
@@ -6605,7 +6841,10 @@ impl AgentApi {
             match v {
                 "true" | "on" => Ok(true),
                 "false" | "off" => Ok(false),
-                other => Err(format!("boolean must be on or off, not {other:?}")),
+                other => Err(format!(
+                    "boolean must be on or off, not {other:?}",
+                    other = crate::core::bounded_echo(other)
+                )),
             }
         };
         Ok(match op {
@@ -6619,7 +6858,7 @@ impl AgentApi {
             },
             // name = app, value = kind:decision[:scope]
             "app_decision" => {
-                let f: Vec<&str> = value.split(':').collect();
+                let f: Vec<&str> = value.split(':').take(4).collect();
                 if f.len() < 2 || f.len() > 3 {
                     return Err("app_decision value must be kind:decision[:scope]".into());
                 }
@@ -6685,7 +6924,12 @@ impl AgentApi {
                 app_id: name.into(),
                 kind: value.into(),
             },
-            other => return Err(format!("unknown privacy action {other:?}")),
+            other => {
+                return Err(format!(
+                    "unknown privacy action {other:?}",
+                    other = crate::core::bounded_echo(other)
+                ))
+            }
         })
     }
 
@@ -6719,25 +6963,25 @@ impl AgentApi {
             },
             "spatial" => SoundAction::SetSpatial {
                 mode: SpatialMode::from_name(value)
-                    .ok_or_else(|| format!("spatial must be off, spatial or spatial-head-tracking, not {value:?}"))?,
+                    .ok_or_else(|| format!("spatial must be off, spatial or spatial-head-tracking, not {value:?}", value = crate::core::bounded_echo(value)))?,
             },
             "system_sounds" => SoundAction::SetSystemSounds { on },
             "alert_sound" => SoundAction::SetAlertSound {
                 sound: AlertSound::from_name(value)
-                    .ok_or_else(|| format!("unknown alert sound {value:?}"))?,
+                    .ok_or_else(|| format!("unknown alert sound {value:?}", value = crate::core::bounded_echo(value)))?,
             },
             "mono_audio" => SoundAction::SetMonoAudio { on },
             "mic_enabled" => SoundAction::SetMicEnabled { on },
             "mic_access" => SoundAction::SetMicAccess {
                 mode: MicAccessMode::from_name(value)
-                    .ok_or_else(|| format!("mic access must be allow-per-app, ask-each-time or deny-all, not {value:?}"))?,
+                    .ok_or_else(|| format!("mic access must be allow-per-app, ask-each-time or deny-all, not {value:?}", value = crate::core::bounded_echo(value)))?,
             },
             "mic_app" => SoundAction::SetMicAppAllowed {
                 app_id: name.to_string(),
                 allowed: on,
             },
             "capture_indicator" => SoundAction::SetCaptureIndicator { on },
-            other => return Err(format!("unknown sound action {other:?}")),
+            other => return Err(format!("unknown sound action {other:?}", other = crate::core::bounded_echo(other))),
         })
     }
 
@@ -6752,15 +6996,22 @@ impl AgentApi {
             BackgroundPolicy, ButtonAction, PowerProfile, PowerSource, SaverOverride,
         };
         let source = || {
-            PowerSource::from_name(name)
-                .ok_or_else(|| format!("power source must be ac or battery, not {name:?}"))
+            PowerSource::from_name(name).ok_or_else(|| {
+                format!(
+                    "power source must be ac or battery, not {name:?}",
+                    name = crate::core::bounded_echo(name)
+                )
+            })
         };
         let pct = || u8::try_from(number).map_err(|_| "percent too large".to_string());
         Ok(match op {
             "profile" => PowerAction::SetProfile {
                 source: source()?,
                 profile: PowerProfile::from_name(value).ok_or_else(|| {
-                    format!("profile must be saver, balanced or performance, not {value:?}")
+                    format!(
+                        "profile must be saver, balanced or performance, not {value:?}",
+                        value = crate::core::bounded_echo(value)
+                    )
                 })?,
             },
             // on=true means "never".
@@ -6775,14 +7026,21 @@ impl AgentApi {
             },
             "button" => PowerAction::SetButton {
                 which: name.to_string(),
-                action: ButtonAction::from_name(value)
-                    .ok_or_else(|| format!("unknown button action {value:?}"))?,
+                action: ButtonAction::from_name(value).ok_or_else(|| {
+                    format!(
+                        "unknown button action {value:?}",
+                        value = crate::core::bounded_echo(value)
+                    )
+                })?,
             },
             "saver_threshold" => PowerAction::SetSaverThreshold { percent: pct()? },
             "saver_auto" => PowerAction::SetSaverAuto { on },
             "saver_override" => PowerAction::SetSaverOverride {
                 value: SaverOverride::from_name(value).ok_or_else(|| {
-                    format!("saver override must be auto, on or off, not {value:?}")
+                    format!(
+                        "saver override must be auto, on or off, not {value:?}",
+                        value = crate::core::bounded_echo(value)
+                    )
                 })?,
             },
             // number = low pct, value = critical pct.
@@ -6802,11 +7060,17 @@ impl AgentApi {
                 app_id: name.to_string(),
                 policy: BackgroundPolicy::from_name(value).ok_or_else(|| {
                     format!(
-                        "app policy must be optimized, restricted or unrestricted, not {value:?}"
+                        "app policy must be optimized, restricted or unrestricted, not {value:?}",
+                        value = crate::core::bounded_echo(value)
                     )
                 })?,
             },
-            other => return Err(format!("unknown power action {other:?}")),
+            other => {
+                return Err(format!(
+                    "unknown power action {other:?}",
+                    other = crate::core::bounded_echo(other)
+                ))
+            }
         })
     }
 
@@ -6837,14 +7101,18 @@ impl AgentApi {
                     "allow" => false,
                     other => {
                         return Err(format!(
-                            "new app policy must be allow or deny, not {other:?}"
+                            "new app policy must be allow or deny, not {other:?}",
+                            other = crate::core::bounded_echo(other)
                         ))
                     }
                 },
             },
             "lock_preview" => FocusAction::SetLockPreview {
                 preview: PreviewVisibility::from_name(value).ok_or_else(|| {
-                    format!("lock preview must be always, when-unlocked or never, not {value:?}")
+                    format!(
+                        "lock preview must be always, when-unlocked or never, not {value:?}",
+                        value = crate::core::bounded_echo(value)
+                    )
                 })?,
             },
             "app_enabled" => FocusAction::SetAppEnabled {
@@ -6854,7 +7122,10 @@ impl AgentApi {
             "app_banner" => FocusAction::SetAppBanner {
                 app_id: name.to_string(),
                 style: BannerStyle::from_name(value).ok_or_else(|| {
-                    format!("banner style must be none, temporary or persistent, not {value:?}")
+                    format!(
+                        "banner style must be none, temporary or persistent, not {value:?}",
+                        value = crate::core::bounded_echo(value)
+                    )
                 })?,
             },
             "app_breakthrough" => FocusAction::SetAppBreakthrough {
@@ -6864,13 +7135,20 @@ impl AgentApi {
             "app_min_priority" => FocusAction::SetAppMinPriority {
                 app_id: name.to_string(),
                 priority: Priority::from_name(value).ok_or_else(|| {
-                    format!("priority must be low, normal, high or critical, not {value:?}")
+                    format!(
+                        "priority must be low, normal, high or critical, not {value:?}",
+                        value = crate::core::bounded_echo(value)
+                    )
                 })?,
             },
             "add_profile" => FocusAction::AddFocusProfile {
                 id: name.to_string(),
-                kind: FocusKind::from_name(value)
-                    .ok_or_else(|| format!("unknown focus kind {value:?}"))?,
+                kind: FocusKind::from_name(value).ok_or_else(|| {
+                    format!(
+                        "unknown focus kind {value:?}",
+                        value = crate::core::bounded_echo(value)
+                    )
+                })?,
             },
             "focus_allow_critical" => FocusAction::SetFocusAllowCritical {
                 id: name.to_string(),
@@ -6895,7 +7173,12 @@ impl AgentApi {
                 },
                 now_unix,
             },
-            other => return Err(format!("unknown focus action {other:?}")),
+            other => {
+                return Err(format!(
+                    "unknown focus action {other:?}",
+                    other = crate::core::bounded_echo(other)
+                ))
+            }
         })
     }
 
@@ -6915,10 +7198,18 @@ impl AgentApi {
             },
             "autoplay_enabled" => DevicesAction::SetAutoplayEnabled { on },
             "autoplay" => DevicesAction::SetAutoplay {
-                media: AutoplayMedia::from_id(name)
-                    .ok_or_else(|| format!("unknown autoplay media {name:?}"))?,
-                action: AutoplayAction::parse(value)
-                    .ok_or_else(|| format!("unknown autoplay action {value:?}"))?,
+                media: AutoplayMedia::from_id(name).ok_or_else(|| {
+                    format!(
+                        "unknown autoplay media {name:?}",
+                        name = crate::core::bounded_echo(name)
+                    )
+                })?,
+                action: AutoplayAction::parse(value).ok_or_else(|| {
+                    format!(
+                        "unknown autoplay action {value:?}",
+                        value = crate::core::bounded_echo(value)
+                    )
+                })?,
             },
             "default_device" => DevicesAction::SetDefaultDevice {
                 kind: name.to_string(),
@@ -6933,7 +7224,12 @@ impl AgentApi {
                 what: name.to_string(),
                 id: value.to_string(),
             },
-            other => return Err(format!("unknown devices action {other:?}")),
+            other => {
+                return Err(format!(
+                    "unknown devices action {other:?}",
+                    other = crate::core::bounded_echo(other)
+                ))
+            }
         })
     }
 
@@ -6949,8 +7245,12 @@ impl AgentApi {
         Ok(match op {
             "add_child" => FamilyAction::AddChild {
                 name: name.to_string(),
-                age_band: AgeBand::from_slug(value)
-                    .ok_or_else(|| format!("age band must be under-13 or teen, not {value:?}"))?,
+                age_band: AgeBand::from_slug(value).ok_or_else(|| {
+                    format!(
+                        "age band must be under-13 or teen, not {value:?}",
+                        value = crate::core::bounded_echo(value)
+                    )
+                })?,
             },
             "remove_child" => FamilyAction::RemoveChild {
                 name: name.to_string(),
@@ -6972,7 +7272,10 @@ impl AgentApi {
                     None
                 } else {
                     let (start, end) = value.split_once('-').ok_or_else(|| {
-                        format!("bedtime must be START-END hours or none, not {value:?}")
+                        format!(
+                            "bedtime must be START-END hours or none, not {value:?}",
+                            value = crate::core::bounded_echo(value)
+                        )
                     })?;
                     Some(
                         BedtimeWindow::new(
@@ -6998,7 +7301,12 @@ impl AgentApi {
                 on,
             },
             "purchase_approval" => FamilyAction::SetPurchaseApproval { on },
-            other => return Err(format!("unknown family action {other:?}")),
+            other => {
+                return Err(format!(
+                    "unknown family action {other:?}",
+                    other = crate::core::bounded_echo(other)
+                ))
+            }
         })
     }
 
@@ -7009,8 +7317,12 @@ impl AgentApi {
         value: &str,
     ) -> Result<PolicyAction, String> {
         use crate::settings_policy::{PolicyScope, PolicyState};
-        let scope = PolicyScope::from_slug(scope)
-            .ok_or_else(|| format!("scope must be computer or user, not {scope:?}"))?;
+        let scope = PolicyScope::from_slug(scope).ok_or_else(|| {
+            format!(
+                "scope must be computer or user, not {scope:?}",
+                scope = crate::core::bounded_echo(scope)
+            )
+        })?;
         Ok(match op {
             "set" => PolicyAction::Set {
                 scope,
@@ -7029,14 +7341,13 @@ impl AgentApi {
                         }
                         _ => {
                             return Err(format!(
-                                "policy value must be disabled, not-configured, enabled or enabled:<value>, not {other:?}"
-                            ))
+                                "policy value must be disabled, not-configured, enabled or enabled:<value>, not {other:?}", other = crate::core::bounded_echo(other)))
                         }
                     },
                 },
             },
             "open_scope" => PolicyAction::SetOpenScope { scope },
-            other => return Err(format!("unknown policy action {other:?}")),
+            other => return Err(format!("unknown policy action {other:?}", other = crate::core::bounded_echo(other))),
         })
     }
 
@@ -7055,7 +7366,12 @@ impl AgentApi {
                 key: key.to_string(),
                 value: number,
             },
-            other => return Err(format!("unknown search prefs action {other:?}")),
+            other => {
+                return Err(format!(
+                    "unknown search prefs action {other:?}",
+                    other = crate::core::bounded_echo(other)
+                ))
+            }
         })
     }
 
@@ -7106,7 +7422,12 @@ impl AgentApi {
                 rate_wpm: u16::try_from(number).map_err(|_| "rate too large".to_string())?,
                 pitch: u16::try_from(number2).map_err(|_| "pitch too large".to_string())?,
             },
-            other => return Err(format!("unknown plan preview {other:?}")),
+            other => {
+                return Err(format!(
+                    "unknown plan preview {other:?}",
+                    other = crate::core::bounded_echo(other)
+                ))
+            }
         })
     }
 
@@ -7116,8 +7437,14 @@ impl AgentApi {
         pct: u8,
         index: usize,
     ) -> Result<QuickAction, String> {
-        let tile =
-            || TileKind::from_id(value).ok_or_else(|| format!("unknown quick tile {value:?}"));
+        let tile = || {
+            TileKind::from_id(value).ok_or_else(|| {
+                format!(
+                    "unknown quick tile {value:?}",
+                    value = crate::core::bounded_echo(value)
+                )
+            })
+        };
         Ok(match op {
             "show" => QuickAction::Show { kind: tile()? },
             "hide" => QuickAction::Hide { kind: tile()? },
@@ -7131,11 +7458,21 @@ impl AgentApi {
                 kind: match value {
                     "volume" => SliderKind::Volume,
                     "brightness" => SliderKind::Brightness,
-                    other => return Err(format!("unknown quick slider {other:?}")),
+                    other => {
+                        return Err(format!(
+                            "unknown quick slider {other:?}",
+                            other = crate::core::bounded_echo(other)
+                        ))
+                    }
                 },
                 pct,
             },
-            other => return Err(format!("unknown quick action {other:?}")),
+            other => {
+                return Err(format!(
+                    "unknown quick action {other:?}",
+                    other = crate::core::bounded_echo(other)
+                ))
+            }
         })
     }
 
@@ -7147,16 +7484,28 @@ impl AgentApi {
     ) -> Result<SwitcherAction, String> {
         Ok(match op {
             "grouping" => SwitcherAction::SetGrouping {
-                grouping: SwitcherGrouping::from_id(value)
-                    .ok_or_else(|| format!("grouping must be flat or by-app, not {value:?}"))?,
+                grouping: SwitcherGrouping::from_id(value).ok_or_else(|| {
+                    format!(
+                        "grouping must be flat or by-app, not {value:?}",
+                        value = crate::core::bounded_echo(value)
+                    )
+                })?,
             },
             "scope" => SwitcherAction::SetScope {
-                scope: SwitcherScope::from_id(value)
-                    .ok_or_else(|| format!("unknown switcher scope {value:?}"))?,
+                scope: SwitcherScope::from_id(value).ok_or_else(|| {
+                    format!(
+                        "unknown switcher scope {value:?}",
+                        value = crate::core::bounded_echo(value)
+                    )
+                })?,
             },
             "order" => SwitcherAction::SetOrder {
-                order: SwitcherOrder::from_id(value)
-                    .ok_or_else(|| format!("unknown switcher order {value:?}"))?,
+                order: SwitcherOrder::from_id(value).ok_or_else(|| {
+                    format!(
+                        "unknown switcher order {value:?}",
+                        value = crate::core::bounded_echo(value)
+                    )
+                })?,
             },
             "include_minimized" => SwitcherAction::SetIncludeMinimized { on },
             "wrap_around" => SwitcherAction::SetWrapAround { on },
@@ -7166,7 +7515,12 @@ impl AgentApi {
                 px: u32::try_from(number).map_err(|_| "thumbnail width too large".to_string())?,
             },
             "reset" => SwitcherAction::ResetPrefs,
-            other => return Err(format!("unknown switcher action {other:?}")),
+            other => {
+                return Err(format!(
+                    "unknown switcher action {other:?}",
+                    other = crate::core::bounded_echo(other)
+                ))
+            }
         })
     }
 
@@ -7195,7 +7549,12 @@ impl AgentApi {
             "hide_icons" => DesktopAction::SetShowIcons { show: false },
             "reset_positions" => DesktopAction::ResetPositions,
             "reconcile" => DesktopAction::Reconcile { cols, rows, metas },
-            other => return Err(format!("unknown desktop action {other:?}")),
+            other => {
+                return Err(format!(
+                    "unknown desktop action {other:?}",
+                    other = crate::core::bounded_echo(other)
+                ))
+            }
         })
     }
 
@@ -7217,7 +7576,12 @@ impl AgentApi {
             "set_media_controls" => LockAction::SetMediaControls { on },
             "set_widgets" => LockAction::SetWidgets { on },
             "set_dynamic_lock" => LockAction::SetDynamicLock { on },
-            other => return Err(format!("unknown lock policy action {other:?}")),
+            other => {
+                return Err(format!(
+                    "unknown lock policy action {other:?}",
+                    other = crate::core::bounded_echo(other)
+                ))
+            }
         })
     }
 
@@ -7236,7 +7600,12 @@ impl AgentApi {
             },
             "close" => WindowAction::Close { id },
             "set_urgent" => WindowAction::SetUrgent { id },
-            other => return Err(format!("unknown window action {other:?}")),
+            other => {
+                return Err(format!(
+                    "unknown window action {other:?}",
+                    other = crate::core::bounded_echo(other)
+                ))
+            }
         })
     }
 
@@ -7288,7 +7657,12 @@ impl AgentApi {
             "dismiss" => StartAction::DismissRecommended { id: app_id.into() },
             "block" => StartAction::BlockRecommended { id: app_id.into() },
             "unblock" => StartAction::UnblockRecommended { id: app_id.into() },
-            other => return Err(format!("unknown Start action {other:?}")),
+            other => {
+                return Err(format!(
+                    "unknown Start action {other:?}",
+                    other = crate::core::bounded_echo(other)
+                ))
+            }
         })
     }
 }
@@ -8950,6 +9324,17 @@ mod tests {
                 "{op}"
             );
         }
+        // Hostile group/op echoes stay bounded and escaped.
+        let hostile = "g\n\u{1b}".repeat(25_000);
+        let err = AgentApi::parse_group21_action(&hostile, &hostile, "", "").unwrap_err();
+        assert!(err.len() < 1_200, "row {} bytes", err.len());
+        assert!(err.contains('…'));
+        assert!(!err.contains('\u{1b}'));
+        let benign = AgentApi::parse_group21_action("remote", "unlock", "", "").unwrap_err();
+        assert!(
+            benign.contains("unknown \"remote\" action \"unlock\""),
+            "{benign}"
+        );
         assert!(api
             .fonts_text_state()
             .unwrap()
@@ -9241,5 +9626,75 @@ mod proof27_tests {
             "follow-through named steps after revocation: {follow:?}"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod hostile_echo_pin_tests {
+    #[test]
+    fn taskbar_position_refusal_bounds_hostile_value() {
+        let hostile = format!("{}:left", "x".repeat(100_000));
+        let err =
+            super::AgentApi::parse_personalization_action("taskbar_place", "", &hostile, 0, false)
+                .unwrap_err();
+        assert!(err.len() < 600, "row grew to {}", err.len());
+        assert!(err.contains('…'));
+        let benign = super::AgentApi::parse_personalization_action(
+            "taskbar_place",
+            "",
+            "bogus:left",
+            0,
+            false,
+        )
+        .unwrap_err();
+        assert!(benign.contains("\"bogus\""), "{benign}");
+    }
+}
+
+#[cfg(test)]
+mod path_echo_pin_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn hostile_path() -> PathBuf {
+        PathBuf::from(format!("/tmp/\n\u{1b}{}", "x".repeat(100_000)))
+    }
+
+    fn assert_bounded_row(row: &str) {
+        assert!(row.len() < 600, "row grew to {} bytes", row.len());
+        assert!(row.contains('…'), "missing truncation marker: {row}");
+        assert!(!row.contains('\u{1b}'), "raw ESC in row: {row:?}");
+        assert!(!row.contains('\n'), "raw LF in row: {row:?}");
+    }
+
+    #[test]
+    fn screenshot_grant_log_bounds_hostile_dir() {
+        let mut api = AgentApi::new(
+            NotificationCenter::default(),
+            ClipboardHistory::new(30),
+            Vec::new(),
+            AgentPermissions {
+                can_screenshot: true,
+                require_confirmation: false,
+                ..AgentPermissions::default()
+            },
+        );
+        let previous = std::env::var_os("CRABBY_SCREENSHOT_DIR");
+        std::env::set_var("CRABBY_SCREENSHOT_DIR", hostile_path());
+        let granted = api.request_screenshot(true, 1);
+        std::env::set_var("CRABBY_SCREENSHOT_DIR", "/tmp");
+        let benign = api.request_screenshot(true, 2);
+        match previous {
+            Some(value) => std::env::set_var("CRABBY_SCREENSHOT_DIR", value),
+            None => std::env::remove_var("CRABBY_SCREENSHOT_DIR"),
+        }
+        assert!(granted.is_ok() && benign.is_ok());
+        let rows: Vec<&str> = api
+            .audit()
+            .iter()
+            .map(|entry| entry.detail.as_str())
+            .collect();
+        assert_bounded_row(rows[rows.len() - 2]);
+        assert_eq!(rows[rows.len() - 1], "screenshot authorised into \"/tmp\"");
     }
 }

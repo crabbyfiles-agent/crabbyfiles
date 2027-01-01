@@ -810,6 +810,16 @@ is not lost while they wait.
         crabby-shell) — evidence: docs/RELEASE_CHECKLIST.md "32,631
         passed, 20 failed, 12 ignored" record (2026-12-31).
         Remainder above stays unchecked (real-host leg still owed).
+  - [x] Shell hostile-echo branch offline leg (2026-12-31, prior
+        head): lib 2183 passed / 0 failed / 2 ignored, bins 55
+        passed / 0 failed, doc-tests 0. Owner: chief lane (shell).
+  - [x] Refreshed shell hostile-echo head offline leg
+        (2027-01-01, merge of main 0724f60b, path display()
+        census completed): `cargo test --offline -p
+        crabby-shell` lib 2488 passed / 0 failed / 2 ignored,
+        bins 56 passed / 0 failed, including 19 new
+        path_echo_pin hostile-path pins. Owner: chief lane
+        (shell).
   at end gate (settings_registry/settings subsets only so
   far).
 - [x] crabby-shell: `settings_registry::core_value` overlay
