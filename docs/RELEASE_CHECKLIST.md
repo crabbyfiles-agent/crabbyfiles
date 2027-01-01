@@ -1433,6 +1433,50 @@ and does not imply that every planned asset shipped.
       unchecked; the icon-cache
       `index.theme` gap named earlier
       also remains.)
+      (2026-12-31 real-binary
+      column-view-depth partial, main
+      `ac4169268`: offline release
+      `crabbyfiles` (cargo-fresh)
+      under Xvfb 1280x800, fresh
+      HOME, wizard suppressed,
+      index/nearby/watch disabled,
+      `alpha.txt` / `beta.txt` /
+      `sub/inner.txt` fixture,
+      synthetic X11 `XSendEvent`
+      keys, raw-frame SHA-256
+      hashes (ffmpeg x11grab,
+      grayscale) and on-disk
+      assertions, run twice with
+      identical outcomes, 10/10
+      checks both runs — command
+      palette "Column View (Miller)"
+      switched the listing (frame
+      changed from baseline) and
+      persisted `view = "columns"`
+      in `settings.toml`,
+      typeahead-selected `sub`
+      (frame changed), Right moved
+      into the subdir column
+      (distinct frame; a following
+      Enter left that exact frame
+      unchanged), Left moved back
+      (distinct frame), command
+      palette "List View" restored
+      the list listing (distinct
+      frame) and persisted
+      `view = "list"`, fixture
+      files byte-identical, alive
+      at end (RSS 28,780 /
+      28,812 kB). Frame hashes
+      differ between runs because
+      the scratch path shown in the
+      window differs; outcomes are
+      the identical part. Hands-on
+      smoke in a real desktop
+      session is still owed, so
+      this box stays unchecked; the
+      icon-cache `index.theme` gap
+      named earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
