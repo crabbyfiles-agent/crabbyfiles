@@ -2060,6 +2060,39 @@ and does not imply that every planned asset shipped.
       this box stays unchecked; the icon-
       cache `index.theme` gap named earlier
       also remains.)
+      (2027-01-01 network-connect-dialog-depth
+      proof, main `d8752e57a`: offline
+      release `crabbyfiles` (cargo-fresh)
+      under Xvfb 1280x800, fresh HOME,
+      wizard suppressed, index/nearby/watch
+      disabled, `alpha.txt`/`beta.txt`
+      fixture, synthetic X11 `XSendEvent`
+      keys, raw-frame SHA-256 hashes (ffmpeg
+      x11grab, grayscale) and on-disk
+      assertions, run twice with identical
+      outcomes, 10/10 checks both runs —
+      baseline frame stable across two
+      captures, command palette "Connect to
+      Network Location" opened the dialog
+      (frame changed), typing a host string
+      changed the frame, Escape cancelled
+      restoring the exact baseline frame
+      hash with no connection attempted,
+      reopening changed the frame again,
+      second Escape restored the exact
+      baseline, fixture byte-identical,
+      alive at end (RSS 27,832 / 27,948
+      kB). Frame hashes differ between runs
+      because the scratch path shown in the
+      window differs; outcomes are the
+      identical part. Actually connecting
+      to a network location was not
+      exercised and the LAN box stays
+      unchecked. Hands-on smoke in a real
+      desktop session is still owed, so
+      this box stays unchecked; the icon-
+      cache `index.theme` gap named earlier
+      also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
