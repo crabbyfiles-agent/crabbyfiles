@@ -528,6 +528,280 @@ fn top_level_section(key: &str) -> String {
     out
 }
 
+// ---------------------------------------------------------- document digest
+
+/// Most sections a [`ConfigDigest`] lists individually.
+/// Totals stay exact past the cap; only the listing
+/// truncates, so a generated document cannot flood a
+/// support report or settings page.
+pub const MAX_DIGEST_SECTIONS: usize = 64;
+/// Longest section name a digest echoes, characters.
+pub const MAX_DIGEST_SECTION_CHARS: usize = 64;
+
+/// Per-section shape of a settings document: how many keys
+/// and of what kinds. Values are never carried.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SectionDigest {
+    /// Top-level section name, cleaned for display
+    /// (control/spoof characters stripped, capped).
+    pub section: String,
+    pub keys: usize,
+    pub strings: usize,
+    pub numbers: usize,
+    pub bools: usize,
+    pub arrays: usize,
+    /// Inline tables / nested tables flattened as leaves.
+    pub tables: usize,
+}
+
+/// Value-free shape of a whole settings document, for the
+/// settings "about this file" view and for comparing two
+/// machines' documents in a support report without sharing
+/// any setting values.
+///
+/// `structure_hash` covers only flattened key names and
+/// value *kinds* — deliberately not values, whose hash
+/// would let a reader guess low-entropy secrets offline.
+/// Two documents with the same keys and kinds hash equal
+/// even when every value differs; that is the point, and
+/// the summary says "structure" so nobody mistakes it for
+/// a content fingerprint. Use [`ReloadPlan`] to see what
+/// actually changed between two documents.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConfigDigest {
+    pub total_keys: usize,
+    pub strings: usize,
+    pub numbers: usize,
+    pub bools: usize,
+    pub arrays: usize,
+    pub tables: usize,
+    /// Deepest flattened key, in segments (1 = top-level
+    /// key with no section).
+    pub max_key_depth: usize,
+    /// Sections listed, largest first (ties by name),
+    /// capped at [`MAX_DIGEST_SECTIONS`].
+    pub sections: Vec<SectionDigest>,
+    /// Distinct sections counted but not listed.
+    pub truncated_sections: usize,
+    /// FNV-1a over sorted `key + kind` pairs. Structure
+    /// only; see the type docs.
+    pub structure_hash: u64,
+}
+
+impl ConfigDigest {
+    /// Digest one document. Pure and deterministic.
+    pub fn of(config: &Config) -> ConfigDigest {
+        use foundation::ConfigValue;
+        let mut flat = config.flatten();
+        flat.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut digest = ConfigDigest {
+            structure_hash: fnv1a(b"crabby-config-structure-v1"),
+            ..ConfigDigest::default()
+        };
+        let mut by_section: std::collections::BTreeMap<String, SectionDigest> =
+            std::collections::BTreeMap::new();
+        for (key, value) in &flat {
+            digest.total_keys += 1;
+            let kind: u8 = match value {
+                ConfigValue::String(_) => {
+                    digest.strings += 1;
+                    b's'
+                }
+                ConfigValue::Integer(_) | ConfigValue::Float(_) => {
+                    digest.numbers += 1;
+                    b'n'
+                }
+                ConfigValue::Bool(_) => {
+                    digest.bools += 1;
+                    b'b'
+                }
+                ConfigValue::Array(_) => {
+                    digest.arrays += 1;
+                    b'a'
+                }
+                ConfigValue::Table(_) => {
+                    digest.tables += 1;
+                    b't'
+                }
+            };
+            digest.max_key_depth = digest.max_key_depth.max(key_depth(key));
+            // Hash key + kind only, never the value.
+            let mut h = digest.structure_hash;
+            for byte in key.bytes().chain([0xff, kind, 0xfe]) {
+                h ^= u64::from(byte);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            digest.structure_hash = h;
+            let section =
+                by_section
+                    .entry(top_level_section(key))
+                    .or_insert_with(|| SectionDigest {
+                        section: clean_digest_section(&top_level_section(key)),
+                        ..SectionDigest::default()
+                    });
+            section.keys += 1;
+            match kind {
+                b's' => section.strings += 1,
+                b'n' => section.numbers += 1,
+                b'b' => section.bools += 1,
+                b'a' => section.arrays += 1,
+                _ => section.tables += 1,
+            }
+        }
+        let mut sections: Vec<SectionDigest> = by_section.into_values().collect();
+        sections.sort_by(|a, b| b.keys.cmp(&a.keys).then_with(|| a.section.cmp(&b.section)));
+        digest.truncated_sections = sections.len().saturating_sub(MAX_DIGEST_SECTIONS);
+        sections.truncate(MAX_DIGEST_SECTIONS);
+        digest.sections = sections;
+        digest
+    }
+
+    /// Whether two documents have identical structure
+    /// (same keys and kinds), regardless of values.
+    pub fn same_structure(&self, other: &ConfigDigest) -> bool {
+        self.structure_hash == other.structure_hash && self.total_keys == other.total_keys
+    }
+
+    /// One-line, value-free summary, e.g. `42 settings in
+    /// 5 sections (largest: shell, 18 keys), structure
+    /// 9f3c…`. The hash prefix is for eyeball comparison;
+    /// use [`ConfigDigest::same_structure`] to decide.
+    pub fn summary(&self) -> String {
+        if self.total_keys == 0 {
+            return "No settings".to_string();
+        }
+        let noun = if self.total_keys == 1 {
+            "setting"
+        } else {
+            "settings"
+        };
+        let distinct = self.sections.len() + self.truncated_sections;
+        let mut out = format!("{} {noun} in {distinct} sections", self.total_keys);
+        if let Some(largest) = self.sections.first() {
+            out.push_str(&format!(
+                " (largest: {}, {} keys)",
+                largest.section, largest.keys
+            ));
+        }
+        out.push_str(&format!(", structure {:08x}", self.structure_hash as u32));
+        out
+    }
+}
+
+/// Segments in a flattened key, honouring `\.` escaping.
+fn key_depth(key: &str) -> usize {
+    let mut depth = 1usize;
+    let mut chars = key.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                let _ = chars.next();
+            }
+            '.' => depth = depth.saturating_add(1),
+            _ => {}
+        }
+    }
+    depth
+}
+
+/// Section name safe to echo: control and bidi/format
+/// spoof characters stripped, capped, never empty.
+fn clean_digest_section(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{200b}'..='\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2060}'..='\u{206f}'
+                        | '\u{feff}'
+                )
+        })
+        .take(MAX_DIGEST_SECTION_CHARS)
+        .collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        "(unnamed)".to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+#[cfg(test)]
+mod config_digest_tests {
+    use super::*;
+
+    fn cfg(text: &str) -> Config {
+        Config::parse(text).unwrap()
+    }
+
+    #[test]
+    fn digest_counts_kinds_sections_and_depth() {
+        let doc = cfg(
+            "top = 1\n[personalization]\ntheme = \"dark\"\nscale = 1.5\n\
+             [shell.bar]\nheight = 40\npinned = [\"a\", \"b\"]\nvisible = true\n",
+        );
+        let d = ConfigDigest::of(&doc);
+        assert_eq!(d.total_keys, 6);
+        assert_eq!((d.strings, d.numbers, d.bools, d.arrays), (1, 3, 1, 1));
+        assert_eq!(d.max_key_depth, 3, "shell.bar.height");
+        // Largest section first; ties broken by name.
+        assert_eq!(d.sections[0].section, "shell");
+        assert_eq!(d.sections[0].keys, 3);
+        assert_eq!(d.sections[1].section, "personalization");
+        assert_eq!(d.truncated_sections, 0);
+        assert!(
+            d.summary().starts_with("6 settings in 3 sections"),
+            "{}",
+            d.summary()
+        );
+        // Empty document digests cleanly.
+        let empty = ConfigDigest::of(&cfg(""));
+        assert_eq!(empty.total_keys, 0);
+        assert_eq!(empty.summary(), "No settings");
+    }
+
+    #[test]
+    fn digest_is_value_free_and_structure_only() {
+        let a = cfg("[account]\nname = \"alice\"\nlevel = 1\n");
+        let b = cfg("[account]\nname = \"a-much-longer-secret-value\"\nlevel = 99\n");
+        let (da, db) = (ConfigDigest::of(&a), ConfigDigest::of(&b));
+        // Same keys/kinds: same structure, and no value text
+        // anywhere in the digest or its summary.
+        assert!(da.same_structure(&db));
+        assert!(!format!("{da:?}").contains("alice"));
+        assert!(!db.summary().contains("secret"));
+        // A kind change or an extra key changes structure.
+        let c = cfg("[account]\nname = \"alice\"\nlevel = \"one\"\n");
+        assert!(!da.same_structure(&ConfigDigest::of(&c)));
+        let e = cfg("[account]\nname = \"alice\"\nlevel = 1\nextra = true\n");
+        assert!(!da.same_structure(&ConfigDigest::of(&e)));
+    }
+
+    #[test]
+    fn digest_listing_caps_but_totals_stay_exact() {
+        let mut text = String::new();
+        for i in 0..(MAX_DIGEST_SECTIONS + 10) {
+            text.push_str(&format!("[s{i:03}]\nk = {i}\n"));
+        }
+        let d = ConfigDigest::of(&cfg(&text));
+        assert_eq!(d.total_keys, MAX_DIGEST_SECTIONS + 10);
+        assert_eq!(d.sections.len(), MAX_DIGEST_SECTIONS);
+        assert_eq!(d.truncated_sections, 10);
+        // Hostile section names are cleaned before echoing
+        // (the parser itself refuses such a section name,
+        // so exercise the cleaner directly).
+        assert_eq!(clean_digest_section("bad\u{202e}name\n"), "badname");
+        assert_eq!(clean_digest_section("\u{202e}"), "(unnamed)");
+        assert_eq!(
+            clean_digest_section(&"x".repeat(200)).chars().count(),
+            MAX_DIGEST_SECTION_CHARS
+        );
+    }
+}
+
 #[cfg(test)]
 mod reload_plan_tests {
     use super::*;
