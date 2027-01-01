@@ -576,6 +576,22 @@ and does not imply that every planned asset shipped.
       root, alive at end (RSS 29,760 / 29,728 kB).
       Hands-on smoke in a real desktop session is still
       owed, so this box stays unchecked.)
+      (2026-12-31 search-box depth partial, main `d5b3de9a9`:
+      offline release `crabbyfiles` (cargo-fresh) under Xvfb
+      1280x800, fresh HOME, wizard suppressed, index/nearby
+      disabled, three-file fixture
+      (`alpha.txt`/`beta.txt`/`gamma.txt`), synthetic X11
+      `XSendEvent` keys, raw-frame SHA-256 hashes, run twice:
+      5/5 checks both runs — Ctrl+F focused the search field
+      (frame changed), typing `beta` filtered the listing
+      (frame changed again; distinct from the #3088
+      typeahead Find chip), Ctrl+A + `zzz` showed the
+      no-match state, three Backspaces cleared the query and
+      restored the exact focused-field frame hash, and
+      Escape cleared/refiltered back to the exact baseline
+      frame hash, alive at end (RSS 28,812 / 29,004 kB).
+      Hands-on smoke in a real desktop session is still
+      owed, so this box stays unchecked.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
