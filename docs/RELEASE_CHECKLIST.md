@@ -2507,6 +2507,44 @@ and does not imply that every planned asset shipped.
       stays unchecked; the icon-cache
       `index.theme` gap named earlier
       also remains.)
+      (2027-01-01 archive-extract-
+      overwrite-depth proof, main
+      `f7d9e113c`: offline release
+      `crabbyfiles` (cargo-fresh) under
+      Xvfb 1280x800, fresh HOME, wizard
+      suppressed, index disabled, seeded
+      `bundle.zip` with `alpha.txt` and
+      `beta.txt` entries beside an
+      existing longer `alpha.txt` with
+      old content, synthetic X11
+      `XSendEvent` keys, raw-frame
+      SHA-256 hashes (ffmpeg x11grab,
+      grayscale) and on-disk assertions,
+      run twice with identical outcomes,
+      9/9 checks both runs — baseline
+      frame stable across two captures,
+      command palette (Ctrl+Shift+P)
+      opened (frame changed), "Extract
+      Archive Here" overwrote the
+      existing `alpha.txt` with no
+      prompt, byte-identical to the
+      entry with the old longer tail
+      gone, created `beta.txt`
+      byte-identical, ZIP byte-identical,
+      frame changed, alive at end (RSS
+      25,848 / 30,076 kB). This closes
+      the overwrite-conflict gap named
+      in #3161/#3168; extract-to-folder
+      onto an existing folder was not
+      exercised here. Frame hashes differ
+      between runs because the scratch
+      path shown in the window differs;
+      outcomes are the identical part.
+      Hands-on smoke in a real desktop
+      session is still owed, so this box
+      stays unchecked; the icon-cache
+      `index.theme` gap named earlier
+      also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
