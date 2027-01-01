@@ -6,6 +6,28 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Browser: appearance settings (accent palette + rail density)
+
+AI-assisted. No new dependencies.
+
+- Settings gains an Appearance card: an 8-color accent palette
+  (coral/teal/blue/violet/pink/green/amber/slate, contrast-
+  guarded filled-surface text, selected swatch checked) and a
+  tab-rail density picker (Compact/Comfortable/Spacious cell
+  heights and gaps, planner and painter sharing one metrics
+  table). Both persist in the browser profile
+  (`accent` / `rail-density` lines, strict bounded parse,
+  corrupt values skipped and counted); theme switches keep
+  the chosen accent. `CRABBY_BROWSER_ACCENT` only seeds the accent
+  until a swatch is picked (the seed is not persisted;
+  a saved pick wins over it). Filled-surface text (and
+  the toggle knob on its accent track) is chosen by WCAG
+  contrast on the painted fill, hover included. Settings lays
+  out in two columns at wide widths. `--page appearance`
+  screenshot seed, rendered/inspected in Light/Dark/Glass;
+  real-pointer proof owed (see
+  `crates/crabby-browser/GAPS.md`).
+
 ### Notifications: focus-schedule manager dialog
 
 AI-assisted. No new dependencies.
