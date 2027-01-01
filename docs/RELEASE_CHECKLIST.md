@@ -1277,6 +1277,58 @@ and does not imply that every planned asset shipped.
       box stays unchecked; the
       icon-cache `index.theme` gap
       named earlier also remains.)
+      (2026-12-31 real-binary
+      cleanup-recommendations-depth
+      partial, main `7bd8e2673`:
+      offline release `crabbyfiles`
+      (cargo-fresh) under Xvfb
+      1280x800, fresh HOME, wizard
+      suppressed, index/nearby/watch
+      disabled, fixture with keeper,
+      `scratch.tmp`, `old.log`
+      (mtime 2024-06-01), `empty.txt`,
+      `empty-dir`, broken symlink,
+      `Downloads/setup.msi`, and
+      sparse 100 MiB `oldbig.bin`
+      (mtime 2023-01-01), synthetic
+      X11 `XSendEvent` keys, raw-frame
+      SHA-256 hashes (ffmpeg x11grab)
+      and on-disk assertions, run
+      twice with identical outcomes,
+      15/15 checks both runs —
+      command palette "Cleanup
+      recommendations" scanned to a
+      stable results frame and changed
+      nothing on disk, Space toggled
+      the Temporary category off and
+      back on, N cleared all checks,
+      A restored the preselected set,
+      Enter armed the trash
+      confirmation with nothing moved,
+      Space disarmed by toggling the
+      category off, Space rechecked
+      it, Enter rearmed, and Enter
+      executed: exactly the five
+      preselected items (`scratch.tmp`,
+      `old.log`, `empty.txt`,
+      `empty-dir`, broken symlink)
+      moved to Trash byte-identical
+      (symlink target preserved),
+      while the review-first Downloads
+      installer and old-large file and
+      the keeper remained in place and
+      out of Trash, Escape closed,
+      alive at end (RSS 29,632 /
+      29,456 kB). Frame hashes differ
+      between runs because the scratch
+      path shown in the dialog
+      differs; outcomes are the
+      identical part. Hands-on smoke
+      in a real desktop session is
+      still owed, so this box stays
+      unchecked; the icon-cache
+      `index.theme` gap named earlier
+      also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
