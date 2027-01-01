@@ -50,10 +50,10 @@ sees is recorded as owed in
 [`docs/TESTING_BACKLOG.md`](docs/TESTING_BACKLOG.md), so neither
 figure is presented here as settled. There are
 **52 crates** (51 workspace crates + quarantined `tls-rustls`) and
-**3,238 screenshots** in [`screenshots/`](screenshots/README.md), organized
+**3,241 screenshots** in [`screenshots/`](screenshots/README.md), organized
 by OS function and verified in Light, Dark and Glass. Signing, standalone
 installers, and real-Mac, Wayland-compositor and real-LAN proof are still
-owed. Screenshot count (3,238 PNGs) recounted on `main` 2026-12-29.
+owed. Screenshot count (3,241 PNGs) recounted on `main` 2027-01-01.
 Crabby is built by AI agents under human direction — see the disclosure below.
 
 | Platform | State |
@@ -560,7 +560,7 @@ submission/update procedure: [`docs/PACKAGING.md`](docs/PACKAGING.md).
 - `docs/spec/FEATURES.md` — researched feature catalogue
 - `docs/ARCHITECTURE.md` — crate map, dependency policy, honest status (its crate and action figures predate the 2026-12-29 recount and are pending refresh)
 - `docs/AGENT_API.md` — agent-native semantic API (deny-by-default registry)
-- `screenshots/README.md` — 3,238 screenshots organized by OS function
+- `screenshots/README.md` — 3,241 screenshots organized by OS function
 - `docs/USER_GUIDE.md` — features and keyboard shortcuts
 - `docs/PERFORMANCE.md` — measured numbers and caveats
 - `docs/PRIVACY.md` — what does and doesn't leave your machine
