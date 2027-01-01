@@ -592,6 +592,62 @@ and does not imply that every planned asset shipped.
       frame hash, alive at end (RSS 28,812 / 29,004 kB).
       Hands-on smoke in a real desktop session is still
       owed, so this box stays unchecked.)
+      (2026-12-31 paste-conflict depth partial, main
+      `eb094e303`: offline release `crabbyfiles`
+      (cargo-fresh) under Xvfb 1280x800, fresh HOME, wizard
+      suppressed, index/nearby disabled, fixture
+      `alpha.txt` (SOURCE-v1) plus `sub/alpha.txt`
+      (DEST-OLD), synthetic X11 `XSendEvent` keys,
+      filesystem assertions, run twice with identical
+      outcomes: 5/5 checks both runs — Ctrl+C, navigate
+      into `sub`, Ctrl+V raised the conflict dialog and
+      K (Keep both) created `alpha (1).txt` with SOURCE-v1
+      while `alpha.txt` stayed DEST-OLD; repeating the
+      paste and answering R (Replace) made
+      `sub/alpha.txt` SOURCE-v1 with the replaced
+      DEST-OLD retained in a `.crabby-replaced-*` undo
+      backup directory; after editing the source to
+      SOURCE-v2, repeating the paste and answering S
+      (Skip) left `sub/alpha.txt` at SOURCE-v1, alive at
+      end (RSS 30,588 / 30,584 kB). Hands-on smoke in a
+      real desktop session is still owed, so this box
+      stays unchecked.)
+      (2026-12-31 trash depth partial, main `61ec7fa85`:
+      offline release `crabbyfiles` (cargo-fresh) under Xvfb
+      1280x800, fresh HOME, wizard suppressed, index/nearby
+      disabled, two-file fixture (`alpha.txt`/`beta.txt`),
+      synthetic X11 `XSendEvent` keys, filesystem
+      assertions, run twice with identical outcomes: 6/6
+      checks both runs — typeahead-select `alpha.txt` +
+      Delete moved it to `~/.local/share/Trash/files`,
+      Escape + Ctrl+Shift+P palette "Open Trash" + Enter
+      restored it to the original path with byte-identical
+      content (SHA-256 prefix `c61262530c93` both runs)
+      and emptied its trash entry, Delete again returned
+      it to the trash, and reopening the trash browser and
+      pressing E twice (arm + confirm Empty Trash) left
+      the trash files directory empty, alive at end
+      (RSS 29,864 / 29,928 kB). Hands-on smoke in a real
+      desktop session is still owed, so this box stays
+      unchecked.)
+      (2026-12-31 archive round-trip partial, main
+      `31fed9497`: offline release `crabbyfiles`
+      (cargo-fresh) under Xvfb 1280x800, fresh HOME,
+      wizard suppressed, index/nearby disabled, two-file
+      fixture (`alpha.txt` 146,240 bytes / `beta.txt`),
+      synthetic X11 `XSendEvent` keys and button events,
+      filesystem assertions, run twice with identical
+      outcomes: 7/7 checks both runs — typeahead-select
+      `alpha.txt` + Ctrl+Shift+P palette "Compress to
+      ZIP" created `alpha.zip` whose single `alpha.txt`
+      entry was byte-identical to the source (SHA-256
+      match), Delete removed the original, double-click
+      opened the archive browser and Ctrl+Shift+E
+      (Extract All Here) restored `alpha.txt`
+      byte-identical, alive at end (RSS 31,220 /
+      31,404 kB). Hands-on smoke in a real desktop
+      session is still owed, so this box stays
+      unchecked.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
