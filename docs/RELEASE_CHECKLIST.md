@@ -890,6 +890,36 @@ and does not imply that every planned asset shipped.
       is still owed, so this box stays
       unchecked; the icon-cache `index.theme`
       gap named earlier also remains.)
+      (2026-12-31 real-binary tags/rating-depth
+      partial, main `4e4f1fd35`: offline release
+      `crabbyfiles` (cargo-fresh) under Xvfb
+      1280x800, fresh HOME, wizard suppressed,
+      index/nearby/watch disabled, alpha/beta
+      fixture, synthetic X11 `XSendEvent` keys
+      and button events, raw-frame SHA-256
+      hashes and on-disk assertions, run twice
+      with identical outcomes, 10/10 checks both
+      runs — typeahead-selected `alpha.txt`,
+      command palette "Tags & Rating for
+      Selected" opened the dialog, typed tags
+      `work, urgent`, Ctrl+4 set the star
+      rating, clicking the green color-label
+      swatch changed the frame, Enter applied
+      and `~/.local/share/crabbyfiles/library.toml`
+      persisted `tags = ["work", "urgent"]`,
+      `rating = 4`, and `color = "green"` for
+      the file; reopening the dialog and typing
+      then pressing Escape left the file on disk
+      unchanged; reopening again, clearing the
+      field with Ctrl+A + Delete, toggling the
+      fourth star off, clicking the none swatch,
+      and pressing Enter pruned the item from
+      `library.toml` entirely, alive at end
+      (RSS 29,404 / 29,604 kB). Hands-on smoke
+      in a real desktop session is still owed,
+      so this box stays unchecked; the
+      icon-cache `index.theme` gap named
+      earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
