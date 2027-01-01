@@ -669,6 +669,30 @@ and does not imply that every planned asset shipped.
       showed no wizard (RSS 28,960 kB). Hands-on smoke
       in a real desktop session is still owed, so this
       box stays unchecked.)
+      (2026-12-31 view depth partial, main `617a13dc3`:
+      offline release `crabbyfiles` (cargo-fresh) under
+      Xvfb 1280x800, fresh HOME, wizard suppressed,
+      index/nearby disabled, fixture `alpha.txt`
+      (300,000 bytes) / `beta.txt` / `.hidden.txt`,
+      synthetic X11 `XSendEvent` keys, raw-frame
+      SHA-256 hashes, run twice with identical hashes:
+      9/9 checks both runs — Ctrl+H showed the hidden
+      file (frame changed) and Ctrl+H again restored
+      the exact baseline hash, palette "Toggle Preview
+      Pane" changed the frame in both directions,
+      palette "Grid View" changed the frame and
+      "List View" changed it back (`view = "list"`
+      persisted in `settings.toml`), and palette
+      "Sort by Size" changed the frame with
+      `sort_spec = "size:desc,folders=first"` persisted
+      in `folder-views.toml`, alive at end (RSS
+      29,632 / 29,436 kB). Gap named, not fixed here:
+      the advertised Ctrl+Shift+V preview shortcut is
+      shadowed by the earlier Ctrl+V paste arm in the
+      key handler, so it pastes instead of toggling;
+      the palette path works. Hands-on smoke in a
+      real desktop session is still owed, so this box
+      stays unchecked.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
