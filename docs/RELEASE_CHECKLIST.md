@@ -2844,6 +2844,52 @@ and does not imply that every planned asset shipped.
       owed, so this box stays unchecked;
       the icon-cache `index.theme` gap
       named earlier also remains.)
+      (2027-01-01 file-tools secure-erase
+      depth proof, main `cad9894f3`:
+      offline release `crabbyfiles`
+      (cargo-fresh) under Xvfb 1280x800,
+      fresh HOME, wizard suppressed,
+      index/nearby/watch disabled,
+      `alpha.txt` marker fixture
+      (248,000 B) plus `keeper.txt`,
+      synthetic X11 `XSendEvent` keys
+      and button clicks, raw-frame
+      SHA-256 hashes (ffmpeg x11grab,
+      grayscale) and on-disk assertions,
+      run twice with identical outcomes,
+      14/14 checks both runs — baseline
+      frame stable across two captures,
+      context menu opened, File tools
+      dialog opened on the Split tab,
+      `3` switched to the Secure Erase
+      tab (frame changed, default
+      1-pass preset selected), alpha
+      present before arming, first
+      Enter armed the two-step confirm
+      (frame changed, alpha still
+      present on disk), second Enter
+      ran the erase: alpha gone from
+      disk externally, dialog closed
+      (frame changed) and settled
+      stable, keeper byte-identical,
+      fixture contained only
+      `keeper.txt`, alive at end (RSS
+      30,456 / 30,492 kB). This closes
+      the secure-erase gap named in the
+      attributes proof (#3179); the
+      3-pass (DoD) and 7-pass presets
+      were not exercised, default
+      1-pass only. Scratch file on this
+      VM filesystem only — no SSD, TRIM
+      or physical-media erasure claim.
+      Frame hashes differ between runs
+      because the scratch path shown in
+      the window differs; outcomes are
+      the identical part. Hands-on smoke
+      in a real desktop session is still
+      owed, so this box stays unchecked;
+      the icon-cache `index.theme` gap
+      named earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
