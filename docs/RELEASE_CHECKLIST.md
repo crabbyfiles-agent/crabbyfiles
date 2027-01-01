@@ -4332,6 +4332,45 @@ and does not imply that every planned asset shipped.
       stays unchecked; the icon-cache
       `index.theme` gap named earlier also
       remains.)
+      (2027-01-01 typeahead-depth partial, main
+      `a683aadee`: offline release `crabbyfiles`
+      cargo-fresh under Xvfb 1280x800 (window
+      1180x760), fresh HOME, wizard suppressed,
+      index/nearby/watch disabled, scratch fixture
+      apple.txt 104,000 B / apricot.txt 96,000 B /
+      avocado.txt 88,000 B / banana.txt 84,000 B /
+      berry.txt 92,000 B, synthetic X11
+      `XSendEvent` button-1 row click and key
+      events, raw-frame SHA-256 hashes (ffmpeg
+      x11grab grayscale), external X CLIPBOARD
+      readback of Ctrl+Shift+C copy-path after
+      every step, and on-disk assertions, run
+      twice with identical outcomes: 15/15 checks
+      both runs — baseline stable, click selected
+      banana.txt (copy-path exactly its path),
+      repeated `a` cycled apple.txt, apricot.txt,
+      avocado.txt, then wrapped to apple.txt with
+      pairwise-distinct frames, Escape dismissed
+      the type-ahead chip (frame distinct), after
+      a 1.2 s pause `ap` prefix selected
+      apple.txt and continuing `r` narrowed to
+      apricot.txt, after a pause `be` selected
+      berry.txt, `zz` matched nothing and kept
+      berry.txt selected with a distinct no-match
+      chip frame, and after a further 1.2 s pause
+      (past the 900 ms buffer window) `b` reset
+      the buffer and cycled after berry.txt to
+      banana.txt, fixture byte-identical, alive
+      at end (RSS 27,368 / 30,244 kB). Frame
+      hashes differ between runs because the
+      scratch path shown differs; outcomes are the
+      identical part. This closes the type-ahead
+      prefix/cycle/no-match/escape/timeout gap
+      (basic typeahead measured earlier).
+      Hands-on smoke in a real desktop session is
+      still owed, so this box stays unchecked;
+      the icon-cache `index.theme` gap named
+      earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
