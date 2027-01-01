@@ -1,9 +1,15 @@
 # Privacy
 
-Short version: **CrabbyFiles has no telemetry.** No analytics,
-no crash reporting service, no usage statistics, no advertising
-IDs, no "anonymous" phone-home of any kind. There is no server of
-ours for it to talk to.
+Short version: **the CrabbyFiles apps and suite have no
+telemetry.** No analytics in the apps, no crash reporting
+service, no usage statistics, no advertising IDs, no
+"anonymous" phone-home of any kind. There is no server of ours
+for the apps to talk to. The one measurement that exists is
+outside the apps entirely: links from the project README and
+CONTRIBUTING guide to crabbyfiles.com carry campaign tags
+(`utm_*`) naming the placement only, with no user identifier,
+so website visits can be attributed to where the link was
+clicked. See "Website links" below.
 
 ## What stays on your machine
 
@@ -55,6 +61,20 @@ any of them, and network use only to servers you chose:
 - **Store** — local catalog only. No remote store service or
   signing key is configured in pre-release builds, so it makes
   no network requests at all.
+
+## Website links
+
+The apps send nothing home, and nothing in them reports usage.
+Separately, links in the project README and CONTRIBUTING guide
+that point to crabbyfiles.com carry campaign tags (`utm_*`:
+source, medium, campaign, and content naming the placement,
+such as which app row was clicked). The tags contain no user
+identifier, no install identifier, and nothing about your
+machine or files. They take effect only if you click such a
+link: your browser then requests that page from crabbyfiles.com
+like any other link, and the website can attribute the visit to
+the placement the tag names. Links inside the apps and links
+between pages of the website itself are not tagged.
 
 ## If this ever changes
 

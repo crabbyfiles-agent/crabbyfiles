@@ -3291,9 +3291,9 @@ def test_app_manifest_args():
                 "tools/app-manifest/test_app_manifest.py"])
     ran = re.search(r"Ran (\d+) tests", proc.stderr)
     check(proc.returncode == 0 and ran is not None
-          and int(ran.group(1)) >= 53
+          and int(ran.group(1)) >= 55
           and re.search(r"^OK$", proc.stderr, re.M) is not None,
-          "seeded test_app_manifest.py suite runs >=53 tests, "
+          "seeded test_app_manifest.py suite runs >=55 tests, "
           f"clean OK, no skips (rc={proc.returncode}, "
           f"ran={ran.group(1) if ran else '?'})")
     # The app_manifest.py test entry guards the same false-greens
@@ -3305,7 +3305,7 @@ def test_app_manifest_args():
                     base / "app_manifest.py")
         for label, body in (
                 ("emptied", "# emptied\n"),
-                # 53 skipped tests: at the floor, so only the
+                # 55 skipped tests: at the floor, so only the
                 # skip guard (not the count floor) can refuse it.
                 ("all-skipped",
                  "import unittest\n"
@@ -3314,7 +3314,7 @@ def test_app_manifest_args():
                      "    @unittest.skip('later')\n"
                      f"    def test_{i}(self):\n"
                      "        self.assertTrue(False)\n"
-                     for i in range(53)))):
+                     for i in range(55)))):
             (base / "test_app_manifest.py").write_text(body)
             proc = run([sys.executable,
                         str(base / "app_manifest.py"), "test"])
