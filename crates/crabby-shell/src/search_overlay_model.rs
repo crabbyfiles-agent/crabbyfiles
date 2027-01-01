@@ -2512,3 +2512,261 @@ mod scope_tests {
         assert_eq!(PinnedResults::parse(&text).len(), MAX_PINNED_RESULTS);
     }
 }
+
+// ---------------------------------------------------------------- result-set diff
+
+/// Most rows one side of a [`diff_result_groups`] comparison
+/// examines. Groups are host-supplied, so a forged or flooded
+/// corpus must not make a change digest scan without limit;
+/// rows past the cap are reported as unscanned.
+pub const MAX_DIFF_SCAN_ROWS: usize = 1_024;
+/// Longest result id a diff will key on, in chars. Longer (or
+/// empty) ids are counted invalid and skipped rather than
+/// hashed, so one hostile row cannot dominate the digest.
+pub const MAX_DIFF_ID_CHARS: usize = 512;
+
+/// Per-kind change counts in a [`ResultSetDiff`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KindDiff {
+    pub kind: Option<ResultKind>,
+    pub added: usize,
+    pub removed: usize,
+    pub kept: usize,
+    /// Kept rows whose flattened rank changed.
+    pub moved: usize,
+    /// Kept rows whose score changed.
+    pub score_changed: usize,
+}
+
+/// Counts-only difference between two rendered result sets,
+/// for a surface that refreshes under the user ("3 new, 1
+/// removed") and for regression checks that ranking did not
+/// churn. Identity is `(kind, id)`; titles, subtitles, and
+/// ids themselves are never carried into the digest, so it
+/// is safe to log. Ranks are flattened positions across
+/// groups in supplied order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResultSetDiff {
+    pub added: usize,
+    pub removed: usize,
+    pub kept: usize,
+    pub moved: usize,
+    pub score_changed: usize,
+    /// Largest absolute rank shift among kept rows.
+    pub max_rank_shift: usize,
+    /// Largest absolute score change among kept rows,
+    /// saturating (scores are host-supplied `u32`s).
+    pub max_score_delta: u32,
+    /// Whether the first flattened row's identity changed
+    /// (including appearing or disappearing).
+    pub head_changed: bool,
+    /// Duplicate `(kind, id)` rows skipped, first copy wins,
+    /// summed over both sides.
+    pub duplicates: usize,
+    /// Empty/over-long id rows skipped, summed over both sides.
+    pub invalid: usize,
+    /// Rows past [`MAX_DIFF_SCAN_ROWS`] on either side.
+    pub unscanned: usize,
+    /// Per-kind counts in [`ResultKind::ALL`] order.
+    pub by_kind: Vec<KindDiff>,
+}
+
+impl ResultSetDiff {
+    pub fn is_unchanged(&self) -> bool {
+        self.added == 0 && self.removed == 0 && self.moved == 0 && self.score_changed == 0
+    }
+    /// One bounded counts-only line; no result text or ids.
+    pub fn summary(&self) -> String {
+        if self.is_unchanged() {
+            return format!("results unchanged ({} kept)", self.kept);
+        }
+        format!(
+            "results: {} added, {} removed, {} kept, {} moved, {} rescored",
+            self.added, self.removed, self.kept, self.moved, self.score_changed
+        )
+    }
+}
+
+/// Index one side of a diff: identity -> (rank, score, kind),
+/// first copy wins. Returns the map, the head identity, and
+/// (duplicates, invalid, unscanned) tallies.
+#[allow(clippy::type_complexity)]
+fn diff_index(
+    groups: &[ResultGroup],
+) -> (
+    std::collections::HashMap<(ResultKind, String), (usize, u32)>,
+    Option<(ResultKind, String)>,
+    (usize, usize, usize),
+) {
+    let mut map = std::collections::HashMap::new();
+    let mut head = None;
+    let (mut duplicates, mut invalid, mut unscanned) = (0usize, 0usize, 0usize);
+    let mut rank = 0usize;
+    for result in groups.iter().flat_map(|g| g.results.iter()) {
+        if rank >= MAX_DIFF_SCAN_ROWS {
+            unscanned = unscanned.saturating_add(1);
+            continue;
+        }
+        let this_rank = rank;
+        rank += 1;
+        if result.id.is_empty()
+            || result.id.chars().take(MAX_DIFF_ID_CHARS + 1).count() > MAX_DIFF_ID_CHARS
+        {
+            invalid = invalid.saturating_add(1);
+            continue;
+        }
+        let key = (result.kind, result.id.clone());
+        if map.contains_key(&key) {
+            duplicates = duplicates.saturating_add(1);
+            continue;
+        }
+        if head.is_none() {
+            head = Some(key.clone());
+        }
+        map.insert(key, (this_rank, result.score));
+    }
+    (map, head, (duplicates, invalid, unscanned))
+}
+
+/// Diff two result sets (`before` -> `after`). Deterministic:
+/// counts do not depend on hash iteration order, per-kind
+/// rows follow [`ResultKind::ALL`], and duplicate identities
+/// resolve first-wins on each side. Each side scans at most
+/// [`MAX_DIFF_SCAN_ROWS`] rows, so the work is bounded and
+/// linear in the capped input — no quadratic rescans.
+pub fn diff_result_groups(before: &[ResultGroup], after: &[ResultGroup]) -> ResultSetDiff {
+    let (old, old_head, (dup_old, inv_old, unsc_old)) = diff_index(before);
+    let (new, new_head, (dup_new, inv_new, unsc_new)) = diff_index(after);
+    let mut diff = ResultSetDiff {
+        head_changed: old_head != new_head,
+        duplicates: dup_old.saturating_add(dup_new),
+        invalid: inv_old.saturating_add(inv_new),
+        unscanned: unsc_old.saturating_add(unsc_new),
+        by_kind: ResultKind::ALL
+            .iter()
+            .map(|k| KindDiff {
+                kind: Some(*k),
+                ..KindDiff::default()
+            })
+            .collect(),
+        ..ResultSetDiff::default()
+    };
+    let bump = |diff: &mut ResultSetDiff, kind: ResultKind, f: fn(&mut KindDiff)| {
+        if let Some(row) = diff.by_kind.iter_mut().find(|r| r.kind == Some(kind)) {
+            f(row);
+        }
+    };
+    for (key, (new_rank, new_score)) in &new {
+        match old.get(key) {
+            None => {
+                diff.added = diff.added.saturating_add(1);
+                bump(&mut diff, key.0, |r| r.added = r.added.saturating_add(1));
+            }
+            Some((old_rank, old_score)) => {
+                diff.kept = diff.kept.saturating_add(1);
+                bump(&mut diff, key.0, |r| r.kept = r.kept.saturating_add(1));
+                if old_rank != new_rank {
+                    diff.moved = diff.moved.saturating_add(1);
+                    diff.max_rank_shift = diff.max_rank_shift.max(old_rank.abs_diff(*new_rank));
+                    bump(&mut diff, key.0, |r| r.moved = r.moved.saturating_add(1));
+                }
+                if old_score != new_score {
+                    diff.score_changed = diff.score_changed.saturating_add(1);
+                    diff.max_score_delta = diff.max_score_delta.max(old_score.abs_diff(*new_score));
+                    bump(&mut diff, key.0, |r| {
+                        r.score_changed = r.score_changed.saturating_add(1)
+                    });
+                }
+            }
+        }
+    }
+    for key in old.keys() {
+        if !new.contains_key(key) {
+            diff.removed = diff.removed.saturating_add(1);
+            bump(&mut diff, key.0, |r| {
+                r.removed = r.removed.saturating_add(1)
+            });
+        }
+    }
+    diff
+}
+
+#[cfg(test)]
+mod notify_search_session_scope_tests {
+    use super::*;
+    fn row(kind: ResultKind, id: &str, score: u32) -> SearchResult {
+        SearchResult {
+            kind,
+            id: id.into(),
+            title: "secret-title".into(),
+            subtitle: "secret-sub".into(),
+            score,
+            highlights: Vec::new(),
+            intent: Intent::LaunchApp { id: id.into() },
+        }
+    }
+    fn group(kind: ResultKind, results: Vec<SearchResult>) -> ResultGroup {
+        let total = results.len();
+        ResultGroup {
+            kind,
+            results,
+            total,
+        }
+    }
+    #[test]
+    fn diff_counts_added_removed_moved_rescored() {
+        let before = vec![
+            group(
+                ResultKind::App,
+                vec![row(ResultKind::App, "a", 10), row(ResultKind::App, "b", 9)],
+            ),
+            group(ResultKind::Recent, vec![row(ResultKind::Recent, "r", 5)]),
+        ];
+        let after = vec![
+            group(
+                ResultKind::App,
+                vec![row(ResultKind::App, "b", 12), row(ResultKind::App, "c", 8)],
+            ),
+            group(ResultKind::Recent, vec![row(ResultKind::Recent, "r", 5)]),
+        ];
+        let diff = diff_result_groups(&before, &after);
+        assert_eq!((diff.added, diff.removed, diff.kept), (1, 1, 2));
+        assert_eq!((diff.moved, diff.score_changed), (1, 1));
+        assert_eq!(diff.max_rank_shift, 1);
+        assert_eq!(diff.max_score_delta, 3);
+        assert!(diff.head_changed);
+        assert!(!diff.is_unchanged());
+        assert!(!diff.summary().contains("secret"));
+        let apps = diff.by_kind[0];
+        assert_eq!((apps.added, apps.removed, apps.kept), (1, 1, 1));
+        assert!(diff_result_groups(&before, &before).is_unchanged());
+    }
+    #[test]
+    fn diff_duplicates_first_wins_and_invalid_counted() {
+        let before = vec![group(
+            ResultKind::App,
+            vec![
+                row(ResultKind::App, "a", 10),
+                row(ResultKind::App, "a", 99),
+                row(ResultKind::App, "", 1),
+                row(ResultKind::App, &"x".repeat(MAX_DIFF_ID_CHARS + 1), 1),
+            ],
+        )];
+        let after = vec![group(ResultKind::App, vec![row(ResultKind::App, "a", 10)])];
+        let diff = diff_result_groups(&before, &after);
+        assert_eq!((diff.duplicates, diff.invalid), (1, 2));
+        assert_eq!((diff.kept, diff.score_changed), (1, 0));
+        assert!(!diff.head_changed);
+    }
+    #[test]
+    fn diff_flood_is_bounded() {
+        let rows: Vec<SearchResult> = (0..(MAX_DIFF_SCAN_ROWS + 250))
+            .map(|i| row(ResultKind::App, &format!("app{i}"), i as u32))
+            .collect();
+        let flooded = vec![group(ResultKind::App, rows)];
+        let diff = diff_result_groups(&flooded, &[]);
+        assert_eq!(diff.removed, MAX_DIFF_SCAN_ROWS);
+        assert_eq!(diff.unscanned, 250);
+        assert!(diff_result_groups(&[], &[]).is_unchanged());
+    }
+}

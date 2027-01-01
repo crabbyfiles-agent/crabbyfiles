@@ -2486,3 +2486,258 @@ mod tests {
         assert!(text.contains("app\tBrowser\n"), "{text:?}");
     }
 }
+
+// ---------------------------------------------------------------- loop health digest
+
+/// Most cumulative snapshots one health digest examines.
+/// Snapshots come from a status seam a crashed or hostile
+/// writer could flood, so the scan is capped and the tail
+/// reported as unscanned instead of silently dropped.
+pub const MAX_HEALTH_SAMPLES: usize = 1_024;
+
+/// Coarse health grade for a [`LoopHealthDigest`], decided
+/// by integer ratios only (no floats, no thresholds that
+/// drift with sample size).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoopHealth {
+    /// No usable samples (empty input, or zero ticks).
+    NoData,
+    /// Ticks ran with no failures or seam errors.
+    Healthy,
+    /// Some failures/errors, but under half of outcomes.
+    Degraded,
+    /// Failures/errors at or over half of outcomes, or
+    /// failures with no successful execution at all.
+    Failing,
+}
+
+impl LoopHealth {
+    pub fn label(self) -> &'static str {
+        match self {
+            LoopHealth::NoData => "no data",
+            LoopHealth::Healthy => "healthy",
+            LoopHealth::Degraded => "degraded",
+            LoopHealth::Failing => "failing",
+        }
+    }
+}
+
+/// Counts-only digest over a sequence of cumulative
+/// [`LoopSummary`] snapshots (oldest first), for a status
+/// surface or a support bundle: how much work the loop did
+/// between snapshots, whether counters ever reset (a
+/// restart), and whether reported wake delays stayed inside
+/// the clamp `run_loop` applies. No paths, app names, or
+/// family detail — counters and categories only.
+///
+/// Honest limits: this reads snapshots the caller supplies;
+/// it does not run the loop, read the status file, or prove
+/// liveness. A writer that stops publishing simply stops
+/// adding samples, which this digest cannot distinguish
+/// from a quiet-but-healthy loop.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LoopHealthDigest {
+    pub samples: usize,
+    /// Snapshots past [`MAX_HEALTH_SAMPLES`], not examined.
+    pub unscanned: usize,
+    /// Counter decreases seen between consecutive samples
+    /// (one per sample where any counter went backwards).
+    pub resets: usize,
+    pub ticks: u64,
+    pub executed: u64,
+    pub refusals: u64,
+    pub failures: u64,
+    pub family_blocks: u64,
+    pub status_errors: u64,
+    /// Samples reporting a wake delay.
+    pub wake_samples: usize,
+    /// Samples reporting no wake delay.
+    pub wake_missing: usize,
+    /// Reported delays outside `1..=wake_cap` — values
+    /// `run_loop` would have clamped, so their presence
+    /// means the snapshot did not come from this loop's
+    /// clamp or the cap changed between runs.
+    pub wake_anomalies: usize,
+    pub wake_min_secs: Option<i64>,
+    pub wake_max_secs: Option<i64>,
+    /// Mean reported delay, integer seconds (saturating sum).
+    pub wake_mean_secs: Option<i64>,
+    /// Projected wakes per hour at the mean delay, capped
+    /// at 3600 (a 1s mean). `None` with no wake samples.
+    pub wakes_per_hour: Option<u64>,
+    pub health: Option<LoopHealth>,
+}
+
+impl LoopHealthDigest {
+    /// One bounded counts-only line.
+    pub fn summary_line(&self) -> String {
+        let health = self.health.unwrap_or(LoopHealth::NoData).label();
+        format!(
+            "loop {health}: {} ticks, {} executed, {} refused, {} failed, {} resets",
+            self.ticks, self.executed, self.refusals, self.failures, self.resets
+        )
+    }
+}
+
+/// Digest cumulative `samples` under `options` (only the
+/// wake cap is consulted, with `run_loop`'s at-least-1
+/// clamp). Deltas are summed per step with saturating
+/// arithmetic: a counter that decreases counts as a reset
+/// and contributes its new value (work done since the
+/// restart), never a wrapped-around huge delta. At most
+/// [`MAX_HEALTH_SAMPLES`] samples are examined.
+pub fn summarize_loop_health(samples: &[LoopSummary], options: &LoopOptions) -> LoopHealthDigest {
+    let wake_cap = options.wake_cap_secs.max(1);
+    let scanned = samples.len().min(MAX_HEALTH_SAMPLES);
+    let mut digest = LoopHealthDigest {
+        samples: scanned,
+        unscanned: samples.len().saturating_sub(MAX_HEALTH_SAMPLES),
+        health: Some(LoopHealth::NoData),
+        ..LoopHealthDigest::default()
+    };
+    let mut wake_sum: i64 = 0;
+    let mut previous: Option<&LoopSummary> = None;
+    for sample in samples.iter().take(MAX_HEALTH_SAMPLES) {
+        // (current, previous, accumulator) per counter.
+        let counters: [(u64, u64); 6] = match previous {
+            None => [
+                (sample.ticks, 0),
+                (sample.executed, 0),
+                (sample.refusals, 0),
+                (sample.failures, 0),
+                (sample.family_blocks, 0),
+                (sample.status_errors, 0),
+            ],
+            Some(prev) => [
+                (sample.ticks, prev.ticks),
+                (sample.executed, prev.executed),
+                (sample.refusals, prev.refusals),
+                (sample.failures, prev.failures),
+                (sample.family_blocks, prev.family_blocks),
+                (sample.status_errors, prev.status_errors),
+            ],
+        };
+        if previous.is_some() && counters.iter().any(|(cur, prev)| cur < prev) {
+            digest.resets = digest.resets.saturating_add(1);
+        }
+        let mut totals = [
+            &mut digest.ticks,
+            &mut digest.executed,
+            &mut digest.refusals,
+            &mut digest.failures,
+            &mut digest.family_blocks,
+            &mut digest.status_errors,
+        ];
+        for ((cur, prev), total) in counters.iter().zip(totals.iter_mut()) {
+            let delta = if cur >= prev { cur - prev } else { *cur };
+            **total = total.saturating_add(delta);
+        }
+        match sample.last_next_wake_delay_secs {
+            None => digest.wake_missing = digest.wake_missing.saturating_add(1),
+            Some(delay) => {
+                digest.wake_samples = digest.wake_samples.saturating_add(1);
+                if !(1..=wake_cap).contains(&delay) {
+                    digest.wake_anomalies = digest.wake_anomalies.saturating_add(1);
+                }
+                digest.wake_min_secs = Some(match digest.wake_min_secs {
+                    Some(min) => min.min(delay),
+                    None => delay,
+                });
+                digest.wake_max_secs = Some(match digest.wake_max_secs {
+                    Some(max) => max.max(delay),
+                    None => delay,
+                });
+                wake_sum = wake_sum.saturating_add(delay);
+            }
+        }
+        previous = Some(sample);
+    }
+    if digest.wake_samples > 0 {
+        let mean = wake_sum / digest.wake_samples as i64;
+        digest.wake_mean_secs = Some(mean);
+        digest.wakes_per_hour = Some(if mean <= 1 {
+            3_600
+        } else {
+            (3_600 / mean as u64).min(3_600)
+        });
+    }
+    let bad = digest.failures.saturating_add(digest.status_errors);
+    let outcomes = digest
+        .executed
+        .saturating_add(digest.refusals)
+        .saturating_add(bad);
+    digest.health = Some(if digest.ticks == 0 {
+        LoopHealth::NoData
+    } else if bad == 0 {
+        LoopHealth::Healthy
+    } else if outcomes > 0 && bad.saturating_mul(2) < outcomes {
+        LoopHealth::Degraded
+    } else {
+        LoopHealth::Failing
+    });
+    digest
+}
+
+#[cfg(test)]
+mod notify_search_session_scope_tests {
+    use super::*;
+    fn sample(ticks: u64, executed: u64, failures: u64, wake: Option<i64>) -> LoopSummary {
+        LoopSummary {
+            ticks,
+            executed,
+            failures,
+            last_next_wake_delay_secs: wake,
+            ..LoopSummary::default()
+        }
+    }
+    #[test]
+    fn health_deltas_and_wake_stats() {
+        let samples = vec![
+            sample(10, 4, 0, Some(60)),
+            sample(25, 9, 1, Some(30)),
+            sample(40, 15, 1, None),
+        ];
+        let digest = summarize_loop_health(&samples, &LoopOptions::default());
+        assert_eq!(
+            (digest.ticks, digest.executed, digest.failures),
+            (40, 15, 1)
+        );
+        assert_eq!(digest.resets, 0);
+        assert_eq!((digest.wake_samples, digest.wake_missing), (2, 1));
+        assert_eq!(digest.wake_min_secs, Some(30));
+        assert_eq!(digest.wake_max_secs, Some(60));
+        assert_eq!(digest.wake_mean_secs, Some(45));
+        assert_eq!(digest.wakes_per_hour, Some(80));
+        assert_eq!(digest.health, Some(LoopHealth::Degraded));
+        assert!(digest.summary_line().contains("degraded"));
+    }
+    #[test]
+    fn health_resets_anomalies_and_failing() {
+        let samples = vec![sample(100, 50, 40, Some(0)), sample(5, 1, 4, Some(9_999))];
+        let digest = summarize_loop_health(&samples, &LoopOptions::default());
+        assert_eq!(digest.resets, 1);
+        assert_eq!(
+            (digest.ticks, digest.executed, digest.failures),
+            (105, 51, 44)
+        );
+        assert_eq!(digest.wake_anomalies, 2);
+        assert_eq!(digest.health, Some(LoopHealth::Degraded));
+        let failing = summarize_loop_health(&[sample(3, 0, 3, Some(60))], &LoopOptions::default());
+        assert_eq!(failing.health, Some(LoopHealth::Failing));
+        let healthy = summarize_loop_health(&[sample(3, 2, 0, Some(60))], &LoopOptions::default());
+        assert_eq!(healthy.health, Some(LoopHealth::Healthy));
+    }
+    #[test]
+    fn health_flood_and_empty_are_bounded() {
+        let samples: Vec<LoopSummary> = (0..(MAX_HEALTH_SAMPLES as u64 + 100))
+            .map(|i| sample(i, i, 0, Some(i64::MAX)))
+            .collect();
+        let digest = summarize_loop_health(&samples, &LoopOptions::default());
+        assert_eq!(digest.samples, MAX_HEALTH_SAMPLES);
+        assert_eq!(digest.unscanned, 100);
+        assert_eq!(digest.wake_anomalies, MAX_HEALTH_SAMPLES);
+        let empty = summarize_loop_health(&[], &LoopOptions::default());
+        assert_eq!(empty.health, Some(LoopHealth::NoData));
+        assert_eq!(empty.wakes_per_hour, None);
+    }
+}
