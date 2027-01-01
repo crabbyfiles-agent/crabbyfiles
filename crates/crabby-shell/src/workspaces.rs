@@ -333,19 +333,15 @@ impl WorkspaceManager {
     }
 }
 
-/// Most workspace digests one call builds. The shell creates
-/// at most 9 workspaces; a restored/forged model with more is
-/// reported truncated rather than scanned without bound.
+/// Most workspace digests one call builds (the shell creates
+/// at most 9; a forged model with more reports truncated).
 pub const MAX_WORKSPACE_DIGESTS: usize = 64;
-/// Most windows (or MRU entries) a digest/prune scan reads.
-/// Past this, digests say `truncated` and prune plans fail
-/// closed (empty) instead of guessing a workspace is empty.
+/// Most windows/MRU entries a digest/prune scan reads. Past
+/// this, digests say `truncated` and prune plans fail closed.
 pub const MAX_WORKSPACE_SCAN: usize = 4_096;
-/// Most distinct app labels kept per workspace digest.
 pub const MAX_DIGEST_APPS: usize = 16;
-/// App/workspace labels in a digest are capped to this many
-/// chars; the model sanitises titles, but a forged model must
-/// not make a chip label (or its clone) unbounded.
+/// Digest labels are capped to this many chars, so a forged
+/// model cannot make a chip label (or its clone) unbounded.
 pub const MAX_DIGEST_LABEL_CHARS: usize = 64;
 
 fn capped_label(text: &str) -> String {
@@ -362,34 +358,24 @@ fn capped_label(text: &str) -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkspaceDigest {
     pub index: usize,
-    /// Workspace name, capped to [`MAX_DIGEST_LABEL_CHARS`].
     pub name: String,
     /// Shown on the primary monitor (the shell's current).
     pub is_current: bool,
     /// Shown on any monitor.
     pub is_shown: bool,
-    /// Non-sticky windows resident here (duplicate window ids
-    /// in a forged model count once, first report wins).
+    /// Non-sticky resident windows (duplicate ids count once).
     pub window_count: usize,
-    /// Sticky windows, visible here as everywhere.
     pub sticky_count: usize,
-    /// Resident minimized windows.
     pub minimized_count: usize,
     /// Urgent windows visible here (resident + sticky).
     pub urgent_count: usize,
-    /// The focused window is resident here (a focused sticky
-    /// window belongs to no single workspace).
+    /// The focused window is resident here.
     pub focused_here: bool,
-    /// Most recently focused resident window, else the first
-    /// resident in snapshot order; `None` when empty.
+    /// Most recently focused resident, else first resident.
     pub representative: Option<u64>,
-    /// Distinct resident app labels, sorted, capped at
-    /// [`MAX_DIGEST_APPS`] labels of [`MAX_DIGEST_LABEL_CHARS`]
-    /// chars each.
+    /// Distinct resident app labels, sorted and capped.
     pub apps: Vec<String>,
-    /// A scan/app cap was hit: counts may omit windows or
-    /// apps past the cap. Never set for a model the shell
-    /// itself built.
+    /// A cap was hit: counts may omit windows/apps past it.
     pub truncated: bool,
 }
 
@@ -770,7 +756,7 @@ mod digest_prune_tests {
         m.add_window(103, "Browser", "browser", Some(1));
         m.add_window(104, "Notes", "notes", None); // sticky
         m.focus(102);
-        m.set_minimized(102, true);
+        m.set_minimized(101, true);
         m.set_urgent(103);
         m.set_urgent(104);
         m

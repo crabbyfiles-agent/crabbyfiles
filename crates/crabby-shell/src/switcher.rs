@@ -1361,14 +1361,10 @@ impl SwitcherSession {
 }
 
 /// Most preview requests one [`PreviewPlan`] may carry, however
-/// large a budget the caller asks for: a strip never shows more
-/// than a few rows, and prefetching hundreds of thumbnails for
-/// tiles nobody will reach is compositor work spent for nothing.
+/// large a budget the caller asks for.
 pub const MAX_PREVIEW_REQUESTS: usize = 64;
-/// Most already-cached ids a preview plan honours from the
-/// caller's list. Beyond this the list is ignored (those tiles
-/// are simply requested again), so a hostile or stale cache
-/// listing cannot turn planning into an unbounded scan.
+/// Most already-cached ids a preview plan honours; beyond this
+/// the list is ignored, so planning work stays bounded.
 pub const MAX_CACHED_PREVIEW_IDS: usize = 1_024;
 
 /// Why a tile's preview is wanted, most urgent first. The
@@ -1377,16 +1373,12 @@ pub const MAX_CACHED_PREVIEW_IDS: usize = 1_024;
 /// [`PreviewPlan::deferred`], not lost.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreviewPriority {
-    /// The tile the user is about to commit to.
     Selected,
-    /// On screen in the strip right now.
     Visible,
-    /// Just outside the visible window: the tiles one more
-    /// Tab/scroll step would reveal.
+    /// Just outside the visible window (next page).
     Adjacent,
     /// Off-screen but asking for attention.
     Urgent,
-    /// Everything else, in tile (MRU) order.
     Background,
 }
 
@@ -1410,14 +1402,10 @@ pub struct PreviewRequest {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreviewPlan {
     pub requests: Vec<PreviewRequest>,
-    /// Eligible tiles left out only because the budget ran
-    /// out. Zero when thumbnails are off (nothing is owed).
+    /// Eligible tiles left out only because the budget ran out.
     pub deferred: usize,
-    /// Tiles skipped because the caller already holds their
-    /// preview.
     pub skipped_cached: usize,
-    /// False when the thumbnail preference is off: the plan
-    /// is empty by design, not by failure.
+    /// False when thumbnails are off: empty by design.
     pub thumbnails_enabled: bool,
 }
 

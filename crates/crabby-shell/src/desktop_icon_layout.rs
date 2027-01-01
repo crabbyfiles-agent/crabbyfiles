@@ -1282,7 +1282,7 @@ mod group_move_tests {
         assert_eq!(l.cell_of("b"), Some(Cell { col: 1, row: 0 }), "b untouched");
         // Icon removed since planning.
         let mut l = layout();
-        let plan = l.plan_group_move(&["a"], 1, 0).unwrap();
+        let plan = l.plan_group_move(&["a"], 0, 1).unwrap();
         l.remove("a");
         assert_eq!(l.apply_group_move(&plan), Err(LayoutError::UnknownIcon));
         // Grid shrank so the target is now outside.
