@@ -3910,3 +3910,381 @@ mod chief0741_tests {
         assert_eq!(ph.entries().len(), 1);
     }
 }
+
+// ---------- scope: coverage / privacy digests, history ranking ----------
+
+/// Bounded summary of what the file index would cover, for a
+/// settings header or an agent pre-flight. Counts only the
+/// first [`MAX_INDEX_ROOTS`] roots / [`MAX_INDEX_EXCLUSIONS`]
+/// exclusions (the same window `classify` consults); anything
+/// beyond is reported as truncated, never silently counted.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IndexCoverageDigest {
+    pub index_enabled: bool,
+    pub roots_considered: usize,
+    pub roots_truncated: usize,
+    pub enabled_roots: usize,
+    pub disabled_roots: usize,
+    pub recursive_roots: usize,
+    pub content_roots: usize,
+    /// Enabled roots made redundant by an enabled recursive
+    /// ancestor with at least the same content coverage, plus
+    /// exact duplicates. Bounded, in configured order.
+    pub redundant_roots: Vec<String>,
+    pub exclusions_considered: usize,
+    pub exclusions_truncated: usize,
+    pub path_exclusions: usize,
+    pub glob_exclusions: usize,
+    pub extension_exclusions: usize,
+    pub name_exclusions: usize,
+    /// Roots/exclusions skipped as unjudgeable (empty, over the
+    /// char caps, or carrying control characters).
+    pub invalid_entries: usize,
+    pub headline: String,
+}
+
+pub fn index_coverage_digest(index: &IndexSettings) -> IndexCoverageDigest {
+    let mut d = IndexCoverageDigest {
+        index_enabled: index.enabled,
+        roots_truncated: index.roots.len().saturating_sub(MAX_INDEX_ROOTS),
+        exclusions_truncated: index.exclusions.len().saturating_sub(MAX_INDEX_EXCLUSIONS),
+        ..Default::default()
+    };
+    // Judge only bounded, control-free paths; normalizing a
+    // forged megabyte path would allocate before any cap.
+    let mut judged: Vec<(&IndexRoot, String)> = Vec::new();
+    for root in index.roots.iter().take(MAX_INDEX_ROOTS) {
+        d.roots_considered += 1;
+        if root.path.is_empty()
+            || root.path.chars().take(MAX_INDEX_PATH_CHARS + 1).count() > MAX_INDEX_PATH_CHARS
+            || has_control(&root.path)
+        {
+            d.invalid_entries += 1;
+            continue;
+        }
+        if root.enabled {
+            d.enabled_roots += 1;
+            if root.recursive {
+                d.recursive_roots += 1;
+            }
+            if root.index_content {
+                d.content_roots += 1;
+            }
+        } else {
+            d.disabled_roots += 1;
+        }
+        judged.push((root, normalize_path(&root.path)));
+    }
+    for (i, (root, path)) in judged.iter().enumerate() {
+        if !root.enabled || d.redundant_roots.len() >= 16 {
+            continue;
+        }
+        let redundant = judged.iter().enumerate().any(|(j, (other, other_path))| {
+            other.enabled
+                && ((j < i && other_path == path)
+                    || (other_path != path
+                        && other.recursive
+                        && (!root.index_content || other.index_content)
+                        && path_is_within_normalized(path, other_path)))
+        });
+        if redundant {
+            d.redundant_roots
+                .push(bounded_text(path, MAX_INDEX_PATH_CHARS));
+        }
+    }
+    for ex in index.exclusions.iter().take(MAX_INDEX_EXCLUSIONS) {
+        d.exclusions_considered += 1;
+        if ex.pattern.is_empty()
+            || ex
+                .pattern
+                .chars()
+                .take(MAX_EXCLUSION_PATTERN_CHARS + 1)
+                .count()
+                > MAX_EXCLUSION_PATTERN_CHARS
+            || has_control(&ex.pattern)
+        {
+            d.invalid_entries += 1;
+            continue;
+        }
+        match ex.kind {
+            ExclusionKind::Path => d.path_exclusions += 1,
+            ExclusionKind::Glob => d.glob_exclusions += 1,
+            ExclusionKind::Extension => d.extension_exclusions += 1,
+            ExclusionKind::Name => d.name_exclusions += 1,
+        }
+    }
+    d.headline = if !d.index_enabled {
+        "File index is off".to_string()
+    } else if d.enabled_roots == 0 {
+        "File index is on, but no root is enabled".to_string()
+    } else {
+        format!(
+            "{} enabled root(s), {} exclusion(s)",
+            d.enabled_roots,
+            d.path_exclusions + d.glob_exclusions + d.extension_exclusions + d.name_exclusions
+        )
+    };
+    d
+}
+
+/// How far a query or snippet can travel under current settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SearchEgressLevel {
+    /// Nothing leaves the device without a per-query approval.
+    LocalOnly,
+    /// Something can leave, but only after asking each time.
+    AskFirst,
+    /// A standing setting lets queries/snippets leave unasked.
+    SharesByDefault,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchPrivacyDigest {
+    pub level: SearchEgressLevel,
+    pub web_can_share: bool,
+    pub agent_can_receive: bool,
+    pub snippets_can_leave: bool,
+    pub live_suggestions: bool,
+    pub history_recorded: bool,
+    pub audit_records_paths: bool,
+    /// Ordered, static explanations; never echoes user text.
+    pub notes: Vec<&'static str>,
+}
+
+pub fn search_privacy_digest(settings: &SearchSettings) -> SearchPrivacyDigest {
+    let web_live = settings.web.enabled && settings.web.provider != WebProvider::None;
+    let agent_live =
+        settings.semantic.mode == SemanticMode::AgentAssisted && settings.agent.enabled;
+    let mut level = SearchEgressLevel::LocalOnly;
+    let mut notes = Vec::new();
+    if web_live {
+        match settings.web.share_query {
+            QuerySharing::Never => notes.push("Web provider set, but queries are never shared"),
+            QuerySharing::AskEachTime => {
+                level = level.max(SearchEgressLevel::AskFirst);
+                notes.push("Web queries ask before sharing");
+            }
+            QuerySharing::Allowed => {
+                level = SearchEgressLevel::SharesByDefault;
+                notes.push("Web queries are shared by default");
+            }
+        }
+        if settings.web.search_suggestions {
+            notes.push("Live suggestions send partial queries as you type");
+            if settings.web.share_query == QuerySharing::Allowed {
+                level = SearchEgressLevel::SharesByDefault;
+            }
+        }
+        if settings.web.personalized_results {
+            notes.push("Web results are personalized");
+        }
+    }
+    if agent_live {
+        if settings.semantic.ask_before_agent_query {
+            level = level.max(SearchEgressLevel::AskFirst);
+            notes.push("Agent search asks before each query");
+        } else {
+            level = SearchEgressLevel::SharesByDefault;
+            notes.push("Agent search runs without asking");
+        }
+        if settings.semantic.send_snippets_to_agent {
+            notes.push("Matched content snippets can go to the agent");
+            if !settings.semantic.redact_secrets {
+                notes.push("Snippet redaction is off");
+            }
+        }
+    }
+    let history_recorded =
+        settings.history.record_queries && !settings.history.private_mode_by_default;
+    if history_recorded {
+        notes.push("Search history is recorded on this device");
+    }
+    let audit_records_paths = settings.audit.enabled && settings.audit.log_file_paths;
+    if audit_records_paths {
+        notes.push("Audit log records file paths on this device");
+    }
+    if notes.is_empty() {
+        notes.push("Search stays on this device");
+    }
+    SearchPrivacyDigest {
+        level,
+        web_can_share: web_live && settings.web.share_query != QuerySharing::Never,
+        agent_can_receive: agent_live,
+        snippets_can_leave: agent_live && settings.semantic.send_snippets_to_agent,
+        live_suggestions: web_live && settings.web.search_suggestions,
+        history_recorded,
+        audit_records_paths,
+        notes,
+    }
+}
+
+/// One ranked history suggestion for a search box dropdown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistorySuggestion {
+    pub query: String,
+    pub source: SearchSource,
+    pub score: u32,
+    pub result_count: u32,
+}
+
+/// Rank recorded queries against a typed prefix: exact and
+/// prefix matches first, then substring matches, fresher
+/// entries and queries that actually found something ahead
+/// within a band. Deterministic (score, then recency order,
+/// then query text); scans at most 4,096 entries and returns
+/// at most 64 suggestions whatever `limit` asks for.
+pub fn rank_history_suggestions(
+    history: &SearchHistory,
+    prefix: &str,
+    limit: usize,
+) -> Vec<HistorySuggestion> {
+    let needle: String = prefix
+        .trim()
+        .chars()
+        .take(512)
+        .collect::<String>()
+        .to_lowercase();
+    let mut scored: Vec<(u32, usize, HistorySuggestion)> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for (pos, entry) in history.entries().iter().take(4096).enumerate() {
+        let query: String = entry.query.trim().chars().take(512).collect();
+        if query.is_empty() || !seen.insert(query.to_lowercase()) {
+            continue;
+        }
+        let folded = query.to_lowercase();
+        let band: u32 = if needle.is_empty() {
+            100
+        } else if folded == needle {
+            400
+        } else if folded.starts_with(&needle) {
+            300
+        } else if folded.split_whitespace().any(|w| w.starts_with(&needle)) {
+            200
+        } else if folded.contains(&needle) {
+            100
+        } else {
+            continue;
+        };
+        // Recency decays over the scanned window; result count
+        // is bucketed so one huge count cannot swamp the band.
+        let recency = 64u32.saturating_sub((pos / 64) as u32);
+        let found = match entry.result_count {
+            0 => 0,
+            1..=9 => 4,
+            10..=99 => 8,
+            _ => 12,
+        };
+        let opened = if entry.opened_path.is_some() { 6 } else { 0 };
+        let score = band + recency + found + opened;
+        scored.push((
+            score,
+            pos,
+            HistorySuggestion {
+                query,
+                source: entry.source,
+                score,
+                result_count: entry.result_count,
+            },
+        ));
+    }
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then(a.1.cmp(&b.1))
+            .then(a.2.query.cmp(&b.2.query))
+    });
+    scored
+        .into_iter()
+        .take(limit.min(64))
+        .map(|(_, _, s)| s)
+        .collect()
+}
+
+#[cfg(test)]
+mod sst_scope_tests {
+    use super::*;
+
+    #[test]
+    fn sst_coverage_digest_counts_and_redundancy() {
+        let mut index = IndexSettings::default();
+        index.roots.push(IndexRoot::new("~/Documents/Projects"));
+        index.roots.push(IndexRoot::new("~/Documents"));
+        let mut off = IndexRoot::new("/mnt/archive");
+        off.enabled = false;
+        index.roots.push(off);
+        let d = index_coverage_digest(&index);
+        assert_eq!(d.enabled_roots, 5);
+        assert_eq!(d.disabled_roots, 1);
+        assert!(d
+            .redundant_roots
+            .contains(&"~/Documents/Projects".to_string()));
+        assert!(d.redundant_roots.contains(&"~/Documents".to_string()));
+        assert_eq!(d.name_exclusions, 3);
+        assert_eq!(d.extension_exclusions, 2);
+        assert!(d.headline.contains("5 enabled"));
+    }
+
+    #[test]
+    fn sst_coverage_digest_bounds_hostile_entries() {
+        let mut index = IndexSettings::default();
+        index.roots = (0..MAX_INDEX_ROOTS + 10)
+            .map(|i| IndexRoot::new(&format!("/r{i}")))
+            .collect();
+        index.roots[0].path = "x".repeat(MAX_INDEX_PATH_CHARS + 5);
+        index.exclusions = vec![Exclusion {
+            kind: ExclusionKind::Glob,
+            pattern: "y".repeat(MAX_EXCLUSION_PATTERN_CHARS + 5),
+        }];
+        let d = index_coverage_digest(&index);
+        assert_eq!(d.roots_considered, MAX_INDEX_ROOTS);
+        assert_eq!(d.roots_truncated, 10);
+        assert_eq!(d.invalid_entries, 2);
+        assert_eq!(d.glob_exclusions, 0);
+    }
+
+    #[test]
+    fn sst_privacy_digest_levels() {
+        let mut s = SearchSettings::default();
+        assert_eq!(
+            search_privacy_digest(&s).level,
+            SearchEgressLevel::LocalOnly
+        );
+        s.web.enabled = true;
+        assert_eq!(search_privacy_digest(&s).level, SearchEgressLevel::AskFirst);
+        s.web.share_query = QuerySharing::Allowed;
+        let d = search_privacy_digest(&s);
+        assert_eq!(d.level, SearchEgressLevel::SharesByDefault);
+        assert!(d.web_can_share && !d.snippets_can_leave);
+        s.web.enabled = false;
+        s.semantic.mode = SemanticMode::AgentAssisted;
+        s.semantic.send_snippets_to_agent = true;
+        let d = search_privacy_digest(&s);
+        assert_eq!(d.level, SearchEgressLevel::AskFirst);
+        assert!(d.snippets_can_leave);
+    }
+
+    #[test]
+    fn sst_history_suggestions_rank_and_dedupe() {
+        let settings = HistorySettings::default();
+        let mut h = SearchHistory::default();
+        for (q, n) in [("budget notes", 3), ("Budget", 0), ("my budget plan", 50)] {
+            assert!(h.record(
+                &settings,
+                false,
+                SearchHistoryEntry {
+                    query: q.into(),
+                    unix_secs: 1,
+                    source: SearchSource::Files,
+                    result_count: n,
+                    opened_path: None,
+                },
+            ));
+        }
+        let out = rank_history_suggestions(&h, "budget", 10);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].query, "Budget");
+        assert_eq!(out[1].query, "budget notes");
+        assert_eq!(out[2].query, "my budget plan");
+        assert!(rank_history_suggestions(&h, "zzz", 10).is_empty());
+        assert!(rank_history_suggestions(&h, "budget", 0).is_empty());
+    }
+}

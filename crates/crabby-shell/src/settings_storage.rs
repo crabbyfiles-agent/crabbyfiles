@@ -4684,3 +4684,348 @@ mod storage_hardening_tests {
         );
     }
 }
+
+// ---------- scope: pressure digest, cleanup goal plan, scan diff ----------
+
+fn pressure_rank(p: SpacePressure) -> u8 {
+    match p {
+        SpacePressure::Ok => 0,
+        SpacePressure::Watch => 1,
+        SpacePressure::Low => 2,
+        SpacePressure::Critical => 3,
+    }
+}
+
+/// Fleet-wide space picture over sampled volumes, for a
+/// settings header: worst pressure wins, unknown-usage and
+/// pseudo/network mounts are counted honestly instead of
+/// being folded into disk totals.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VolumePressureDigest {
+    pub volumes_considered: usize,
+    pub volumes_truncated: usize,
+    pub with_usage: usize,
+    pub unknown_usage: usize,
+    pub read_only: usize,
+    pub network: usize,
+    pub tmpfs: usize,
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+    pub available_bytes: u64,
+    pub worst_pressure: Option<SpacePressure>,
+    /// Bounded mount point of the most-pressured volume with
+    /// known usage (ties: least available bytes, then path).
+    pub tightest_mount: Option<String>,
+    pub headline: String,
+}
+
+pub fn volume_pressure_digest(volumes: &[Volume]) -> VolumePressureDigest {
+    let mut d = VolumePressureDigest {
+        volumes_truncated: volumes.len().saturating_sub(MAX_STORAGE_ROWS),
+        ..Default::default()
+    };
+    let mut tightest: Option<(u8, u64, String)> = None;
+    for volume in volumes.iter().take(MAX_STORAGE_ROWS) {
+        d.volumes_considered += 1;
+        if volume.mount.read_only() {
+            d.read_only += 1;
+        }
+        if volume.mount.is_network() {
+            d.network += 1;
+        }
+        if volume.mount.is_tmpfs() {
+            d.tmpfs += 1;
+        }
+        let Some(usage) = volume.usage else {
+            d.unknown_usage += 1;
+            continue;
+        };
+        d.with_usage += 1;
+        d.total_bytes = d.total_bytes.saturating_add(usage.total_bytes);
+        d.used_bytes = d.used_bytes.saturating_add(usage.used_bytes);
+        d.available_bytes = d.available_bytes.saturating_add(usage.available_bytes);
+        let pressure = usage.pressure();
+        if d.worst_pressure
+            .is_none_or(|w| pressure_rank(pressure) > pressure_rank(w))
+        {
+            d.worst_pressure = Some(pressure);
+        }
+        let mount = bounded_render(&volume.mount.mount_point, 256);
+        let key = (pressure_rank(pressure), usage.available_bytes, mount);
+        let better = match &tightest {
+            None => true,
+            Some((rank, avail, path)) => {
+                key.0 > *rank
+                    || (key.0 == *rank && (key.1 < *avail || (key.1 == *avail && key.2 < *path)))
+            }
+        };
+        if better {
+            tightest = Some(key);
+        }
+    }
+    d.tightest_mount = tightest.map(|(_, _, path)| path);
+    d.headline = match (d.with_usage, d.worst_pressure) {
+        (0, _) => "Storage usage unknown".to_string(),
+        (_, Some(p)) => format!(
+            "{} available of {} across {} volume(s); worst: {}",
+            human_bytes(d.available_bytes),
+            human_bytes(d.total_bytes),
+            d.with_usage,
+            p.label()
+        ),
+        _ => "Storage usage unknown".to_string(),
+    };
+    d
+}
+
+/// Ordered plan to free at least `goal_bytes`: safest
+/// recommendations first (safe, then review, then user
+/// files), largest first within a risk band, stopping as
+/// soon as the goal is met so nothing extra is proposed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CleanupGoalPlan {
+    pub goal_bytes: u64,
+    pub planned_bytes: u64,
+    pub goal_met: bool,
+    /// Recommendation ids in execution order (bounded).
+    pub step_ids: Vec<String>,
+    pub safe_bytes: u64,
+    pub confirmation_bytes: u64,
+    pub shortfall_bytes: u64,
+    pub headline: String,
+}
+
+pub fn cleanup_goal_plan(recs: &[Recommendation], goal_bytes: u64) -> CleanupGoalPlan {
+    let mut ordered: Vec<&Recommendation> = recs
+        .iter()
+        .take(256)
+        .filter(|r| r.reclaimable_bytes > 0)
+        .collect();
+    let risk_rank = |r: &Recommendation| match r.risk {
+        Risk::Safe => 0u8,
+        Risk::Review => 1,
+        Risk::Caution => 2,
+    };
+    ordered.sort_by(|a, b| {
+        risk_rank(a)
+            .cmp(&risk_rank(b))
+            .then(b.reclaimable_bytes.cmp(&a.reclaimable_bytes))
+            .then(a.id.cmp(b.id))
+    });
+    let mut plan = CleanupGoalPlan {
+        goal_bytes,
+        ..Default::default()
+    };
+    if goal_bytes == 0 {
+        plan.goal_met = true;
+        plan.headline = "No cleanup needed".to_string();
+        return plan;
+    }
+    for rec in ordered {
+        if plan.planned_bytes >= goal_bytes || plan.step_ids.len() >= 64 {
+            break;
+        }
+        plan.planned_bytes = plan.planned_bytes.saturating_add(rec.reclaimable_bytes);
+        if rec.requires_confirmation() {
+            plan.confirmation_bytes = plan
+                .confirmation_bytes
+                .saturating_add(rec.reclaimable_bytes);
+        } else {
+            plan.safe_bytes = plan.safe_bytes.saturating_add(rec.reclaimable_bytes);
+        }
+        plan.step_ids.push(bounded_render(rec.id, 64));
+    }
+    plan.goal_met = plan.planned_bytes >= goal_bytes;
+    plan.shortfall_bytes = goal_bytes.saturating_sub(plan.planned_bytes);
+    plan.headline = if plan.goal_met {
+        format!(
+            "Free {} in {} step(s) to reach {}",
+            human_bytes(plan.planned_bytes),
+            plan.step_ids.len(),
+            human_bytes(goal_bytes)
+        )
+    } else {
+        format!(
+            "Only {} reclaimable; {} short of {}",
+            human_bytes(plan.planned_bytes),
+            human_bytes(plan.shortfall_bytes),
+            human_bytes(goal_bytes)
+        )
+    };
+    plan
+}
+
+/// Change between two cleanup scans (e.g. before/after a
+/// cleanup run, or week over week). Signed deltas saturate
+/// instead of wrapping on forged byte counts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CleanupScanDiff {
+    pub temp_delta: i64,
+    pub cache_delta: i64,
+    pub trash_delta: i64,
+    pub log_delta: i64,
+    pub package_cache_delta: i64,
+    pub old_downloads_delta: i64,
+    pub large_files_delta: i64,
+    pub duplicate_delta: i64,
+    /// Sum of the tracked reclaimable buckets, before/after.
+    pub reclaimable_before: u64,
+    pub reclaimable_after: u64,
+    pub reclaimable_delta: i64,
+    /// Available-space change when both scans carry a volume.
+    pub available_delta: Option<i64>,
+}
+
+fn scan_reclaimable(scan: &CleanupScan) -> u64 {
+    [
+        scan.temp_bytes,
+        scan.cache_bytes,
+        scan.thumbnail_bytes,
+        scan.trash_bytes,
+        scan.log_bytes,
+        scan.crash_dump_bytes,
+        scan.package_cache_bytes,
+        scan.old_downloads_bytes,
+        scan.large_files_bytes,
+        scan.duplicate_bytes,
+    ]
+    .iter()
+    .fold(0u64, |acc, b| acc.saturating_add(*b))
+}
+
+fn byte_delta(after: u64, before: u64) -> i64 {
+    let diff = i128::from(after) - i128::from(before);
+    diff.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+}
+
+pub fn cleanup_scan_diff(before: &CleanupScan, after: &CleanupScan) -> CleanupScanDiff {
+    let reclaimable_before = scan_reclaimable(before);
+    let reclaimable_after = scan_reclaimable(after);
+    CleanupScanDiff {
+        temp_delta: byte_delta(after.temp_bytes, before.temp_bytes),
+        cache_delta: byte_delta(after.cache_bytes, before.cache_bytes),
+        trash_delta: byte_delta(after.trash_bytes, before.trash_bytes),
+        log_delta: byte_delta(after.log_bytes, before.log_bytes),
+        package_cache_delta: byte_delta(after.package_cache_bytes, before.package_cache_bytes),
+        old_downloads_delta: byte_delta(after.old_downloads_bytes, before.old_downloads_bytes),
+        large_files_delta: byte_delta(after.large_files_bytes, before.large_files_bytes),
+        duplicate_delta: byte_delta(after.duplicate_bytes, before.duplicate_bytes),
+        reclaimable_before,
+        reclaimable_after,
+        reclaimable_delta: byte_delta(reclaimable_after, reclaimable_before),
+        available_delta: match (before.volume, after.volume) {
+            (Some(b), Some(a)) => Some(byte_delta(a.available_bytes, b.available_bytes)),
+            _ => None,
+        },
+    }
+}
+
+impl CleanupScanDiff {
+    /// True when reclaimable space shrank (a cleanup landed)
+    /// without available space also shrinking.
+    pub fn improved(&self) -> bool {
+        self.reclaimable_delta < 0 && self.available_delta.is_none_or(|d| d >= 0)
+    }
+    pub fn headline(&self) -> String {
+        if self.reclaimable_delta < 0 {
+            format!(
+                "{} less to reclaim than before",
+                human_bytes(self.reclaimable_delta.unsigned_abs())
+            )
+        } else if self.reclaimable_delta > 0 {
+            format!(
+                "{} more to reclaim than before",
+                human_bytes(self.reclaimable_delta as u64)
+            )
+        } else {
+            "Reclaimable space unchanged".to_string()
+        }
+    }
+}
+
+#[cfg(test)]
+mod sst_scope_tests {
+    use super::*;
+
+    fn volume(mount: &str, fs: &str, total: u64, available: u64) -> Volume {
+        Volume {
+            mount: MountEntry {
+                source: "/dev/sda1".into(),
+                mount_point: mount.into(),
+                fs_type: fs.into(),
+                options: vec!["rw".into()],
+                dump: 0,
+                pass: 0,
+            },
+            usage: Some(VolumeUsage {
+                total_bytes: total,
+                free_bytes: available,
+                available_bytes: available,
+                used_bytes: total.saturating_sub(available),
+                reserved_bytes: 0,
+                inodes_total: 0,
+                inodes_available: 0,
+            }),
+        }
+    }
+
+    #[test]
+    fn sst_pressure_digest_worst_and_tightest() {
+        let vols = vec![
+            volume("/", "ext4", 1000, 500),
+            volume("/data", "ext4", 1000, 50),
+            volume("/run/user", "tmpfs", 100, 90),
+        ];
+        let d = volume_pressure_digest(&vols);
+        assert_eq!(d.with_usage, 3);
+        assert_eq!(d.tmpfs, 1);
+        assert_eq!(d.worst_pressure, Some(SpacePressure::Low));
+        assert_eq!(d.tightest_mount.as_deref(), Some("/data"));
+        assert_eq!(d.available_bytes, 640);
+        let empty = volume_pressure_digest(&[]);
+        assert_eq!(empty.worst_pressure, None);
+        assert!(empty.headline.contains("unknown"));
+    }
+
+    #[test]
+    fn sst_cleanup_goal_plan_safest_first_and_stops() {
+        let scan = CleanupScan {
+            temp_bytes: 300,
+            trash_bytes: 400,
+            old_downloads_bytes: 10_000,
+            old_downloads_count: 2,
+            ..Default::default()
+        };
+        let recs = cleanup_recommendations(&scan, 1);
+        let plan = cleanup_goal_plan(&recs, 500);
+        assert!(plan.goal_met);
+        assert_eq!(plan.step_ids, vec!["cleanup.temp", "cleanup.trash"]);
+        assert_eq!(plan.safe_bytes, 300);
+        assert_eq!(plan.confirmation_bytes, 400);
+        let impossible = cleanup_goal_plan(&recs, u64::MAX);
+        assert!(!impossible.goal_met);
+        assert!(impossible.shortfall_bytes > 0);
+        assert!(cleanup_goal_plan(&recs, 0).goal_met);
+    }
+
+    #[test]
+    fn sst_scan_diff_signed_and_saturating() {
+        let before = CleanupScan {
+            temp_bytes: 1000,
+            trash_bytes: u64::MAX,
+            ..Default::default()
+        };
+        let after = CleanupScan {
+            temp_bytes: 250,
+            trash_bytes: 0,
+            ..Default::default()
+        };
+        let diff = cleanup_scan_diff(&before, &after);
+        assert_eq!(diff.temp_delta, -750);
+        assert_eq!(diff.trash_delta, i64::MIN);
+        assert!(diff.reclaimable_delta < 0);
+        assert!(diff.improved());
+        assert!(diff.headline().contains("less to reclaim"));
+        assert_eq!(diff.available_delta, None);
+    }
+}
