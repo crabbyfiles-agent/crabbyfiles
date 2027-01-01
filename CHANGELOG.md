@@ -20,9 +20,9 @@ AI-assisted. No new dependencies.
   corrupt values skipped and counted); theme switches keep
   the chosen accent. `CRABBY_BROWSER_ACCENT` only seeds the accent
   until a swatch is picked (the seed is not persisted;
-  a saved pick wins over it). Filled-surface text is
-  chosen by WCAG contrast on the painted fill, hover
-  included. Settings lays
+  a saved pick wins over it). Filled-surface text (and
+  the toggle knob on its accent track) is chosen by WCAG
+  contrast on the painted fill, hover included. Settings lays
   out in two columns at wide widths. `--page appearance`
   screenshot seed, rendered/inspected in Light/Dark/Glass;
   real-pointer proof owed (see

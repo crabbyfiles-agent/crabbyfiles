@@ -254,6 +254,37 @@ mod tests {
     }
 
     #[test]
+    fn toggle_knob_clears_contrast_floor_on_accent_track() {
+        // toggle_row paints the on-track with tok.accent and
+        // the knob with tok.accent_text. Pin knob/track well
+        // above the 3:1 non-text floor (the black/white
+        // choice gives >= 4.58:1 on any fill) for every
+        // palette accent plus hostile customs, in all themes.
+        // Regression: white knob on the raw accent measured
+        // 2.15:1 (amber), 3.21:1 (coral), 1.88:1 (#00db12),
+        // ~1:1 (near-white seed).
+        let mut fills: Vec<Color> = crabby_browser::AccentChoice::ALL
+            .iter()
+            .map(|c| c.color())
+            .collect();
+        fills.push(Color::rgb(0x00, 0xdb, 0x12));
+        fills.push(Color::rgb(0xf5, 0xf5, 0xf0));
+        for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
+            for raw in &fills {
+                let theme = crabby_suite_ui::chrome::theme_for(kind).with_accent(*raw);
+                let tok = tokens_for(kind, theme.accent);
+                let ratio = tok.accent_text.contrast_ratio(tok.accent);
+                assert!(
+                    ratio >= 4.5,
+                    "{kind:?} raw {raw:?} track {:?} knob {:?} ratio {ratio}",
+                    tok.accent,
+                    tok.accent_text
+                );
+            }
+        }
+    }
+
+    #[test]
     fn tokens_differ_per_theme_and_keep_accent() {
         let custom = Color::rgb(0x7c, 0x3a, 0xed);
         let light = tokens_for(ThemeKind::Light, custom);

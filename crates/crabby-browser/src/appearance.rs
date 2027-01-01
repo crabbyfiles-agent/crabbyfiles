@@ -186,7 +186,8 @@ pub fn luminance(c: Color) -> f32 {
 /// whichever of black/white has the higher WCAG contrast
 /// ratio against the actual fill. This is the one shared
 /// judgement for filled surfaces (primary buttons, selected
-/// segments) and the Settings swatch check; callers must pass
+/// segments, toggle on-track knob) and the Settings swatch
+/// check; callers must pass
 /// the fill as painted (the theme layer lightens the accent
 /// in Dark/Glass, so judging the raw palette color is wrong).
 /// Black/white is also the pair that always clears AA: the

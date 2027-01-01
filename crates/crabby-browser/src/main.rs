@@ -8268,18 +8268,22 @@ fn toggle_row(
     let sub = text.fit(sub, 12.0, rect.width() - 110.0);
     draw_anchor(text, p, anchor, &sub, rect.y() + 39.0, 12.0, t.text_muted);
     let track = trailing_rect(rect, 4.0, rect.center().y - 12.0, 48.0, 24.0, rtl);
-    p.rounded_rect(
-        track,
-        12.0,
-        if on {
-            app.accent.color()
-        } else {
-            t.control_hover
-        },
-    );
+    // The on-track is a filled accent surface like primary
+    // buttons and selected segments: paint it from the same
+    // tokens (theme-transformed accent) and the knob with
+    // the shared WCAG ink, not white on the raw accent
+    // (white measured 2.15:1 on amber, 1.88:1 on a hostile
+    // custom, ~1:1 on a near-white seed).
+    let tok = tokens(app);
+    let (track_fill, knob) = if on {
+        (tok.accent, tok.accent_text)
+    } else {
+        (t.control_hover, Color::WHITE)
+    };
+    p.rounded_rect(track, 12.0, track_fill);
     p.border(track, 12.0, 1.0, t.border);
     let knob_x = toggle_knob_cx(mr(track), on, rtl);
-    p.circle(Point::new(knob_x, track.center().y), 9.0, Color::WHITE);
+    p.circle(Point::new(knob_x, track.center().y), 9.0, knob);
     hit(app, rect, action);
 }
 
