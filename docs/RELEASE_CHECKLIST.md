@@ -4097,6 +4097,43 @@ and does not imply that every planned asset shipped.
       smoke in a real desktop session is still owed,
       so this box stays unchecked; the icon-cache
       `index.theme` gap named earlier also remains.)
+      (2027-01-01 group-header-band-pointer-depth
+      partial, main `d1d13f509`: offline release
+      `crabbyfiles` cargo-fresh under Xvfb 1280x800,
+      fresh HOME, wizard suppressed, index/nearby/watch
+      disabled, scratch fixture alpha.txt 104,000 B /
+      beta.txt 84,000 B / gamma.png 96,000 B /
+      delta.png 88,000 B with `group_by = "type"`
+      seeded in a scratch folder-views file (no
+      palette Group-by command exists; context-menu
+      grouping measured earlier), synthetic X11
+      `XSendEvent` button-1 clicks on the first group
+      header band (content top 134, band height 26,
+      center y=147) and listing rows, raw-frame
+      SHA-256 hashes (ffmpeg x11grab grayscale),
+      external folder-views readback, external X
+      CLIPBOARD readback of Ctrl+Shift+C copy-path,
+      and on-disk assertions, run twice with
+      identical outcomes: 12/12 checks both runs —
+      grouped baseline stable, first row copy-path
+      exactly the delta.png path (image group first),
+      band click frame distinct with
+      `collapsed = ["type:image"]` persisted, row
+      under the collapsed band copy-path exactly the
+      alpha.txt path (image rows hidden, text group
+      untouched), band click again distinct with
+      `collapsed = []` persisted, collapse and expand
+      repeated distinct each time, settled stable,
+      fixture byte-identical, alive at end (RSS
+      29,956 / 29,772 kB). Frame hashes differ between
+      runs because the scratch path shown differs;
+      outcomes are the identical part. This closes
+      the group header band pointer collapse/expand
+      gap (group-by keys and collapse-all measured
+      earlier via context menu). Hands-on smoke in a
+      real desktop session is still owed, so this box
+      stays unchecked; the icon-cache `index.theme`
+      gap named earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
