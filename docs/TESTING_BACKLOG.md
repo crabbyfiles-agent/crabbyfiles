@@ -1665,6 +1665,17 @@ is not lost while they wait.
 
 ### Notes (Tejaswi)
 
+- [ ] Notes saved searches / smart folders (2026-12-31,
+      chief lane): real-host click/keyboard/AT pass over the
+      sidebar Saved Searches rows + "+ Save" chip and the
+      Saved inspector (create/rename/update/reorder/delete,
+      Ctrl+Shift+S, query divergence) on Windows/macOS/
+      Wayland, screen-reader announcement of rows/counts;
+      VM unit/GUI-wiring tests + headless Light/Dark/Glass
+      renders only so far. Saved searches in a store written
+      by this build refuse to load in older builds (unknown
+      `saved-search` record) — downgrade path unverified.
+
 - [ ] Notes graphical date picker (2026-12-22, chief lane 5):
       real-host click/keyboard/AT pass over the Remind-panel
       calendar (month/year nav, spill-day pick, Today, time

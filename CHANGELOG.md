@@ -97,6 +97,36 @@ AI-assisted. No new dependencies.
   kind (tab, NBSP, …) round-trip escaped and the store saves
   via a unique create-new temp, and agent copy caps apply in
   aggregate across sources.
+### Notes: saved searches (smart folders)
+
+AI-assisted. No new dependencies.
+
+- Notes queries can now be saved as named smart folders:
+  sidebar Saved Searches section with live match counts,
+  "+ Save" / Ctrl+Shift+S stores the current query under a
+  name pre-filled from the query, clicking a row re-runs it
+  against the current library, and the Saved inspector
+  renames, updates to the current query, reorders and
+  deletes them (two-click; notes never touched). Editing
+  the query diverges from the active saved search.
+- Persistence as optional validated `saved-search` store
+  records (older v2 files load with none; corrupt records
+  refuse the store), En/Fr/De/Es chrome, keyboard/AT wiring,
+  demo seeds and a `saved-searches` render state.
+- Agent verbs `notes.list_saved_searches`,
+  `notes.run_saved_search`, `notes.create_saved_search`,
+  `notes.rename_saved_search`,
+  `notes.update_saved_search_query`,
+  `notes.delete_saved_search`,
+  `notes.duplicate_saved_search` and
+  `notes.move_saved_search` (catalog 1305 -> 1313), with
+  confirmation, audit (never the query text), undo tokens
+  (restore is gated, audited and fully validated against
+  forged/stale tokens), and match counts gated behind the
+  body grant. Live counts are count-only and cached in the
+  search index until it changes, never a full scored search
+  per sidebar row per frame.
+
 ### Browser: appearance settings (accent palette + rail density)
 
 AI-assisted. No new dependencies.

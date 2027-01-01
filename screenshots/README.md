@@ -2,7 +2,7 @@
 
 Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during development, organized by OS function so anyone can review the current state of each surface. Light, Dark and Glass theme variants are included where they were captured.
 
-**3238 screenshots.** UI overhaul 2026-12-26 added 69 Light/Dark/Glass hero captures (23 surfaces: Files, Browser, Mail, Notes, Paint, Calendar, Store, Tasks, Shell, Quick Settings, Office, Device Manager, Disk Manager, Event Viewer, Firewall, Launcher, Lock, Login, Notifications, Recovery, Search, Security Center, Services), palette-quantized from the crate renders; index recounted against disk (header == refs == disk == 3238; recount 2026-12-31 release/distro audit indexed 28 image-viewer shots).
+**3241 screenshots.** Notes saved searches / smart folders Light/Dark/Glass trio (+3, `saved-searches` render state, palette-quantized, visually read; recount exact header == refs == disk == 3241, Notes 102 to 105). Previously **3238 screenshots.** UI overhaul 2026-12-26 added 69 Light/Dark/Glass hero captures (23 surfaces: Files, Browser, Mail, Notes, Paint, Calendar, Store, Tasks, Shell, Quick Settings, Office, Device Manager, Disk Manager, Event Viewer, Firewall, Launcher, Lock, Login, Notifications, Recovery, Search, Security Center, Services), palette-quantized from the crate renders; index recounted against disk (header == refs == disk == 3238; recount 2026-12-31 release/distro audit indexed 28 image-viewer shots).
 Previously **3141 screenshots.** Paint fractional-scale QA added six demo-artwork captures at 125% and 150% from `b1d8dbc7` on Linux/X11. Paint now has 84 indexed screenshots. All six default-window captures were visually checked, with no clipped or overlapping UI text observed.
 Previously **3135 screenshots.** Arabic and German Files and Settings → About QA added 12 Light/Dark/Glass captures on 2026-12-24 ([#775](https://github.com/crabbyfiles/crabbyfiles/issues/775)).
 
@@ -78,7 +78,7 @@ Office Leap-1 union with main (2026-12-17, Media Leap-1 #253): gallery 1898 exac
 - [apps/login](#appslogin) — 6 shots. Crabby Login greeter
 - [apps/mail](#appsmail) — 148 shots. Crabby Mail inbox, compose and account setup
 - [apps/media](#appsmedia) — 70 shots. Crabby Media player
-- [apps/notes](#appsnotes) — 102 shots. Crabby Notes
+- [apps/notes](#appsnotes) — 105 shots. Crabby Notes
 - [apps/notifications](#appsnotifications) — 21 shots. Crabby Notifications center
 - [apps/office](#appsoffice) — 192 shots. Apps Office screenshots (Light/Dark/Glass where captured)
 - [apps/paint](#appspaint) — 87 shots. Crabby Paint
@@ -4003,6 +4003,15 @@ Crabby Notes. Suite polish round 2: `notes-light/dark/glass.png` regenerate with
 
 ### notes-scale150-light.png
 <img src="apps/notes/notes-scale150-light.png" width="720" alt="notes-scale150-light.png">
+
+### notes-saved-searches-dark.png
+<img src="apps/notes/notes-saved-searches-dark.png" width="720" alt="notes-saved-searches-dark.png">
+
+### notes-saved-searches-glass.png
+<img src="apps/notes/notes-saved-searches-glass.png" width="720" alt="notes-saved-searches-glass.png">
+
+### notes-saved-searches-light.png
+<img src="apps/notes/notes-saved-searches-light.png" width="720" alt="notes-saved-searches-light.png">
 
 ### notes-search-dark.png
 <img src="apps/notes/notes-search-dark.png" width="720" alt="notes-search-dark.png">

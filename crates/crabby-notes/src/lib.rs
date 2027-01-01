@@ -11,7 +11,10 @@
 //! `links::restore_revision_rewriting_links`), cursor editing with undo/redo
 //! (`editing`), and a semantic agent facade (`agent`:
 //! permissions, confirmation, audit; bodies behind their own grant,
-//! including revision history list/read/diff/snapshot/restore).
+//! including revision history list/read/diff/snapshot/restore),
+//! saved searches / smart folders (`saved`: named persisted
+//! queries with live counts, sidebar + Saved panel + agent
+//! verbs).
 //!
 //! Pure Rust, no new dependencies. The GUI binary (`main.rs`) is a
 //! three-pane notes window on the shared Crabby UI engine
@@ -35,6 +38,7 @@ pub mod model;
 pub mod persist;
 pub mod prefs;
 pub mod reminder_daemon;
+pub mod saved;
 pub mod transport;
 pub use crabby_suite_ui::png;
 pub mod search;
@@ -43,7 +47,7 @@ pub(crate) mod textfold;
 
 pub use agent::{
     ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
-    NoteSummary, ReminderSummary, RevisionSummary, SearchHit as AgentSearchHit,
+    NoteSummary, ReminderSummary, RevisionSummary, SavedSearchSummary, SearchHit as AgentSearchHit,
 };
 pub use attachments::{
     audit as audit_attachments, embed_markdown, referenced_paths, safe_file_name, sha256_hex,
@@ -99,6 +103,11 @@ pub use reminder_daemon::{
     ReminderDaemonConfig, ReminderLedger, ReminderSink, TickPlan, TickReport,
     DEFAULT_CATCH_UP_SECS, DEFAULT_MAX_PER_TICK, MAX_CATCH_UP_SECS, MAX_INTERVAL_SECS,
     MAX_LEDGER_BYTES, MAX_LEDGER_ENTRIES, MAX_PER_TICK, MIN_INTERVAL_SECS,
+};
+pub use saved::{
+    saved_search_match_count, suggested_saved_search_name, validate_saved_search_name,
+    validate_saved_search_query, SavedSearch, SavedSearchError, MAX_SAVED_SEARCHES,
+    MAX_SAVED_SEARCH_NAME_BYTES, MAX_SAVED_SEARCH_QUERY_BYTES,
 };
 pub use search::{
     normalize_notebook_name, parse_query, phrase_occurrences, FieldFilter, FilterContext, Hit,
