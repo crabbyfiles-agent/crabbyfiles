@@ -27,6 +27,21 @@ center instead of owning its own list.
   hours (default 22:00-07:00, off by default, wraps midnight)
   raise Off to Do Not Disturb on schedule; a manual mode
   always wins.
+- **Focus schedules** (`src/schedule.rs` engine,
+  `src/schedule_gui.rs` surface model): named weekday
+  windows (Work/Night/Weeknights presets or custom) managed
+  from the Inbox focus card's Schedules dialog — list with
+  live active state, enable/disable toggle, editor (name
+  text field, mode, weekday chips, start/end steppers,
+  live preview), two-step delete, paging past six. The
+  focus card names the exact cause and next change
+  ("Focus until 17:00 (Work)"); a schedule-driven mode is
+  never labelled as quiet hours. Schedules persist in the
+  shared store and merge restrictively like quiet hours.
+  The agent facade adds read-gated `schedule_status` and
+  confirmation-gated (when disabling) `set_schedule_enabled`
+  beside list/upsert/remove; `--dialog schedules` opens the
+  manager for QA renders.
 - **Delivery decision at post time**: banner, silent inbox,
   or suppressed. Blocked apps are suppressed but still
   recorded in history, so suppression is auditable, never
