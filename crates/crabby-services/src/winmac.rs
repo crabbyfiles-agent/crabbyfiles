@@ -287,6 +287,13 @@ pub fn parse_sc_qc(text: &str) -> ScConfig {
             });
         } else {
             in_dependencies = false;
+            // Over-long canonical keys are not known fields
+            // (longest is SERVICE_START_NAME): retaining/
+            // hashing a hostile megabyte key in `seen` is
+            // the blow-up; it claims nothing either way.
+            if key.len() > 64 {
+                continue;
+            }
             if !seen.insert(key.to_string()) {
                 if matches!(
                     key,
@@ -793,7 +800,11 @@ pub fn parse_launchctl_print(text: &str) -> LaunchdPrint {
                 }
             }
             "last exit code" => {
-                out.last_exit_code = if value == "0"
+                // Length first: scanning a hostile megabyte
+                // digit run to learn it overflows i64 is waste.
+                out.last_exit_code = if value.len() > 19 {
+                    None
+                } else if value == "0"
                     || (value
                         .strip_prefix('-')
                         .unwrap_or(value)
@@ -888,22 +899,22 @@ fn launchctl_not_found(text: &str) -> bool {
     // Anchored to a line start (launchctl prints
     // `Bad request.` then the not-found line): the phrase as
     // a secondary clause of a permission/domain error on the
-    // same line is not evidence of absence.
-    text.lines().any(|line| {
-        let lower = line
-            .trim()
-            .trim_start_matches('\u{feff}')
-            .to_ascii_lowercase();
-        // Word boundary after the phrase: `could not find
-        // serviceXYZ …` is a different sentence, not
-        // launchctl's not-found wording.
+    // same line is not evidence of absence. Bounded lines +
+    // prefix-only case-insensitive compare: lower-casing
+    // every line whole let a hostile megabyte stderr line
+    // allocate per probe. Past the line cap the answer is
+    // "not proven absent" (probe failure), never absence.
+    text.lines().take(64).any(|line| {
+        let line = line.trim_start().trim_start_matches('\u{feff}');
         ["could not find service", "could not find specified service"]
             .iter()
             .any(|phrase| {
-                lower.strip_prefix(phrase).is_some_and(|rest| {
-                    rest.is_empty()
-                        || rest.starts_with(|c: char| c.is_whitespace() || c == '"' || c == ':')
-                })
+                line.get(..phrase.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(phrase))
+                    && line[phrase.len()..]
+                        .chars()
+                        .next()
+                        .is_none_or(|c| c.is_whitespace() || c == '"' || c == ':')
             })
     })
 }
@@ -2595,5 +2606,39 @@ mod services_residuals_winmac_tests {
                 assert!(!format!("{p:?}").contains("hunter2"), "{p:?}");
             }
         }
+    }
+
+    #[test]
+    fn hostile_huge_keys_lines_and_exit_codes_bounded() {
+        // Megabyte canonical key claims nothing and does not
+        // disturb the real fields around it.
+        let text = format!(
+            "SERVICE_NAME: Svc\n        {} : x\n        START_TYPE         : 2   AUTO_START\n",
+            "A".repeat(200_000)
+        );
+        let cfg = parse_sc_qc(&text);
+        assert_eq!(cfg.startup, Startup::Automatic);
+        // Not-found phrase: case/BOM/boundary preserved,
+        // buried past the line cap is not proof of absence.
+        assert!(launchctl_not_found(
+            "Bad request.\nCould not find service \"x\" in domain\n"
+        ));
+        assert!(launchctl_not_found(
+            "\u{feff}could not find specified service: x"
+        ));
+        assert!(!launchctl_not_found("could not find serviceXYZ"));
+        let buried = format!("{}could not find service x", "noise\n".repeat(200));
+        assert!(!launchctl_not_found(&buried));
+        let huge_line = format!("error {} could not find service", "x".repeat(200_000));
+        assert!(!launchctl_not_found(&huge_line));
+        // Over-long exit code refuses, normal parses.
+        let p = parse_launchctl_print(&format!(
+            "system/x = {{\n\tstate = exited\n\tlast exit code = {}\n}}\n",
+            "9".repeat(200_000)
+        ));
+        assert_eq!(p.last_exit_code, None);
+        assert!(p.incomplete);
+        let p = parse_launchctl_print("system/x = {\n\tstate = exited\n\tlast exit code = -9\n}\n");
+        assert_eq!(p.last_exit_code, Some(-9));
     }
 }

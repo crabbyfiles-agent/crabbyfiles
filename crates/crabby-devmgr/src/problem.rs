@@ -795,7 +795,7 @@ fn property_ci<'a>(d: &'a Device, keys: &[&str]) -> Option<&'a str> {
         if keys.iter().any(|want| k.eq_ignore_ascii_case(want)) {
             match found {
                 None => found = Some(v.as_str()),
-                Some(prev) if prev == v.as_str() => {}
+                Some(prev) if same_evidence_value(prev, v.as_str()) => {}
                 Some(_) => return None,
             }
         }
@@ -804,13 +804,22 @@ fn property_ci<'a>(d: &'a Device, keys: &[&str]) -> Option<&'a str> {
 }
 
 fn clean_id(d: &Device) -> String {
-    crate::sanitize_untrusted(
-        &crate::redact_device_field(d, &crate::sanitize_untrusted(&d.id, 512)),
-        512,
-    )
+    // Redact-before-cap (2048 scan window): capping the id/name
+    // first split a serial straddling the cap and leaked its
+    // prefix, which no longer matched the needle.
+    crate::redact_device_field_capped(d, &d.id, 512)
 }
 fn clean_name(d: &Device) -> String {
-    crate::redact_device_field(d, &crate::sanitize_untrusted(&d.name, 256))
+    crate::redact_device_field_capped(d, &d.name, 256)
+}
+
+/// Duplicate-row value equality without quadratic compares:
+/// two mega-values with a long common prefix compared whole
+/// per duplicate row. Oversized duplicates fail closed as
+/// conflicting evidence (every legitimate evidence value is
+/// short; a mega-value is unrecognized either way).
+fn same_evidence_value(a: &str, b: &str) -> bool {
+    a.len() <= 1024 && a == b
 }
 
 fn truthy(s: &str) -> Option<bool> {
@@ -1009,14 +1018,14 @@ fn code_rows(d: &Device) -> CodeRows<'_> {
         {
             match rows.canonical {
                 None => rows.canonical = Some(v.as_str()),
-                Some(prev) if prev == v.as_str() => {}
+                Some(prev) if same_evidence_value(prev, v.as_str()) => {}
                 Some(_) => rows.canonical_conflict = true,
             }
         } else if k.eq_ignore_ascii_case("Error code") {
             match parse_code_value(v) {
                 Some(code) => match rows.error_parseable {
                     None => rows.error_parseable = Some((v.as_str(), code)),
-                    Some((prev, _)) if prev == v.as_str() => {}
+                    Some((prev, _)) if same_evidence_value(prev, v.as_str()) => {}
                     Some(_) => rows.error_conflict = true,
                 },
                 None => {
@@ -1099,7 +1108,7 @@ fn property_state<'a>(d: &'a Device, keys: &[&str]) -> Option<Option<&'a str>> {
             present = true;
             match found {
                 None => found = Some(v.as_str()),
-                Some(prev) if prev == v.as_str() => {}
+                Some(prev) if same_evidence_value(prev, v.as_str()) => {}
                 Some(_) => return Some(None),
             }
         }
@@ -1793,7 +1802,10 @@ pub fn assess_devices(devices: &[Device]) -> Vec<ProblemAssessment> {
         .map(|d| {
             let mut a = assess_device(d);
             a.device_id = crate::sanitize_untrusted(&batch.redact_id(&d.id), 512);
-            a.device_name = batch.redact(&crate::sanitize_untrusted(&d.name, 256));
+            a.device_name = crate::sanitize_untrusted(
+                &batch.redact(&crate::sanitize_untrusted(&d.name, 2048)),
+                256,
+            );
             a
         })
         .collect();
@@ -2154,9 +2166,9 @@ impl DriverSnapshot {
             date: date.and_then(DriverDate::parse),
             signed,
             provider: provider
-                .map(|s| {
-                    crate::inventory::redact_secret_shapes(crate::sanitize_untrusted(s, 256).trim())
-                })
+                // Redact-before-cap: capping at 256 first split a
+                // secret straddling the cap into a leaking prefix.
+                .map(|s| crate::redact_bare_text_capped(s, 256).trim().to_string())
                 .filter(|s| !s.is_empty()),
         }
     }
@@ -2191,7 +2203,11 @@ impl DriverSnapshot {
             date: property_ci(d, &["Driver date"]).and_then(DriverDate::parse),
             signed,
             provider: property_ci(d, &["Driver provider"])
-                .map(|s| crate::redact_device_field(d, crate::sanitize_untrusted(s, 256).trim()))
+                .map(|s| {
+                    crate::redact_device_field_capped(d, s, 256)
+                        .trim()
+                        .to_string()
+                })
                 .filter(|s| {
                     !s.is_empty()
                         && !matches!(
@@ -2203,7 +2219,9 @@ impl DriverSnapshot {
                     d.manufacturer
                         .as_deref()
                         .map(|s| {
-                            crate::redact_device_field(d, crate::sanitize_untrusted(s, 256).trim())
+                            crate::redact_device_field_capped(d, s, 256)
+                                .trim()
+                                .to_string()
                         })
                         .filter(|s| {
                             !s.is_empty()
@@ -2419,11 +2437,11 @@ pub fn plan_driver_change(
         );
     }
     if let (Some(a), Some(b)) = (&current.provider, &candidate.provider) {
-        if !a.eq_ignore_ascii_case(b) {
+        if a.len() > 1024 || b.len() > 1024 || !a.eq_ignore_ascii_case(b) {
             warnings.push(format!(
                 "Provider changes from {} to {}; verify the candidate matches this hardware.",
-                crate::sanitize_untrusted(a, 256).trim(),
-                crate::sanitize_untrusted(b, 256).trim()
+                crate::redact_bare_text_capped(a, 256).trim(),
+                crate::redact_bare_text_capped(b, 256).trim()
             ));
         }
     }
@@ -2474,7 +2492,9 @@ pub fn plan_driver_change(
             // or unknown signature/date cannot be reported as
             // "nothing would change".
             let provider_changes = match (&current.provider, &candidate.provider) {
-                (Some(a), Some(b)) => !a.eq_ignore_ascii_case(b),
+                (Some(a), Some(b)) => {
+                    a.len() > 1024 || b.len() > 1024 || !a.eq_ignore_ascii_case(b)
+                }
                 _ => false,
             };
             let mut material: Vec<&str> = Vec::new();
@@ -2704,7 +2724,19 @@ pub struct DuplicateGroup {
 }
 
 fn normalize_key(s: &str) -> String {
-    crate::sanitize_untrusted(s, 512)
+    normalize_key_capped(s, 512)
+}
+
+/// Display form of a grouping key: same normalization over the
+/// 2048-char redact scan window, so the key/explanation shown
+/// to the user is redacted before the 512 display cap instead
+/// of leaking a serial prefix truncated at the grouping cap.
+fn normalize_key_display(s: &str) -> String {
+    normalize_key_capped(s, 2048)
+}
+
+fn normalize_key_capped(s: &str, cap: usize) -> String {
+    crate::sanitize_untrusted(s, cap)
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -2766,16 +2798,16 @@ pub fn find_duplicates(devices: &[Device]) -> Vec<DuplicateGroup> {
             key: crate::sanitize_untrusted(&key, 512),
             device_ids: indices
                 .iter()
-                .map(|i| {
-                    crate::sanitize_untrusted(
-                        &batch.redact_id(&crate::sanitize_untrusted(&devices[*i].id, 512)),
-                        512,
-                    )
-                })
+                .map(|i| crate::sanitize_untrusted(&batch.redact_id(&devices[*i].id), 512))
                 .collect(),
             device_names: indices
                 .iter()
-                .map(|i| batch.redact(&crate::sanitize_untrusted(&devices[*i].name, 256)))
+                .map(|i| {
+                    crate::sanitize_untrusted(
+                        &batch.redact(&crate::sanitize_untrusted(&devices[*i].name, 2048)),
+                        256,
+                    )
+                })
                 .collect(),
             statuses: indices.iter().map(|i| devices[*i].status).collect(),
             device_indices: indices,
@@ -2857,8 +2889,13 @@ pub fn find_duplicates(devices: &[Device]) -> Vec<DuplicateGroup> {
             ),
         );
     }
-    for ((bus, location), indices) in by_bus_location {
-        let key = format!("{bus}|{location}");
+    for ((_bus, _location), indices) in by_bus_location {
+        let first = &devices[indices[0]];
+        let key = format!(
+            "{}|{}",
+            normalize_key_display(&first.bus),
+            normalize_key_display(&first.location)
+        );
         collect(
             DuplicateReason::SameBusLocation,
             key.clone(),
@@ -2869,8 +2906,11 @@ pub fn find_duplicates(devices: &[Device]) -> Vec<DuplicateGroup> {
             ),
         );
     }
-    for ((category, name), indices) in by_name_category {
-        let key = format!("{category}|{name}");
+    for ((category, _name), indices) in by_name_category {
+        let key = format!(
+            "{category}|{}",
+            normalize_key_display(&devices[indices[0]].name)
+        );
         let mut statuses: Vec<Status> = indices.iter().map(|i| devices[*i].status).collect();
         statuses.sort_by_key(|s| s.short_label());
         statuses.dedup();
@@ -2978,7 +3018,12 @@ pub fn remediation_plan(devices: &[Device]) -> RemediationPlan {
     // differing only in serial are two devices), while the
     // displayed step ids stay redacted.
     let batch = crate::devices_redactor(devices.iter());
-    let batch_name = |d: &Device| batch.redact(&crate::sanitize_untrusted(&d.name, 256));
+    let batch_name = |d: &Device| {
+        crate::sanitize_untrusted(
+            &batch.redact(&crate::sanitize_untrusted(&d.name, 2048)),
+            256,
+        )
+    };
     let batch_id = |d: &Device| crate::sanitize_untrusted(&batch.redact_id(&d.id), 512);
     // Dedup/affected identity keys are length+128-bit hashes of
     // the raw id: cloning the raw id into every step, the dedup
@@ -3063,7 +3108,7 @@ pub fn remediation_plan(devices: &[Device]) -> RemediationPlan {
     }
 
     let duplicates = find_duplicates(devices);
-    for g in &duplicates {
+    for (gi, g) in duplicates.iter().enumerate() {
         steps.push((
             PlanStep {
                 kind: RemediationKind::Investigate,
@@ -3075,7 +3120,9 @@ pub fn remediation_plan(devices: &[Device]) -> RemediationPlan {
                 code: None,
                 source: AssessmentSource::Inferred,
             },
-            format!("\u{0}dup-{:?}-{:?}", g.reason, g.device_indices),
+            // Bounded dedup key: formatting every member index
+            // retained a string proportional to the group size.
+            format!("\u{0}dup-{:?}-{gi}", g.reason),
             g.device_indices
                 .iter()
                 .map(|&i| {
@@ -4455,5 +4502,82 @@ mod depth2_tests {
         let groups = find_duplicates(&[m1, m2, peer]);
         assert!(!groups.is_empty());
         assert!(!format!("{groups:?}").contains("PEERSECRET9"), "{groups:?}");
+    }
+}
+
+#[cfg(test)]
+mod devmgr0707_tests {
+    use super::*;
+
+    fn dev(name: String) -> Device {
+        Device {
+            id: "pci:1".into(),
+            name,
+            category: Category::Network,
+            status: Status::Working,
+            manufacturer: Some("Acme".into()),
+            driver: Some("e1000e".into()),
+            bus: "pci".into(),
+            location: "slot 1".into(),
+            sysfs_path: None,
+            properties: vec![],
+        }
+    }
+
+    #[test]
+    fn devmgr0707_assessment_name_serial_straddling_cap() {
+        let serial = "S".repeat(300);
+        let mut d = dev(format!("{}{}{}", "x".repeat(240), serial, "y".repeat(400)));
+        d.properties = vec![("Serial".into(), serial)];
+        let a = assess_device(&d);
+        assert!(!a.device_name.contains("SSSS"), "{}", a.device_name);
+        assert!(a.device_name.chars().count() <= 256);
+        let batch = assess_devices(std::slice::from_ref(&d));
+        assert!(
+            !batch[0].device_name.contains("SSSS"),
+            "{}",
+            batch[0].device_name
+        );
+        let plan = remediation_plan(std::slice::from_ref(&d));
+        assert!(!format!("{plan:?}").contains("SSSS"), "{plan:?}");
+    }
+
+    #[test]
+    fn devmgr0707_provider_secret_straddling_cap() {
+        let provider = format!("{} password=hunter2secretvalue", "x".repeat(240));
+        let snap = DriverSnapshot::new(Some("1.0"), None, Some(true), Some(&provider));
+        let shown = snap.provider.unwrap_or_default();
+        assert!(!shown.contains("hunter2"), "{shown}");
+        let mut d = dev("Widget".into());
+        d.properties = vec![("Driver provider".into(), provider)];
+        let shown = DriverSnapshot::from_device(&d).provider.unwrap_or_default();
+        assert!(!shown.contains("hunter2"), "{shown}");
+    }
+
+    #[test]
+    fn devmgr0707_duplicate_names_serial_straddling_cap() {
+        let serial = "S".repeat(300);
+        let name = format!("{}{}{}", "x".repeat(240), serial, "y".repeat(400));
+        let mut a = dev(name.clone());
+        a.properties = vec![("Serial".into(), serial)];
+        let mut b = dev(name);
+        b.id = "pci:2".into();
+        let groups = find_duplicates(&[a, b]);
+        assert!(!groups.is_empty());
+        assert!(!format!("{groups:?}").contains("SSSS"), "{groups:?}");
+    }
+
+    #[test]
+    fn devmgr0707_mega_duplicate_evidence_values_conflict() {
+        let mega = "y".repeat(5_000);
+        let mut d = dev("Widget".into());
+        d.properties = vec![
+            ("Restart required".into(), mega.clone()),
+            ("Restart required".into(), mega),
+        ];
+        // Identical mega duplicates are conflicting/unrecognized
+        // evidence, never a trusted restart verdict.
+        assert!(evidence(&d).uncertain);
+        assert!(!evidence(&d).restart_required);
     }
 }

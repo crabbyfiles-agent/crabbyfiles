@@ -262,7 +262,12 @@ impl Service {
                 let Some((uid_part, label)) = rest.split_once('/') else {
                     return false;
                 };
-                uid_part.parse::<u32>() == Ok(uid) && label == self.id
+                // Canonical uid spelling only: `gui/0501/<label>`
+                // is not the identity key discovery minted, and
+                // an unbounded digit run must not be parsed whole.
+                uid_part.len() <= 10
+                    && parse_canonical_u64(uid_part) == Some(uid as u64)
+                    && label == self.id
             }
             _ => key == self.id,
         }
@@ -746,13 +751,19 @@ pub fn merge_unit_files_partial(
     }
     let mut known: std::collections::HashSet<String> = services
         .iter()
-        .filter(|s| s.backend == Backend::Systemd)
+        .filter(|s| s.backend == Backend::Systemd && s.id.len() <= 255)
         .map(|s| s.id.clone())
         .collect();
     // Deterministic order (HashMap iteration made the appended
     // tail shuffle between runs) and a hard append cap: a
     // hand-built map must not grow the list without bound.
-    let mut units: Vec<&String> = files.keys().collect();
+    // Filter implausible keys before the sort: a hand-built
+    // map with megabyte keys must not be sorted/cloned whole
+    // (the append loop below would refuse them anyway).
+    let mut units: Vec<&String> = files
+        .keys()
+        .filter(|u| u.len() <= 255 && u.ends_with(".service"))
+        .collect();
     units.sort();
     let mut appended = 0usize;
     for unit in units {
@@ -893,7 +904,7 @@ pub fn parse_systemctl_show(text: &str) -> ServiceDetail {
                     overflow = true;
                     continue;
                 }
-                if !v.contains('.') || validate_service_id(v).is_err() {
+                if validate_service_id(v).is_err() || !v.contains('.') {
                     overflow = true;
                     continue;
                 }
@@ -1147,6 +1158,10 @@ pub fn parse_sc_query(text: &str) -> Vec<Service> {
     let mut seen_state = false;
     let mut current_folded: Option<String> = None;
     let mut poisoned: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Identities a refused block laundered into: a clean
+    // block arriving after its laundered duplicate is the
+    // same contradictory evidence, in either order.
+    let mut laundered: std::collections::HashSet<String> = std::collections::HashSet::new();
     // sc.exe is CRLF (lines() is right there) but indents with
     // ASCII spaces only: Unicode trim repaired NBSP indent.
     for line in text.lines().take(32768) {
@@ -1166,7 +1181,7 @@ pub fn parse_sc_query(text: &str) -> Vec<Service> {
                 // `SPOOLER` are one service, so a case-variant
                 // duplicate poisons like an exact duplicate.
                 let folded = raw_name.to_ascii_lowercase();
-                if !seen.insert(folded.clone()) {
+                if !seen.insert(folded.clone()) || laundered.contains(&folded) {
                     poisoned.insert(folded.clone());
                 }
                 current_folded = Some(folded.clone());
@@ -1179,11 +1194,16 @@ pub fn parse_sc_query(text: &str) -> Vec<Service> {
                 // accepted service is still contradictory
                 // evidence for that identity, so it poisons it
                 // rather than leaving the clean block standing.
-                let candidate = bundle::sanitize_text(raw_name, 255);
-                if validate_for_backend(Backend::WindowsScm, &candidate).is_ok()
-                    && seen.contains(&candidate.to_ascii_lowercase())
-                {
-                    poisoned.insert(candidate.to_ascii_lowercase());
+                // Full-scan candidate: padding past the display
+                // raw-scan budget must not hide the identity
+                // the name launders into.
+                let candidate = bundle::sanitize_text_full_scan(raw_name, 255);
+                if validate_for_backend(Backend::WindowsScm, &candidate).is_ok() {
+                    let folded = candidate.to_ascii_lowercase();
+                    if seen.contains(&folded) {
+                        poisoned.insert(folded.clone());
+                    }
+                    laundered.insert(folded);
                 }
                 current_folded = None;
                 current_live = false;
@@ -1513,6 +1533,13 @@ pub fn filter_services<'a>(
     // and lowercasing every field per keystroke is worse.
     // The failure table is built once for the whole list.
     let q = query.trim();
+    // Fields are capped at a few hundred chars by every
+    // parser; a multi-kilobyte query can only be CPU/
+    // allocation amplification (the KMP table is a usize
+    // per query byte), never a match against a real field.
+    if q.len() > 4096 {
+        return Vec::new();
+    }
     let needle: Vec<u8> = q.bytes().map(|b| b.to_ascii_lowercase()).collect();
     let mut pi = vec![0usize; needle.len()];
     let mut k = 0usize;
@@ -3080,7 +3107,11 @@ pub fn parse_effective_uid(status: &str) -> Option<u32> {
     // `+0`/`00`, or a second (even identical) Uid line is
     // ambiguous privilege evidence, never "elevated".
     let mut found: Option<u32> = None;
-    for line in status.lines() {
+    // Bounded scan, fail-closed past it: /proc status is a
+    // few dozen lines, and a duplicate Uid line hiding past
+    // an unbounded tail must not leave the first standing.
+    let mut lines = status.lines();
+    for line in lines.by_ref().take(1024) {
         if let Some(rest) = line.strip_prefix("Uid:") {
             if found.is_some() {
                 return None;
@@ -3088,12 +3119,22 @@ pub fn parse_effective_uid(status: &str) -> Option<u32> {
             let mut it = rest.split_whitespace();
             let _real = parse_canonical_u64(it.next()?)?;
             let effective = parse_canonical_u64(it.next()?)?;
-            // Saved/fs uids, when present, must also be canonical.
+            // Saved/fs uids, when present, must also be
+            // canonical; more fields than the kernel prints
+            // (real/effective/saved/fs) is garbled evidence.
+            let mut extras = 0usize;
             for extra in it {
+                extras += 1;
+                if extras > 2 {
+                    return None;
+                }
                 parse_canonical_u64(extra)?;
             }
             found = Some(u32::try_from(effective).ok()?);
         }
+    }
+    if lines.next().is_some() {
+        return None;
     }
     found
 }
@@ -3219,6 +3260,12 @@ pub struct AgentApi {
 /// Whether a discovery source note means partial/failed
 /// discovery rather than an authoritative listing.
 pub(crate) fn discovery_degraded(source_note: &str) -> bool {
+    // A note past any real discovery wording is not proof of
+    // a complete listing; fail closed instead of lower-casing
+    // a hostile megabyte note whole.
+    if source_note.len() > 4096 {
+        return true;
+    }
     let lower = source_note.to_ascii_lowercase();
     ["failed", "unavailable", "not wired up", "partial listing"]
         .iter()
@@ -3407,7 +3454,10 @@ impl AgentApi {
         // the first form that matched acted on the wrong
         // target. One distinct row wins; more is ambiguous.
         let mut candidates = self.services.iter().filter(|s| {
-            s.identity_key() == id
+            // Allocation-free identity compare: minting an
+            // identity_key String per row per lookup cloned
+            // every (possibly hostile-length) id in the list.
+            s.identity_matches(id)
                 || s.id == id
                 || (s.backend == Backend::WindowsScm && s.id.eq_ignore_ascii_case(id))
         });
@@ -3820,11 +3870,20 @@ pub enum ThemeChoice {
 /// Collect argv as UTF-8 strings. `std::env::args()` panics on a
 /// non-UTF8 argument; a usage error is the honest refusal.
 pub fn utf8_args<I: Iterator<Item = std::ffi::OsString>>(args: I) -> Result<Vec<String>, String> {
-    args.map(|a| {
-        a.into_string()
-            .map_err(|_| "argument is not valid UTF-8".to_string())
-    })
-    .collect()
+    // Caps enforced while collecting, not after: a hostile
+    // argv (count or single-argument length) must not be
+    // materialised whole before the caller's check runs.
+    let mut out: Vec<String> = Vec::new();
+    for a in args {
+        if out.len() >= 1024 || a.len() > 65_536 {
+            return Err("too many or too long arguments".to_string());
+        }
+        out.push(
+            a.into_string()
+                .map_err(|_| "argument is not valid UTF-8".to_string())?,
+        );
+    }
+    Ok(out)
 }
 
 /// Refuse a render destination written through a symlink: the file
@@ -3843,6 +3902,11 @@ pub fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
                 redact_free_capped(&path.display().to_string(), 255)
             ));
         }
+    }
+    // Depth cap: thousands of one-char components must not
+    // become thousands of stat calls for one render path.
+    if path.components().count() > 256 {
+        return Err("refusing render destination with too many path components".into());
     }
     let mut cur = path.parent();
     while let Some(dir) = cur {
@@ -4394,6 +4458,9 @@ impl std::fmt::Debug for Args {
 }
 
 pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
+    if s.len() > 16 {
+        return None;
+    }
     match s.to_ascii_lowercase().as_str() {
         "light" => Some(ThemeChoice::Light),
         "dark" => Some(ThemeChoice::Dark),
@@ -5671,6 +5738,27 @@ mod resume3_guard_tests {
             "SERVICE_NAME: Spooler\nDISPLAY_NAME: Print Spooler\nSTATE : 4 RUNNING\n",
         );
         assert_eq!(svcs[0].name, "Print Spooler");
+    }
+
+    #[test]
+    fn remy_2549_scm_padded_duplicate_past_scan_budget_poisons() {
+        // Padding past sanitize_text's raw-scan budget
+        // (255*8+65536) must not launder a duplicate past
+        // the poison check, in either order.
+        let pad = "\u{200b}".repeat(70_000);
+        let clean = "SERVICE_NAME: Spooler\nSTATE : 4 RUNNING\n";
+        let padded = format!("SERVICE_NAME: {pad}Spooler\nSTATE : 1 STOPPED\n");
+        assert!(parse_sc_query(&format!("{clean}{padded}")).is_empty());
+        assert!(parse_sc_query(&format!("{padded}{clean}")).is_empty());
+        // An unrelated padded identity does not poison a
+        // clean service: the judgement stays precise.
+        let other = format!("SERVICE_NAME: {pad}OtherSvc\nSTATE : 1 STOPPED\n");
+        let svcs = parse_sc_query(&format!("{clean}{other}"));
+        assert_eq!(svcs.len(), 1);
+        assert_eq!(svcs[0].id, "Spooler");
+        let svcs = parse_sc_query(&format!("{other}{clean}"));
+        assert_eq!(svcs.len(), 1);
+        assert_eq!(svcs[0].id, "Spooler");
     }
 
     #[test]
@@ -7514,5 +7602,43 @@ mod services_residuals_lib_tests {
         assert!(!mk(b"warning: something", false).clean_success());
         assert!(mk(b"warning: something", false).stderr_nonblank());
         assert!(!mk(b"", true).clean_success());
+    }
+
+    #[test]
+    fn hostile_counts_and_identity_spelling_bounded() {
+        // Oversized search query matches nothing instead of
+        // building a KMP table per query byte.
+        let svcs = demo_services();
+        assert!(filter_services(&svcs, &"a".repeat(100_000), StateFilter::All).is_empty());
+        assert_eq!(
+            filter_services(&svcs, "demo", StateFilter::All).len(),
+            svcs.len()
+        );
+        // Effective uid: extra fields / unbounded tail refuse.
+        assert_eq!(
+            parse_effective_uid("Uid:\t1000\t1000\t1000\t1000\n"),
+            Some(1000)
+        );
+        assert_eq!(parse_effective_uid("Uid: 0 0 0 0 0\n"), None);
+        let tail = format!("Uid: 0 0\n{}", "x\n".repeat(2000));
+        assert_eq!(parse_effective_uid(&tail), None);
+        // Oversized source note is degraded, never complete.
+        assert!(discovery_degraded(&"x".repeat(100_000)));
+        assert!(!discovery_degraded("systemd via systemctl"));
+        // argv caps bite during collection.
+        let many = (0..2000).map(|_| std::ffi::OsString::from("--once"));
+        assert!(utf8_args(many).is_err());
+        let long = [std::ffi::OsString::from("x".repeat(100_000))].into_iter();
+        assert!(utf8_args(long).is_err());
+        assert_eq!(parse_theme(&"light".repeat(1000)), None);
+        // Launchd identity: canonical uid spelling only.
+        let mut svc = Service::new("com.example.agent", Backend::Launchd);
+        svc.launchd_domain = Some(LaunchdDomain::Gui(501));
+        assert!(svc.identity_matches("gui/501/com.example.agent"));
+        assert!(!svc.identity_matches("gui/0501/com.example.agent"));
+        assert!(!svc.identity_matches(&format!("gui/{}/com.example.agent", "5".repeat(100_000))));
+        // Render path depth cap.
+        let deep = format!("/{}/out.png", "a/".repeat(300));
+        assert!(check_render_destination(std::path::Path::new(&deep)).is_err());
     }
 }
