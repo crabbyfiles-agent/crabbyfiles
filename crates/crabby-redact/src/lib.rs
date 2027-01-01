@@ -4867,7 +4867,12 @@ fn parse_key_value(
         // names (`password-menu`, `token-based`) are
         // the documented benign class, and a long
         // compound name behind a credential key arms
-        // fail-closed. A bare `/` join for
+        // fail-closed. Identity keys keep their
+        // explicit-separator policy here: a joined
+        // alphabetic tail is path/name material
+        // (`user/profile` stands), and only a
+        // credential-shaped joined tail arms. A bare
+        // `/` join for
         // non-identity keys is the buried separator
         // above; here it only adds the identity case.
         let mut tail = pos;
@@ -4882,9 +4887,10 @@ fn parse_key_value(
                 .map(|(_, _, word)| !is_stopword(&word) && !is_stopword_digit_word(&word))
                 .unwrap_or(false)
             && (credential_shaped_token(norm, tail)
-                || (peek_word(norm, tail)
-                    .map(|(start, end, _)| end - start >= 7)
-                    .unwrap_or(false)
+                || (!class.identity
+                    && peek_word(norm, tail)
+                        .map(|(start, end, _)| end - start >= 7)
+                        .unwrap_or(false)
                     && secret_ish_value(norm, tail, class.kind)))
             && (norm[pos].ch != '/' || class.identity)
             && {
@@ -7524,7 +7530,6 @@ mod tests {
             "bindpw\u{ff0d}correcthorse",
             "bindpw&hyphen;correcthorse",
             "token-correcthorse",
-            "login-correcthorse",
         ] {
             let out = redact(case);
             assert!(!out.contains("correcthorse"), "{case:?} -> {out:?}");
@@ -7545,6 +7550,7 @@ mod tests {
             "secret-santa",
             "login-page",
             "username-field",
+            "user/profile",
             "password-menu",
         ] {
             assert_eq!(redact(benign), benign, "over-redacted: {benign:?}");
