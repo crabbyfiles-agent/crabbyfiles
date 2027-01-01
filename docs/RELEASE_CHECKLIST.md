@@ -1477,6 +1477,55 @@ and does not imply that every planned asset shipped.
       this box stays unchecked; the
       icon-cache `index.theme` gap
       named earlier also remains.)
+      (2026-12-31 real-binary
+      gallery-view-depth partial,
+      main `c2510eda5`: offline
+      release `crabbyfiles`
+      (cargo-fresh) under Xvfb
+      1280x800, fresh HOME, wizard
+      suppressed,
+      index/nearby/watch disabled,
+      `alpha.txt` / `beta.png` /
+      `gamma.png` fixture (320x240
+      generated PNGs), synthetic
+      X11 `XSendEvent` keys,
+      raw-frame SHA-256 hashes
+      (ffmpeg x11grab, grayscale)
+      and on-disk assertions, run
+      twice with identical
+      outcomes, 11/11 checks both
+      runs — baseline frame stable
+      across two captures,
+      typeahead-selected `beta.png`
+      plus Ctrl+4 switched to
+      gallery view (frame changed)
+      and persisted
+      `view = "gallery"` in
+      `settings.toml`, Right moved
+      to the next image (distinct
+      frame), Left moved back
+      (distinct from both the
+      initial gallery frame and
+      the next-image frame, as
+      measured), Right again
+      restored the exact
+      next-image frame hash,
+      Ctrl+1 restored the list
+      listing (distinct frame) and
+      persisted `view = "list"`,
+      fixture files
+      byte-identical, alive at end
+      (RSS 37,828 / 37,800 kB).
+      Frame hashes differ between
+      runs because the scratch
+      path shown in the window
+      differs; outcomes are the
+      identical part. Hands-on
+      smoke in a real desktop
+      session is still owed, so
+      this box stays unchecked; the
+      icon-cache `index.theme` gap
+      named earlier also remains.)
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
