@@ -10943,3 +10943,230 @@ mod proof36_tests {
         .is_ok());
     }
 }
+
+// ------------------------------------------------- panel layout diff plan
+//
+// Non-visual planner: describe how one panel layout differs
+// from another as counts plus a short announcement line, for
+// status/accessibility surfaces that must say *that* a panel
+// changed without repeating *what* is in it. Panel items can
+// hold clipboard previews, file names and the like, so the
+// diff is counts-only by construction: item and preference
+// strings are fingerprinted for comparison and never copied
+// into the result. Bounded: at most `MAX_PANEL_DIFF_ENTRIES`
+// items/preferences per side are examined, and fingerprinting
+// reads only a capped prefix of each string.
+
+/// Most items (and, separately, preferences) examined per side.
+pub const MAX_PANEL_DIFF_ENTRIES: usize = 512;
+/// Bytes of each string read for its comparison fingerprint.
+pub const MAX_PANEL_FINGERPRINT_BYTES: usize = 4_096;
+
+/// Counts-only difference between two panel layouts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PanelLayoutDiff {
+    pub items_added: usize,
+    pub items_removed: usize,
+    pub items_kept: usize,
+    pub prefs_added: usize,
+    pub prefs_removed: usize,
+    pub prefs_changed: usize,
+    pub prefs_kept: usize,
+    /// True when either side exceeded the entry cap and the
+    /// tail was not examined (counts then cover the prefix).
+    pub truncated: bool,
+}
+
+impl PanelLayoutDiff {
+    pub fn is_unchanged(&self) -> bool {
+        self.items_added == 0
+            && self.items_removed == 0
+            && self.prefs_added == 0
+            && self.prefs_removed == 0
+            && self.prefs_changed == 0
+    }
+    /// One short, content-free announcement line. Uses only
+    /// the panel's static name and the counts above, so it is
+    /// safe for logs and screen readers alike.
+    pub fn announcement(&self, kind: PanelKind) -> String {
+        if self.is_unchanged() {
+            return format!("{} panel layout unchanged.", kind.name());
+        }
+        let mut parts: Vec<String> = Vec::new();
+        if self.items_added > 0 {
+            parts.push(format!("{} item(s) added", self.items_added));
+        }
+        if self.items_removed > 0 {
+            parts.push(format!("{} item(s) removed", self.items_removed));
+        }
+        let prefs = self
+            .prefs_added
+            .saturating_add(self.prefs_removed)
+            .saturating_add(self.prefs_changed);
+        if prefs > 0 {
+            parts.push(format!("{prefs} preference(s) changed"));
+        }
+        format!(
+            "{} panel layout updated: {}.",
+            kind.name(),
+            parts.join(", ")
+        )
+    }
+}
+
+/// Length plus FNV-1a over a capped prefix: enough to tell
+/// entries apart for a counts-only diff without retaining or
+/// re-scanning unbounded strings.
+fn panel_fingerprint(text: &str) -> (usize, u64) {
+    let bytes = text.as_bytes();
+    let prefix = &bytes[..bytes.len().min(MAX_PANEL_FINGERPRINT_BYTES)];
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in prefix {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (bytes.len(), hash)
+}
+
+/// Diff two panel layouts as a multiset of items plus a
+/// key-wise preference comparison. Duplicate items count with
+/// multiplicity; duplicate preference keys keep the first
+/// occurrence, matching how the state file is read back.
+pub fn diff_panel_layout(before: &PanelState, after: &PanelState) -> PanelLayoutDiff {
+    let truncated = before.items.len() > MAX_PANEL_DIFF_ENTRIES
+        || after.items.len() > MAX_PANEL_DIFF_ENTRIES
+        || before.prefs.len() > MAX_PANEL_DIFF_ENTRIES
+        || after.prefs.len() > MAX_PANEL_DIFF_ENTRIES;
+
+    let mut remaining: std::collections::BTreeMap<(usize, u64), usize> =
+        std::collections::BTreeMap::new();
+    for item in before.items.iter().take(MAX_PANEL_DIFF_ENTRIES) {
+        *remaining.entry(panel_fingerprint(item)).or_insert(0) += 1;
+    }
+    let mut diff = PanelLayoutDiff {
+        truncated,
+        ..PanelLayoutDiff::default()
+    };
+    for item in after.items.iter().take(MAX_PANEL_DIFF_ENTRIES) {
+        match remaining.get_mut(&panel_fingerprint(item)) {
+            Some(count) if *count > 0 => {
+                *count -= 1;
+                diff.items_kept = diff.items_kept.saturating_add(1);
+            }
+            _ => diff.items_added = diff.items_added.saturating_add(1),
+        }
+    }
+    diff.items_removed = remaining.values().fold(0usize, |a, c| a.saturating_add(*c));
+
+    let index_prefs = |state: &PanelState| {
+        let mut map: std::collections::BTreeMap<(usize, u64), (usize, u64)> =
+            std::collections::BTreeMap::new();
+        for (key, value) in state.prefs.iter().take(MAX_PANEL_DIFF_ENTRIES) {
+            map.entry(panel_fingerprint(key))
+                .or_insert_with(|| panel_fingerprint(value));
+        }
+        map
+    };
+    let before_prefs = index_prefs(before);
+    let after_prefs = index_prefs(after);
+    for (key, value) in &after_prefs {
+        match before_prefs.get(key) {
+            None => diff.prefs_added = diff.prefs_added.saturating_add(1),
+            Some(old) if old != value => {
+                diff.prefs_changed = diff.prefs_changed.saturating_add(1);
+            }
+            Some(_) => diff.prefs_kept = diff.prefs_kept.saturating_add(1),
+        }
+    }
+    diff.prefs_removed = before_prefs
+        .keys()
+        .filter(|key| !after_prefs.contains_key(*key))
+        .count();
+    diff
+}
+
+#[cfg(test)]
+mod panel_layout_diff_tests {
+    use super::*;
+
+    fn state(prefs: &[(&str, &str)], items: &[&str]) -> PanelState {
+        PanelState {
+            prefs: prefs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            items: items.iter().map(|i| i.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn unchanged_layout_announces_unchanged() {
+        let s = state(&[("cols", "3")], &["a", "b", "b"]);
+        let diff = diff_panel_layout(&s, &s);
+        assert!(diff.is_unchanged() && !diff.truncated);
+        assert_eq!(diff.items_kept, 3);
+        assert_eq!(diff.prefs_kept, 1);
+        assert_eq!(
+            diff.announcement(PanelKind::Widgets),
+            "widgets panel layout unchanged."
+        );
+    }
+
+    #[test]
+    fn diff_counts_items_with_multiplicity_and_pref_changes() {
+        let before = state(
+            &[("cols", "3"), ("theme", "dark"), ("gone", "1")],
+            &["a", "b", "b", "c"],
+        );
+        let after = state(
+            &[("cols", "4"), ("theme", "dark"), ("new", "x")],
+            &["b", "c", "d"],
+        );
+        let diff = diff_panel_layout(&before, &after);
+        assert_eq!(
+            (diff.items_added, diff.items_removed, diff.items_kept),
+            (1, 2, 2)
+        );
+        assert_eq!(
+            (
+                diff.prefs_added,
+                diff.prefs_removed,
+                diff.prefs_changed,
+                diff.prefs_kept
+            ),
+            (1, 1, 1, 1)
+        );
+        assert_eq!(
+            diff.announcement(PanelKind::Clipboard),
+            "clipboard panel layout updated: 1 item(s) added, \
+             2 item(s) removed, 3 preference(s) changed."
+        );
+    }
+
+    #[test]
+    fn sensitive_contents_never_reach_the_diff_or_announcement() {
+        let secret = "password=hunter2-correct-horse";
+        let before = state(&[("note", secret)], &[secret]);
+        let after = state(&[("note", "rotated")], &["other"]);
+        let diff = diff_panel_layout(&before, &after);
+        let shown = format!("{diff:?} {}", diff.announcement(PanelKind::Clipboard));
+        assert!(!shown.contains("hunter2"), "{shown}");
+        assert!(shown.len() < 300, "diff grew to {}", shown.len());
+    }
+
+    #[test]
+    fn hostile_sizes_truncate_instead_of_scanning_forever() {
+        let huge_item = "x".repeat(1_000_000);
+        let mut before = state(&[], &[]);
+        before.items = vec![huge_item.clone(); MAX_PANEL_DIFF_ENTRIES + 50];
+        let mut after = state(&[], &[]);
+        after.items = vec![huge_item; MAX_PANEL_DIFF_ENTRIES + 50];
+        after.prefs = (0..10_000)
+            .map(|i| (format!("k{i}"), "v".to_string()))
+            .collect();
+        let diff = diff_panel_layout(&before, &after);
+        assert!(diff.truncated);
+        assert_eq!(diff.items_kept, MAX_PANEL_DIFF_ENTRIES);
+        assert_eq!(diff.prefs_added, MAX_PANEL_DIFF_ENTRIES);
+    }
+}

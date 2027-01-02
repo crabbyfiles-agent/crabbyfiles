@@ -22700,3 +22700,228 @@ mod path_echo_pin_tests {
         );
     }
 }
+
+// ------------------------------------------------- registry reconcile plan
+//
+// Non-visual planner: given the currently registered shell
+// surfaces and a desired registry, compute what would have to
+// change to reconcile them, plus a stable digest of a registry
+// so callers can tell "same registry" from "changed" without
+// diffing or logging the entries themselves. Pure and bounded:
+// at most `MAX_REGISTRY_ENTRIES` entries per side are examined,
+// ids must be short opaque tokens, and anything else is counted
+// as rejected and never echoed into the plan.
+
+/// Most registry entries examined per side of a reconcile.
+pub const MAX_REGISTRY_ENTRIES: usize = 256;
+/// Longest accepted surface id, in bytes.
+pub const MAX_SURFACE_ID_BYTES: usize = 48;
+
+/// One registered (or desired) shell surface. `id` is an opaque
+/// token such as "start" or "tray-overflow"; `priority` orders
+/// surfaces that compete for the same slot (lower wins).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SurfaceRegistryEntry<'a> {
+    pub id: &'a str,
+    pub enabled: bool,
+    pub priority: u16,
+}
+
+/// What reconciling `current` into `desired` would require.
+/// Ids appear in desired order for adds/updates/keeps and in
+/// current order for removes; rejected input is only counted.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SurfaceRegistryPlan {
+    pub to_add: Vec<String>,
+    pub to_remove: Vec<String>,
+    pub to_update: Vec<String>,
+    pub to_keep: Vec<String>,
+    /// Entries refused on either side (invalid or duplicate id).
+    pub rejected: usize,
+    /// True when either side exceeded `MAX_REGISTRY_ENTRIES`
+    /// and the tail was not examined.
+    pub truncated: bool,
+    /// Digest of the desired registry (see
+    /// [`surface_registry_digest`]).
+    pub desired_digest: u64,
+}
+
+impl SurfaceRegistryPlan {
+    /// True when current already matches desired exactly.
+    pub fn is_noop(&self) -> bool {
+        self.to_add.is_empty() && self.to_remove.is_empty() && self.to_update.is_empty()
+    }
+    /// Total surfaces the plan would touch.
+    pub fn change_count(&self) -> usize {
+        self.to_add
+            .len()
+            .saturating_add(self.to_remove.len())
+            .saturating_add(self.to_update.len())
+    }
+}
+
+fn valid_surface_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_SURFACE_ID_BYTES
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Index one side by id, first occurrence wins. Returns the
+/// accepted entries in input order plus the rejected count.
+fn index_registry<'a>(
+    entries: &[SurfaceRegistryEntry<'a>],
+) -> (Vec<SurfaceRegistryEntry<'a>>, usize) {
+    let mut seen = BTreeSet::new();
+    let mut accepted = Vec::new();
+    let mut rejected = 0usize;
+    for entry in entries.iter().take(MAX_REGISTRY_ENTRIES) {
+        if valid_surface_id(entry.id) && seen.insert(entry.id) {
+            accepted.push(*entry);
+        } else {
+            rejected = rejected.saturating_add(1);
+        }
+    }
+    (accepted, rejected)
+}
+
+/// Stable FNV-1a digest of a registry: order-independent over
+/// the accepted entries, sensitive to id, enabled flag and
+/// priority. Invalid/duplicate entries and any tail past the
+/// cap do not contribute, matching the reconcile planner.
+pub fn surface_registry_digest(entries: &[SurfaceRegistryEntry<'_>]) -> u64 {
+    let (mut accepted, _) = index_registry(entries);
+    accepted.sort_by(|a, b| a.id.cmp(b.id));
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    for entry in &accepted {
+        mix(entry.id.as_bytes());
+        mix(&[0, u8::from(entry.enabled)]);
+        mix(&entry.priority.to_le_bytes());
+        mix(&[0xff]);
+    }
+    hash
+}
+
+/// Plan reconciling `current` into `desired`. Never panics on
+/// hostile input: oversized lists are truncated (and flagged),
+/// invalid or duplicate ids are counted, not echoed.
+pub fn plan_surface_registry_reconcile(
+    current: &[SurfaceRegistryEntry<'_>],
+    desired: &[SurfaceRegistryEntry<'_>],
+) -> SurfaceRegistryPlan {
+    let truncated = current.len() > MAX_REGISTRY_ENTRIES || desired.len() > MAX_REGISTRY_ENTRIES;
+    let (current_ok, current_rejected) = index_registry(current);
+    let (desired_ok, desired_rejected) = index_registry(desired);
+    let current_by_id: std::collections::BTreeMap<&str, SurfaceRegistryEntry<'_>> =
+        current_ok.iter().map(|e| (e.id, *e)).collect();
+    let desired_ids: BTreeSet<&str> = desired_ok.iter().map(|e| e.id).collect();
+
+    let mut plan = SurfaceRegistryPlan {
+        rejected: current_rejected.saturating_add(desired_rejected),
+        truncated,
+        desired_digest: surface_registry_digest(desired),
+        ..SurfaceRegistryPlan::default()
+    };
+    for entry in &desired_ok {
+        match current_by_id.get(entry.id) {
+            None => plan.to_add.push(entry.id.to_string()),
+            Some(old) if old.enabled != entry.enabled || old.priority != entry.priority => {
+                plan.to_update.push(entry.id.to_string());
+            }
+            Some(_) => plan.to_keep.push(entry.id.to_string()),
+        }
+    }
+    for entry in &current_ok {
+        if !desired_ids.contains(entry.id) {
+            plan.to_remove.push(entry.id.to_string());
+        }
+    }
+    plan
+}
+
+#[cfg(test)]
+mod registry_reconcile_tests {
+    use super::*;
+
+    fn e(id: &str, enabled: bool, priority: u16) -> SurfaceRegistryEntry<'_> {
+        SurfaceRegistryEntry {
+            id,
+            enabled,
+            priority,
+        }
+    }
+
+    #[test]
+    fn reconcile_adds_removes_updates_and_keeps() {
+        let current = [e("start", true, 1), e("tray", true, 2), e("old", false, 9)];
+        let desired = [
+            e("tray", true, 2),
+            e("start", false, 1),
+            e("search", true, 3),
+        ];
+        let plan = plan_surface_registry_reconcile(&current, &desired);
+        assert_eq!(plan.to_add, ["search"]);
+        assert_eq!(plan.to_remove, ["old"]);
+        assert_eq!(plan.to_update, ["start"]);
+        assert_eq!(plan.to_keep, ["tray"]);
+        assert_eq!(plan.rejected, 0);
+        assert!(!plan.truncated && !plan.is_noop());
+        assert_eq!(plan.change_count(), 3);
+        assert_eq!(plan.desired_digest, surface_registry_digest(&desired));
+    }
+
+    #[test]
+    fn identical_registries_are_a_noop() {
+        let entries = [e("start", true, 1), e("tray", false, 2)];
+        let plan = plan_surface_registry_reconcile(&entries, &entries);
+        assert!(plan.is_noop());
+        assert_eq!(plan.to_keep, ["start", "tray"]);
+        assert_eq!(
+            surface_registry_digest(&entries),
+            surface_registry_digest(&[entries[1], entries[0]]),
+            "digest must be order-independent"
+        );
+    }
+
+    #[test]
+    fn hostile_ids_are_counted_never_echoed() {
+        let secret = "token=supersecret value with spaces";
+        let long = "x".repeat(100_000);
+        let current = [e(secret, true, 1), e(&long, true, 1), e("", true, 1)];
+        let desired = [
+            e("start", true, 1),
+            e("start", false, 2),
+            e("bad\nid", true, 1),
+        ];
+        let plan = plan_surface_registry_reconcile(&current, &desired);
+        assert_eq!(plan.rejected, 5);
+        assert_eq!(plan.to_add, ["start"]);
+        let shown = format!("{plan:?}");
+        assert!(!shown.contains("supersecret"), "{shown}");
+        assert!(shown.len() < 400, "plan grew to {}", shown.len());
+    }
+
+    #[test]
+    fn oversized_registries_truncate_at_the_cap() {
+        let ids: Vec<String> = (0..10_000).map(|i| format!("s{i}")).collect();
+        let entries: Vec<_> = ids.iter().map(|id| e(id, true, 1)).collect();
+        let plan = plan_surface_registry_reconcile(&[], &entries);
+        assert!(plan.truncated);
+        assert_eq!(plan.to_add.len(), MAX_REGISTRY_ENTRIES);
+        // Digest reflects the examined prefix only, and a flag
+        // flip inside that prefix still changes it.
+        let mut flipped = entries.clone();
+        flipped[0].enabled = false;
+        assert_ne!(
+            surface_registry_digest(&entries),
+            surface_registry_digest(&flipped)
+        );
+    }
+}
