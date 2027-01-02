@@ -25,7 +25,13 @@ nothing here claims real-Windows/Mac proof.
   entries and strip/tile blobs are preserved byte-exact and
   relocated (SHORT strip offsets promote to LONG past
   64 KiB), and stripped Exif/GPS IFDs are pruned so their
-  bytes leave the file. SVG Title/Comment map to
+  bytes leave the file. Strip walks every page/SubIFD/
+  sub-IFD (not just IFD0) and drops the embedded JPEG
+  thumbnail on exif/all-tags strip; the lenient read/
+  preview scan copies only wanted tags so shared-value
+  entry floods cannot amplify. SVG strip removes
+  title/desc/metadata/Dublin Core at any depth. SVG
+  Title/Comment map to
   `<title>`/`<desc>` with Dublin Core `dc:title`/
   `dc:description` kept in sync, Artist/Year to
   `dc:creator`/`dc:date` (element or RDF attribute form,

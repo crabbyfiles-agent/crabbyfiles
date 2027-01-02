@@ -5723,8 +5723,16 @@ fn tiff_lenient_fields(
         }
     }
     // Bounded entry values for one IFD; text values past the
-    // cap are skipped rather than materialized.
-    let scan = |offset: usize| -> PropertiesResult<Vec<TiffEntry>> {
+    // cap are skipped rather than materialized. Only the
+    // first occurrence of each wanted tag is copied: copying
+    // every entry would let 4096 entries sharing one 64 KiB
+    // value materialize ~256 MiB of retained copies from a
+    // ~113 KiB file (the strict parser's `charge_copied`
+    // budget exists for the same shape). The wanted sets are
+    // tiny, so retained bytes stay under
+    // `wanted.len() * 64 KiB` per IFD regardless of entry
+    // count or value sharing.
+    let scan = |offset: usize, wanted: &[u16]| -> PropertiesResult<Vec<TiffEntry>> {
         if offset < 8 || offset >= data.len() {
             return Err(PropertiesError::Invalid(
                 "corrupt TIFF: IFD offset out of bounds".to_string(),
@@ -5738,7 +5746,7 @@ fn tiff_lenient_fields(
                 "corrupt TIFF: implausible IFD entry count".to_string(),
             ));
         }
-        let mut entries = Vec::new();
+        let mut entries: Vec<TiffEntry> = Vec::new();
         for i in 0..count {
             let at = offset + 2 + i * 12;
             let (Some(tag), Some(ty), Some(n)) = (
@@ -5750,6 +5758,9 @@ fn tiff_lenient_fields(
                     "corrupt TIFF: truncated IFD".to_string(),
                 ));
             };
+            if !wanted.contains(&tag) || entries.iter().any(|e| e.tag == tag) {
+                continue; // not read here, or first occurrence kept
+            }
             let Some(unit) = tiff_type_size(ty) else {
                 continue; // unknown type: not a text field we read
             };
@@ -5786,7 +5797,21 @@ fn tiff_lenient_fields(
     if ifd0_at == 0 {
         return Ok((Vec::new(), Vec::new()));
     }
-    let ifd0 = scan(ifd0_at)?;
+    let ifd0 = scan(
+        ifd0_at,
+        &[
+            EXIF_TAG_IMAGE_DESCRIPTION,
+            EXIF_TAG_XP_TITLE,
+            EXIF_TAG_ARTIST,
+            EXIF_TAG_XP_AUTHOR,
+            EXIF_TAG_XP_COMMENT,
+            TIFF_TAG_DATE_TIME,
+            TIFF_TAG_MAKE,
+            TIFF_TAG_MODEL,
+            TIFF_TAG_SOFTWARE,
+            EXIF_TAG_EXIF_IFD,
+        ],
+    )?;
     fn get<'a>(entries: &'a [TiffEntry], tag: u16) -> Option<&'a TiffEntry> {
         entries.iter().find(|e| e.tag == tag)
     }
@@ -5802,7 +5827,15 @@ fn tiff_lenient_fields(
                         u32::from_be_bytes(b)
                     } as usize;
                     if off >= 8 {
-                        return scan(off).ok();
+                        return scan(
+                            off,
+                            &[
+                                EXIF_TAG_DATE_TIME_ORIGINAL,
+                                EXIF_TAG_CREATE_DATE,
+                                EXIF_TAG_USER_COMMENT,
+                            ],
+                        )
+                        .ok();
                     }
                 }
             }
@@ -5980,17 +6013,25 @@ fn strip_tiff(
     removed: &mut Vec<String>,
 ) -> PropertiesResult<Vec<u8>> {
     let mut doc = parse_tiff_standalone(data)?;
-    // (tag, name) pairs removed from IFD0 per option set.
-    let mut ifd0_tags: Vec<(u16, &str)> = Vec::new();
+    // (tag, name) pairs removed per option set. Strip is the
+    // privacy surface, so removals apply to *every* IFD in
+    // the graph — each page in the chain, SubIFDs, and the
+    // Exif/GPS/Interop sub-IFDs — not just IFD0: personal
+    // metadata on page 2+ must not survive "remove
+    // properties and personal information" while the report
+    // claims it was removed. (Read/edit stay IFD0-scoped.)
+    let mut tags: Vec<(u16, &str)> = Vec::new();
     if options.comments || options.all_tags {
-        ifd0_tags.push((EXIF_TAG_XP_COMMENT, "TIFF XPComment"));
+        tags.push((EXIF_TAG_XP_COMMENT, "TIFF XPComment"));
+        tags.push((EXIF_TAG_USER_COMMENT, "TIFF UserComment"));
     }
     if options.exif || options.all_tags {
-        ifd0_tags.push((EXIF_TAG_EXIF_IFD, "TIFF Exif IFD"));
-        ifd0_tags.push((TIFF_TAG_GPS_IFD, "TIFF GPS IFD"));
+        tags.push((EXIF_TAG_EXIF_IFD, "TIFF Exif IFD"));
+        tags.push((TIFF_TAG_GPS_IFD, "TIFF GPS IFD"));
+        tags.push((0xA005, "TIFF Interop IFD"));
     }
     if options.all_tags {
-        ifd0_tags.extend([
+        tags.extend([
             (EXIF_TAG_IMAGE_DESCRIPTION, "TIFF ImageDescription (title)"),
             (EXIF_TAG_XP_TITLE, "TIFF XPTitle"),
             (EXIF_TAG_ARTIST, "TIFF Artist"),
@@ -6009,20 +6050,46 @@ fn strip_tiff(
         ]);
     }
     let mut changed = false;
-    for (tag, name) in ifd0_tags {
-        if tiff_entry(&doc.ifds[0], tag).is_some() {
-            tiff_remove_entry(&mut doc.ifds[0], tag);
-            removed.push(name.to_string());
+    for (tag, name) in tags {
+        let mut hits = 0usize;
+        for ifd in &mut doc.ifds {
+            if tiff_entry(ifd, tag).is_some() {
+                tiff_remove_entry(ifd, tag);
+                hits += 1;
+            }
+        }
+        if hits > 0 {
+            removed.push(if hits > 1 {
+                format!("{name} x{hits}")
+            } else {
+                name.to_string()
+            });
             changed = true;
         }
     }
-    if options.comments || options.all_tags {
-        if let Some(exif) = doc.exif_ifd_index() {
-            if tiff_entry(&doc.ifds[exif], EXIF_TAG_USER_COMMENT).is_some() {
-                tiff_remove_entry(&mut doc.ifds[exif], EXIF_TAG_USER_COMMENT);
-                removed.push("TIFF UserComment".to_string());
-                changed = true;
+    if options.exif || options.all_tags {
+        // The embedded JPEG thumbnail (0x0201 offsets +
+        // 0x0202 byte counts) is a second copy of the image
+        // that can carry its own EXIF; it goes with the
+        // Exif/GPS pointers on every page. Strip/tile image
+        // data (0x0111/0x0144) is the picture itself and
+        // stays.
+        let mut hits = 0usize;
+        for ifd in &mut doc.ifds {
+            let had = tiff_entry(ifd, 0x0201).is_some() || tiff_entry(ifd, 0x0202).is_some();
+            if had {
+                tiff_remove_entry(ifd, 0x0201);
+                tiff_remove_entry(ifd, 0x0202);
+                hits += 1;
             }
+        }
+        if hits > 0 {
+            removed.push(if hits > 1 {
+                format!("TIFF JPEG thumbnail x{hits}")
+            } else {
+                "TIFF JPEG thumbnail".to_string()
+            });
+            changed = true;
         }
     }
     if !changed {
@@ -8847,7 +8914,10 @@ fn strip_pdf(
 // refused. Setting Artist/Year with no Dublin Core present
 // creates the `metadata`/RDF block (or inserts into an
 // existing RDF container); setting Title/Comment creates
-// `<title>`/`<desc>` as first children of the root.
+// `<title>`/`<desc>` as first children of the root. Strip
+// is broader than read/edit: title/desc/metadata/Dublin
+// Core are removed at any depth (nested metadata is where
+// editors put RDF), outermost spans only.
 //
 // Safety: bounded size, UTF-8 only (a declared non-UTF-8
 // encoding or a UTF-16 BOM refuses by name rather than
@@ -9066,7 +9136,9 @@ struct SvgElement {
     parent: Option<usize>,
     /// Nested element/comment/PI inside (CDATA is text).
     has_markup: bool,
-    /// Inside (or itself) a direct-child `<metadata>`.
+    /// Inside (or itself) a `<metadata>` at any depth —
+    /// editors commonly nest RDF metadata inside groups,
+    /// and strip must reach it there.
     in_metadata: bool,
     attrs: Vec<SvgAttr>,
 }
@@ -9378,8 +9450,7 @@ fn parse_svg(text: &str) -> PropertiesResult<SvgDoc> {
                     "SVG with over a million elements; refusing to rewrite".to_string(),
                 ));
             }
-            let in_metadata = capture_stack.last().copied().unwrap_or(false)
-                || (parent == root && local == "metadata");
+            let in_metadata = capture_stack.last().copied().unwrap_or(false) || local == "metadata";
             let capture = stack.len() <= 1 || in_metadata;
             let attrs = if capture {
                 let attrs = parse_svg_attrs(text, name_end, end)?;
@@ -9718,18 +9789,29 @@ struct SvgSpanEdit {
 
 fn apply_svg_span_edits(text: &str, mut edits: Vec<SvgSpanEdit>) -> PropertiesResult<String> {
     // Insertions (zero-length) sort before a span starting
-    // at the same point, so reverse application removes /
-    // replaces the span before inserting at its start.
+    // at the same point, so the insertion lands ahead of
+    // the span's replacement.
     edits.sort_by_key(|e| (e.start, e.end));
     for pair in edits.windows(2) {
         if pair[0].end > pair[1].start {
             return Err(svg_invalid("overlapping metadata spans"));
         }
     }
-    let mut out = text.to_string();
-    for edit in edits.iter().rev() {
-        out.replace_range(edit.start..edit.end, &edit.replacement);
+    // Single forward rebuild, O(file + edits). Applying
+    // edits with `replace_range` instead memmoves the
+    // remaining suffix per edit — quadratic on a strip
+    // removing tens of thousands of metadata elements.
+    let capacity = edits
+        .iter()
+        .fold(text.len(), |acc, e| acc.saturating_add(e.replacement.len()));
+    let mut out = String::with_capacity(capacity);
+    let mut cursor = 0usize;
+    for edit in &edits {
+        out.push_str(&text[cursor..edit.start]);
+        out.push_str(&edit.replacement);
+        cursor = edit.end;
     }
+    out.push_str(&text[cursor..]);
     Ok(out)
 }
 
@@ -10005,39 +10087,108 @@ fn strip_svg(
     }
     let text = svg_text(data)?;
     let doc = parse_svg(text)?;
-    let mut span_edits: Vec<SvgSpanEdit> = Vec::new();
+    // Strip is the privacy surface: metadata elements are
+    // removed at any depth, not just as direct children of
+    // the root — nested <title>/<desc> are valid SVG and
+    // editors commonly nest <metadata> RDF inside groups.
+    // (Read/edit stay direct-child-scoped for the native
+    // fields.) Candidates nested inside another candidate
+    // (a <title> inside a removed <metadata>) are dropped
+    // so spans never overlap; only outermost spans apply
+    // and are counted.
+    let element_spans = |locals: &[&str]| -> Vec<(usize, usize)> {
+        doc.elements
+            .iter()
+            .enumerate()
+            .filter(|(idx, e)| *idx != doc.root && locals.contains(&e.local.as_str()))
+            .map(|(_, e)| (e.start, e.end))
+            .collect()
+    };
+    // (start, end, report name) candidates; filtered to
+    // outermost spans before counting or applying, so a
+    // candidate nested inside another (dc:creator inside a
+    // removed <metadata>, <title> inside <metadata>) is
+    // neither double-counted nor an overlapping span.
+    let mut candidates: Vec<(usize, usize, &'static str)> = Vec::new();
     if options.all_tags {
         for (local, name) in [
             ("title", "SVG <title>"),
             ("desc", "SVG <desc>"),
             ("metadata", "SVG <metadata> (RDF/Dublin Core)"),
         ] {
-            let children = doc.direct_children(local);
-            if !children.is_empty() {
-                removed.push(if children.len() > 1 {
-                    format!("{name} x{}", children.len())
-                } else {
-                    name.to_string()
-                });
-                for idx in children {
-                    span_edits.push(svg_remove_target(&doc, SvgTarget::Native(idx)));
-                }
+            for (start, end) in element_spans(&[local]) {
+                candidates.push((start, end, name));
+            }
+        }
+        // Dublin Core elements outside any <metadata> are
+        // still metadata; ones inside a removed <metadata>
+        // drop out as contained spans.
+        let mut ns_cache: HashMap<(usize, String), Option<String>> = HashMap::new();
+        for (idx, e) in doc.elements.iter().enumerate() {
+            if idx != doc.root && doc.is_dc(text, idx, &e.prefix, &mut ns_cache) {
+                candidates.push((e.start, e.end, "SVG Dublin Core"));
             }
         }
     } else {
-        // Comments only: <desc> plus dc:description, every
-        // copy, so the comment cannot resurrect on read.
-        let targets = svg_targets(text, &doc, TagField::Comment);
-        if !targets.is_empty() {
-            removed.push("SVG description (<desc>/dc:description)".to_string());
-            for target in targets {
-                span_edits.push(svg_remove_target(&doc, target));
+        // Comments only: <desc> at any depth plus every
+        // dc:description (element or RDF attribute form),
+        // so the comment cannot resurrect on read.
+        for (start, end) in element_spans(&["desc"]) {
+            candidates.push((start, end, "SVG description (<desc>/dc:description)"));
+        }
+        for target in svg_targets(text, &doc, TagField::Comment) {
+            if matches!(target, SvgTarget::Native(_)) {
+                continue; // direct-child desc already a candidate
             }
+            let edit = svg_remove_target(&doc, target);
+            candidates.push((
+                edit.start,
+                edit.end,
+                "SVG description (<desc>/dc:description)",
+            ));
         }
     }
-    if span_edits.is_empty() {
+    candidates.sort_by_key(|c| (c.0, std::cmp::Reverse(c.1)));
+    let mut kept: Vec<(usize, usize, &'static str)> = Vec::new();
+    for candidate in candidates {
+        if kept
+            .last()
+            .is_some_and(|last| candidate.0 >= last.0 && candidate.1 <= last.1)
+        {
+            continue;
+        }
+        kept.push(candidate);
+    }
+    if kept.is_empty() {
         return Ok(data.to_vec());
     }
+    if options.all_tags {
+        for name in [
+            "SVG <title>",
+            "SVG <desc>",
+            "SVG <metadata> (RDF/Dublin Core)",
+            "SVG Dublin Core",
+        ] {
+            let hits = kept.iter().filter(|c| c.2 == name).count();
+            if hits > 0 {
+                removed.push(if hits > 1 {
+                    format!("{name} x{hits}")
+                } else {
+                    name.to_string()
+                });
+            }
+        }
+    } else {
+        removed.push("SVG description (<desc>/dc:description)".to_string());
+    }
+    let span_edits: Vec<SvgSpanEdit> = kept
+        .into_iter()
+        .map(|(start, end, _)| SvgSpanEdit {
+            start,
+            end,
+            replacement: String::new(),
+        })
+        .collect();
     let out = apply_svg_span_edits(text, span_edits)?;
     Ok(out.into_bytes())
 }
@@ -16007,6 +16158,256 @@ mod tests {
     }
 
     #[test]
+    fn tiff_strip_walks_every_page_subifd_and_thumbnail() {
+        // Page 2, a SubIFD, and page 2's Exif/GPS carry the
+        // personal metadata; IFD0 is comparatively clean.
+        // Strip must reach all of it (privacy surface), drop
+        // the JPEG thumbnails on exif/all-tags, and keep
+        // every page's strip image data.
+        let long = |v: u32| v.to_le_bytes().to_vec();
+        let thumbnail = |marker: &[u8]| {
+            vec![
+                TiffEntry {
+                    tag: 0x0201,
+                    ty: 4,
+                    count: 1,
+                    data: TiffData::Blobs(vec![marker.to_vec()]),
+                },
+                TiffEntry {
+                    tag: 0x0202,
+                    ty: 4,
+                    count: 1,
+                    data: TiffData::Value(long(marker.len() as u32)),
+                },
+            ]
+        };
+        let strip = |bytes: &[u8]| {
+            vec![
+                TiffEntry {
+                    tag: 0x0111,
+                    ty: 4,
+                    count: 1,
+                    data: TiffData::Blobs(vec![bytes.to_vec()]),
+                },
+                TiffEntry {
+                    tag: 0x0117,
+                    ty: 4,
+                    count: 1,
+                    data: TiffData::Value(long(bytes.len() as u32)),
+                },
+            ]
+        };
+        let mut page1 = vec![
+            tiff_ascii_entry(EXIF_TAG_IMAGE_DESCRIPTION, "Page One"),
+            TiffEntry {
+                tag: 0x014A,
+                ty: 4,
+                count: 1,
+                data: TiffData::Pointers(vec![3]),
+            },
+        ];
+        page1.extend(thumbnail(b"THUMBONE-EXIF"));
+        page1.extend(strip(b"page-one-strip"));
+        let mut page2 = vec![
+            tiff_ascii_entry(EXIF_TAG_IMAGE_DESCRIPTION, "Page2 Secret"),
+            tiff_ascii_entry(EXIF_TAG_ARTIST, "Page2 Artist"),
+            tiff_xp_entry(EXIF_TAG_XP_COMMENT, "page2 xp note"),
+            TiffEntry {
+                tag: TIFF_TAG_XMP,
+                ty: 7,
+                count: 11,
+                data: TiffData::Value(b"XMPPACKET2!".to_vec()),
+            },
+            TiffEntry {
+                tag: EXIF_TAG_EXIF_IFD,
+                ty: 4,
+                count: 1,
+                data: TiffData::Pointers(vec![4]),
+            },
+            TiffEntry {
+                tag: TIFF_TAG_GPS_IFD,
+                ty: 4,
+                count: 1,
+                data: TiffData::Pointers(vec![2]),
+            },
+        ];
+        page2.extend(thumbnail(b"THUMBTWO-EXIF"));
+        page2.extend(strip(b"page-two-strip"));
+        let mut sub = vec![
+            tiff_ascii_entry(EXIF_TAG_IMAGE_DESCRIPTION, "Sub Secret"),
+            tiff_ascii_entry(TIFF_TAG_MAKE, "SubCam"),
+        ];
+        sub.extend(strip(b"sub-strip"));
+        let doc = TiffDoc {
+            little: true,
+            ifds: vec![
+                TiffIfd {
+                    entries: page1,
+                    next: Some(1),
+                },
+                TiffIfd {
+                    entries: page2,
+                    next: None,
+                },
+                TiffIfd {
+                    entries: vec![tiff_ascii_entry(0x0001, "GPSMARK2")],
+                    next: None,
+                },
+                TiffIfd {
+                    entries: sub,
+                    next: None,
+                },
+                TiffIfd {
+                    entries: vec![
+                        tiff_ascii_entry(EXIF_TAG_DATE_TIME_ORIGINAL, "2019:06:15 10:30:00"),
+                        TiffEntry {
+                            tag: EXIF_TAG_USER_COMMENT,
+                            ty: 7,
+                            count: 19,
+                            data: TiffData::Value(b"ASCII\0\0\0page2 note!".to_vec()),
+                        },
+                    ],
+                    next: None,
+                },
+            ],
+        };
+        let data = serialize_tiff_capped(&doc, MAX_TIFF_BYTES, false).unwrap();
+        let contains = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
+
+        // All tags: nothing personal survives on any page,
+        // SubIFD, or thumbnail; image strips stay.
+        let mut removed = Vec::new();
+        let out = strip_tiff(
+            &data,
+            StripOptions {
+                all_tags: true,
+                ..Default::default()
+            },
+            &mut removed,
+        )
+        .unwrap();
+        for marker in [
+            &b"Page One"[..],
+            b"Page2 Secret",
+            b"Page2 Artist",
+            b"XMPPACKET2!",
+            b"GPSMARK2",
+            b"Sub Secret",
+            b"SubCam",
+            b"THUMBONE-EXIF",
+            b"THUMBTWO-EXIF",
+            b"page2 note!",
+        ] {
+            assert!(
+                !contains(&out, marker),
+                "all-tags strip left {:?} behind",
+                String::from_utf8_lossy(marker)
+            );
+        }
+        assert!(
+            removed.iter().any(|r| r.contains("JPEG thumbnail x2")),
+            "{removed:?}"
+        );
+        assert!(removed.iter().any(|r| r.contains("GPS IFD")), "{removed:?}");
+        assert_eq!(tiff_strips(&out).len(), 3, "page/SubIFD strips kept");
+        let parsed = parse_tiff_standalone(&out).unwrap();
+        assert!(parsed.ifds[0].next.is_some(), "page chain kept");
+        for ifd in &parsed.ifds {
+            assert!(tiff_entry(ifd, 0x0201).is_none());
+            assert!(tiff_entry(ifd, 0x0202).is_none());
+            assert!(tiff_entry(ifd, TIFF_TAG_GPS_IFD).is_none());
+            assert!(tiff_entry(ifd, EXIF_TAG_EXIF_IFD).is_none());
+        }
+
+        // EXIF only: Exif/GPS/thumbnails go from every page;
+        // descriptive tags stay.
+        let mut removed = Vec::new();
+        let out = strip_tiff(
+            &data,
+            StripOptions {
+                exif: true,
+                ..Default::default()
+            },
+            &mut removed,
+        )
+        .unwrap();
+        assert!(!contains(&out, b"GPSMARK2"));
+        assert!(!contains(&out, b"THUMBTWO-EXIF"));
+        assert!(!contains(&out, b"THUMBONE-EXIF"));
+        assert!(contains(&out, b"Page2 Secret"), "descriptive kept");
+        assert_eq!(tiff_strips(&out).len(), 3);
+
+        // Comments only: XPComment on page 2 and UserComment
+        // in page 2's Exif IFD go; title/GPS/thumbnail stay.
+        let mut removed = Vec::new();
+        let out = strip_tiff(
+            &data,
+            StripOptions {
+                comments: true,
+                ..Default::default()
+            },
+            &mut removed,
+        )
+        .unwrap();
+        assert!(!contains(&out, b"page2 note!"), "UserComment gone");
+        assert!(contains(&out, b"Page2 Secret"), "title kept");
+        assert!(contains(&out, b"GPSMARK2"), "GPS kept");
+        assert!(contains(&out, b"THUMBTWO-EXIF"), "thumbnail kept");
+        assert!(
+            removed.iter().any(|r| r.contains("XPComment")),
+            "{removed:?}"
+        );
+        assert!(
+            removed.iter().any(|r| r.contains("UserComment")),
+            "{removed:?}"
+        );
+    }
+
+    #[test]
+    fn tiff_lenient_scan_shared_value_flood_stays_bounded() {
+        // 4096 IFD0 entries all pointing at one shared
+        // 64 KiB value (~113 KiB file): the lenient
+        // read/preview scan must copy only wanted tags, not
+        // materialize ~256 MiB of retained copies. The one
+        // real title (first wanted occurrence) still reads;
+        // later duplicate wanted entries do not replace it.
+        let value_at = 8 + 2 + 4096 * 12 + 4;
+        let mut data = Vec::new();
+        data.extend_from_slice(b"II*\0");
+        data.extend_from_slice(&8u32.to_le_bytes());
+        data.extend_from_slice(&4096u16.to_le_bytes());
+        for i in 0..4096u32 {
+            // Entry 0: real title; entry 1: duplicate title
+            // pointing at the flood value; the rest unwanted.
+            let (tag, ty, count, at) = match i {
+                0 => (EXIF_TAG_IMAGE_DESCRIPTION, 2u16, 3u32, 0),
+                1 => (EXIF_TAG_IMAGE_DESCRIPTION, 2, 64 * 1024, value_at as u32),
+                _ => (0xC001, 7, 64 * 1024, value_at as u32),
+            };
+            data.extend_from_slice(&tag.to_le_bytes());
+            data.extend_from_slice(&ty.to_le_bytes());
+            data.extend_from_slice(&count.to_le_bytes());
+            if i == 0 {
+                data.extend_from_slice(b"Hi\0\0");
+            } else {
+                data.extend_from_slice(&at.to_le_bytes());
+            }
+        }
+        data.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(data.len(), value_at);
+        data.resize(value_at + 64 * 1024, b'A');
+        let (fields, device) = tiff_lenient_fields(&data).unwrap();
+        assert_eq!(fields, vec![(TagField::Title, "Hi".to_string())]);
+        assert!(device.is_empty());
+        // Preview entry points run the same bounded scan.
+        assert_eq!(
+            tiff_tag_fields(&data),
+            vec![(TagField::Title, "Hi".to_string())]
+        );
+        assert!(tiff_device_fields(&data).is_empty());
+    }
+
+    #[test]
     fn tiff_hostile_refusals() {
         let good = tiff_fixture(true);
         let edit = [TagEdit::set(TagField::Title, "X")];
@@ -16373,6 +16774,181 @@ mod tests {
         .unwrap();
         assert!(report.removed.is_empty());
         assert_eq!(fs::read(&file).unwrap(), original.as_bytes());
+    }
+
+    #[test]
+    fn svg_strip_reaches_nested_metadata() {
+        // Nested title/desc/metadata (valid SVG; editors
+        // nest RDF in groups) must not survive a privacy
+        // strip, and candidates nested inside other
+        // candidates must not overlap or double-count.
+        let original = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:dc=\"{DC_NS}\">\
+             <title>Top</title>\
+             <g><title>Group Secret</title><desc>Group Desc</desc>\
+             <metadata><rdf:RDF xmlns:rdf=\"{RDF_NS}\">\
+             <rdf:Description rdf:about=\"\"><dc:creator>Nested Creator</dc:creator>\
+             <dc:description>Nested DC Desc</dc:description></rdf:Description>\
+             </rdf:RDF></metadata>{SVG_DRAWING}</g>\
+             <dc:creator>Stray Creator</dc:creator></svg>"
+        );
+        // All tags: every metadata element at any depth
+        // goes, drawing stays, counts are outermost-only
+        // (dc:creator inside <metadata> is not separate).
+        let mut removed = Vec::new();
+        let out = strip_svg(
+            original.as_bytes(),
+            StripOptions {
+                all_tags: true,
+                ..Default::default()
+            },
+            &mut removed,
+        )
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        for marker in [
+            "Top",
+            "Group Secret",
+            "Group Desc",
+            "Nested Creator",
+            "Nested DC Desc",
+            "Stray Creator",
+            "<metadata",
+            "<title",
+            "<desc",
+        ] {
+            assert!(
+                !text.contains(marker),
+                "all-tags strip left {marker:?}: {text}"
+            );
+        }
+        assert!(text.contains(SVG_DRAWING), "{text}");
+        assert!(
+            removed.contains(&"SVG <title> x2".to_string()),
+            "{removed:?}"
+        );
+        assert!(
+            removed.contains(&"SVG <metadata> (RDF/Dublin Core)".to_string()),
+            "{removed:?}"
+        );
+        assert!(
+            removed.contains(&"SVG Dublin Core".to_string()),
+            "{removed:?}"
+        );
+
+        // Comments only: nested <desc> and dc:description
+        // inside nested <metadata> go; titles/creator stay.
+        let mut removed = Vec::new();
+        let out = strip_svg(
+            original.as_bytes(),
+            StripOptions {
+                comments: true,
+                ..Default::default()
+            },
+            &mut removed,
+        )
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains("Group Desc"), "{text}");
+        assert!(!text.contains("Nested DC Desc"), "{text}");
+        assert!(text.contains("Group Secret"), "title kept: {text}");
+        assert!(text.contains("Nested Creator"), "creator kept: {text}");
+        assert!(text.contains(SVG_DRAWING), "{text}");
+        assert_eq!(removed.len(), 1, "{removed:?}");
+
+        // A <title> inside a removed <metadata> is one
+        // outermost span, not an overlap error.
+        let nested_in_metadata = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\">\
+             <metadata><title>Inner</title></metadata>{SVG_DRAWING}</svg>"
+        );
+        let mut removed = Vec::new();
+        let out = strip_svg(
+            nested_in_metadata.as_bytes(),
+            StripOptions {
+                all_tags: true,
+                ..Default::default()
+            },
+            &mut removed,
+        )
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains("Inner"), "{text}");
+        assert!(text.contains(SVG_DRAWING), "{text}");
+        assert_eq!(
+            removed,
+            vec!["SVG <metadata> (RDF/Dublin Core)".to_string()]
+        );
+    }
+
+    #[test]
+    fn svg_span_edits_linear_rebuild_and_many_titles() {
+        // Insertion at a replaced span's start lands first;
+        // adjacent spans and same-point insertions keep
+        // order (forward-rebuild semantics).
+        let out = apply_svg_span_edits(
+            "abcdef",
+            vec![
+                SvgSpanEdit {
+                    start: 2,
+                    end: 4,
+                    replacement: "X".to_string(),
+                },
+                SvgSpanEdit {
+                    start: 2,
+                    end: 2,
+                    replacement: "I".to_string(),
+                },
+                SvgSpanEdit {
+                    start: 4,
+                    end: 5,
+                    replacement: String::new(),
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(out, "abIXf");
+        // Overlapping spans still refuse.
+        assert!(apply_svg_span_edits(
+            "abcdef",
+            vec![
+                SvgSpanEdit {
+                    start: 1,
+                    end: 4,
+                    replacement: String::new(),
+                },
+                SvgSpanEdit {
+                    start: 3,
+                    end: 5,
+                    replacement: String::new(),
+                },
+            ],
+        )
+        .is_err());
+        // Strip over many metadata elements: correct output
+        // (the rebuild is O(file + edits), not quadratic
+        // replace_range suffix memmoves).
+        let mut original = String::from("<svg xmlns=\"http://www.w3.org/2000/svg\">");
+        for i in 0..20_000 {
+            original.push_str(&format!("<title>t{i}</title>"));
+        }
+        original.push_str(SVG_DRAWING);
+        original.push_str("</svg>");
+        let mut removed = Vec::new();
+        let out = strip_svg(
+            original.as_bytes(),
+            StripOptions {
+                all_tags: true,
+                ..Default::default()
+            },
+            &mut removed,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!("<svg xmlns=\"http://www.w3.org/2000/svg\">{SVG_DRAWING}</svg>")
+        );
+        assert_eq!(removed, vec!["SVG <title> x20000".to_string()]);
     }
 
     #[test]
