@@ -544,3 +544,390 @@ mod chief2241_tests {
         assert_eq!(layer(None, 1.0).render_width(0), 1);
     }
 }
+
+// ---------------------------------------------------------------- scope: configure/health/action planners
+
+/// Scale as the platform planner's 1/120 units, or `None`
+/// for a scale the shell must refuse (non-finite, zero,
+pub fn scale_to_120(scale: f32) -> Option<u32> {
+    if !scale.is_finite() || scale <= 0.0 || scale > 8.0 {
+        return None;
+    }
+    Some(((scale * 120.0).round() as u32).max(1))
+}
+
+/// Verdict on a compositor configure (logical size + scale)
+/// before any state is stored or frame allocated. Refusals
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigureVerdict {
+    Accept {
+        device: (u32, u32),
+        device_pixels: u64,
+    },
+    /// Zero means "client chooses" in layer-shell; the
+    /// client choice here is to keep the previous size.
+    ZeroDimension,
+    TooWide,
+    TooTall,
+    InvalidScale,
+    PixelBudgetExceeded {
+        device: (u32, u32),
+        device_pixels: u64,
+    },
+}
+
+impl ConfigureVerdict {
+    pub fn is_accept(&self) -> bool {
+        matches!(self, ConfigureVerdict::Accept { .. })
+    }
+}
+
+/// Judge a configure with the same gates `on_event` and
+/// `device_size` enforce, in a fixed order: zero, width,
+pub fn classify_configure(width: u32, height: u32, scale: f32) -> ConfigureVerdict {
+    if width == 0 || height == 0 {
+        return ConfigureVerdict::ZeroDimension;
+    }
+    if width > MAX_LOGICAL_WIDTH {
+        return ConfigureVerdict::TooWide;
+    }
+    if height > MAX_LOGICAL_HEIGHT {
+        return ConfigureVerdict::TooTall;
+    }
+    let Some(scale_120) = scale_to_120(scale) else {
+        return ConfigureVerdict::InvalidScale;
+    };
+    let device = expected_device_size((width, height), scale_120);
+    let device_pixels = u64::from(device.0).saturating_mul(u64::from(device.1));
+    if device_pixels > MAX_DEVICE_PIXELS {
+        ConfigureVerdict::PixelBudgetExceeded {
+            device,
+            device_pixels,
+        }
+    } else {
+        ConfigureVerdict::Accept {
+            device,
+            device_pixels,
+        }
+    }
+}
+
+/// What a bar-height change would do, decided without a
+/// window so settings UI can preview it and tests can pin
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarHeightPlan {
+    NoChange { height: u32 },
+    Reconfigure { from: u32, to: u32 },
+    Closed,
+}
+
+/// Overall state of the layer surface for status UI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayerHealth {
+    Closed,
+    /// Created, compositor has not configured a size yet.
+    Unconfigured,
+    /// Stored logical size is outside the plausible strip
+    /// bounds (forged state; `on_event` never stores these).
+    ImplausibleSize,
+    InvalidScale,
+    PixelBudgetExceeded,
+    Ready,
+}
+
+/// Snapshot summary of a [`TaskbarLayer`]: health plus the
+/// numbers status UI shows, all derived through the same
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LayerDigest {
+    pub health: LayerHealth,
+    pub requested_h: u32,
+    pub logical: Option<(u32, u32)>,
+    pub scale: f32,
+    pub device: Option<(u32, u32)>,
+    pub device_pixels: u64,
+}
+
+impl TaskbarLayer {
+    /// Plan a bar-height change: the desired height is
+    /// clamped to the same 24..=240 band create/reconfigure
+    pub fn plan_bar_height(&self, desired_h: u32) -> BarHeightPlan {
+        if self.closed {
+            return BarHeightPlan::Closed;
+        }
+        let to = desired_h.clamp(24, 240);
+        if to == self.requested_h {
+            BarHeightPlan::NoChange { height: to }
+        } else {
+            BarHeightPlan::Reconfigure {
+                from: self.requested_h,
+                to,
+            }
+        }
+    }
+
+    pub fn health(&self) -> LayerHealth {
+        if self.closed {
+            return LayerHealth::Closed;
+        }
+        let Some(logical) = self.logical else {
+            return LayerHealth::Unconfigured;
+        };
+        if !plausible_logical(logical.0, logical.1) {
+            return LayerHealth::ImplausibleSize;
+        }
+        if scale_to_120(self.scale).is_none() {
+            return LayerHealth::InvalidScale;
+        }
+        if self.device_size().is_none() {
+            // Plausible size and valid scale, yet no device
+            // size: the total-pixel budget is the only gate
+            // left in device_size.
+            return LayerHealth::PixelBudgetExceeded;
+        }
+        LayerHealth::Ready
+    }
+
+    pub fn digest(&self) -> LayerDigest {
+        let device = self.device_size();
+        LayerDigest {
+            health: self.health(),
+            requested_h: self.requested_h,
+            logical: self.logical,
+            scale: self.scale,
+            device,
+            device_pixels: device.map_or(0, |(w, h)| u64::from(w).saturating_mul(u64::from(h))),
+        }
+    }
+}
+
+/// Exact slice bounds for cropping the taskbar strip out of
+/// a framebuffer, planned without touching the pixels so a
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StripCropPlan {
+    pub start: usize,
+    pub end: usize,
+    pub pixels: usize,
+    pub rows: u32,
+}
+
+/// Plan the crop [`crop_taskbar_strip`] performs: `None`
+/// on zero/impossible geometry or a frame shorter than
+pub fn plan_strip_crop(
+    frame_len: usize,
+    width: u32,
+    height: u32,
+    strip_h: u32,
+) -> Option<StripCropPlan> {
+    if width == 0 || height == 0 || strip_h == 0 || strip_h > height {
+        return None;
+    }
+    let (w, h, s) = (width as usize, height as usize, strip_h as usize);
+    let needed = w.checked_mul(h)?;
+    // The strip itself must fit the device-pixel budget:
+    // forged dimensions whose product fits usize still must
+    // not plan a multi-gigapixel crop.
+    if frame_len < needed || (w as u64).saturating_mul(s as u64) > MAX_DEVICE_PIXELS {
+        return None;
+    }
+    Some(StripCropPlan {
+        start: w * (h - s),
+        end: needed,
+        pixels: w * s,
+        rows: strip_h,
+    })
+}
+
+/// Coalesce a burst of routed actions before the shell
+/// processes them: `Ignored` drops out, consecutive
+pub fn coalesce_actions(actions: Vec<TaskbarAction>) -> Vec<TaskbarAction> {
+    let mut out: Vec<TaskbarAction> = Vec::with_capacity(actions.len().min(64));
+    for action in actions {
+        match action {
+            TaskbarAction::Ignored => {}
+            TaskbarAction::Closed => {
+                out.retain(|a| matches!(a, TaskbarAction::Click { .. }));
+                out.push(TaskbarAction::Closed);
+                break;
+            }
+            TaskbarAction::Redraw => {
+                if out.last() != Some(&TaskbarAction::Redraw) {
+                    out.push(TaskbarAction::Redraw);
+                }
+            }
+            hover @ TaskbarAction::Hover { .. } => {
+                if matches!(out.last(), Some(TaskbarAction::Hover { .. })) {
+                    *out.last_mut().expect("last checked") = hover;
+                } else {
+                    out.push(hover);
+                }
+            }
+            click @ TaskbarAction::Click { .. } => out.push(click),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    fn layer(logical: Option<(u32, u32)>, scale: f32, closed: bool) -> TaskbarLayer {
+        TaskbarLayer {
+            id: 7,
+            requested_h: 56,
+            logical,
+            scale,
+            closed,
+        }
+    }
+
+    #[test]
+    fn classify_configure_names_each_refusal() {
+        assert_eq!(
+            classify_configure(1920, 56, 1.25),
+            ConfigureVerdict::Accept {
+                device: (2400, 70),
+                device_pixels: 168_000
+            }
+        );
+        assert!(classify_configure(1920, 56, 1.0).is_accept());
+        assert_eq!(
+            classify_configure(0, 56, 1.0),
+            ConfigureVerdict::ZeroDimension
+        );
+        assert_eq!(
+            classify_configure(1920, 0, 1.0),
+            ConfigureVerdict::ZeroDimension
+        );
+        assert_eq!(
+            classify_configure(MAX_LOGICAL_WIDTH + 1, 56, 1.0),
+            ConfigureVerdict::TooWide
+        );
+        assert_eq!(
+            classify_configure(1920, MAX_LOGICAL_HEIGHT + 1, 1.0),
+            ConfigureVerdict::TooTall
+        );
+        for scale in [f32::NAN, f32::INFINITY, 0.0, -1.0, 8.5] {
+            assert_eq!(
+                classify_configure(1920, 56, scale),
+                ConfigureVerdict::InvalidScale,
+                "scale {scale}"
+            );
+            assert_eq!(scale_to_120(scale), None);
+        }
+        assert_eq!(scale_to_120(1.25), Some(150));
+        assert_eq!(scale_to_120(8.0), Some(960));
+        // Plausible strip, valid scale, over the pixel budget.
+        match classify_configure(MAX_LOGICAL_WIDTH, MAX_LOGICAL_HEIGHT, 2.25) {
+            ConfigureVerdict::PixelBudgetExceeded { device_pixels, .. } => {
+                assert!(device_pixels > MAX_DEVICE_PIXELS);
+            }
+            other => panic!("expected budget refusal, got {other:?}"),
+        }
+        // Forged extremes refuse by name, never wrap.
+        assert_eq!(
+            classify_configure(u32::MAX, u32::MAX, 1.0),
+            ConfigureVerdict::TooWide
+        );
+    }
+
+    #[test]
+    fn bar_height_plan_clamps_and_respects_closed() {
+        let l = layer(Some((1920, 56)), 1.0, false);
+        assert_eq!(
+            l.plan_bar_height(56),
+            BarHeightPlan::NoChange { height: 56 }
+        );
+        assert_eq!(
+            l.plan_bar_height(72),
+            BarHeightPlan::Reconfigure { from: 56, to: 72 }
+        );
+        assert_eq!(
+            l.plan_bar_height(0),
+            BarHeightPlan::Reconfigure { from: 56, to: 24 }
+        );
+        assert_eq!(
+            l.plan_bar_height(u32::MAX),
+            BarHeightPlan::Reconfigure { from: 56, to: 240 }
+        );
+        let closed = layer(Some((1920, 56)), 1.0, true);
+        assert_eq!(closed.plan_bar_height(72), BarHeightPlan::Closed);
+    }
+
+    #[test]
+    fn health_and_digest_track_every_state() {
+        let ready = layer(Some((1920, 56)), 1.25, false);
+        assert_eq!(ready.health(), LayerHealth::Ready);
+        let d = ready.digest();
+        assert_eq!(d.device, Some((2400, 70)));
+        assert_eq!(d.device_pixels, 168_000);
+        assert_eq!(d.requested_h, 56);
+        assert_eq!(layer(None, 1.0, false).health(), LayerHealth::Unconfigured);
+        assert_eq!(
+            layer(Some((1920, 100_000)), 1.0, false).health(),
+            LayerHealth::ImplausibleSize
+        );
+        assert_eq!(
+            layer(Some((1920, 56)), f32::NAN, false).health(),
+            LayerHealth::InvalidScale
+        );
+        assert_eq!(
+            layer(Some((MAX_LOGICAL_WIDTH, MAX_LOGICAL_HEIGHT)), 2.25, false).health(),
+            LayerHealth::PixelBudgetExceeded
+        );
+        let closed = layer(Some((1920, 56)), 1.0, true);
+        assert_eq!(closed.health(), LayerHealth::Closed);
+        assert_eq!(closed.digest().device, None);
+        assert_eq!(closed.digest().device_pixels, 0);
+    }
+
+    #[test]
+    fn strip_plans_and_action_coalescing() {
+        assert_eq!(
+            plan_strip_crop(12, 4, 3, 1),
+            Some(StripCropPlan {
+                start: 8,
+                end: 12,
+                pixels: 4,
+                rows: 1
+            })
+        );
+        assert_eq!(plan_strip_crop(11, 4, 3, 1), None);
+        assert_eq!(plan_strip_crop(12, 4, 3, 4), None);
+        assert_eq!(plan_strip_crop(usize::MAX, u32::MAX, u32::MAX, 1), None);
+
+        let click = TaskbarAction::Click {
+            x: 1.0,
+            y: 2.0,
+            right: false,
+        };
+        let burst = vec![
+            TaskbarAction::Ignored,
+            TaskbarAction::Hover { x: 1.0, y: 1.0 },
+            TaskbarAction::Hover { x: 2.0, y: 1.0 },
+            TaskbarAction::Redraw,
+            TaskbarAction::Redraw,
+            click.clone(),
+            TaskbarAction::Hover { x: 3.0, y: 1.0 },
+        ];
+        assert_eq!(
+            coalesce_actions(burst),
+            vec![
+                TaskbarAction::Hover { x: 2.0, y: 1.0 },
+                TaskbarAction::Redraw,
+                click.clone(),
+                TaskbarAction::Hover { x: 3.0, y: 1.0 },
+            ]
+        );
+        // Closed truncates: pending hover/redraw drop, clicks
+        // before it stand, nothing after it is acted on.
+        let burst = vec![
+            click.clone(),
+            TaskbarAction::Redraw,
+            TaskbarAction::Closed,
+            click.clone(),
+        ];
+        assert_eq!(coalesce_actions(burst), vec![click, TaskbarAction::Closed]);
+        assert!(coalesce_actions(Vec::new()).is_empty());
+    }
+}
