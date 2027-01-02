@@ -1898,23 +1898,27 @@ pub enum PanelIssue {
     DuplicateSlider,
     MissingSlider,
     SliderPctOutOfRange,
+    SlidersOverCap,
     DuplicateFooterAction,
     MissingFooterAction,
+    FooterOverCap,
     ActiveModesOverCap,
     HeaderEmpty,
     HeaderOverlong,
 }
 
 impl PanelIssue {
-    pub const ALL: [PanelIssue; 11] = [
+    pub const ALL: [PanelIssue; 13] = [
         PanelIssue::EmptyTiles,
         PanelIssue::DuplicateTile,
         PanelIssue::TilesOverCap,
         PanelIssue::DuplicateSlider,
         PanelIssue::MissingSlider,
         PanelIssue::SliderPctOutOfRange,
+        PanelIssue::SlidersOverCap,
         PanelIssue::DuplicateFooterAction,
         PanelIssue::MissingFooterAction,
+        PanelIssue::FooterOverCap,
         PanelIssue::ActiveModesOverCap,
         PanelIssue::HeaderEmpty,
         PanelIssue::HeaderOverlong,
@@ -1927,8 +1931,10 @@ impl PanelIssue {
             PanelIssue::DuplicateSlider => "duplicate slider",
             PanelIssue::MissingSlider => "missing slider",
             PanelIssue::SliderPctOutOfRange => "slider pct out of range",
+            PanelIssue::SlidersOverCap => "sliders over cap",
             PanelIssue::DuplicateFooterAction => "duplicate footer action",
             PanelIssue::MissingFooterAction => "missing footer action",
+            PanelIssue::FooterOverCap => "footer over cap",
             PanelIssue::ActiveModesOverCap => "active modes over cap",
             PanelIssue::HeaderEmpty => "header empty",
             PanelIssue::HeaderOverlong => "header overlong",
@@ -2021,6 +2027,12 @@ pub fn plan_panel_recovery(panel: &Panel) -> PanelRecoveryPlan {
             panel.active_modes.len().saturating_sub(MAX_PANEL_SCAN),
         );
     }
+    if panel.sliders.len() > MAX_PANEL_SCAN {
+        bump(
+            PanelIssue::SlidersOverCap,
+            panel.sliders.len().saturating_sub(MAX_PANEL_SCAN),
+        );
+    }
     let mut seen_sliders: Vec<SliderKind> = Vec::new();
     for slider in panel.sliders.iter().take(MAX_PANEL_SCAN) {
         if seen_sliders.contains(&slider.kind) {
@@ -2037,6 +2049,12 @@ pub fn plan_panel_recovery(panel: &Panel) -> PanelRecoveryPlan {
             bump(PanelIssue::MissingSlider, 1);
         }
     }
+    if panel.footer.len() > MAX_PANEL_SCAN {
+        bump(
+            PanelIssue::FooterOverCap,
+            panel.footer.len().saturating_sub(MAX_PANEL_SCAN),
+        );
+    }
     let mut seen_footer: Vec<FooterAction> = Vec::new();
     for action in panel.footer.iter().take(MAX_PANEL_SCAN) {
         if seen_footer.contains(action) {
@@ -2050,12 +2068,21 @@ pub fn plan_panel_recovery(panel: &Panel) -> PanelRecoveryPlan {
             bump(PanelIssue::MissingFooterAction, 1);
         }
     }
+    // Bounded blank check: never trim-scan a flooded
+    // header. Within the cap the window covers the whole
+    // header, so blank is exact; past the cap the header
+    // is overlong whatever follows the window.
     let header_chars = panel
         .header
         .chars()
         .take(MAX_PANEL_HEADER_CHARS + 1)
         .count();
-    if panel.header.trim().is_empty() {
+    let header_blank = panel
+        .header
+        .chars()
+        .take(MAX_PANEL_HEADER_CHARS + 1)
+        .all(char::is_whitespace);
+    if header_blank && header_chars <= MAX_PANEL_HEADER_CHARS {
         bump(PanelIssue::HeaderEmpty, 1);
     } else if header_chars > MAX_PANEL_HEADER_CHARS {
         bump(PanelIssue::HeaderOverlong, 1);
@@ -2133,12 +2160,13 @@ impl TileFocusPlan {
 
 /// Plan arrow-key focus over `layout`'s visible tiles for a
 /// panel `width_px` wide. Layouts hold at most
-/// [`MAX_VISIBLE_TILES`] tiles by construction, so the plan
-/// is inherently bounded; duplicate kinds in a forged layout
-/// are kept in place (recovery planning flags them) rather
-/// than silently reordering focus.
+/// [`MAX_VISIBLE_TILES`] tiles by construction, and the
+/// plan caps at that bound itself rather than trusting it;
+/// duplicate kinds in a forged layout are kept in place
+/// (recovery planning flags them) rather than silently
+/// reordering focus.
 pub fn plan_tile_focus(layout: &TileLayout, width_px: u32) -> TileFocusPlan {
-    let visible = layout.visible();
+    let visible = &layout.visible()[..layout.visible().len().min(MAX_VISIBLE_TILES)];
     let (cols, rows) = grid_shape(visible.len(), width_px);
     if cols == 0 {
         return TileFocusPlan::default();
@@ -2232,11 +2260,26 @@ mod notify_quick_search_scope_tests {
         let tile = flooded.tiles[0].clone();
         flooded.tiles = vec![tile; MAX_PANEL_SCAN + 500];
         flooded.active_modes = vec!["Mode"; MAX_PANEL_SCAN + 5];
+        let slider = flooded.sliders[0].clone();
+        flooded.sliders = vec![slider; MAX_PANEL_SCAN + 3];
+        flooded.footer = vec![FooterAction::Power; MAX_PANEL_SCAN + 2];
         let plan = plan_panel_recovery(&flooded);
         assert_eq!(plan.tiles_scanned, MAX_PANEL_SCAN);
         assert_eq!(plan.count(PanelIssue::TilesOverCap), 500);
         assert_eq!(plan.count(PanelIssue::ActiveModesOverCap), 5);
+        assert_eq!(plan.count(PanelIssue::SlidersOverCap), 3);
+        assert_eq!(plan.count(PanelIssue::FooterOverCap), 2);
         assert_eq!(plan.count(PanelIssue::DuplicateTile), MAX_PANEL_SCAN - 1);
+        // Whitespace-only header within the cap reads empty;
+        // past the cap it reads overlong, judged from the
+        // bounded window alone.
+        flooded.header = "   ".into();
+        let plan = plan_panel_recovery(&flooded);
+        assert_eq!(plan.count(PanelIssue::HeaderEmpty), 1);
+        flooded.header = " ".repeat(MAX_PANEL_HEADER_CHARS + 1_000);
+        let plan = plan_panel_recovery(&flooded);
+        assert_eq!(plan.count(PanelIssue::HeaderEmpty), 0);
+        assert_eq!(plan.count(PanelIssue::HeaderOverlong), 1);
     }
     #[test]
     fn focus_plan_grid_edges_and_steps() {
@@ -2259,6 +2302,15 @@ mod notify_quick_search_scope_tests {
         let last = plan.entries.len() - 1;
         assert_eq!(plan.entries[last].down, None);
         assert!(plan.summary().contains("tile focus"));
+        // A forged layout past the construction bound is
+        // capped by the plan itself.
+        let forged = TileLayout {
+            visible: vec![TileKind::Wifi; MAX_VISIBLE_TILES + 50],
+        };
+        assert_eq!(
+            plan_tile_focus(&forged, 400).entries.len(),
+            MAX_VISIBLE_TILES
+        );
     }
     #[test]
     fn focus_plan_single_tile_and_extreme_widths() {

@@ -2833,7 +2833,18 @@ impl ResultPagePlan {
             .then(|| self.offset.saturating_sub(self.page_size))
     }
     /// One bounded counts-only line; no result text or ids.
+    /// Rows past the scan cap are named when present, so the
+    /// line never reads as the whole corpus.
     pub fn summary(&self) -> String {
+        if self.unscanned > 0 {
+            return format!(
+                "results page: {} shown at {} of {} scanned, {} unscanned past cap",
+                self.entries.len(),
+                self.offset,
+                self.total_scanned,
+                self.unscanned
+            );
+        }
         format!(
             "results page: {} shown at {} of {} scanned",
             self.entries.len(),
@@ -2849,7 +2860,13 @@ impl ResultPagePlan {
 /// yields an empty page with `has_prev` set, so PageDown
 /// past the end is a no-op the caller can detect rather
 /// than a wrap to the top. At most [`MAX_PAGE_SCAN_ROWS`]
-/// rows are examined, in group order.
+/// rows are examined, in group order: row iteration stops
+/// at the cap, and `unscanned` is summed from the remaining
+/// groups' lengths (saturating), never by visiting each
+/// remaining row. `has_next` also reports rows past the
+/// scan cap, so a last scanned page over a flooded corpus
+/// does not read as the end of the results; the following
+/// page is then empty with `unscanned` still set.
 pub fn plan_result_page(groups: &[ResultGroup], offset: usize, page_size: usize) -> ResultPagePlan {
     let page_size = page_size.clamp(1, MAX_PAGE_SIZE);
     let mut plan = ResultPagePlan {
@@ -2859,11 +2876,18 @@ pub fn plan_result_page(groups: &[ResultGroup], offset: usize, page_size: usize)
     };
     let mut flat_rank = 0usize;
     for (group_index, group) in groups.iter().enumerate() {
-        for (group_rank, result) in group.results.iter().enumerate() {
-            if flat_rank >= MAX_PAGE_SCAN_ROWS {
-                plan.unscanned = plan.unscanned.saturating_add(1);
-                continue;
-            }
+        // Rows still examinable under the cap. Once it is
+        // exhausted, count this group from its length only
+        // and move on without touching its rows.
+        let budget = MAX_PAGE_SCAN_ROWS.saturating_sub(flat_rank);
+        if budget == 0 {
+            plan.unscanned = plan.unscanned.saturating_add(group.results.len());
+            continue;
+        }
+        if group.results.len() > budget {
+            plan.unscanned = plan.unscanned.saturating_add(group.results.len() - budget);
+        }
+        for (group_rank, result) in group.results.iter().enumerate().take(budget) {
             if flat_rank >= offset && plan.entries.len() < page_size {
                 plan.entries.push(PageEntry {
                     kind: result.kind,
@@ -2881,7 +2905,13 @@ pub fn plan_result_page(groups: &[ResultGroup], offset: usize, page_size: usize)
     plan.total_scanned = flat_rank;
     plan.offset = offset.min(flat_rank);
     plan.has_prev = plan.offset > 0;
-    plan.has_next = plan.offset.saturating_add(plan.entries.len()) < flat_rank;
+    // More scanned rows past this page, or unscanned rows
+    // past the cap that this page has not reached the end
+    // of. An empty page at the scanned end reports no next
+    // page (its `unscanned` count still names the overflow),
+    // so paging always terminates.
+    plan.has_next = plan.offset.saturating_add(plan.entries.len()) < flat_rank
+        || (plan.unscanned > 0 && !plan.entries.is_empty());
     plan
 }
 
@@ -3177,6 +3207,30 @@ mod notify_quick_search_scope_tests {
         let plan = plan_result_page(&flooded, 0, 10);
         assert_eq!(plan.total_scanned, MAX_PAGE_SCAN_ROWS);
         assert_eq!(plan.unscanned, 40);
+        assert!(plan.summary().contains("40 unscanned"));
+        // Last scanned page still reports a next page while
+        // unscanned rows remain; the page past the scanned
+        // end is empty, terminates paging, and keeps the
+        // unscanned count visible.
+        let last_scanned = plan_result_page(&flooded, MAX_PAGE_SCAN_ROWS - 10, 10);
+        assert_eq!(last_scanned.entries.len(), 10);
+        assert!(last_scanned.has_next);
+        let past_cap = plan_result_page(&flooded, MAX_PAGE_SCAN_ROWS, 10);
+        assert!(past_cap.is_empty() && !past_cap.has_next);
+        assert_eq!(past_cap.unscanned, 40);
+        // Unscanned sums across groups past the cap, not
+        // just within the group that crosses it.
+        let mut multi = flooded;
+        multi.push(ResultGroup {
+            kind: ResultKind::Recent,
+            results: (0..7)
+                .map(|i| row(ResultKind::Recent, &format!("r{i}")))
+                .collect(),
+            total: 7,
+        });
+        let plan = plan_result_page(&multi, 0, 10);
+        assert_eq!(plan.total_scanned, MAX_PAGE_SCAN_ROWS);
+        assert_eq!(plan.unscanned, 47);
         assert!(plan_result_page(&[], 0, 10).is_empty());
     }
     #[test]
