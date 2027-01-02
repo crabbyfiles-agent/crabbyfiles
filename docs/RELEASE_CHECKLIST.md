@@ -5419,18 +5419,21 @@ and does not imply that every planned asset shipped.
         above stays unchecked (native CI `macos-latest`
         binary zip from the release commit still owed;
         a stub zip is not a native build).
-- [ ] Architecture stated honestly (arm64-only until a universal
-      build exists); minimum macOS version matches `Info.plist`
+- [ ] Architecture stated honestly (separate arm64 and x86_64
+      zips, no universal build); minimum macOS version matches
+      `Info.plist`
       and the binary's `LC_BUILD_VERSION`.
       (2026-12-31 partial, main `04331fa82`: `INSTALL-MACOS.md`
-      states arm64-only / macOS 11 or newer and `Info.plist`
+      states separate arm64/x86_64 zips (no universal build) /
+      macOS 11 or newer and `Info.plist`
       `LSMinimumSystemVersion` is 11.0, matching
       (`packaging/macos/check-macos.py` OK, incl. suite plist
       agreement and arm64/x86_64-only package-zip gate).
       `LC_BUILD_VERSION` on a native binary still owed, so
       this box stays unchecked.)
-  - [x] Docs leg: arm64-only / macOS 11+ stated in
-        `INSTALL-MACOS.md` and `Info.plist`
+  - [x] Docs leg: separate arm64 + x86_64 zips (no universal
+        build) / macOS 11+ stated in `INSTALL-MACOS.md` and
+        `Info.plist`
         `LSMinimumSystemVersion` 11.0 agree —
         evidence: partial above (2026-12-31, main
         `04331fa82`), re-proven 2027-01-01 by

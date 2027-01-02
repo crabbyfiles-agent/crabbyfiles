@@ -288,6 +288,25 @@ def latest_release_problems(root):
                 "is the v0.2.0 unsigned pre-release "
                 "published 2026-12-19)")
             continue
+        # A negated claim contains every required piece as a
+        # substring ("is not the v0.2.0 unsigned pre-release
+        # published 2026-12-19 (macOS arm64 + x86_64)", "not
+        # unsigned", "no x86_64") while asserting the
+        # opposite; negation anywhere in the claim fails it.
+        if re.search(
+                r"\b(?:is|was)\s+not\b|\b(?:isn|wasn)'t\b"
+                r"|\bnot\s+(?:the\s+|an?\s+)?"
+                r"(?:v0\.2\.0|unsigned|published|arm64|x86_64)\b"
+                r"|\bnot\s+on\s+2026-12-19\b"
+                r"|\b(?:no|without|never)\s+(?:an?\s+)?"
+                r"(?:unsigned|published|arm64|x86_64)\b",
+                claim, flags=re.I):
+            problems.append(
+                "ARCHITECTURE negated latest-release claim: "
+                f"{claim.strip()[:100]!r} (latest published "
+                "is the v0.2.0 unsigned pre-release "
+                "published 2026-12-19)")
+            continue
         missing = [piece for piece in
                    ("unsigned pre-release", "2026-12-19",
                     "arm64", "x86_64")
@@ -297,7 +316,12 @@ def latest_release_problems(root):
                 "ARCHITECTURE latest-release claim missing "
                 + ", ".join(missing)
                 + f": {claim.strip()[:100]!r}")
-    if re.search(r"\bv0\.2\.0 in development\b", text):
+    # Category, not one spelling: case, hyphen, and an
+    # optional "is (still)" joiner all state the same stale
+    # claim ("v0.2.0 in Development", "v0.2.0 in-development",
+    # "v0.2.0 is in development").
+    if re.search(r"\bv0\.2\.0\s+(?:is\s+)?(?:still\s+)?"
+                 r"in[-\s]development\b", text, flags=re.I):
         problems.append(
             "ARCHITECTURE claims v0.2.0 in development; "
             "the v0.2.0 unsigned pre-release was published "
@@ -2121,6 +2145,40 @@ def self_test():
             "release is still v0.1.3.\n")
         problems = latest_release_problems(honesty)
         assert len(problems) == 1, problems
+        # In-development wording variants stacked after a
+        # correct claim, and negated claims/pieces carrying
+        # every required substring, each fail closed.
+        correct_claim = (
+            "latest published release is the v0.2.0 unsigned "
+            "pre-release published 2026-12-19 (macOS arm64 + "
+            "x86_64; unsigned/unnotarized)")
+        for mutation in (
+                correct_claim + ". v0.2.0 in Development.\n",
+                correct_claim + ". v0.2.0 in-development.\n",
+                correct_claim + ". v0.2.0 is in development.\n",
+                correct_claim
+                + ". v0.2.0 is still in development.\n",
+                "latest published release is not the v0.2.0 "
+                "unsigned pre-release published 2026-12-19 "
+                "(macOS arm64 + x86_64)\n",
+                "latest published release is the v0.2.0 not "
+                "unsigned pre-release published 2026-12-19 "
+                "(macOS arm64 + x86_64)\n",
+                "latest published release is the v0.2.0 "
+                "unsigned pre-release not published "
+                "2026-12-19 (macOS arm64 + x86_64)\n",
+                "latest published release is the v0.2.0 "
+                "unsigned pre-release published 2026-12-19 "
+                "(macOS not arm64 + x86_64)\n",
+                "latest published release is the v0.2.0 "
+                "unsigned pre-release published 2026-12-19 "
+                "(macOS arm64, no x86_64)\n",
+                "latest published release is the v0.2.0 "
+                "unsigned pre-release published 2026-12-19 "
+                "(macOS arm64 without x86_64)\n"):
+            (honesty / "docs/ARCHITECTURE.md").write_text(mutation)
+            problems = latest_release_problems(honesty)
+            assert len(problems) == 1, (mutation, problems)
         download = (
             "\n## Download\n\n`crabbyfiles-0.2.0-windows-x64.zip`"
             " `crabbyfiles-linux-x86_64.zip`"
