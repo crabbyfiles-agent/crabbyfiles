@@ -1712,8 +1712,8 @@ pub fn plan_tray_overflow(store: &TrayStore, capacity: usize) -> TrayOverflowPla
     // registered icons layout placed in neither bucket.
     // Membership is a hash set over at most MAX_TRAY_ICONS
     // ids, never a rescan per icon.
-    let placed: std::collections::HashSet<&str> =
-        plan.placements.iter().map(|p| p.id.as_str()).collect();
+    let placed: std::collections::HashSet<String> =
+        plan.placements.iter().map(|p| p.id.clone()).collect();
     for icon in store.icons() {
         if !placed.contains(icon.id.as_str()) {
             plan.placements.push(TrayPlacement {
