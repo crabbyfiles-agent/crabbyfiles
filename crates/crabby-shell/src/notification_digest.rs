@@ -2335,3 +2335,586 @@ mod attention_digest_tests {
         assert_eq!(a.unread, 1);
     }
 }
+
+// ------------------------------------------------------------------
+// Policy coverage digest and plan release audit (additive model
+// depth). Both are counts-only: schedule ids, app names, and
+// item titles are never copied out, so either report is safe to
+// log or render on a panel verbatim. Neither mutates a policy
+// or a plan, shows a banner, nor arms a timer.
+
+/// Counts-only coverage report over a [`DigestPolicy`]: which
+/// weekdays have an enabled release, how often releases fire,
+/// and how the per-app rules break down. At most
+/// [`MAX_SCHEDULES`] schedules and [`MAX_APP_RULES`] rules are
+/// scanned; anything past those caps is reported as omitted
+/// rather than scanned, so a forged policy cannot make this
+/// walk an unbounded vector.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DigestCoverage {
+    pub enabled: bool,
+    pub critical_bypass: bool,
+    pub include_read: bool,
+    pub schedules_considered: usize,
+    pub schedules_omitted: usize,
+    pub enabled_schedules: usize,
+    pub disabled_schedules: usize,
+    /// Schedules whose minute is not a time of day or whose
+    /// weekday mask selects no day / bits outside Mon..Sun.
+    /// Counted whether enabled or not; excluded from the
+    /// coverage fields below.
+    pub invalid_schedules: usize,
+    /// Enabled, valid schedules duplicating an earlier enabled
+    /// valid schedule's (minute, mask) release slot.
+    pub duplicate_release_slots: usize,
+    /// Union of weekday masks (Mon = bit 0) over enabled,
+    /// valid schedules.
+    pub covered_weekday_mask: u8,
+    /// Weekdays with no enabled, valid release (0..=7).
+    pub uncovered_weekdays: usize,
+    /// Releases per week: sum of selected weekdays over
+    /// enabled, valid, non-duplicate-slot schedules.
+    pub releases_per_week: usize,
+    /// Earliest / latest enabled, valid release minute of
+    /// day (0..=1439), when any exists.
+    pub earliest_release_minute: Option<u16>,
+    pub latest_release_minute: Option<u16>,
+    pub app_rules_considered: usize,
+    pub app_rules_omitted: usize,
+    pub immediate_rules: usize,
+    pub digest_rules: usize,
+    pub exclude_rules: usize,
+    /// Rules whose app duplicates an earlier rule's app under
+    /// ASCII case folding (the planner's first-wins rule).
+    pub duplicate_app_rules: usize,
+    /// Rules with a blank or over-cap app label.
+    pub invalid_app_rules: usize,
+}
+
+impl DigestCoverage {
+    /// One-line counts-only summary; echoes no input text.
+    pub fn summary(&self) -> String {
+        format!(
+            "digest coverage: {} release(s)/week over {} weekday(s), \
+             {} app rule(s), {} invalid schedule(s)",
+            self.releases_per_week,
+            7usize.saturating_sub(self.uncovered_weekdays),
+            self.app_rules_considered,
+            self.invalid_schedules,
+        )
+    }
+}
+
+/// Build the coverage report for `policy`. Pure planning: it
+/// validates nothing into existence and repairs nothing — an
+/// invalid schedule is counted and left out of coverage, never
+/// normalised into a release.
+pub fn plan_digest_coverage(policy: &DigestPolicy) -> DigestCoverage {
+    let mut out = DigestCoverage {
+        enabled: policy.enabled,
+        critical_bypass: policy.critical_bypass,
+        include_read: policy.include_read,
+        schedules_considered: policy.schedules.len().min(MAX_SCHEDULES),
+        schedules_omitted: policy.schedules.len().saturating_sub(MAX_SCHEDULES),
+        app_rules_considered: policy.app_rules.len().min(MAX_APP_RULES),
+        app_rules_omitted: policy.app_rules.len().saturating_sub(MAX_APP_RULES),
+        uncovered_weekdays: 7,
+        ..DigestCoverage::default()
+    };
+    // Bounded by MAX_SCHEDULES, so a linear slot scan is fine
+    // and allocates nothing.
+    let mut seen_slots: [(u16, u8); MAX_SCHEDULES] = [(0, 0); MAX_SCHEDULES];
+    let mut seen_slot_count = 0usize;
+    for schedule in policy.schedules.iter().take(MAX_SCHEDULES) {
+        let valid = schedule.minute_of_day < 1_440
+            && schedule.weekday_mask != 0
+            && schedule.weekday_mask & !0b0111_1111 == 0;
+        if !valid {
+            out.invalid_schedules += 1;
+        }
+        if schedule.enabled {
+            out.enabled_schedules += 1;
+        } else {
+            out.disabled_schedules += 1;
+        }
+        if !valid || !schedule.enabled {
+            continue;
+        }
+        let slot = (schedule.minute_of_day, schedule.weekday_mask);
+        if seen_slots[..seen_slot_count].contains(&slot) {
+            out.duplicate_release_slots += 1;
+            continue;
+        }
+        if seen_slot_count < MAX_SCHEDULES {
+            seen_slots[seen_slot_count] = slot;
+            seen_slot_count += 1;
+        }
+        out.covered_weekday_mask |= schedule.weekday_mask;
+        out.releases_per_week += schedule.weekday_mask.count_ones() as usize;
+        out.earliest_release_minute = Some(
+            out.earliest_release_minute
+                .map_or(schedule.minute_of_day, |m| m.min(schedule.minute_of_day)),
+        );
+        out.latest_release_minute = Some(
+            out.latest_release_minute
+                .map_or(schedule.minute_of_day, |m| m.max(schedule.minute_of_day)),
+        );
+    }
+    out.uncovered_weekdays = 7 - out.covered_weekday_mask.count_ones() as usize;
+    // Duplicate detection over at most MAX_APP_RULES labels:
+    // keep folded copies of valid labels only, first wins.
+    let mut seen_apps: Vec<String> = Vec::new();
+    for rule in policy.app_rules.iter().take(MAX_APP_RULES) {
+        match rule.mode {
+            AppDigestMode::Immediate => out.immediate_rules += 1,
+            AppDigestMode::Digest => out.digest_rules += 1,
+            AppDigestMode::Exclude => out.exclude_rules += 1,
+        }
+        if !attention_label_ok(&rule.app, MAX_APP_CHARS) {
+            out.invalid_app_rules += 1;
+            continue;
+        }
+        let folded = rule.app.trim().to_ascii_lowercase();
+        if seen_apps.contains(&folded) {
+            out.duplicate_app_rules += 1;
+        } else {
+            seen_apps.push(folded);
+        }
+    }
+    out
+}
+
+/// Most sections one release audit scans.
+pub const MAX_AUDIT_SECTIONS: usize = 256;
+/// Most digest items / held items one release audit scans.
+pub const MAX_AUDIT_ITEMS: usize = 4_096;
+/// Most exclusion rows one release audit scans.
+pub const MAX_AUDIT_EXCLUSION_ROWS: usize = 64;
+
+/// What a host should do with a [`DigestPlan`], worst first.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DigestReleaseReadiness {
+    /// Invalid policy: present nothing from the digest path;
+    /// only critical bypass items in `deliver_now` may go out.
+    InvalidPolicy,
+    /// Critical items are being held (bypass off): surface
+    /// that before anything else in the plan.
+    CriticalHeld,
+    /// A digest is due and has sections to present.
+    ReadyToPresent,
+    /// A digest is due but composed no sections.
+    DueButEmpty,
+    /// Nothing due; items are held for a later release.
+    HeldForLater,
+    /// Nothing due, nothing held: deliver-now items only, or
+    /// a completely quiet plan.
+    #[default]
+    NothingDue,
+}
+
+impl DigestReleaseReadiness {
+    pub fn id(self) -> &'static str {
+        match self {
+            DigestReleaseReadiness::InvalidPolicy => "invalid-policy",
+            DigestReleaseReadiness::CriticalHeld => "critical-held",
+            DigestReleaseReadiness::ReadyToPresent => "ready-to-present",
+            DigestReleaseReadiness::DueButEmpty => "due-but-empty",
+            DigestReleaseReadiness::HeldForLater => "held-for-later",
+            DigestReleaseReadiness::NothingDue => "nothing-due",
+        }
+    }
+}
+
+/// Counts-only audit of a [`DigestPlan`], including forged-plan
+/// inconsistencies a host should not silently act on (sections
+/// composed while not due, held items with no release time).
+/// Scans are bounded; unscanned rows are reported as omitted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DigestReleaseAudit {
+    pub readiness: DigestReleaseReadiness,
+    pub valid: bool,
+    pub due_now: bool,
+    pub error_count: usize,
+    pub sections_considered: usize,
+    pub sections_omitted: usize,
+    /// Digest rows scanned across considered sections.
+    pub digest_items: usize,
+    /// Rows past the item scan bound, counted by length only.
+    pub digest_items_omitted: usize,
+    /// Collapsed repeats folded into scanned rows, saturating.
+    pub collapsed_repeats: usize,
+    /// Per-app cap overflow over considered sections,
+    /// saturating.
+    pub section_overflow: usize,
+    pub deliver_now: usize,
+    pub held_considered: usize,
+    pub held_omitted: usize,
+    /// Held items with no scheduled release time.
+    pub held_without_release: usize,
+    /// Soonest held release, seconds from plan time.
+    pub soonest_held_release_in_secs: Option<i64>,
+    pub excluded_total: usize,
+    pub exclusion_rows_omitted: usize,
+    pub truncated_input: usize,
+    pub critical_held: usize,
+    /// Sections exist although the plan is not due: a forged
+    /// or stale plan a host must not present as a digest.
+    pub sections_without_due: bool,
+    pub next_release_in_secs: Option<i64>,
+}
+
+impl DigestReleaseAudit {
+    /// One-line counts-only summary; echoes no input text.
+    pub fn summary(&self) -> String {
+        format!(
+            "digest release audit ({}): {} item(s) in {} section(s), \
+             {} held, {} to deliver now, {} excluded",
+            self.readiness.id(),
+            self.digest_items,
+            self.sections_considered,
+            self.held_considered,
+            self.deliver_now,
+            self.excluded_total,
+        )
+    }
+}
+
+/// Audit `plan` for release readiness. Pure and read-only:
+/// app names and titles inside sections/held rows are never
+/// read, only counts and release times.
+pub fn plan_digest_release_audit(plan: &DigestPlan) -> DigestReleaseAudit {
+    let mut out = DigestReleaseAudit {
+        valid: plan.valid,
+        due_now: plan.due_now,
+        error_count: plan.errors.len(),
+        sections_considered: plan.sections.len().min(MAX_AUDIT_SECTIONS),
+        sections_omitted: plan.sections.len().saturating_sub(MAX_AUDIT_SECTIONS),
+        deliver_now: plan.deliver_now.len(),
+        held_considered: plan.held.len().min(MAX_AUDIT_ITEMS),
+        held_omitted: plan.held.len().saturating_sub(MAX_AUDIT_ITEMS),
+        truncated_input: plan.truncated_input,
+        critical_held: plan.critical_held,
+        sections_without_due: !plan.due_now && !plan.sections.is_empty(),
+        next_release_in_secs: plan.next_release_in_secs,
+        ..DigestReleaseAudit::default()
+    };
+    let mut item_budget = MAX_AUDIT_ITEMS;
+    for section in plan.sections.iter().take(MAX_AUDIT_SECTIONS) {
+        out.section_overflow = out.section_overflow.saturating_add(section.overflow);
+        let scan = section.items.len().min(item_budget);
+        out.digest_items_omitted = out
+            .digest_items_omitted
+            .saturating_add(section.items.len() - scan);
+        item_budget -= scan;
+        for item in section.items.iter().take(scan) {
+            out.digest_items += 1;
+            out.collapsed_repeats = out.collapsed_repeats.saturating_add(item.repeats);
+        }
+    }
+    for held in plan.held.iter().take(MAX_AUDIT_ITEMS) {
+        match held.release_in_secs {
+            Some(secs) => {
+                out.soonest_held_release_in_secs = Some(
+                    out.soonest_held_release_in_secs
+                        .map_or(secs, |m| m.min(secs)),
+                );
+            }
+            None => out.held_without_release += 1,
+        }
+    }
+    out.exclusion_rows_omitted = plan.excluded.len().saturating_sub(MAX_AUDIT_EXCLUSION_ROWS);
+    for (_, count) in plan.excluded.iter().take(MAX_AUDIT_EXCLUSION_ROWS) {
+        out.excluded_total = out.excluded_total.saturating_add(*count);
+    }
+    out.readiness = if !plan.valid {
+        DigestReleaseReadiness::InvalidPolicy
+    } else if plan.critical_held > 0 {
+        DigestReleaseReadiness::CriticalHeld
+    } else if plan.due_now && !plan.sections.is_empty() {
+        DigestReleaseReadiness::ReadyToPresent
+    } else if plan.due_now {
+        DigestReleaseReadiness::DueButEmpty
+    } else if !plan.held.is_empty() {
+        DigestReleaseReadiness::HeldForLater
+    } else {
+        DigestReleaseReadiness::NothingDue
+    };
+    out
+}
+
+#[cfg(test)]
+mod coverage_audit_tests {
+    use super::*;
+
+    fn schedule(id: &str, minute: u16, mask: u8, enabled: bool) -> DigestSchedule {
+        DigestSchedule {
+            id: id.into(),
+            minute_of_day: minute,
+            weekday_mask: mask,
+            enabled,
+        }
+    }
+
+    #[test]
+    fn coverage_counts_releases_weekdays_and_rules() {
+        let mut policy = DigestPolicy::default();
+        // Default: weekday mornings + daily evenings.
+        policy.app_rules = vec![
+            AppDigestRule {
+                app: "Mail".into(),
+                mode: AppDigestMode::Immediate,
+            },
+            AppDigestRule {
+                app: "mail".into(),
+                mode: AppDigestMode::Digest,
+            },
+            AppDigestRule {
+                app: "  ".into(),
+                mode: AppDigestMode::Exclude,
+            },
+            AppDigestRule {
+                app: "chat".into(),
+                mode: AppDigestMode::Exclude,
+            },
+        ];
+        let coverage = plan_digest_coverage(&policy);
+        assert!(coverage.enabled);
+        assert!(coverage.critical_bypass);
+        assert_eq!(coverage.schedules_considered, 2);
+        assert_eq!(coverage.enabled_schedules, 2);
+        assert_eq!(coverage.invalid_schedules, 0);
+        assert_eq!(coverage.covered_weekday_mask, 0b0111_1111);
+        assert_eq!(coverage.uncovered_weekdays, 0);
+        assert_eq!(coverage.releases_per_week, 5 + 7);
+        assert_eq!(coverage.earliest_release_minute, Some(8 * 60));
+        assert_eq!(coverage.latest_release_minute, Some(18 * 60));
+        assert_eq!(coverage.immediate_rules, 1);
+        assert_eq!(coverage.digest_rules, 1);
+        assert_eq!(coverage.exclude_rules, 2);
+        assert_eq!(coverage.duplicate_app_rules, 1);
+        assert_eq!(coverage.invalid_app_rules, 1);
+        assert!(!coverage.summary().contains("Mail"));
+    }
+
+    #[test]
+    fn coverage_invalid_disabled_and_duplicate_slots() {
+        let policy = DigestPolicy {
+            schedules: vec![
+                schedule("a", 480, 0b000_0001, true),
+                schedule("b", 480, 0b000_0001, true), // duplicate slot
+                schedule("c", 1_440, 0b000_0010, true), // invalid minute
+                schedule("d", 600, 0, true),          // invalid mask
+                schedule("e", 600, 0b1000_0000, true), // mask bit outside
+                schedule("f", 700, 0b000_0100, false), // disabled
+            ],
+            ..DigestPolicy::default()
+        };
+        let coverage = plan_digest_coverage(&policy);
+        assert_eq!(coverage.enabled_schedules, 5);
+        assert_eq!(coverage.disabled_schedules, 1);
+        assert_eq!(coverage.invalid_schedules, 3);
+        assert_eq!(coverage.duplicate_release_slots, 1);
+        // Only schedule "a" contributes coverage.
+        assert_eq!(coverage.covered_weekday_mask, 0b000_0001);
+        assert_eq!(coverage.uncovered_weekdays, 6);
+        assert_eq!(coverage.releases_per_week, 1);
+        assert_eq!(coverage.earliest_release_minute, Some(480));
+        assert_eq!(coverage.latest_release_minute, Some(480));
+    }
+
+    #[test]
+    fn coverage_caps_forged_policy_vectors() {
+        let policy = DigestPolicy {
+            schedules: (0..MAX_SCHEDULES + 4)
+                .map(|i| schedule("s", (i * 60) as u16, 0b000_0001, true))
+                .collect(),
+            app_rules: (0..MAX_APP_RULES + 2)
+                .map(|i| AppDigestRule {
+                    app: format!("app{i}"),
+                    mode: AppDigestMode::Digest,
+                })
+                .collect(),
+            ..DigestPolicy::default()
+        };
+        let coverage = plan_digest_coverage(&policy);
+        assert_eq!(coverage.schedules_considered, MAX_SCHEDULES);
+        assert_eq!(coverage.schedules_omitted, 4);
+        assert_eq!(coverage.app_rules_considered, MAX_APP_RULES);
+        assert_eq!(coverage.app_rules_omitted, 2);
+        assert_eq!(coverage.digest_rules, MAX_APP_RULES);
+    }
+
+    fn item(id: u64, repeats: usize) -> DigestItem {
+        DigestItem {
+            id,
+            app: "secret-app".into(),
+            title: "secret-title".into(),
+            urgency: Urgency::Normal,
+            created_unix: 0,
+            repeats,
+        }
+    }
+
+    #[test]
+    fn audit_readiness_counts_and_no_echo() {
+        let plan = DigestPlan {
+            valid: true,
+            due_now: true,
+            sections: vec![
+                DigestSection {
+                    app: "secret-app".into(),
+                    items: vec![item(1, 2), item(2, 0)],
+                    overflow: 3,
+                },
+                DigestSection {
+                    app: "other".into(),
+                    items: vec![item(3, 1)],
+                    overflow: 0,
+                },
+            ],
+            deliver_now: vec![9],
+            held: vec![
+                HeldItem {
+                    id: 4,
+                    app: "secret-app".into(),
+                    release_in_secs: Some(3_600),
+                },
+                HeldItem {
+                    id: 5,
+                    app: "other".into(),
+                    release_in_secs: None,
+                },
+            ],
+            excluded: vec![(ExcludeReason::Read, 2), (ExcludeReason::OverCap, 1)],
+            truncated_input: 7,
+            ..DigestPlan::default()
+        };
+        let audit = plan_digest_release_audit(&plan);
+        assert_eq!(audit.readiness, DigestReleaseReadiness::ReadyToPresent);
+        assert_eq!(audit.digest_items, 3);
+        assert_eq!(audit.collapsed_repeats, 3);
+        assert_eq!(audit.section_overflow, 3);
+        assert_eq!(audit.deliver_now, 1);
+        assert_eq!(audit.held_considered, 2);
+        assert_eq!(audit.held_without_release, 1);
+        assert_eq!(audit.soonest_held_release_in_secs, Some(3_600));
+        assert_eq!(audit.excluded_total, 3);
+        assert_eq!(audit.truncated_input, 7);
+        assert!(!audit.sections_without_due);
+        let text = format!("{audit:?} {}", audit.summary());
+        assert!(!text.contains("secret"));
+    }
+
+    #[test]
+    fn audit_readiness_priority_and_forged_plan_flags() {
+        // Invalid beats critical-held; critical-held beats due.
+        let invalid = DigestPlan {
+            valid: false,
+            errors: vec!["bad".into()],
+            critical_held: 1,
+            due_now: true,
+            ..DigestPlan::default()
+        };
+        let audit = plan_digest_release_audit(&invalid);
+        assert_eq!(audit.readiness, DigestReleaseReadiness::InvalidPolicy);
+        assert_eq!(audit.error_count, 1);
+
+        let critical = DigestPlan {
+            valid: true,
+            due_now: true,
+            critical_held: 2,
+            sections: vec![DigestSection {
+                app: "a".into(),
+                items: vec![item(1, 0)],
+                overflow: 0,
+            }],
+            ..DigestPlan::default()
+        };
+        assert_eq!(
+            plan_digest_release_audit(&critical).readiness,
+            DigestReleaseReadiness::CriticalHeld
+        );
+
+        let due_empty = DigestPlan {
+            valid: true,
+            due_now: true,
+            ..DigestPlan::default()
+        };
+        assert_eq!(
+            plan_digest_release_audit(&due_empty).readiness,
+            DigestReleaseReadiness::DueButEmpty
+        );
+
+        // Sections composed while not due are flagged, and the
+        // plan still reads as held-for-later, never presentable.
+        let forged = DigestPlan {
+            valid: true,
+            due_now: false,
+            sections: vec![DigestSection {
+                app: "a".into(),
+                items: vec![item(1, 0)],
+                overflow: 0,
+            }],
+            held: vec![HeldItem {
+                id: 2,
+                app: "a".into(),
+                release_in_secs: Some(60),
+            }],
+            next_release_in_secs: Some(60),
+            ..DigestPlan::default()
+        };
+        let audit = plan_digest_release_audit(&forged);
+        assert!(audit.sections_without_due);
+        assert_eq!(audit.readiness, DigestReleaseReadiness::HeldForLater);
+        assert_eq!(audit.next_release_in_secs, Some(60));
+
+        let quiet = DigestPlan {
+            valid: true,
+            ..DigestPlan::default()
+        };
+        assert_eq!(
+            plan_digest_release_audit(&quiet).readiness,
+            DigestReleaseReadiness::NothingDue
+        );
+    }
+
+    #[test]
+    fn audit_bounds_forged_vectors_and_saturates() {
+        let plan = DigestPlan {
+            valid: true,
+            due_now: true,
+            sections: (0..MAX_AUDIT_SECTIONS + 1)
+                .map(|_| DigestSection {
+                    app: "a".into(),
+                    items: vec![item(1, usize::MAX)],
+                    overflow: usize::MAX,
+                })
+                .collect(),
+            held: (0..MAX_AUDIT_ITEMS + 5)
+                .map(|i| HeldItem {
+                    id: i as u64,
+                    app: "a".into(),
+                    release_in_secs: Some(-(i as i64)),
+                })
+                .collect(),
+            excluded: (0..MAX_AUDIT_EXCLUSION_ROWS + 1)
+                .map(|_| (ExcludeReason::Read, usize::MAX))
+                .collect(),
+            ..DigestPlan::default()
+        };
+        let audit = plan_digest_release_audit(&plan);
+        assert_eq!(audit.sections_considered, MAX_AUDIT_SECTIONS);
+        assert_eq!(audit.sections_omitted, 1);
+        assert_eq!(audit.digest_items, MAX_AUDIT_SECTIONS);
+        assert_eq!(audit.collapsed_repeats, usize::MAX);
+        assert_eq!(audit.section_overflow, usize::MAX);
+        assert_eq!(audit.held_considered, MAX_AUDIT_ITEMS);
+        assert_eq!(audit.held_omitted, 5);
+        assert_eq!(
+            audit.soonest_held_release_in_secs,
+            Some(-((MAX_AUDIT_ITEMS - 1) as i64))
+        );
+        assert_eq!(audit.exclusion_rows_omitted, 1);
+        assert_eq!(audit.excluded_total, usize::MAX);
+    }
+}

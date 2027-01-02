@@ -1165,3 +1165,384 @@ mod path_echo_pin_tests {
         );
     }
 }
+
+// ------------------------------------------------------------------
+// Trend digest and budget-pace planner (additive model depth).
+//
+// Pure helpers over day samples a caller already holds: neither
+// reads nor writes the usage state file, and neither takes a
+// child name or date, so nothing sensitive can be echoed.
+
+/// Direction of used minutes between the first and second
+/// halves of an ordered day-sample sequence.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FamilyUsageTrendBand {
+    /// Fewer than two considered days: no direction is claimed.
+    #[default]
+    InsufficientData,
+    /// Second-half mean is within 10% of the first-half mean
+    /// (or both halves are zero).
+    Steady,
+    /// Second-half mean is more than 10% above the first half.
+    Rising,
+    /// Second-half mean is more than 10% below the first half.
+    Falling,
+}
+
+impl FamilyUsageTrendBand {
+    pub fn id(self) -> &'static str {
+        match self {
+            FamilyUsageTrendBand::InsufficientData => "insufficient-data",
+            FamilyUsageTrendBand::Steady => "steady",
+            FamilyUsageTrendBand::Rising => "rising",
+            FamilyUsageTrendBand::Falling => "falling",
+        }
+    }
+}
+
+/// Trend and streak digest over ordered `(used_mins,
+/// limit_mins)` day samples, oldest first. The split is at
+/// `considered / 2`: the first half holds that many days, the
+/// second half the rest, so an odd sequence puts the extra day
+/// in the second half.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FamilyUsageTrendDigest {
+    pub considered: u32,
+    pub truncated: bool,
+    pub total_used_mins: u64,
+    pub first_half_days: u32,
+    pub second_half_days: u32,
+    pub first_half_used_mins: u64,
+    pub second_half_used_mins: u64,
+    /// Floored mean used minutes per half; 0 for an empty half.
+    pub first_half_mean_mins: u64,
+    pub second_half_mean_mins: u64,
+    pub band: FamilyUsageTrendBand,
+    /// Longest run of limited days at or over their limit.
+    pub longest_at_or_over_streak: u32,
+    /// At-or-over run ending at the last considered day.
+    pub trailing_at_or_over_streak: u32,
+    /// Longest run of zero-use days.
+    pub longest_zero_use_streak: u32,
+    /// Used minutes on the last considered day, if any.
+    pub last_day_used_mins: Option<u32>,
+}
+
+impl FamilyUsageTrendDigest {
+    /// One-line counts-only summary; echoes no input text.
+    pub fn summary(&self) -> String {
+        format!(
+            "family usage trend ({}): {} day(s), {} used min, \
+             longest at-limit streak {}{}",
+            self.band.id(),
+            self.considered,
+            self.total_used_mins,
+            self.longest_at_or_over_streak,
+            if self.truncated { " (truncated)" } else { "" }
+        )
+    }
+}
+
+/// Fold ordered day samples into a [`FamilyUsageTrendDigest`].
+/// At most [`MAX_USAGE_ROLLUP_DAYS`] days are considered and
+/// totals saturate instead of wrapping. The band compares half
+/// means by cross-multiplication in `u128`, so huge counts
+/// cannot overflow: rising when `second_mean * 10` exceeds
+/// `first_mean * 11` (with a zero first mean and any second-
+/// half use counting as rising), falling symmetrically.
+pub fn family_usage_trend_digest(days: &[(u32, Option<u32>)]) -> FamilyUsageTrendDigest {
+    let considered = days.len().min(MAX_USAGE_ROLLUP_DAYS);
+    let first_half = considered / 2;
+    let mut digest = FamilyUsageTrendDigest {
+        considered: considered.min(u32::MAX as usize) as u32,
+        truncated: days.len() > MAX_USAGE_ROLLUP_DAYS,
+        first_half_days: first_half.min(u32::MAX as usize) as u32,
+        second_half_days: (considered - first_half).min(u32::MAX as usize) as u32,
+        ..Default::default()
+    };
+    let mut at_or_over_streak: u32 = 0;
+    let mut zero_streak: u32 = 0;
+    for (index, &(used, limit)) in days.iter().take(considered).enumerate() {
+        digest.total_used_mins = digest.total_used_mins.saturating_add(u64::from(used));
+        if index < first_half {
+            digest.first_half_used_mins =
+                digest.first_half_used_mins.saturating_add(u64::from(used));
+        } else {
+            digest.second_half_used_mins =
+                digest.second_half_used_mins.saturating_add(u64::from(used));
+        }
+        if limit.is_some_and(|limit| used >= limit) {
+            at_or_over_streak = at_or_over_streak.saturating_add(1);
+            digest.longest_at_or_over_streak =
+                digest.longest_at_or_over_streak.max(at_or_over_streak);
+        } else {
+            at_or_over_streak = 0;
+        }
+        if used == 0 {
+            zero_streak = zero_streak.saturating_add(1);
+            digest.longest_zero_use_streak = digest.longest_zero_use_streak.max(zero_streak);
+        } else {
+            zero_streak = 0;
+        }
+        digest.last_day_used_mins = Some(used);
+    }
+    digest.trailing_at_or_over_streak = at_or_over_streak;
+    if digest.first_half_days > 0 {
+        digest.first_half_mean_mins =
+            digest.first_half_used_mins / u64::from(digest.first_half_days);
+    }
+    if digest.second_half_days > 0 {
+        digest.second_half_mean_mins =
+            digest.second_half_used_mins / u64::from(digest.second_half_days);
+    }
+    digest.band = if considered < 2 {
+        FamilyUsageTrendBand::InsufficientData
+    } else {
+        let first = u128::from(digest.first_half_mean_mins);
+        let second = u128::from(digest.second_half_mean_mins);
+        if second * 10 > first * 11 {
+            FamilyUsageTrendBand::Rising
+        } else if first * 10 > second * 11 {
+            FamilyUsageTrendBand::Falling
+        } else {
+            FamilyUsageTrendBand::Steady
+        }
+    };
+    digest
+}
+
+/// How today's pace projects against the daily limit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FamilyUsagePaceBand {
+    /// No limit: pace is not judged.
+    Unlimited,
+    /// No usable elapsed share yet (or a clamped-away input):
+    /// no projection is claimed.
+    #[default]
+    InsufficientData,
+    /// Projection lands at or under the limit.
+    OnPace,
+    /// Projection lands over the limit, not yet exhausted.
+    OverPace,
+    /// Already at or over the limit.
+    Exhausted,
+}
+
+impl FamilyUsagePaceBand {
+    pub fn id(self) -> &'static str {
+        match self {
+            FamilyUsagePaceBand::Unlimited => "unlimited",
+            FamilyUsagePaceBand::InsufficientData => "insufficient-data",
+            FamilyUsagePaceBand::OnPace => "on-pace",
+            FamilyUsagePaceBand::OverPace => "over-pace",
+            FamilyUsagePaceBand::Exhausted => "exhausted",
+        }
+    }
+}
+
+/// Planned pace for one day in progress.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FamilyUsagePacePlan {
+    pub band: FamilyUsagePaceBand,
+    /// The elapsed-share input exceeded 10_000 basis points
+    /// and was clamped to a full day; the projection then
+    /// equals current use and claims nothing beyond it.
+    pub elapsed_clamped: bool,
+    /// Minutes left before the limit; `None` when unlimited.
+    pub remaining_mins: Option<u32>,
+    /// Projected end-of-day use at the current pace,
+    /// `used * 10_000 / elapsed_basis_points`, saturated to
+    /// `u64`. `None` when unlimited or no elapsed share is
+    /// known yet.
+    pub projected_used_mins: Option<u64>,
+    /// Projected minutes over the limit; 0 when on pace,
+    /// `None` with no projection.
+    pub projected_over_mins: Option<u64>,
+    /// Even spread of the remaining budget over the rest of
+    /// the day, in minutes per hour, floored. `None` when
+    /// unlimited or no day remains.
+    pub sustainable_mins_per_hour: Option<u32>,
+}
+
+/// Plan pace from `used_mins` so far, the day's `limit_mins`
+/// (`None` = unlimited), how much of the day has elapsed in
+/// basis points (0..=10_000; larger inputs clamp and are
+/// flagged), and `day_remaining_mins` of wall-clock day left.
+/// Pure integer math in `u128`; hostile counts cannot overflow
+/// or panic, and a zero elapsed share never divides.
+pub fn family_usage_pace_plan(
+    used_mins: u32,
+    limit_mins: Option<u32>,
+    elapsed_basis_points: u32,
+    day_remaining_mins: u32,
+) -> FamilyUsagePacePlan {
+    let elapsed_clamped = elapsed_basis_points > 10_000;
+    let elapsed = elapsed_basis_points.min(10_000);
+    let Some(limit) = limit_mins else {
+        return FamilyUsagePacePlan {
+            band: FamilyUsagePaceBand::Unlimited,
+            elapsed_clamped,
+            ..Default::default()
+        };
+    };
+    let remaining = limit.saturating_sub(used_mins);
+    let projected = if elapsed == 0 {
+        None
+    } else {
+        let value = (u128::from(used_mins) * 10_000) / u128::from(elapsed);
+        Some(value.min(u128::from(u64::MAX)) as u64)
+    };
+    let band = if used_mins >= limit {
+        FamilyUsagePaceBand::Exhausted
+    } else {
+        match projected {
+            None => FamilyUsagePaceBand::InsufficientData,
+            Some(projected) if projected > u64::from(limit) => FamilyUsagePaceBand::OverPace,
+            Some(_) => FamilyUsagePaceBand::OnPace,
+        }
+    };
+    FamilyUsagePacePlan {
+        band,
+        elapsed_clamped,
+        remaining_mins: Some(remaining),
+        projected_used_mins: projected,
+        projected_over_mins: projected.map(|projected| projected.saturating_sub(u64::from(limit))),
+        sustainable_mins_per_hour: if day_remaining_mins == 0 {
+            None
+        } else {
+            // remaining / (day_remaining / 60), floored, in
+            // u128 so a huge budget over one minute is exact
+            // before the u32 cap.
+            let per_hour = (u128::from(remaining) * 60) / u128::from(day_remaining_mins);
+            Some(per_hour.min(u128::from(u32::MAX)) as u32)
+        },
+    }
+}
+
+#[cfg(test)]
+mod family_trend_pace_tests {
+    use super::*;
+
+    #[test]
+    fn trend_bands_split_and_streaks() {
+        let empty = family_usage_trend_digest(&[]);
+        assert_eq!(empty.band, FamilyUsageTrendBand::InsufficientData);
+        assert_eq!(empty.last_day_used_mins, None);
+        let one = family_usage_trend_digest(&[(30, Some(60))]);
+        assert_eq!(one.band, FamilyUsageTrendBand::InsufficientData);
+        assert_eq!(one.first_half_days, 0);
+        assert_eq!(one.second_half_days, 1);
+
+        // Rising: first-half mean 10, second-half mean 50.
+        let rising = family_usage_trend_digest(&[
+            (10, Some(60)),
+            (10, Some(60)),
+            (60, Some(60)),
+            (40, Some(60)),
+        ]);
+        assert_eq!(rising.band, FamilyUsageTrendBand::Rising);
+        assert_eq!(rising.first_half_mean_mins, 10);
+        assert_eq!(rising.second_half_mean_mins, 50);
+        assert_eq!(rising.total_used_mins, 120);
+        assert_eq!(rising.longest_at_or_over_streak, 1);
+        assert_eq!(rising.trailing_at_or_over_streak, 0);
+        assert_eq!(rising.last_day_used_mins, Some(40));
+
+        // Falling with an odd count: extra day in second half.
+        let falling = family_usage_trend_digest(&[
+            (60, Some(60)),
+            (60, Some(60)),
+            (0, Some(60)),
+            (0, None),
+            (10, Some(60)),
+        ]);
+        assert_eq!(falling.band, FamilyUsageTrendBand::Falling);
+        assert_eq!(falling.first_half_days, 2);
+        assert_eq!(falling.second_half_days, 3);
+        assert_eq!(falling.longest_at_or_over_streak, 2);
+        assert_eq!(falling.longest_zero_use_streak, 2);
+
+        // Within 10% either way is steady; all-zero is steady.
+        let steady = family_usage_trend_digest(&[(100, None), (105, None)]);
+        assert_eq!(steady.band, FamilyUsageTrendBand::Steady);
+        let zeros = family_usage_trend_digest(&[(0, Some(60)), (0, Some(60))]);
+        assert_eq!(zeros.band, FamilyUsageTrendBand::Steady);
+        assert_eq!(zeros.longest_zero_use_streak, 2);
+        // Any use after a zero first half is rising.
+        let from_zero = family_usage_trend_digest(&[(0, None), (1, None)]);
+        assert_eq!(from_zero.band, FamilyUsageTrendBand::Rising);
+    }
+
+    #[test]
+    fn trend_caps_input_and_saturates() {
+        let many = vec![(u32::MAX, Some(u32::MAX)); MAX_USAGE_ROLLUP_DAYS + 3];
+        let digest = family_usage_trend_digest(&many);
+        assert!(digest.truncated);
+        assert_eq!(digest.considered as usize, MAX_USAGE_ROLLUP_DAYS);
+        assert_eq!(
+            digest.total_used_mins,
+            u64::from(u32::MAX) * MAX_USAGE_ROLLUP_DAYS as u64
+        );
+        assert_eq!(
+            digest.longest_at_or_over_streak as usize,
+            MAX_USAGE_ROLLUP_DAYS
+        );
+        assert_eq!(digest.band, FamilyUsageTrendBand::Steady);
+        assert!(digest.summary().contains("truncated"));
+    }
+
+    #[test]
+    fn pace_projection_bands_and_budget_spread() {
+        // Half the day gone, a quarter of the budget used.
+        let on_pace = family_usage_pace_plan(15, Some(60), 5_000, 720);
+        assert_eq!(on_pace.band, FamilyUsagePaceBand::OnPace);
+        assert_eq!(on_pace.remaining_mins, Some(45));
+        assert_eq!(on_pace.projected_used_mins, Some(30));
+        assert_eq!(on_pace.projected_over_mins, Some(0));
+        // 45 budget minutes over 12 remaining hours floors to 3.
+        assert_eq!(on_pace.sustainable_mins_per_hour, Some(3));
+        assert!(!on_pace.elapsed_clamped);
+
+        // Quarter of the day gone, half the budget used.
+        let over = family_usage_pace_plan(30, Some(60), 2_500, 1_080);
+        assert_eq!(over.band, FamilyUsagePaceBand::OverPace);
+        assert_eq!(over.projected_used_mins, Some(120));
+        assert_eq!(over.projected_over_mins, Some(60));
+
+        let exhausted = family_usage_pace_plan(60, Some(60), 5_000, 720);
+        assert_eq!(exhausted.band, FamilyUsagePaceBand::Exhausted);
+        assert_eq!(exhausted.remaining_mins, Some(0));
+        assert_eq!(exhausted.sustainable_mins_per_hour, Some(0));
+
+        let unlimited = family_usage_pace_plan(500, None, 5_000, 720);
+        assert_eq!(unlimited.band, FamilyUsagePaceBand::Unlimited);
+        assert_eq!(unlimited.projected_used_mins, None);
+        assert_eq!(unlimited.remaining_mins, None);
+    }
+
+    #[test]
+    fn pace_hostile_inputs_never_panic_or_wrap() {
+        // No elapsed share: no projection, no division by zero.
+        let early = family_usage_pace_plan(10, Some(60), 0, 1_440);
+        assert_eq!(early.band, FamilyUsagePaceBand::InsufficientData);
+        assert_eq!(early.projected_used_mins, None);
+        assert_eq!(early.projected_over_mins, None);
+
+        // Over-full elapsed share clamps and is flagged.
+        let clamped = family_usage_pace_plan(10, Some(60), u32::MAX, 0);
+        assert!(clamped.elapsed_clamped);
+        assert_eq!(clamped.projected_used_mins, Some(10));
+        assert_eq!(clamped.band, FamilyUsagePaceBand::OnPace);
+        assert_eq!(clamped.sustainable_mins_per_hour, None);
+
+        // Huge use in the first basis point projects exactly.
+        let huge = family_usage_pace_plan(u32::MAX, Some(u32::MAX), 1, 1);
+        assert_eq!(huge.band, FamilyUsagePaceBand::Exhausted);
+        assert_eq!(huge.projected_used_mins, Some(u64::from(u32::MAX) * 10_000));
+
+        // Zero limit is exhausted even with zero use.
+        let zero_limit = family_usage_pace_plan(0, Some(0), 5_000, 720);
+        assert_eq!(zero_limit.band, FamilyUsagePaceBand::Exhausted);
+        assert_eq!(zero_limit.remaining_mins, Some(0));
+    }
+}
