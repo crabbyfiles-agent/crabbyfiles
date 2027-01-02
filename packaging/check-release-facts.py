@@ -121,6 +121,7 @@ packaging/test-checker-mutations.py.
 Read-only. Exit 1 with one line per drift.
 """
 import html
+import math
 import os
 import unicodedata
 import stat
@@ -338,9 +339,12 @@ _CONFUSABLES = str.maketrans({
 #   block, or alt text after the claim fails unless
 #   pinned deliberately; truly invisible contexts
 #   (HTML comments closed or unclosed to EOF,
-#   script/style/template/noscript/head/title, hidden,
-#   aria-hidden, or invisible-by-style elements nested
-#   included, a closed <dialog>, a closed <details>
+#   script/style/template/noscript/head/title, fallback
+#   content of replaced/embedded elements and other
+#   not-rendered element states, hidden, aria-hidden, or
+#   invisible-by-style elements nested included (judged
+#   on entity-decoded attribute values), a closed
+#   <dialog>, an unshown popover, a closed <details>
 #   except its first <summary> child, link
 #   destinations/titles, and retracted text
 #   ~~strikethrough~~/<del>/<s>) neither satisfy nor
@@ -355,8 +359,12 @@ _CONFUSABLES = str.maketrans({
 #   (zero scale factor, singular matrix, edge-on
 #   rotateX/rotateY), far off-screen displacement
 #   (positioned offsets, text-indent, margins,
-#   translate), and text color identical to the
-#   background declared in the same style.
+#   translate; logical properties folded to physical),
+#   and text color identical to the background declared
+#   in the same style. Judged values computed by CSS
+#   math functions (min/max/clamp and kin, color-mix
+#   alpha) are evaluated by magnitude; unjudgeable math
+#   in a judged value fails closed.
 #
 # Anything else fails closed and a human updates the pin
 # deliberately in the same change that rewords the doc;
@@ -601,15 +609,28 @@ def _segment_triggered(segment):
 
 
 # Element tiers for the latest-release guard. Invisible
-# tags are never rendered as the doc's text (non-rendered
-# elements, plus retracted del/s); non-asserting tags
-# render visibly but as quoted/literal content, so they
-# are judged for contradictions without satisfying the
-# claim. Closed dialog/details and noscript are judged
-# by element state in _tag_effect, not by tag name alone.
+# tags are never rendered as the doc's text: non-rendered
+# elements, retracted del/s, fallback content of replaced/
+# embedded elements (canvas/iframe/video/audio/object/
+# applet -- a supporting browser shows the element, not
+# its children), form-control content that is not page
+# text (datalist/select/option/optgroup), ruby fallback
+# rp, and SVG definition/descriptive content (desc,
+# metadata, defs, symbol, gradients, pattern, marker,
+# clipPath, mask, filter). Non-asserting tags render
+# visibly but as quoted/literal content, so they are
+# judged for contradictions without satisfying the claim.
+# Element state that is not rendered until shown (closed
+# dialog, popover, closed details except its first
+# summary) is judged in _tag_effect, not by tag alone.
 _INVISIBLE_TAGS = frozenset((
     "script", "style", "template", "noscript", "head",
-    "title", "del", "s"))
+    "title", "del", "s", "canvas", "iframe", "video",
+    "audio", "object", "applet", "datalist", "select",
+    "option", "optgroup", "rp", "noframes", "noembed",
+    "desc", "metadata", "defs", "symbol", "marker",
+    "pattern", "clippath", "mask", "filter",
+    "lineargradient", "radialgradient"))
 # Literal-content elements: content is scanned verbatim
 # to the matching close tag, never as markdown/HTML.
 _LITERAL_TAGS = frozenset(("pre", "code", "textarea"))
@@ -638,8 +659,6 @@ _MAX_INLINE_SPAN = 8192
 _SPECIAL_CONSTRUCT = re.compile(
     r"<!--|~~|!\[|\[|`+|</?[a-zA-Z]|[\x01-\x04]")
 
-_CSS_NUMBER = re.compile(
-    r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?")
 _CSS_LENGTH = re.compile(
     r"([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)"
     r"([a-z%]*)$")
@@ -656,30 +675,209 @@ _CSS_UNIT_PX = {
 }
 
 
+# CSS math functions are evaluated generically (min/max/
+# clamp and the other math functions), not by spelling:
+# a judged value that hides behind math is judged by
+# its computed magnitude, and math that cannot be judged
+# (mixed incompatible units, domain errors, nesting past
+# a small bound) fails closed as _UnjudgedCssMath, a
+# ValueError the guard reports as a clean problem --
+# hostile nesting must never traceback or stall. The
+# named honest limits stay: var()/env() and calc()
+# arithmetic beyond a single term evaluate to None
+# (unjudged), wherever they appear inside math.
+_MAX_CSS_MATH_DEPTH = 32
+_CSS_MATH_FUNCTIONS = frozenset((
+    "min", "max", "clamp", "abs", "sign", "round",
+    "sqrt", "pow", "hypot", "mod", "rem", "sin", "cos",
+    "tan", "asin", "acos", "atan", "atan2", "log", "exp"))
+_CSS_ANGLE_DEG = {
+    "deg": 1.0, "grad": 0.9, "turn": 360.0,
+    "rad": 180.0 / math.pi,
+}
+
+
+class _UnjudgedCssMath(ValueError):
+    """CSS math in a judged value that cannot be judged;
+    the guard fails closed on it."""
+
+
 def _css_unwrap_calc(value):
     """calc(<single term>) unwraps to its term; calc()
-    arithmetic beyond that is a named honest limit."""
-    while value.startswith("calc(") \
-            and value.endswith(")"):
-        inner = value[5:-1].strip()
-        if any(ch in inner for ch in "+*/") \
-                or re.search(r"\s-\s", inner):
-            break
-        value = inner
-    return value
+    arithmetic beyond that is a named honest limit and
+    simply fails to parse as a term. Index-based, so a
+    calc() nest thousands deep unwraps in linear time
+    (slicing the string per level was quadratic)."""
+    lo, hi = 0, len(value)
+    while value[lo:lo + 5] == "calc(" and hi > lo \
+            and value[hi - 1] == ")":
+        lo += 5
+        hi -= 1
+        while lo < hi and value[lo].isspace():
+            lo += 1
+        while hi > lo and value[hi - 1].isspace():
+            hi -= 1
+    return value[lo:hi]
+
+
+def _css_eval(value, depth=0):
+    """Evaluate a CSS numeric value -- a number, length,
+    percentage, or angle, possibly wrapped in calc() or
+    computed by a math function -- to (magnitude, unit)
+    with lengths normalized to px and angles to deg, or
+    None when the value is not numeric or rests on a
+    named honest limit (var()/env(), calc() arithmetic).
+    Zero is zero in any unit: a zero argument adopts the
+    other arguments' unit, so min(0%, 12px) is 0. Math
+    that is present but unjudgeable raises
+    _UnjudgedCssMath instead of passing silently."""
+    value = _css_unwrap_calc(value.strip())
+    function = re.fullmatch(r"([a-z][a-z0-9-]*)\((.*)\)",
+                            value, re.S)
+    if not function:
+        match = _CSS_LENGTH.fullmatch(value)
+        if not match:
+            return None
+        magnitude, unit = float(match.group(1)), \
+            match.group(2)
+        if unit in _CSS_UNIT_PX:
+            return magnitude * _CSS_UNIT_PX[unit], "px"
+        if unit in _CSS_ANGLE_DEG:
+            return magnitude * _CSS_ANGLE_DEG[unit], "deg"
+        return magnitude, unit
+    name, args = function.group(1), function.group(2)
+    if name not in _CSS_MATH_FUNCTIONS:
+        # var()/env() (honest limit) and non-numeric
+        # functions (rgb(), url(), ...) are unjudged here;
+        # color alpha is judged in _color_alpha_value.
+        return None
+    if depth >= _MAX_CSS_MATH_DEPTH:
+        raise _UnjudgedCssMath(
+            f"CSS math nested past {_MAX_CSS_MATH_DEPTH} "
+            "levels in a judged value; failing closed")
+    raw_args = _split_top_level(args)
+    strategy = "nearest"
+    if name == "round" and raw_args and raw_args[0] in (
+            "nearest", "up", "down", "to-zero"):
+        strategy, raw_args = raw_args[0], raw_args[1:]
+    parsed = []
+    for arg in raw_args:
+        part = _css_eval(arg, depth + 1)
+        if part is None:
+            if re.search(r"\b(?:var|env|calc)\s*\(", arg):
+                return None  # named honest limit
+            raise _UnjudgedCssMath(
+                f"unjudged argument {arg[:40]!r} to CSS "
+                f"{name}() in a judged value; "
+                "failing closed")
+        parsed.append(part)
+    units = {unit for magnitude, unit in parsed
+             if magnitude != 0}
+    if len(units) > 1:
+        if units == {"", "%"}:
+            # A percentage and a number in one alpha-like
+            # value: percentages are fractions there.
+            parsed = [(magnitude / 100 if unit == "%"
+                       else magnitude, "")
+                      for magnitude, unit in parsed]
+            units = {""}
+        else:
+            raise _UnjudgedCssMath(
+                f"CSS {name}() mixes incompatible units "
+                f"{sorted(units)} in a judged value; "
+                "failing closed")
+    unit = units.pop() if units else (
+        parsed[0][1] if parsed else "")
+    values = [magnitude for magnitude, _ in parsed]
+    try:
+        if name == "min" and values:
+            result = min(values)
+        elif name == "max" and values:
+            result = max(values)
+        elif name == "clamp" and len(values) == 3:
+            result = max(values[0],
+                         min(values[1], values[2]))
+        elif name == "abs" and len(values) == 1:
+            result = abs(values[0])
+        elif name == "sign" and len(values) == 1:
+            result = (values[0] > 0) - (values[0] < 0)
+            unit = ""
+        elif name == "round" and 1 <= len(values) <= 2:
+            interval = values[1] if len(values) == 2 else 1
+            if interval == 0:
+                raise _UnjudgedCssMath(
+                    "CSS round() with a zero interval in "
+                    "a judged value; failing closed")
+            steps = values[0] / interval
+            if strategy == "up":
+                steps = math.ceil(steps)
+            elif strategy == "down":
+                steps = math.floor(steps)
+            elif strategy == "to-zero":
+                steps = math.trunc(steps)
+            else:
+                steps = math.floor(steps + 0.5)
+            result = steps * interval
+        elif name == "sqrt" and len(values) == 1:
+            result = math.sqrt(values[0])
+        elif name == "pow" and len(values) == 2:
+            result = math.pow(values[0], values[1])
+        elif name == "hypot" and values:
+            result = math.hypot(*values)
+        elif name == "mod" and len(values) == 2:
+            result = values[0] % values[1]
+        elif name == "rem" and len(values) == 2:
+            result = math.fmod(values[0], values[1])
+        elif name in ("sin", "cos", "tan") \
+                and len(values) == 1:
+            radians = math.radians(values[0]) \
+                if unit == "deg" else values[0]
+            result = getattr(math, name)(radians)
+            unit = ""
+        elif name in ("asin", "acos", "atan") \
+                and len(values) == 1:
+            result = math.degrees(
+                getattr(math, name)(values[0]))
+            unit = "deg"
+        elif name == "atan2" and len(values) == 2:
+            result = math.degrees(
+                math.atan2(values[0], values[1]))
+            unit = "deg"
+        elif name == "log" and 1 <= len(values) <= 2:
+            result = math.log(values[0], *values[1:])
+            unit = ""
+        elif name == "exp" and len(values) == 1:
+            result = math.exp(values[0])
+            unit = ""
+        else:
+            raise _UnjudgedCssMath(
+                f"CSS {name}() with {len(values)} "
+                "argument(s) in a judged value; "
+                "failing closed")
+    except (ValueError, OverflowError,
+            ZeroDivisionError) as error:
+        if isinstance(error, _UnjudgedCssMath):
+            raise
+        raise _UnjudgedCssMath(
+            f"CSS {name}() is not computable in a judged "
+            "value; failing closed") from error
+    if not math.isfinite(result):
+        raise _UnjudgedCssMath(
+            f"CSS {name}() is not finite in a judged "
+            "value; failing closed")
+    return float(result), unit
 
 
 def _css_number(value):
     """A CSS number or percentage as a float (percentages
     as fractions), or None."""
-    value = _css_unwrap_calc(value.strip())
-    percent = value.endswith("%")
-    if percent:
-        value = value[:-1]
-    if not _CSS_NUMBER.fullmatch(value):
+    part = _css_eval(value)
+    if part is None:
         return None
-    number = float(value)
-    return number / 100 if percent else number
+    magnitude, unit = part
+    if unit == "%":
+        return magnitude / 100
+    return magnitude if unit == "" else None
 
 
 def _css_length(value):
@@ -687,21 +885,10 @@ def _css_length(value):
     None. Unitless is only a length when zero, but the
     magnitude is returned either way for callers that
     judge zero."""
-    value = _css_unwrap_calc(value.strip())
-    match = _CSS_LENGTH.fullmatch(value)
-    if not match:
-        return None
-    return float(match.group(1)), match.group(2)
+    return _css_eval(value)
 
 
 def _is_zero_length(value):
-    value = _css_unwrap_calc(value.strip())
-    function = re.fullmatch(r"(?:min|max|clamp)\((.*)\)",
-                            value, re.S)
-    if function:
-        return all(_is_zero_length(arg)
-                   for arg in _split_top_level(
-                       function.group(1)))
     length = _css_length(value)
     return length is not None and length[0] == 0
 
@@ -721,6 +908,56 @@ def _is_far_offscreen(value):
         and magnitude * factor <= -999
 
 
+def _length_compare(first, second):
+    """-1/0/1 comparing two parsed lengths, or None when
+    the units cannot be compared. Zero is zero in any
+    unit, so a zero side compares by the other side's
+    sign whatever units the two sides carry."""
+    if first[0] == 0 and second[0] == 0:
+        return 0
+    if first[0] == 0:
+        return -1 if second[0] > 0 else 1
+    if second[0] == 0:
+        return 1 if first[0] > 0 else -1
+    if first[1] != second[1]:
+        return None
+    return (first[0] > second[0]) - (first[0] < second[0])
+
+
+def _rect_is_empty(parsed):
+    """rect(top right bottom left) with no width or
+    height, comparing sides unit-insensitively at zero
+    (rect(0 0 10px 0) is empty whatever units mix)."""
+    if any(part is None for part in parsed):
+        return False
+    width = _length_compare(parsed[1], parsed[3])
+    height = _length_compare(parsed[2], parsed[0])
+    return (width is not None and width <= 0) or (
+        height is not None and height <= 0)
+
+
+def _css_tokens(value):
+    """Whitespace/comma-separated tokens outside
+    parentheses, so a math function with spaces or
+    commas inside (min(0, 1)) stays one token."""
+    tokens, depth, start = [], 0, None
+    for index, ch in enumerate(value):
+        if depth == 0 and ch in " \t\r\n\f,":
+            if start is not None:
+                tokens.append(value[start:index])
+                start = None
+            continue
+        if start is None:
+            start = index
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+    if start is not None:
+        tokens.append(value[start:])
+    return tokens
+
+
 def _split_top_level(value, separator=","):
     """Split on a separator outside parentheses."""
     parts, depth, start = [], 0, 0
@@ -737,41 +974,133 @@ def _split_top_level(value, separator=","):
 
 
 def _css_functions(value):
-    """(name, argument-string) for each function in a
-    value, innermost spelling as written."""
-    return [(match.group(1), match.group(2))
-            for match in re.finditer(
-                r"([a-z][a-z0-9-]*)\(([^()]*)\)", value)]
+    """(name, argument-string) for each top-level
+    function in a value, arguments kept whole so a
+    nested math function (scale(min(0, 1))) is judged
+    as the outer function's argument, not lost."""
+    functions, index = [], 0
+    while True:
+        match = re.search(r"([a-z][a-z0-9-]*)\(",
+                          value[index:])
+        if not match:
+            return functions
+        start = index + match.end()
+        depth, cursor = 1, start
+        while cursor < len(value) and depth:
+            if value[cursor] == "(":
+                depth += 1
+            elif value[cursor] == ")":
+                depth -= 1
+            cursor += 1
+        if depth:
+            functions.append(
+                (match.group(1), value[start:]))
+            return functions
+        functions.append(
+            (match.group(1), value[start:cursor - 1]))
+        index = cursor
+
+
+def _color_alpha_value(value, depth=0):
+    """A color's alpha as a float, or None when it rests
+    on an unjudged value. Judged generically, in
+    whatever spelling carries it: the transparent
+    keyword, hex alpha digits, any color function's
+    alpha component (slash form, or the fourth comma
+    component -- itself possibly a math function), a
+    named color (opaque), or color-mix() of components
+    whose percentage-weighted alphas sum. No color
+    function is enumerated; the alpha position and the
+    mix weights are the category."""
+    value = value.strip()
+    if value == "transparent":
+        return 0.0
+    if re.fullmatch(r"#[0-9a-f]{3}|#[0-9a-f]{6}", value):
+        return 1.0
+    if re.fullmatch(r"#[0-9a-f]{4}", value):
+        return int(value[-1], 16) / 15
+    if re.fullmatch(r"#[0-9a-f]{8}", value):
+        return int(value[-2:], 16) / 255
+    function = re.fullmatch(
+        r"([a-z][a-z0-9-]*)\((.*)\)", value, re.S)
+    if not function:
+        # A named color is opaque; currentcolor and
+        # anything non-keyword rests on context.
+        if re.fullmatch(r"[a-z]+", value) \
+                and value != "currentcolor":
+            return 1.0
+        return None
+    name, args = function.group(1), function.group(2)
+    if name == "color-mix":
+        if depth >= _MAX_CSS_MATH_DEPTH:
+            raise _UnjudgedCssMath(
+                "color-mix() nested past "
+                f"{_MAX_CSS_MATH_DEPTH} levels in a judged "
+                "value; failing closed")
+        parts = _split_top_level(args)
+        if parts and parts[0].startswith("in "):
+            parts = parts[1:]
+        if len(parts) < 2:
+            return None
+        components = []
+        for part in parts:
+            percent, color_tokens = None, []
+            for token in _css_tokens(part):
+                evaluated = _css_eval(token)
+                if evaluated is not None \
+                        and evaluated[1] == "%" \
+                        and percent is None:
+                    percent = evaluated[0]
+                else:
+                    color_tokens.append(token)
+            components.append((
+                percent,
+                _color_alpha_value(
+                    " ".join(color_tokens), depth + 1)))
+        specified = sum(percent for percent, _ in
+                        components if percent is not None)
+        missing = sum(1 for percent, _ in components
+                      if percent is None)
+        # An unspecified percentage takes an equal share
+        # of what the specified ones leave; weights are
+        # then normalized, which cannot create alpha
+        # where every weighted component has none.
+        share = max(0.0, 100.0 - specified) / missing \
+            if missing else 0.0
+        total = 0.0
+        for percent, alpha in components:
+            weight = share if percent is None else percent
+            if weight == 0:
+                continue
+            if alpha is None:
+                return None
+            total += weight * alpha
+        return total / 100
+    # The alpha component: after a top-level slash, or
+    # the fourth comma component. A slash inside a
+    # nested function is not the alpha separator.
+    alpha, depth_paren = None, 0
+    for index, ch in enumerate(args):
+        if ch == "(":
+            depth_paren += 1
+        elif ch == ")":
+            depth_paren = max(0, depth_paren - 1)
+        elif ch == "/" and depth_paren == 0:
+            alpha = args[index + 1:].strip()
+    if alpha is None:
+        parts = _split_top_level(args)
+        if len(parts) == 4:
+            alpha = parts[3]
+        elif len(parts) == 3:
+            return 1.0  # no alpha component: opaque
+        else:
+            return None
+    return _css_number(alpha)
 
 
 def _color_alpha_is_zero(value):
-    """Judge a color's alpha channel generically, in
-    whatever spelling carries it: the transparent
-    keyword, 4/8-digit hex, or any color function whose
-    alpha component (slash form, or the fourth comma
-    component) is zero. No color function is enumerated;
-    the alpha position is the category."""
-    value = value.strip()
-    if value == "transparent":
-        return True
-    if re.fullmatch(r"#[0-9a-f]{4}", value):
-        return value.endswith("0")
-    if re.fullmatch(r"#[0-9a-f]{8}", value):
-        return value.endswith("00")
-    function = re.fullmatch(r"[a-z][a-z0-9-]*\((.*)\)",
-                            value, re.S)
-    if not function:
-        return False
-    args = function.group(1)
-    if "/" in args:
-        alpha = args.rpartition("/")[2].strip()
-    else:
-        parts = _split_top_level(args)
-        if len(parts) != 4:
-            return False
-        alpha = parts[3]
-    number = _css_number(alpha)
-    return number is not None and number == 0
+    alpha = _color_alpha_value(value)
+    return alpha is not None and alpha <= 0
 
 
 def _angle_is_edge_on(value):
@@ -800,9 +1129,7 @@ def _clip_path_is_empty(value):
     lengths only when a single inset is far past any
     plausible element size."""
     for name, args in _css_functions(value):
-        tokens = [token for token in
-                  re.split(r"[\s,]+", args.strip())
-                  if token]
+        tokens = _css_tokens(args)
         if name == "inset" and tokens:
             sides = tokens[:4]
             # Drop a trailing "round ..." radius clause.
@@ -826,9 +1153,10 @@ def _clip_path_is_empty(value):
                 if a[1] == b[1] == "%" \
                         and a[0] + b[0] >= 100:
                     return True
-                if _is_far_offscreen("-" + sides[first]) \
-                        or _is_far_offscreen(
-                            "-" + sides[second]):
+                if any(part[0] >= 999 and part[1] == "px"
+                       or part[0] >= 100
+                       and part[1] == "%"
+                       for part in (a, b)):
                     return True
         elif name in ("circle", "ellipse") and tokens:
             if _is_zero_length(tokens[0]):
@@ -840,10 +1168,7 @@ def _clip_path_is_empty(value):
         elif name == "rect" and len(tokens) >= 4:
             parsed = [_css_length(token)
                       for token in tokens[:4]]
-            if all(part is not None for part in parsed) \
-                    and len({part[1] for part in parsed}) == 1 \
-                    and (parsed[1][0] <= parsed[3][0]
-                         or parsed[2][0] <= parsed[0][0]):
+            if _rect_is_empty(parsed):
                 return True
         elif name == "polygon" and tokens:
             points = [token for token in tokens
@@ -863,9 +1188,7 @@ def _transform_is_degenerate(value):
     axis, a singular matrix, an edge-on rotateX/rotateY,
     or a far translate on either axis."""
     for name, args in _css_functions(value):
-        tokens = [token for token in
-                  re.split(r"[\s,]+", args.strip())
-                  if token]
+        tokens = _css_tokens(args)
         if name in ("scale", "scalex", "scaley") \
                 and tokens:
             factors = [_css_number(token)
@@ -896,6 +1219,42 @@ def _transform_is_degenerate(value):
     return False
 
 
+# Logical properties folded to physical (LTR doc), so a
+# judged longhand is judged however it is spelled:
+# inset-inline-start is left, margin-block-start is
+# margin-top, inline-size is width, and so on.
+_LOGICAL_PROPS = {
+    "inset-inline-start": "left",
+    "inset-inline-end": "right",
+    "inset-block-start": "top",
+    "inset-block-end": "bottom",
+    "margin-inline-start": "margin-left",
+    "margin-inline-end": "margin-right",
+    "margin-block-start": "margin-top",
+    "margin-block-end": "margin-bottom",
+    "padding-inline-start": "padding-left",
+    "padding-inline-end": "padding-right",
+    "padding-block-start": "padding-top",
+    "padding-block-end": "padding-bottom",
+    "inline-size": "width",
+    "block-size": "height",
+    "min-inline-size": "min-width",
+    "max-inline-size": "max-width",
+    "min-block-size": "min-height",
+    "max-block-size": "max-height",
+    "overflow-inline": "overflow-x",
+    "overflow-block": "overflow-y",
+}
+_LOGICAL_SHORTHANDS = {
+    "inset-inline": ("left", "right"),
+    "inset-block": ("top", "bottom"),
+    "margin-inline": ("margin-left", "margin-right"),
+    "margin-block": ("margin-top", "margin-bottom"),
+    "padding-inline": ("padding-left", "padding-right"),
+    "padding-block": ("padding-top", "padding-bottom"),
+}
+
+
 def _effective_declarations(style):
     """Effective inline declarations: comments removed,
     vendor prefixes folded to the standard property,
@@ -919,6 +1278,7 @@ def _effective_declarations(style):
     normal, important = {}, {}
 
     def declare(prop, value, is_important):
+        prop = _LOGICAL_PROPS.get(prop, prop)
         target = important if is_important else normal
         target[prop] = value
 
@@ -933,14 +1293,22 @@ def _effective_declarations(style):
         if is_important:
             value = value[:-len("!important")].strip()
         if prop == "overflow":
-            tokens = value.split()
+            tokens = _css_tokens(value)
             if tokens:
                 declare("overflow-x", tokens[0], is_important)
                 declare("overflow-y",
                         tokens[1] if len(tokens) > 1
                         else tokens[0], is_important)
-        elif prop in ("inset", "margin"):
-            tokens = value.split()
+        elif prop in _LOGICAL_SHORTHANDS:
+            tokens = _css_tokens(value)
+            if 1 <= len(tokens) <= 2:
+                start, end = _LOGICAL_SHORTHANDS[prop]
+                declare(start, tokens[0], is_important)
+                declare(end,
+                        tokens[1] if len(tokens) > 1
+                        else tokens[0], is_important)
+        elif prop in ("inset", "margin", "padding"):
+            tokens = _css_tokens(value)
             if 1 <= len(tokens) <= 4:
                 if len(tokens) == 1:
                     tokens = tokens * 4
@@ -952,8 +1320,8 @@ def _effective_declarations(style):
                               tokens[2], tokens[1]]
                 names = ("top", "right", "bottom", "left") \
                     if prop == "inset" else (
-                        "margin-top", "margin-right",
-                        "margin-bottom", "margin-left")
+                        f"{prop}-top", f"{prop}-right",
+                        f"{prop}-bottom", f"{prop}-left")
                 for name, token in zip(names, tokens):
                     declare(name, token, is_important)
         elif prop == "background":
@@ -972,7 +1340,7 @@ def _effective_declarations(style):
         elif prop == "font":
             # The size token of the shorthand (size or
             # size/line-height), if present.
-            for token in value.split():
+            for token in _css_tokens(value):
                 size = token.partition("/")[0]
                 length = _css_length(size)
                 if length is not None and (
@@ -1005,7 +1373,7 @@ def _style_invisible(style):
     for prop in ("opacity", "zoom"):
         number = _css_number(decl[prop]) \
             if prop in decl else None
-        if number is not None and number == 0:
+        if number is not None and number <= 0:
             return True
     for prop in ("color", "fill", "text-fill-color"):
         if prop in decl and _color_alpha_is_zero(decl[prop]):
@@ -1033,7 +1401,7 @@ def _style_invisible(style):
         for name, args in _css_functions(decl.get(prop, "")):
             if name == "opacity":
                 number = _css_number(args.strip())
-                if number is not None and number == 0:
+                if number is not None and number <= 0:
                     return True
     # Zero box with clipped overflow on the same axis:
     # either dimension alone lets text spill visibly, so
@@ -1053,32 +1421,28 @@ def _style_invisible(style):
         return True
     if "clip" in decl:
         for name, args in _css_functions(decl["clip"]):
-            tokens = [token for token in
-                      re.split(r"[\s,]+", args.strip())
-                      if token]
+            tokens = _css_tokens(args)
             if name == "rect" and len(tokens) >= 4:
                 parsed = [_css_length(token)
                           for token in tokens[:4]]
-                if all(part is not None for part in parsed) \
-                        and (parsed[1][0] <= parsed[3][0]
-                             or parsed[2][0] <= parsed[0][0]):
+                if _rect_is_empty(parsed):
                     return True
     if "transform" in decl \
             and _transform_is_degenerate(decl["transform"]):
         return True
     if "scale" in decl:
         factors = [_css_number(token)
-                   for token in decl["scale"].split()[:2]]
+                   for token in _css_tokens(decl["scale"])[:2]]
         if any(factor == 0 for factor in factors):
             return True
     if "rotate" in decl:
-        tokens = decl["rotate"].split()
+        tokens = _css_tokens(decl["rotate"])
         if len(tokens) >= 2 and tokens[0] in ("x", "y") \
                 and _angle_is_edge_on(tokens[1]):
             return True
     if "translate" in decl and any(
             _is_far_offscreen(token)
-            for token in decl["translate"].split()[:2]):
+            for token in _css_tokens(decl["translate"])[:2]):
         return True
     # Far off-screen displacement: positioned offsets
     # (only when positioned), margins, and text-indent.
@@ -1095,42 +1459,81 @@ def _style_invisible(style):
     return False
 
 
+_ATTR_PATTERNS = {}
+
+
 def _has_attribute(attrs, name):
     """A boolean attribute present outside quoted values,
     so title="hidden" and class=open do not count."""
     unquoted = re.sub(r"\"[^\"]*\"|'[^']*'", "", attrs)
-    return bool(re.search(
-        rf"(?:^|\s){name}(?=\s|=|/|$)", unquoted, re.I))
+    pattern = _ATTR_PATTERNS.get(("has", name))
+    if pattern is None:
+        pattern = _ATTR_PATTERNS[("has", name)] = \
+            re.compile(
+                rf"(?:^|\s){name}(?=\s|=|/|$)", re.I)
+    return bool(pattern.search(unquoted))
+
+
+def _attr_value(attrs, name):
+    """An attribute's value with HTML entities decoded,
+    as the browser reads it: style="opacity&#58;0" is
+    the declaration opacity:0 and aria-hidden="tr&#117;e"
+    is true. Attribute names are not entity-decoded in
+    HTML, so only the value is. None when absent."""
+    pattern = _ATTR_PATTERNS.get(("value", name))
+    if pattern is None:
+        pattern = _ATTR_PATTERNS[("value", name)] = \
+            re.compile(
+                rf"(?<![-\w]){name}\s*=\s*"
+                r"(?:\"([^\"]*)\"|'([^']*)'|([^\s>]+))",
+                re.I)
+    match = pattern.search(attrs)
+    if not match:
+        return None
+    return html.unescape(next(
+        group for group in match.groups()
+        if group is not None))
 
 
 def _tag_effect(name, attrs):
     """Rendering tier of an opening tag: "invisible"
     (never rendered as the doc's text), "details-closed"
     (only its first summary child renders), or "none".
-    Judged by element state and category: non-rendered
-    and retracted tags, aria-hidden/hidden, invisible-
-    by-style, a dialog without open, and details without
-    open. Literal pre/code/textarea are handled by the
-    scanner before this is consulted for content."""
+    Judged by element state and category: non-rendered,
+    retracted, and fallback-content tags, aria-hidden/
+    hidden (entity-decoded values), invisible-by-style,
+    a dialog without open, a popover not shown, and
+    details without open. Literal pre/code/textarea are
+    handled by the scanner before this is consulted for
+    content."""
     if name in _INVISIBLE_TAGS:
         return "invisible"
-    if re.search(r"aria-hidden\s*=\s*[\"']?true\b",
-                 attrs, re.I):
+    if attrs.strip(" /"):
+        aria_hidden = _attr_value(attrs, "aria-hidden")
+        if aria_hidden is not None \
+                and aria_hidden.strip().lower() == "true":
+            return "invisible"
+        if _has_attribute(attrs, "hidden"):
+            return "invisible"
+        style = _attr_value(attrs, "style")
+        if style is not None and _style_invisible(style):
+            return "invisible"
+        if _has_attribute(attrs, "popover") and not (
+                name == "dialog"
+                and _has_attribute(attrs, "open")):
+            # A popover is not rendered until shown, the
+            # same not-rendered state as a closed dialog.
+            return "invisible"
+        if name == "dialog" \
+                and not _has_attribute(attrs, "open"):
+            return "invisible"
+        if name == "details" \
+                and not _has_attribute(attrs, "open"):
+            return "details-closed"
+        return "none"
+    if name == "dialog":
         return "invisible"
-    if _has_attribute(attrs, "hidden"):
-        return "invisible"
-    style = re.search(
-        r"(?<![-\w])style\s*=\s*"
-        r"(?:\"([^\"]*)\"|'([^']*)'|([^\s>]+))",
-        attrs, re.I)
-    if style and _style_invisible(next(
-            group for group in style.groups()
-            if group is not None)):
-        return "invisible"
-    if name == "dialog" and not _has_attribute(attrs, "open"):
-        return "invisible"
-    if name == "details" \
-            and not _has_attribute(attrs, "open"):
+    if name == "details":
         return "details-closed"
     return "none"
 
@@ -1304,9 +1707,9 @@ def _classify_contexts(text):
         if not chunk:
             return
         if chunks and chunks[-1][0] == kind:
-            chunks[-1] = (kind, chunks[-1][1] + chunk)
+            chunks[-1][1].append(chunk)
         else:
-            chunks.append((kind, chunk))
+            chunks.append((kind, [chunk]))
 
     def is_invisible():
         return invisible_count > 0 or details_pending > 0
@@ -1550,14 +1953,9 @@ def _classify_contexts(text):
             if name in ("img", "area", "input") \
                     and effect == "none" \
                     and not is_invisible():
-                alt = re.search(
-                    r"(?<![-\w])alt\s*=\s*"
-                    r"(?:\"([^\"]*)\"|'([^']*)'|([^\s>]+))",
-                    attrs, re.I)
-                if alt:
-                    emit_nonasserting(next(
-                        group for group in alt.groups()
-                        if group is not None))
+                alt = _attr_value(attrs, "alt")
+                if alt is not None:
+                    emit_nonasserting(alt)
             if name in _VOID_TAGS:
                 if effect == "invisible":
                     emit_base_space()
@@ -1579,7 +1977,8 @@ def _classify_contexts(text):
                 details_pending -= 1
             # A visible tag is dropped with no replacement,
             # so devel<b>op</b>ment reads as one word.
-    return chunks
+    return [(kind, "".join(pieces))
+            for kind, pieces in chunks]
 
 
 def _normalize_segment_text(text, literal_markdown=False):
@@ -1713,11 +2112,11 @@ def _rendered_blocks(text):
                     and line_buffer.endswith(" "):
                 continue  # collapse separator spaces
             if "\n" in normalized:
-                line_buffer += normalized
-                while "\n" in line_buffer:
-                    line, line_buffer = line_buffer.split(
-                        "\n", 1)
+                lines = (line_buffer + normalized).split(
+                    "\n")
+                for line in lines[:-1]:
                     process_line(line)
+                line_buffer = lines[-1]
                 line_terms = len(
                     re.findall(r"[.!?;]+", line_buffer))
                 line_head = line_buffer.strip()[:16]
@@ -1790,7 +2189,7 @@ def latest_release_problems(root):
         return []
     try:
         blocks = _rendered_blocks(read_md_bounded(path))
-    except ValueError as error:
+    except (ValueError, RecursionError) as error:
         return [f"ARCHITECTURE latest-release guard: {error}"]
     flat = [(is_heading, segment, asserting)
             for is_heading, segments in blocks
@@ -4145,6 +4544,128 @@ def self_test():
                 + correct_claim + "</span>\n")
             assert latest_release_problems(honesty) == [], \
                 style
+        # Category neighbours (review round 8): judged
+        # values computed by CSS math functions are judged
+        # by magnitude, attribute values are judged
+        # entity-decoded as the browser reads them,
+        # not-rendered element states (unshown popover,
+        # fallback content) park like a closed dialog,
+        # logical properties fold to physical, and clip
+        # geometry compares zero unit-insensitively.
+        for style in (
+                "opacity:min(0,1)",
+                "opacity:min(-1,1)",
+                "opacity:max(0,0)",
+                "opacity:clamp(0,0,1)",
+                "opacity:min(0%,100%)",
+                "opacity:clamp(0,1,0)",
+                "opacity:calc(min(0,1))",
+                "font-size:min(0px,12px)",
+                "width:min(0px,10px);overflow:hidden",
+                "transform:scale(min(0,1))",
+                "color:rgb(0 0 0 / min(0,1))",
+                "color:color-mix(in srgb, red 0%, "
+                "transparent)",
+                "color:color-mix(in srgb, transparent, "
+                "transparent)",
+                "position:absolute;"
+                "inset-inline-start:-9999px",
+                "position:absolute;"
+                "inset-block-start:-9999px",
+                "position:absolute;inset-inline:-9999px",
+                "margin-inline-start:-9999px",
+                "margin-block-start:-9999px",
+                "clip-path:rect(0 0 10px 0)",
+                "clip-path:rect(0px 10px 0 0px)"):
+            (honesty / "docs/ARCHITECTURE.md").write_text(
+                f'<span style="{style}">'
+                + correct_claim + "</span>\n")
+            problems = latest_release_problems(honesty)
+            assert problems, style
+        for style in (
+                "opacity:min(1,1)",
+                "opacity:0.5",
+                "opacity:max(0,1)",
+                "font-size:min(12px,14px)",
+                "color:color-mix(in srgb, red 100%, "
+                "transparent)",
+                "transform:scale(min(1,2))",
+                "transform:scale(-1)",
+                "position:absolute;inset-inline-start:0",
+                "margin-inline-start:0",
+                "clip-path:rect(0 10px 10px 0)",
+                "clip:rect(0,1in,10px,50px)"):
+            (honesty / "docs/ARCHITECTURE.md").write_text(
+                f'<span style="{style}">'
+                + correct_claim + "</span>\n")
+            assert latest_release_problems(honesty) == [], \
+                style
+        for parked in (
+                '<span style="opacity&#58;0">'
+                + correct_claim + "</span>\n",
+                '<span style="display&colon;none">'
+                + correct_claim + "</span>\n",
+                '<span style="opacity:&#48;">'
+                + correct_claim + "</span>\n",
+                '<span aria-hidden="tr&#117;e">'
+                + correct_claim + "</span>\n",
+                "<div popover>" + correct_claim
+                + "</div>\n",
+                "<canvas>" + correct_claim + "</canvas>\n",
+                "<iframe>" + correct_claim + "</iframe>\n",
+                "<video>" + correct_claim + "</video>\n",
+                "<object>" + correct_claim + "</object>\n",
+                "<datalist>" + correct_claim
+                + "</datalist>\n",
+                "<svg><desc>" + correct_claim
+                + "</desc></svg>\n"):
+            (honesty / "docs/ARCHITECTURE.md").write_text(
+                parked)
+            problems = latest_release_problems(honesty)
+            assert problems, parked
+        for visible in (
+                '<span style="opacity&#58;1">'
+                + correct_claim + "</span>\n",
+                '<span aria-hidden="fals&#101;">'
+                + correct_claim + "</span>\n",
+                "<svg><text>" + correct_claim
+                + "</text></svg>\n",
+                "<canvas>fallback</canvas>\n\n"
+                + correct_claim + ".\n"):
+            (honesty / "docs/ARCHITECTURE.md").write_text(
+                visible)
+            assert latest_release_problems(honesty) == [], \
+                visible
+        # Totality: hostile nesting in a judged value is
+        # a clean guard problem (or a judged value), never
+        # a traceback, and wrapper/chunk handling is
+        # linear (nested calc and repeated closed details
+        # were quadratic).
+        (honesty / "docs/ARCHITECTURE.md").write_text(
+            '<span style="font-size:'
+            + "min(" * 500 + "0px" + ")" * 500 + '">'
+            + correct_claim + "</span>\n")
+        assert latest_release_problems(honesty)
+        for payload, parked in (
+                ("calc(" * 20000 + "0" + ")" * 20000, True),
+                ("calc(" * 20000 + "1" + ")" * 20000, False)):
+            (honesty / "docs/ARCHITECTURE.md").write_text(
+                f'<span style="opacity:{payload}">'
+                + correct_claim + "</span>\n")
+            started = time.monotonic()
+            problems = latest_release_problems(honesty)
+            elapsed = time.monotonic() - started
+            assert bool(problems) == parked, payload[:10]
+            assert elapsed < 5, elapsed
+        (honesty / "docs/ARCHITECTURE.md").write_text(
+            correct_claim + ".\n\n"
+            + "<details><summary>Live detail</summary>"
+              "hidden</details>\n" * 20000)
+        started = time.monotonic()
+        problems = latest_release_problems(honesty)
+        elapsed = time.monotonic() - started
+        assert problems == [] and elapsed < 5, \
+            (problems, elapsed)
         # Perf guard: one segment repeating a trigger
         # thousands of times is judged in a single pass
         # (the previous per-trigger rescan was quadratic:
