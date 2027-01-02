@@ -97,6 +97,10 @@
 //!   snapshots + selection aggregates, attributes editor with undo,
 //!   embedded-metadata editors ID3v2/FLAC/Ogg/PNG/JPEG/PDF/WAV/AIFF/AVI/MP4
 //!   + privacy strip)
+//! - [`asf_tags`]: ASF/WMA/WMV Content Description +
+//!   Extended Content Description editing behind the
+//!   Properties dispatch (padding-absorbed header rewrites,
+//!   Metadata/Library stale-copy removal)
 //! - [`mp4_tags`]: MP4/M4A/MOV iTunes-style `meta/ilst` atom
 //!   editing behind the Properties dispatch (chunk-offset-safe
 //!   `moov` rebuilds, QuickTime user-data read fallback)
@@ -169,6 +173,7 @@
 pub mod agent;
 pub mod archive;
 pub mod archive_browse;
+pub mod asf_tags;
 pub mod bzip2;
 pub mod cab;
 pub mod checksum;

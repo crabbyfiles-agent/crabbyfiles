@@ -115,6 +115,9 @@ pub fn metadata_from_bytes(data: &[u8]) -> Option<Metadata> {
     if let Some(m) = mp4_metadata(data) {
         return Some(m);
     }
+    if let Some(m) = asf_metadata(data) {
+        return Some(m);
+    }
     if let Some(m) = font_metadata(data) {
         return Some(m);
     }
@@ -1085,6 +1088,14 @@ pub fn preview_handler_for(name: &str, data: &[u8]) -> PreviewHandlerKind {
     if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"AVI " {
         return H::Video;
     }
+    if crate::asf_tags::is_asf(data) {
+        // ASF container (WMA/WMV/ASF): the stream types in
+        // the header decide audio vs video, not the name.
+        return match crate::asf_tags::asf_preview(data) {
+            Some(preview) if preview.kind == "ASF video" => H::Video,
+            _ => H::Audio,
+        };
+    }
     if data.starts_with(b"OggS") || data.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
         // Ogg video, or Matroska/WebM EBML.
         return if ext == "mka" { H::Audio } else { H::Video };
@@ -1158,9 +1169,8 @@ pub fn preview_handler_for(name: &str, data: &[u8]) -> PreviewHandlerKind {
         "torrent" => return H::Torrent,
         "pem" | "crt" | "cer" | "key" if textual => return H::Certificate,
         "md" | "markdown" if textual => return H::Markdown,
-        "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" | "opus" | "aiff" | "aif" | "aifc" => {
-            return H::Audio
-        }
+        "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" | "opus" | "aiff" | "aif" | "aifc"
+        | "wma" | "asf" => return H::Audio,
         "mp4" | "mkv" | "avi" | "mov" | "webm" | "wmv" | "m4v" => return H::Video,
         "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "ppm" | "pgm" | "pnm" | "tif"
         | "tiff" | "avif" | "heic" | "ico" => return H::Image,
@@ -1207,6 +1217,9 @@ pub fn preview_document(name: &str, data: &[u8], max_lines: usize) -> PreviewDoc
             if let Some(meta) = mp4_metadata(data) {
                 doc.absorb(meta);
             }
+            if let Some(meta) = asf_metadata(data) {
+                doc.absorb(meta);
+            }
         }
         H::Video => {
             if let Some(meta) = avi_metadata(data) {
@@ -1219,6 +1232,9 @@ pub fn preview_document(name: &str, data: &[u8], max_lines: usize) -> PreviewDoc
                 doc.absorb(meta);
             }
             if let Some(meta) = ogg_metadata(data) {
+                doc.absorb(meta);
+            }
+            if let Some(meta) = asf_metadata(data) {
                 doc.absorb(meta);
             }
         }
@@ -2195,6 +2211,33 @@ pub fn svg_metadata(data: &[u8]) -> Option<Metadata> {
         meta.push("View box", view_box);
     }
     push_tag_fields(&mut meta, &fields);
+    Some(meta)
+}
+
+/// ASF/WMA/WMV summary: stream kind, duration, audio/video
+/// stream facts, and the editable tag fields, from the
+/// lenient header walk Properties uses. Tag fields appear
+/// when the tag objects sit inside the bytes the preview
+/// holds; Properties reads the whole file.
+pub fn asf_metadata(data: &[u8]) -> Option<Metadata> {
+    let preview = crate::asf_tags::asf_preview(data)?;
+    let mut meta = Metadata::new(preview.kind);
+    if let Some(secs) = preview.duration_secs {
+        meta.push("Duration", format!("{secs:.1} s"));
+    }
+    if let Some((w, h)) = preview.dimensions {
+        meta.push("Dimensions", format!("{w} \u{00D7} {h} px"));
+    }
+    if let Some(channels) = preview.channels {
+        meta.push("Channels", channels.to_string());
+    }
+    if let Some(rate) = preview.sample_rate_hz {
+        meta.push("Sample rate", format!("{rate} Hz"));
+    }
+    if let Some(bps) = preview.max_bitrate_bps {
+        meta.push("Max bitrate", format!("{} kbps", bps / 1000));
+    }
+    push_tag_fields(&mut meta, &crate::asf_tags::asf_tag_fields(data));
     Some(meta)
 }
 
