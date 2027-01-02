@@ -2548,7 +2548,13 @@ fn export_notes_with_attachments<'a>(
         // model verbs) with a duplicate, clauseless or
         // over-cap search fails the export up front, before
         // any file is written, instead of producing a folder
-        // that cannot be re-imported.
+        // that cannot be re-imported. Length judged before
+        // cloning every record, matching the ENEX side.
+        if store.saved_searches.len() > MAX_SAVED_SEARCHES {
+            return Err(fmt_err(format!(
+                "saved searches: library already has {MAX_SAVED_SEARCHES} saved searches; nothing exported"
+            )));
+        }
         let records: Vec<ImportedSavedSearch> = store
             .saved_searches
             .iter()
@@ -2799,7 +2805,24 @@ fn parse_import_folder(files: &[PathBuf]) -> Result<(Vec<ImportedNote>, Vec<Impo
     for path in files {
         let text = read_import_markdown(path)?;
         match parse_saved_searches_sidecar(&text) {
-            Some(Ok(records)) => saved.extend(records),
+            Some(Ok(records)) => {
+                // Aggregate cap judged before extending, not
+                // after: each sidecar is individually capped
+                // at MAX_SAVED_SEARCHES, but a folder may
+                // carry thousands of marked files, so judging
+                // only in check_import_fits would materialise
+                // every record before refusing. The running
+                // total never passes the cap, and the one
+                // file being judged is itself capped, so
+                // allocation stays within cap + one sidecar.
+                if saved.len() + records.len() > MAX_SAVED_SEARCHES {
+                    return Err(fmt_err(format!(
+                        "saved searches in {}: more than {MAX_SAVED_SEARCHES} saved searches across sidecar files; nothing imported",
+                        path.display()
+                    )));
+                }
+                saved.extend(records);
+            }
             Some(Err(e)) => {
                 return Err(fmt_err(format!(
                     "saved searches in {}: {e}; nothing imported",
@@ -3875,6 +3898,86 @@ mod tests {
             updated_at: 100,
         });
         let export_dir = root.join("hostile-export");
+        assert!(export_all_markdown(&hostile, &export_dir).is_err());
+        assert!(!export_dir.exists(), "nothing written");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn markdown_saved_search_aggregate_cap_refuses_across_sidecars() {
+        // The 200 cap is aggregate across every marked file
+        // in the folder, judged while accumulating: two
+        // individually legal sidecars whose combined records
+        // pass the cap refuse the whole folder, named by the
+        // file that crossed it, with nothing imported.
+        let root =
+            std::env::temp_dir().join(format!("crabby-notes-saved-agg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let sidecar = |prefix: &str, count: usize| {
+            let mut records = String::new();
+            for i in 0..count {
+                records.push_str(&format!("saved_search: \"{prefix}{i}\" \"x\" 100 100\n"));
+            }
+            format!(
+                "---\ntitle: \"Crabby Saved Searches\"\ncrabby_kind: \"saved-searches\"\ncrabby_saved_searches_version: 1\n{records}---\n\n# Crabby Saved Searches\n"
+            )
+        };
+        // 150 + 51: each file under the per-file cap.
+        let dir = root.join("over");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("note.md"), "# Ordinary\n\nbody\n").unwrap();
+        std::fs::write(dir.join("a-sidecar.md"), sidecar("a", 150)).unwrap();
+        std::fs::write(dir.join("b-sidecar.md"), sidecar("b", 51)).unwrap();
+        let mut store = Store::new();
+        let err = import_markdown_dir(&mut store, &dir, 9_999).unwrap_err();
+        let err = err.to_string();
+        assert!(err.contains("b-sidecar.md"), "{err}");
+        assert!(err.contains("across sidecar files"), "{err}");
+        assert!(err.contains("nothing imported"), "{err}");
+        assert!(store.notes.is_empty() && store.saved_searches.is_empty());
+        // Many full sidecars refuse at the second file, not
+        // after materialising all of them: the error names
+        // sidecar-01, so accumulation stopped there.
+        let dir = root.join("many");
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in 0..10 {
+            std::fs::write(
+                dir.join(format!("sidecar-{f:02}.md")),
+                sidecar(&format!("f{f}s"), MAX_SAVED_SEARCHES),
+            )
+            .unwrap();
+        }
+        let mut store = Store::new();
+        let err = import_markdown_dir(&mut store, &dir, 9_999)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("sidecar-01.md"), "{err}");
+        assert!(store.saved_searches.is_empty());
+        // Exactly at the cap across two sidecars still
+        // imports every record, in file order.
+        let dir = root.join("at-cap");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a-sidecar.md"), sidecar("a", 100)).unwrap();
+        std::fs::write(dir.join("b-sidecar.md"), sidecar("b", 100)).unwrap();
+        let mut store = Store::new();
+        let ids = import_markdown_dir(&mut store, &dir, 9_999).unwrap();
+        assert!(ids.is_empty(), "sidecars are not notes");
+        assert_eq!(store.saved_searches.len(), MAX_SAVED_SEARCHES);
+        assert_eq!(store.saved_searches[0].name, "a0");
+        assert_eq!(store.saved_searches[MAX_SAVED_SEARCHES - 1].name, "b99");
+        // Export side: an over-cap hostile in-memory store
+        // refuses before writing anything.
+        let mut hostile = Store::new();
+        for i in 0..=MAX_SAVED_SEARCHES {
+            hostile.saved_searches.push(SavedSearch {
+                id: (i + 1) as Id,
+                name: format!("s{i}"),
+                query: "x".into(),
+                created_at: 100,
+                updated_at: 100,
+            });
+        }
+        let export_dir = root.join("hostile-over-cap");
         assert!(export_all_markdown(&hostile, &export_dir).is_err());
         assert!(!export_dir.exists(), "nothing written");
         let _ = std::fs::remove_dir_all(&root);

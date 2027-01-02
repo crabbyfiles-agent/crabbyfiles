@@ -60,7 +60,7 @@ use crabby_notes::markdown::Block;
 use crabby_notes::{
     apply_tag_merge, audit_attachments, backlinks, broken_links, checklist_rollup,
     cooccurring_tags, demo_store, encode_png_argb, export_all_markdown_with_attachments,
-    export_enex_with_saved_searches, export_note_markdown_to_new_file,
+    export_enex_with_saved_searches_counted, export_note_markdown_to_new_file,
     export_notebook_markdown_with_attachments, hub_notes, import_enex_to_dir,
     import_markdown_dir_with_attachments, link_summary, load_or_create_store, load_prefs,
     load_sync_state, note_health, now_unix, orphan_notes, outgoing_links, parse_markdown,
@@ -2510,7 +2510,7 @@ impl App {
                 // store; a refused/oversized/unreadable file
                 // exports as a body reference only (named in
                 // warnings), never as outside bytes.
-                let (enex, warnings) = export_enex_with_saved_searches(
+                let (enex, warnings, exported_searches) = export_enex_with_saved_searches_counted(
                     &notes,
                     &self.store.saved_searches,
                     now,
@@ -2535,7 +2535,7 @@ impl App {
                         self.status = format!(
                             "Exported {} live notes and {} saved searches as ENEX to {}{}",
                             notes.len(),
-                            self.store.saved_searches.len(),
+                            exported_searches,
                             path.display(),
                             if warnings.is_empty() {
                                 String::new()
@@ -7597,7 +7597,7 @@ fn main() {
             let file = expand_home(file);
             let notes: Vec<&crabby_notes::Note> =
                 store.notes.iter().filter(|n| !n.trashed).collect();
-            let (enex, warnings) = export_enex_with_saved_searches(
+            let (enex, warnings, exported_searches) = export_enex_with_saved_searches_counted(
                 &notes,
                 &store.saved_searches,
                 now_unix(),
@@ -7619,7 +7619,7 @@ fn main() {
                 Ok(()) => println!(
                     "exported {} live notes and {} saved searches as ENEX to {}",
                     notes.len(),
-                    store.saved_searches.len(),
+                    exported_searches,
                     file.display()
                 ),
                 Err(e) => {

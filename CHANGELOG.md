@@ -26,7 +26,11 @@ AI-assisted. No new dependencies.
   never runs a query, preserving the body-grant split.
   Folder sync still does not carry saved searches (needs a
   manifest version with merge rules; documented in the
-  Notes README and `SYNC_DESIGN.md`).
+  Notes README and `SYNC_DESIGN.md`). The 200 cap is judged
+  in aggregate while accumulating across sidecar files /
+  ENEX marker notes, refusing by name before the running
+  total passes it, and ENEX export status reports the count
+  that actually travelled.
 
 ### Explorer: AIFF/AIFC and AVI embedded-metadata editing
 

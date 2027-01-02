@@ -63,10 +63,11 @@ pub use dedup::{
 };
 pub use editing::EditorBuffer;
 pub use enex::{
-    export_enex, export_enex_with_saved_searches, import_enex_to_dir, md5_hex, parse_enex,
-    read_export_attachment, EnexError, EnexImport, EnexImportReport, EnexNote, EnexResource,
-    MAX_ENEX_BYTES, MAX_ENEX_NOTES, MAX_ENEX_RESOURCES_PER_NOTE, MAX_ENEX_RESOURCE_BYTES,
-    MAX_ENEX_TOTAL_RESOURCE_BYTES, MAX_ENML_BYTES,
+    export_enex, export_enex_with_saved_searches, export_enex_with_saved_searches_counted,
+    import_enex_to_dir, md5_hex, parse_enex, read_export_attachment, EnexError, EnexImport,
+    EnexImportReport, EnexNote, EnexResource, MAX_ENEX_BYTES, MAX_ENEX_NOTES,
+    MAX_ENEX_RESOURCES_PER_NOTE, MAX_ENEX_RESOURCE_BYTES, MAX_ENEX_TOTAL_RESOURCE_BYTES,
+    MAX_ENML_BYTES,
 };
 pub use i18n::{tr as tr_chrome, Key as ChromeKey, Locale};
 pub use links::{

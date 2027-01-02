@@ -1647,12 +1647,17 @@ pub fn parse_enex(text: &str) -> Result<EnexImport, EnexError> {
         // records are collected (strictly; a corrupt marker
         // refuses the whole document) and validated below.
         if is_saved_searches_note(note) {
-            saved_records.extend(parse_saved_searches_note(note)?);
-            if saved_records.len() > MAX_SAVED_SEARCHES {
+            // Aggregate cap judged before extending, as in
+            // the markdown folder importer: the running
+            // total never passes the cap, and the one marker
+            // note being judged is itself capped.
+            let records = parse_saved_searches_note(note)?;
+            if saved_records.len() + records.len() > MAX_SAVED_SEARCHES {
                 return Err(EnexError::TooLarge(format!(
                     "more than {MAX_SAVED_SEARCHES} saved searches"
                 )));
             }
+            saved_records.extend(records);
             continue;
         }
         let raw_title = note
@@ -2457,6 +2462,27 @@ pub fn export_enex_with_saved_searches(
     export_date_unix: i64,
     read_attachment: &dyn Fn(&Attachment) -> Option<Vec<u8>>,
 ) -> (String, Vec<String>) {
+    let (enex, warnings, _) = export_enex_with_saved_searches_counted(
+        notes,
+        saved_searches,
+        export_date_unix,
+        read_attachment,
+    );
+    (enex, warnings)
+}
+
+/// Like [`export_enex_with_saved_searches`], and also return
+/// how many saved searches actually travelled in the marker
+/// note. Skipped invalid/duplicate/over-cap records are not
+/// counted, so a status line built on this count never
+/// overstates the export (the markdown report count is
+/// exact the same way).
+pub fn export_enex_with_saved_searches_counted(
+    notes: &[&Note],
+    saved_searches: &[SavedSearch],
+    export_date_unix: i64,
+    read_attachment: &dyn Fn(&Attachment) -> Option<Vec<u8>>,
+) -> (String, Vec<String>, usize) {
     export_enex_capped(
         notes,
         saved_searches,
@@ -2472,7 +2498,7 @@ fn export_enex_capped(
     export_date_unix: i64,
     total_resource_cap: usize,
     read_attachment: &dyn Fn(&Attachment) -> Option<Vec<u8>>,
-) -> (String, Vec<String>) {
+) -> (String, Vec<String>, usize) {
     let mut warnings = WarningBudget::default();
     let mut total_resource_bytes: usize = 0;
     let mut out = String::new();
@@ -2574,22 +2600,23 @@ fn export_enex_capped(
         }
         out.push_str("</note>\n");
     }
-    write_saved_searches_note(&mut out, saved_searches, export_date_unix, &mut warnings);
+    let exported =
+        write_saved_searches_note(&mut out, saved_searches, export_date_unix, &mut warnings);
     out.push_str("</en-export>\n");
-    (out, warnings.finish())
+    (out, warnings.finish(), exported)
 }
 
 /// Append the saved-searches marker note (module docs), or
 /// nothing when there are no exportable searches. Invalid,
 /// duplicate or over-cap records are skipped with a warning
 /// naming the search, never written in a form import would
-/// refuse.
+/// refuse. Returns how many searches were written.
 fn write_saved_searches_note(
     out: &mut String,
     saved_searches: &[SavedSearch],
     export_date_unix: i64,
     warnings: &mut WarningBudget,
-) {
+) -> usize {
     let mut exportable: Vec<&SavedSearch> = Vec::new();
     let mut seen_keys: HashSet<String> = HashSet::new();
     for saved in saved_searches {
@@ -2628,7 +2655,7 @@ fn write_saved_searches_note(
         exportable.push(saved);
     }
     if exportable.is_empty() {
-        return;
+        return 0;
     }
     // Human-readable ENML list first: an importer without
     // the extension still receives the searches as text.
@@ -2667,6 +2694,7 @@ fn write_saved_searches_note(
         ));
     }
     out.push_str("</crabby-saved-searches></note>\n");
+    exportable.len()
 }
 
 #[cfg(test)]
@@ -3062,6 +3090,32 @@ mod tests {
             "<crabby-saved-searches version=\"1\">{records}</crabby-saved-searches>"
         ));
         assert!(parse_enex(&doc).is_err(), "cap must refuse");
+        // Aggregate cap across marker notes: each note is
+        // individually legal, the combined total is not.
+        let marker_notes = |counts: &[usize]| {
+            let mut doc = String::from("<en-export>");
+            for (f, count) in counts.iter().enumerate() {
+                let mut records = String::new();
+                for i in 0..*count {
+                    records.push_str(&record(&format!("f{f}s{i}"), "x"));
+                }
+                doc.push_str(&format!(
+                    "<note><title>Crabby Saved Searches</title>\
+                     <content><![CDATA[<en-note><div>x</div></en-note>]]></content>\
+                     <note-attributes><source>{SAVED_SEARCHES_SOURCE_MARKER}</source></note-attributes>\
+                     <crabby-saved-searches version=\"1\">{records}</crabby-saved-searches></note>"
+                ));
+            }
+            doc.push_str("</en-export>");
+            doc
+        };
+        assert!(
+            parse_enex(&marker_notes(&[150, 51])).is_err(),
+            "aggregate over cap must refuse"
+        );
+        let parsed = parse_enex(&marker_notes(&[100, 100])).unwrap();
+        assert_eq!(parsed.saved_searches.len(), MAX_SAVED_SEARCHES);
+        assert!(parsed.notes.is_empty(), "marker notes are not notes");
     }
 
     #[test]
@@ -3093,9 +3147,12 @@ mod tests {
                 updated_at: 1_767_000_000,
             },
         ];
-        let (enex, warnings) =
-            export_enex_with_saved_searches(&[], &saved, 1_800_000_000, &|_| None);
+        let (enex, warnings, exported) =
+            export_enex_with_saved_searches_counted(&[], &saved, 1_800_000_000, &|_| None);
         assert_eq!(warnings.len(), 2, "{warnings:?}");
+        // The counted form reports what travelled, not the
+        // input length, so status lines cannot overstate.
+        assert_eq!(exported, 1);
         let parsed = parse_enex(&enex).unwrap();
         assert_eq!(parsed.saved_searches.len(), 1);
         assert_eq!(parsed.saved_searches[0].name, "Good");
@@ -3524,7 +3581,7 @@ mod tests {
         store.add_attachment(id, "b.png", 4, None, "attachments/b.png", 1_767_000_000);
         let note = store.note(id).unwrap().clone();
         // Cap fits one 4-byte resource, not both distinct ones.
-        let (enex, warnings) = export_enex_capped(&[&note], &[], 1_800_000_000, 4, &|att| {
+        let (enex, warnings, _) = export_enex_capped(&[&note], &[], 1_800_000_000, 4, &|att| {
             Some(if att.file_name == "a.png" {
                 b"AAAA".to_vec()
             } else {
