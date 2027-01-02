@@ -188,6 +188,18 @@ the workflows are currently disabled (last runs 2026-12-26).
       numeric displays, Paint colour conversion) in Light, Dark,
       and Glass, since unit equivalence does not prove the
       rendered result is unchanged.
+  - [x] Headless leg: Clock, Calculator and Paint re-rendered
+        from current main `b29015486` in Light, Dark and Glass
+        (9 PNGs, 1280x820, palette-quantized; the 9 gallery
+        assets refreshed in this bundle) and visually read —
+        Clock 5:05:30 PM world-clock rows, Calculator 7,924
+        with history 36 / 1 / 1,414.21356237 / 840, Paint
+        colour #f06423 swatches and layers intact in all
+        three themes (2027-01-02 visual-QA/gate refresh).
+        Remainder above stays unchecked (suite-ui chrome
+        end_card delegates #2545, #2547, #2548, #2550, #2552
+        and #2553, and the remaining dedup surfaces, still
+        owed a visual spot-check).
 - [ ] Agent catalog count reconciliation: `CATALOG_PIN` in
       `crates/crabby-agent/src/apps.rs` is 1318 (1305 measured
       2026-12-26, then +1 `files.send_to`, +8 notes
@@ -359,6 +371,21 @@ is not lost while they wait.
 - [ ] Live Properties dialog proof (Light/Dark/Glass) editing
       a WAV file's Details fields and comments-only strip, on
       Linux VM and real Windows/macOS hardware.
+
+## Explorer ASF/WMA/WMV tag editing owed (2027-01-02, chief lane)
+- [ ] Real producer corpus: Windows Media Player/Encoder
+      WMA/WMV files (WM/Picture cover art, Metadata Library
+      records, markers/script commands, padding shapes),
+      ffmpeg ASF-muxer files (lowercase attribute names),
+      and DRM-protected/signed ASF samples (must refuse
+      rewrites untouched); edit/strip all eight Details
+      fields, verify playback/seeking and tag round-trip in
+      Windows Explorer, ffprobe/VLC and an independent
+      reader (exiftool), media packet bytes unchanged.
+- [ ] Live Properties dialog proof (Light/Dark/Glass)
+      editing a WMA file's and a WMV file's Details fields
+      and comments-only/all-tags strip, on Linux VM and
+      real Windows/macOS hardware.
 
 ## Explorer TIFF + SVG tag editing owed (2027-01-02, chief lane)
 - [ ] Real producer corpus: scanner/camera/Photoshop TIFF
