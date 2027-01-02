@@ -2985,13 +2985,19 @@ impl CorpusDigest {
     }
 }
 
+/// Most settings rows a corpus digest counts before flagging
+/// overflow. Deliberately larger than [`MAX_SETTING_HITS`]:
+/// that caps ranked hits materialized per query, while the
+/// builtin registry corpus legitimately carries more rows.
+pub const MAX_CORPUS_SETTINGS_ROWS: usize = 4_096;
+
 /// A recent untouched for this long counts as stale in the
 /// digest (it still searches; frecency already discounts it).
 pub const STALE_RECENT_SECS: i64 = 90 * 86_400;
 
 /// Digest `corpus` at `now_unix`. Scans are capped at the
 /// module's own corpus caps ([`MAX_INSTALLED_APPS`],
-/// [`MAX_RECENTS`], [`MAX_SETTING_HITS`] rows counted for
+/// [``MAX_RECENTS``], [`MAX_CORPUS_SETTINGS_ROWS`] rows counted for
 /// settings), id length is checked before any id is hashed
 /// or validated, and duplicate detection keys on borrowed
 /// ids, so a flooded or hostile corpus stays linear in the
@@ -3027,10 +3033,13 @@ pub fn corpus_readiness_digest(corpus: &SearchCorpus, now_unix: i64) -> CorpusDi
             bump(CorpusIssue::DuplicateAppId, 1);
         }
     }
-    if corpus.settings_rows.len() > MAX_SETTING_HITS {
+    if corpus.settings_rows.len() > MAX_CORPUS_SETTINGS_ROWS {
         bump(
             CorpusIssue::SettingsRowsOverCap,
-            corpus.settings_rows.len().saturating_sub(MAX_SETTING_HITS),
+            corpus
+                .settings_rows
+                .len()
+                .saturating_sub(MAX_CORPUS_SETTINGS_ROWS),
         );
     }
     let recents_suppressed = corpus.private_mode;
@@ -3080,7 +3089,7 @@ pub fn corpus_readiness_digest(corpus: &SearchCorpus, now_unix: i64) -> CorpusDi
             CorpusReadiness::Degraded
         }),
         installed_apps: corpus.installed_apps.len().min(MAX_INSTALLED_APPS),
-        settings_rows: corpus.settings_rows.len().min(MAX_SETTING_HITS),
+        settings_rows: corpus.settings_rows.len().min(MAX_CORPUS_SETTINGS_ROWS),
         recents: if recents_suppressed {
             0
         } else {
