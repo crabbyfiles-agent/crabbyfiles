@@ -26,10 +26,24 @@
 //!   refuse by name (series membership is not a Dublin Core
 //!   element).
 //!
-//! Year reads as the leading four digits of the stored
-//! date/datetime; a year-only edit splices into a valid
+//! Year reads as the leading four digits of a stored
+//! value whose whole shape is a valid ISO date/datetime
+//! (a stored month 13 or Feb 30 reads as no year, never a
+//! fabricated one); a year-only edit splices into a valid
 //! stored ISO date/datetime so its month/day/time tail
-//! survives, exactly like the PDF year edit. Repeatable
+//! survives (Feb 29 clamps to Feb 28 in a non-leap target
+//! year, like the PDF year edit), and a non-ISO or
+//! impossible stored value is replaced by a fresh date
+//! instead of being spliced into another impossible one.
+//! EPUB Dublin Core matches both namespaced and
+//! un-namespaced copies together, so a sloppy duplicate
+//! cannot survive an edit or strip; value-carrying
+//! attributes (`opf:file-as`, subject authority/term) and
+//! refining `meta` elements are scrubbed with the element
+//! they describe. OOXML part names match ASCII
+//! case-insensitively (OPC readers on case-insensitive
+//! filesystems resolve `DocProps/Core.xml`), and two
+//! case-variant copies of one part refuse as duplicates. Repeatable
 //! elements keep their extra copies when a field is set
 //! (multi-author books stay multi-author) and lose every
 //! copy when it is removed, so a removed value cannot
@@ -110,6 +124,11 @@ const MAX_ATTRS: usize = 256;
 /// Cap on one decoded field value, mirroring the other
 /// formats' value bound.
 const MAX_VALUE_BYTES: usize = 64 * 1024;
+/// Cap on one namespace URI. Real URIs are tens of bytes;
+/// without a cap a multi-megabyte URI redeclared at every
+/// nesting level makes scope handling quadratic in the
+/// part size (see the `Rc` scope below).
+const MAX_NS_URI_BYTES: usize = 2_048;
 
 const NS_DC: &str = "http://purl.org/dc/elements/1.1/";
 const NS_CP: &str = "http://schemas.openxmlformats.org/package/2006/metadata/core-properties";
@@ -276,6 +295,29 @@ impl ZipLayout {
             1 => Ok(Some(hits[0])),
             _ => Err(invalid(format!(
                 "duplicate {} entries; refusing to guess which copy is authoritative",
+                String::from_utf8_lossy(name)
+            ))),
+        }
+    }
+    /// Like [`Self::unique`] but ASCII case-insensitive, for
+    /// OOXML part names: OPC readers resolve part names
+    /// case-insensitively, so a `DocProps/Core.xml` copy is
+    /// the core part (edited in place under its own name)
+    /// and an exact plus a case-variant copy are duplicates
+    /// that must refuse rather than let one survive a strip.
+    fn unique_ascii_ci(&self, name: &[u8]) -> PropertiesResult<Option<usize>> {
+        let hits: Vec<usize> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.name.eq_ignore_ascii_case(name))
+            .map(|(i, _)| i)
+            .collect();
+        match hits.len() {
+            0 => Ok(None),
+            1 => Ok(Some(hits[0])),
+            _ => Err(invalid(format!(
+                "duplicate {} entries (case variants count); refusing to guess which copy is authoritative",
                 String::from_utf8_lossy(name)
             ))),
         }
@@ -661,12 +703,18 @@ pub(crate) fn detect_zip_doc(data: &[u8]) -> Option<TagFormat> {
 /// failure this series refuses.
 fn dialect_of(layout: &ZipLayout) -> PropertiesResult<Option<Dialect>> {
     let has = |name: &[u8]| layout.entries.iter().any(|e| e.name == name);
-    let ooxml = has(b"docProps/core.xml")
-        || (has(b"[Content_Types].xml")
-            && (has(b"word/document.xml")
-                || has(b"xl/workbook.xml")
-                || has(b"ppt/presentation.xml")
-                || has(b"visio/document.xml")));
+    let has_ci = |name: &[u8]| {
+        layout
+            .entries
+            .iter()
+            .any(|e| e.name.eq_ignore_ascii_case(name))
+    };
+    let ooxml = has_ci(b"docProps/core.xml")
+        || (has_ci(b"[Content_Types].xml")
+            && (has_ci(b"word/document.xml")
+                || has_ci(b"xl/workbook.xml")
+                || has_ci(b"ppt/presentation.xml")
+                || has_ci(b"visio/document.xml")));
     let odf = has(b"mimetype") && has(b"meta.xml");
     let odf_no_meta =
         has(b"mimetype") && has(b"META-INF/manifest.xml") && !has(b"META-INF/container.xml");
@@ -743,13 +791,22 @@ struct XmlAttr {
     prefix: Option<String>,
     local: String,
     value: String,
+    /// Resolved namespace URI for a prefixed attribute
+    /// (`None` for unprefixed and `xmlns` attributes; the
+    /// default namespace never applies to attributes).
+    /// `Rc` so resolving against a long URI is a pointer
+    /// bump, not a copy per attribute.
+    ns: Option<std::rc::Rc<str>>,
+    /// Span of the attribute including its leading
+    /// whitespace, for value-carrier scrubbing.
+    span: (usize, usize),
 }
 
 #[derive(Debug, Clone)]
 struct XmlElem {
     qname: String,
     local: String,
-    ns: Option<String>,
+    ns: Option<std::rc::Rc<str>>,
     attrs: Vec<XmlAttr>,
     /// Whole element span.
     span: (usize, usize),
@@ -760,9 +817,12 @@ struct XmlElem {
     /// Namespace declarations in scope at this element
     /// (prefix -> URI, "" = default), innermost last.
     /// Shared with the parent until the element declares
-    /// its own, so a declaration flood cannot turn parsing
-    /// quadratic.
-    scope: std::rc::Rc<Vec<(String, String)>>,
+    /// its own, and the pairs are `Rc<str>` so extending a
+    /// scope clones pointers, never URI bytes: a parent
+    /// scope carrying many long URIs with thousands of
+    /// declaring children stays linear in the part size
+    /// instead of quadratic (memory included).
+    scope: std::rc::Rc<Vec<(std::rc::Rc<str>, std::rc::Rc<str>)>>,
 }
 
 #[derive(Debug)]
@@ -790,12 +850,6 @@ impl XmlDoc {
         self.children_of(parent)
             .into_iter()
             .find(|&i| self.elems[i].local == local && self.elems[i].ns.as_deref() == Some(ns))
-    }
-    fn matching_children(&self, parent: usize, ns: &str, local: &str) -> Vec<usize> {
-        self.children_of(parent)
-            .into_iter()
-            .filter(|&i| self.elems[i].local == local && self.elems[i].ns.as_deref() == Some(ns))
-            .collect()
     }
     /// Decoded text of an element: character data and CDATA
     /// concatenated, child elements' text included (a title
@@ -1238,6 +1292,8 @@ fn parse_xml(bytes: &[u8]) -> PropertiesResult<XmlDoc> {
                 prefix: attr_prefix,
                 local: attr_local,
                 value,
+                ns: None,
+                span: (ws_start, value_end + 1),
             });
             at = value_end + 1;
         }
@@ -1247,13 +1303,19 @@ fn parse_xml(bytes: &[u8]) -> PropertiesResult<XmlDoc> {
             .last()
             .map(|&p| elems[p].scope.clone())
             .unwrap_or_default();
-        let own_decls: Vec<(String, String)> = attrs
+        let own_decls: Vec<(std::rc::Rc<str>, std::rc::Rc<str>)> = attrs
             .iter()
             .filter_map(|attr| {
                 if attr.qname == "xmlns" {
-                    Some((String::new(), attr.value.clone()))
+                    Some((
+                        std::rc::Rc::from(""),
+                        std::rc::Rc::from(attr.value.as_str()),
+                    ))
                 } else if attr.prefix.as_deref() == Some("xmlns") {
-                    Some((attr.local.clone(), attr.value.clone()))
+                    Some((
+                        std::rc::Rc::from(attr.local.as_str()),
+                        std::rc::Rc::from(attr.value.as_str()),
+                    ))
                 } else {
                     None
                 }
@@ -1261,9 +1323,15 @@ fn parse_xml(bytes: &[u8]) -> PropertiesResult<XmlDoc> {
             .collect();
         if own_decls
             .iter()
-            .any(|(prefix, _)| prefix == "xml" || prefix == "xmlns")
+            .any(|(prefix, _)| &**prefix == "xml" || &**prefix == "xmlns")
         {
             return Err(err("reserved namespace prefix redeclared"));
+        }
+        if own_decls
+            .iter()
+            .any(|(_, uri)| uri.len() > MAX_NS_URI_BYTES)
+        {
+            return Err(err("namespace URI past the bounded limit"));
         }
         if parent_scope.len() + own_decls.len() > 256 {
             return Err(err("too many namespace declarations in scope"));
@@ -1275,30 +1343,32 @@ fn parse_xml(bytes: &[u8]) -> PropertiesResult<XmlDoc> {
             merged.extend(own_decls);
             std::rc::Rc::new(merged)
         };
-        let ns = match &prefix {
-            Some(p) if p == "xml" => Some("http://www.w3.org/XML/1998/namespace".to_string()),
-            Some(p) => Some(
-                scope
-                    .iter()
-                    .rev()
-                    .find(|(declared, _)| declared == p)
-                    .map(|(_, uri)| uri.clone())
-                    .filter(|uri| !uri.is_empty())
-                    .ok_or_else(|| err("undeclared namespace prefix"))?,
-            ),
-            None => scope
+        let lookup = |want: &str| -> Option<std::rc::Rc<str>> {
+            scope
                 .iter()
                 .rev()
-                .find(|(declared, _)| declared.is_empty())
+                .find(|(declared, _)| &**declared == want)
                 .map(|(_, uri)| uri.clone())
-                .filter(|uri| !uri.is_empty()),
+                .filter(|uri| !uri.is_empty())
+        };
+        let ns = match &prefix {
+            Some(p) if p == "xml" => {
+                Some(std::rc::Rc::from("http://www.w3.org/XML/1998/namespace"))
+            }
+            Some(p) => Some(lookup(p).ok_or_else(|| err("undeclared namespace prefix"))?),
+            None => lookup(""),
         };
         // Prefixed attributes must also resolve (xmlns and
-        // xml excepted).
-        for attr in &attrs {
+        // xml excepted); record the resolved URI so later
+        // passes match attributes by namespace, not spelling.
+        for attr in &mut attrs {
             if let Some(p) = &attr.prefix {
-                if p != "xmlns" && p != "xml" && !scope.iter().any(|(d, _)| d == p) {
-                    return Err(err("undeclared attribute namespace prefix"));
+                if p == "xml" {
+                    attr.ns = Some(std::rc::Rc::from("http://www.w3.org/XML/1998/namespace"));
+                } else if p != "xmlns" {
+                    attr.ns = Some(
+                        lookup(p).ok_or_else(|| err("undeclared attribute namespace prefix"))?,
+                    );
                 }
             }
         }
@@ -1383,14 +1453,34 @@ fn apply_replacements(text: &str, mut replacements: Vec<Replacement>) -> String 
     out
 }
 
-/// Prefix bound to `ns` in the element's scope, if any.
-/// The empty string means the default namespace.
+/// Prefix effectively bound to `ns` in the element's
+/// scope, if any. The empty string means the default
+/// namespace. A prefix rebound closer in (at the metadata
+/// parent, say) to a different URI does not count: the
+/// outer binding it shadows would resolve inserted
+/// elements to the wrong namespace, silently.
 fn prefix_for_ns(elem: &XmlElem, ns: &str) -> Option<String> {
+    let mut shadowed: Vec<&str> = Vec::new();
+    for (prefix, uri) in elem.scope.iter().rev() {
+        if shadowed.contains(&&**prefix) {
+            continue;
+        }
+        if &**uri == ns {
+            return Some(prefix.to_string());
+        }
+        shadowed.push(prefix);
+    }
+    None
+}
+
+/// Effective binding of `prefix` in the element's scope:
+/// the innermost declaration wins.
+fn effective_binding<'a>(elem: &'a XmlElem, prefix: &str) -> Option<&'a str> {
     elem.scope
         .iter()
         .rev()
-        .find(|(_, uri)| uri == ns)
-        .map(|(prefix, _)| prefix.clone())
+        .find(|(declared, _)| &**declared == prefix)
+        .map(|(_, uri)| &**uri)
 }
 
 // ---------------------------------------------------------------------------
@@ -1471,7 +1561,7 @@ fn interpret(data: &[u8], layout: &ZipLayout) -> PropertiesResult<Package> {
     match dialect {
         Dialect::Ooxml => Ok(Package {
             dialect,
-            meta_entry: layout.unique(b"docProps/core.xml")?,
+            meta_entry: layout.unique_ascii_ci(b"docProps/core.xml")?,
             meta_name: b"docProps/core.xml",
             multi_rendition: false,
         }),
@@ -1603,93 +1693,217 @@ fn meta_parent(doc: &XmlDoc, dialect: Dialect) -> PropertiesResult<MetaParent> {
     }
 }
 
-/// Field elements under the metadata parent. EPUB metadata
-/// children may be un-namespaced in sloppy EPUB 2 files;
-/// accept no-namespace Dublin Core there only.
+/// Children matching (ns, local). EPUB metadata children
+/// may be un-namespaced in sloppy EPUB 2 files, so EPUB
+/// Dublin Core matches namespaced and un-namespaced copies
+/// together, in document order: accepting the
+/// un-namespaced copy only when no namespaced one exists
+/// let a duplicate survive edits and strips.
+fn dc_aware_matches(
+    doc: &XmlDoc,
+    parent: usize,
+    dialect: Dialect,
+    ns: &str,
+    local: &str,
+) -> Vec<usize> {
+    doc.children_of(parent)
+        .into_iter()
+        .filter(|&i| {
+            doc.elems[i].local == local
+                && (doc.elems[i].ns.as_deref() == Some(ns)
+                    || (dialect == Dialect::Epub && ns == NS_DC && doc.elems[i].ns.is_none()))
+        })
+        .collect()
+}
+
+/// Field elements under the metadata parent.
 fn field_matches(doc: &XmlDoc, parent: usize, dialect: Dialect, spec: FieldElement) -> Vec<usize> {
-    let mut hits = doc.matching_children(parent, spec.ns, spec.local);
-    if hits.is_empty() && dialect == Dialect::Epub && spec.ns == NS_DC {
-        hits = doc
-            .children_of(parent)
-            .into_iter()
-            .filter(|&i| doc.elems[i].local == spec.local && doc.elems[i].ns.is_none())
-            .collect();
+    dc_aware_matches(doc, parent, dialect, spec.ns, spec.local)
+}
+
+fn days_in_month(year: u32, month: u32) -> u32 {
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
     }
-    hits
+}
+
+/// A stored date/datetime split into validated parts:
+/// (year, month, day, time tail including its `T`).
+/// `None` for anything that is not a real ISO calendar
+/// date with a real ISO time tail — month 13, Feb 30,
+/// hour 99, a space separator, a trailing junk suffix —
+/// so such a value is never read as a year nor spliced
+/// into another impossible date.
+fn parse_iso_date(text: &str) -> Option<(u32, u32, u32, &str)> {
+    let b = text.as_bytes();
+    let digits = |range: std::ops::Range<usize>| -> Option<u32> {
+        let slice = b.get(range)?;
+        if slice.iter().all(|c| c.is_ascii_digit()) {
+            std::str::from_utf8(slice).ok()?.parse().ok()
+        } else {
+            None
+        }
+    };
+    if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let year = digits(0..4)?;
+    let month = digits(5..7)?;
+    let day = digits(8..10)?;
+    if year == 0 || !(1..=12).contains(&month) || day == 0 || day > days_in_month(year, month) {
+        return None;
+    }
+    let tail = &text[10..];
+    if tail.is_empty() {
+        return Some((year, month, day, tail));
+    }
+    // Time tail: Thh:mm[:ss[.fraction]] with an optional
+    // Z or ±hh:mm / ±hhmm / ±hh offset, nothing else.
+    let t = tail.as_bytes();
+    if t.len() < 6 || t[0] != b'T' || t[3] != b':' {
+        return None;
+    }
+    let hour = digits(11..13)?;
+    let minute = digits(14..16)?;
+    if hour > 23 || minute > 59 {
+        return None;
+    }
+    let mut at = 16usize;
+    if at < b.len() && b[at] == b':' {
+        let second = digits(at + 1..at + 3)?;
+        if second > 59 {
+            return None;
+        }
+        at += 3;
+        if at < b.len() && (b[at] == b'.' || b[at] == b',') {
+            let frac_start = at + 1;
+            let mut frac_end = frac_start;
+            while frac_end < b.len() && b[frac_end].is_ascii_digit() {
+                frac_end += 1;
+            }
+            if frac_end == frac_start {
+                return None;
+            }
+            at = frac_end;
+        }
+    }
+    if at == b.len() {
+        return Some((year, month, day, tail));
+    }
+    match b[at] {
+        b'Z' if at + 1 == b.len() => Some((year, month, day, tail)),
+        b'+' | b'-' => {
+            let rest = &text[at + 1..];
+            let rb = rest.as_bytes();
+            let ok = match rb.len() {
+                2 => digits(at + 1..at + 3).is_some_and(|h| h <= 23),
+                4 => {
+                    digits(at + 1..at + 3).is_some_and(|h| h <= 23)
+                        && digits(at + 3..at + 5).is_some_and(|m| m <= 59)
+                }
+                5 => {
+                    rb[2] == b':'
+                        && digits(at + 1..at + 3).is_some_and(|h| h <= 23)
+                        && digits(at + 4..at + 6).is_some_and(|m| m <= 59)
+                }
+                _ => false,
+            };
+            if ok {
+                Some((year, month, day, tail))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Leading `YYYY` of a stored date/datetime, when the
-/// stored shape is a plausible ISO date.
+/// stored shape is a plausible ISO value: `YYYY`,
+/// `YYYY-MM` (real month), or a full valid date/datetime.
+/// Anything else reads as no year rather than a
+/// fabricated one.
 fn stored_year(text: &str) -> Option<String> {
     let text = text.trim();
-    let bytes = text.as_bytes();
-    if bytes.len() < 4 || !bytes[..4].iter().all(|b| b.is_ascii_digit()) {
+    let b = text.as_bytes();
+    if b.len() < 4 || !b[..4].iter().all(|c| c.is_ascii_digit()) || &text[..4] == "0000" {
         return None;
     }
-    if bytes.len() > 4 && bytes[4] != b'-' {
-        return None;
+    let ok = match b.len() {
+        4 => true,
+        7 => {
+            b[4] == b'-'
+                && b[5..7].iter().all(|c| c.is_ascii_digit())
+                && (1..=12).contains(&text[5..7].parse::<u32>().unwrap_or(0))
+        }
+        _ => parse_iso_date(text).is_some(),
+    };
+    if ok {
+        Some(text[..4].to_string())
+    } else {
+        None
     }
-    Some(text[..4].to_string())
 }
 
 /// The date/datetime text to store for a Year edit: splice
 /// into a valid stored ISO value (preserving its time
-/// tail), else construct a fresh value in the dialect's
-/// usual shape.
+/// tail, clamping a day the target month lacks), else
+/// construct a fresh value in the dialect's usual shape.
+/// The edit itself must be canonical `YYYY[-MM[-DD]]`
+/// with a real calendar date; loose shapes (`99`,
+/// `2024-2-5`, `+2024`) refuse instead of being stored.
 fn year_value(dialect: Dialect, edit: &str, existing: Option<&str>) -> PropertiesResult<String> {
+    let edit = edit.trim();
     let parts: Vec<&str> = edit.split('-').collect();
     if parts.len() > 3 {
         return Err(invalid(format!("bad year value {edit:?}")));
     }
+    let canonical =
+        |part: &str, width: usize| part.len() == width && part.bytes().all(|c| c.is_ascii_digit());
+    if !canonical(parts[0], 4) {
+        return Err(invalid(format!("bad year value {edit:?}")));
+    }
     let year = parts[0];
-    let year_num: u32 = year
-        .parse()
-        .map_err(|_| invalid(format!("bad year value {edit:?}")))?;
+    let year_num: u32 = year.parse().unwrap();
+    if year_num == 0 {
+        return Err(invalid(format!("bad year value {edit:?}")));
+    }
     let month = parts.get(1).copied();
     let month_num = match month {
-        Some(m) => Some(
+        Some(m) if canonical(m, 2) => Some(
             m.parse::<u32>()
                 .ok()
                 .filter(|m| (1..=12).contains(m))
                 .ok_or_else(|| invalid(format!("bad month in year value {edit:?}")))?,
         ),
+        Some(_) => return Err(invalid(format!("bad month in year value {edit:?}"))),
         None => None,
     };
     let day = parts.get(2).copied();
     if let Some(d) = day {
-        let day_num: u32 = d
-            .parse()
-            .map_err(|_| invalid(format!("bad day in year value {edit:?}")))?;
-        let leap = year_num % 4 == 0 && (year_num % 100 != 0 || year_num % 400 == 0);
-        let days_in_month = match month_num.unwrap_or(1) {
-            2 if leap => 29,
-            2 => 28,
-            4 | 6 | 9 | 11 => 30,
-            _ => 31,
-        };
-        if day_num == 0 || day_num > days_in_month {
+        if !canonical(d, 2) {
+            return Err(invalid(format!("bad day in year value {edit:?}")));
+        }
+        let day_num: u32 = d.parse().unwrap();
+        if day_num == 0 || day_num > days_in_month(year_num, month_num.unwrap_or(1)) {
             return Err(invalid(format!("bad day in year value {edit:?}")));
         }
     }
     if let Some(existing) = existing {
         let existing = existing.trim();
-        let b = existing.as_bytes();
-        let shape_ok = b.len() >= 10
-            && b[..4].iter().all(|c| c.is_ascii_digit())
-            && b[4] == b'-'
-            && b[5..7].iter().all(|c| c.is_ascii_digit())
-            && b[7] == b'-'
-            && b[8..10].iter().all(|c| c.is_ascii_digit())
-            && (b.len() == 10 || matches!(b[10], b'T' | b' '));
-        if shape_ok {
-            let mut out = String::with_capacity(existing.len());
-            out.push_str(year);
-            out.push('-');
-            out.push_str(month.unwrap_or(&existing[5..7]));
-            out.push('-');
-            out.push_str(day.unwrap_or(&existing[8..10]));
-            out.push_str(&existing[10..]);
-            return Ok(out);
+        if let Some((_, stored_month, stored_day, tail)) = parse_iso_date(existing) {
+            let out_month = month_num.unwrap_or(stored_month);
+            let out_day = match day {
+                Some(d) => d.parse::<u32>().unwrap(),
+                // Clamp, never manufacture: Feb 29 spliced
+                // into a non-leap year lands on Feb 28.
+                None => stored_day.min(days_in_month(year_num, out_month)),
+            };
+            return Ok(format!("{year}-{out_month:02}-{out_day:02}{tail}"));
         }
     }
     Ok(match dialect {
@@ -1769,6 +1983,14 @@ struct XmlEditor<'a> {
     /// (prefix, uri) declarations to add to the root start
     /// tag, deduplicated.
     root_decls: Vec<(String, String)>,
+    /// Children queued for a self-closing parent, combined
+    /// into one expansion at finish: one replacement per
+    /// inserted field over the same parent span would keep
+    /// only the first and silently drop the rest.
+    pending_inserts: Vec<(usize, Vec<String>)>,
+    /// (element, attribute) pairs to drop at finish
+    /// (value-carrying attributes scrubbed with an edit).
+    attr_drops: Vec<(usize, usize)>,
 }
 
 impl<'a> XmlEditor<'a> {
@@ -1777,12 +1999,22 @@ impl<'a> XmlEditor<'a> {
             doc,
             replacements: Vec::new(),
             root_decls: Vec::new(),
+            pending_inserts: Vec::new(),
+            attr_drops: Vec::new(),
         }
     }
 
     /// Qualified name for a created element in `ns`, reusing
-    /// an in-scope prefix at `parent` when one exists and
-    /// otherwise declaring the canonical prefix on the root.
+    /// an effectively in-scope prefix at `parent` when one
+    /// exists and otherwise declaring a fresh prefix on the
+    /// root. `shadow` lists bindings a created intermediate
+    /// parent will declare (they override `parent`'s scope
+    /// for the inserted element). A candidate prefix bound
+    /// at `parent` to a different URI — the metadata parent
+    /// rebinding `dc` to something else — is never reused
+    /// or redeclared on the root, where the parent's
+    /// rebinding would shadow it and the edit would
+    /// silently land in the wrong namespace.
     fn qname_for(
         &mut self,
         parent: usize,
@@ -1790,30 +2022,81 @@ impl<'a> XmlEditor<'a> {
         local: &str,
         canonical_prefix: &str,
     ) -> String {
-        if let Some(prefix) = prefix_for_ns(&self.doc.elems[parent], ns) {
-            if prefix.is_empty() {
-                return local.to_string();
+        self.qname_for_shadowed(parent, ns, local, canonical_prefix, &[])
+    }
+
+    fn qname_for_shadowed(
+        &mut self,
+        parent: usize,
+        ns: &str,
+        local: &str,
+        canonical_prefix: &str,
+        shadow: &[(&str, &str)],
+    ) -> String {
+        let parent_elem = &self.doc.elems[parent];
+        let effective = |candidate: &str| -> Option<String> {
+            if let Some((_, uri)) = shadow.iter().rev().find(|(p, _)| *p == candidate) {
+                return Some(uri.to_string());
             }
-            return format!("{prefix}:{local}");
+            effective_binding(parent_elem, candidate).map(str::to_string)
+        };
+        // Reuse a prefix already effectively bound to `ns`:
+        // shadow bindings first, then the parent's scope
+        // innermost-out, skipping shadowed prefixes.
+        for (prefix, uri) in shadow.iter().rev() {
+            if *uri == ns {
+                return if prefix.is_empty() {
+                    local.to_string()
+                } else {
+                    format!("{prefix}:{local}")
+                };
+            }
         }
-        // Choose a free prefix: the canonical one, else
-        // canonical + counter. The root's scope decides
-        // collisions; declarations added here count too.
-        let root = &self.doc.elems[self.doc.root];
-        let taken = |candidate: &str, editor: &XmlEditor| {
-            root.scope
-                .iter()
-                .any(|(p, uri)| p == candidate && uri != ns)
-                || editor
+        if shadow.is_empty() {
+            if let Some(prefix) = prefix_for_ns(parent_elem, ns) {
+                if prefix.is_empty() {
+                    return local.to_string();
+                }
+                return format!("{prefix}:{local}");
+            }
+        } else {
+            let mut seen: Vec<&str> = shadow.iter().map(|(p, _)| *p).collect();
+            for (prefix, uri) in parent_elem.scope.iter().rev() {
+                if seen.contains(&&**prefix) {
+                    continue;
+                }
+                if &**uri == ns {
+                    return if prefix.is_empty() {
+                        local.to_string()
+                    } else {
+                        format!("{prefix}:{local}")
+                    };
+                }
+                seen.push(prefix);
+            }
+        }
+        // Declare a fresh prefix on the root. It must be
+        // unbound (or bound to `ns`) at the insertion point,
+        // not merely at the root, or an intermediate
+        // rebinding shadows the declaration.
+        let base = if canonical_prefix.is_empty() {
+            "ns"
+        } else {
+            canonical_prefix
+        };
+        let mut prefix = base.to_string();
+        let mut counter = 1u32;
+        loop {
+            let bound_elsewhere = effective(&prefix).is_some_and(|uri| uri != ns)
+                || self
                     .root_decls
                     .iter()
-                    .any(|(p, uri)| p == candidate && uri != ns)
-        };
-        let mut prefix = canonical_prefix.to_string();
-        let mut counter = 1u32;
-        while taken(&prefix, self) {
+                    .any(|(p, uri)| p == &prefix && uri != ns);
+            if !bound_elsewhere {
+                break;
+            }
             counter += 1;
-            prefix = format!("{canonical_prefix}{counter}");
+            prefix = format!("{base}{counter}");
         }
         if !self
             .root_decls
@@ -1822,10 +2105,15 @@ impl<'a> XmlEditor<'a> {
         {
             self.root_decls.push((prefix.clone(), ns.to_string()));
         }
-        if prefix.is_empty() {
-            local.to_string()
-        } else {
-            format!("{prefix}:{local}")
+        format!("{prefix}:{local}")
+    }
+
+    /// Drop one attribute (by element/attribute index) at
+    /// finish; a whole-element removal or expansion of the
+    /// same element subsumes it.
+    fn drop_attr(&mut self, elem: usize, attr: usize) {
+        if !self.attr_drops.contains(&(elem, attr)) {
+            self.attr_drops.push((elem, attr));
         }
     }
 
@@ -1833,9 +2121,25 @@ impl<'a> XmlEditor<'a> {
         let elem = &self.doc.elems[idx];
         if elem.self_closing {
             // Expand `<qname attrs/>` to `<qname attrs>value
-            // </qname>`, preserving the attribute bytes.
+            // </qname>`, preserving the attribute bytes except
+            // any scrubbed value-carriers.
             let raw = &self.doc.text[elem.span.0..elem.span.1];
-            let open = raw.strip_suffix("/>").unwrap_or(raw).trim_end();
+            let mut open = raw.strip_suffix("/>").unwrap_or(raw).trim_end().to_string();
+            let mut drops: Vec<(usize, usize)> = self
+                .attr_drops
+                .iter()
+                .filter(|(e, _)| *e == idx)
+                .map(|(_, a)| {
+                    let span = elem.attrs[*a].span;
+                    (span.0 - elem.span.0, span.1 - elem.span.0)
+                })
+                .collect();
+            drops.sort_unstable_by(|a, b| b.cmp(a));
+            for (from, to) in drops {
+                if to <= open.len() {
+                    open.replace_range(from..to, "");
+                }
+            }
             self.replacements.push(Replacement {
                 span: elem.span,
                 text: format!("{open}>{}</{}>", escape_text(value), elem.qname),
@@ -1849,8 +2153,18 @@ impl<'a> XmlEditor<'a> {
     }
 
     fn remove_element(&mut self, idx: usize) {
+        // Several scrubs can nominate the same carrier
+        // element; removing it twice would overlap spans.
+        let span = self.doc.elems[idx].span;
+        if self
+            .replacements
+            .iter()
+            .any(|r| r.span == span && r.text.is_empty())
+        {
+            return;
+        }
         self.replacements.push(Replacement {
-            span: self.doc.elems[idx].span,
+            span,
             text: String::new(),
         });
     }
@@ -1873,12 +2187,12 @@ impl<'a> XmlEditor<'a> {
     fn insert_raw_child(&mut self, parent: usize, raw: &str) {
         let parent_elem = &self.doc.elems[parent];
         if parent_elem.self_closing {
-            let raw_open = &self.doc.text[parent_elem.span.0..parent_elem.span.1];
-            let open = raw_open.strip_suffix("/>").unwrap_or(raw_open).trim_end();
-            self.replacements.push(Replacement {
-                span: parent_elem.span,
-                text: format!("{open}>{raw}</{}>", parent_elem.qname),
-            });
+            // Queue: several fields inserted into one
+            // self-closing parent expand it once, together.
+            match self.pending_inserts.iter_mut().find(|(p, _)| *p == parent) {
+                Some((_, queued)) => queued.push(raw.to_string()),
+                None => self.pending_inserts.push((parent, vec![raw.to_string()])),
+            }
         } else {
             self.replacements.push(Replacement {
                 span: (parent_elem.inner.1, parent_elem.inner.1),
@@ -1890,6 +2204,33 @@ impl<'a> XmlEditor<'a> {
     /// Finish: fold in root namespace declarations and the
     /// UTF-8 declaration patch after a transcode, then apply.
     fn finish(mut self) -> Vec<u8> {
+        // Expand each self-closing parent once with every
+        // queued child, in insertion order.
+        for (parent, queued) in std::mem::take(&mut self.pending_inserts) {
+            let parent_elem = &self.doc.elems[parent];
+            let raw_open = &self.doc.text[parent_elem.span.0..parent_elem.span.1];
+            let open = raw_open.strip_suffix("/>").unwrap_or(raw_open).trim_end();
+            self.replacements.push(Replacement {
+                span: parent_elem.span,
+                text: format!("{open}>{}</{}>", queued.concat(), parent_elem.qname),
+            });
+        }
+        // Attribute drops, unless the element itself is
+        // removed or expanded wholesale (span replacement
+        // covering the attribute).
+        for (elem_idx, attr_idx) in std::mem::take(&mut self.attr_drops) {
+            let span = self.doc.elems[elem_idx].attrs[attr_idx].span;
+            let covered = self
+                .replacements
+                .iter()
+                .any(|r| r.span.0 <= span.0 && span.1 <= r.span.1 && r.span != span);
+            if !covered {
+                self.replacements.push(Replacement {
+                    span,
+                    text: String::new(),
+                });
+            }
+        }
         if !self.root_decls.is_empty() {
             let root = &self.doc.elems[self.doc.root];
             // Insert declarations just before the root start
@@ -1989,28 +2330,35 @@ fn edit_meta_xml(doc: &XmlDoc, dialect: Dialect, edits: &[TagEdit]) -> Propertie
             if sets.is_empty() {
                 return Ok(editor.finish());
             }
+            // A default-namespace parent (EPUB metadata)
+            // only inherits the root's default when that
+            // default already is the parent namespace; a
+            // prefix bound to it elsewhere does not make an
+            // unprefixed element resolve there. Otherwise
+            // declare the namespace on the created element,
+            // which then shadows the default for its fields.
+            let declares_default =
+                prefix.is_empty() && effective_binding(&doc.elems[doc.root], "") != Some(ns);
+            let shadow: &[(&str, &str)] = if declares_default { &[("", ns)] } else { &[] };
             let mut inner = String::new();
             for edit in &sets {
                 let spec = field_element(dialect, edit.field).unwrap();
                 let value = stored_value(dialect, edit, None)?;
                 // Field elements live inside the created
-                // parent; their prefixes resolve at the root.
-                let field_qname = editor.qname_for(doc.root, spec.ns, spec.local, spec.prefix);
+                // parent; their prefixes resolve at the root
+                // as shadowed by the created parent.
+                let field_qname =
+                    editor.qname_for_shadowed(doc.root, spec.ns, spec.local, spec.prefix, shadow);
                 inner.push_str(&format!(
                     "<{field_qname}>{}</{field_qname}>",
                     escape_text(&value)
                 ));
             }
             let parent_qname = if prefix.is_empty() {
-                // Default-namespace parent (EPUB metadata):
-                // declare the namespace on the element itself
-                // when the root does not already carry it, so
-                // the element is in the OPF namespace either
-                // way.
-                if prefix_for_ns(&doc.elems[doc.root], ns).is_some() {
-                    qname.clone()
-                } else {
+                if declares_default {
                     format!("{qname} xmlns=\"{}\"", escape_attr(ns))
+                } else {
+                    qname.clone()
                 }
             } else {
                 editor.qname_for(doc.root, ns, qname.split(':').nth(1).unwrap(), prefix)
@@ -2062,6 +2410,93 @@ fn stored_value(
     }
 }
 
+/// How an element's value is leaving: replaced (`Set`, the
+/// element stays with a new value) or removed outright.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScrubMode {
+    Set,
+    Remove,
+}
+
+/// Scrub value-carriers that would otherwise keep an old
+/// EPUB value alive past an edit/strip of `hit`: the
+/// element's `opf:file-as` / subject `opf:authority` /
+/// `opf:term` attributes, refining `meta` elements naming
+/// its `id` (file-as/alternate-script on a set, every
+/// refinement on a removal — a dangling refinement of a
+/// removed element is still the old value), and HTML-style
+/// `<meta name="author" content="...">` duplicates of the
+/// field. Call before `set_element_text` so a self-closing
+/// expansion omits the dropped attributes.
+fn scrub_epub_value_carriers(
+    editor: &mut XmlEditor,
+    doc: &XmlDoc,
+    parent: usize,
+    field: Option<TagField>,
+    hit: usize,
+    mode: ScrubMode,
+) {
+    let elem = &doc.elems[hit];
+    for (attr_idx, attr) in elem.attrs.iter().enumerate() {
+        let value_carrier = matches!(attr.local.as_str(), "file-as" | "authority" | "term")
+            && matches!(attr.ns.as_deref(), Some(NS_OPF) | None);
+        if value_carrier {
+            editor.drop_attr(hit, attr_idx);
+        }
+    }
+    let id = elem
+        .attrs
+        .iter()
+        .find(|a| a.local == "id" && a.prefix.is_none())
+        .map(|a| a.value.clone());
+    let html_meta_names: &[&str] = match field {
+        Some(TagField::Title) => &["title"],
+        Some(TagField::Artist) => &["author", "creator"],
+        Some(TagField::Genre) => &["keywords"],
+        Some(TagField::Year) => &["date"],
+        Some(TagField::Comment) => &["description"],
+        Some(TagField::Composer) => &["contributor"],
+        _ => &[],
+    };
+    for child in doc.children_of(parent) {
+        if child == hit {
+            continue;
+        }
+        let meta = &doc.elems[child];
+        if meta.local != "meta" || !matches!(meta.ns.as_deref(), Some(NS_OPF) | None) {
+            continue;
+        }
+        let attr_value = |name: &str| {
+            meta.attrs
+                .iter()
+                .find(|a| a.local == name && a.prefix.is_none())
+                .map(|a| a.value.as_str())
+        };
+        let refines_hit = id.as_deref().is_some_and(|id| {
+            attr_value("refines").is_some_and(|refs| {
+                refs.split_whitespace()
+                    .any(|r| r.strip_prefix('#') == Some(id))
+            })
+        });
+        if refines_hit {
+            let property = attr_value("property").unwrap_or("");
+            let property_local = property.rsplit(':').next().unwrap_or(property);
+            if mode == ScrubMode::Remove || matches!(property_local, "file-as" | "alternate-script")
+            {
+                editor.remove_element(child);
+                continue;
+            }
+        }
+        if let Some(name) = attr_value("name") {
+            if html_meta_names.iter().any(|n| name.eq_ignore_ascii_case(n))
+                && attr_value("content").is_some()
+            {
+                editor.remove_element(child);
+            }
+        }
+    }
+}
+
 fn apply_field_edits(
     editor: &mut XmlEditor,
     doc: &XmlDoc,
@@ -2077,9 +2512,29 @@ fn apply_field_edits(
                 if let Some(&first) = hits.first() {
                     let existing = doc.elem_text(first).ok();
                     let value = stored_value(dialect, edit, existing.as_deref())?;
+                    if dialect == Dialect::Epub {
+                        scrub_epub_value_carriers(
+                            editor,
+                            doc,
+                            parent,
+                            Some(edit.field),
+                            first,
+                            ScrubMode::Set,
+                        );
+                    }
                     editor.set_element_text(first, &value);
                     if !spec.repeatable {
                         for &extra in &hits[1..] {
+                            if dialect == Dialect::Epub {
+                                scrub_epub_value_carriers(
+                                    editor,
+                                    doc,
+                                    parent,
+                                    Some(edit.field),
+                                    extra,
+                                    ScrubMode::Remove,
+                                );
+                            }
                             editor.remove_element(extra);
                         }
                     }
@@ -2090,6 +2545,16 @@ fn apply_field_edits(
             }
             None => {
                 for &hit in &hits {
+                    if dialect == Dialect::Epub {
+                        scrub_epub_value_carriers(
+                            editor,
+                            doc,
+                            parent,
+                            Some(edit.field),
+                            hit,
+                            ScrubMode::Remove,
+                        );
+                    }
                     editor.remove_element(hit);
                 }
             }
@@ -2157,6 +2622,16 @@ fn strip_meta_xml(
         let hits = field_matches(doc, parent, dialect, spec);
         if !hits.is_empty() {
             for &hit in &hits {
+                if dialect == Dialect::Epub {
+                    scrub_epub_value_carriers(
+                        &mut editor,
+                        doc,
+                        parent,
+                        Some(TagField::Comment),
+                        hit,
+                        ScrubMode::Remove,
+                    );
+                }
                 editor.remove_element(hit);
             }
             removed.push(format!("{} description/comment", dialect.name()));
@@ -2177,21 +2652,50 @@ fn strip_meta_xml(
             if dialect == Dialect::Epub && field == TagField::Title {
                 // dc:title is required for a valid EPUB:
                 // empty it rather than removing the element.
+                // Its file-as/refining carriers empty with it.
                 for &hit in &hits {
+                    scrub_epub_value_carriers(
+                        &mut editor,
+                        doc,
+                        parent,
+                        Some(field),
+                        hit,
+                        ScrubMode::Set,
+                    );
                     editor.set_element_text(hit, "");
                 }
                 removed.push("EPUB title (emptied; element is required)".to_string());
             } else {
                 for &hit in &hits {
+                    if dialect == Dialect::Epub {
+                        scrub_epub_value_carriers(
+                            &mut editor,
+                            doc,
+                            parent,
+                            Some(field),
+                            hit,
+                            ScrubMode::Remove,
+                        );
+                    }
                     editor.remove_element(hit);
                 }
                 removed.push(format!("{} {}", dialect.name(), field.label()));
             }
         }
         for (ns, local, label) in strip_extras(dialect) {
-            let hits = doc.matching_children(parent, ns, local);
+            let hits = dc_aware_matches(doc, parent, dialect, ns, local);
             if !hits.is_empty() {
                 for &hit in &hits {
+                    if dialect == Dialect::Epub {
+                        scrub_epub_value_carriers(
+                            &mut editor,
+                            doc,
+                            parent,
+                            None,
+                            hit,
+                            ScrubMode::Remove,
+                        );
+                    }
                     editor.remove_element(hit);
                 }
                 removed.push(format!("{} {label}", dialect.name()));
@@ -2216,6 +2720,42 @@ fn strip_meta_xml(
             if calibre > 0 {
                 removed.push("EPUB calibre library meta".to_string());
             }
+            // HTML-style meta duplicates whose field element
+            // was absent (so no scrub above saw them) still
+            // carry the stripped values in `content`.
+            let mut html_meta = 0usize;
+            for child in doc.children_of(parent) {
+                let elem = &doc.elems[child];
+                if elem.local != "meta" || !matches!(elem.ns.as_deref(), Some(NS_OPF) | None) {
+                    continue;
+                }
+                let named = elem.attrs.iter().any(|a| {
+                    a.local == "name"
+                        && a.prefix.is_none()
+                        && [
+                            "author",
+                            "creator",
+                            "title",
+                            "description",
+                            "keywords",
+                            "date",
+                            "contributor",
+                        ]
+                        .iter()
+                        .any(|n| a.value.eq_ignore_ascii_case(n))
+                });
+                let has_content = elem
+                    .attrs
+                    .iter()
+                    .any(|a| a.local == "content" && a.prefix.is_none());
+                if named && has_content {
+                    editor.remove_element(child);
+                    html_meta += 1;
+                }
+            }
+            if html_meta > 0 {
+                removed.push("EPUB meta name/content duplicates".to_string());
+            }
         }
     }
     Ok((editor.finish(), removed))
@@ -2231,7 +2771,7 @@ fn strip_ooxml_side_parts(
     changes: &mut Vec<(usize, Vec<u8>)>,
     removed: &mut Vec<String>,
 ) -> PropertiesResult<()> {
-    if let Some(idx) = layout.unique(b"docProps/app.xml")? {
+    if let Some(idx) = layout.unique_ascii_ci(b"docProps/app.xml")? {
         let bytes = read_entry_capped(data, &layout.entries[idx], MAX_XML_BYTES)?;
         let doc = parse_xml(&bytes)?;
         let root = &doc.elems[doc.root];
@@ -2255,7 +2795,7 @@ fn strip_ooxml_side_parts(
             removed.push("OOXML app properties (company/manager)".to_string());
         }
     }
-    if let Some(idx) = layout.unique(b"docProps/custom.xml")? {
+    if let Some(idx) = layout.unique_ascii_ci(b"docProps/custom.xml")? {
         let bytes = read_entry_capped(data, &layout.entries[idx], MAX_XML_BYTES)?;
         let doc = parse_xml(&bytes)?;
         let root = &doc.elems[doc.root];
@@ -2509,7 +3049,7 @@ fn ooxml_creation_changes(
     changes: &mut Vec<EntryChange>,
 ) -> PropertiesResult<()> {
     let content_types_idx = layout
-        .unique(b"[Content_Types].xml")?
+        .unique_ascii_ci(b"[Content_Types].xml")?
         .ok_or_else(|| unsupported("OOXML package without [Content_Types].xml"))?;
     let bytes = read_entry_capped(data, &layout.entries[content_types_idx], MAX_XML_BYTES)?;
     let doc = parse_xml(&bytes)?;
@@ -2537,7 +3077,7 @@ fn ooxml_creation_changes(
         changes.push(EntryChange::Replace(content_types_idx, editor.finish()));
     }
     let rels_idx = layout
-        .unique(b"_rels/.rels")?
+        .unique_ascii_ci(b"_rels/.rels")?
         .ok_or_else(|| unsupported("OOXML package without _rels/.rels"))?;
     let bytes = read_entry_capped(data, &layout.entries[rels_idx], MAX_XML_BYTES)?;
     let doc = parse_xml(&bytes)?;
@@ -3364,7 +3904,7 @@ mod tests {
             b"<cp:coreProperties><dc:title>x</cp:coreProperties>".to_vec()
         ))
         .is_err());
-        assert!(read_zip_doc_tags(&with_core(br#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties"><dc:title>x</dc:title></cp:coreProperties>"#.to_vec())).is_err());
+        assert!(read_zip_doc_tags(&with_core(br##"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties"><dc:title>x</dc:title></cp:coreProperties>"##.to_vec())).is_err());
         assert!(read_zip_doc_tags(&with_core(b"<other/>".to_vec())).is_err());
         // CRC corruption in the metadata part.
         let mut corrupt = with_core(CORE_XML.to_vec());
@@ -3434,7 +3974,7 @@ mod tests {
         // Self-closing core root with a '>' inside an
         // attribute value: created fields and namespace
         // declarations must land inside the open tag.
-        let core = br#"<?xml version="1.0"?><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" note="a>b"/>"#;
+        let core = br##"<?xml version="1.0"?><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" note="a>b"/>"##;
         let data = zip_of(&[
             ("docProps/core.xml", core, true),
             ("word/document.xml", b"<w:document/>", true),
@@ -3450,12 +3990,12 @@ mod tests {
 
     #[test]
     fn epub_missing_metadata_element_created() {
-        let opf = br#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" unique-identifier="id" version="3.0"><manifest/><spine/></package>"#;
+        let opf = br##"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" unique-identifier="id" version="3.0"><manifest/><spine/></package>"##;
         let data = zip_of(&[
             ("mimetype", b"application/epub+zip", false),
             (
                 "META-INF/container.xml",
-                br#"<?xml version="1.0"?><container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf"/></rootfiles></container>"#,
+                br##"<?xml version="1.0"?><container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf"/></rootfiles></container>"##,
                 true,
             ),
             ("content.opf", opf, true),
@@ -3479,11 +4019,389 @@ mod tests {
             ("mimetype", b"application/epub+zip", false),
             (
                 "META-INF/container.xml",
-                br#"<?xml version="1.0"?><container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="../evil.opf"/></rootfiles></container>"#,
+                br##"<?xml version="1.0"?><container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="../evil.opf"/></rootfiles></container>"##,
                 true,
             ),
             ("evil.opf", OPF, true),
         ]);
         assert!(read_zip_doc_tags(&data).is_err());
+    }
+    #[test]
+    fn namespace_scope_long_uris_stay_bounded() {
+        // A root scope carrying many long URIs plus
+        // thousands of declaring children: scope extension
+        // clones Rc pointers, not URI bytes, so this stays
+        // linear instead of quadratic in scope size.
+        let mut core = String::from(
+            "<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"",
+        );
+        for i in 0..60 {
+            core.push_str(&format!(" xmlns:p{i}=\"urn:{}{i}\"", "x".repeat(990)));
+        }
+        core.push_str("><dc:title>Scoped</dc:title>");
+        for _ in 0..3_000 {
+            core.push_str("<a xmlns:q=\"urn:q\"/>");
+        }
+        core.push_str("</cp:coreProperties>");
+        let data = zip_of(&[
+            ("docProps/core.xml", core.as_bytes(), true),
+            ("word/document.xml", b"<w:document/>", true),
+        ]);
+        assert_eq!(
+            read_zip_doc_tags(&data).unwrap().get(TagField::Title),
+            Some("Scoped")
+        );
+        // One URI past the cap refuses by name instead of
+        // being cloned through every scope.
+        let long = format!(
+            "<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:big=\"urn:{}\"/>",
+            "y".repeat(3_000)
+        );
+        let data = zip_of(&[
+            ("docProps/core.xml", long.as_bytes(), true),
+            ("word/document.xml", b"<w:document/>", true),
+        ]);
+        assert!(read_zip_doc_tags(&data).is_err());
+    }
+
+    fn epub_with_opf(opf: &[u8]) -> Vec<u8> {
+        zip_of(&[
+            ("mimetype", b"application/epub+zip", false),
+            (
+                "META-INF/container.xml",
+                br##"<?xml version="1.0"?><container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf"/></rootfiles></container>"##,
+                true,
+            ),
+            ("content.opf", opf, true),
+        ])
+    }
+
+    #[test]
+    fn epub_un_namespaced_dc_duplicate_does_not_survive() {
+        let opf = br##"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" unique-identifier="id" version="2.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="id">urn:x</dc:identifier><dc:title>Namespaced</dc:title><title xmlns="">Plain Dup</title><dc:creator>First</dc:creator><creator xmlns="">Plain Creator</creator><dc:publisher>Pub</dc:publisher><publisher xmlns="">Plain Pub</publisher></metadata><manifest/><spine/></package>"##;
+        let data = epub_with_opf(opf);
+        // Setting the (single-value) title consolidates both
+        // copies; removing the (repeatable) artist drops both.
+        let edited = edit_zip_doc(
+            &data,
+            &[
+                TagEdit::set(TagField::Title, "New"),
+                TagEdit::remove(TagField::Artist),
+            ],
+        )
+        .unwrap();
+        let opf = String::from_utf8(entry_bytes(&edited, "content.opf")).unwrap();
+        assert!(!opf.contains("Plain Dup"), "{opf}");
+        assert!(!opf.contains("Plain Creator"), "{opf}");
+        assert_eq!(
+            read_zip_doc_tags(&edited).unwrap().get(TagField::Title),
+            Some("New")
+        );
+        // All-tags strip empties both titles and drops the
+        // un-namespaced publisher extra too.
+        let mut removed = Vec::new();
+        let stripped = strip_zip_doc(
+            &data,
+            StripOptions {
+                exif: false,
+                comments: false,
+                all_tags: true,
+            },
+            &mut removed,
+        )
+        .unwrap();
+        let opf = String::from_utf8(entry_bytes(&stripped, "content.opf")).unwrap();
+        assert!(!opf.contains("Plain"), "{opf}");
+        assert!(!opf.contains("Namespaced"), "{opf}");
+        assert!(read_zip_doc_tags(&stripped).unwrap().fields.is_empty());
+    }
+
+    #[test]
+    fn prefix_rebinding_at_metadata_parent_does_not_swallow_edits() {
+        // dc is Dublin Core at the root but rebound to an
+        // unrelated URI at the metadata parent: inserted
+        // fields must not use the shadowed prefix.
+        let opf = br##"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" xmlns:dc="http://purl.org/dc/elements/1.1/" unique-identifier="id" version="3.0"><metadata xmlns:dc="urn:evil"><dc:identifier id="id">urn:x</dc:identifier></metadata><manifest/><spine/></package>"##;
+        let data = epub_with_opf(opf);
+        let edited = edit_zip_doc(
+            &data,
+            &[
+                TagEdit::set(TagField::Title, "Inserted"),
+                TagEdit::set(TagField::Artist, "Someone"),
+            ],
+        )
+        .unwrap();
+        let tags = read_zip_doc_tags(&edited).unwrap();
+        assert_eq!(tags.get(TagField::Title), Some("Inserted"));
+        assert_eq!(tags.get(TagField::Artist), Some("Someone"));
+        let opf = String::from_utf8(entry_bytes(&edited, "content.opf")).unwrap();
+        assert!(!opf.contains("<dc:title>"), "{opf}");
+        // Same shape in OOXML: the core root itself rebinds dc.
+        let core = br##"<?xml version="1.0"?><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="urn:evil"/>"##;
+        let data = zip_of(&[
+            ("docProps/core.xml", core, true),
+            ("word/document.xml", b"<w:document/>", true),
+        ]);
+        let edited = edit_zip_doc(&data, &[TagEdit::set(TagField::Title, "Born")]).unwrap();
+        assert_eq!(
+            read_zip_doc_tags(&edited).unwrap().get(TagField::Title),
+            Some("Born")
+        );
+        // Created EPUB metadata under a root whose default
+        // namespace is Dublin Core: the created parent
+        // declares the OPF default, so fields need a real
+        // prefix, not the bare local name.
+        let opf = br##"<?xml version="1.0"?><opf:package xmlns:opf="http://www.idpf.org/2007/opf" xmlns="http://purl.org/dc/elements/1.1/" unique-identifier="id" version="3.0"><opf:manifest/><opf:spine/></opf:package>"##;
+        let data = epub_with_opf(opf);
+        let edited = edit_zip_doc(&data, &[TagEdit::set(TagField::Title, "Shadowed")]).unwrap();
+        assert_eq!(
+            read_zip_doc_tags(&edited).unwrap().get(TagField::Title),
+            Some("Shadowed")
+        );
+    }
+
+    #[test]
+    fn ooxml_case_variant_core_part_is_the_core_part() {
+        let data = zip_of(&[
+            ("[Content_Types].xml", b"<Types/>", true),
+            ("word/document.xml", b"<w:document/>", true),
+            ("DocProps/Core.XML", CORE_XML, true),
+            (
+                "DocProps/App.xml",
+                br##"<?xml version="1.0"?><Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"><Company>Acme</Company></Properties>"##,
+                true,
+            ),
+        ]);
+        assert_eq!(detect_zip_doc(&data), Some(TagFormat::Ooxml));
+        assert_eq!(
+            read_zip_doc_tags(&data).unwrap().get(TagField::Title),
+            Some("Old Title")
+        );
+        let edited = edit_zip_doc(&data, &[TagEdit::set(TagField::Title, "Variant")]).unwrap();
+        assert_eq!(
+            read_zip_doc_tags(&edited).unwrap().get(TagField::Title),
+            Some("Variant")
+        );
+        // Edited in place under its own name; no second,
+        // exact-case copy is created beside it.
+        let names: Vec<String> = list_zip(&edited)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert!(names.iter().any(|n| n == "DocProps/Core.XML"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "docProps/core.xml"), "{names:?}");
+        // All-tags strip reaches the case-variant side part.
+        let mut removed = Vec::new();
+        let stripped = strip_zip_doc(
+            &data,
+            StripOptions {
+                exif: false,
+                comments: false,
+                all_tags: true,
+            },
+            &mut removed,
+        )
+        .unwrap();
+        let app = String::from_utf8(entry_bytes(&stripped, "DocProps/App.xml")).unwrap();
+        assert!(!app.contains("Acme"), "{app}");
+        assert!(read_zip_doc_tags(&stripped).unwrap().fields.is_empty());
+        // Exact plus case-variant copies are duplicates:
+        // read, edit and strip all refuse.
+        let dup = zip_of(&[
+            ("docProps/core.xml", CORE_XML, true),
+            ("DOCPROPS/CORE.XML", CORE_XML, true),
+            ("word/document.xml", b"<w:document/>", true),
+        ]);
+        assert!(read_zip_doc_tags(&dup).is_err());
+        assert!(edit_zip_doc(&dup, &[TagEdit::set(TagField::Title, "X")]).is_err());
+        let mut removed = Vec::new();
+        assert!(strip_zip_doc(
+            &dup,
+            StripOptions {
+                exif: false,
+                comments: false,
+                all_tags: true,
+            },
+            &mut removed,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn year_splice_never_manufactures_impossible_dates() {
+        let with_created = |created: &str| {
+            let core = format!(
+                "<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:dcterms=\"http://purl.org/dc/terms/\"><dc:title>T</dc:title><dcterms:created>{created}</dcterms:created></cp:coreProperties>"
+            );
+            zip_of(&[
+                ("docProps/core.xml", core.as_bytes(), true),
+                ("word/document.xml", b"<w:document/>", true),
+            ])
+        };
+        let core_text =
+            |data: &[u8]| String::from_utf8(entry_bytes(data, "docProps/core.xml")).unwrap();
+        // Feb 29 spliced into a non-leap year clamps.
+        let data = with_created("2020-02-29T07:08:09Z");
+        let edited = edit_zip_doc(&data, &[TagEdit::set(TagField::Year, "2023")]).unwrap();
+        assert!(core_text(&edited).contains("2023-02-28T07:08:09Z"));
+        // Month-only edit onto a 31st clamps to the month.
+        let data = with_created("2020-01-31T00:00:00Z");
+        let edited = edit_zip_doc(&data, &[TagEdit::set(TagField::Year, "2024-02")]).unwrap();
+        assert!(core_text(&edited).contains("2024-02-29T00:00:00Z"));
+        // Impossible or non-ISO stored values are replaced
+        // fresh, never spliced, and read as no year.
+        for stored in [
+            "2019-13-40T00:00:00Z",
+            "2019-02-30",
+            "2019-05-06T99:99:99Z",
+            "2019-05-06 07:08:09",
+            "2019/05/06",
+            "20190506",
+        ] {
+            let data = with_created(stored);
+            assert_eq!(
+                read_zip_doc_tags(&data).unwrap().get(TagField::Year),
+                None,
+                "{stored}"
+            );
+            let edited = edit_zip_doc(&data, &[TagEdit::set(TagField::Year, "2024")]).unwrap();
+            assert!(
+                core_text(&edited).contains("2024-01-01T00:00:00Z"),
+                "{stored}: {}",
+                core_text(&edited)
+            );
+        }
+        // Loose edit shapes refuse instead of being stored.
+        let data = with_created("2020-01-01T00:00:00Z");
+        for bad in [
+            "99",
+            "10000",
+            "+2024",
+            "0000",
+            "2024-2-05",
+            "2024-02-5",
+            "2024-2",
+        ] {
+            assert!(
+                edit_zip_doc(&data, &[TagEdit::set(TagField::Year, bad)]).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn epub_attribute_carried_values_are_scrubbed() {
+        let opf = br##"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" xmlns:opf="http://www.idpf.org/2007/opf" unique-identifier="id" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="id">urn:x</dc:identifier><dc:title id="t1" opf:file-as="Sorted Title">Old Title</dc:title><meta refines="#t1" property="file-as">Sorted Title</meta><dc:creator id="c1" opf:file-as="Author, Old" opf:role="aut">Old Author</dc:creator><meta refines="#c1" property="file-as">Author, Old</meta><meta refines="#c1" property="alternate-script" xml:lang="ja">Old Script</meta><meta refines="#c1" property="role" scheme="marc:relators">aut</meta><meta name="author" content="Old Author"/><dc:subject opf:authority="BISAC" opf:term="FIC000000">Fiction</dc:subject></metadata><manifest/><spine/></package>"##;
+        let data = epub_with_opf(opf);
+        // Setting the artist drops its file-as attribute,
+        // refining file-as/alternate-script meta and the
+        // HTML-style author meta; the role refinement (not
+        // a value) stays.
+        let edited = edit_zip_doc(&data, &[TagEdit::set(TagField::Artist, "New Author")]).unwrap();
+        let opf = String::from_utf8(entry_bytes(&edited, "content.opf")).unwrap();
+        assert!(!opf.contains("Old Author"), "{opf}");
+        assert!(!opf.contains("Author, Old"), "{opf}");
+        assert!(!opf.contains("Old Script"), "{opf}");
+        assert!(opf.contains("property=\"role\""), "{opf}");
+        assert!(opf.contains("opf:role=\"aut\""), "{opf}");
+        // Removing the artist drops every refinement of it.
+        let edited = edit_zip_doc(&data, &[TagEdit::remove(TagField::Artist)]).unwrap();
+        let opf = String::from_utf8(entry_bytes(&edited, "content.opf")).unwrap();
+        assert!(!opf.contains("#c1"), "{opf}");
+        assert!(!opf.contains("Old Author"), "{opf}");
+        // All-tags strip empties the title and its carriers,
+        // and drops subject authority/term with the subject.
+        let mut removed = Vec::new();
+        let stripped = strip_zip_doc(
+            &data,
+            StripOptions {
+                exif: false,
+                comments: false,
+                all_tags: true,
+            },
+            &mut removed,
+        )
+        .unwrap();
+        let opf = String::from_utf8(entry_bytes(&stripped, "content.opf")).unwrap();
+        assert!(!opf.contains("Sorted Title"), "{opf}");
+        assert!(!opf.contains("Old Title"), "{opf}");
+        assert!(!opf.contains("FIC000000"), "{opf}");
+        assert!(!opf.contains("Old Author"), "{opf}");
+        // A self-closing creator expands without file-as.
+        let opf = br##"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" xmlns:opf="http://www.idpf.org/2007/opf" unique-identifier="id" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="id">urn:x</dc:identifier><dc:title>T</dc:title><dc:creator id="c1" opf:file-as="Author, Old"/></metadata><manifest/><spine/></package>"##;
+        let data = epub_with_opf(opf);
+        let edited = edit_zip_doc(&data, &[TagEdit::set(TagField::Artist, "New")]).unwrap();
+        let opf = String::from_utf8(entry_bytes(&edited, "content.opf")).unwrap();
+        assert!(!opf.contains("Author, Old"), "{opf}");
+        assert_eq!(
+            read_zip_doc_tags(&edited).unwrap().get(TagField::Artist),
+            Some("New")
+        );
+    }
+
+    #[test]
+    fn self_closing_metadata_parent_keeps_every_inserted_field() {
+        // EPUB: self-closing metadata, four inserted fields.
+        let opf = br##"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" unique-identifier="id" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"/><manifest/><spine/></package>"##;
+        let data = epub_with_opf(opf);
+        let edited = edit_zip_doc(
+            &data,
+            &[
+                TagEdit::set(TagField::Title, "T"),
+                TagEdit::set(TagField::Artist, "A"),
+                TagEdit::set(TagField::Genre, "G"),
+                TagEdit::set(TagField::Comment, "C"),
+            ],
+        )
+        .unwrap();
+        let tags = read_zip_doc_tags(&edited).unwrap();
+        assert_eq!(tags.get(TagField::Title), Some("T"));
+        assert_eq!(tags.get(TagField::Artist), Some("A"));
+        assert_eq!(tags.get(TagField::Genre), Some("G"));
+        assert_eq!(tags.get(TagField::Comment), Some("C"));
+        // ODF: self-closing office:meta.
+        let meta = br##"<?xml version="1.0"?><office:document-meta xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:meta="urn:oasis:names:tc:opendocument:xmlns:meta:1.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><office:meta/></office:document-meta>"##;
+        let data = zip_of(&[
+            (
+                "mimetype",
+                b"application/vnd.oasis.opendocument.text",
+                false,
+            ),
+            ("meta.xml", meta, true),
+        ]);
+        let edited = edit_zip_doc(
+            &data,
+            &[
+                TagEdit::set(TagField::Title, "T"),
+                TagEdit::set(TagField::Artist, "A"),
+                TagEdit::set(TagField::Genre, "G"),
+            ],
+        )
+        .unwrap();
+        let tags = read_zip_doc_tags(&edited).unwrap();
+        assert_eq!(tags.get(TagField::Title), Some("T"));
+        assert_eq!(tags.get(TagField::Artist), Some("A"));
+        assert_eq!(tags.get(TagField::Genre), Some("G"));
+        // OOXML: self-closing core root, fields across two
+        // namespaces (dc declared on the root by the edit).
+        let core = br##"<?xml version="1.0"?><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties"/>"##;
+        let data = zip_of(&[
+            ("docProps/core.xml", core, true),
+            ("word/document.xml", b"<w:document/>", true),
+        ]);
+        let edited = edit_zip_doc(
+            &data,
+            &[
+                TagEdit::set(TagField::Title, "T"),
+                TagEdit::set(TagField::Artist, "A"),
+                TagEdit::set(TagField::Genre, "G"),
+            ],
+        )
+        .unwrap();
+        let tags = read_zip_doc_tags(&edited).unwrap();
+        assert_eq!(tags.get(TagField::Title), Some("T"));
+        assert_eq!(tags.get(TagField::Artist), Some("A"));
+        assert_eq!(tags.get(TagField::Genre), Some("G"));
     }
 }

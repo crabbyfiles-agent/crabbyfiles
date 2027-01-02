@@ -33,8 +33,19 @@ AI-assisted. No new dependencies.
   self-extracting, hybrid-dialect and duplicate-metadata
   packages refuse rewrites by name (reads stay available
   where they cannot strand a stale copy); metadata XML is
-  bounded (size/elements/depth/attributes), DOCTYPE and
-  non-UTF-8/UTF-16 encodings refuse. Plain ZIP archives
+  bounded (size/elements/depth/attributes, namespace-URI
+  length; scopes are shared `Rc` chains so long URIs
+  cannot make parsing quadratic), DOCTYPE and
+  non-UTF-8/UTF-16 encodings refuse. Review hardening:
+  EPUB un-namespaced Dublin Core duplicates consolidate
+  with namespaced copies on edit/strip, a metadata parent
+  rebinding a prefix no longer swallows inserted fields,
+  OOXML part names match case-insensitively (case-variant
+  duplicates refuse), year edits never splice into or
+  store impossible/non-ISO dates, EPUB `opf:file-as` and
+  refining-meta value carriers are scrubbed with their
+  element, and every field inserted into a self-closing
+  metadata parent lands. Plain ZIP archives
   are not claimed. VM tests only; real-producer and
   Windows/macOS proof owed (docs/TESTING_BACKLOG.md).
 
