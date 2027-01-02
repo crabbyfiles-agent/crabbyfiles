@@ -6,6 +6,39 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Files: ASF/WMA/WMV embedded-metadata editing
+
+AI-assisted. No new dependencies.
+
+- ASF/WMA/WMV files now read/edit/batch-edit/strip embedded
+  metadata through the Properties dispatch (Details tab and
+  agent `files.properties`): Title/Artist/Comment in the
+  Content Description object, Album/Year/Track/Genre/
+  Composer as `WM/AlbumTitle`/`WM/Year`/`WM/TrackNumber`/
+  `WM/Genre`/`WM/Composer` Extended Content Description
+  attributes, with `WM/AlbumArtist`, legacy zero-based
+  `WM/Track`, `WM/GenreID` and plain-name alias read
+  fallbacks. Whole-file Metadata/Metadata Library copies of
+  an edited field are dropped so no stale copy shadows the
+  new value; per-stream records, unknown objects/records
+  (cover art included), copyright/rating, and the
+  data/index bytes after the header are preserved
+  byte-exact. Existing Padding absorbs header size changes
+  (payload zeroed on every rewrite); when the header must
+  grow or shrink the File Properties size field is patched.
+  Signed (Digital Signature), DRM-encrypted, broadcast,
+  duplicate-tag-object, size-lying, truncated,
+  marker-offset-unsafe and non-canonical-tag-object files
+  refuse rewrites by name (all-tags strip drops the
+  non-canonical copies instead); reads still work. Privacy
+  strip removes the tag/branding/script/marker objects
+  from either child list (all-tags), the comment
+  (comments), or `WM/Picture` (EXIF). Preview surfaces ASF
+  kind/duration/stream facts plus the tag fields, and the
+  preview handler routes ASF by stream type. VM tests only;
+  no real-producer or Windows Explorer proof yet
+  (TESTING_BACKLOG).
+
 ### Release dry run: packaging steps derived from promised assets
 
 AI-assisted. No new dependencies.

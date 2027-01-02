@@ -347,6 +347,21 @@ is not lost while they wait.
       a WAV file's Details fields and comments-only strip, on
       Linux VM and real Windows/macOS hardware.
 
+## Explorer ASF/WMA/WMV tag editing owed (2027-01-02, chief lane)
+- [ ] Real producer corpus: Windows Media Player/Encoder
+      WMA/WMV files (WM/Picture cover art, Metadata Library
+      records, markers/script commands, padding shapes),
+      ffmpeg ASF-muxer files (lowercase attribute names),
+      and DRM-protected/signed ASF samples (must refuse
+      rewrites untouched); edit/strip all eight Details
+      fields, verify playback/seeking and tag round-trip in
+      Windows Explorer, ffprobe/VLC and an independent
+      reader (exiftool), media packet bytes unchanged.
+- [ ] Live Properties dialog proof (Light/Dark/Glass)
+      editing a WMA file's and a WMV file's Details fields
+      and comments-only/all-tags strip, on Linux VM and
+      real Windows/macOS hardware.
+
 ## Explorer TIFF + SVG tag editing owed (2027-01-02, chief lane)
 - [ ] Real producer corpus: scanner/camera/Photoshop TIFF
       files (multi-page, tiled, JPEG-compressed strips,

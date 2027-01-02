@@ -57,6 +57,10 @@
 //!   `<title>`/`<desc>` plus Dublin Core/RDF metadata (span
 //!   edits only, drawing bytes untouched; DOCTYPE entities,
 //!   duplicate titles and non-UTF-8 encodings refused), and
+//!   ASF/WMA/WMV Content Description + Extended Content
+//!   Description objects ([`crate::asf_tags`]: padding
+//!   absorbs header size changes, unknown objects/records
+//!   byte-exact, signed/DRM files refused for rewrites), and
 //!   MP4/M4A/MOV iTunes-style `meta/ilst` atoms
 //!   ([`crate::mp4_tags`]: unknown atoms and boxes byte-exact,
 //!   `stco`/`co64` chunk offsets shifted with the rebuilt
@@ -1027,6 +1031,9 @@ pub enum TagFormat {
     Tiff,
     /// SVG `<title>`/`<desc>` and Dublin Core/RDF metadata.
     Svg,
+    /// ASF/WMA/WMV Content Description + Extended Content
+    /// Description objects.
+    Asf,
 }
 
 impl TagFormat {
@@ -1046,6 +1053,7 @@ impl TagFormat {
             TagFormat::Mp4 => "MP4/M4A iTunes atoms",
             TagFormat::Tiff => "TIFF tags",
             TagFormat::Svg => "SVG title/description",
+            TagFormat::Asf => "ASF/WMA/WMV content description",
         }
     }
 }
@@ -1229,6 +1237,8 @@ fn detect_tag_format(data: &[u8]) -> Option<TagFormat> {
         // Classic TIFF, plus BigTIFF (magic 43) so rewrites can
         // refuse it by name instead of "unknown format".
         Some(TagFormat::Tiff)
+    } else if crate::asf_tags::is_asf(data) {
+        Some(TagFormat::Asf)
     } else if is_svg_bytes(data) {
         Some(TagFormat::Svg)
     } else if crate::mp4_tags::is_mp4(data) {
@@ -10237,8 +10247,9 @@ pub fn read_tags_from_bytes(data: &[u8]) -> PropertiesResult<TagSet> {
         Some(TagFormat::Mp4) => crate::mp4_tags::read_mp4_tags(data),
         Some(TagFormat::Tiff) => read_tiff_tags(data),
         Some(TagFormat::Svg) => read_svg_tags(data),
+        Some(TagFormat::Asf) => crate::asf_tags::read_asf_tags(data),
         None => Err(PropertiesError::Unsupported(
-            "no editable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF/Ogg Vorbis/Ogg Opus/WAV/AIFF/AVI/MP4/TIFF/SVG only)"
+            "no editable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF/Ogg Vorbis/Ogg Opus/WAV/AIFF/AVI/MP4/TIFF/SVG/ASF only)"
                 .to_string(),
         )),
     }
@@ -10255,7 +10266,7 @@ pub fn edit_tags(
     let (data, meta) = read_for_tag_edit(path)?;
     let format = detect_tag_format(&data).ok_or_else(|| {
         PropertiesError::Unsupported(
-            "no editable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF/Ogg Vorbis/Ogg Opus/WAV/AIFF/AVI/MP4/TIFF/SVG only)"
+            "no editable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF/Ogg Vorbis/Ogg Opus/WAV/AIFF/AVI/MP4/TIFF/SVG/ASF only)"
                 .to_string(),
         )
     })?;
@@ -10272,6 +10283,7 @@ pub fn edit_tags(
         TagFormat::Mp4 => crate::mp4_tags::edit_mp4(&data, &edits)?,
         TagFormat::Tiff => edit_tiff(&data, &edits)?,
         TagFormat::Svg => edit_svg(&data, &edits)?,
+        TagFormat::Asf => crate::asf_tags::edit_asf(&data, &edits)?,
     };
     let bytes_before = data.len() as u64;
     let bytes_after = new_data.len() as u64;
@@ -10340,7 +10352,7 @@ pub fn strip_metadata(
     let (data, meta) = read_for_tag_edit(path)?;
     let format = detect_tag_format(&data).ok_or_else(|| {
         PropertiesError::Unsupported(
-            "no strippable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF/Ogg Vorbis/Ogg Opus/WAV/AIFF/AVI/MP4/TIFF/SVG only)"
+            "no strippable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF/Ogg Vorbis/Ogg Opus/WAV/AIFF/AVI/MP4/TIFF/SVG/ASF only)"
                 .to_string(),
         )
     })?;
@@ -10490,6 +10502,7 @@ pub fn strip_metadata(
         TagFormat::Mp4 => crate::mp4_tags::strip_mp4(&data, options, &mut removed)?,
         TagFormat::Tiff => strip_tiff(&data, options, &mut removed)?,
         TagFormat::Svg => strip_svg(&data, options, &mut removed)?,
+        TagFormat::Asf => crate::asf_tags::strip_asf(&data, options, &mut removed)?,
     };
     let bytes_before = data.len() as u64;
     let bytes_after = new_data.len() as u64;
