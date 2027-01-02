@@ -91,6 +91,78 @@ class DryRunTests(unittest.TestCase):
             self.assertIsNone(steps, bad)
             self.assertIn(bad[0], error)
 
+    def test_completeness_floor_and_malformed_zip_rows_refused(self):
+        def notes(rows):
+            return "\n".join(f"| `{row}` | contents |"
+                             for row in rows)
+
+        full = ["crabbyfiles-0.2.0-setup.exe",
+                "crabbyfiles-0.2.0-windows-x64.zip",
+                "crabbyfiles-linux-x86_64.zip",
+                "crabbyfiles-macos-arm64.zip",
+                "SHA256SUMS.txt"]
+        # Extra arches beside the floor still succeed: macOS
+        # x86_64 next to arm64 is the #3285 shape.
+        want, error = dry.expected_assets(
+            notes(full + ["crabbyfiles-macos-x86_64.zip"]),
+            "0.2.0", False)
+        self.assertIsNone(error)
+        self.assertIn("crabbyfiles-macos-x86_64.zip", want)
+        self.assertEqual(len(want), 4)
+        # Any single arch satisfies its platform's floor.
+        want, error = dry.expected_assets(
+            notes([row.replace("linux-x86_64", "linux-aarch64")
+                   for row in full]), "0.2.0", False)
+        self.assertIsNone(error)
+        # A dropped platform row refuses by platform name
+        # instead of shrinking the release green.
+        for dropped in ("linux", "macos", "windows"):
+            rows = [row for row in full if dropped not in row]
+            want, error = dry.expected_assets(
+                notes(rows), "0.2.0", False)
+            self.assertIsNone(want, dropped)
+            self.assertIn(dropped, error)
+        rows = [row for row in full
+                if "linux" not in row and "macos" not in row]
+        want, error = dry.expected_assets(notes(rows), "0.2.0",
+                                          False)
+        self.assertIsNone(want)
+        self.assertIn("linux", error)
+        self.assertIn("macos", error)
+        # A near-zip row beside the correct rows refuses by
+        # name instead of being silently dropped: the asset it
+        # appears to promise would never be packaged.
+        for malformed in ("crabbyfiles-macos-x86_64.zip ",
+                          "crabbyfiles-macos-x86_64.ZIP",
+                          "crabbyfiles-macos-x86_64.zip.bak"):
+            want, error = dry.expected_assets(
+                notes(full + [malformed]), "0.2.0", False)
+            self.assertIsNone(want, malformed)
+            self.assertIn(repr(malformed), error)
+        # packaging_steps enforces the same floor and malformed
+        # refusal on its own, so no caller can derive steps for
+        # a platform-missing or near-zip promised set.
+        fix, stub = Path("/fix"), Path("/fix/stub-bin/crabbyfiles")
+        env = {"CRABBY_ALLOW_STUB_BINARIES": "1"}
+        for bad, named in (
+                (["crabbyfiles-0.2.0-windows-x64.zip",
+                  "crabbyfiles-macos-arm64.zip"], "linux"),
+                (["crabbyfiles-0.2.0-windows-x64.zip",
+                  "crabbyfiles-linux-x86_64.zip"], "macos"),
+                (["crabbyfiles-0.2.0-windows-x64.zip",
+                  "crabbyfiles-linux-x86_64.zip",
+                  "crabbyfiles-macos-x86_64.zip "],
+                 "crabbyfiles-macos-x86_64.zip "),
+                (["crabbyfiles-0.2.0-windows-x64.zip",
+                  "crabbyfiles-linux-x86_64.zip",
+                  "crabbyfiles-macos-arm64.zip",
+                  "crabbyfiles-macos-x86_64.ZIP"],
+                 "crabbyfiles-macos-x86_64.ZIP")):
+            steps, error = dry.packaging_steps(fix, stub, bad,
+                                               "0.2.0", env)
+            self.assertIsNone(steps, bad)
+            self.assertIn(named, error)
+
     def test_timeout_is_fail_not_traceback_and_keep_prints_path(self):
         class FakeProc:
             stdout = io.BytesIO(b"")

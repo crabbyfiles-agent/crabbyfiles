@@ -17,8 +17,14 @@ AI-assisted. No new dependencies.
   beside arm64, Linux aarch64 beside x86_64) packages it in
   the dry run without a harness edit. A promised zip with no
   known packager, a duplicate row, or a non-canonical arch
-  spelling refuses by name. Stub binaries only; no real
-  macOS/Linux/Windows hardware proof is claimed by this.
+  spelling refuses by name. Derivation keeps a completeness
+  floor under the notes: at least one canonical zip per known
+  platform (Linux/macOS/Windows) must be promised, and a
+  near-zip table row that is not an exact zip name (trailing
+  space, `.ZIP`) refuses by name, so a dropped or mistyped
+  asset row cannot pass the dry run green. Stub binaries
+  only; no real macOS/Linux/Windows hardware proof (including
+  no real Intel Mac) is claimed by this.
 
 ### Explorer: AIFF/AIFC and AVI embedded-metadata editing
 

@@ -15,7 +15,10 @@ before Chief publishes:
        derived from that asset list, so promising another arch
        of a known platform -- e.g. macOS x86_64 beside arm64 --
        packages it without editing this harness; a promised zip
-       with no known packager refuses by name)
+       with no known packager, a near-zip row that is not an
+       exact zip name, or a known platform with no promised zip
+       at all refuses by name, so a dropped or mistyped table
+       row cannot pass green)
     -> dist/ contains exactly the zip asset names promised in
        docs/releases/v0.2.0-draft-notes.md (setup.exe is
        conditional there; --with-setup adds a stub installer)
@@ -113,31 +116,6 @@ def read_bounded(path):
         os.close(fd)
 
 
-def expected_assets(notes_text, version, with_setup):
-    """Zip asset names promised in the draft-notes asset table.
-
-    Table rows look like: | `crabbyfiles-linux-x86_64.zip` | ... |
-    The setup.exe row is conditional in the notes, so it is only
-    expected with --with-setup. SHA256SUMS.txt must be promised.
-    """
-    names = []
-    for line in notes_text.splitlines():
-        match = re.match(r"\|\s*`([^`]+)`\s*\|", line)
-        if match:
-            names.append(match.group(1))
-    zips = sorted(n for n in names if n.endswith(".zip"))
-    if "SHA256SUMS.txt" not in names:
-        return None, "draft notes asset table does not promise SHA256SUMS.txt"
-    if not zips:
-        return None, "draft notes asset table promises no zip assets"
-    setup = f"crabbyfiles-{version}-setup.exe"
-    if with_setup:
-        if setup not in names:
-            return None, f"draft notes do not promise {setup}"
-        zips.append(setup)
-    return sorted(zips), None
-
-
 # Canonical asset-name arch spellings per platform: exactly the
 # names the package-zip scripts write. Alias spellings the
 # scripts accept as input (linux amd64/arm64) are not asset
@@ -147,6 +125,84 @@ _ZIP_STEP_PATTERNS = (
     ("linux", re.compile(r"^crabbyfiles-linux-(x86_64|aarch64)\.zip$")),
     ("macos", re.compile(r"^crabbyfiles-macos-(arm64|x86_64)\.zip$")),
 )
+
+# Every platform a release must ship: deriving packaging steps
+# from the notes must not let a dropped table row shrink the
+# release, so at least one canonical zip per known platform is
+# a floor under the promised set, however many extra arches of
+# a platform the notes also promise.
+KNOWN_PLATFORMS = ("linux", "macos", "windows")
+
+
+def _zip_platform(name, version):
+    """Platform of a canonical zip asset name, else None."""
+    if name == f"crabbyfiles-{version}-windows-x64.zip":
+        return "windows"
+    for platform, pattern in _ZIP_STEP_PATTERNS:
+        if pattern.match(name):
+            return platform
+    return None
+
+
+def _completeness_error(names, version):
+    """Refusal when a known platform has no promised zip."""
+    promised = {_zip_platform(name, version) for name in names}
+    missing = [p for p in KNOWN_PLATFORMS if p not in promised]
+    if not missing:
+        return None
+    return ("draft notes asset table promises no zip asset for "
+            f"platform(s) {', '.join(missing)}; at least one "
+            "canonical zip per known platform "
+            f"({'/'.join(KNOWN_PLATFORMS)}) is required, so a "
+            "dropped table row cannot shrink the release")
+
+
+def _malformed_zip_error(name):
+    """Refusal for a row that purports to name a zip asset but
+    is not an exact zip name (trailing space, .ZIP, .zip.bak):
+    silently dropping it would let the notes appear to promise
+    an asset nothing packages or compares."""
+    if ".zip" in name.casefold() and not name.endswith(".zip"):
+        return (f"draft notes asset table row {name!r} looks "
+                "like a zip asset but is not an exact zip name; "
+                "fix the row instead of silently dropping the "
+                "asset it appears to promise")
+    return None
+
+
+def expected_assets(notes_text, version, with_setup):
+    """Zip asset names promised in the draft-notes asset table.
+
+    Table rows look like: | `crabbyfiles-linux-x86_64.zip` | ... |
+    The setup.exe row is conditional in the notes, so it is only
+    expected with --with-setup. SHA256SUMS.txt must be promised,
+    every known platform must promise at least one canonical
+    zip, and a near-zip row refuses by name instead of being
+    silently dropped.
+    """
+    names = []
+    for line in notes_text.splitlines():
+        match = re.match(r"\|\s*`([^`]+)`\s*\|", line)
+        if match:
+            names.append(match.group(1))
+    for name in names:
+        error = _malformed_zip_error(name)
+        if error:
+            return None, error
+    zips = sorted(n for n in names if n.endswith(".zip"))
+    if "SHA256SUMS.txt" not in names:
+        return None, "draft notes asset table does not promise SHA256SUMS.txt"
+    if not zips:
+        return None, "draft notes asset table promises no zip assets"
+    error = _completeness_error(zips, version)
+    if error:
+        return None, error
+    setup = f"crabbyfiles-{version}-setup.exe"
+    if with_setup:
+        if setup not in names:
+            return None, f"draft notes do not promise {setup}"
+        zips.append(setup)
+    return sorted(zips), None
 
 
 def packaging_steps(fix, stub, want, version, stub_env):
@@ -161,31 +217,44 @@ def packaging_steps(fix, stub, want, version, stub_env):
     """
     steps = []
     seen = set()
+    setup = f"crabbyfiles-{version}-setup.exe"
     for name in want:
+        error = _malformed_zip_error(name)
+        if error:
+            return None, error
         if not name.endswith(".zip"):
-            continue
+            # setup.exe is the one promised non-zip asset, and
+            # the caller stubs it; anything else in the promised
+            # set has no packager and must not pass silently.
+            if name == setup:
+                continue
+            return None, (f"draft notes promise asset {name} "
+                          "with no known packaging step; teach "
+                          "release-dry-run.py its packager first")
         if name in seen:
             return None, f"draft notes promise {name} more than once"
         seen.add(name)
-        if name == f"crabbyfiles-{version}-windows-x64.zip":
+        platform = _zip_platform(name, version)
+        if platform is None:
+            return None, (f"draft notes promise zip asset {name} "
+                          "with no known packaging step; teach "
+                          "release-dry-run.py its packager first")
+        if platform == "windows":
             steps.append(
                 (["bash", str(fix / "packaging/windows/package-zip.sh")],
                  dict(stub_env, SKIP_BUILD="1")))
             continue
-        for platform, pattern in _ZIP_STEP_PATTERNS:
-            match = pattern.match(name)
-            if match:
-                steps.append(
-                    (["sh",
-                      str(fix / f"packaging/{platform}/package-zip.sh"),
-                      str(stub), match.group(1)], stub_env))
-                break
-        else:
-            return None, (f"draft notes promise zip asset {name} "
-                          "with no known packaging step; teach "
-                          "release-dry-run.py its packager first")
-    if not steps:
-        return None, "no zip assets to package"
+        pattern = dict(_ZIP_STEP_PATTERNS)[platform]
+        steps.append(
+            (["sh",
+              str(fix / f"packaging/{platform}/package-zip.sh"),
+              str(stub), pattern.match(name).group(1)], stub_env))
+    # Completeness floor, enforced again here so deriving steps
+    # can never package a release missing a whole platform even
+    # if a caller bypasses expected_assets.
+    error = _completeness_error(seen, version)
+    if error:
+        return None, error
     return steps, None
 
 
