@@ -191,7 +191,7 @@ def facade_catalog_pin(root):
         return None
     values = _assert_values(
         read_text_bounded(path),
-        r"const CATALOG_PIN: usize = (\d+);")
+        r"const CATALOG_PIN: usize = (\d[\d_]*);")
     return values.pop() if len(values) == 1 else None
 
 
@@ -206,6 +206,13 @@ def registry_honesty_problems(root, size):
     in README/ARCHITECTURE until that record changes."""
     problems = []
     pin = facade_catalog_pin(root)
+    if pin is None and (root / "crates/crabby-agent/src/apps.rs").exists():
+        # Fail closed, mirroring catalog_size: an existing
+        # apps.rs with a missing/contradictory pin must not
+        # silently skip every pin check below.
+        problems.append(
+            "facade CATALOG_PIN missing or contradictory in "
+            "crates/crabby-agent/src/apps.rs")
     docs = {}
     for label, rel in (("README", "README.md"),
                        ("ARCHITECTURE", "docs/ARCHITECTURE.md")):
@@ -219,8 +226,8 @@ def registry_honesty_problems(root, size):
                 "docs/DISTRO.md records no green QEMU run "
                 "observed yet")
         if pin is not None:
-            for pattern in (r"([0-9,]+) facade descriptors",
-                            r"facade (?:catalog )?pin ([0-9,]+)"):
+            for pattern in (r"([0-9][0-9,]{0,11}) facade descriptors",
+                            r"facade (?:catalog )?pin ([0-9][0-9,]{0,11})"):
                 for n in re.findall(pattern, text):
                     if _num(n) != pin:
                         problems.append(
@@ -1136,7 +1143,7 @@ def _num(text):
     # A several-thousand-digit claim must be a listed drift
     # (never equal to a real count), not a ValueError from
     # int()'s digit-conversion limit crashing the checker.
-    digits = text.replace(",", "")
+    digits = text.replace(",", "").replace("_", "")
     return int(digits) if len(digits) <= 12 else -1
 
 
@@ -2003,6 +2010,26 @@ def self_test():
             "3 in the bus\n")
         problems = registry_honesty_problems(honesty, 3)
         assert len(problems) == 4, problems
+        # Missing or contradictory pin in an existing apps.rs
+        # fails closed instead of skipping the pin checks;
+        # the underscore literal form still parses.
+        (honesty / "README.md").write_text(
+            "count unreconciled: 9 facade descriptors vs "
+            "3 in the bus\n")
+        (honesty / "docs/ARCHITECTURE.md").write_text(
+            "facade pin 9 descriptors, bus asserts 3 typed "
+            "actions, unreconciled\n")
+        (agent_src / "apps.rs").write_text("// pin removed\n")
+        problems = registry_honesty_problems(honesty, 3)
+        assert len(problems) == 1, problems
+        (agent_src / "apps.rs").write_text(
+            "const CATALOG_PIN: usize = 9;\n"
+            "const CATALOG_PIN: usize = 8;\n")
+        problems = registry_honesty_problems(honesty, 3)
+        assert len(problems) == 1, problems
+        (agent_src / "apps.rs").write_text(
+            "const CATALOG_PIN: usize = 0_9;\n")
+        assert registry_honesty_problems(honesty, 3) == []
         download = (
             "\n## Download\n\n`crabbyfiles-0.2.0-windows-x64.zip`"
             " `crabbyfiles-linux-x86_64.zip`"
