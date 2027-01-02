@@ -15,7 +15,13 @@
 //!   four shared fields and fill gaps from XMP
 //!   (`photoshop:Headline`/`DateCreated` are read fallbacks,
 //!   dropped on rewrite so they cannot resurrect). Editing
-//!   keeps every existing container in sync; a bare file
+//!   keeps every existing container in sync for the edited
+//!   fields; unedited fields stay in their own container
+//!   (reads merge, so an oversized EXIF value is never
+//!   silently truncated by an unrelated edit — read values
+//!   cap at 4096 chars and a seeded XMP copy carries the
+//!   capped form while the EXIF entry stays byte-exact).
+//!   A bare file
 //!   gains an `EXIF` chunk for EXIF fields and an `XMP `
 //!   chunk only when a field EXIF cannot hold is set (seeded
 //!   with the full desired state). Creating metadata in a
@@ -36,9 +42,16 @@
 //!   eight fields live in the XMP application extension
 //!   (`XMP Data`/`XMP`, raw packet plus the 258-byte magic
 //!   trailer; the sub-blocked form some writers produce is
-//!   also read). Reads prefer the comment extension for
-//!   Comment and fill gaps from XMP. Editing keeps both in
-//!   sync; a bare file gains a comment extension for a
+//!   also read, whatever its first sub-block size, as is a
+//!   whitespace-prefixed raw packet). Reads prefer the
+//!   comment extension for Comment and fill gaps from XMP.
+//!   Editing keeps both in sync (a comment past the
+//!   4096-char read cap seeds the capped form into XMP
+//!   while the comment extension stays byte-exact;
+//!   duplicate comment extensions that disagree refuse an
+//!   edit that does not itself touch Comment, and a GIF
+//!   with no image descriptor refuses edits); a bare file
+//!   gains a comment extension for a
 //!   Comment-only edit and an XMP extension when any other
 //!   field is set (seeded with the full desired state), and
 //!   a GIF87a header is upgraded to GIF89a when an extension
@@ -50,9 +63,12 @@
 //!   extensions and oversized/non-UTF-8 XMP refuse rewrites
 //!   by name.
 //!
-//! `Track` totals (`N/M`) refuse in both formats: the only
-//! home for Track is `xmpDM:trackNumber`, a bare integer.
-//! Year must be a real `YYYY[-MM[-DD]]` date in both.
+//! `Track` totals (`N/M`) and Track values past the u32
+//! range `xmpDM:trackNumber` can round-trip refuse in both
+//! formats. Year must be a real `YYYY[-MM[-DD]]` date in
+//! both; an impossible XMP date (Feb 30) reads as year-only
+//! rather than poisoning unrelated edits, and an unedited
+//! CreateDate stamp keeps its time of day across sync edits.
 //!
 //! Privacy strip follows the JPEG semantics: EXIF strip
 //! removes the metadata containers (WebP `EXIF`+`XMP `, GIF
@@ -61,7 +77,12 @@
 //! all-tags strip additionally removes the ICC profile
 //! (WebP `ICCP`, GIF `ICCRGBG1012`) and, for GIF, comment
 //! and plain-text extensions. `VP8X` feature flags are
-//! cleared to match whatever remains.
+//! recomputed from chunk presence (ICC/EXIF/XMP, alpha from
+//! `ALPH`/VP8L-alpha including inside `ANMF`, animation
+//! from `ANIM`/`ANMF`) on every `VP8X` copy. Container
+//! strip deliberately does not validate image structure:
+//! removing metadata from a malformed file must stay
+//! possible even when editing it would refuse.
 
 use crate::properties::{
     exif_tiff_apply, exif_tiff_fields, xmp_packet_fields, xmp_packet_rewrite, PropertiesError,
@@ -87,8 +108,16 @@ const EXIF_FIELDS: [TagField; 4] = [
 ];
 /// Cap on WebP chunks / GIF blocks walked: empty chunks must
 /// not amplify a hostile file into unbounded allocations.
+/// GIF gets the same 100k cap as WebP chunks (a minimal GIF
+/// extension block is 3 bytes, so a ~300 KiB hostile file
+/// already reaches it; the previous 1,000,000 let a ~3 MiB
+/// file force a million block allocations). Lenient
+/// read/preview parses additionally skip copying unmanaged
+/// block bytes, so the cap there bounds only the block
+/// table, not per-block heap copies. A real animation past
+/// 100k blocks refuses rewrites by name.
 const MAX_WEBP_CHUNKS: usize = 100_000;
-const MAX_GIF_BLOCKS: usize = 1_000_000;
+const MAX_GIF_BLOCKS: usize = 100_000;
 /// Comment payload retained for reading (values are capped
 /// at 4096 chars on display; the raw block is preserved
 /// byte-exact regardless).
@@ -169,6 +198,21 @@ fn validate_edits(edits: &[TagEdit], format: &str) -> PropertiesResult<()> {
                 return Err(unsupported(format!(
                     "{format} Track total (N/M) editing (xmpDM:trackNumber holds a bare \
                      integer; set the track number alone)"
+                )));
+            }
+            TagField::Track
+                if value.is_empty()
+                    || value.len() > 10
+                    || !value.bytes().all(|c| c.is_ascii_digit())
+                    || value.parse::<u32>().is_err() =>
+            {
+                // Refuse anything xmpDM:trackNumber cannot
+                // round-trip (the reader drops non-u32 values
+                // as absent, so writing one would silently
+                // lose the edit).
+                return Err(invalid(format!(
+                    "Track for {format} must be a bare integer that fits u32 \
+                     (xmpDM:trackNumber), got {value:?}"
                 )));
             }
             TagField::Year => {
@@ -267,6 +311,12 @@ fn parse_webp_chunks(
 ) -> PropertiesResult<WebpFile> {
     let mut chunks = Vec::new();
     let mut pos = 12usize;
+    // Set when a final odd chunk's zero pad byte sits just
+    // past the declared RIFF end: that byte is the pad, not
+    // trailer, so a rewrite consumes it into the container
+    // instead of adding a fresh pad ahead of it and growing
+    // the file. A nonzero byte there is trailer and stays.
+    let mut pad_past_riff = false;
     while pos + 8 <= limit {
         let id: [u8; 4] = data[pos..pos + 4].try_into().unwrap();
         let len = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as usize;
@@ -296,6 +346,7 @@ fn parse_webp_chunks(
         pos = body_end + (len % 2);
         if pos > limit {
             pos = limit;
+            pad_past_riff = len % 2 == 1 && data.get(limit) == Some(&0);
         }
     }
     if strict && pos < limit {
@@ -305,9 +356,17 @@ fn parse_webp_chunks(
             limit - pos
         )));
     }
+    let (trailing, outside_riff_len) = if pad_past_riff && pos == limit {
+        (
+            data[limit + 1..].to_vec(),
+            outside_riff_len.saturating_sub(1),
+        )
+    } else {
+        (data[pos..].to_vec(), outside_riff_len)
+    };
     Ok(WebpFile {
         chunks,
-        trailing: data[pos..].to_vec(),
+        trailing,
         outside_riff_len,
     })
 }
@@ -523,14 +582,94 @@ fn webp_ensure_vp8x(webp: &mut WebpFile) -> PropertiesResult<()> {
     Ok(())
 }
 
-/// Recompute the ICC/EXIF/XMP feature bits from chunk
-/// presence; alpha, animation and reserved bits are kept.
+/// Alpha evidence in one image payload: `Some(true)` when
+/// an `ALPH` chunk or a VP8L alpha-used bit is present,
+/// `Some(false)` when every image chunk is readable and
+/// none carries alpha, `None` when a header is too short or
+/// an `ANMF` sub-chunk walk cannot complete (absence cannot
+/// be proven, so the existing flag bit is kept).
+fn webp_alpha_evidence(webp: &WebpFile) -> Option<bool> {
+    fn vp8l_alpha(body: &[u8]) -> Option<bool> {
+        if body.len() < 5 || body[0] != 0x2F {
+            return None;
+        }
+        let bits = u32::from_le_bytes(body[1..5].try_into().unwrap());
+        Some(bits & (1 << 28) != 0)
+    }
+    let mut unknown = false;
+    for chunk in &webp.chunks {
+        match &chunk.id {
+            b"ALPH" => return Some(true),
+            b"VP8L" => match vp8l_alpha(&chunk.body) {
+                Some(true) => return Some(true),
+                Some(false) => {}
+                None => unknown = true,
+            },
+            b"ANMF" => {
+                // 16-byte frame header, then sub-chunks
+                // (ALPH / VP8 / VP8L) in chunk form.
+                let mut pos = 16usize;
+                if chunk.body.len() < pos {
+                    unknown = true;
+                    continue;
+                }
+                while pos + 8 <= chunk.body.len() {
+                    let id: [u8; 4] = chunk.body[pos..pos + 4].try_into().unwrap();
+                    let len = u32::from_le_bytes(chunk.body[pos + 4..pos + 8].try_into().unwrap())
+                        as usize;
+                    let Some(end) = pos
+                        .checked_add(8)
+                        .and_then(|start| start.checked_add(len))
+                        .filter(|end| *end <= chunk.body.len())
+                    else {
+                        unknown = true;
+                        break;
+                    };
+                    match &id {
+                        b"ALPH" => return Some(true),
+                        b"VP8L" => match vp8l_alpha(&chunk.body[pos + 8..end]) {
+                            Some(true) => return Some(true),
+                            Some(false) => {}
+                            None => unknown = true,
+                        },
+                        _ => {}
+                    }
+                    pos = end + (len % 2);
+                }
+                if pos < chunk.body.len()
+                    && pos + 8 > chunk.body.len()
+                    && chunk.body.len() - pos > 1
+                {
+                    // Leftover bytes that are not a whole
+                    // sub-chunk (a lone pad byte is fine).
+                    unknown = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if unknown {
+        None
+    } else {
+        Some(false)
+    }
+}
+
+/// Recompute the feature bits from chunk presence on every
+/// `VP8X` copy (a duplicate VP8X must not keep a stale flag
+/// after strip; edits refuse duplicates earlier): ICC/EXIF/
+/// XMP from their chunks, animation from `ANIM`/`ANMF`
+/// presence (set and cleared), alpha from `ALPH`/VP8L-alpha
+/// evidence (kept when evidence is unreadable). Reserved
+/// bits are kept.
 fn webp_finalize_flags(webp: &mut WebpFile) {
     let has = |id: &[u8; 4]| webp.chunks.iter().any(|c| &c.id == id);
     let (icc, exif, xmp) = (has(b"ICCP"), has(b"EXIF"), has(b"XMP "));
-    if let Some(vp8x) = webp.chunks.iter_mut().find(|c| &c.id == b"VP8X") {
+    let animation = has(b"ANIM") || has(b"ANMF");
+    let alpha = webp_alpha_evidence(webp);
+    for vp8x in webp.chunks.iter_mut().filter(|c| &c.id == b"VP8X") {
         if let Some(flags) = vp8x.body.first_mut() {
-            *flags &= !(VP8X_FLAG_ICC | VP8X_FLAG_EXIF | VP8X_FLAG_XMP);
+            *flags &= !(VP8X_FLAG_ICC | VP8X_FLAG_EXIF | VP8X_FLAG_XMP | VP8X_FLAG_ANIMATION);
             if icc {
                 *flags |= VP8X_FLAG_ICC;
             }
@@ -540,29 +679,102 @@ fn webp_finalize_flags(webp: &mut WebpFile) {
             if xmp {
                 *flags |= VP8X_FLAG_XMP;
             }
+            if animation {
+                *flags |= VP8X_FLAG_ANIMATION;
+            }
+            match alpha {
+                Some(true) => *flags |= VP8X_FLAG_ALPHA,
+                Some(false) => *flags &= !VP8X_FLAG_ALPHA,
+                None => {}
+            }
         }
     }
 }
 
-/// Effective EXIF edits that bring the EXIF container to
-/// the desired state for its four fields.
-fn exif_effective_edits(desired: &[(TagField, String)]) -> Vec<TagEdit> {
+/// Effective EXIF edits seeding a newly created EXIF
+/// container with the desired state for its four fields.
+/// (An existing container receives only the fields the user
+/// actually edited, so unedited entries — including values
+/// past the read cap — stay byte-exact.)
+fn exif_seed_edits(desired: &[(TagField, String)], edits: &[TagEdit]) -> Vec<TagEdit> {
     EXIF_FIELDS
         .iter()
         .map(|field| match desired.iter().find(|(f, _)| f == field) {
+            // An EXIF stamp is always a full date: seeding a
+            // year-only / year-month Year the user did not
+            // edit would invent a month/day and change the
+            // precision reads report. Partial Years stay in
+            // XMP until the user edits Year itself.
+            Some((_, value))
+                if *field == TagField::Year
+                    && value.len() < 10
+                    && !edits.iter().any(|e| e.field == TagField::Year) =>
+            {
+                TagEdit::remove(*field)
+            }
             Some((_, value)) => TagEdit::set(*field, value.clone()),
             None => TagEdit::remove(*field),
         })
         .collect()
 }
 
+/// Splice replacement metadata into the chunk list without
+/// cloning an unchanged container: `Some(body)` replaces
+/// every copy of that chunk (appended after the image data,
+/// EXIF then XMP), `Some(None)` removes every copy, and
+/// `None` keeps the existing chunk in place, consolidating
+/// identical duplicates to the first copy. Existing bodies
+/// are only ever borrowed before this point, so the
+/// metadata size caps are checked before any copy of an
+/// oversized EXIF/XMP body could be made.
+fn webp_replace_metadata(
+    webp: &mut WebpFile,
+    new_exif: Option<Option<Vec<u8>>>,
+    new_xmp: Option<Option<Vec<u8>>>,
+    ensure_vp8x: bool,
+) -> PropertiesResult<()> {
+    let mut kept_exif = false;
+    let mut kept_xmp = false;
+    webp.chunks.retain(|c| {
+        if &c.id == b"EXIF" {
+            if new_exif.is_some() || kept_exif {
+                return false;
+            }
+            kept_exif = true;
+        }
+        if &c.id == b"XMP " {
+            if new_xmp.is_some() || kept_xmp {
+                return false;
+            }
+            kept_xmp = true;
+        }
+        true
+    });
+    let creates = matches!(&new_exif, Some(Some(_))) || matches!(&new_xmp, Some(Some(_)));
+    if ensure_vp8x && (kept_exif || kept_xmp || creates) {
+        webp_ensure_vp8x(webp)?;
+    }
+    if let Some(Some(body)) = new_exif {
+        webp.chunks.push(WebpChunk { id: *b"EXIF", body });
+    }
+    if let Some(Some(body)) = new_xmp {
+        webp.chunks.push(WebpChunk { id: *b"XMP ", body });
+    }
+    webp_finalize_flags(webp);
+    Ok(())
+}
+
 pub(crate) fn edit_webp(data: &[u8], edits: &[TagEdit]) -> PropertiesResult<Vec<u8>> {
     validate_edits(edits, "WebP")?;
     let mut webp = parse_webp(data, true)?;
     webp_validate_structure(&webp)?;
-    let exif_existing = webp_unique_body(&webp, b"EXIF")?.map(<[u8]>::to_vec);
-    let xmp_existing = webp_unique_body(&webp, b"XMP ")?.map(<[u8]>::to_vec);
+    // Borrowed, not cloned: exif_tiff_apply /
+    // xmp_packet_rewrite check their size caps on the slice
+    // before copying anything.
+    let exif_existing = webp_unique_body(&webp, b"EXIF")?;
+    let xmp_existing = webp_unique_body(&webp, b"XMP ")?;
     let desired = desired_state(&webp_fields(&webp), edits);
+    let year_edited = edits.iter().any(|e| e.field == TagField::Year);
 
     let touches_exif = edits.iter().any(|e| EXIF_FIELDS.contains(&e.field));
     let sets_exif = edits
@@ -572,20 +784,23 @@ pub(crate) fn edit_webp(data: &[u8], edits: &[TagEdit]) -> PropertiesResult<Vec<
         .iter()
         .any(|e| !EXIF_FIELDS.contains(&e.field) && e.value.is_some());
 
-    // EXIF container: update in place when present and an
-    // EXIF field is edited; create when an EXIF field is set
-    // on a file without one. An Album-only edit never touches
-    // (or is blocked by) a corrupt EXIF chunk.
+    // EXIF container: when present and an EXIF field is
+    // edited, apply only the edited fields (unedited entries
+    // stay byte-exact); create seeded with the full desired
+    // state when an EXIF field is set on a file without one.
+    // An Album-only edit never touches (or is blocked by) a
+    // corrupt or oversized EXIF chunk.
     let new_exif: Option<Option<Vec<u8>>> = if exif_existing.is_some() && touches_exif {
-        Some(exif_tiff_apply(
-            exif_existing.as_deref(),
-            &exif_effective_edits(&desired),
-            "WebP",
-        )?)
+        let edited: Vec<TagEdit> = edits
+            .iter()
+            .filter(|e| EXIF_FIELDS.contains(&e.field))
+            .cloned()
+            .collect();
+        Some(exif_tiff_apply(exif_existing, &edited, "WebP")?)
     } else if exif_existing.is_none() && sets_exif {
         Some(exif_tiff_apply(
             None,
-            &exif_effective_edits(&desired),
+            &exif_seed_edits(&desired, edits),
             "WebP",
         )?)
     } else {
@@ -596,12 +811,18 @@ pub(crate) fn edit_webp(data: &[u8], edits: &[TagEdit]) -> PropertiesResult<Vec<
     // hold, seeded with the full desired state.
     let new_xmp: Option<Option<Vec<u8>>> = if xmp_existing.is_some() {
         Some(Some(xmp_packet_rewrite(
-            xmp_existing.as_deref(),
+            xmp_existing,
             &desired,
             "WebP",
+            year_edited,
         )?))
     } else if sets_xmp_only {
-        Some(Some(xmp_packet_rewrite(None, &desired, "WebP")?))
+        Some(Some(xmp_packet_rewrite(
+            None,
+            &desired,
+            "WebP",
+            year_edited,
+        )?))
     } else {
         None
     };
@@ -609,21 +830,7 @@ pub(crate) fn edit_webp(data: &[u8], edits: &[TagEdit]) -> PropertiesResult<Vec<
         // Removal-only edit with no container to remove from.
         return Ok(data.to_vec());
     }
-    let final_exif = new_exif.unwrap_or(exif_existing);
-    let final_xmp = new_xmp.unwrap_or(xmp_existing);
-    webp.chunks.retain(|c| &c.id != b"EXIF" && &c.id != b"XMP ");
-    if final_exif.is_some() || final_xmp.is_some() {
-        webp_ensure_vp8x(&mut webp)?;
-    }
-    // Metadata after the image data, EXIF then XMP (spec
-    // order); unknown chunks keep their relative order.
-    if let Some(body) = final_exif {
-        webp.chunks.push(WebpChunk { id: *b"EXIF", body });
-    }
-    if let Some(body) = final_xmp {
-        webp.chunks.push(WebpChunk { id: *b"XMP ", body });
-    }
-    webp_finalize_flags(&mut webp);
+    webp_replace_metadata(&mut webp, new_exif, new_xmp, true)?;
     write_webp(&webp)
 }
 
@@ -644,12 +851,15 @@ pub(crate) fn strip_webp(
             count(&webp, b"XMP "),
             count(&webp, b"ICCP"),
         );
+        // Every VP8X copy counts: a duplicate second VP8X
+        // keeping a stale metadata flag after the chunks go
+        // is still a stale flag to clear.
         let stale_flags = webp
             .chunks
             .iter()
-            .find(|c| &c.id == b"VP8X")
-            .and_then(|c| c.body.first().copied())
-            .is_some_and(|flags| {
+            .filter(|c| &c.id == b"VP8X")
+            .filter_map(|c| c.body.first().copied())
+            .any(|flags| {
                 flags & (VP8X_FLAG_EXIF | VP8X_FLAG_XMP) != 0
                     || (options.all_tags && flags & VP8X_FLAG_ICC != 0)
             });
@@ -685,9 +895,10 @@ pub(crate) fn strip_webp(
     // Comments only: remove the comment spellings from both
     // containers. A container that cannot be checked refuses
     // by name rather than claiming the comment is gone.
-    let webp = parse_webp(data, true)?;
-    let exif_existing = webp_unique_body(&webp, b"EXIF")?.map(<[u8]>::to_vec);
-    let xmp_existing = webp_unique_body(&webp, b"XMP ")?.map(<[u8]>::to_vec);
+    let mut webp = parse_webp(data, true)?;
+    // Borrowed slices: caps are checked before any copy.
+    let exif_existing = webp_unique_body(&webp, b"EXIF")?;
+    let xmp_existing = webp_unique_body(&webp, b"XMP ")?;
     if exif_existing.is_none() && xmp_existing.is_none() {
         return Ok(data.to_vec());
     }
@@ -696,7 +907,7 @@ pub(crate) fn strip_webp(
         .filter(|(f, _)| *f != TagField::Comment)
         .collect();
     let mut new_exif: Option<Option<Vec<u8>>> = None;
-    if let Some(body) = &exif_existing {
+    if let Some(body) = exif_existing {
         match exif_tiff_fields(body) {
             Some(fields) if !fields.iter().any(|(f, _)| *f == TagField::Comment) => {}
             _ => {
@@ -715,12 +926,12 @@ pub(crate) fn strip_webp(
         }
     }
     let mut new_xmp: Option<Option<Vec<u8>>> = None;
-    if let Some(body) = &xmp_existing {
+    if let Some(body) = xmp_existing {
         match xmp_packet_fields(body) {
             Some(fields) if !fields.iter().any(|(f, _)| *f == TagField::Comment) => {}
             _ => {
                 new_xmp = Some(Some(
-                    xmp_packet_rewrite(Some(body), &desired, "WebP").map_err(|e| {
+                    xmp_packet_rewrite(Some(body), &desired, "WebP", false).map_err(|e| {
                         unsupported(format!(
                             "WebP comments strip cannot check the XMP chunk ({e}); \
                              strip EXIF or all tags to remove the chunk"
@@ -733,17 +944,7 @@ pub(crate) fn strip_webp(
     if new_exif.is_none() && new_xmp.is_none() {
         return Ok(data.to_vec());
     }
-    let mut webp = webp;
-    let final_exif = new_exif.unwrap_or(exif_existing);
-    let final_xmp = new_xmp.unwrap_or(xmp_existing);
-    webp.chunks.retain(|c| &c.id != b"EXIF" && &c.id != b"XMP ");
-    if let Some(body) = final_exif {
-        webp.chunks.push(WebpChunk { id: *b"EXIF", body });
-    }
-    if let Some(body) = final_xmp {
-        webp.chunks.push(WebpChunk { id: *b"XMP ", body });
-    }
-    webp_finalize_flags(&mut webp);
+    webp_replace_metadata(&mut webp, new_exif, new_xmp, false)?;
     removed.push("WebP comment (EXIF XPComment/UserComment, XMP dc:description)".to_string());
     write_webp(&webp)
 }
@@ -814,9 +1015,20 @@ fn gif_xmp_trailer() -> Vec<u8> {
 /// Walk a sub-block chain starting at `pos` (first length
 /// byte). Returns the end offset (past the zero terminator)
 /// and up to `collect_cap` payload bytes. `None` when the
-/// chain is truncated.
-fn gif_walk_subblocks(data: &[u8], mut pos: usize, collect_cap: usize) -> Option<(usize, Vec<u8>)> {
+/// chain is truncated. With `skip_leading_filler`, leading
+/// NUL/whitespace payload bytes are walked past before
+/// collecting starts, so a comment padded with a hundred
+/// kilobytes of NULs cannot shield its real text from the
+/// bounded collect (the value trim drops that filler
+/// anyway).
+fn gif_walk_subblocks(
+    data: &[u8],
+    mut pos: usize,
+    collect_cap: usize,
+    skip_leading_filler: bool,
+) -> Option<(usize, Vec<u8>)> {
     let mut payload = Vec::new();
+    let mut collecting = !skip_leading_filler;
     loop {
         let len = *data.get(pos)? as usize;
         pos += 1;
@@ -824,9 +1036,16 @@ fn gif_walk_subblocks(data: &[u8], mut pos: usize, collect_cap: usize) -> Option
             return Some((pos, payload));
         }
         let end = pos.checked_add(len).filter(|end| *end <= data.len())?;
-        if payload.len() < collect_cap {
-            let take = (collect_cap - payload.len()).min(len);
-            payload.extend_from_slice(&data[pos..pos + take]);
+        let mut from = pos;
+        if !collecting {
+            while from < end && matches!(data[from], 0 | b' ' | b'\t' | b'\r' | b'\n') {
+                from += 1;
+            }
+            collecting = from < end;
+        }
+        if collecting && payload.len() < collect_cap {
+            let take = (collect_cap - payload.len()).min(end - from);
+            payload.extend_from_slice(&data[from..from + take]);
         }
         pos = end;
     }
@@ -856,40 +1075,97 @@ fn gif_find_xmp_trailer(data: &[u8], from: usize) -> Option<usize> {
     None
 }
 
+/// Whether a byte span looks like the start of an XMP
+/// packet: optional BOM/whitespace, then `<`.
+fn gif_packet_like(bytes: &[u8]) -> bool {
+    let mut rest = bytes;
+    if rest.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        rest = &rest[3..];
+    }
+    rest.iter()
+        .take(64)
+        .find(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        .is_some_and(|b| *b == b'<')
+}
+
 /// Parse one extension block at `pos` (the `0x21` byte).
 /// Returns the block and the offset past it, or `None` when
 /// truncated (strict callers turn that into a named refusal).
-fn gif_parse_extension(data: &[u8], pos: usize) -> Option<(GifBlock, usize)> {
+/// `keep_raw` is false on lenient read/preview parses: the
+/// block bytes are not copied, only the bounded comment/XMP
+/// payloads a read surfaces, so tiny hostile blocks cannot
+/// amplify into per-block heap copies.
+fn gif_parse_extension(data: &[u8], pos: usize, keep_raw: bool) -> Option<(GifBlock, usize)> {
     let label = *data.get(pos + 1)?;
+    let raw_of = |end: usize| {
+        if keep_raw {
+            data[pos..end].to_vec()
+        } else {
+            Vec::new()
+        }
+    };
     // XMP application extension: raw packet + magic trailer
-    // (or, from some writers, a normal sub-block chain).
+    // (the spec form), or a normal sub-block chain from some
+    // writers. The forms are told apart by content, not by
+    // the first byte alone: a sub-blocked packet whose first
+    // sub-block is exactly 60 bytes starts with `<`, and a
+    // raw packet may start with whitespace/BOM. A raw
+    // candidate with no magic trailer falls back to the
+    // sub-block walk, accepted only when the collected
+    // payload itself looks like a packet.
     if label == 0xFF
         && data.get(pos + 2) == Some(&11)
         && data.get(pos + 3..pos + 14) == Some(&GIF_XMP_ID[..])
     {
         let start = pos + 14;
-        let first = *data.get(start)?;
-        let (packet, end) = if first == b'<' || data[start..].starts_with(&[0xEF, 0xBB, 0xBF]) {
-            let trailer_at = gif_find_xmp_trailer(data, start)?;
-            (data[start..trailer_at].to_vec(), trailer_at + 258)
-        } else {
-            let (end, mut payload) = gif_walk_subblocks(data, start, MAX_XMP_PACKET_BYTES + 258)?;
-            let trailer = gif_xmp_trailer();
-            if payload.ends_with(&trailer) {
-                payload.truncate(payload.len() - trailer.len());
+        data.get(start)?;
+        let raw_candidate = gif_packet_like(&data[start..]);
+        if raw_candidate {
+            if let Some(trailer_at) = gif_find_xmp_trailer(data, start) {
+                let end = trailer_at + 258;
+                // Length-check before copying: an oversized
+                // packet is never materialized (the empty
+                // form plus the flag is stored; the raw block
+                // is still preserved for container strip).
+                let oversized = trailer_at - start > MAX_XMP_PACKET_BYTES;
+                return Some((
+                    GifBlock {
+                        kind: GifBlockKind::Extension {
+                            label,
+                            app: Some(*GIF_XMP_ID),
+                        },
+                        raw: raw_of(end),
+                        comment: None,
+                        xmp: Some(if oversized {
+                            Vec::new()
+                        } else {
+                            data[start..trailer_at].to_vec()
+                        }),
+                        xmp_oversized: oversized,
+                    },
+                    end,
+                ));
             }
-            (payload, end)
-        };
-        let oversized = packet.len() > MAX_XMP_PACKET_BYTES;
+        }
+        let (end, mut payload) =
+            gif_walk_subblocks(data, start, MAX_XMP_PACKET_BYTES + 258, false)?;
+        let trailer = gif_xmp_trailer();
+        if payload.ends_with(&trailer) {
+            payload.truncate(payload.len() - trailer.len());
+        }
+        if raw_candidate && !gif_packet_like(&payload) {
+            return None;
+        }
+        let oversized = payload.len() > MAX_XMP_PACKET_BYTES;
         return Some((
             GifBlock {
                 kind: GifBlockKind::Extension {
                     label,
                     app: Some(*GIF_XMP_ID),
                 },
-                raw: data[pos..end].to_vec(),
+                raw: raw_of(end),
                 comment: None,
-                xmp: Some(if oversized { Vec::new() } else { packet }),
+                xmp: Some(if oversized { Vec::new() } else { payload }),
                 xmp_oversized: oversized,
             },
             end,
@@ -900,7 +1176,7 @@ fn gif_parse_extension(data: &[u8], pos: usize) -> Option<(GifBlock, usize)> {
         0xFF => 11, // application identifier + auth code
         _ => 0,
     };
-    let (end, payload) = gif_walk_subblocks(data, pos + 2, collect_cap)?;
+    let (end, payload) = gif_walk_subblocks(data, pos + 2, collect_cap, label == 0xFE)?;
     let app = if label == 0xFF && payload.len() == 11 {
         let mut id = [0u8; 11];
         id.copy_from_slice(&payload);
@@ -911,7 +1187,7 @@ fn gif_parse_extension(data: &[u8], pos: usize) -> Option<(GifBlock, usize)> {
     Some((
         GifBlock {
             kind: GifBlockKind::Extension { label, app },
-            raw: data[pos..end].to_vec(),
+            raw: raw_of(end),
             comment: (label == 0xFE).then_some(payload),
             xmp: None,
             xmp_oversized: false,
@@ -922,8 +1198,10 @@ fn gif_parse_extension(data: &[u8], pos: usize) -> Option<(GifBlock, usize)> {
 
 /// Walk the GIF block stream. Strict mode (rewrites) refuses
 /// truncated blocks, a missing trailer and unknown block
-/// introducers by name; lenient mode (reads/preview) keeps
-/// the whole blocks before the damage.
+/// introducers by name and keeps every block's raw bytes;
+/// lenient mode (reads/preview) keeps the whole blocks
+/// before the damage but copies no unmanaged block bytes or
+/// trailing bytes, only bounded comment/XMP payloads.
 fn parse_gif(data: &[u8], strict: bool) -> PropertiesResult<GifFile> {
     let version87 = if data.starts_with(b"GIF87a") {
         true
@@ -953,7 +1231,9 @@ fn parse_gif(data: &[u8], strict: bool) -> PropertiesResult<GifFile> {
         match data[pos] {
             0x3B => {
                 saw_trailer = true;
-                trailing = data[pos + 1..].to_vec();
+                if strict {
+                    trailing = data[pos + 1..].to_vec();
+                }
                 break;
             }
             0x2C => {
@@ -981,11 +1261,15 @@ fn parse_gif(data: &[u8], strict: bool) -> PropertiesResult<GifFile> {
                     }
                     break;
                 }
-                match gif_walk_subblocks(data, data_at, 0) {
+                match gif_walk_subblocks(data, data_at, 0, false) {
                     Some((end, _)) => {
                         blocks.push(GifBlock {
                             kind: GifBlockKind::Image,
-                            raw: data[pos..end].to_vec(),
+                            raw: if strict {
+                                data[pos..end].to_vec()
+                            } else {
+                                Vec::new()
+                            },
                             comment: None,
                             xmp: None,
                             xmp_oversized: false,
@@ -1002,7 +1286,7 @@ fn parse_gif(data: &[u8], strict: bool) -> PropertiesResult<GifFile> {
                     }
                 }
             }
-            0x21 => match gif_parse_extension(data, pos) {
+            0x21 => match gif_parse_extension(data, pos, strict) {
                 Some((block, end)) => {
                     blocks.push(block);
                     pos = end;
@@ -1030,7 +1314,10 @@ fn parse_gif(data: &[u8], strict: bool) -> PropertiesResult<GifFile> {
         }
         if blocks.len() > MAX_GIF_BLOCKS {
             if strict {
-                return Err(invalid("implausible GIF block count; refusing to rewrite"));
+                return Err(invalid(format!(
+                    "GIF block count past the {MAX_GIF_BLOCKS}-block limit; \
+                     refusing to rewrite"
+                )));
             }
             break;
         }
@@ -1140,9 +1427,10 @@ pub(crate) fn gif_tag_fields(data: &[u8]) -> Vec<(TagField, String)> {
     }
 }
 
-/// The single XMP packet, refusing oversized packets and
-/// duplicate copies that disagree.
-fn gif_unique_xmp(gif: &GifFile) -> PropertiesResult<Option<Vec<u8>>> {
+/// The single XMP packet (borrowed; caps were checked
+/// before the packet was materialized), refusing oversized
+/// packets and duplicate copies that disagree.
+fn gif_unique_xmp(gif: &GifFile) -> PropertiesResult<Option<&[u8]>> {
     let mut packets = gif.blocks.iter().filter(|b| b.is_xmp());
     let Some(first) = packets.next() else {
         return Ok(None);
@@ -1153,8 +1441,8 @@ fn gif_unique_xmp(gif: &GifFile) -> PropertiesResult<Option<Vec<u8>>> {
              refusing to rewrite it"
         )));
     }
-    let packet = first.xmp.clone().unwrap_or_default();
-    if packets.any(|b| b.xmp.as_deref() != Some(packet.as_slice())) {
+    let packet = first.xmp.as_deref().unwrap_or_default();
+    if packets.any(|b| b.xmp.as_deref() != Some(packet)) {
         return Err(unsupported(
             "GIF with duplicate XMP application extensions that disagree; refusing \
              to guess which is authoritative",
@@ -1166,10 +1454,37 @@ fn gif_unique_xmp(gif: &GifFile) -> PropertiesResult<Option<Vec<u8>>> {
 pub(crate) fn edit_gif(data: &[u8], edits: &[TagEdit]) -> PropertiesResult<Vec<u8>> {
     validate_edits(edits, "GIF")?;
     let mut gif = parse_gif(data, true)?;
+    if !gif.blocks.iter().any(|b| b.kind == GifBlockKind::Image) {
+        return Err(unsupported(
+            "GIF with no image descriptor; refusing to rewrite",
+        ));
+    }
     let xmp_existing = gif_unique_xmp(&gif)?;
     let desired = desired_state(&gif_fields(&gif), edits);
+    let year_edited = edits.iter().any(|e| e.field == TagField::Year);
 
     let comment_touched = edits.iter().any(|e| e.field == TagField::Comment);
+    if !comment_touched {
+        // Duplicate comment extensions that disagree are the
+        // same ambiguity as duplicate XMP copies: refuse
+        // rather than sync one and leave a stale secret in
+        // the other. Editing/removing Comment collapses
+        // them, and comments strip removes every copy.
+        let mut values = gif
+            .blocks
+            .iter()
+            .filter(|b| b.is_comment())
+            .filter_map(|b| b.comment.as_deref().and_then(gif_comment_value));
+        if let Some(first) = values.next() {
+            if values.any(|v| v != first) {
+                return Err(unsupported(
+                    "GIF with duplicate comment extensions that disagree; refusing \
+                     to guess which is authoritative (edit or remove Comment to \
+                     collapse them)",
+                ));
+            }
+        }
+    }
     let sets_non_comment = edits
         .iter()
         .any(|e| e.field != TagField::Comment && e.value.is_some());
@@ -1193,12 +1508,18 @@ pub(crate) fn edit_gif(data: &[u8], edits: &[TagEdit]) -> PropertiesResult<Vec<u
     // Comment is set, seeded with the full desired state.
     let new_xmp: Option<GifBlock> = if had_xmp {
         Some(gif_xmp_block(&xmp_packet_rewrite(
-            xmp_existing.as_deref(),
+            xmp_existing,
             &desired,
             "GIF",
+            year_edited,
         )?))
     } else if sets_non_comment {
-        Some(gif_xmp_block(&xmp_packet_rewrite(None, &desired, "GIF")?))
+        Some(gif_xmp_block(&xmp_packet_rewrite(
+            None,
+            &desired,
+            "GIF",
+            year_edited,
+        )?))
     } else {
         None
     };
@@ -1209,6 +1530,11 @@ pub(crate) fn edit_gif(data: &[u8], edits: &[TagEdit]) -> PropertiesResult<Vec<u
         || (new_xmp.is_some() && !had_xmp);
     let mut new_comment = new_comment;
     let mut new_xmp = new_xmp;
+    // Every duplicate XMP copy is dropped when replacing,
+    // not just the first: an identical second copy left
+    // behind would keep the old values (and brick the next
+    // edit as a disagreeing duplicate).
+    let replacing_xmp = new_xmp.is_some() && had_xmp;
     let mut blocks: Vec<GifBlock> = Vec::with_capacity(gif.blocks.len() + 2);
     for block in gif.blocks.into_iter() {
         if block.is_comment() && comment_touched {
@@ -1217,7 +1543,7 @@ pub(crate) fn edit_gif(data: &[u8], edits: &[TagEdit]) -> PropertiesResult<Vec<u
             }
             continue;
         }
-        if block.is_xmp() && new_xmp.is_some() {
+        if block.is_xmp() && replacing_xmp {
             if let Some(xmp) = new_xmp.take() {
                 blocks.push(xmp);
             }
@@ -1299,7 +1625,7 @@ pub(crate) fn strip_gif(
     let mut gif = parse_gif(data, true)?;
     let xmp_existing = gif_unique_xmp(&gif)?;
     let had_comment = gif.blocks.iter().any(|b| b.is_comment());
-    let xmp_has_comment = match &xmp_existing {
+    let xmp_has_comment = match xmp_existing {
         None => false,
         Some(packet) => match xmp_packet_fields(packet) {
             Some(fields) => fields.iter().any(|(f, _)| *f == TagField::Comment),
@@ -1321,7 +1647,7 @@ pub(crate) fn strip_gif(
     let mut new_xmp: Option<GifBlock> = None;
     if xmp_has_comment {
         new_xmp = Some(gif_xmp_block(
-            &xmp_packet_rewrite(xmp_existing.as_deref(), &desired, "GIF").map_err(|e| {
+            &xmp_packet_rewrite(xmp_existing, &desired, "GIF", false).map_err(|e| {
                 unsupported(format!(
                     "GIF comments strip cannot check the XMP extension ({e}); strip \
                      EXIF or all tags to remove it"
@@ -1329,12 +1655,16 @@ pub(crate) fn strip_gif(
             })?,
         ));
     }
+    // Drop every XMP copy when replacing: a privacy strip
+    // must not claim the comment is gone while an identical
+    // duplicate packet still carries it.
+    let replacing_xmp = new_xmp.is_some();
     let mut blocks: Vec<GifBlock> = Vec::with_capacity(gif.blocks.len());
     for block in gif.blocks.into_iter() {
         if block.is_comment() {
             continue;
         }
-        if block.is_xmp() && new_xmp.is_some() {
+        if block.is_xmp() && replacing_xmp {
             if let Some(xmp) = new_xmp.take() {
                 blocks.push(xmp);
             }
@@ -2216,5 +2546,499 @@ mod tests {
                 &mut removed,
             );
         }
+    }
+    // --- review-fix regressions ---------------------------------------
+
+    fn packet_with(body: &str) -> Vec<u8> {
+        format!(
+            "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\
+             <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+             <rdf:Description rdf:about=\"\" \
+             xmlns:dc=\"http://purl.org/dc/elements/1.1/\" \
+             xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" \
+             xmlns:photoshop=\"http://ns.adobe.com/photoshop/1.0/\">\
+             {body}</rdf:Description></rdf:RDF></x:xmpmeta>"
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn gif_duplicate_identical_xmp_consolidates_edit_and_strip() {
+        // Two identical XMP extensions (Title + secret
+        // description): an edit must replace both copies, and
+        // a comments strip must not leave the secret behind.
+        let packet = packet_with(
+            "<dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">Old</rdf:li></rdf:Alt></dc:title>\
+             <dc:description><rdf:Alt><rdf:li xml:lang=\"x-default\">secret-desc</rdf:li></rdf:Alt></dc:description>",
+        );
+        let mut original = gif_header(b"GIF89a");
+        original.extend_from_slice(&gif_xmp_ext(&packet));
+        original.extend_from_slice(&gif_xmp_ext(&packet));
+        original.extend_from_slice(&gif_image(&[0x44, 0x01]));
+        original.push(0x3B);
+
+        let edited = edit_gif(&original, &[set(TagField::Title, "New")]).unwrap();
+        let parsed = parse_gif(&edited, true).unwrap();
+        assert_eq!(parsed.blocks.iter().filter(|b| b.is_xmp()).count(), 1);
+        assert_eq!(
+            read_gif_tags(&edited).unwrap().get(TagField::Title),
+            Some("New")
+        );
+        // The next edit is not bricked by a disagreeing copy.
+        let again = edit_gif(&edited, &[set(TagField::Title, "Newer")]).unwrap();
+        assert_eq!(
+            read_gif_tags(&again).unwrap().get(TagField::Title),
+            Some("Newer")
+        );
+
+        let mut removed = Vec::new();
+        let stripped = strip_gif(
+            &original,
+            StripOptions {
+                comments: true,
+                ..Default::default()
+            },
+            &mut removed,
+        )
+        .unwrap();
+        assert!(
+            !stripped
+                .windows(b"secret-desc".len())
+                .any(|w| w == b"secret-desc"),
+            "duplicate XMP copy survived comments strip"
+        );
+        assert_eq!(
+            read_gif_tags(&stripped).unwrap().get(TagField::Title),
+            Some("Old")
+        );
+        assert_eq!(removed.len(), 1);
+    }
+
+    #[test]
+    fn nested_headline_packet_is_linear_and_fallbacks_work() {
+        // Thousands of nested unclosed Headline elements with
+        // no dc:title: the fallback shares the budgeted parse,
+        // so this returns instead of rescanning per element.
+        let mut packet = String::from(
+            "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" \
+             xmlns:photoshop=\"http://ns.adobe.com/photoshop/1.0/\">\
+             <rdf:Description rdf:about=\"\">",
+        );
+        for _ in 0..20_000 {
+            packet.push_str("<photoshop:Headline>");
+        }
+        packet.push_str("</rdf:Description></rdf:RDF>");
+        let fields = xmp_packet_fields(packet.as_bytes()).unwrap();
+        assert!(fields.iter().all(|(f, _)| *f != TagField::Title));
+
+        // Element and attribute fallback forms still read.
+        let packet = packet_with(
+            "<photoshop:Headline>Headline Title</photoshop:Headline>\
+             <photoshop:DateCreated>2019-03-04T05:06:07Z</photoshop:DateCreated>",
+        );
+        let fields = xmp_packet_fields(&packet).unwrap();
+        assert!(fields.contains(&(TagField::Title, "Headline Title".to_string())));
+        assert!(fields.contains(&(TagField::Year, "2019-03-04".to_string())));
+        let packet = packet_with("");
+        let packet = String::from_utf8(packet)
+            .unwrap()
+            .replace(
+                "rdf:about=\"\"",
+                "rdf:about=\"\" photoshop:Headline=\"Attr Title\"",
+            )
+            .into_bytes();
+        let fields = xmp_packet_fields(&packet).unwrap();
+        assert!(fields.contains(&(TagField::Title, "Attr Title".to_string())));
+    }
+
+    #[test]
+    fn webp_oversized_exif_title_capped_not_bricking_or_truncated() {
+        // A 5000-char EXIF Title (past the 4096-char read cap)
+        // reads capped, seeds a bounded XMP on an Album edit,
+        // and is not truncated in EXIF by unrelated edits.
+        let long_title = "T".repeat(5000);
+        let exif = exif_tiff_apply(None, &[set(TagField::Title, &long_title)], "WebP")
+            .unwrap()
+            .unwrap();
+        let original = webp(&[
+            chunk(b"VP8X", &vp8x_body(VP8X_FLAG_EXIF, 320, 240)),
+            chunk(b"VP8 ", &vp8_body(320, 240)),
+            chunk(b"EXIF", &exif),
+        ]);
+        let tags = read_webp_tags(&original).unwrap();
+        assert_eq!(tags.get(TagField::Title).unwrap().chars().count(), 4096);
+
+        let edited = edit_webp(&original, &[set(TagField::Album, "Al")]).unwrap();
+        let parsed = parse_webp(&edited, true).unwrap();
+        let xmp = parsed.chunks.iter().find(|c| &c.id == b"XMP ").unwrap();
+        assert!(xmp.body.len() <= MAX_XMP_PACKET_BYTES);
+        // EXIF chunk byte-exact: the full title survives.
+        let exif_after = parsed.chunks.iter().find(|c| &c.id == b"EXIF").unwrap();
+        assert_eq!(exif_after.body, exif);
+        // A second edit is not refused by our own packet.
+        let again = edit_webp(&edited, &[set(TagField::Genre, "Jazz")]).unwrap();
+        assert_eq!(
+            read_webp_tags(&again).unwrap().get(TagField::Genre),
+            Some("Jazz")
+        );
+        // An unrelated EXIF-field edit also preserves it.
+        let artist = edit_webp(&original, &[set(TagField::Artist, "Ada")]).unwrap();
+        let parsed = parse_webp(&artist, true).unwrap();
+        let exif_after = parsed.chunks.iter().find(|c| &c.id == b"EXIF").unwrap();
+        assert!(exif_after.body.len() > 10_000, "{}", exif_after.body.len());
+        assert_eq!(
+            read_webp_tags(&artist).unwrap().get(TagField::Artist),
+            Some("Ada")
+        );
+    }
+
+    #[test]
+    fn xmp_impossible_date_degrades_and_track_range_refuses() {
+        // Feb 30 reads as year-only in both formats and does
+        // not block an unrelated edit.
+        let packet = packet_with("<xmp:CreateDate>2024-02-30T10:00:00Z</xmp:CreateDate>");
+        let original = webp(&[
+            chunk(b"VP8X", &vp8x_body(VP8X_FLAG_XMP, 320, 240)),
+            chunk(b"VP8 ", &vp8_body(320, 240)),
+            chunk(b"XMP ", &packet),
+        ]);
+        assert_eq!(
+            read_webp_tags(&original).unwrap().get(TagField::Year),
+            Some("2024")
+        );
+        let edited = edit_webp(&original, &[set(TagField::Artist, "Ada")]).unwrap();
+        assert_eq!(
+            read_webp_tags(&edited).unwrap().get(TagField::Year),
+            Some("2024")
+        );
+        let mut gif = gif_header(b"GIF89a");
+        gif.extend_from_slice(&gif_xmp_ext(&packet));
+        gif.extend_from_slice(&gif_image(&[0x44, 0x01]));
+        gif.push(0x3B);
+        assert_eq!(
+            read_gif_tags(&gif).unwrap().get(TagField::Year),
+            Some("2024")
+        );
+        let edited = edit_gif(&gif, &[set(TagField::Artist, "Ada")]).unwrap();
+        assert_eq!(
+            read_gif_tags(&edited).unwrap().get(TagField::Year),
+            Some("2024")
+        );
+
+        // Track past u32 refuses by name in both formats; the
+        // u32 maximum round-trips.
+        for err in [
+            edit_webp(&simple_webp(), &[set(TagField::Track, "999999999999")]).unwrap_err(),
+            edit_gif(&plain_gif(), &[set(TagField::Track, "4294967296")]).unwrap_err(),
+        ] {
+            assert!(err.to_string().contains("fits u32"), "{err}");
+        }
+        let edited = edit_webp(&simple_webp(), &[set(TagField::Track, "4294967295")]).unwrap();
+        assert_eq!(
+            read_webp_tags(&edited).unwrap().get(TagField::Track),
+            Some("4294967295")
+        );
+    }
+
+    #[test]
+    fn webp_vp8x_flags_recomputed_from_chunks() {
+        // Flags 0x00 with ALPH + ANIM + ANMF: an edit sets
+        // alpha + animation (and EXIF) from chunk presence.
+        let mut anmf = vec![0u8; 16];
+        anmf.extend_from_slice(&chunk(b"VP8 ", &vp8_body(64, 64)));
+        let original = webp(&[
+            chunk(b"VP8X", &vp8x_body(0, 64, 64)),
+            chunk(b"ALPH", &[0x01, 0x02]),
+            chunk(b"ANIM", &[0, 0, 0, 255, 0, 0]),
+            chunk(b"ANMF", &anmf),
+        ]);
+        let edited = edit_webp(&original, &[set(TagField::Title, "T")]).unwrap();
+        let parsed = parse_webp(&edited, true).unwrap();
+        let flags = parsed.chunks[0].body[0];
+        assert_eq!(
+            flags & (VP8X_FLAG_ALPHA | VP8X_FLAG_ANIMATION | VP8X_FLAG_EXIF),
+            VP8X_FLAG_ALPHA | VP8X_FLAG_ANIMATION | VP8X_FLAG_EXIF
+        );
+
+        // Stale alpha/animation bits clear when no chunk
+        // carries them.
+        let original = webp(&[
+            chunk(
+                b"VP8X",
+                &vp8x_body(VP8X_FLAG_ALPHA | VP8X_FLAG_ANIMATION, 320, 240),
+            ),
+            chunk(b"VP8 ", &vp8_body(320, 240)),
+        ]);
+        let edited = edit_webp(&original, &[set(TagField::Title, "T")]).unwrap();
+        let parsed = parse_webp(&edited, true).unwrap();
+        assert_eq!(
+            parsed.chunks[0].body[0] & (VP8X_FLAG_ALPHA | VP8X_FLAG_ANIMATION),
+            0
+        );
+
+        // Alpha carried inside an ANMF frame (VP8L alpha bit)
+        // sets the flag.
+        let mut anmf = vec![0u8; 16];
+        anmf.extend_from_slice(&chunk(b"VP8L", &vp8l_body(64, 64, true)));
+        let original = webp(&[
+            chunk(b"VP8X", &vp8x_body(0, 64, 64)),
+            chunk(b"ANIM", &[0, 0, 0, 255, 0, 0]),
+            chunk(b"ANMF", &anmf),
+        ]);
+        let edited = edit_webp(&original, &[set(TagField::Title, "T")]).unwrap();
+        let parsed = parse_webp(&edited, true).unwrap();
+        assert_eq!(parsed.chunks[0].body[0] & VP8X_FLAG_ALPHA, VP8X_FLAG_ALPHA);
+
+        // Duplicate VP8X: EXIF strip clears the stale flag on
+        // every copy.
+        let original = webp(&[
+            chunk(b"VP8X", &vp8x_body(0, 320, 240)),
+            chunk(b"VP8 ", &vp8_body(320, 240)),
+            chunk(b"VP8X", &vp8x_body(VP8X_FLAG_EXIF, 320, 240)),
+        ]);
+        let mut removed = Vec::new();
+        let stripped = strip_webp(
+            &original,
+            StripOptions {
+                exif: true,
+                ..Default::default()
+            },
+            &mut removed,
+        )
+        .unwrap();
+        let parsed = parse_webp(&stripped, true).unwrap();
+        assert!(parsed
+            .chunks
+            .iter()
+            .filter(|c| &c.id == b"VP8X")
+            .all(|c| c.body[0] & VP8X_FLAG_EXIF == 0));
+    }
+
+    #[test]
+    fn gif_oversized_raw_xmp_and_block_cap() {
+        // Raw XMP past the packet cap: lenient read surfaces
+        // nothing, edit refuses by name, container strip
+        // still removes the block.
+        let mut packet =
+            packet_with("<dc:title><rdf:Alt><rdf:li>Big</rdf:li></rdf:Alt></dc:title>");
+        packet.resize(MAX_XMP_PACKET_BYTES + 1, b' ');
+        let mut original = gif_header(b"GIF89a");
+        original.extend_from_slice(&gif_xmp_ext(&packet));
+        original.extend_from_slice(&gif_image(&[0x44, 0x01]));
+        original.push(0x3B);
+        assert!(read_gif_tags(&original).unwrap().fields.is_empty());
+        let err = edit_gif(&original, &[set(TagField::Title, "T")]).unwrap_err();
+        assert!(err.to_string().contains("rewrite limit"), "{err}");
+        let mut removed = Vec::new();
+        let stripped = strip_gif(
+            &original,
+            StripOptions {
+                exif: true,
+                ..Default::default()
+            },
+            &mut removed,
+        )
+        .unwrap();
+        assert!(parse_gif(&stripped, true)
+            .unwrap()
+            .blocks
+            .iter()
+            .all(|b| !b.is_xmp()));
+
+        // Empty comment extensions past the block cap refuse
+        // rewrites by name; lenient reads stay bounded.
+        let mut flood = gif_header(b"GIF89a");
+        for _ in 0..=MAX_GIF_BLOCKS {
+            flood.extend_from_slice(&[0x21, 0xFE, 0x00]);
+        }
+        flood.extend_from_slice(&gif_image(&[0x44, 0x01]));
+        flood.push(0x3B);
+        let err = edit_gif(&flood, &[set(TagField::Title, "T")]).unwrap_err();
+        assert!(err.to_string().contains("block count"), "{err}");
+        assert!(read_gif_tags(&flood).is_ok());
+    }
+
+    #[test]
+    fn gif_duplicate_comments_and_no_image() {
+        let mut original = gif_header(b"GIF89a");
+        original.extend_from_slice(&gif_comment_ext(b"first"));
+        original.extend_from_slice(&gif_comment_ext(b"second-secret"));
+        original.extend_from_slice(&gif_image(&[0x44, 0x01]));
+        original.push(0x3B);
+        // Unrelated edit refuses; touching Comment collapses.
+        let err = edit_gif(&original, &[set(TagField::Title, "T")]).unwrap_err();
+        assert!(err.to_string().contains("duplicate comment"), "{err}");
+        let edited = edit_gif(&original, &[set(TagField::Comment, "one")]).unwrap();
+        let parsed = parse_gif(&edited, true).unwrap();
+        assert_eq!(parsed.blocks.iter().filter(|b| b.is_comment()).count(), 1);
+        assert_eq!(
+            read_gif_tags(&edited).unwrap().get(TagField::Comment),
+            Some("one")
+        );
+
+        // No image descriptor: edits refuse, container strip
+        // still removes metadata.
+        let mut no_image = gif_header(b"GIF89a");
+        no_image.extend_from_slice(&gif_xmp_ext(&xmp_packet("T")));
+        no_image.push(0x3B);
+        let err = edit_gif(&no_image, &[set(TagField::Title, "X")]).unwrap_err();
+        assert!(err.to_string().contains("no image descriptor"), "{err}");
+        let mut removed = Vec::new();
+        let stripped = strip_gif(
+            &no_image,
+            StripOptions {
+                exif: true,
+                ..Default::default()
+            },
+            &mut removed,
+        )
+        .unwrap();
+        assert!(parse_gif(&stripped, true)
+            .unwrap()
+            .blocks
+            .iter()
+            .all(|b| !b.is_xmp()));
+    }
+
+    #[test]
+    fn gif_xmp_forms_and_comment_filler() {
+        // Sub-blocked XMP whose first sub-block is exactly 60
+        // bytes (starts with '<' on the wire) still reads.
+        let packet = xmp_packet("Sixty");
+        let mut ext = vec![0x21, 0xFF, 11];
+        ext.extend_from_slice(GIF_XMP_ID);
+        ext.push(60);
+        ext.extend_from_slice(&packet[..60]);
+        for part in packet[60..].chunks(200) {
+            ext.push(part.len() as u8);
+            ext.extend_from_slice(part);
+        }
+        ext.push(0);
+        let mut original = gif_header(b"GIF89a");
+        original.extend_from_slice(&ext);
+        original.extend_from_slice(&gif_image(&[0x44, 0x01]));
+        original.push(0x3B);
+        assert_eq!(
+            read_gif_tags(&original).unwrap().get(TagField::Title),
+            Some("Sixty")
+        );
+
+        // Whitespace-prefixed raw packet with magic trailer.
+        let mut raw_packet = b"  \n".to_vec();
+        raw_packet.extend_from_slice(&xmp_packet("Spaced"));
+        let mut original = gif_header(b"GIF89a");
+        original.extend_from_slice(&gif_xmp_ext(&raw_packet));
+        original.extend_from_slice(&gif_image(&[0x44, 0x01]));
+        original.push(0x3B);
+        assert_eq!(
+            read_gif_tags(&original).unwrap().get(TagField::Title),
+            Some("Spaced")
+        );
+
+        // NUL filler cannot shield a comment from read/sync.
+        let mut comment = vec![0u8; 100_000];
+        comment.extend_from_slice(b"hello filler");
+        let mut original = gif_header(b"GIF89a");
+        original.extend_from_slice(&gif_comment_ext(&comment));
+        original.extend_from_slice(&gif_image(&[0x44, 0x01]));
+        original.push(0x3B);
+        assert_eq!(
+            read_gif_tags(&original).unwrap().get(TagField::Comment),
+            Some("hello filler")
+        );
+        let edited = edit_gif(&original, &[set(TagField::Title, "T")]).unwrap();
+        assert_eq!(
+            read_gif_tags(&edited).unwrap().get(TagField::Comment),
+            Some("hello filler")
+        );
+
+        // Long comment divergence pinned: the comment block
+        // stays byte-exact, the XMP copy carries the capped
+        // form.
+        let long_comment = "c".repeat(5000);
+        let mut original = gif_header(b"GIF89a");
+        original.extend_from_slice(&gif_comment_ext(long_comment.as_bytes()));
+        original.extend_from_slice(&gif_image(&[0x44, 0x01]));
+        original.push(0x3B);
+        let edited = edit_gif(&original, &[set(TagField::Title, "T")]).unwrap();
+        let parsed = parse_gif(&edited, true).unwrap();
+        let comment_block = parsed.blocks.iter().find(|b| b.is_comment()).unwrap();
+        assert_eq!(comment_block.raw, gif_comment_ext(long_comment.as_bytes()));
+        let packet = String::from_utf8_lossy(
+            parsed
+                .blocks
+                .iter()
+                .find(|b| b.is_xmp())
+                .unwrap()
+                .xmp
+                .as_deref()
+                .unwrap(),
+        );
+        assert!(packet.contains(&"c".repeat(4096)), "capped copy seeded");
+        assert!(!packet.contains(&"c".repeat(4097)), "copy is capped");
+    }
+
+    #[test]
+    fn create_date_stamp_preserved_until_year_edited() {
+        let packet = packet_with(
+            "<dc:title><rdf:Alt><rdf:li>Stamped</rdf:li></rdf:Alt></dc:title>\
+             <xmp:CreateDate>2024-05-01T13:45:30Z</xmp:CreateDate>",
+        );
+        let original = webp(&[
+            chunk(b"VP8X", &vp8x_body(VP8X_FLAG_XMP, 320, 240)),
+            chunk(b"VP8 ", &vp8_body(320, 240)),
+            chunk(b"XMP ", &packet),
+        ]);
+        // Unrelated edit keeps the full stamp.
+        let edited = edit_webp(&original, &[set(TagField::Artist, "Ada")]).unwrap();
+        let parsed = parse_webp(&edited, true).unwrap();
+        let body = String::from_utf8_lossy(
+            &parsed
+                .chunks
+                .iter()
+                .find(|c| &c.id == b"XMP ")
+                .unwrap()
+                .body,
+        );
+        assert!(body.contains("2024-05-01T13:45:30Z"), "{body}");
+        // Editing Year replaces it at date precision.
+        let edited = edit_webp(&original, &[set(TagField::Year, "2025")]).unwrap();
+        let parsed = parse_webp(&edited, true).unwrap();
+        let body = String::from_utf8_lossy(
+            &parsed
+                .chunks
+                .iter()
+                .find(|c| &c.id == b"XMP ")
+                .unwrap()
+                .body,
+        );
+        assert!(
+            body.contains("<xmp:CreateDate>2025</xmp:CreateDate>"),
+            "{body}"
+        );
+        assert!(!body.contains("13:45:30"), "{body}");
+    }
+
+    #[test]
+    fn webp_odd_pad_past_riff_end_does_not_grow() {
+        // Final odd chunk, zero pad byte just past the
+        // declared RIFF end: rewrites consume it as the pad
+        // instead of growing the file each time.
+        let mut original = webp(&[
+            chunk(b"VP8X", &vp8x_body(0, 320, 240)),
+            chunk(b"VP8 ", &vp8_body(320, 240)),
+            chunk(b"zzzz", b"odd"),
+        ]);
+        // chunk() already appended the pad inside the RIFF;
+        // shrink the declared size so the pad sits outside.
+        let declared = u32::from_le_bytes(original[4..8].try_into().unwrap());
+        original[4..8].copy_from_slice(&(declared - 1).to_le_bytes());
+        let edited = edit_webp(&original, &[set(TagField::Title, "T")]).unwrap();
+        let again = edit_webp(&edited, &[set(TagField::Title, "U")]).unwrap();
+        assert_eq!(edited.len(), again.len());
+        assert_eq!(
+            read_webp_tags(&again).unwrap().get(TagField::Title),
+            Some("U")
+        );
     }
 }

@@ -25,12 +25,16 @@ nothing here claims real-Windows/Mac proof.
   chunks/blocks, animation and trailing bytes are
   byte-exact. VM tests only.
 - Still open: metadata inside a WebP `ANMF` frame payload
-  is not claimed; a WebP `VP8X` shell is kept (flags
-  cleared) after the last metadata chunk is removed
+  is not claimed (alpha evidence inside `ANMF` is read for
+  the `VP8X` flag); a WebP `VP8X` shell is kept (flags
+  recomputed) after the last metadata chunk is removed
   rather than downgrading to simple format; EXIF chunks
   past 16 MiB and XMP packets past 4 MiB refuse rewrites
   by name (EXIF/all-tags strip still removes them);
-  Track totals (`N/M`) refuse in both formats; corrupt
+  Track totals (`N/M`) and Track past u32 refuse in both
+  formats; values past the 4096-char read cap seed XMP in
+  capped form while the source EXIF/comment stays
+  byte-exact; corrupt
   EXIF blocks EXIF-field edits and comments strip by name
   (container strip still works); no real-encoder corpus
   (libwebp/ImageMagick/ExifTool files), Windows

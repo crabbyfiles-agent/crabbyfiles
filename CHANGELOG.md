@@ -36,10 +36,22 @@ AI-assisted. No new dependencies.
 - Strip follows the JPEG semantics (EXIF = metadata
   containers, comments = comment spellings only, all-tags
   also drops the ICC profile; GIF all-tags also drops
-  plain-text extensions). Track totals (`N/M`) refuse by
-  name in both formats, as do truncated/hostile shapes,
-  disagreeing duplicate metadata copies and
-  oversized/non-UTF-8 XMP. VM tests only; no real-encoder
+  plain-text extensions). Track totals (`N/M`) and Track
+  values past u32 refuse by name in both formats, as do
+  truncated/hostile shapes, disagreeing duplicate metadata
+  copies (including GIF comment extensions) and
+  oversized/non-UTF-8 XMP. Hostile-input bounds: GIF block
+  cap aligned with WebP chunks (100k, lenient reads copy
+  no unmanaged block bytes), oversized GIF XMP packets are
+  length-checked before any copy, photoshop fallbacks are
+  parsed in the same budgeted pass as every other XMP
+  field, read values cap at 4096 chars so an oversized
+  EXIF/comment value cannot seed an unreadable XMP packet
+  (the source entry stays byte-exact on unrelated edits),
+  impossible XMP dates degrade to year-only, unedited
+  CreateDate stamps keep their time of day, and `VP8X`
+  alpha/animation flags recompute from chunk presence.
+  VM tests only; no real-encoder
   corpus or Explorer/Finder proof yet (TESTING_BACKLOG).
 
 ### Explorer: AIFF/AIFC and AVI embedded-metadata editing

@@ -5484,7 +5484,12 @@ pub(crate) const MAX_WEBP_EXIF_BYTES: usize = 16 * 1024 * 1024;
 /// Details fields from a bare TIFF payload (WebP `EXIF` chunk
 /// body, no `Exif\0\0` prefix), same mapping as JPEG. `None`
 /// when the payload is corrupt or past the size cap: reads
-/// stay lenient and fall back to the other container.
+/// stay lenient and fall back to the other container. Values
+/// are capped at `MAX_TAG_VALUE_CHARS` like the XMP and
+/// GIF-comment read paths, so an oversized EXIF value cannot
+/// reach the TagSet (or seed an XMP packet) unbounded; the
+/// EXIF entry itself is only rewritten when its own field is
+/// edited, so the cap never silently truncates it.
 pub(crate) fn exif_tiff_fields(tiff: &[u8]) -> Option<Vec<(TagField, String)>> {
     if tiff.len() > MAX_WEBP_EXIF_BYTES {
         return None;
@@ -5512,10 +5517,38 @@ pub(crate) fn exif_tiff_fields(tiff: &[u8]) -> Option<Vec<(TagField, String)>> {
         (TagField::Comment, comment),
     ] {
         if let Some(value) = value {
+            let value = if value.chars().count() > MAX_TAG_VALUE_CHARS {
+                value.chars().take(MAX_TAG_VALUE_CHARS).collect()
+            } else {
+                value
+            };
             fields.push((field, value));
         }
     }
     Some(fields)
+}
+
+/// Whether IFD0 (following sub-IFD pointers) holds any real
+/// entry. Iterative with a visited set: duplicate pointer
+/// entries naming the same IFD must not multiply the walk
+/// across levels (a hostile TIFF can repeat a pointer tag
+/// many times per IFD).
+fn tiff_has_meaningful_entries(doc: &TiffDoc) -> bool {
+    let mut visited = vec![false; doc.ifds.len()];
+    let mut stack = vec![0usize];
+    while let Some(idx) = stack.pop() {
+        if idx >= doc.ifds.len() || visited[idx] {
+            continue;
+        }
+        visited[idx] = true;
+        for entry in &doc.ifds[idx].entries {
+            match &entry.data {
+                TiffData::Pointers(targets) => stack.extend(targets.iter().copied()),
+                _ => return true,
+            }
+        }
+    }
+    false
 }
 
 /// Apply Title/Artist/Year/Comment edits to a bare TIFF
@@ -5565,16 +5598,8 @@ pub(crate) fn exif_tiff_apply(
     // a sub-IFD pointer to an empty IFD (the Exif IFD a Year
     // edit created, say) as gone too. GPS/thumbnail entries
     // are real entries and keep the payload alive.
-    fn meaningful(doc: &TiffDoc, idx: usize, depth: usize) -> bool {
-        if depth > 8 {
-            return true;
-        }
-        doc.ifds[idx].entries.iter().any(|entry| match &entry.data {
-            TiffData::Pointers(targets) => targets.iter().any(|t| meaningful(doc, *t, depth + 1)),
-            _ => true,
-        })
-    }
-    if !meaningful(&doc, 0, 0) && doc.ifds.first().is_some_and(|ifd| ifd.next.is_none()) {
+    if !tiff_has_meaningful_entries(&doc) && doc.ifds.first().is_some_and(|ifd| ifd.next.is_none())
+    {
         return Ok(None);
     }
     let tiff = serialize_tiff_with_limit(
@@ -7041,6 +7066,12 @@ struct PdfXmpFields {
     dm_genre: Option<String>,
     /// ISO 8601 as written in the packet.
     dm_release_date: Option<String>,
+    /// photoshop:Headline read fallback for dc:title
+    /// (WebP/GIF packets; never written back).
+    photoshop_headline: Option<String>,
+    /// photoshop:DateCreated read fallback for
+    /// xmp:CreateDate (never written back).
+    photoshop_date_created: Option<String>,
 }
 
 impl PdfXmpFields {
@@ -7528,22 +7559,37 @@ const XMP_MANAGED: [(&str, &str, &str); 15] = [
     ("xmpDM", XMP_NS_DM, "artist"),
     ("xmpDM", XMP_NS_DM, "genre"),
     ("xmpDM", XMP_NS_DM, "releaseDate"),
-    ("xmp", XMP_NS_XMP, "ModifyDate"),
-    ("xmp", XMP_NS_XMP, "MetadataDate"),
-    // Photoshop mirrors of dc:title / xmp:CreateDate: removal-
-    // only here so a rewrite never leaves a stale copy behind;
-    // the WebP/GIF reader uses them as fallbacks.
+    // Photoshop mirrors of dc:title / xmp:CreateDate: parsed
+    // in the same budgeted pass as every other value field
+    // (a separate per-element rescan was quadratic on nested
+    // unclosed Headline elements) and used as read fallbacks
+    // by the WebP/GIF reader. Removal on rewrite is scoped
+    // to those formats: the PDF reader has no photoshop
+    // fallback, so a PDF rewrite keeps them as unmanaged
+    // properties instead of deleting data it never read.
     ("photoshop", XMP_NS_PHOTOSHOP, "Headline"),
     ("photoshop", XMP_NS_PHOTOSHOP, "DateCreated"),
+    ("xmp", XMP_NS_XMP, "ModifyDate"),
+    ("xmp", XMP_NS_XMP, "MetadataDate"),
 ];
 /// Value-bearing managed properties (all but the removal-only
 /// ModifyDate/MetadataDate stamps).
-const XMP_VALUE_FIELDS: usize = 11;
+const XMP_VALUE_FIELDS: usize = 13;
+/// Index of the first photoshop mirror in `XMP_MANAGED`.
+const XMP_PHOTOSHOP_FIRST: usize = 11;
 
-fn xmp_is_managed(qname: &str, namespaces: &HashMap<String, String>) -> bool {
+fn xmp_is_managed(
+    qname: &str,
+    namespaces: &HashMap<String, String>,
+    strip_photoshop_mirrors: bool,
+) -> bool {
     XMP_MANAGED
         .iter()
-        .any(|(prefix, uri, local)| xmp_qname_is(qname, namespaces, prefix, uri, local))
+        .enumerate()
+        .any(|(idx, (prefix, uri, local))| {
+            (strip_photoshop_mirrors || idx < XMP_PHOTOSHOP_FIRST || idx >= XMP_VALUE_FIELDS)
+                && xmp_qname_is(qname, namespaces, prefix, uri, local)
+        })
 }
 
 fn xmp_decode_entities(raw: &str) -> String {
@@ -7723,6 +7769,8 @@ fn xmp_parse_fields(text: &str) -> PdfXmpFields {
             "artist" => &mut fields.dm_artist,
             "genre" => &mut fields.dm_genre,
             "releaseDate" => &mut fields.dm_release_date,
+            "Headline" => &mut fields.photoshop_headline,
+            "DateCreated" => &mut fields.photoshop_date_created,
             _ => &mut fields.create_date,
         }
     }
@@ -7950,7 +7998,7 @@ fn xmp_fresh_packet(fields: &PdfXmpFields) -> String {
 
 /// Rewrite a packet's managed properties to `fields`, preserving
 /// every other byte. Non-RDF packets become a fresh valid packet.
-fn xmp_rewrite_packet(text: &str, fields: &PdfXmpFields) -> String {
+fn xmp_rewrite_packet(text: &str, fields: &PdfXmpFields, strip_photoshop_mirrors: bool) -> String {
     let tags = xmp_scan_tags(text);
     let namespaces = xmp_namespaces(&tags);
     let closes = xmp_matching_closes(&tags);
@@ -7964,11 +8012,11 @@ fn xmp_rewrite_packet(text: &str, fields: &PdfXmpFields) -> String {
     let mut removals: Vec<(usize, usize)> = Vec::new();
     for (idx, tag) in tags.iter().enumerate() {
         for (name, _, span_start, span_end) in &tag.attrs {
-            if xmp_is_managed(name, &namespaces) {
+            if xmp_is_managed(name, &namespaces, strip_photoshop_mirrors) {
                 removals.push((*span_start, *span_end));
             }
         }
-        if tag.closing || !xmp_is_managed(&tag.name, &namespaces) {
+        if tag.closing || !xmp_is_managed(&tag.name, &namespaces, strip_photoshop_mirrors) {
             continue;
         }
         if tag.self_closing {
@@ -8003,41 +8051,19 @@ fn xmp_rewrite_packet(text: &str, fields: &PdfXmpFields) -> String {
 /// rewrite (the PDF packet cap).
 pub(crate) const MAX_XMP_PACKET_BYTES: usize = PDF_XMP_MAX_BYTES;
 
-/// One photoshop-namespace element/attribute value from a
-/// packet (Headline/DateCreated read fallbacks).
-fn xmp_photoshop_value(text: &str, local: &str) -> Option<String> {
-    let tags = xmp_scan_tags(text);
-    let namespaces = xmp_namespaces(&tags);
-    let closes = xmp_matching_closes(&tags);
-    for (idx, tag) in tags.iter().enumerate() {
-        for (name, value, _, _) in &tag.attrs {
-            if xmp_qname_is(name, &namespaces, "photoshop", XMP_NS_PHOTOSHOP, local) {
-                if let Some(v) = xmp_clean_value(xmp_decode_entities(value)) {
-                    return Some(v);
-                }
-            }
-        }
-        if !tag.closing
-            && !tag.self_closing
-            && xmp_qname_is(&tag.name, &namespaces, "photoshop", XMP_NS_PHOTOSHOP, local)
-        {
-            let close_start = closes[idx].map_or(text.len(), |c| tags[c].start);
-            if let Some(v) = xmp_element_value(&text[tag.end..close_start], false) {
-                return Some(v);
-            }
-        }
-    }
-    None
-}
-
 /// ISO 8601 XMP date -> Details Year (`YYYY[-MM[-DD]]`),
-/// keeping only the precision actually present and rejecting
-/// impossible month/day components instead of guessing.
+/// keeping only the precision actually present. An
+/// impossible month/day (Feb 30, month 13) degrades to
+/// year-only, mirroring `parse_exif_stamp`: emitting the
+/// impossible date would poison the desired state and
+/// block unrelated edits, and dropping the year entirely
+/// would lose a fact the packet does state.
 fn xmp_year_value(raw: &str) -> Option<String> {
     let b = raw.as_bytes();
     if b.len() < 4 || !b[..4].iter().all(|c| c.is_ascii_digit()) || &raw[..4] == "0000" {
         return None;
     }
+    let year: u32 = raw[..4].parse().ok()?;
     let mut out = raw[..4].to_string();
     let part = |from: usize| -> Option<u32> {
         let s = raw.get(from..from + 2)?;
@@ -8048,11 +8074,16 @@ fn xmp_year_value(raw: &str) -> Option<String> {
         }
     };
     if b.get(4) == Some(&b'-') {
-        let month = part(5).filter(|m| (1..=12).contains(m))?;
-        out.push_str(&format!("-{month:02}"));
+        let Some(month) = part(5).filter(|m| (1..=12).contains(m)) else {
+            return Some(out);
+        };
         if b.get(7) == Some(&b'-') {
-            let day = part(8).filter(|d| (1..=31).contains(d))?;
-            out.push_str(&format!("-{day:02}"));
+            match part(8).filter(|d| *d >= 1 && *d <= exif_days_in_month(year, month)) {
+                Some(day) => out.push_str(&format!("-{month:02}-{day:02}")),
+                None => return Some(out),
+            }
+        } else {
+            out.push_str(&format!("-{month:02}"));
         }
     }
     Some(out)
@@ -8070,16 +8101,17 @@ pub(crate) fn xmp_packet_fields(packet: &[u8]) -> Option<Vec<(TagField, String)>
     }
     let text = std::str::from_utf8(packet).ok()?;
     let parsed = xmp_parse_fields(text);
-    let title = parsed
-        .title
-        .or_else(|| xmp_photoshop_value(text, "Headline"));
+    // Headline/DateCreated arrive from the same budgeted
+    // parse as every other field (see XMP_MANAGED).
+    let title = parsed.title.or(parsed.photoshop_headline);
     let year = parsed
         .create_date
         .as_deref()
         .and_then(xmp_year_value)
         .or_else(|| parsed.dm_release_date.as_deref().and_then(xmp_year_value))
         .or_else(|| {
-            xmp_photoshop_value(text, "DateCreated")
+            parsed
+                .photoshop_date_created
                 .as_deref()
                 .and_then(xmp_year_value)
         });
@@ -8106,11 +8138,29 @@ pub(crate) fn xmp_packet_fields(packet: &[u8]) -> Option<Vec<(TagField, String)>
 /// unknown RDF properties and pdf:Keywords; a non-RDF packet
 /// becomes a fresh valid packet, as in the PDF editor.
 /// Creates a fresh packet when `existing` is `None`.
+/// Photoshop mirrors are dropped (they are read fallbacks
+/// here, so a stale copy must not resurrect). When Year was
+/// not itself edited, an existing CreateDate/releaseDate
+/// stamp that agrees with the desired Year at the desired
+/// precision is preserved verbatim, time of day included,
+/// instead of being truncated to the date. The editor
+/// never writes a packet its own reader would refuse: a
+/// desired value past the tag-value cap, or a result past
+/// the packet cap, refuses by name.
 pub(crate) fn xmp_packet_rewrite(
     existing: Option<&[u8]>,
     fields: &[(TagField, String)],
     format: &str,
+    year_edited: bool,
 ) -> PropertiesResult<Vec<u8>> {
+    for (field, value) in fields {
+        if value.chars().count() > MAX_TAG_VALUE_CHARS {
+            return Err(PropertiesError::Unsupported(format!(
+                "{format} {} value is past the {MAX_TAG_VALUE_CHARS}-character tag limit; refusing to seed an XMP packet with it",
+                field.label()
+            )));
+        }
+    }
     let get = |field: TagField| {
         fields
             .iter()
@@ -8129,6 +8179,7 @@ pub(crate) fn xmp_packet_rewrite(
         dm_artist: None,
         dm_genre: get(TagField::Genre),
         dm_release_date: None,
+        ..PdfXmpFields::default()
     };
     let packet = match existing {
         None => xmp_fresh_packet(&desired),
@@ -8147,6 +8198,34 @@ pub(crate) fn xmp_packet_rewrite(
             })?;
             let current = xmp_parse_fields(text);
             desired.keywords = current.keywords;
+            // Preserve the full existing stamp (time of day,
+            // zone) when Year is unedited and the stamp
+            // agrees with the desired Year at that precision:
+            // the desired Year is date-precision, so writing
+            // it back would silently truncate the stamp on
+            // every unrelated sync edit.
+            let desired_year = desired.create_date.clone();
+            let preserve_stamp = |stamp: &Option<String>| -> Option<String> {
+                if year_edited {
+                    return None;
+                }
+                let stamp = stamp.as_ref()?;
+                let desired_year = desired_year.as_ref()?;
+                let stamp_year = xmp_year_value(stamp)?;
+                // Only a stamp whose date part is a real
+                // full date is preserved: an impossible date
+                // (Feb 30) degrades to the desired year-only
+                // form instead of being written back verbatim.
+                (stamp_year.len() == 10
+                    && (stamp_year == *desired_year
+                        || stamp_year
+                            .strip_prefix(desired_year.as_str())
+                            .is_some_and(|rest| rest.starts_with('-'))))
+                .then(|| stamp.clone())
+            };
+            if let Some(stamp) = preserve_stamp(&current.create_date) {
+                desired.create_date = Some(stamp);
+            }
             // Mirror the Dynamic Media copies only when the
             // packet already carries them, so no stale copy
             // resurrects and none is invented.
@@ -8154,11 +8233,20 @@ pub(crate) fn xmp_packet_rewrite(
                 desired.dm_artist = desired.creator.clone();
             }
             if current.dm_release_date.is_some() {
-                desired.dm_release_date = desired.create_date.clone();
+                desired.dm_release_date = preserve_stamp(&current.dm_release_date)
+                    .or_else(|| desired.create_date.clone());
             }
-            xmp_rewrite_packet(text, &desired)
+            xmp_rewrite_packet(text, &desired, true)
         }
     };
+    if packet.len() > MAX_XMP_PACKET_BYTES {
+        return Err(PropertiesError::Unsupported(format!(
+            "{format} XMP rewrite would produce a {}-byte packet, past the \
+             {MAX_XMP_PACKET_BYTES}-byte rewrite limit; refusing to write a \
+             packet the reader would refuse",
+            packet.len()
+        )));
+    }
     Ok(packet.into_bytes())
 }
 
@@ -8223,6 +8311,7 @@ fn pdf_xmp_desired(
         track_number: pick_dm(TagField::Track, &existing.track_number)
             .and_then(|value| xmp_clean_track(Some(value))),
         composer: pick_dm(TagField::Composer, &existing.composer),
+        ..PdfXmpFields::default()
     }
 }
 
@@ -8254,7 +8343,9 @@ fn pdf_xmp_sync_objects(
     };
     let (packet_text, metadata_ref, mut metadata_dict) = match state {
         PdfXmpState::Packet(packet) => (
-            xmp_rewrite_packet(&packet.text, fields),
+            // PDF keeps photoshop mirrors: its reader has no
+            // photoshop fallback, so they are unmanaged data.
+            xmp_rewrite_packet(&packet.text, fields, false),
             if packet.reference.1 < 65_535 {
                 (packet.reference.0, packet.reference.1 + 1)
             } else {
@@ -13745,6 +13836,82 @@ mod tests {
     }
 
     #[test]
+    fn xmp_photoshop_mirrors_scoped_and_packet_rewrite_caps() {
+        // PDF rewrites keep photoshop mirrors (no fallback
+        // reader there); WebP/GIF rewrites drop them.
+        let packet = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" \
+                      xmlns:dc=\"http://purl.org/dc/elements/1.1/\" \
+                      xmlns:photoshop=\"http://ns.adobe.com/photoshop/1.0/\">\
+                      <rdf:Description rdf:about=\"\">\
+                      <dc:title>Old</dc:title>\
+                      <photoshop:Headline>Keep Or Drop</photoshop:Headline>\
+                      </rdf:Description></rdf:RDF>";
+        let fields = PdfXmpFields {
+            title: Some("New".to_string()),
+            ..PdfXmpFields::default()
+        };
+        let pdf = xmp_rewrite_packet(packet, &fields, false);
+        assert!(pdf.contains("Keep Or Drop"), "{pdf}");
+        let webp = xmp_rewrite_packet(packet, &fields, true);
+        assert!(!webp.contains("Keep Or Drop"), "{webp}");
+
+        // A desired value past the tag cap refuses by name
+        // instead of seeding an unreadable packet.
+        let err = xmp_packet_rewrite(
+            None,
+            &[(TagField::Title, "x".repeat(MAX_TAG_VALUE_CHARS + 1))],
+            "WebP",
+            false,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("tag limit"), "{err}");
+    }
+
+    #[test]
+    fn tiff_meaningful_entries_duplicate_pointers_stay_linear() {
+        // Many duplicate pointer entries per IFD, several
+        // levels deep, with no real entry anywhere: the
+        // visited-set walk returns instead of multiplying
+        // paths across levels.
+        let pointer_ifd = |targets: Vec<usize>| TiffIfd {
+            entries: (0..64)
+                .map(|_| TiffEntry {
+                    tag: 0x8769,
+                    ty: 4,
+                    count: targets.len() as u32,
+                    data: TiffData::Pointers(targets.clone()),
+                })
+                .collect(),
+            next: None,
+        };
+        let doc = TiffDoc {
+            little: true,
+            ifds: vec![
+                pointer_ifd(vec![1; 64]),
+                pointer_ifd(vec![2; 64]),
+                pointer_ifd(vec![3; 64]),
+                TiffIfd::default(),
+            ],
+        };
+        assert!(!tiff_has_meaningful_entries(&doc));
+        // A real entry behind the duplicates is still found,
+        // and a pointer cycle with no entry terminates.
+        let mut doc = doc;
+        doc.ifds[3].entries.push(TiffEntry {
+            tag: 0x010E,
+            ty: 2,
+            count: 2,
+            data: TiffData::Value(b"x\0".to_vec()),
+        });
+        assert!(tiff_has_meaningful_entries(&doc));
+        let cycle = TiffDoc {
+            little: true,
+            ifds: vec![pointer_ifd(vec![1]), pointer_ifd(vec![0])],
+        };
+        assert!(!tiff_has_meaningful_entries(&cycle));
+    }
+
+    #[test]
     fn chief0541_xmp_namespaces_first_wins_and_matching_closes() {
         // Matching-close stack: nested same-name, unmatched
         // close ignored, self-closing never matches.
@@ -13784,6 +13951,7 @@ mod tests {
                 title: Some("New".to_string()),
                 ..PdfXmpFields::default()
             },
+            false,
         );
         assert!(rewritten.contains("KeepMe"), "{rewritten}");
         assert!(rewritten.contains("New"), "{rewritten}");
