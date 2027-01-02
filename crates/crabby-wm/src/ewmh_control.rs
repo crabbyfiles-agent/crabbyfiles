@@ -963,6 +963,150 @@ mod linux {
     }
 }
 
+// ---------- batch control planner (pure) ----------
+
+/// Cap on requests in one planned batch. A pager action that
+/// needs more than this is a script, not a batch, and must
+/// re-plan against a fresh snapshot between steps instead of
+/// aiming dozens of messages at one stale readout. The cap is
+/// checked by length before any per-request work.
+pub const MAX_CONTROL_BATCH: usize = 32;
+
+/// One all-or-nothing batch of planned messages, in send
+/// order. `capabilities` names the gate capabilities the
+/// batch exercises, in canonical gate order, for audit logs;
+/// it carries no window titles or app names.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ControlBatchPlan {
+    pub messages: Vec<PlannedMessage>,
+    /// Distinct windows the batch targets.
+    pub windows: usize,
+    pub close_count: usize,
+    /// The desktop switch in the batch, when it has one.
+    pub switch_desktop: Option<usize>,
+    pub capabilities: Vec<&'static str>,
+}
+
+/// Send-order rank inside a batch: place windows first
+/// (desktop move, then the switch that reveals them), then
+/// geometry/state, then activation, and polite closes last
+/// so a close never races the batch's own earlier requests
+/// for other windows. Stable within a rank.
+fn batch_rank(req: &ControlRequest) -> u8 {
+    match req {
+        ControlRequest::MoveToDesktop { .. } => 0,
+        ControlRequest::SwitchDesktop { .. } => 1,
+        ControlRequest::MoveResize { .. } => 2,
+        ControlRequest::SetState { .. } => 3,
+        ControlRequest::Minimize { .. } => 4,
+        ControlRequest::Activate { .. } => 5,
+        ControlRequest::Close { .. } => 6,
+    }
+}
+
+/// Whether two requests for the same window contradict each
+/// other inside one batch: a repeated kind (which twin wins
+/// is the WM's guess, not a plan), two state requests for
+/// the same state, close combined with anything else for
+/// that window, or activate combined with minimize.
+fn batch_conflict(a: &ControlRequest, b: &ControlRequest) -> bool {
+    use ControlRequest::*;
+    match (a, b) {
+        (Close { .. }, _) | (_, Close { .. }) => true,
+        (Activate { .. }, Activate { .. } | Minimize { .. }) => true,
+        (Minimize { .. }, Activate { .. } | Minimize { .. }) => true,
+        (MoveResize { .. }, MoveResize { .. }) => true,
+        (MoveToDesktop { .. }, MoveToDesktop { .. }) => true,
+        (SetState { state: left, .. }, SetState { state: right, .. }) => left == right,
+        _ => false,
+    }
+}
+
+/// Plan a batch of control requests all-or-nothing. Pure;
+/// sends nothing. Every request goes through [`plan`] with
+/// the same gate, confirmation and snapshot, so the batch
+/// inherits the deny-by-default gate, the close confirmation
+/// rule and the stale-target refusals unchanged — one denied
+/// or stale request refuses the whole batch and no partial
+/// message list is returned. On top of that the batch layer
+/// refuses an empty or over-cap batch, more than one desktop
+/// switch, and contradictory requests for one window (see
+/// `batch_conflict`). The conflict scan is pairwise over at
+/// most [`MAX_CONTROL_BATCH`] requests, so its cost is a
+/// small constant bounded before it starts.
+pub fn plan_control_batch(
+    requests: &[ControlRequest],
+    gate: &ControlGate,
+    confirmed: bool,
+    snapshot: Option<&EwmhSnapshot>,
+) -> Result<ControlBatchPlan, String> {
+    if requests.is_empty() {
+        return Err("EWMH control batch is empty; refusing".into());
+    }
+    if requests.len() > MAX_CONTROL_BATCH {
+        return Err(format!(
+            "EWMH control batch exceeds the {MAX_CONTROL_BATCH}-request cap; refusing"
+        ));
+    }
+    let switches = requests
+        .iter()
+        .filter(|req| matches!(req, ControlRequest::SwitchDesktop { .. }))
+        .count();
+    if switches > 1 {
+        return Err("EWMH control batch switches desktop more than once; refusing".into());
+    }
+    for (index, left) in requests.iter().enumerate() {
+        for right in &requests[index + 1..] {
+            if left.window().is_some()
+                && left.window() == right.window()
+                && batch_conflict(left, right)
+            {
+                return Err(format!(
+                    "EWMH control batch has contradictory requests for window 0x{:x}; refusing",
+                    left.window().unwrap_or(0)
+                ));
+            }
+        }
+    }
+    // Validate everything before ordering anything: the
+    // caller either gets the full send-order list or an
+    // error, never a prefix it might send by mistake.
+    let mut planned: Vec<(u8, PlannedMessage)> = Vec::with_capacity(requests.len());
+    for req in requests {
+        planned.push((batch_rank(req), plan(req, gate, confirmed, snapshot)?));
+    }
+    planned.sort_by_key(|(rank, _)| *rank);
+    let mut window_ids: Vec<u64> = Vec::new();
+    for req in requests {
+        if let Some(window) = req.window() {
+            if !window_ids.contains(&window) {
+                window_ids.push(window);
+            }
+        }
+    }
+    let capabilities = ["focus", "move", "state", "workspace", "close"]
+        .into_iter()
+        .filter(|name| {
+            requests
+                .iter()
+                .any(|req| ControlGate::capability_name(req) == *name)
+        })
+        .collect();
+    Ok(ControlBatchPlan {
+        messages: planned.into_iter().map(|(_, message)| message).collect(),
+        windows: window_ids.len(),
+        close_count: requests
+            .iter()
+            .filter(|req| matches!(req, ControlRequest::Close { .. }))
+            .count(),
+        switch_desktop: requests.iter().find_map(|req| match req {
+            ControlRequest::SwitchDesktop { desktop } => Some(*desktop),
+            _ => None,
+        }),
+        capabilities,
+    })
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -1760,5 +1904,162 @@ mod wm9_tests {
         .unwrap();
         let names = vec![format!("_NET_ACTIVE_WINDOW{}", "x".repeat(200))];
         assert!(check_supported_atoms(Some(&names), &planned).is_err());
+    }
+
+    fn batch_snap() -> EwmhSnapshot {
+        // Reuse the module test snapshot shape via plan-level
+        // construction: two windows on two desktops.
+        let window = |id: u64, desktop: usize| crate::ewmh::EwmhWindow {
+            id,
+            title: "Title".into(),
+            app: "App".into(),
+            desktop: Some(desktop),
+            sticky: false,
+            pid: None,
+            rect: None,
+            minimized: false,
+            maximized: false,
+            fullscreen: false,
+            always_on_top: false,
+            urgent: false,
+            state_atoms: Vec::new(),
+            wm_state: None,
+        };
+        EwmhSnapshot {
+            display: ":0".into(),
+            supported: true,
+            wm_name: None,
+            active_window: Some(0x100),
+            current_desktop: Some(0),
+            desktop_count: Some(2),
+            desktop_names: vec!["one".into(), "two".into()],
+            workareas: Vec::new(),
+            windows: vec![window(0x100, 0), window(0x200, 1)],
+        }
+    }
+
+    #[test]
+    fn batch_orders_placement_before_activation_and_close_last() {
+        let gate = ControlGate::parse("focus,move,state,workspace,close").unwrap();
+        let snap = batch_snap();
+        let requests = [
+            ControlRequest::Close { window: 0x200 },
+            ControlRequest::Activate { window: 0x100 },
+            ControlRequest::SwitchDesktop { desktop: 1 },
+            ControlRequest::MoveToDesktop {
+                window: 0x100,
+                desktop: Some(1),
+            },
+        ];
+        let batch = plan_control_batch(&requests, &gate, true, Some(&snap)).unwrap();
+        let types: Vec<&str> = batch
+            .messages
+            .iter()
+            .map(|message| message.message_type)
+            .collect();
+        assert_eq!(
+            types,
+            vec![
+                "_NET_WM_DESKTOP",
+                "_NET_CURRENT_DESKTOP",
+                "_NET_ACTIVE_WINDOW",
+                "_NET_CLOSE_WINDOW"
+            ]
+        );
+        assert_eq!(batch.windows, 2);
+        assert_eq!(batch.close_count, 1);
+        assert_eq!(batch.switch_desktop, Some(1));
+        assert_eq!(batch.capabilities, vec!["focus", "workspace", "close"]);
+    }
+
+    #[test]
+    fn batch_is_all_or_nothing_on_gate_and_stale_target() {
+        let snap = batch_snap();
+        let requests = [
+            ControlRequest::Activate { window: 0x100 },
+            ControlRequest::Close { window: 0x200 },
+        ];
+        // Close capability missing: whole batch refused.
+        let gate = ControlGate::parse("focus").unwrap();
+        assert!(plan_control_batch(&requests, &gate, true, Some(&snap)).is_err());
+        // Capability present but no confirmation: refused.
+        let gate = ControlGate::parse("focus,close").unwrap();
+        assert!(plan_control_batch(&requests, &gate, false, Some(&snap)).is_err());
+        // Stale target anywhere refuses everything.
+        let stale = [
+            ControlRequest::Activate { window: 0x100 },
+            ControlRequest::Activate { window: 0x999 },
+        ];
+        assert!(plan_control_batch(&stale, &gate, true, Some(&snap)).is_err());
+    }
+
+    #[test]
+    fn batch_refuses_empty_over_cap_and_double_switch() {
+        let gate = ControlGate::parse("workspace").unwrap();
+        assert!(plan_control_batch(&[], &gate, false, None).is_err());
+        let over_cap = vec![ControlRequest::SwitchDesktop { desktop: 0 }; MAX_CONTROL_BATCH + 1];
+        assert!(plan_control_batch(&over_cap, &gate, false, None).is_err());
+        let double_switch = [
+            ControlRequest::SwitchDesktop { desktop: 0 },
+            ControlRequest::SwitchDesktop { desktop: 1 },
+        ];
+        let snap = batch_snap();
+        assert!(plan_control_batch(&double_switch, &gate, false, Some(&snap)).is_err());
+    }
+
+    #[test]
+    fn batch_refuses_contradictory_requests_for_one_window() {
+        let gate = ControlGate::parse("focus,state,close").unwrap();
+        let snap = batch_snap();
+        for requests in [
+            vec![
+                ControlRequest::Activate { window: 0x100 },
+                ControlRequest::Minimize { window: 0x100 },
+            ],
+            vec![
+                ControlRequest::Activate { window: 0x100 },
+                ControlRequest::Activate { window: 0x100 },
+            ],
+            vec![
+                ControlRequest::Close { window: 0x100 },
+                ControlRequest::Activate { window: 0x100 },
+            ],
+            vec![
+                ControlRequest::SetState {
+                    window: 0x100,
+                    action: StateAction::Add,
+                    state: WmState::Fullscreen,
+                },
+                ControlRequest::SetState {
+                    window: 0x100,
+                    action: StateAction::Remove,
+                    state: WmState::Fullscreen,
+                },
+            ],
+        ] {
+            assert!(
+                plan_control_batch(&requests, &gate, true, Some(&snap)).is_err(),
+                "{requests:?}"
+            );
+        }
+        // Different states on one window, and the same kind on
+        // different windows, are a coherent batch.
+        let coherent = [
+            ControlRequest::SetState {
+                window: 0x100,
+                action: StateAction::Add,
+                state: WmState::Fullscreen,
+            },
+            ControlRequest::SetState {
+                window: 0x100,
+                action: StateAction::Add,
+                state: WmState::Above,
+            },
+            ControlRequest::Activate { window: 0x200 },
+        ];
+        let batch = plan_control_batch(&coherent, &gate, false, Some(&snap)).unwrap();
+        assert_eq!(batch.messages.len(), 3);
+        assert_eq!(batch.windows, 2);
+        assert_eq!(batch.capabilities, vec!["focus", "state"]);
     }
 }
