@@ -584,6 +584,388 @@ impl IdleWatcher {
     }
 }
 
+// ------------------------------------------------------------------
+// Idle timeline planning + policy digest
+// ------------------------------------------------------------------
+
+/// Longest horizon a timeline plan looks ahead, in seconds
+/// (one week). A larger caller horizon clamps to this: a
+/// status surface promising an action months out is noise,
+/// and the clamp keeps gap arithmetic far from overflow.
+pub const MAX_IDLE_TIMELINE_HORIZON_SECS: i64 = 7 * 24 * 3600;
+
+/// One scheduled point on an [`IdleTimelinePlan`]: an action,
+/// when it fires relative to the plan instant, and the gap
+/// since the previous milestone (so a surface can render
+/// "Lock in 10m, then Sleep 5m later" without recomputing).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IdleMilestone {
+    pub action: IdleAction,
+    pub fires_in_secs: i64,
+    pub gap_from_previous_secs: i64,
+    pub security_relevant: bool,
+}
+
+/// The watcher's future as an ordered timeline within a
+/// horizon, derived from [`IdleWatcher::preview`] so it
+/// agrees with `tick` on due/retry/fired/disabled handling.
+/// Planning performs nothing; new activity or a power-source
+/// switch re-derives every milestone, so surfaces re-plan
+/// rather than counting down a stale timeline.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdleTimelinePlan {
+    pub milestones: Vec<IdleMilestone>,
+    /// Armed actions firing beyond the horizon.
+    pub beyond_horizon: usize,
+    /// Actions already fired in this idle period.
+    pub fired: usize,
+    /// Actions whose timeout is "never".
+    pub disabled: usize,
+    /// When the security-relevant action (lock) fires, if it
+    /// is armed at all — even beyond the horizon, so a
+    /// surface can always answer "when does it lock?".
+    pub lock_fires_in_secs: Option<i64>,
+    pub horizon_secs: i64,
+    pub anchor_untrusted: bool,
+}
+
+impl IdleTimelinePlan {
+    /// One bounded line, e.g. `Lock in 10m · Sleep 5m later ·
+    /// 1 more beyond the horizon`, or `No idle actions
+    /// scheduled`. At most four actions exist, so the line
+    /// stays short however hostile the timeouts are.
+    pub fn summary_line(&self) -> String {
+        if self.anchor_untrusted {
+            return "Activity anchor untrusted, rechecking now".to_string();
+        }
+        if self.milestones.is_empty() {
+            return match self.lock_fires_in_secs {
+                Some(secs) => format!("Lock {}", format_idle_delay(secs)),
+                None => "No idle actions scheduled".to_string(),
+            };
+        }
+        let mut parts: Vec<String> = Vec::new();
+        for (i, milestone) in self.milestones.iter().enumerate() {
+            if i == 0 {
+                parts.push(format!(
+                    "{} {}",
+                    milestone.action.label(),
+                    format_idle_delay(milestone.fires_in_secs)
+                ));
+            } else if milestone.gap_from_previous_secs <= 0 {
+                parts.push(format!("{} at the same time", milestone.action.label()));
+            } else {
+                let gap = format_idle_delay(milestone.gap_from_previous_secs);
+                let gap = gap.strip_prefix("in ").unwrap_or(&gap);
+                parts.push(format!("{} {gap} later", milestone.action.label()));
+            }
+        }
+        if self.beyond_horizon > 0 {
+            parts.push(format!("{} more beyond the horizon", self.beyond_horizon));
+        }
+        parts.join(" · ")
+    }
+}
+
+impl IdleWatcher {
+    /// Plan the idle timeline from `now_secs`, looking ahead
+    /// at most `horizon_secs` (clamped to
+    /// `0..=MAX_IDLE_TIMELINE_HORIZON_SECS`). Milestones are
+    /// in firing order — the preview's order, which is the
+    /// order `tick` offers them.
+    pub fn timeline_plan(&self, now_secs: i64, horizon_secs: i64) -> IdleTimelinePlan {
+        let horizon_secs = horizon_secs.clamp(0, MAX_IDLE_TIMELINE_HORIZON_SECS);
+        let preview = self.preview(now_secs);
+        let mut milestones: Vec<IdleMilestone> = Vec::new();
+        let mut beyond_horizon = 0usize;
+        let mut fired = 0usize;
+        let mut disabled = 0usize;
+        let mut lock_fires_in_secs = None;
+        for entry in &preview.entries {
+            match entry.state {
+                IdleActionState::Fired => fired += 1,
+                IdleActionState::Disabled => disabled += 1,
+                _ => {}
+            }
+            let Some(fires_in) = entry.fires_in_secs else {
+                continue;
+            };
+            if entry.action.is_security_relevant() {
+                lock_fires_in_secs = Some(fires_in.max(0));
+            }
+            if fires_in > horizon_secs {
+                beyond_horizon += 1;
+                continue;
+            }
+            let previous = milestones.last().map(|m| m.fires_in_secs).unwrap_or(0);
+            milestones.push(IdleMilestone {
+                action: entry.action,
+                fires_in_secs: fires_in.max(0),
+                gap_from_previous_secs: fires_in.saturating_sub(previous).max(0),
+                security_relevant: entry.action.is_security_relevant(),
+            });
+        }
+        IdleTimelinePlan {
+            milestones,
+            beyond_horizon,
+            fired,
+            disabled,
+            lock_fires_in_secs,
+            horizon_secs,
+            anchor_untrusted: preview.anchor_untrusted,
+        }
+    }
+}
+
+/// A risky ordering in an idle policy. These never change
+/// what the watcher does; a settings surface shows them so
+/// the user sees, for example, that the machine sleeps
+/// before it ever locks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdlePolicyWarning {
+    /// No idle lock: the session stays unlocked however long
+    /// it sits, unless another action intervenes.
+    LockDisabled,
+    /// Sleep fires before lock, so the session can suspend
+    /// unlocked (wake may still require sign-in, but the
+    /// idle lock itself never lands first).
+    SleepBeforeLock,
+    /// Hibernate fires before sleep, skipping the lighter
+    /// state the user probably expected first.
+    HibernateBeforeSleep,
+    /// The display stays on past sleep, so "display off"
+    /// can never be observed before the machine suspends.
+    DisplayAfterSleep,
+    /// Every action is "never": idling changes nothing.
+    NoActionsEnabled,
+}
+
+impl IdlePolicyWarning {
+    pub fn label(self) -> &'static str {
+        match self {
+            IdlePolicyWarning::LockDisabled => "Idle lock is off",
+            IdlePolicyWarning::SleepBeforeLock => "Sleep happens before lock",
+            IdlePolicyWarning::HibernateBeforeSleep => "Hibernate happens before sleep",
+            IdlePolicyWarning::DisplayAfterSleep => "Display off is after sleep",
+            IdlePolicyWarning::NoActionsEnabled => "No idle actions are enabled",
+        }
+    }
+}
+
+/// A digest of one idle policy (power-plan timeouts plus the
+/// lock timeout): what is enabled, what fires first, and
+/// which orderings look wrong. Pure over the timeout values,
+/// so a settings surface can digest a *proposed* policy
+/// before applying it, on either power source.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdlePolicyDigest {
+    pub enabled_count: usize,
+    pub disabled_count: usize,
+    /// Earliest enabled action and its timeout in seconds;
+    /// ties break by action declaration order, as `tick`
+    /// fires them.
+    pub earliest: Option<(IdleAction, i64)>,
+    /// The lock timeout in seconds; `None` = never locks.
+    pub lock_timeout_secs: Option<i64>,
+    pub warnings: Vec<IdlePolicyWarning>,
+}
+
+impl IdlePolicyDigest {
+    /// One bounded line, e.g. `3 idle actions on, first: Lock
+    /// after 10m`, plus a warning count when any apply.
+    pub fn summary_line(&self) -> String {
+        let mut line = match self.earliest {
+            Some((action, secs)) => {
+                let delay = format_idle_delay(secs);
+                let delay = delay.strip_prefix("in ").unwrap_or(&delay);
+                format!(
+                    "{} idle actions on, first: {} after {delay}",
+                    self.enabled_count,
+                    action.label()
+                )
+            }
+            None => "No idle actions on".to_string(),
+        };
+        if !self.warnings.is_empty() {
+            line.push_str(&format!(" ({} warning(s))", self.warnings.len()));
+        }
+        line
+    }
+}
+
+/// Digest `timeouts` (minutes, 0 = never) plus
+/// `lock_idle_timeout_secs` (seconds, 0 or negative = never,
+/// matching [`IdleWatcher`]). Hostile magnitudes are safe:
+/// minute timeouts widen to `i64` before scaling, so even
+/// `u32::MAX` minutes cannot overflow.
+pub fn idle_policy_digest(
+    timeouts: EffectiveTimeouts,
+    lock_idle_timeout_secs: i64,
+) -> IdlePolicyDigest {
+    let mins = |m: u32| (m > 0).then(|| i64::from(m) * 60);
+    let table: [(IdleAction, Option<i64>); 4] = [
+        (IdleAction::DisplayOff, mins(timeouts.display_mins)),
+        (
+            IdleAction::Lock,
+            (lock_idle_timeout_secs > 0).then_some(lock_idle_timeout_secs),
+        ),
+        (IdleAction::SleepRequest, mins(timeouts.sleep_mins)),
+        (IdleAction::HibernateRequest, mins(timeouts.hibernate_mins)),
+    ];
+    let enabled: Vec<(IdleAction, i64)> = table
+        .iter()
+        .filter_map(|(action, secs)| secs.map(|s| (*action, s)))
+        .collect();
+    let earliest = enabled
+        .iter()
+        .min_by_key(|(action, secs)| (*secs, *action))
+        .copied();
+    let get = |want: IdleAction| table.iter().find(|(a, _)| *a == want).and_then(|(_, s)| *s);
+    let lock = get(IdleAction::Lock);
+    let sleep = get(IdleAction::SleepRequest);
+    let mut warnings = Vec::new();
+    if enabled.is_empty() {
+        warnings.push(IdlePolicyWarning::NoActionsEnabled);
+    }
+    if lock.is_none() {
+        warnings.push(IdlePolicyWarning::LockDisabled);
+    }
+    if let (Some(sleep), Some(lock)) = (sleep, lock) {
+        if sleep < lock {
+            warnings.push(IdlePolicyWarning::SleepBeforeLock);
+        }
+    }
+    if let (Some(hibernate), Some(sleep)) = (get(IdleAction::HibernateRequest), sleep) {
+        if hibernate < sleep {
+            warnings.push(IdlePolicyWarning::HibernateBeforeSleep);
+        }
+    }
+    if let (Some(display), Some(sleep)) = (get(IdleAction::DisplayOff), sleep) {
+        if display > sleep {
+            warnings.push(IdlePolicyWarning::DisplayAfterSleep);
+        }
+    }
+    IdlePolicyDigest {
+        enabled_count: enabled.len(),
+        disabled_count: table.len() - enabled.len(),
+        earliest,
+        lock_timeout_secs: lock,
+        warnings,
+    }
+}
+
+#[cfg(test)]
+mod shell_scope_idle_tests {
+    use super::*;
+
+    fn timeouts(display_mins: u32, sleep_mins: u32, hibernate_mins: u32) -> EffectiveTimeouts {
+        EffectiveTimeouts {
+            display_mins,
+            sleep_mins,
+            hibernate_mins,
+        }
+    }
+
+    #[test]
+    fn timeline_orders_milestones_with_gaps_and_horizon() {
+        let mut w = IdleWatcher::new(timeouts(30, 15, 0), 600, true);
+        w.note_activity(1_000);
+        let plan = w.timeline_plan(1_000, 1_200);
+        assert_eq!(
+            plan.milestones
+                .iter()
+                .map(|m| (m.action, m.fires_in_secs, m.gap_from_previous_secs))
+                .collect::<Vec<_>>(),
+            vec![
+                (IdleAction::Lock, 600, 600),
+                (IdleAction::SleepRequest, 900, 300),
+            ]
+        );
+        assert!(plan.milestones[0].security_relevant);
+        assert_eq!(plan.beyond_horizon, 1, "display off is past the horizon");
+        assert_eq!(plan.disabled, 1, "hibernate is never");
+        assert_eq!(plan.fired, 0);
+        assert_eq!(plan.lock_fires_in_secs, Some(600));
+        assert!(plan.summary_line().contains("Lock in 10m"));
+        assert!(plan.summary_line().contains("Sleep 5m later"));
+        assert!(plan.summary_line().contains("1 more beyond the horizon"));
+        // Planning fired nothing.
+        assert_eq!(w.tick(1_600), vec![IdleAction::Lock]);
+    }
+
+    #[test]
+    fn timeline_counts_fired_and_clamps_horizon() {
+        let mut w = IdleWatcher::new(timeouts(5, 0, 0), 60, false);
+        w.note_activity(0);
+        assert_eq!(w.tick(300), vec![IdleAction::Lock, IdleAction::DisplayOff]);
+        let plan = w.timeline_plan(300, i64::MAX);
+        assert_eq!(plan.horizon_secs, MAX_IDLE_TIMELINE_HORIZON_SECS);
+        assert_eq!(plan.fired, 2);
+        assert_eq!(plan.disabled, 2);
+        assert!(plan.milestones.is_empty());
+        assert_eq!(plan.lock_fires_in_secs, None, "lock already fired");
+        assert_eq!(plan.summary_line(), "No idle actions scheduled");
+        // Negative horizon clamps to zero; due actions still show.
+        let mut w = IdleWatcher::new(timeouts(0, 0, 0), 60, true);
+        w.note_activity(0);
+        let plan = w.timeline_plan(120, -5);
+        assert_eq!(plan.horizon_secs, 0);
+        assert_eq!(plan.milestones.len(), 1);
+        assert_eq!(plan.milestones[0].fires_in_secs, 0);
+    }
+
+    #[test]
+    fn policy_digest_flags_sleep_before_lock() {
+        // Sleep at 5m, lock at 10m: suspends unlocked.
+        let digest = idle_policy_digest(timeouts(2, 5, 3), 600);
+        assert_eq!(digest.enabled_count, 4);
+        assert_eq!(digest.disabled_count, 0);
+        assert_eq!(digest.earliest, Some((IdleAction::DisplayOff, 120)));
+        assert_eq!(digest.lock_timeout_secs, Some(600));
+        assert!(digest
+            .warnings
+            .contains(&IdlePolicyWarning::SleepBeforeLock));
+        assert!(digest
+            .warnings
+            .contains(&IdlePolicyWarning::HibernateBeforeSleep));
+        assert!(!digest
+            .warnings
+            .contains(&IdlePolicyWarning::DisplayAfterSleep));
+        assert!(digest
+            .summary_line()
+            .contains("first: Display off after 2m"));
+        // Equal timeouts are not "before": tick order decides.
+        let digest = idle_policy_digest(timeouts(0, 10, 0), 600);
+        assert!(!digest
+            .warnings
+            .contains(&IdlePolicyWarning::SleepBeforeLock));
+        assert_eq!(digest.earliest, Some((IdleAction::Lock, 600)));
+    }
+
+    #[test]
+    fn policy_digest_handles_disabled_and_hostile_values() {
+        let digest = idle_policy_digest(timeouts(0, 0, 0), 0);
+        assert_eq!(digest.enabled_count, 0);
+        assert_eq!(digest.earliest, None);
+        assert_eq!(digest.lock_timeout_secs, None);
+        assert!(digest
+            .warnings
+            .contains(&IdlePolicyWarning::NoActionsEnabled));
+        assert!(digest.warnings.contains(&IdlePolicyWarning::LockDisabled));
+        assert!(digest.summary_line().contains("No idle actions on"));
+        // Negative lock timeout is "never", as in the watcher.
+        let digest = idle_policy_digest(timeouts(1, 0, 0), -30);
+        assert_eq!(digest.lock_timeout_secs, None);
+        assert!(digest.warnings.contains(&IdlePolicyWarning::LockDisabled));
+        // Hostile magnitudes neither overflow nor unbound output.
+        let digest = idle_policy_digest(timeouts(u32::MAX, u32::MAX, u32::MAX), i64::MAX);
+        assert_eq!(digest.enabled_count, 4);
+        assert!(digest.summary_line().len() < 120);
+        for warning in &digest.warnings {
+            assert!(!warning.label().is_empty());
+        }
+    }
+}
 #[cfg(test)]
 mod preview_tests {
     use super::*;
