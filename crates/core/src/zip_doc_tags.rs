@@ -38,12 +38,17 @@
 //! EPUB Dublin Core matches both namespaced and
 //! un-namespaced copies together, so a sloppy duplicate
 //! cannot survive an edit or strip; value-carrying
-//! attributes (`opf:file-as`, subject authority/term) and
-//! refining `meta` elements are scrubbed with the element
-//! they describe. OOXML part names match ASCII
-//! case-insensitively (OPC readers on case-insensitive
-//! filesystems resolve `DocProps/Core.xml`), and two
-//! case-variant copies of one part refuse as duplicates. Repeatable
+//! attributes (`opf:file-as`, subject authority/term),
+//! refining `meta` elements and HTML-style name/content
+//! `meta` duplicates (fields and strip extras alike) are
+//! scrubbed with the element they describe. OOXML part
+//! names match ASCII case-insensitively (OPC readers
+//! resolve `DocProps/Core.xml`), two case-variant copies
+//! of one part refuse as duplicates, and a package
+//! relationship or content-type declaration identifying
+//! a core/app/custom metadata part anywhere other than
+//! its canonical `docProps/` name refuses by name rather
+//! than stranding the declared copy. Repeatable
 //! elements keep their extra copies when a field is set
 //! (multi-author books stay multi-author) and lose every
 //! copy when it is removed, so a removed value cannot
@@ -127,7 +132,7 @@ const MAX_VALUE_BYTES: usize = 64 * 1024;
 /// Cap on one namespace URI. Real URIs are tens of bytes;
 /// without a cap a multi-megabyte URI redeclared at every
 /// nesting level makes scope handling quadratic in the
-/// part size (see the `Rc` scope below).
+/// part size (see the persistent scope chain below).
 const MAX_NS_URI_BYTES: usize = 2_048;
 
 const NS_DC: &str = "http://purl.org/dc/elements/1.1/";
@@ -814,15 +819,20 @@ struct XmlElem {
     inner: (usize, usize),
     parent: Option<usize>,
     self_closing: bool,
-    /// Namespace declarations in scope at this element
-    /// (prefix -> URI, "" = default), innermost last.
-    /// Shared with the parent until the element declares
-    /// its own, and the pairs are `Rc<str>` so extending a
-    /// scope clones pointers, never URI bytes: a parent
-    /// scope carrying many long URIs with thousands of
-    /// declaring children stays linear in the part size
-    /// instead of quadratic (memory included).
-    scope: std::rc::Rc<Vec<(std::rc::Rc<str>, std::rc::Rc<str>)>>,
+    /// Namespace declarations this element itself makes
+    /// (prefix -> URI, "" = default), in document order.
+    /// The full scope is the persistent chain of own
+    /// declarations up the parent links, resolved by
+    /// walking ancestors: retaining a merged scope vector
+    /// per element made retained memory quadratic at the
+    /// caps (a near-256-declaration root scope re-cloned
+    /// into tens of thousands of declaring siblings), even
+    /// with `Rc` pairs. Own declarations only keeps total
+    /// retained scope memory O(input).
+    own_decls: Vec<(std::rc::Rc<str>, std::rc::Rc<str>)>,
+    /// Declarations in scope here (own plus ancestors'),
+    /// for the scope cap without materializing the chain.
+    scope_len: usize,
 }
 
 #[derive(Debug)]
@@ -1297,12 +1307,10 @@ fn parse_xml(bytes: &[u8]) -> PropertiesResult<XmlDoc> {
             });
             at = value_end + 1;
         }
-        // Namespace scope: parent's declarations plus this
-        // element's own xmlns/xmlns:prefix attributes.
-        let parent_scope = stack
-            .last()
-            .map(|&p| elems[p].scope.clone())
-            .unwrap_or_default();
+        // Namespace scope: this element's own
+        // xmlns/xmlns:prefix declarations, chained to the
+        // parent's through the parent link (see own_decls).
+        let parent_scope_len = stack.last().map(|&p| elems[p].scope_len).unwrap_or(0);
         let own_decls: Vec<(std::rc::Rc<str>, std::rc::Rc<str>)> = attrs
             .iter()
             .filter_map(|attr| {
@@ -1333,23 +1341,32 @@ fn parse_xml(bytes: &[u8]) -> PropertiesResult<XmlDoc> {
         {
             return Err(err("namespace URI past the bounded limit"));
         }
-        if parent_scope.len() + own_decls.len() > 256 {
+        if parent_scope_len + own_decls.len() > 256 {
             return Err(err("too many namespace declarations in scope"));
         }
-        let scope = if own_decls.is_empty() {
-            parent_scope
-        } else {
-            let mut merged = (*parent_scope).clone();
-            merged.extend(own_decls);
-            std::rc::Rc::new(merged)
-        };
+        let scope_len = parent_scope_len + own_decls.len();
+        // Innermost binding wins: own declarations last
+        // first, then each ancestor's, walking parent links.
+        // The walk is bounded by the 256-declaration scope
+        // cap, and a prefix declared on this element (the
+        // flood shape) resolves in its own declarations.
         let lookup = |want: &str| -> Option<std::rc::Rc<str>> {
-            scope
-                .iter()
-                .rev()
-                .find(|(declared, _)| &**declared == want)
-                .map(|(_, uri)| uri.clone())
-                .filter(|uri| !uri.is_empty())
+            if let Some((_, uri)) = own_decls.iter().rev().find(|(d, _)| &**d == want) {
+                return (!uri.is_empty()).then(|| uri.clone());
+            }
+            let mut ancestor = stack.last().copied();
+            while let Some(idx) = ancestor {
+                if let Some((_, uri)) = elems[idx]
+                    .own_decls
+                    .iter()
+                    .rev()
+                    .find(|(d, _)| &**d == want)
+                {
+                    return (!uri.is_empty()).then(|| uri.clone());
+                }
+                ancestor = elems[idx].parent;
+            }
+            None
         };
         let ns = match &prefix {
             Some(p) if p == "xml" => {
@@ -1389,7 +1406,8 @@ fn parse_xml(bytes: &[u8]) -> PropertiesResult<XmlDoc> {
             inner: (at, at),
             parent,
             self_closing,
-            scope,
+            own_decls,
+            scope_len,
         });
         if !self_closing {
             stack.push(idx);
@@ -1459,26 +1477,39 @@ fn apply_replacements(text: &str, mut replacements: Vec<Replacement>) -> String 
 /// parent, say) to a different URI does not count: the
 /// outer binding it shadows would resolve inserted
 /// elements to the wrong namespace, silently.
-fn prefix_for_ns(elem: &XmlElem, ns: &str) -> Option<String> {
-    let mut shadowed: Vec<&str> = Vec::new();
-    for (prefix, uri) in elem.scope.iter().rev() {
-        if shadowed.contains(&&**prefix) {
+/// Declarations in scope at `idx`, innermost first,
+/// walking the persistent own-declaration chain up the
+/// parent links. Bounded by the 256-declaration scope cap.
+fn scope_chain<'a>(
+    doc: &'a XmlDoc,
+    idx: usize,
+) -> impl Iterator<Item = &'a (std::rc::Rc<str>, std::rc::Rc<str>)> {
+    let mut chain: Vec<&'a (std::rc::Rc<str>, std::rc::Rc<str>)> = Vec::new();
+    let mut at = Some(idx);
+    while let Some(i) = at {
+        chain.extend(doc.elems[i].own_decls.iter().rev());
+        at = doc.elems[i].parent;
+    }
+    chain.into_iter()
+}
+
+fn prefix_for_ns(doc: &XmlDoc, idx: usize, ns: &str) -> Option<String> {
+    let mut shadowed: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for (prefix, uri) in scope_chain(doc, idx) {
+        if !shadowed.insert(&**prefix) {
             continue;
         }
         if &**uri == ns {
             return Some(prefix.to_string());
         }
-        shadowed.push(prefix);
     }
     None
 }
 
 /// Effective binding of `prefix` in the element's scope:
 /// the innermost declaration wins.
-fn effective_binding<'a>(elem: &'a XmlElem, prefix: &str) -> Option<&'a str> {
-    elem.scope
-        .iter()
-        .rev()
+fn effective_binding<'a>(doc: &'a XmlDoc, idx: usize, prefix: &str) -> Option<&'a str> {
+    scope_chain(doc, idx)
         .find(|(declared, _)| &**declared == prefix)
         .map(|(_, uri)| &**uri)
 }
@@ -1554,17 +1585,184 @@ fn decode_package_path(raw: &str) -> PropertiesResult<Vec<u8>> {
     Ok(out)
 }
 
+/// The OOXML metadata parts this module edits, by every
+/// declaration form that can point at them: (label,
+/// canonical part name, package relationship type,
+/// content type). OPC identifies these parts by their
+/// relationship/content-type declaration, not by fixed
+/// name alone, so a declaration pointing anywhere else
+/// must be judged before the fixed-name part is read,
+/// edited or stripped — otherwise the declared part
+/// keeps the old values while the edit reports success.
+const OOXML_DECLARED_PARTS: &[(&str, &[u8], &str, &str)] = &[
+    (
+        "core-properties",
+        b"docProps/core.xml",
+        "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties",
+        "application/vnd.openxmlformats-package.core-properties+xml",
+    ),
+    (
+        "extended-properties",
+        b"docProps/app.xml",
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties",
+        "application/vnd.openxmlformats-officedocument.extended-properties+xml",
+    ),
+    (
+        "custom-properties",
+        b"docProps/custom.xml",
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/custom-properties",
+        "application/vnd.openxmlformats-officedocument.custom-properties+xml",
+    ),
+];
+
+/// Normalize a declared part target (relationship Target
+/// or content-type PartName) to a package part name:
+/// leading slash stripped, percent-decoded, `.` segments
+/// dropped, anything escaping the package refused. Part
+/// names then compare case-insensitively, as OPC readers
+/// resolve them.
+fn normalize_declared_target(raw: &str) -> PropertiesResult<Vec<u8>> {
+    let raw = raw.trim();
+    let raw = raw.strip_prefix('/').unwrap_or(raw);
+    // Drop literal `.` segments before decoding; encoded
+    // dot segments still refuse inside decode_package_path.
+    let cleaned: Vec<&str> = raw.split('/').filter(|seg| *seg != ".").collect();
+    decode_package_path(&cleaned.join("/"))
+}
+
+/// Refuse by name when a package relationship or
+/// content-type declaration identifies a metadata part
+/// somewhere other than the canonical part this module
+/// edits (core/app/custom alike, judged together). A
+/// declaration part that is absent declares nothing; one
+/// whose root is not the declaration root is not a
+/// declaration readers would follow and is left to the
+/// creation path's stricter check.
+fn check_ooxml_declared_parts(data: &[u8], layout: &ZipLayout) -> PropertiesResult<()> {
+    fn attr<'a>(elem: &'a XmlElem, name: &str) -> Option<&'a str> {
+        elem.attrs
+            .iter()
+            .find(|a| a.local == name && a.prefix.is_none())
+            .map(|a| a.value.as_str())
+    }
+    let refuse = |label: &str, canonical: &[u8], declared: &str| {
+        unsupported(format!(
+            "package declares its {label} part at {declared:?}, not {};              refusing to read/edit/strip a different part and strand the declared copy",
+            String::from_utf8_lossy(canonical)
+        ))
+    };
+    if let Some(idx) = layout.unique_ascii_ci(b"_rels/.rels")? {
+        let bytes = read_entry_capped(data, &layout.entries[idx], MAX_XML_BYTES)?;
+        let doc = parse_xml(&bytes).map_err(|e| {
+            unsupported(format!(
+                "_rels/.rels cannot be judged for declared metadata parts: {e}"
+            ))
+        })?;
+        let root = &doc.elems[doc.root];
+        if root.local == "Relationships"
+            && matches!(root.ns.as_deref(), Some(NS_RELATIONSHIPS) | None)
+        {
+            for child in doc.children_of(doc.root) {
+                let elem = &doc.elems[child];
+                if elem.local != "Relationship"
+                    || !matches!(elem.ns.as_deref(), Some(NS_RELATIONSHIPS) | None)
+                {
+                    continue;
+                }
+                let Some(rel_type) = attr(elem, "Type") else {
+                    continue;
+                };
+                let Some((label, canonical, _, _)) = OOXML_DECLARED_PARTS
+                    .iter()
+                    .find(|(_, _, declared_type, _)| *declared_type == rel_type)
+                else {
+                    continue;
+                };
+                if attr(elem, "TargetMode").is_some_and(|m| m.eq_ignore_ascii_case("External")) {
+                    return Err(refuse(label, canonical, attr(elem, "Target").unwrap_or("")));
+                }
+                let target = attr(elem, "Target")
+                    .ok_or_else(|| refuse(label, canonical, "(relationship without a Target)"))?;
+                let normalized = normalize_declared_target(target)
+                    .map_err(|_| refuse(label, canonical, target))?;
+                if !normalized.eq_ignore_ascii_case(canonical) {
+                    return Err(refuse(label, canonical, target));
+                }
+            }
+        }
+    }
+    if let Some(idx) = layout.unique_ascii_ci(b"[Content_Types].xml")? {
+        let bytes = read_entry_capped(data, &layout.entries[idx], MAX_XML_BYTES)?;
+        let doc = parse_xml(&bytes).map_err(|e| {
+            unsupported(format!(
+                "[Content_Types].xml cannot be judged for declared metadata parts: {e}"
+            ))
+        })?;
+        let root = &doc.elems[doc.root];
+        if root.local == "Types" && matches!(root.ns.as_deref(), Some(NS_CONTENT_TYPES) | None) {
+            for child in doc.children_of(doc.root) {
+                let elem = &doc.elems[child];
+                if !matches!(elem.local.as_str(), "Override" | "Default")
+                    || !matches!(elem.ns.as_deref(), Some(NS_CONTENT_TYPES) | None)
+                {
+                    continue;
+                }
+                let Some(content_type) = attr(elem, "ContentType") else {
+                    continue;
+                };
+                // MIME types compare case-insensitively and
+                // may carry parameters.
+                let mime = content_type
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                let Some((label, canonical, _, _)) = OOXML_DECLARED_PARTS
+                    .iter()
+                    .find(|(_, _, _, declared_mime)| *declared_mime == mime)
+                else {
+                    continue;
+                };
+                if elem.local == "Default" {
+                    // A default would type every part with
+                    // that extension as the metadata part.
+                    return Err(refuse(
+                        label,
+                        canonical,
+                        &format!(
+                            "(content-type Default for extension {:?})",
+                            attr(elem, "Extension").unwrap_or("")
+                        ),
+                    ));
+                }
+                let part_name = attr(elem, "PartName")
+                    .ok_or_else(|| refuse(label, canonical, "(Override without a PartName)"))?;
+                let normalized = normalize_declared_target(part_name)
+                    .map_err(|_| refuse(label, canonical, part_name))?;
+                if !normalized.eq_ignore_ascii_case(canonical) {
+                    return Err(refuse(label, canonical, part_name));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn interpret(data: &[u8], layout: &ZipLayout) -> PropertiesResult<Package> {
     let dialect = dialect_of(layout)?
         .ok_or_else(|| unsupported("ZIP archive is not an OOXML, ODF or EPUB document package"))?;
     check_mimetype(data, layout, dialect)?;
     match dialect {
-        Dialect::Ooxml => Ok(Package {
-            dialect,
-            meta_entry: layout.unique_ascii_ci(b"docProps/core.xml")?,
-            meta_name: b"docProps/core.xml",
-            multi_rendition: false,
-        }),
+        Dialect::Ooxml => {
+            check_ooxml_declared_parts(data, layout)?;
+            Ok(Package {
+                dialect,
+                meta_entry: layout.unique_ascii_ci(b"docProps/core.xml")?,
+                meta_name: b"docProps/core.xml",
+                multi_rendition: false,
+            })
+        }
         Dialect::Odf => Ok(Package {
             dialect,
             meta_entry: layout.unique(b"meta.xml")?,
@@ -1974,6 +2172,41 @@ pub(crate) fn read_zip_doc_tags(data: &[u8]) -> PropertiesResult<TagSet> {
 // XML field editing
 // ---------------------------------------------------------------------------
 
+/// One refining `<meta refines="#id" property="...">`
+/// carrier, indexed by the id it refines.
+struct RefiningMeta {
+    idx: usize,
+    property_local: String,
+}
+
+/// EPUB `<meta>` value-carriers under one metadata parent,
+/// indexed once per edit/strip: refining meta by refined
+/// id, HTML-style name/content meta by canonical name.
+/// Building this per hit (a full child scan plus a fresh
+/// allocation each time) made scrubbing quadratic on
+/// repeatable-element floods inside the element cap.
+struct EpubCarriers {
+    refining: std::collections::HashMap<String, Vec<RefiningMeta>>,
+    html: std::collections::HashMap<String, Vec<usize>>,
+}
+
+/// Canonical HTML-style meta name for carrier judgement:
+/// case/whitespace-insensitive, `dc.`/`dcterms.` (or colon)
+/// prefixes stripped, so `DC.Creator`, `dc:creator` and
+/// `creator` are the same carrier category.
+fn canonical_meta_name(name: &str) -> String {
+    let mut name = name.trim().to_ascii_lowercase().replace(':', ".");
+    loop {
+        if let Some(rest) = name.strip_prefix("dc.") {
+            name = rest.to_string();
+        } else if let Some(rest) = name.strip_prefix("dcterms.") {
+            name = rest.to_string();
+        } else {
+            return name;
+        }
+    }
+}
+
 /// Accumulates replacements against one XML document,
 /// including namespace declarations that created elements
 /// need on the root.
@@ -1988,9 +2221,30 @@ struct XmlEditor<'a> {
     /// inserted field over the same parent span would keep
     /// only the first and silently drop the rest.
     pending_inserts: Vec<(usize, Vec<String>)>,
-    /// (element, attribute) pairs to drop at finish
+    /// Attribute indices to drop at finish, by element
     /// (value-carrying attributes scrubbed with an edit).
-    attr_drops: Vec<(usize, usize)>,
+    /// Indexed by element so a flood of drops stays linear
+    /// in finish/set_element_text instead of rescanning
+    /// every drop per element.
+    attr_drops: std::collections::HashMap<usize, Vec<usize>>,
+    /// Elements removed or expanded wholesale; their
+    /// attribute drops are subsumed. Hash set: deduping
+    /// removals by scanning accumulated replacements was
+    /// quadratic on repeatable-element floods.
+    wholesale: std::collections::HashSet<usize>,
+    /// Replacement index per targeted element, so a batch
+    /// that targets one element twice (set then remove,
+    /// remove then set, set then set) resolves last-wins
+    /// by overwriting instead of stacking overlapping
+    /// spans whose first copy silently wins.
+    elem_replacement: std::collections::HashMap<usize, usize>,
+    /// Cached EPUB carrier index for one metadata parent.
+    epub_carriers: Option<(usize, std::rc::Rc<EpubCarriers>)>,
+    /// HTML meta names already scrubbed in this edit, so
+    /// repeat hits do not re-walk the same carrier list.
+    scrubbed_html_names: std::collections::HashSet<&'static str>,
+    /// (refined id, remove-mode) pairs already scrubbed.
+    scrubbed_refines: std::collections::HashSet<(String, bool)>,
 }
 
 impl<'a> XmlEditor<'a> {
@@ -2000,8 +2254,65 @@ impl<'a> XmlEditor<'a> {
             replacements: Vec::new(),
             root_decls: Vec::new(),
             pending_inserts: Vec::new(),
-            attr_drops: Vec::new(),
+            attr_drops: std::collections::HashMap::new(),
+            wholesale: std::collections::HashSet::new(),
+            elem_replacement: std::collections::HashMap::new(),
+            epub_carriers: None,
+            scrubbed_html_names: std::collections::HashSet::new(),
+            scrubbed_refines: std::collections::HashSet::new(),
         }
+    }
+
+    /// The EPUB carrier index for `parent`, built once and
+    /// cached for the rest of this edit/strip.
+    fn epub_carriers(&mut self, parent: usize) -> std::rc::Rc<EpubCarriers> {
+        if let Some((cached_parent, carriers)) = &self.epub_carriers {
+            if *cached_parent == parent {
+                return carriers.clone();
+            }
+        }
+        let mut carriers = EpubCarriers {
+            refining: std::collections::HashMap::new(),
+            html: std::collections::HashMap::new(),
+        };
+        for child in self.doc.children_of(parent) {
+            let meta = &self.doc.elems[child];
+            if meta.local != "meta" || !matches!(meta.ns.as_deref(), Some(NS_OPF) | None) {
+                continue;
+            }
+            let attr_value = |name: &str| {
+                meta.attrs
+                    .iter()
+                    .find(|a| a.local == name && a.prefix.is_none())
+                    .map(|a| a.value.as_str())
+            };
+            if let Some(refs) = attr_value("refines") {
+                let property = attr_value("property").unwrap_or("");
+                let property_local = property.rsplit(':').next().unwrap_or(property).to_string();
+                for token in refs.split_whitespace() {
+                    if let Some(id) = token.strip_prefix('#') {
+                        carriers
+                            .refining
+                            .entry(id.to_string())
+                            .or_default()
+                            .push(RefiningMeta {
+                                idx: child,
+                                property_local: property_local.clone(),
+                            });
+                    }
+                }
+            }
+            if let (Some(name), Some(_)) = (attr_value("name"), attr_value("content")) {
+                carriers
+                    .html
+                    .entry(canonical_meta_name(name))
+                    .or_default()
+                    .push(child);
+            }
+        }
+        let carriers = std::rc::Rc::new(carriers);
+        self.epub_carriers = Some((parent, carriers.clone()));
+        carriers
     }
 
     /// Qualified name for a created element in `ns`, reusing
@@ -2033,12 +2344,11 @@ impl<'a> XmlEditor<'a> {
         canonical_prefix: &str,
         shadow: &[(&str, &str)],
     ) -> String {
-        let parent_elem = &self.doc.elems[parent];
         let effective = |candidate: &str| -> Option<String> {
             if let Some((_, uri)) = shadow.iter().rev().find(|(p, _)| *p == candidate) {
                 return Some(uri.to_string());
             }
-            effective_binding(parent_elem, candidate).map(str::to_string)
+            effective_binding(self.doc, parent, candidate).map(str::to_string)
         };
         // Reuse a prefix already effectively bound to `ns`:
         // shadow bindings first, then the parent's scope
@@ -2053,16 +2363,17 @@ impl<'a> XmlEditor<'a> {
             }
         }
         if shadow.is_empty() {
-            if let Some(prefix) = prefix_for_ns(parent_elem, ns) {
+            if let Some(prefix) = prefix_for_ns(self.doc, parent, ns) {
                 if prefix.is_empty() {
                     return local.to_string();
                 }
                 return format!("{prefix}:{local}");
             }
         } else {
-            let mut seen: Vec<&str> = shadow.iter().map(|(p, _)| *p).collect();
-            for (prefix, uri) in parent_elem.scope.iter().rev() {
-                if seen.contains(&&**prefix) {
+            let mut seen: std::collections::HashSet<&str> =
+                shadow.iter().map(|(p, _)| *p).collect();
+            for (prefix, uri) in scope_chain(self.doc, parent) {
+                if !seen.insert(&**prefix) {
                     continue;
                 }
                 if &**uri == ns {
@@ -2072,7 +2383,6 @@ impl<'a> XmlEditor<'a> {
                         format!("{prefix}:{local}")
                     };
                 }
-                seen.push(prefix);
             }
         }
         // Declare a fresh prefix on the root. It must be
@@ -2112,61 +2422,78 @@ impl<'a> XmlEditor<'a> {
     /// finish; a whole-element removal or expansion of the
     /// same element subsumes it.
     fn drop_attr(&mut self, elem: usize, attr: usize) {
-        if !self.attr_drops.contains(&(elem, attr)) {
-            self.attr_drops.push((elem, attr));
+        let drops = self.attr_drops.entry(elem).or_default();
+        if !drops.contains(&attr) {
+            drops.push(attr);
+        }
+    }
+
+    /// Record the replacement targeting one element,
+    /// overwriting any earlier replacement for it.
+    fn replace_element(&mut self, idx: usize, span: (usize, usize), text: String) {
+        match self.elem_replacement.get(&idx) {
+            Some(&at) => self.replacements[at] = Replacement { span, text },
+            None => {
+                self.elem_replacement.insert(idx, self.replacements.len());
+                self.replacements.push(Replacement { span, text });
+            }
         }
     }
 
     fn set_element_text(&mut self, idx: usize, value: &str) {
         let elem = &self.doc.elems[idx];
-        if elem.self_closing {
-            // Expand `<qname attrs/>` to `<qname attrs>value
-            // </qname>`, preserving the attribute bytes except
-            // any scrubbed value-carriers.
-            let raw = &self.doc.text[elem.span.0..elem.span.1];
-            let mut open = raw.strip_suffix("/>").unwrap_or(raw).trim_end().to_string();
-            let mut drops: Vec<(usize, usize)> = self
-                .attr_drops
-                .iter()
-                .filter(|(e, _)| *e == idx)
-                .map(|(_, a)| {
-                    let span = elem.attrs[*a].span;
-                    (span.0 - elem.span.0, span.1 - elem.span.0)
-                })
-                .collect();
-            drops.sort_unstable_by(|a, b| b.cmp(a));
-            for (from, to) in drops {
-                if to <= open.len() {
-                    open.replace_range(from..to, "");
-                }
-            }
-            self.replacements.push(Replacement {
-                span: elem.span,
-                text: format!("{open}>{}</{}>", escape_text(value), elem.qname),
-            });
-        } else {
-            self.replacements.push(Replacement {
-                span: elem.inner,
-                text: escape_text(value),
-            });
+        if !elem.self_closing && !self.wholesale.contains(&idx) {
+            self.replace_element(idx, elem.inner, escape_text(value));
+            return;
         }
+        // Expand/reconstruct the whole element: a
+        // self-closing element, or one an earlier edit in
+        // this batch removed/expanded (last edit wins).
+        // Attribute bytes are preserved except scrubbed
+        // value-carriers.
+        let raw_open = if elem.self_closing {
+            let raw = &self.doc.text[elem.span.0..elem.span.1];
+            raw.strip_suffix("/>").unwrap_or(raw).trim_end()
+        } else {
+            &self.doc.text[elem.span.0..elem.inner.0]
+        };
+        let mut open = raw_open.to_string();
+        self.wholesale.insert(idx);
+        let mut drops: Vec<(usize, usize)> = self
+            .attr_drops
+            .get(&idx)
+            .map(|attrs| {
+                attrs
+                    .iter()
+                    .map(|a| {
+                        let span = elem.attrs[*a].span;
+                        (span.0 - elem.span.0, span.1 - elem.span.0)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        drops.sort_unstable_by(|a, b| b.cmp(a));
+        for (from, to) in drops {
+            if to <= open.len() {
+                open.replace_range(from..to, "");
+            }
+        }
+        let text = if elem.self_closing {
+            format!("{open}>{}</{}>", escape_text(value), elem.qname)
+        } else {
+            // `open` already ends with the start tag's '>'.
+            format!("{open}{}</{}>", escape_text(value), elem.qname)
+        };
+        self.replace_element(idx, elem.span, text);
     }
 
     fn remove_element(&mut self, idx: usize) {
         // Several scrubs can nominate the same carrier
         // element; removing it twice would overlap spans.
-        let span = self.doc.elems[idx].span;
-        if self
-            .replacements
-            .iter()
-            .any(|r| r.span == span && r.text.is_empty())
-        {
-            return;
-        }
-        self.replacements.push(Replacement {
-            span,
-            text: String::new(),
-        });
+        // A removal after a set of the same element in one
+        // batch overwrites that set (last edit wins).
+        self.wholesale.insert(idx);
+        self.replace_element(idx, self.doc.elems[idx].span, String::new());
     }
 
     /// Insert a new child element just before the parent's
@@ -2207,6 +2534,7 @@ impl<'a> XmlEditor<'a> {
         // Expand each self-closing parent once with every
         // queued child, in insertion order.
         for (parent, queued) in std::mem::take(&mut self.pending_inserts) {
+            self.wholesale.insert(parent);
             let parent_elem = &self.doc.elems[parent];
             let raw_open = &self.doc.text[parent_elem.span.0..parent_elem.span.1];
             let open = raw_open.strip_suffix("/>").unwrap_or(raw_open).trim_end();
@@ -2216,17 +2544,16 @@ impl<'a> XmlEditor<'a> {
             });
         }
         // Attribute drops, unless the element itself is
-        // removed or expanded wholesale (span replacement
-        // covering the attribute).
-        for (elem_idx, attr_idx) in std::mem::take(&mut self.attr_drops) {
-            let span = self.doc.elems[elem_idx].attrs[attr_idx].span;
-            let covered = self
-                .replacements
-                .iter()
-                .any(|r| r.span.0 <= span.0 && span.1 <= r.span.1 && r.span != span);
-            if !covered {
+        // removed or expanded wholesale (which subsumes
+        // them; set_element_text already omitted them from
+        // a self-closing expansion's open tag).
+        for (elem_idx, attr_indices) in std::mem::take(&mut self.attr_drops) {
+            if self.wholesale.contains(&elem_idx) {
+                continue;
+            }
+            for attr_idx in attr_indices {
                 self.replacements.push(Replacement {
-                    span,
+                    span: self.doc.elems[elem_idx].attrs[attr_idx].span,
                     text: String::new(),
                 });
             }
@@ -2338,7 +2665,7 @@ fn edit_meta_xml(doc: &XmlDoc, dialect: Dialect, edits: &[TagEdit]) -> Propertie
             // declare the namespace on the created element,
             // which then shadows the default for its fields.
             let declares_default =
-                prefix.is_empty() && effective_binding(&doc.elems[doc.root], "") != Some(ns);
+                prefix.is_empty() && effective_binding(doc, doc.root, "") != Some(ns);
             let shadow: &[(&str, &str)] = if declares_default { &[("", ns)] } else { &[] };
             let mut inner = String::new();
             for edit in &sets {
@@ -2418,21 +2745,87 @@ enum ScrubMode {
     Remove,
 }
 
+/// HTML-style meta names (canonical form, see
+/// `canonical_meta_name`) that duplicate a mapped EPUB
+/// field's value in `content`. Judged by the field being
+/// edited/stripped, across spellings: `dc.creator` and
+/// `author` are the same carrier as `dc:creator`.
+fn epub_field_meta_names(field: TagField) -> &'static [&'static str] {
+    match field {
+        TagField::Title => &["title"],
+        TagField::Artist => &["author", "creator"],
+        TagField::Genre => &["keywords", "subject"],
+        TagField::Year => &["date", "created"],
+        TagField::Comment => &["description"],
+        TagField::Composer => &["contributor"],
+        _ => &[],
+    }
+}
+
+/// Same judgement for the EPUB strip extras (by Dublin
+/// Core local name): a `<meta name="publisher"
+/// content="...">` duplicate must not survive the strip
+/// that removes `dc:publisher`, and likewise rights
+/// (also spelled copyright), source, relation, coverage,
+/// type and format.
+fn epub_extra_meta_names(local: &str) -> &'static [&'static str] {
+    match local {
+        "publisher" => &["publisher"],
+        "rights" => &["rights", "copyright"],
+        "source" => &["source"],
+        "relation" => &["relation"],
+        "coverage" => &["coverage"],
+        "type" => &["type"],
+        "format" => &["format"],
+        _ => &[],
+    }
+}
+
+/// Every canonical HTML-style meta name an all-tags strip
+/// clears, mapped fields and extras together, so a
+/// duplicate whose field element was absent is still
+/// judged by the same table as one whose element existed.
+const EPUB_STRIP_META_NAMES: &[&str] = &[
+    "title",
+    "author",
+    "creator",
+    "keywords",
+    "subject",
+    "date",
+    "created",
+    "description",
+    "contributor",
+    "publisher",
+    "rights",
+    "copyright",
+    "source",
+    "relation",
+    "coverage",
+    "type",
+    "format",
+];
+
 /// Scrub value-carriers that would otherwise keep an old
-/// EPUB value alive past an edit/strip of `hit`: the
-/// element's `opf:file-as` / subject `opf:authority` /
-/// `opf:term` attributes, refining `meta` elements naming
-/// its `id` (file-as/alternate-script on a set, every
-/// refinement on a removal — a dangling refinement of a
-/// removed element is still the old value), and HTML-style
-/// `<meta name="author" content="...">` duplicates of the
-/// field. Call before `set_element_text` so a self-closing
-/// expansion omits the dropped attributes.
+/// EPUB value alive past an edit/strip of `hit`, judged
+/// by the field/extra being edited (`meta_names`) across
+/// every carrier form together: the element's
+/// `opf:file-as` / `opf:authority` / `opf:term` attributes,
+/// refining `meta` elements naming its `id` (the
+/// value-carrying refinements file-as/alternate-script/
+/// authority/term on a set — authority/term are the
+/// refining twins of the subject attributes — and every
+/// refinement on a removal, since a dangling refinement
+/// of a removed element is still the old value), and
+/// HTML-style `<meta name="..." content="...">` duplicates.
+/// Carrier lookup goes through the editor's once-built
+/// index, never a per-hit child scan. Call before
+/// `set_element_text` so a self-closing expansion omits
+/// the dropped attributes.
 fn scrub_epub_value_carriers(
     editor: &mut XmlEditor,
     doc: &XmlDoc,
     parent: usize,
-    field: Option<TagField>,
+    meta_names: &'static [&'static str],
     hit: usize,
     mode: ScrubMode,
 ) {
@@ -2449,49 +2842,39 @@ fn scrub_epub_value_carriers(
         .iter()
         .find(|a| a.local == "id" && a.prefix.is_none())
         .map(|a| a.value.clone());
-    let html_meta_names: &[&str] = match field {
-        Some(TagField::Title) => &["title"],
-        Some(TagField::Artist) => &["author", "creator"],
-        Some(TagField::Genre) => &["keywords"],
-        Some(TagField::Year) => &["date"],
-        Some(TagField::Comment) => &["description"],
-        Some(TagField::Composer) => &["contributor"],
-        _ => &[],
-    };
-    for child in doc.children_of(parent) {
-        if child == hit {
-            continue;
-        }
-        let meta = &doc.elems[child];
-        if meta.local != "meta" || !matches!(meta.ns.as_deref(), Some(NS_OPF) | None) {
-            continue;
-        }
-        let attr_value = |name: &str| {
-            meta.attrs
-                .iter()
-                .find(|a| a.local == name && a.prefix.is_none())
-                .map(|a| a.value.as_str())
-        };
-        let refines_hit = id.as_deref().is_some_and(|id| {
-            attr_value("refines").is_some_and(|refs| {
-                refs.split_whitespace()
-                    .any(|r| r.strip_prefix('#') == Some(id))
-            })
-        });
-        if refines_hit {
-            let property = attr_value("property").unwrap_or("");
-            let property_local = property.rsplit(':').next().unwrap_or(property);
-            if mode == ScrubMode::Remove || matches!(property_local, "file-as" | "alternate-script")
-            {
-                editor.remove_element(child);
-                continue;
+    let carriers = editor.epub_carriers(parent);
+    if let Some(id) = id {
+        let remove_mode = mode == ScrubMode::Remove;
+        let already = editor.scrubbed_refines.contains(&(id.clone(), true))
+            || editor.scrubbed_refines.contains(&(id.clone(), remove_mode));
+        if !already {
+            editor.scrubbed_refines.insert((id.clone(), remove_mode));
+            if let Some(metas) = carriers.refining.get(&id) {
+                for meta in metas {
+                    if meta.idx == hit {
+                        continue;
+                    }
+                    if remove_mode
+                        || matches!(
+                            meta.property_local.as_str(),
+                            "file-as" | "alternate-script" | "authority" | "term"
+                        )
+                    {
+                        editor.remove_element(meta.idx);
+                    }
+                }
             }
         }
-        if let Some(name) = attr_value("name") {
-            if html_meta_names.iter().any(|n| name.eq_ignore_ascii_case(n))
-                && attr_value("content").is_some()
-            {
-                editor.remove_element(child);
+    }
+    for name in meta_names {
+        if !editor.scrubbed_html_names.insert(name) {
+            continue;
+        }
+        if let Some(metas) = carriers.html.get(*name) {
+            for &meta in metas {
+                if meta != hit {
+                    editor.remove_element(meta);
+                }
             }
         }
     }
@@ -2517,7 +2900,7 @@ fn apply_field_edits(
                             editor,
                             doc,
                             parent,
-                            Some(edit.field),
+                            epub_field_meta_names(edit.field),
                             first,
                             ScrubMode::Set,
                         );
@@ -2530,7 +2913,7 @@ fn apply_field_edits(
                                     editor,
                                     doc,
                                     parent,
-                                    Some(edit.field),
+                                    epub_field_meta_names(edit.field),
                                     extra,
                                     ScrubMode::Remove,
                                 );
@@ -2550,7 +2933,7 @@ fn apply_field_edits(
                             editor,
                             doc,
                             parent,
-                            Some(edit.field),
+                            epub_field_meta_names(edit.field),
                             hit,
                             ScrubMode::Remove,
                         );
@@ -2627,7 +3010,7 @@ fn strip_meta_xml(
                         &mut editor,
                         doc,
                         parent,
-                        Some(TagField::Comment),
+                        epub_field_meta_names(TagField::Comment),
                         hit,
                         ScrubMode::Remove,
                     );
@@ -2658,7 +3041,7 @@ fn strip_meta_xml(
                         &mut editor,
                         doc,
                         parent,
-                        Some(field),
+                        epub_field_meta_names(field),
                         hit,
                         ScrubMode::Set,
                     );
@@ -2672,7 +3055,7 @@ fn strip_meta_xml(
                             &mut editor,
                             doc,
                             parent,
-                            Some(field),
+                            epub_field_meta_names(field),
                             hit,
                             ScrubMode::Remove,
                         );
@@ -2691,7 +3074,7 @@ fn strip_meta_xml(
                             &mut editor,
                             doc,
                             parent,
-                            None,
+                            epub_extra_meta_names(local),
                             hit,
                             ScrubMode::Remove,
                         );
@@ -2720,37 +3103,19 @@ fn strip_meta_xml(
             if calibre > 0 {
                 removed.push("EPUB calibre library meta".to_string());
             }
-            // HTML-style meta duplicates whose field element
-            // was absent (so no scrub above saw them) still
-            // carry the stripped values in `content`.
+            // HTML-style meta duplicates whose field/extra
+            // element was absent (so no scrub above saw
+            // them) still carry the stripped values in
+            // `content`. Same carrier table as the scrubs,
+            // through the same once-built index.
+            let carriers = editor.epub_carriers(parent);
             let mut html_meta = 0usize;
-            for child in doc.children_of(parent) {
-                let elem = &doc.elems[child];
-                if elem.local != "meta" || !matches!(elem.ns.as_deref(), Some(NS_OPF) | None) {
-                    continue;
-                }
-                let named = elem.attrs.iter().any(|a| {
-                    a.local == "name"
-                        && a.prefix.is_none()
-                        && [
-                            "author",
-                            "creator",
-                            "title",
-                            "description",
-                            "keywords",
-                            "date",
-                            "contributor",
-                        ]
-                        .iter()
-                        .any(|n| a.value.eq_ignore_ascii_case(n))
-                });
-                let has_content = elem
-                    .attrs
-                    .iter()
-                    .any(|a| a.local == "content" && a.prefix.is_none());
-                if named && has_content {
-                    editor.remove_element(child);
-                    html_meta += 1;
+            for name in EPUB_STRIP_META_NAMES {
+                if let Some(metas) = carriers.html.get(*name) {
+                    for &meta in metas {
+                        editor.remove_element(meta);
+                        html_meta += 1;
+                    }
                 }
             }
             if html_meta > 0 {
@@ -2782,12 +3147,10 @@ fn strip_ooxml_side_parts(
         }
         let mut editor = XmlEditor::new(&doc);
         let mut hit_any = false;
-        for local in ["Company", "Manager"] {
-            for child in doc.children_of(doc.root) {
-                if doc.elems[child].local == local {
-                    editor.remove_element(child);
-                    hit_any = true;
-                }
+        for child in doc.children_of(doc.root) {
+            if matches!(doc.elems[child].local.as_str(), "Company" | "Manager") {
+                editor.remove_element(child);
+                hit_any = true;
             }
         }
         if hit_any {
@@ -3087,7 +3450,7 @@ fn ooxml_creation_changes(
     }
     const CORE_REL: &str =
         "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties";
-    let mut ids: Vec<String> = Vec::new();
+    let mut ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut declared = false;
     for child in doc.children_of(doc.root) {
         let elem = &doc.elems[child];
@@ -3095,7 +3458,7 @@ fn ooxml_creation_changes(
             continue;
         }
         if let Some(id) = elem.attrs.iter().find(|a| a.local == "Id") {
-            ids.push(id.value.clone());
+            ids.insert(id.value.clone());
         }
         if elem
             .attrs
@@ -3112,7 +3475,7 @@ fn ooxml_creation_changes(
         let mut n = ids.len() + 1;
         let fresh = loop {
             let candidate = format!("rId{n}");
-            if !ids.contains(&candidate) {
+            if !ids.contains(candidate.as_str()) {
                 break candidate;
             }
             n += 1;
@@ -4403,5 +4766,347 @@ mod tests {
         assert_eq!(tags.get(TagField::Title), Some("T"));
         assert_eq!(tags.get(TagField::Artist), Some("A"));
         assert_eq!(tags.get(TagField::Genre), Some("G"));
+    }
+
+    #[test]
+    fn ooxml_declared_metadata_part_elsewhere_refuses() {
+        const CORE_REL: &str =
+            "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties";
+        const CORE_MIME: &str = "application/vnd.openxmlformats-package.core-properties+xml";
+        let make = |rels: &str, types: &str, with_core: bool| {
+            let rels_xml = format!(
+                "<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">{rels}</Relationships>"
+            );
+            let types_xml = format!(
+                "<?xml version=\"1.0\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">{types}</Types>"
+            );
+            let mut parts: Vec<(&str, &[u8], bool)> = vec![
+                ("[Content_Types].xml", types_xml.as_bytes(), true),
+                ("_rels/.rels", rels_xml.as_bytes(), true),
+                ("word/document.xml", b"<w:document/>", true),
+                ("props/my-core.xml", CORE_XML, true),
+            ];
+            if with_core {
+                parts.push(("docProps/core.xml", CORE_XML, true));
+            }
+            zip_of(&parts)
+        };
+        let strip = |data: &[u8]| {
+            let mut removed = Vec::new();
+            strip_zip_doc(
+                data,
+                StripOptions {
+                    exif: false,
+                    comments: false,
+                    all_tags: true,
+                },
+                &mut removed,
+            )
+        };
+        // Relationship + override declare the core part at
+        // props/my-core.xml, no docProps/core.xml: read,
+        // edit and strip all refuse by name instead of
+        // reading empty / creating a second core part /
+        // stranding the declared title.
+        let data = make(
+            &format!(
+                "<Relationship Id=\"rId1\" Type=\"{CORE_REL}\" Target=\"props/my-core.xml\"/>"
+            ),
+            &format!("<Override PartName=\"/props/my-core.xml\" ContentType=\"{CORE_MIME}\"/>"),
+            false,
+        );
+        let err = read_zip_doc_tags(&data).unwrap_err().to_string();
+        assert!(err.contains("core-properties"), "{err}");
+        assert!(err.contains("props/my-core.xml"), "{err}");
+        assert!(edit_zip_doc(&data, &[TagEdit::set(TagField::Title, "New")]).is_err());
+        assert!(strip(&data).is_err());
+        // Both parts present: the declared copy would still
+        // survive an edit of the fixed-name part.
+        let data = make(
+            &format!(
+                "<Relationship Id=\"rId1\" Type=\"{CORE_REL}\" Target=\"props/my-core.xml\"/>"
+            ),
+            "",
+            true,
+        );
+        assert!(read_zip_doc_tags(&data).is_err());
+        assert!(strip(&data).is_err());
+        // The app/custom side parts are judged the same
+        // way, by relationship or by override alone.
+        let data = make(
+            "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties\" Target=\"props/my-app.xml\"/>",
+            "",
+            true,
+        );
+        let err = strip(&data).unwrap_err().to_string();
+        assert!(err.contains("extended-properties"), "{err}");
+        let data = make(
+            "",
+            "<Override PartName=\"/props/my-custom.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.custom-properties+xml\"/>",
+            true,
+        );
+        let err = strip(&data).unwrap_err().to_string();
+        assert!(err.contains("custom-properties"), "{err}");
+        // An external target is elsewhere even when it
+        // spells the canonical name.
+        let data = make(
+            &format!("<Relationship Id=\"rId1\" Type=\"{CORE_REL}\" Target=\"docProps/core.xml\" TargetMode=\"External\"/>"),
+            "",
+            true,
+        );
+        assert!(read_zip_doc_tags(&data).is_err());
+        // A content-type Default typing every xml part as
+        // core-properties declares metadata everywhere.
+        let data = make(
+            "",
+            &format!("<Default Extension=\"xml\" ContentType=\"{CORE_MIME}\"/>"),
+            true,
+        );
+        assert!(read_zip_doc_tags(&data).is_err());
+        // Canonical declarations in their legitimate
+        // spellings still read: leading slash, percent
+        // encoding, case-variant PartName.
+        for target in [
+            "/docProps/core.xml",
+            "docProps%2Fcore.xml",
+            "./docProps/core.xml",
+        ] {
+            let data = make(
+                &format!("<Relationship Id=\"rId1\" Type=\"{CORE_REL}\" Target=\"{target}\"/>"),
+                &format!("<Override PartName=\"/DOCPROPS/CORE.XML\" ContentType=\"{CORE_MIME}\"/>"),
+                true,
+            );
+            assert_eq!(
+                read_zip_doc_tags(&data).unwrap().get(TagField::Title),
+                Some("Old Title"),
+                "{target}"
+            );
+        }
+    }
+
+    #[test]
+    fn namespace_scope_cap_corner_stays_bounded() {
+        // Root scope at 255 declarations plus 60,000
+        // declaring siblings (scope 256, inside the element
+        // and size caps): retained scope is each element's
+        // own declarations chained to its parent, so this
+        // completes instead of retaining a 256-pair vector
+        // per sibling.
+        let mut core = String::from(
+            "<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"",
+        );
+        for i in 0..253 {
+            core.push_str(&format!(" xmlns:p{i}=\"urn:p{i}\""));
+        }
+        core.push_str("><dc:title>Corner</dc:title>");
+        for _ in 0..60_000 {
+            core.push_str("<a xmlns:q=\"urn:q\"/>");
+        }
+        core.push_str("</cp:coreProperties>");
+        let data = zip_of(&[
+            ("docProps/core.xml", core.as_bytes(), true),
+            ("word/document.xml", b"<w:document/>", true),
+        ]);
+        assert_eq!(
+            read_zip_doc_tags(&data).unwrap().get(TagField::Title),
+            Some("Corner")
+        );
+        let edited = edit_zip_doc(&data, &[TagEdit::set(TagField::Artist, "Someone")]).unwrap();
+        assert_eq!(
+            read_zip_doc_tags(&edited).unwrap().get(TagField::Artist),
+            Some("Someone")
+        );
+    }
+
+    #[test]
+    fn repeatable_element_floods_stay_linear() {
+        // EPUB: 20,000 creators each with a file-as
+        // attribute and a refining file-as meta. Scrubbing
+        // goes through the once-built carrier index and
+        // hash-deduped removals, not a child scan and a
+        // replacement scan per hit.
+        let mut opf = String::from(
+            "<?xml version=\"1.0\"?><package xmlns=\"http://www.idpf.org/2007/opf\" xmlns:opf=\"http://www.idpf.org/2007/opf\" unique-identifier=\"id\" version=\"3.0\"><metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:identifier id=\"id\">urn:x</dc:identifier><dc:title>T</dc:title>",
+        );
+        for i in 0..20_000 {
+            opf.push_str(&format!(
+                "<dc:creator id=\"c{i}\" opf:file-as=\"Secret{i}\">Author{i}</dc:creator>"
+            ));
+        }
+        for i in 0..20_000 {
+            opf.push_str(&format!(
+                "<meta refines=\"#c{i}\" property=\"file-as\">Secret{i}</meta>"
+            ));
+        }
+        opf.push_str("</metadata><manifest/><spine/></package>");
+        let data = epub_with_opf(opf.as_bytes());
+        let mut removed = Vec::new();
+        let stripped = strip_zip_doc(
+            &data,
+            StripOptions {
+                exif: false,
+                comments: false,
+                all_tags: true,
+            },
+            &mut removed,
+        )
+        .unwrap();
+        let opf = String::from_utf8(entry_bytes(&stripped, "content.opf")).unwrap();
+        assert!(!opf.contains("Secret"), "flood carrier survived strip");
+        assert!(!opf.contains("dc:creator"), "flood creator survived strip");
+        // ODF: 60,000 keywords removed by one strip.
+        let mut meta = String::from(
+            "<?xml version=\"1.0\"?><office:document-meta xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:meta=\"urn:oasis:names:tc:opendocument:xmlns:meta:1.0\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><office:meta><dc:title>T</dc:title>",
+        );
+        for _ in 0..60_000 {
+            meta.push_str("<meta:keyword>SecretKw</meta:keyword>");
+        }
+        meta.push_str("</office:meta></office:document-meta>");
+        let data = zip_of(&[
+            (
+                "mimetype",
+                b"application/vnd.oasis.opendocument.text",
+                false,
+            ),
+            ("meta.xml", meta.as_bytes(), true),
+        ]);
+        let mut removed = Vec::new();
+        let stripped = strip_zip_doc(
+            &data,
+            StripOptions {
+                exif: false,
+                comments: false,
+                all_tags: true,
+            },
+            &mut removed,
+        )
+        .unwrap();
+        let meta = String::from_utf8(entry_bytes(&stripped, "meta.xml")).unwrap();
+        assert!(!meta.contains("SecretKw"), "keyword flood survived strip");
+        // OOXML custom.xml: 30,000 properties (60,000
+        // elements with their value children) removed by
+        // the side-part strip.
+        let mut custom = String::from(
+            "<?xml version=\"1.0\"?><Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/custom-properties\">",
+        );
+        for _ in 0..30_000 {
+            custom.push_str("<property name=\"k\"><vt:lpwstr xmlns:vt=\"urn:x\">SecretCustom</vt:lpwstr></property>");
+        }
+        custom.push_str("</Properties>");
+        let data = zip_of(&[
+            ("docProps/core.xml", CORE_XML, true),
+            ("docProps/custom.xml", custom.as_bytes(), true),
+            ("word/document.xml", b"<w:document/>", true),
+        ]);
+        let mut removed = Vec::new();
+        let stripped = strip_zip_doc(
+            &data,
+            StripOptions {
+                exif: false,
+                comments: false,
+                all_tags: true,
+            },
+            &mut removed,
+        )
+        .unwrap();
+        let custom = String::from_utf8(entry_bytes(&stripped, "docProps/custom.xml")).unwrap();
+        assert!(
+            !custom.contains("SecretCustom"),
+            "custom flood survived strip"
+        );
+    }
+
+    #[test]
+    fn epub_carrier_neighbours_are_judged_together() {
+        // Strip extras and mapped fields alike: HTML-style
+        // meta duplicates (plain, dc.-prefixed, colon and
+        // copyright spellings) and refining authority/term
+        // twins are the same carriers as the elements.
+        let opf = br##"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" xmlns:opf="http://www.idpf.org/2007/opf" unique-identifier="id" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="id">urn:x</dc:identifier><dc:title>T</dc:title><dc:creator>Old Author</dc:creator><meta name="dc.creator" content="SecretCreator"/><dc:subject id="s1" opf:authority="BISAC" opf:term="FIC1">Fiction</dc:subject><meta refines="#s1" property="authority">SecretAuthority</meta><meta refines="#s1" property="term">SecretTerm</meta><meta name="subject" content="SecretSubject"/><dc:publisher>Pub</dc:publisher><meta name="publisher" content="SecretPub"/><meta name="dc.publisher" content="SecretPub2"/><dc:rights>Rights</dc:rights><meta name="copyright" content="SecretRights"/><meta name="DC.Rights" content="SecretRights2"/><dc:source>Src</dc:source><meta name="source" content="SecretSource"/><dc:relation>Rel</dc:relation><meta name="dc:relation" content="SecretRelation"/><dc:coverage>Cov</dc:coverage><meta name="coverage" content="SecretCoverage"/><dc:type>Text</dc:type><meta name="dc.type" content="SecretType"/><dc:format>EPUB</dc:format><meta name="format" content="SecretFormat"/></metadata><manifest/><spine/></package>"##;
+        let data = epub_with_opf(opf);
+        // Setting Genre drops the subject attributes and
+        // their refining-meta twins together.
+        let edited = edit_zip_doc(&data, &[TagEdit::set(TagField::Genre, "Poetry")]).unwrap();
+        let opf_text = String::from_utf8(entry_bytes(&edited, "content.opf")).unwrap();
+        assert!(!opf_text.contains("SecretAuthority"), "{opf_text}");
+        assert!(!opf_text.contains("SecretTerm"), "{opf_text}");
+        assert!(!opf_text.contains("FIC1"), "{opf_text}");
+        assert!(!opf_text.contains("SecretSubject"), "{opf_text}");
+        assert_eq!(
+            read_zip_doc_tags(&edited).unwrap().get(TagField::Genre),
+            Some("Poetry")
+        );
+        // Setting Artist drops the dc.creator HTML meta.
+        let edited = edit_zip_doc(&data, &[TagEdit::set(TagField::Artist, "New")]).unwrap();
+        let opf_text = String::from_utf8(entry_bytes(&edited, "content.opf")).unwrap();
+        assert!(!opf_text.contains("SecretCreator"), "{opf_text}");
+        // All-tags strip leaves no Secret carrier in any
+        // form, extras included.
+        let mut removed = Vec::new();
+        let stripped = strip_zip_doc(
+            &data,
+            StripOptions {
+                exif: false,
+                comments: false,
+                all_tags: true,
+            },
+            &mut removed,
+        )
+        .unwrap();
+        let opf_text = String::from_utf8(entry_bytes(&stripped, "content.opf")).unwrap();
+        assert!(!opf_text.contains("Secret"), "{opf_text}");
+        assert!(read_zip_doc_tags(&stripped).unwrap().fields.is_empty());
+        // Extras absent as elements: their HTML meta
+        // duplicates still strip.
+        let opf = br##"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" unique-identifier="id" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="id">urn:x</dc:identifier><dc:title>T</dc:title><meta name="publisher" content="SecretPub"/><meta name="copyright" content="SecretRights"/><meta name="dc.source" content="SecretSource"/><meta name="relation" content="SecretRelation"/><meta name="coverage" content="SecretCoverage"/><meta name="subject" content="SecretSubject"/></metadata><manifest/><spine/></package>"##;
+        let data = epub_with_opf(opf);
+        let mut removed = Vec::new();
+        let stripped = strip_zip_doc(
+            &data,
+            StripOptions {
+                exif: false,
+                comments: false,
+                all_tags: true,
+            },
+            &mut removed,
+        )
+        .unwrap();
+        let opf_text = String::from_utf8(entry_bytes(&stripped, "content.opf")).unwrap();
+        assert!(!opf_text.contains("Secret"), "{opf_text}");
+        assert!(
+            removed.iter().any(|r| r.contains("meta name/content")),
+            "{removed:?}"
+        );
+    }
+
+    #[test]
+    fn batch_targeting_one_element_twice_is_last_wins() {
+        let opf = br##"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" unique-identifier="id" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="id">urn:x</dc:identifier><dc:title>Old</dc:title><dc:creator/></metadata><manifest/><spine/></package>"##;
+        let data = epub_with_opf(opf);
+        let edited = edit_zip_doc(
+            &data,
+            &[
+                TagEdit::set(TagField::Title, "First"),
+                TagEdit::remove(TagField::Title),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            read_zip_doc_tags(&edited).unwrap().get(TagField::Title),
+            None
+        );
+        let edited = edit_zip_doc(
+            &data,
+            &[
+                TagEdit::remove(TagField::Title),
+                TagEdit::set(TagField::Title, "Back"),
+                TagEdit::set(TagField::Artist, "One"),
+                TagEdit::set(TagField::Artist, "Two"),
+            ],
+        )
+        .unwrap();
+        let tags = read_zip_doc_tags(&edited).unwrap();
+        assert_eq!(tags.get(TagField::Title), Some("Back"));
+        assert_eq!(tags.get(TagField::Artist), Some("Two"));
     }
 }

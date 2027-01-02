@@ -34,20 +34,28 @@ AI-assisted. No new dependencies.
   packages refuse rewrites by name (reads stay available
   where they cannot strand a stale copy); metadata XML is
   bounded (size/elements/depth/attributes, namespace-URI
-  length; scopes are shared `Rc` chains so long URIs
-  cannot make parsing quadratic), DOCTYPE and
+  length; namespace scopes are a persistent
+  own-declaration chain so retained scope memory stays
+  linear at the caps, and repeatable-element scrubbing
+  is indexed, not per-hit rescans), DOCTYPE and
   non-UTF-8/UTF-16 encodings refuse. Review hardening:
   EPUB un-namespaced Dublin Core duplicates consolidate
   with namespaced copies on edit/strip, a metadata parent
   rebinding a prefix no longer swallows inserted fields,
   OOXML part names match case-insensitively (case-variant
-  duplicates refuse), year edits never splice into or
-  store impossible/non-ISO dates, EPUB `opf:file-as` and
-  refining-meta value carriers are scrubbed with their
+  duplicates refuse) and a relationship/content-type
+  declaration pointing a core/app/custom metadata part
+  anywhere else refuses by name instead of stranding the
+  declared copy, year edits never splice into or
+  store impossible/non-ISO dates, EPUB value carriers
+  (`opf:file-as`/authority/term attributes, refining
+  meta, HTML-style name/content meta duplicates of
+  fields and strip extras alike) are scrubbed with their
   element, and every field inserted into a self-closing
   metadata parent lands. Plain ZIP archives
   are not claimed. VM tests only; real-producer and
   Windows/macOS proof owed (docs/TESTING_BACKLOG.md).
+
 ### Release dry run: packaging steps derived from promised assets
 
 AI-assisted. No new dependencies.
