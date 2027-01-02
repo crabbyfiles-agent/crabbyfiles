@@ -1334,8 +1334,8 @@ fn generative_credential_shield_pass(text: &str, leet_mode: u8) -> String {
     fn marker_variant_len(
         chars: &[char],
         at: usize,
-        cache: &mut Vec<Option<Option<usize>>>,
-    ) -> Option<usize> {
+        cache: &mut Vec<Option<Option<(usize, bool)>>>,
+    ) -> Option<(usize, bool)> {
         fn folded_ascii(c: char) -> Option<char> {
             c.is_ascii_alphanumeric().then(|| c.to_ascii_lowercase())
         }
@@ -1376,7 +1376,7 @@ fn generative_credential_shield_pass(text: &str, leet_mode: u8) -> String {
             while j < chars.len() {
                 let c = chars[j];
                 if matches!(c, ']' | '>' | ')' | '}') {
-                    let result = found.then_some(j + 1 - at);
+                    let result = found.then_some((j + 1 - at, false));
                     if result.is_none() {
                         // Inner brackets see a subset of the
                         // same letters before the same closing
@@ -1443,12 +1443,121 @@ fn generative_credential_shield_pass(text: &str, leet_mode: u8) -> String {
             let combined = format!("{prev_tail}{segment}");
             for marker in ["redacted", "redact"] {
                 if let Some(found) = combined.find(marker) {
-                    // Marker complete; a glued suffix after
-                    // it is the value, not shield material.
-                    // The marker cannot end inside the carried
-                    // tail (it would have completed in the
-                    // previous segment), so its end letter is
-                    // in this segment.
+                    if found + marker.len() <= prev_tail.len() {
+                        // The marker completed in an earlier
+                        // segment and this segment is the
+                        // following value (`redact policy`
+                        // judged after deferring for a possible
+                        // `redacted` completion): shield ends
+                        // where this segment starts.
+                        // A lone continuation fragment
+                        // (`redact e hunter`) is shield junk
+                        // when a real value follows it, never
+                        // the judged value with the secret
+                        // tailing behind it.
+                        let fragment = segment == "e" || segment.starts_with("ed");
+                        let mut after = pos;
+                        while after < chars.len() && !chars[after].is_alphanumeric() {
+                            after += 1;
+                        }
+                        let result = if fragment && after < chars.len() {
+                            Some((pos - at, true))
+                        } else {
+                            Some((seg_start - at, false))
+                        };
+                        cache[at] = Some(result);
+                        return result;
+                    }
+                    if marker == "redact" && found + marker.len() == combined.len() {
+                        // A split marker may still complete
+                        // to `redacted` in the next segment
+                        // (`r-e-d-a-c-t-e-d hunter`): defer
+                        // to the continuation below instead
+                        // of stopping at `redact` and leaving
+                        // the final fragment as the judged
+                        // value with the secret tailing. With
+                        // no next segment the continuation
+                        // returns clean and the caller falls
+                        // back to the shorter marker through
+                        // the value judgement.
+                        let mut peek = pos;
+                        while peek < chars.len() && !chars[peek].is_alphanumeric() {
+                            peek += 1;
+                        }
+                        let mut next_segment = String::new();
+                        while peek < chars.len() && chars[peek].is_alphanumeric() {
+                            if let Some(letter) = folded_ascii(chars[peek]) {
+                                next_segment.push(letter);
+                            }
+                            peek += 1;
+                        }
+                        if next_segment.starts_with("ed") {
+                            break;
+                        }
+                        if next_segment == "e" {
+                            // The completion may itself be
+                            // split (`r-e-d-a-c-t-e-d hunter`):
+                            // consume through the segment
+                            // completing `ed`, or the lone
+                            // fragment as shield junk when a
+                            // real value follows it.
+                            let first_end = peek;
+                            let mut second_start = peek;
+                            while second_start < chars.len()
+                                && !chars[second_start].is_alphanumeric()
+                            {
+                                second_start += 1;
+                            }
+                            let mut second_end = second_start;
+                            let mut second_segment = String::new();
+                            while second_end < chars.len() && chars[second_end].is_alphanumeric() {
+                                if let Some(letter) = folded_ascii(chars[second_end]) {
+                                    second_segment.push(letter);
+                                }
+                                second_end += 1;
+                            }
+                            if second_segment == "d" {
+                                let result = Some((second_end - at, false));
+                                cache[at] = Some(result);
+                                return result;
+                            }
+                            if second_segment.starts_with('d') {
+                                let mut after = second_end;
+                                while after < chars.len() && !chars[after].is_alphanumeric() {
+                                    after += 1;
+                                }
+                                let result = if after < chars.len() {
+                                    Some((second_end - at, true))
+                                } else {
+                                    Some((second_start + 1 - at, false))
+                                };
+                                cache[at] = Some(result);
+                                return result;
+                            }
+                            let mut after = first_end;
+                            while after < chars.len() && !chars[after].is_alphanumeric() {
+                                after += 1;
+                            }
+                            if after < chars.len() {
+                                let result = Some((first_end - at, true));
+                                cache[at] = Some(result);
+                                return result;
+                            }
+                        }
+                    }
+                    // Marker complete. The marker cannot end
+                    // inside the carried tail (it would have
+                    // completed in the previous segment), so
+                    // its end letter is in this segment. A
+                    // glued suffix in the same segment is
+                    // shield junk only when a real value
+                    // follows the segment (`redactedx hunter`
+                    // judges hunter, never the suffix alone
+                    // with hunter tailing in clear); with no
+                    // following value the suffix stays the
+                    // value and judges as itself. Suffix junk
+                    // is never benign prose, so a benign word
+                    // after it cannot launder the suffix.
                     let end_letter = found + marker.len() - 1 - prev_tail.len();
                     let mut seen = 0usize;
                     let mut end = pos;
@@ -1461,7 +1570,18 @@ fn generative_credential_shield_pass(text: &str, leet_mode: u8) -> String {
                             seen += 1;
                         }
                     }
-                    let result = Some(end - at);
+                    let mut suffix_junk = false;
+                    if end < pos {
+                        let mut after = pos;
+                        while after < chars.len() && !chars[after].is_alphanumeric() {
+                            after += 1;
+                        }
+                        if after < chars.len() {
+                            end = pos;
+                            suffix_junk = true;
+                        }
+                    }
+                    let result = Some((end - at, suffix_junk));
                     cache[at] = Some(result);
                     return result;
                 }
@@ -1521,7 +1641,7 @@ fn generative_credential_shield_pass(text: &str, leet_mode: u8) -> String {
     fn separator_run(
         chars: &[char],
         at: usize,
-        marker_cache: &mut Vec<Option<Option<usize>>>,
+        marker_cache: &mut Vec<Option<Option<(usize, bool)>>>,
         junk_cache: &mut Vec<Option<Option<usize>>>,
     ) -> (usize, bool, bool, bool, bool) {
         // Junk segments before a marker (`bearerx.y[redacted]`,
@@ -1538,7 +1658,7 @@ fn generative_credential_shield_pass(text: &str, leet_mode: u8) -> String {
         fn junk_marker_len(
             chars: &[char],
             at: usize,
-            marker_cache: &mut Vec<Option<Option<usize>>>,
+            marker_cache: &mut Vec<Option<Option<(usize, bool)>>>,
             junk_cache: &mut Vec<Option<Option<usize>>>,
         ) -> Option<usize> {
             if at > chars.len() {
@@ -1554,10 +1674,20 @@ fn generative_credential_shield_pass(text: &str, leet_mode: u8) -> String {
                 while pos < chars.len() && chars[pos].is_alphanumeric() {
                     pos += 1;
                 }
+                // Separator material before the marker,
+                // stopping at an opening bracket so a
+                // bracketed marker judges through its
+                // closing bracket however spelled inside
+                // (`qq [r-e-d-a-c-t-e-d] hunter`,
+                // `qq [redactedx] hunter`): consuming the
+                // bracket as a plain separator and judging
+                // the marker bare would leave the split or
+                // suffixed tail as the judged value with
+                // the real secret visible behind it.
                 let sep_start = pos;
                 while pos < chars.len() {
                     let c = chars[pos];
-                    if dropped(c) || matches!(c, ' ' | '.' | '-' | '_' | '[' | '<' | '(' | '{') {
+                    if dropped(c) || matches!(c, ' ' | '.' | '-' | '_') {
                         pos += 1;
                     } else if let Some(len) = encoded_sep_len(chars, pos) {
                         pos += len;
@@ -1565,10 +1695,7 @@ fn generative_credential_shield_pass(text: &str, leet_mode: u8) -> String {
                         break;
                     }
                 }
-                if pos == sep_start {
-                    break None;
-                }
-                if let Some(len) = marker_variant_len(chars, pos, marker_cache) {
+                if let Some((len, _)) = marker_variant_len(chars, pos, marker_cache) {
                     let mut after = pos + len;
                     while after < chars.len() {
                         let c = chars[after];
@@ -1580,7 +1707,7 @@ fn generative_credential_shield_pass(text: &str, leet_mode: u8) -> String {
                     }
                     break (after < chars.len()).then_some(pos + len - at);
                 }
-                if !chars.get(pos).is_some_and(|c| c.is_alphanumeric()) {
+                if pos == sep_start || !chars.get(pos).is_some_and(|c| c.is_alphanumeric()) {
                     break None;
                 }
             };
@@ -1601,10 +1728,11 @@ fn generative_credential_shield_pass(text: &str, leet_mode: u8) -> String {
             if dropped(c) || c == ' ' {
                 i += 1;
                 any = true;
-            } else if let Some(len) = marker_variant_len(chars, i, marker_cache) {
+            } else if let Some((len, suffix_junk)) = marker_variant_len(chars, i, marker_cache) {
                 i += len;
                 any = true;
                 glued = true;
+                junk |= suffix_junk;
                 last_marker = true;
             } else if ('\u{f0000}'..='\u{f007f}').contains(&c) {
                 // An encoded punctuation sentinel is a
@@ -1657,6 +1785,18 @@ fn generative_credential_shield_pass(text: &str, leet_mode: u8) -> String {
                 any = true;
                 glued = true;
                 last_marker = false;
+            } else if let Some((len, suffix_junk)) = marker_variant_len(chars, i, marker_cache) {
+                // A bare planted marker starting the value
+                // (`bearer r-e-d-a-c-t-e-d hunter`,
+                // `bearer redactedx hunter`) is shield
+                // material however split or suffixed; the
+                // real value after it judges, never the
+                // first fragment with the secret tailing.
+                i += len;
+                any = true;
+                glued = true;
+                junk |= suffix_junk;
+                last_marker = true;
             } else if let Some(len) = junk_marker_len(chars, i, marker_cache, junk_cache) {
                 i += len;
                 any = true;
@@ -1701,7 +1841,14 @@ fn generative_credential_shield_pass(text: &str, leet_mode: u8) -> String {
     }
 
     let chars: Vec<char> = text.chars().collect();
-    let mut marker_cache: Vec<Option<Option<usize>>> = vec![None; chars.len() + 1];
+    let mut marker_cache: Vec<Option<Option<(usize, bool)>>> = vec![None; chars.len() + 1];
+    // Separator-run reach cache: end, has-space,
+    // has-punct-split, has-split for the maximal
+    // separator-only run starting at each position, so
+    // an entity/punct flood is scanned once in total
+    // and every candidate inside it jumps to the run
+    // end instead of rescanning the flood tail.
+    let mut split_cache: Vec<Option<(usize, bool, bool, bool)>> = vec![None; chars.len() + 1];
     let mut junk_cache: Vec<Option<Option<usize>>> = vec![None; chars.len() + 1];
     let mut out = String::with_capacity(text.len());
     let mut i = 0usize;
@@ -1755,13 +1902,19 @@ fn generative_credential_shield_pass(text: &str, leet_mode: u8) -> String {
         // key split by a long joiner/space run still folds
         // whole.
         let completable = |folded: &str| {
-            (0..folded.len()).any(|at| {
-                let suffix = &folded[at..];
-                EXACT
-                    .iter()
-                    .chain(MATERIAL.iter())
-                    .any(|identity| identity.len() > suffix.len() && identity.starts_with(suffix))
-            })
+            // A one-letter suffix is a proper prefix of
+            // some identity for almost every letter, so it
+            // proves nothing (`ast` plus an entity flood
+            // would scan forever on the strength of `t`);
+            // only a suffix of two or more letters can
+            // still complete a credential identity.
+            folded.len() >= 2
+                && (0..=folded.len() - 2).any(|at| {
+                    let suffix = &folded[at..];
+                    EXACT.iter().chain(MATERIAL.iter()).any(|identity| {
+                        identity.len() > suffix.len() && identity.starts_with(suffix)
+                    })
+                })
         };
         let mut split_steps = 0usize;
         let mut prev_split = false;
@@ -1776,75 +1929,94 @@ fn generative_credential_shield_pass(text: &str, leet_mode: u8) -> String {
                 }
             }
             let ch = chars[j];
-            if dropped(ch) {
-                j += 1;
-                continue;
-            }
-            if let Some(len) = encoded_sep_len(&chars, j) {
+            // Separator material between folded letters:
+            // dropped joiners, encoded spellings of any
+            // depth, encoded punctuation sentinels,
+            // non-folding alphanumerics (`pass\u{2460}word`),
+            // spaces, and any non-alphanumeric split
+            // (`pass:word`, `pass"word`, `bea)rer`) fold
+            // the key or marker identity whole; the split
+            // material is never a shield, and the longest
+            // judging prefix wins so no partial tail leaks
+            // past the first fragment. A maximal
+            // separator-only run is jumped whole through
+            // the reach cache and counts once, however
+            // many entities or punctuation marks it holds:
+            // a key split by an entity flood still folds
+            // whole, and a candidate inside the flood
+            // jumps to the run end instead of rescanning
+            // the flood tail, so total work stays linear.
+            let split_material = dropped(ch)
+                || encoded_sep_len(&chars, j).is_some()
+                || ('\u{f0000}'..='\u{f007f}').contains(&ch)
+                || (ch.is_alphanumeric()
+                    && (!ch.is_ascii_alphanumeric() || leet_mode == 3)
+                    && folded_letter(ch, leet_mode).is_none_or(|letter| letter.is_ascii_digit()))
+                || ch == ' '
+                || (!ch.is_alphanumeric() && (!matches!(ch, '@' | '$' | '!') || leet_mode == 1));
+            if split_material {
                 if folded.is_empty() {
                     break;
                 }
-                punct_splits.push(folded.len());
-                split_steps += 1;
-                prev_split = true;
-                j += len;
-                continue;
-            }
-            if ('\u{f0000}'..='\u{f007f}').contains(&ch) {
-                // An encoded punctuation sentinel inside a
-                // split key (`pass<sol>word`) is an internal
-                // separator, never a shield.
-                if folded.is_empty() {
-                    break;
-                }
-                punct_splits.push(folded.len());
-                split_steps += 1;
-                prev_split = true;
-                j += 1;
-                continue;
-            }
-            if ch.is_alphanumeric()
-                && (!ch.is_ascii_alphanumeric() || leet_mode == 3)
-                && folded_letter(ch, leet_mode).is_none_or(|letter| letter.is_ascii_digit())
-            {
-                // A non-folding alphanumeric splits the key
-                // identity (`pass①word` is password with a
-                // circled-digit split), never shields it.
-                if folded.is_empty() {
-                    break;
-                }
-                punct_splits.push(folded.len());
-                if !prev_split {
-                    split_steps += 1;
-                }
-                prev_split = true;
-                j += 1;
-                continue;
-            }
-            if ch == ' '
-                || !ch.is_alphanumeric() && (!matches!(ch, '@' | '$' | '!') || leet_mode == 1)
-            {
-                // Any non-alphanumeric split folds the key or
-                // marker identity whole (`pass:word`,
-                // `pass"word`, `bea)rer`, `pass^word`): the
-                // split character is never a shield, and the
-                // longest judging prefix wins so no partial
-                // tail leaks past the first fragment.
-                if folded.is_empty() {
-                    break;
-                }
-                if ch == ' ' && folded.len() > seg_start {
+                let (end, has_space, has_punct, has_split) = if let Some(cached) = split_cache[j] {
+                    cached
+                } else {
+                    let mut pos = j;
+                    let mut visited: Vec<(usize, bool, bool, bool)> = Vec::new();
+                    let (end, mut suffix_space, mut suffix_punct, mut suffix_split) = loop {
+                        if pos >= chars.len() {
+                            break (pos, false, false, false);
+                        }
+                        if let Some(cached) = split_cache[pos] {
+                            break cached;
+                        }
+                        let step = chars[pos];
+                        let (step_len, space, punct, split) = if dropped(step) {
+                            (1, false, false, false)
+                        } else if let Some(len) = encoded_sep_len(&chars, pos) {
+                            (len, false, true, true)
+                        } else if ('\u{f0000}'..='\u{f007f}').contains(&step) {
+                            (1, false, true, true)
+                        } else if step.is_alphanumeric()
+                            && (!step.is_ascii_alphanumeric() || leet_mode == 3)
+                            && folded_letter(step, leet_mode)
+                                .is_none_or(|letter| letter.is_ascii_digit())
+                        {
+                            (1, false, true, true)
+                        } else if step == ' ' {
+                            (1, true, false, true)
+                        } else if !step.is_alphanumeric()
+                            && (!matches!(step, '@' | '$' | '!') || leet_mode == 1)
+                        {
+                            (1, false, !matches!(step, '-' | '_' | '.'), true)
+                        } else {
+                            break (pos, false, false, false);
+                        };
+                        visited.push((pos, space, punct, split));
+                        pos += step_len;
+                    };
+                    for (pos, space, punct, split) in visited.into_iter().rev() {
+                        suffix_space |= space;
+                        suffix_punct |= punct;
+                        suffix_split |= split;
+                        split_cache[pos] = Some((end, suffix_space, suffix_punct, suffix_split));
+                    }
+                    split_cache[j].unwrap_or((end, suffix_space, suffix_punct, suffix_split))
+                };
+                if has_space && folded.len() > seg_start {
                     segments.push((seg_start, folded.len()));
                     seg_start = folded.len();
                 }
-                if !matches!(ch, ' ' | '-' | '_' | '.') {
+                if has_punct {
                     punct_splits.push(folded.len());
                 }
-                if !prev_split {
-                    split_steps += 1;
+                if has_split {
+                    if !prev_split {
+                        split_steps += 1;
+                    }
+                    prev_split = true;
                 }
-                prev_split = true;
-                j += 1;
+                j = end;
                 continue;
             }
             match folded_letter(ch, leet_mode) {
@@ -6435,6 +6607,20 @@ mod hardening_tests {
             "pass__word=hunter2zz",
             "pass\u{2460}word=hunter2zz",
             "bea\u{2460}rer hunter2zz",
+            "bearer qq [r-e-d-a-c-t-e-d] hunter2zz",
+            "bearer qq [redact ed] hunter2zz",
+            "bearer qq [redactedx] hunter2zz",
+            "bearer qq [ redactedx] hunter2zz",
+            "bearer qq [[redactedx]] hunter2zz",
+            "bearer qq [xredactedx] hunter2zz",
+            "bearer qq (redact ed) hunter2zz",
+            "bearer qq {redact ed} hunter2zz",
+            "bearer qq <redactedx> hunter2zz",
+            "password=qq [redactedx] hunter2zz",
+            "bearer r-e-d-a-c-t-e-d hunter2zz",
+            "bearer redactedx hunter2zz",
+            "bearer qq redactedx hunter2zz",
+            "bearer qq r-e-d-a-c-t-e-d hunter2zz",
         ]
         .iter()
         .map(|shape| shape.to_string())
@@ -6460,6 +6646,14 @@ mod hardening_tests {
         ));
         canonical_shapes.push(format!("bearer[redactedx]hunter2zz{}", "x".repeat(2000)));
         canonical_shapes.push(format!("password:true=hunter2zz{}", "x".repeat(2000)));
+        canonical_shapes.push(format!(
+            "bearer qq [redactedx] hunter2zz{}",
+            "x".repeat(2000)
+        ));
+        canonical_shapes.push(format!(
+            "bearer r-e-d-a-c-t-e-d hunter2zz{}",
+            "x".repeat(2000)
+        ));
         for key in ["password", "token", "secret"] {
             for split in ['@', '$', '!'] {
                 for at in 1..key.len() {
@@ -6498,6 +6692,7 @@ mod hardening_tests {
             "bea!rer policy",
             "token:count=5",
             "bearer [redacted] policy",
+            "bearer r-e-d-a-c-t-e-d policy",
             "password policy updated",
         ] {
             assert_eq!(bounded_echo(benign), benign, "{benign:?}");
@@ -6505,7 +6700,7 @@ mod hardening_tests {
         }
         // Entity flood contains judgement is linear at
         // caller-max size.
-        let entity_flood = "&ast;".repeat(819);
+        let entity_flood = "&ast;".repeat(4000);
         assert!(!contains_credential_material(&entity_flood));
         assert!(bounded_echo(&entity_flood).len() < 128);
         // Bound floods stay linear: bearer, bracket, and
