@@ -6199,3 +6199,649 @@ mod proof32_tests {
         );
     }
 }
+
+// ---------------------------------------------------------------------
+// Connection/profile digests and apply-readiness planning (additive)
+//
+// Pure, bounded summaries for panel badges, diagnostics, and agent
+// planning. Outputs are counts, booleans, and static category strings
+// only: SSIDs, hostnames, endpoints, addresses, and every other
+// caller-supplied string are counted, never echoed. Scans are capped
+// so a hostile or corrupt enumeration cannot turn a digest into
+// unbounded (or quadratic) work; truncation is disclosed, not hidden.
+// ---------------------------------------------------------------------
+
+/// Most interfaces one connection digest scans. Real machines report
+/// a handful; beyond this the enumeration is treated as hostile and
+/// the tail is disclosed via `truncated`, never silently judged.
+pub const MAX_DIGEST_INTERFACES: usize = 256;
+/// Most saved Wi-Fi / VPN profiles one profile digest scans.
+pub const MAX_DIGEST_PROFILES: usize = 256;
+/// Most scanned networks one Wi-Fi scan digest scans.
+pub const MAX_DIGEST_SCAN_NETWORKS: usize = 512;
+
+/// Bounded counts over a [`NetworkSnapshot`]. No interface name,
+/// address, gateway, or DNS value is retained.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NetworkConnectionDigest {
+    pub interfaces_scanned: usize,
+    pub truncated: bool,
+    pub links_up: usize,
+    pub links_down: usize,
+    pub links_other_state: usize,
+    pub wifi_interfaces: usize,
+    pub ethernet_interfaces: usize,
+    pub vpn_interfaces: usize,
+    pub other_interfaces: usize,
+    pub carrier_present: usize,
+    pub carrier_absent: usize,
+    pub carrier_unknown: usize,
+    pub interfaces_with_ipv6: usize,
+    pub rfkill_devices_scanned: usize,
+    pub rfkill_blocked: usize,
+    pub has_gateway_v4: bool,
+    pub has_gateway_v6: bool,
+    /// Counts only, each capped at [`MAX_DIGEST_INTERFACES`].
+    pub dns_server_count: usize,
+    pub search_domain_count: usize,
+    pub local_ipv4_count: usize,
+    pub proxy_env_count: usize,
+    /// Saturating sums over scanned interfaces only.
+    pub rx_bytes_scanned: u64,
+    pub tx_bytes_scanned: u64,
+    pub errors_and_dropped_scanned: u64,
+}
+
+impl NetworkConnectionDigest {
+    /// Static readiness category. Link-up is never dressed up as
+    /// internet reachability, matching `connectivity_summary`.
+    pub fn category(&self) -> &'static str {
+        if self.interfaces_scanned == 0 {
+            "no-interfaces"
+        } else if self.links_up > 0 && (self.has_gateway_v4 || self.has_gateway_v6) {
+            "link-up-with-gateway"
+        } else if self.links_up > 0 {
+            "link-up-no-gateway"
+        } else if self.links_down > 0 && self.links_other_state == 0 {
+            "all-links-down"
+        } else {
+            "no-link-up"
+        }
+    }
+
+    /// One bounded line of counts/categories for a badge or log.
+    pub fn summary_line(&self) -> String {
+        format!(
+            "network {}: {}/{} links up, {} wifi, {} ethernet, {} vpn, gateway {}, rfkill blocked {}{}",
+            self.category(),
+            self.links_up,
+            self.interfaces_scanned,
+            self.wifi_interfaces,
+            self.ethernet_interfaces,
+            self.vpn_interfaces,
+            if self.has_gateway_v4 || self.has_gateway_v6 {
+                "present"
+            } else {
+                "absent"
+            },
+            self.rfkill_blocked,
+            if self.truncated { ", truncated" } else { "" },
+        )
+    }
+}
+
+/// Digest a snapshot in one capped pass.
+pub fn network_connection_digest(snapshot: &NetworkSnapshot) -> NetworkConnectionDigest {
+    let mut digest = NetworkConnectionDigest {
+        truncated: snapshot.interfaces.len() > MAX_DIGEST_INTERFACES
+            || snapshot.rfkill.len() > MAX_DIGEST_INTERFACES,
+        has_gateway_v4: snapshot.default_gateway_v4.is_some(),
+        has_gateway_v6: snapshot.default_gateway_v6.is_some(),
+        dns_server_count: snapshot.dns_servers.len().min(MAX_DIGEST_INTERFACES),
+        search_domain_count: snapshot.search_domains.len().min(MAX_DIGEST_INTERFACES),
+        local_ipv4_count: snapshot.local_ipv4.len().min(MAX_DIGEST_INTERFACES),
+        proxy_env_count: snapshot.proxy_env.len().min(MAX_DIGEST_INTERFACES),
+        ..NetworkConnectionDigest::default()
+    };
+    for iface in snapshot.interfaces.iter().take(MAX_DIGEST_INTERFACES) {
+        digest.interfaces_scanned += 1;
+        match iface.state {
+            LinkState::Up => digest.links_up += 1,
+            LinkState::Down => digest.links_down += 1,
+            _ => digest.links_other_state += 1,
+        }
+        match iface.kind {
+            InterfaceKind::Wifi => digest.wifi_interfaces += 1,
+            InterfaceKind::Ethernet => digest.ethernet_interfaces += 1,
+            InterfaceKind::Vpn => digest.vpn_interfaces += 1,
+            _ => digest.other_interfaces += 1,
+        }
+        match iface.carrier {
+            Some(true) => digest.carrier_present += 1,
+            Some(false) => digest.carrier_absent += 1,
+            None => digest.carrier_unknown += 1,
+        }
+        if !iface.ipv6_addresses.is_empty() {
+            digest.interfaces_with_ipv6 += 1;
+        }
+        let counters = &iface.counters;
+        digest.rx_bytes_scanned = digest.rx_bytes_scanned.saturating_add(counters.rx_bytes);
+        digest.tx_bytes_scanned = digest.tx_bytes_scanned.saturating_add(counters.tx_bytes);
+        digest.errors_and_dropped_scanned = digest
+            .errors_and_dropped_scanned
+            .saturating_add(counters.rx_errors)
+            .saturating_add(counters.rx_dropped)
+            .saturating_add(counters.tx_errors)
+            .saturating_add(counters.tx_dropped);
+    }
+    for device in snapshot.rfkill.iter().take(MAX_DIGEST_INTERFACES) {
+        digest.rfkill_devices_scanned += 1;
+        if device.soft_blocked || device.hard_blocked {
+            digest.rfkill_blocked += 1;
+        }
+    }
+    digest
+}
+
+/// Bounded counts over stored profiles. SSIDs, profile names, and
+/// endpoints are counted, never retained.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NetworkProfileDigest {
+    pub saved_wifi_scanned: usize,
+    pub vpn_profiles_scanned: usize,
+    pub truncated: bool,
+    pub wifi_auto_connect: usize,
+    pub wifi_metered: usize,
+    pub wifi_hidden: usize,
+    /// Open/WEP/unknown security, per `WifiSecurity::is_weak`.
+    pub wifi_weak_security: usize,
+    pub wifi_enterprise_security: usize,
+    pub vpn_auto_connect: usize,
+    pub vpn_kill_switch: usize,
+    pub vpn_split_tunnel: usize,
+    pub desired_vpn_set: bool,
+    pub proxy_configured: bool,
+    pub dns_manual_or_encrypted: bool,
+    pub firewall_enabled: bool,
+    pub hotspot_enabled: bool,
+    pub metered_interface_count: usize,
+}
+
+impl NetworkProfileDigest {
+    pub fn category(&self) -> &'static str {
+        if self.saved_wifi_scanned == 0 && self.vpn_profiles_scanned == 0 {
+            "no-profiles"
+        } else if self.wifi_weak_security > 0 {
+            "weak-saved-networks"
+        } else {
+            "profiles-present"
+        }
+    }
+
+    pub fn summary_line(&self) -> String {
+        format!(
+            "network profiles {}: {} saved wifi ({} weak), {} vpn, proxy {}, hotspot {}{}",
+            self.category(),
+            self.saved_wifi_scanned,
+            self.wifi_weak_security,
+            self.vpn_profiles_scanned,
+            if self.proxy_configured { "on" } else { "off" },
+            if self.hotspot_enabled { "on" } else { "off" },
+            if self.truncated { ", truncated" } else { "" },
+        )
+    }
+}
+
+/// Digest stored settings in capped passes over each profile list.
+pub fn network_profile_digest(settings: &NetworkSettings) -> NetworkProfileDigest {
+    let mut digest = NetworkProfileDigest {
+        truncated: settings.saved_wifi.len() > MAX_DIGEST_PROFILES
+            || settings.vpn_profiles.len() > MAX_DIGEST_PROFILES,
+        desired_vpn_set: settings.desired_vpn.is_some(),
+        proxy_configured: settings.proxy.mode != ProxyMode::Off,
+        dns_manual_or_encrypted: settings.dns.mode != DnsMode::Auto,
+        firewall_enabled: settings.firewall.enabled,
+        hotspot_enabled: settings.hotspot.enabled,
+        metered_interface_count: settings.metered_interfaces.len().min(MAX_DIGEST_PROFILES),
+        ..NetworkProfileDigest::default()
+    };
+    for wifi in settings.saved_wifi.iter().take(MAX_DIGEST_PROFILES) {
+        digest.saved_wifi_scanned += 1;
+        digest.wifi_auto_connect += usize::from(wifi.auto_connect);
+        digest.wifi_metered += usize::from(wifi.metered);
+        digest.wifi_hidden += usize::from(wifi.hidden);
+        digest.wifi_weak_security += usize::from(wifi.security.is_weak());
+        digest.wifi_enterprise_security += usize::from(matches!(
+            wifi.security,
+            WifiSecurity::Wpa2Enterprise | WifiSecurity::Wpa3Enterprise
+        ));
+    }
+    for vpn in settings.vpn_profiles.iter().take(MAX_DIGEST_PROFILES) {
+        digest.vpn_profiles_scanned += 1;
+        digest.vpn_auto_connect += usize::from(vpn.auto_connect);
+        digest.vpn_kill_switch += usize::from(vpn.kill_switch);
+        digest.vpn_split_tunnel += usize::from(vpn.split_tunnel);
+    }
+    digest
+}
+
+/// Ordered static apply steps plus static blockers. Planning only:
+/// nothing here touches a backend, and no profile value is echoed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NetworkApplyPlan {
+    pub steps: Vec<&'static str>,
+    pub blockers: Vec<&'static str>,
+}
+
+impl NetworkApplyPlan {
+    pub fn ready(&self) -> bool {
+        self.blockers.is_empty()
+    }
+
+    pub fn category(&self) -> &'static str {
+        if self.ready() {
+            "ready"
+        } else {
+            "blocked"
+        }
+    }
+}
+
+/// Plan what applying stored settings would need, in dependency
+/// order (radios before connections, connections before tunnel /
+/// proxy / DNS, hotspot last). Airplane mode blocks every radio
+/// step; a disabled radio blocks only its own connection step.
+pub fn network_apply_plan(settings: &NetworkSettings) -> NetworkApplyPlan {
+    let profiles = network_profile_digest(settings);
+    let mut plan = NetworkApplyPlan::default();
+    if settings.airplane_mode {
+        plan.blockers.push("airplane-mode");
+        return plan;
+    }
+    if settings.wifi_enabled {
+        plan.steps.push("enable-wifi-radio");
+    }
+    if settings.ethernet_enabled {
+        plan.steps.push("enable-ethernet");
+    }
+    if profiles.wifi_auto_connect > 0 {
+        if settings.wifi_enabled && settings.wifi_auto_connect {
+            plan.steps.push("connect-saved-wifi");
+        } else {
+            plan.blockers.push("wifi-auto-connect-disabled");
+        }
+    }
+    if profiles.desired_vpn_set || profiles.vpn_auto_connect > 0 {
+        if profiles.vpn_profiles_scanned == 0 {
+            plan.blockers.push("desired-vpn-without-profile");
+        } else {
+            plan.steps.push("connect-vpn");
+        }
+    }
+    if profiles.proxy_configured {
+        plan.steps.push("apply-proxy");
+    }
+    if profiles.dns_manual_or_encrypted {
+        plan.steps.push("apply-dns");
+    }
+    if profiles.hotspot_enabled {
+        if settings.wifi_enabled {
+            plan.steps.push("start-hotspot");
+        } else {
+            plan.blockers.push("hotspot-needs-wifi-radio");
+        }
+    }
+    plan
+}
+
+/// Bounded counts over a Wi-Fi scan. SSIDs/BSSIDs are counted, never
+/// retained; a forged signal over 100% is unknown, not strongest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WifiScanDigest {
+    pub scanned: usize,
+    pub truncated: bool,
+    pub connected: usize,
+    pub saved: usize,
+    pub weak_security: usize,
+    pub band_24ghz: usize,
+    pub band_5ghz: usize,
+    pub band_6ghz: usize,
+    pub band_unknown: usize,
+    pub signal_excellent: usize,
+    pub signal_good: usize,
+    pub signal_fair: usize,
+    pub signal_poor: usize,
+    pub signal_unknown: usize,
+    /// Strongest plausible (<= 100) signal percent seen, if any.
+    pub best_signal_percent: Option<u8>,
+}
+
+impl WifiScanDigest {
+    pub fn category(&self) -> &'static str {
+        if self.scanned == 0 {
+            "no-networks"
+        } else if self.connected > 0 {
+            "connected"
+        } else if self.saved > 0 {
+            "saved-available"
+        } else {
+            "networks-available"
+        }
+    }
+
+    pub fn summary_line(&self) -> String {
+        format!(
+            "wifi scan {}: {} networks, {} saved, {} weak, best signal {}{}",
+            self.category(),
+            self.scanned,
+            self.saved,
+            self.weak_security,
+            self.best_signal_percent
+                .map(|pct| format!("{pct}%"))
+                .unwrap_or_else(|| "unknown".to_string()),
+            if self.truncated { ", truncated" } else { "" },
+        )
+    }
+}
+
+/// Digest a scan result in one capped pass.
+pub fn wifi_scan_digest(networks: &[WifiNetwork]) -> WifiScanDigest {
+    let mut digest = WifiScanDigest {
+        truncated: networks.len() > MAX_DIGEST_SCAN_NETWORKS,
+        ..WifiScanDigest::default()
+    };
+    for network in networks.iter().take(MAX_DIGEST_SCAN_NETWORKS) {
+        digest.scanned += 1;
+        digest.connected += usize::from(network.connected);
+        digest.saved += usize::from(network.saved);
+        digest.weak_security += usize::from(network.security.is_weak());
+        match network.band {
+            Some(HotspotBand::Band24) => digest.band_24ghz += 1,
+            Some(HotspotBand::Band5) => digest.band_5ghz += 1,
+            Some(HotspotBand::Band6) => digest.band_6ghz += 1,
+            None => digest.band_unknown += 1,
+        }
+        match network.signal_percent().filter(|pct| *pct <= 100) {
+            Some(pct) => {
+                digest.best_signal_percent =
+                    Some(digest.best_signal_percent.map_or(pct, |best| best.max(pct)));
+                match pct {
+                    75..=100 => digest.signal_excellent += 1,
+                    50..=74 => digest.signal_good += 1,
+                    25..=49 => digest.signal_fair += 1,
+                    _ => digest.signal_poor += 1,
+                }
+            }
+            None => digest.signal_unknown += 1,
+        }
+    }
+    digest
+}
+
+#[cfg(test)]
+mod net_digest_tests {
+    use super::*;
+
+    fn iface(kind: InterfaceKind, state: LinkState, carrier: Option<bool>) -> InterfaceSnapshot {
+        InterfaceSnapshot {
+            name: format!("iface-{}-{}", kind.as_str(), state.as_str()),
+            kind,
+            state,
+            mac: None,
+            mtu: None,
+            speed_mbps: None,
+            duplex: None,
+            carrier,
+            counters: InterfaceCounters::default(),
+            ipv6_addresses: Vec::new(),
+            wifi_signal_dbm: None,
+        }
+    }
+
+    fn wifi(ssid: String, security: WifiSecurity) -> SavedWifi {
+        SavedWifi {
+            ssid,
+            security,
+            auto_connect: true,
+            metered: false,
+            hidden: false,
+        }
+    }
+
+    #[test]
+    fn empty_snapshot_is_no_interfaces() {
+        let digest = network_connection_digest(&NetworkSnapshot::default());
+        assert_eq!(digest.category(), "no-interfaces");
+        assert_eq!(digest.interfaces_scanned, 0);
+        assert!(!digest.truncated);
+        assert!(digest.summary_line().contains("0/0 links up"));
+    }
+
+    #[test]
+    fn mixed_snapshot_counts_and_gateway_category() {
+        let mut snapshot = NetworkSnapshot {
+            interfaces: vec![
+                iface(InterfaceKind::Wifi, LinkState::Up, Some(true)),
+                iface(InterfaceKind::Ethernet, LinkState::Down, Some(false)),
+                iface(InterfaceKind::Loopback, LinkState::Unknown, None),
+            ],
+            default_gateway_v4: Some(("wlan0".into(), "192.0.2.1".into())),
+            dns_servers: vec!["192.0.2.53".into()],
+            ..NetworkSnapshot::default()
+        };
+        snapshot.interfaces[0]
+            .ipv6_addresses
+            .push("2001:db8::1".into());
+        snapshot.interfaces[0].counters.rx_bytes = u64::MAX;
+        snapshot.interfaces[1].counters.rx_bytes = 10;
+        snapshot.interfaces[0].counters.rx_errors = 2;
+        let digest = network_connection_digest(&snapshot);
+        assert_eq!(digest.category(), "link-up-with-gateway");
+        assert_eq!(
+            (digest.links_up, digest.links_down, digest.links_other_state),
+            (1, 1, 1)
+        );
+        assert_eq!(digest.interfaces_with_ipv6, 1);
+        assert_eq!(
+            digest.rx_bytes_scanned,
+            u64::MAX,
+            "saturating, not wrapping"
+        );
+        assert_eq!(digest.errors_and_dropped_scanned, 2);
+        assert!(!digest.summary_line().contains("192.0.2"));
+    }
+
+    #[test]
+    fn link_up_without_gateway_and_all_down_categories() {
+        let up = NetworkSnapshot {
+            interfaces: vec![iface(InterfaceKind::Wifi, LinkState::Up, None)],
+            ..NetworkSnapshot::default()
+        };
+        assert_eq!(
+            network_connection_digest(&up).category(),
+            "link-up-no-gateway"
+        );
+        let down = NetworkSnapshot {
+            interfaces: vec![iface(InterfaceKind::Ethernet, LinkState::Down, Some(false))],
+            ..NetworkSnapshot::default()
+        };
+        assert_eq!(
+            network_connection_digest(&down).category(),
+            "all-links-down"
+        );
+    }
+
+    #[test]
+    fn oversized_snapshot_is_capped_and_disclosed() {
+        let snapshot = NetworkSnapshot {
+            interfaces: (0..MAX_DIGEST_INTERFACES + 50)
+                .map(|_| iface(InterfaceKind::Ethernet, LinkState::Up, Some(true)))
+                .collect(),
+            rfkill: (0..MAX_DIGEST_INTERFACES + 5)
+                .map(|i| RfkillDevice {
+                    name: format!("rfkill{i}"),
+                    kind: "wlan".into(),
+                    soft_blocked: i == 0,
+                    hard_blocked: false,
+                })
+                .collect(),
+            dns_servers: vec!["192.0.2.53".into(); MAX_DIGEST_INTERFACES + 9],
+            ..NetworkSnapshot::default()
+        };
+        let digest = network_connection_digest(&snapshot);
+        assert!(digest.truncated);
+        assert_eq!(digest.interfaces_scanned, MAX_DIGEST_INTERFACES);
+        assert_eq!(digest.rfkill_devices_scanned, MAX_DIGEST_INTERFACES);
+        assert_eq!(digest.rfkill_blocked, 1);
+        assert_eq!(digest.dns_server_count, MAX_DIGEST_INTERFACES);
+    }
+
+    #[test]
+    fn profile_digest_counts_without_echoing_names() {
+        let marker = ["profile", "marker", "value"].join("-");
+        let mut settings = NetworkSettings {
+            saved_wifi: vec![
+                wifi(marker.clone(), WifiSecurity::Open),
+                wifi("other".into(), WifiSecurity::Wpa3Enterprise),
+            ],
+            desired_vpn: Some(marker.clone()),
+            ..NetworkSettings::default()
+        };
+        settings.saved_wifi[1].hidden = true;
+        settings.vpn_profiles.push(VpnProfile {
+            id: marker.clone(),
+            name: marker.clone(),
+            kind: VpnKind::WireGuard,
+            endpoint: marker.clone(),
+            auto_connect: true,
+            kill_switch: true,
+            split_tunnel: false,
+        });
+        let digest = network_profile_digest(&settings);
+        assert_eq!(digest.category(), "weak-saved-networks");
+        assert_eq!(digest.wifi_weak_security, 1);
+        assert_eq!(digest.wifi_enterprise_security, 1);
+        assert_eq!(digest.wifi_hidden, 1);
+        assert_eq!(digest.vpn_kill_switch, 1);
+        assert!(digest.desired_vpn_set);
+        assert!(!digest.summary_line().contains(&marker));
+        assert!(!format!("{digest:?}").contains(&marker));
+    }
+
+    #[test]
+    fn profile_digest_caps_oversized_lists() {
+        let settings = NetworkSettings {
+            saved_wifi: (0..MAX_DIGEST_PROFILES + 20)
+                .map(|i| wifi(format!("net{i}"), WifiSecurity::Wpa2))
+                .collect(),
+            ..NetworkSettings::default()
+        };
+        let digest = network_profile_digest(&settings);
+        assert!(digest.truncated);
+        assert_eq!(digest.saved_wifi_scanned, MAX_DIGEST_PROFILES);
+        assert_eq!(digest.category(), "profiles-present");
+    }
+
+    #[test]
+    fn apply_plan_airplane_blocks_everything() {
+        let settings = NetworkSettings {
+            airplane_mode: true,
+            saved_wifi: vec![wifi("home".into(), WifiSecurity::Wpa2)],
+            ..NetworkSettings::default()
+        };
+        let plan = network_apply_plan(&settings);
+        assert!(!plan.ready());
+        assert_eq!(plan.category(), "blocked");
+        assert_eq!(plan.blockers, vec!["airplane-mode"]);
+        assert!(plan.steps.is_empty());
+    }
+
+    #[test]
+    fn apply_plan_orders_steps_and_flags_missing_vpn_profile() {
+        let mut settings = NetworkSettings {
+            saved_wifi: vec![wifi("home".into(), WifiSecurity::Wpa2)],
+            desired_vpn: Some("work".into()),
+            ..NetworkSettings::default()
+        };
+        settings.proxy.mode = ProxyMode::Manual;
+        settings.dns.mode = DnsMode::Manual;
+        let plan = network_apply_plan(&settings);
+        assert_eq!(
+            plan.steps,
+            vec![
+                "enable-wifi-radio",
+                "enable-ethernet",
+                "connect-saved-wifi",
+                "apply-proxy",
+                "apply-dns"
+            ]
+        );
+        assert_eq!(plan.blockers, vec!["desired-vpn-without-profile"]);
+        // Default settings plan cleanly with no blockers.
+        let clean = network_apply_plan(&NetworkSettings::default());
+        assert!(clean.ready());
+        assert_eq!(clean.category(), "ready");
+    }
+
+    #[test]
+    fn scan_digest_buckets_bands_and_forged_signal() {
+        let network =
+            |pct: Option<u8>, band: Option<HotspotBand>, security: WifiSecurity| WifiNetwork {
+                ssid: "scan-fixture".into(),
+                bssid: None,
+                signal_dbm: None,
+                signal_percent: pct,
+                channel: None,
+                band,
+                security,
+                connected: false,
+                saved: false,
+            };
+        let mut networks = vec![
+            network(Some(90), Some(HotspotBand::Band5), WifiSecurity::Wpa3),
+            network(Some(60), Some(HotspotBand::Band24), WifiSecurity::Open),
+            network(Some(10), None, WifiSecurity::Wpa2),
+            network(Some(255), Some(HotspotBand::Band6), WifiSecurity::Wpa2),
+            network(None, None, WifiSecurity::Unknown),
+        ];
+        networks[0].connected = true;
+        networks[1].saved = true;
+        let digest = wifi_scan_digest(&networks);
+        assert_eq!(digest.category(), "connected");
+        assert_eq!(digest.best_signal_percent, Some(90), "255 is not strongest");
+        assert_eq!(
+            (
+                digest.signal_excellent,
+                digest.signal_good,
+                digest.signal_poor,
+                digest.signal_unknown
+            ),
+            (1, 1, 1, 2)
+        );
+        assert_eq!(digest.weak_security, 2);
+        assert!(!digest.summary_line().contains("scan-fixture"));
+        assert_eq!(wifi_scan_digest(&[]).category(), "no-networks");
+    }
+
+    #[test]
+    fn scan_digest_caps_oversized_input() {
+        let networks: Vec<WifiNetwork> = (0..MAX_DIGEST_SCAN_NETWORKS + 100)
+            .map(|_| WifiNetwork {
+                ssid: "bulk".into(),
+                bssid: None,
+                signal_dbm: Some(-50),
+                signal_percent: None,
+                channel: None,
+                band: Some(HotspotBand::Band5),
+                security: WifiSecurity::Wpa2,
+                connected: false,
+                saved: true,
+            })
+            .collect();
+        let digest = wifi_scan_digest(&networks);
+        assert!(digest.truncated);
+        assert_eq!(digest.scanned, MAX_DIGEST_SCAN_NETWORKS);
+        assert_eq!(digest.category(), "saved-available");
+        assert!(digest.best_signal_percent.is_some_and(|pct| pct <= 100));
+    }
+}
