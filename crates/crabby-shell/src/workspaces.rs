@@ -1515,10 +1515,12 @@ mod search_urgent_tests {
             m.plan_focus_next_urgent().refusal,
             Some(UrgentFocusRefusal::NoUrgentWindows)
         );
+        // Make 103 the most recently focused urgent window,
+        // then return focus to 102.
+        m.focus(103);
+        m.focus(102);
         m.set_urgent(101);
         m.set_urgent(103);
-        // MRU: 102 focused, then 104, 103, 101 — 103 is the
-        // most recent urgent window other than the focused one.
         let plan = m.plan_focus_next_urgent();
         assert_eq!(plan.target, Some(103));
         assert_eq!(plan.workspace, Some(2));
@@ -1526,9 +1528,11 @@ mod search_urgent_tests {
         assert_eq!(plan.refusal, None);
         // Planning never moves focus.
         assert_eq!(m.focused(), Some(102));
-        // Only the focused window urgent: refuse, no target.
+        // Only the focused window urgent (forged directly:
+        // the model clears urgency on the focused window):
+        // refuse, no target.
         let mut m = manager();
-        m.set_urgent(102);
+        m.wm_mut().window_mut(102).unwrap().urgent = true;
         let plan = m.plan_focus_next_urgent();
         assert_eq!(plan.target, None);
         assert_eq!(
