@@ -6,6 +6,75 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Files: WebP and GIF embedded-metadata editing
+
+AI-assisted. No new dependencies.
+
+- WebP and GIF files had no editable metadata:
+  `read_tags`/`edit_tags`/`strip_metadata` refused
+  RIFF/WEBP and GIF87a/89a outright and preview showed
+  dimensions only. New core `webp_gif_tags` reads, edits,
+  batch-edits and strips both through the existing
+  dispatch (Properties dialog + agent `files.properties`,
+  no catalog change), and preview `webp_metadata`/
+  `gif_metadata` surface the tag fields.
+- WebP: Title/Artist/Year/Comment in the `EXIF` chunk
+  (same TIFF mapping as JPEG, unmanaged entries/GPS
+  preserved), all eight Details fields in the `XMP `
+  chunk (dc/xmp/xmpDM, photoshop Headline/DateCreated
+  read fallbacks dropped on rewrite), containers kept in
+  sync, simple `VP8 `/`VP8L` files converted to extended
+  `VP8X` form when metadata is created (canvas from the
+  bitstream header, feature flags recomputed), unknown
+  chunks/animation/trailing bytes byte-exact.
+- GIF: Comment in the comment extension (255-byte
+  sub-blocks), all eight fields in the XMP application
+  extension (raw packet + 258-byte magic trailer;
+  sub-blocked packets also read), both kept in sync,
+  GIF87a upgraded to GIF89a when an extension is created,
+  frames/`NETSCAPE2.0`/unknown extensions byte-exact.
+- Strip follows the JPEG semantics (EXIF = metadata
+  containers, comments = comment spellings only, all-tags
+  also drops the ICC profile; GIF all-tags also drops
+  plain-text extensions). Track totals (`N/M`) and Track
+  values past u32 refuse by name in both formats, as do
+  truncated/hostile shapes, disagreeing duplicate metadata
+  copies (including GIF comment extensions) and
+  oversized/non-UTF-8 XMP. Hostile-input bounds: GIF block
+  cap aligned with WebP chunks (100k, lenient reads copy
+  no unmanaged block bytes), oversized GIF XMP packets are
+  length-checked before any copy, photoshop fallbacks are
+  parsed in the same budgeted pass as every other XMP
+  field, read values cap at 4096 chars so an oversized
+  EXIF/comment value cannot seed an unreadable XMP packet
+  (the source entry stays byte-exact on unrelated edits),
+  impossible XMP dates degrade to year-only, unedited
+  CreateDate stamps keep their (plausible) time of day,
+  an XMP packet the bounded scan cannot finish (tag cap,
+  unterminated comment/CDATA/processing instruction,
+  unclosed or nested managed elements, conflicting
+  namespace declarations for a managed prefix, element
+  values past the scan work budget) refuses rewrites and
+  comments strip by name instead of leaving a managed
+  copy behind or migrating its text into a wrapper field,
+  duplicate managed EXIF entries read their first
+  non-empty copy so an empty first XPComment cannot
+  shadow a later secret from the strip check, the WebP
+  comments strip is judged by comment-entry presence
+  across the whole TIFF graph (undefined-charset
+  UserComment, wrong-type XPComment, and chain/sub-IFD
+  copies included) and EXIF edits purge managed copies
+  outside their canonical IFD, WebP chunk bodies are
+  borrowed on parse so metadata caps are checked before
+  any copy, non-ASCII whitespace filler cannot shield a
+  GIF comment from the bounded read, a filler-plus-real
+  GIF comment collect remembers its filler verdict instead
+  of rescanning per tail sub-block, the XMP namespace-
+  conflict set is indexed so many conflicting prefixes stay
+  linear, and `VP8X`
+  alpha/animation flags recompute from chunk presence.
+  VM tests only; no real-encoder
+  corpus or Explorer/Finder proof yet (TESTING_BACKLOG).
 ### Files: ASF/WMA/WMV embedded-metadata editing
 
 AI-assisted. No new dependencies.

@@ -8,6 +8,38 @@ Calculator, Clock, Clipboard), depth-first per project direction
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Files/WebP + GIF tag editing (2027-01-01, chief lane)
+
+- Closed: WebP (RIFF/WEBP) and GIF87a/89a files had no
+  editable metadata — `read_tags`/`edit_tags`/
+  `strip_metadata` refused both and preview showed
+  dimensions only, while JPEG/PNG/MP4/WAV were editable.
+  Core `webp_gif_tags` now reads/edits/batch-edits/strips
+  WebP `EXIF` (JPEG TIFF mapping) + `XMP ` chunks and GIF
+  comment + XMP application extensions through the
+  existing dispatch (Properties dialog + agent
+  `files.properties`, no catalog change), and preview
+  `webp_metadata`/`gif_metadata` surface the fields.
+  Simple WebP converts to `VP8X` extended form when
+  metadata is created; containers stay in sync; unknown
+  chunks/blocks, animation and trailing bytes are
+  byte-exact. VM tests only.
+- Still open: metadata inside a WebP `ANMF` frame payload
+  is not claimed (alpha evidence inside `ANMF` is read for
+  the `VP8X` flag); a WebP `VP8X` shell is kept (flags
+  recomputed) after the last metadata chunk is removed
+  rather than downgrading to simple format; EXIF chunks
+  past 16 MiB and XMP packets past 4 MiB refuse rewrites
+  by name (EXIF/all-tags strip still removes them);
+  Track totals (`N/M`) and Track past u32 refuse in both
+  formats; values past the 4096-char read cap seed XMP in
+  capped form while the source EXIF/comment stays
+  byte-exact; corrupt
+  EXIF blocks EXIF-field edits and comments strip by name
+  (container strip still works); no real-encoder corpus
+  (libwebp/ImageMagick/ExifTool files), Windows
+  Explorer/Finder, or live-UI proof yet
+  (TESTING_BACKLOG).
 ## Files/ASF-WMA-WMV embedded-metadata editing (2027-01-02, chief lane)
 
 - Closed: ASF/WMA/WMV files had no editable metadata —
@@ -114,6 +146,7 @@ nothing here claims real-Windows/Mac proof.
   preview head; no real producer corpus (scanner/camera/
   Photoshop TIFF, Inkscape/Illustrator/Figma SVG), Windows
   Explorer/Finder, or live-UI proof yet (TESTING_BACKLOG).
+
 ## Files/AIFF-AIFC + AVI embedded-metadata editing (2027-01-01, chief lane)
 
 - Closed: AIFF/AIFC and AVI files had no editable metadata —
