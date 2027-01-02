@@ -1403,6 +1403,325 @@ pub fn parse_foreground_app(text: &str) -> Result<ParsedForegroundApp, String> {
     }
 }
 
+// ------------------------------------------------------------------
+// Reading transitions, history digest, freshness planning
+// ------------------------------------------------------------------
+
+/// Most readings one history digest scans; longer histories
+pub const MAX_DIGEST_READINGS: usize = 128;
+
+/// Most distinct known identities a history digest tracks
+pub const MAX_DIGEST_DISTINCT_APPS: usize = 32;
+
+/// Producer refresh cadence the seam docs promise (refresh
+pub const FOREGROUND_APP_REFRESH_CADENCE_SECS: u64 = 120;
+
+/// Identity-length bucket for a reading: enough to spot a
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppIdentityBucket {
+    None,
+    Short,
+    Medium,
+    Long,
+    Oversize,
+}
+
+fn identity_bucket(app: Option<&str>) -> AppIdentityBucket {
+    match app {
+        None => AppIdentityBucket::None,
+        Some(app) if app.len() > 96 => AppIdentityBucket::Oversize,
+        Some(app) if app.len() > 48 => AppIdentityBucket::Long,
+        Some(app) if app.len() > 16 => AppIdentityBucket::Medium,
+        Some(_) => AppIdentityBucket::Short,
+    }
+}
+
+/// Text-free health digest of one reading. The app identity
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ForegroundAppReadingDigest {
+    pub known: bool,
+    pub origin: ForegroundAppOrigin,
+    pub error_present: bool,
+    pub identity: AppIdentityBucket,
+    pub forged_identity: bool,
+}
+
+pub fn foreground_app_reading_digest(reading: &ForegroundAppReading) -> ForegroundAppReadingDigest {
+    ForegroundAppReadingDigest {
+        known: reading.app.is_some(),
+        origin: reading.origin,
+        error_present: reading.error.is_some(),
+        identity: identity_bucket(reading.app.as_deref()),
+        forged_identity: reading
+            .app
+            .as_deref()
+            .is_some_and(|app| validate_app(app).is_err()),
+    }
+}
+
+/// What changed between two consecutive readings, as flags.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ForegroundAppTransition {
+    pub app_changed: bool,
+    pub became_known: bool,
+    pub became_unknown: bool,
+    pub error_appeared: bool,
+    pub error_cleared: bool,
+    pub origin_changed: bool,
+}
+
+impl ForegroundAppTransition {
+    pub fn between(before: &ForegroundAppReading, after: &ForegroundAppReading) -> Self {
+        ForegroundAppTransition {
+            app_changed: match (&before.app, &after.app) {
+                (Some(a), Some(b)) => a != b,
+                _ => false,
+            },
+            became_known: before.app.is_none() && after.app.is_some(),
+            became_unknown: before.app.is_some() && after.app.is_none(),
+            error_appeared: before.error.is_none() && after.error.is_some(),
+            error_cleared: before.error.is_some() && after.error.is_none(),
+            origin_changed: before.origin != after.origin,
+        }
+    }
+
+    pub fn is_empty(self) -> bool {
+        self == ForegroundAppTransition::default()
+    }
+
+    pub fn needs_recheck(self) -> bool {
+        self.app_changed || self.became_known || self.became_unknown
+    }
+}
+
+/// Text-free digest of a reading history (oldest first):
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ForegroundAppHistoryDigest {
+    pub scanned: usize,
+    pub truncated: bool,
+    pub known: usize,
+    pub unknown: usize,
+    pub with_error: usize,
+    pub forged_identity: usize,
+    pub app_changes: usize,
+    pub became_known: usize,
+    pub became_unknown: usize,
+    pub flaps: usize,
+    pub longest_known_run: usize,
+    pub distinct_known_apps: usize,
+    pub distinct_overflow: bool,
+}
+
+pub fn foreground_app_history_digest(
+    readings: &[ForegroundAppReading],
+) -> ForegroundAppHistoryDigest {
+    let mut digest = ForegroundAppHistoryDigest {
+        truncated: readings.len() > MAX_DIGEST_READINGS,
+        ..Default::default()
+    };
+    let mut distinct: Vec<&str> = Vec::new();
+    let mut run = 0usize;
+    let mut previous: Option<&ForegroundAppReading> = None;
+    let mut before_previous_app: Option<&str> = None;
+    for reading in readings.iter().take(MAX_DIGEST_READINGS) {
+        digest.scanned += 1;
+        if reading.error.is_some() {
+            digest.with_error += 1;
+        }
+        match &reading.app {
+            Some(app) => {
+                digest.known += 1;
+                if validate_app(app).is_err() {
+                    digest.forged_identity += 1;
+                }
+                if !distinct.contains(&app.as_str()) {
+                    if distinct.len() < MAX_DIGEST_DISTINCT_APPS {
+                        distinct.push(app.as_str());
+                    } else {
+                        digest.distinct_overflow = true;
+                    }
+                }
+                // Same identity as the previous reading extends
+                // the run; a different one restarts it at one.
+                run = match previous.and_then(|p| p.app.as_deref()) {
+                    Some(prev) if prev == app.as_str() => run + 1,
+                    _ => 1,
+                };
+                digest.longest_known_run = digest.longest_known_run.max(run);
+                if before_previous_app == Some(app.as_str())
+                    && previous.and_then(|p| p.app.as_deref()) != Some(app.as_str())
+                {
+                    digest.flaps += 1;
+                }
+            }
+            None => {
+                digest.unknown += 1;
+                run = 0;
+            }
+        }
+        if let Some(prev) = previous {
+            let transition = ForegroundAppTransition::between(prev, reading);
+            digest.app_changes += transition.app_changed as usize;
+            digest.became_known += transition.became_known as usize;
+            digest.became_unknown += transition.became_unknown as usize;
+        }
+        before_previous_app = previous.and_then(|p| p.app.as_deref());
+        previous = Some(reading);
+    }
+    digest.distinct_known_apps = distinct.len();
+    digest
+}
+
+/// Freshness state of a parsed seam stamp at one instant,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForegroundAppFreshness {
+    Fresh,
+    RefreshDue,
+    Stale,
+    ClockSkewed,
+}
+
+/// Freshness judgement plus the producer's next deadlines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ForegroundAppFreshnessPlan {
+    pub state: ForegroundAppFreshness,
+    pub age_secs: u64,
+    pub refresh_due_epoch_secs: u64,
+    pub secs_until_stale: u64,
+    pub has_app: bool,
+}
+
+pub fn foreground_app_freshness_plan(
+    parsed: &ParsedForegroundApp,
+    now_epoch_secs: i64,
+    max_age_secs: u64,
+) -> ForegroundAppFreshnessPlan {
+    // A zero bound would stale everything instantly and an
+    // unbounded one would pin an identity forever; clamp
+    // to the reader's plausible range.
+    let max_age = max_age_secs.clamp(1, 86_400);
+    let now = now_epoch_secs.max(0) as u64;
+    let stamp = parsed.updated_epoch_secs;
+    let cadence = FOREGROUND_APP_REFRESH_CADENCE_SECS.min(max_age);
+    let skewed = stamp > now.saturating_add(MAX_FOREGROUND_APP_CLOCK_SKEW_SECS);
+    let age_secs = now.saturating_sub(stamp);
+    let state = if skewed {
+        ForegroundAppFreshness::ClockSkewed
+    } else if age_secs > max_age {
+        ForegroundAppFreshness::Stale
+    } else if age_secs > cadence {
+        ForegroundAppFreshness::RefreshDue
+    } else {
+        ForegroundAppFreshness::Fresh
+    };
+    ForegroundAppFreshnessPlan {
+        state,
+        age_secs,
+        refresh_due_epoch_secs: stamp.saturating_add(cadence),
+        secs_until_stale: match state {
+            ForegroundAppFreshness::Stale | ForegroundAppFreshness::ClockSkewed => 0,
+            _ => max_age.saturating_sub(age_secs),
+        },
+        has_app: parsed.app.is_some(),
+    }
+}
+
+#[cfg(test)]
+mod shell_scope_foreground_tests {
+    use super::*;
+
+    fn reading(app: Option<&str>, error: Option<&str>) -> ForegroundAppReading {
+        ForegroundAppReading {
+            app: app.map(str::to_string),
+            origin: ForegroundAppOrigin::File,
+            error: error.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn shell_scope_reading_digest_buckets_and_forged() {
+        let ok = foreground_app_reading_digest(&reading(Some("Browser"), None));
+        assert!(ok.known && !ok.forged_identity);
+        assert_eq!(ok.identity, AppIdentityBucket::Short);
+        let forged = foreground_app_reading_digest(&reading(Some("none"), Some("boom")));
+        assert!(forged.forged_identity);
+        assert!(forged.error_present);
+        let oversize = "x".repeat(500);
+        let big = foreground_app_reading_digest(&reading(Some(&oversize), None));
+        assert_eq!(big.identity, AppIdentityBucket::Oversize);
+        assert!(big.forged_identity);
+    }
+
+    #[test]
+    fn shell_scope_transition_flags_and_recheck() {
+        let a = reading(Some("Browser"), None);
+        let b = reading(Some("Reader"), None);
+        let none = reading(None, Some("stale"));
+        let change = ForegroundAppTransition::between(&a, &b);
+        assert!(change.app_changed && change.needs_recheck());
+        let vanish = ForegroundAppTransition::between(&b, &none);
+        assert!(vanish.became_unknown && vanish.error_appeared);
+        assert!(ForegroundAppTransition::between(&a, &a).is_empty());
+        let appear = ForegroundAppTransition::between(&none, &a);
+        assert!(appear.became_known && appear.error_cleared);
+    }
+
+    #[test]
+    fn shell_scope_history_digest_flaps_runs_and_caps() {
+        let history = vec![
+            reading(Some("Browser"), None),
+            reading(Some("Browser"), None),
+            reading(Some("Reader"), None),
+            reading(Some("Browser"), None),
+            reading(None, Some("stale")),
+        ];
+        let digest = foreground_app_history_digest(&history);
+        assert_eq!(digest.scanned, 5);
+        assert_eq!(digest.known, 4);
+        assert_eq!(digest.unknown, 1);
+        assert_eq!(digest.with_error, 1);
+        assert_eq!(digest.app_changes, 2);
+        assert_eq!(digest.flaps, 1);
+        assert_eq!(digest.longest_known_run, 2);
+        assert_eq!(digest.distinct_known_apps, 2);
+        let many: Vec<ForegroundAppReading> = (0..500)
+            .map(|i| reading(Some(&format!("app-{i}")), None))
+            .collect();
+        let capped = foreground_app_history_digest(&many);
+        assert_eq!(capped.scanned, MAX_DIGEST_READINGS);
+        assert!(capped.truncated);
+        assert!(capped.distinct_overflow);
+        assert_eq!(capped.distinct_known_apps, MAX_DIGEST_DISTINCT_APPS);
+    }
+
+    #[test]
+    fn shell_scope_freshness_plan() {
+        let parsed = ParsedForegroundApp {
+            app: Some("Browser".into()),
+            writer_pid: 42,
+            updated_epoch_secs: 1_000,
+        };
+        let fresh = foreground_app_freshness_plan(&parsed, 1_060, MAX_FOREGROUND_APP_AGE_SECS);
+        assert_eq!(fresh.state, ForegroundAppFreshness::Fresh);
+        assert_eq!(fresh.refresh_due_epoch_secs, 1_120);
+        assert!(fresh.has_app && fresh.secs_until_stale > 0);
+        let due = foreground_app_freshness_plan(&parsed, 1_300, MAX_FOREGROUND_APP_AGE_SECS);
+        assert_eq!(due.state, ForegroundAppFreshness::RefreshDue);
+        let stale = foreground_app_freshness_plan(&parsed, 2_000, MAX_FOREGROUND_APP_AGE_SECS);
+        assert_eq!(stale.state, ForegroundAppFreshness::Stale);
+        assert_eq!(stale.secs_until_stale, 0);
+        let skewed = foreground_app_freshness_plan(&parsed, 100, MAX_FOREGROUND_APP_AGE_SECS);
+        assert_eq!(skewed.state, ForegroundAppFreshness::ClockSkewed);
+        // Forged zero age bound is clamped, not instant-stale
+        // at age zero... age 60 > clamped bound 1, so stale;
+        // the point is no panic/wrap on hostile bounds.
+        assert_eq!(
+            foreground_app_freshness_plan(&parsed, 1_060, 0).state,
+            ForegroundAppFreshness::Stale
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

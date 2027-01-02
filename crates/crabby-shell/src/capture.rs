@@ -787,6 +787,357 @@ fn x11_capture(
     Err("X11 screenshot is Linux only".into())
 }
 
+// ------------------------------------------------------------------
+// Capture planning, error classification, session digest
+// ------------------------------------------------------------------
+
+/// Longest forced-backend string the planner will even look
+pub const MAX_FORCED_BACKEND_CHARS: usize = 32;
+
+/// Most outcomes one session digest scans. A longer history
+pub const MAX_DIGEST_OUTCOMES: usize = 64;
+
+/// Pixel total a digest reports, saturated: forged
+const MAX_DIGEST_PIXELS: u64 = 1_000_000_000_000;
+
+/// One step of a planned capture, in execution order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureStep {
+    SelectBackend,
+    RequestConsent,
+    GrabPixels,
+    ValidatePortalImage,
+    EncodePng,
+    SaveUnique,
+}
+
+/// Why a capture plan refuses before touching a backend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureRefusal {
+    ForgedBackendOverride,
+    UnknownBackendOverride,
+    NoDisplay,
+}
+
+/// A capture decided ahead of execution: which backend, the
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapturePlan {
+    pub mode: CaptureMode,
+    pub backend: Option<Backend>,
+    pub steps: Vec<CaptureStep>,
+    pub refusal: Option<CaptureRefusal>,
+}
+
+impl CapturePlan {
+    pub fn is_runnable(&self) -> bool {
+        self.backend.is_some() && self.refusal.is_none()
+    }
+
+    pub fn needs_consent(&self) -> bool {
+        self.steps.contains(&CaptureStep::RequestConsent)
+    }
+}
+
+/// Plan a capture from the same inputs `select_backend`
+pub fn plan_capture(
+    mode: CaptureMode,
+    forced: Option<&str>,
+    wayland_display: Option<&str>,
+    display: Option<&str>,
+) -> CapturePlan {
+    let refused = |refusal| CapturePlan {
+        mode,
+        backend: None,
+        steps: vec![CaptureStep::SelectBackend],
+        refusal: Some(refusal),
+    };
+    if let Some(forced) = forced {
+        // Bounded scan: stop counting just past the cap so a
+        // megabyte-long override costs O(cap), not O(input).
+        if forced.chars().take(MAX_FORCED_BACKEND_CHARS + 1).count() > MAX_FORCED_BACKEND_CHARS
+            || forced
+                .chars()
+                .take(MAX_FORCED_BACKEND_CHARS)
+                .any(|c| c.is_control())
+        {
+            return refused(CaptureRefusal::ForgedBackendOverride);
+        }
+    }
+    match select_backend(forced, wayland_display, display) {
+        Ok(backend) => {
+            let steps = match backend {
+                Backend::Portal => vec![
+                    CaptureStep::SelectBackend,
+                    CaptureStep::RequestConsent,
+                    CaptureStep::GrabPixels,
+                    CaptureStep::ValidatePortalImage,
+                    CaptureStep::SaveUnique,
+                ],
+                Backend::X11 => vec![
+                    CaptureStep::SelectBackend,
+                    CaptureStep::GrabPixels,
+                    CaptureStep::EncodePng,
+                    CaptureStep::SaveUnique,
+                ],
+            };
+            CapturePlan {
+                mode,
+                backend: Some(backend),
+                steps,
+                refusal: None,
+            }
+        }
+        Err(_) => {
+            // Classify by shape, not by parsing our own error
+            // text back: a non-empty override that is not a
+            // known backend is the unknown-override case.
+            let known = matches!(
+                forced.map(str::trim),
+                None | Some("") | Some("auto") | Some("portal") | Some("x11")
+            );
+            refused(if known {
+                CaptureRefusal::NoDisplay
+            } else {
+                CaptureRefusal::UnknownBackendOverride
+            })
+        }
+    }
+}
+
+/// Coarse class of a capture failure, for retry/announce
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureErrorClass {
+    Cancelled,
+    NoDisplay,
+    PortalFailed,
+    ValidationRefused,
+    Unknown,
+}
+
+/// Bounded prefix scanned for classification markers.
+const MAX_ERROR_SCAN_CHARS: usize = 512;
+
+pub fn classify_capture_error(error: &str) -> CaptureErrorClass {
+    // Lowercase only the bounded prefix; markers are ASCII.
+    let prefix: String = error
+        .chars()
+        .take(MAX_ERROR_SCAN_CHARS)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let has = |marker: &str| prefix.contains(marker);
+    if has("cancel") {
+        CaptureErrorClass::Cancelled
+    } else if has("cannot capture") || has("no wayland_display") {
+        CaptureErrorClass::NoDisplay
+    } else if has("symlink")
+        || has("non-image")
+        || has("does not match")
+        || has("implausible size")
+        || has("not a regular file")
+    {
+        CaptureErrorClass::ValidationRefused
+    } else if has("portal") {
+        CaptureErrorClass::PortalFailed
+    } else {
+        CaptureErrorClass::Unknown
+    }
+}
+
+/// What to do after a capture failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureRetryAction {
+    RetrySameBackend,
+    FallbackToFramebuffer,
+    Stop,
+}
+
+/// Retry judgement from error class and attempts already
+pub fn capture_retry_plan(class: CaptureErrorClass, attempts: u32) -> CaptureRetryAction {
+    match class {
+        CaptureErrorClass::Cancelled | CaptureErrorClass::ValidationRefused => {
+            CaptureRetryAction::Stop
+        }
+        CaptureErrorClass::NoDisplay => CaptureRetryAction::FallbackToFramebuffer,
+        CaptureErrorClass::PortalFailed | CaptureErrorClass::Unknown => {
+            if attempts.min(8) < 2 {
+                CaptureRetryAction::RetrySameBackend
+            } else {
+                CaptureRetryAction::FallbackToFramebuffer
+            }
+        }
+    }
+}
+
+/// Text-free digest of a run of captures: counts by backend
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CaptureSessionDigest {
+    pub scanned: usize,
+    pub truncated: bool,
+    pub portal: usize,
+    pub x11: usize,
+    pub png: usize,
+    pub jpeg: usize,
+    pub webp: usize,
+    pub other_extension: usize,
+    pub no_extension: usize,
+    pub zero_dimension: usize,
+    pub total_pixels: u64,
+    pub largest_pixels: u64,
+}
+
+pub fn capture_session_digest(outcomes: &[CaptureOutcome]) -> CaptureSessionDigest {
+    let mut digest = CaptureSessionDigest {
+        truncated: outcomes.len() > MAX_DIGEST_OUTCOMES,
+        ..Default::default()
+    };
+    for outcome in outcomes.iter().take(MAX_DIGEST_OUTCOMES) {
+        digest.scanned += 1;
+        match outcome.backend {
+            Backend::Portal => digest.portal += 1,
+            Backend::X11 => digest.x11 += 1,
+        }
+        // Extension class only, lowercased from a bounded
+        // slice of the extension; the path itself is dropped.
+        match outcome.path.extension().and_then(|e| e.to_str()) {
+            None => digest.no_extension += 1,
+            Some(ext) => {
+                let ext: String = ext
+                    .chars()
+                    .take(8)
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect();
+                match ext.as_str() {
+                    "png" => digest.png += 1,
+                    "jpg" | "jpeg" => digest.jpeg += 1,
+                    "webp" => digest.webp += 1,
+                    _ => digest.other_extension += 1,
+                }
+            }
+        }
+        if outcome.width == 0 || outcome.height == 0 {
+            digest.zero_dimension += 1;
+        }
+        let pixels = u64::from(outcome.width)
+            .saturating_mul(u64::from(outcome.height))
+            .min(MAX_DIGEST_PIXELS);
+        digest.total_pixels = digest
+            .total_pixels
+            .saturating_add(pixels)
+            .min(MAX_DIGEST_PIXELS);
+        digest.largest_pixels = digest.largest_pixels.max(pixels);
+    }
+    digest
+}
+
+#[cfg(test)]
+mod shell_scope_capture_tests {
+    use super::*;
+
+    #[test]
+    fn shell_scope_plan_portal_and_x11_steps() {
+        let portal = plan_capture(CaptureMode::ActiveWindow, None, Some("wayland-1"), None);
+        assert!(portal.is_runnable());
+        assert_eq!(portal.backend, Some(Backend::Portal));
+        assert!(portal.needs_consent());
+        assert!(portal.steps.contains(&CaptureStep::ValidatePortalImage));
+        let x11 = plan_capture(
+            CaptureMode::FullScreen,
+            Some("x11"),
+            Some("wayland-1"),
+            None,
+        );
+        assert_eq!(x11.backend, Some(Backend::X11));
+        assert!(!x11.needs_consent());
+        assert!(x11.steps.contains(&CaptureStep::EncodePng));
+    }
+
+    #[test]
+    fn shell_scope_plan_refuses_forged_override_without_echo() {
+        let forged = "x".repeat(100_000);
+        let plan = plan_capture(CaptureMode::FullScreen, Some(&forged), None, Some(":0"));
+        assert_eq!(plan.refusal, Some(CaptureRefusal::ForgedBackendOverride));
+        assert!(!plan.is_runnable());
+        let control = plan_capture(
+            CaptureMode::FullScreen,
+            Some("portal\nrm"),
+            None,
+            Some(":0"),
+        );
+        assert_eq!(control.refusal, Some(CaptureRefusal::ForgedBackendOverride));
+        let unknown = plan_capture(CaptureMode::FullScreen, Some("kwin"), None, Some(":0"));
+        assert_eq!(
+            unknown.refusal,
+            Some(CaptureRefusal::UnknownBackendOverride)
+        );
+        let none = plan_capture(CaptureMode::FullScreen, None, None, None);
+        assert_eq!(none.refusal, Some(CaptureRefusal::NoDisplay));
+    }
+
+    #[test]
+    fn shell_scope_error_class_and_retry_never_reprompt_cancel() {
+        assert_eq!(
+            classify_capture_error("screenshot cancelled in the portal picker"),
+            CaptureErrorClass::Cancelled
+        );
+        assert_eq!(
+            capture_retry_plan(CaptureErrorClass::Cancelled, 0),
+            CaptureRetryAction::Stop
+        );
+        assert_eq!(
+            classify_capture_error("portal path is a symlink; refusing"),
+            CaptureErrorClass::ValidationRefused
+        );
+        assert_eq!(
+            capture_retry_plan(CaptureErrorClass::PortalFailed, 1),
+            CaptureRetryAction::RetrySameBackend
+        );
+        assert_eq!(
+            capture_retry_plan(CaptureErrorClass::PortalFailed, u32::MAX),
+            CaptureRetryAction::FallbackToFramebuffer
+        );
+        // Markers past the bounded prefix are not scanned.
+        let buried = format!("{}cancelled", "a".repeat(10_000));
+        assert_eq!(classify_capture_error(&buried), CaptureErrorClass::Unknown);
+    }
+
+    #[test]
+    fn shell_scope_session_digest_counts_without_paths() {
+        let outcomes = vec![
+            CaptureOutcome {
+                path: PathBuf::from("/home/someone/Pictures/secret-name.png"),
+                backend: Backend::Portal,
+                width: 100,
+                height: 50,
+            },
+            CaptureOutcome {
+                path: PathBuf::from("/tmp/shot.JPG"),
+                backend: Backend::X11,
+                width: 0,
+                height: 50,
+            },
+            CaptureOutcome {
+                path: PathBuf::from("/tmp/shot"),
+                backend: Backend::X11,
+                width: u32::MAX,
+                height: u32::MAX,
+            },
+        ];
+        let digest = capture_session_digest(&outcomes);
+        assert_eq!(digest.scanned, 3);
+        assert_eq!(digest.portal, 1);
+        assert_eq!(digest.png, 1);
+        assert_eq!(digest.jpeg, 1);
+        assert_eq!(digest.no_extension, 1);
+        assert_eq!(digest.zero_dimension, 1);
+        assert!(digest.total_pixels <= MAX_DIGEST_PIXELS);
+        assert_eq!(digest.other_extension, 0);
+        let many: Vec<CaptureOutcome> = (0..200).map(|_| outcomes[0].clone()).collect();
+        let capped = capture_session_digest(&many);
+        assert_eq!(capped.scanned, MAX_DIGEST_OUTCOMES);
+        assert!(capped.truncated);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
