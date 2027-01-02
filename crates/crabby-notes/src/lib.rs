@@ -14,7 +14,8 @@
 //! including revision history list/read/diff/snapshot/restore),
 //! saved searches / smart folders (`saved`: named persisted
 //! queries with live counts, sidebar + Saved panel + agent
-//! verbs).
+//! verbs, carried by whole-library markdown/ENEX export and
+//! restored on import).
 //!
 //! Pure Rust, no new dependencies. The GUI binary (`main.rs`) is a
 //! three-pane notes window on the shared Crabby UI engine
@@ -62,10 +63,10 @@ pub use dedup::{
 };
 pub use editing::EditorBuffer;
 pub use enex::{
-    export_enex, import_enex_to_dir, md5_hex, parse_enex, read_export_attachment, EnexError,
-    EnexImport, EnexImportReport, EnexNote, EnexResource, MAX_ENEX_BYTES, MAX_ENEX_NOTES,
-    MAX_ENEX_RESOURCES_PER_NOTE, MAX_ENEX_RESOURCE_BYTES, MAX_ENEX_TOTAL_RESOURCE_BYTES,
-    MAX_ENML_BYTES,
+    export_enex, export_enex_with_saved_searches, import_enex_to_dir, md5_hex, parse_enex,
+    read_export_attachment, EnexError, EnexImport, EnexImportReport, EnexNote, EnexResource,
+    MAX_ENEX_BYTES, MAX_ENEX_NOTES, MAX_ENEX_RESOURCES_PER_NOTE, MAX_ENEX_RESOURCE_BYTES,
+    MAX_ENEX_TOTAL_RESOURCE_BYTES, MAX_ENML_BYTES,
 };
 pub use i18n::{tr as tr_chrome, Key as ChromeKey, Locale};
 pub use links::{
@@ -89,7 +90,7 @@ pub use persist::{
     export_notebook_markdown, export_notebook_markdown_with_attachments, import_into,
     import_markdown_dir, import_markdown_dir_with_attachments, load_or_create_store, load_store,
     parse_imported_markdown, save_store, serialize_store, slugify, ExportReport, ImportReport,
-    ImportedAttachment, ImportedNote, StoreError,
+    ImportedAttachment, ImportedNote, StoreError, SAVED_SEARCHES_EXPORT_FILE,
 };
 pub use png::encode_png_argb;
 pub use prefs::{
@@ -107,8 +108,9 @@ pub use reminder_daemon::{
 };
 pub use saved::{
     saved_search_match_count, suggested_saved_search_name, validate_saved_search_name,
-    validate_saved_search_query, SavedSearch, SavedSearchError, MAX_SAVED_SEARCHES,
-    MAX_SAVED_SEARCH_NAME_BYTES, MAX_SAVED_SEARCH_QUERY_BYTES,
+    validate_saved_search_query, ImportedSavedSearch, SavedSearch, SavedSearchError,
+    SavedSearchImportOutcome, MAX_SAVED_SEARCHES, MAX_SAVED_SEARCH_NAME_BYTES,
+    MAX_SAVED_SEARCH_QUERY_BYTES,
 };
 pub use search::{
     normalize_notebook_name, parse_query, phrase_occurrences, FieldFilter, FilterContext, Hit,

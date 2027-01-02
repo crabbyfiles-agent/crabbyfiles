@@ -60,11 +60,12 @@ use crabby_notes::markdown::Block;
 use crabby_notes::{
     apply_tag_merge, audit_attachments, backlinks, broken_links, checklist_rollup,
     cooccurring_tags, demo_store, encode_png_argb, export_all_markdown_with_attachments,
-    export_enex, export_note_markdown_to_new_file, export_notebook_markdown_with_attachments,
-    hub_notes, import_enex_to_dir, import_markdown_dir_with_attachments, link_summary,
-    load_or_create_store, load_prefs, load_sync_state, note_health, now_unix, orphan_notes,
-    outgoing_links, parse_markdown, read_export_attachment, related_notes, relative_date,
-    rename_note, restore_revision_rewriting_links, rewrite_inbound_links, save_prefs, save_store,
+    export_enex_with_saved_searches, export_note_markdown_to_new_file,
+    export_notebook_markdown_with_attachments, hub_notes, import_enex_to_dir,
+    import_markdown_dir_with_attachments, link_summary, load_or_create_store, load_prefs,
+    load_sync_state, note_health, now_unix, orphan_notes, outgoing_links, parse_markdown,
+    read_export_attachment, related_notes, relative_date, rename_note,
+    restore_revision_rewriting_links, rewrite_inbound_links, save_prefs, save_store,
     save_sync_state, saved_search_match_count, slugify, suggested_saved_search_name,
     sync_with_folder, tag_merge_suggestions, tr_chrome, ChromeKey, DatePicker, EditorBuffer, Id,
     Locale, NoteTemplate, NotesPrefs, PanelPref, ReminderFreq, ReminderRepeat, ReminderState,
@@ -2425,8 +2426,9 @@ impl App {
                 match export_all_markdown_with_attachments(&self.store, &dir, Some(&base)) {
                     Ok(report) => {
                         self.status = format!(
-                            "Exported {} notes and {} attachment files to {}{}",
+                            "Exported {} notes, {} saved searches and {} attachment files to {}{}",
                             report.notes.len(),
+                            report.saved_searches,
                             report.attachments_copied.len(),
                             dir.display(),
                             if report.attachments_missing.is_empty() {
@@ -2508,8 +2510,12 @@ impl App {
                 // store; a refused/oversized/unreadable file
                 // exports as a body reference only (named in
                 // warnings), never as outside bytes.
-                let (enex, warnings) =
-                    export_enex(&notes, now, &|att| read_export_attachment(&base, att));
+                let (enex, warnings) = export_enex_with_saved_searches(
+                    &notes,
+                    &self.store.saved_searches,
+                    now,
+                    &|att| read_export_attachment(&base, att),
+                );
                 // Never overwrite an earlier export.
                 let mut path = base.join("crabby-notes-export.enex");
                 let mut n = 2;
@@ -2527,13 +2533,14 @@ impl App {
                     }) {
                     Ok(()) => {
                         self.status = format!(
-                            "Exported {} live notes as ENEX to {}{}",
+                            "Exported {} live notes and {} saved searches as ENEX to {}{}",
                             notes.len(),
+                            self.store.saved_searches.len(),
                             path.display(),
                             if warnings.is_empty() {
                                 String::new()
                             } else {
-                                format!(" ({} attachment files missing on disk)", warnings.len())
+                                format!(" ({} warnings)", warnings.len())
                             }
                         )
                     }
@@ -2581,8 +2588,9 @@ impl App {
                         ) {
                             Ok(report) => {
                                 let msg = format!(
-                                    "Imported {} notes and {} attachment files from {}{}",
+                                    "Imported {} notes, {} saved searches and {} attachment files from {}{}",
                                     report.note_ids.len(),
+                                    report.saved_searches_imported,
                                     report.resources_written,
                                     dir.display(),
                                     if report.warnings.is_empty() {
@@ -2609,15 +2617,28 @@ impl App {
                         dir.display());
                 } else {
                     match import_markdown_dir_with_attachments(&mut self.store, &dir, &base, now) {
-                        Ok(report) if report.note_ids.is_empty() => {
+                        Ok(report)
+                            if report.note_ids.is_empty()
+                                && report.saved_searches_imported == 0
+                                && report.saved_searches_skipped.is_empty() =>
+                        {
                             self.status = format!("No .md files found in {}.", dir.display());
                         }
                         Ok(report) => {
                             let msg = format!(
-                                "Imported {} notes and {} attachment files from {}{}",
+                                "Imported {} notes, {} saved searches and {} attachment files from {}{}{}",
                                 report.note_ids.len(),
+                                report.saved_searches_imported,
                                 report.attachments_copied.len(),
                                 dir.display(),
+                                if report.saved_searches_skipped.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(
+                                        " ({} saved searches already existed, kept existing)",
+                                        report.saved_searches_skipped.len()
+                                    )
+                                },
                                 if report.attachments_missing.is_empty() {
                                     String::new()
                                 } else {
@@ -7472,12 +7493,21 @@ fn main() {
                 &base,
                 now_unix(),
             ) {
-                Ok(r) => println!(
-                    "imported {} notes, {} attachment files from {}",
-                    r.note_ids.len(),
-                    r.attachments_copied.len(),
-                    dir.display()
-                ),
+                Ok(r) => {
+                    for name in &r.saved_searches_skipped {
+                        eprintln!(
+                            "crabby-notes: warning: saved search {:?} already exists, kept the existing query",
+                            crabby_notes::bounded::bounded_echo(name)
+                        );
+                    }
+                    println!(
+                        "imported {} notes, {} saved searches, {} attachment files from {}",
+                        r.note_ids.len(),
+                        r.saved_searches_imported,
+                        r.attachments_copied.len(),
+                        dir.display()
+                    );
+                }
                 Err(e) => {
                     eprintln!("crabby-notes: import failed: {e}");
                     std::process::exit(1);
@@ -7550,8 +7580,9 @@ fn main() {
                         eprintln!("crabby-notes: warning: {w}");
                     }
                     println!(
-                        "imported {} notes, {} attachment files from {}",
+                        "imported {} notes, {} saved searches, {} attachment files from {}",
                         r.note_ids.len(),
+                        r.saved_searches_imported,
                         r.resources_written,
                         file.display()
                     );
@@ -7566,9 +7597,12 @@ fn main() {
             let file = expand_home(file);
             let notes: Vec<&crabby_notes::Note> =
                 store.notes.iter().filter(|n| !n.trashed).collect();
-            let (enex, warnings) = export_enex(&notes, now_unix(), &|att| {
-                read_export_attachment(&base, att)
-            });
+            let (enex, warnings) = export_enex_with_saved_searches(
+                &notes,
+                &store.saved_searches,
+                now_unix(),
+                &|att| read_export_attachment(&base, att),
+            );
             for w in &warnings {
                 eprintln!("crabby-notes: warning: {w}");
             }
@@ -7583,8 +7617,9 @@ fn main() {
                 });
             match written {
                 Ok(()) => println!(
-                    "exported {} live notes as ENEX to {}",
+                    "exported {} live notes and {} saved searches as ENEX to {}",
                     notes.len(),
+                    store.saved_searches.len(),
                     file.display()
                 ),
                 Err(e) => {
@@ -8770,7 +8805,7 @@ mod gui_wiring_tests {
         app.panel_action("import-dir");
         assert!(
             app.status
-                .starts_with("Imported 1 notes and 1 attachment files"),
+                .starts_with("Imported 1 notes, 0 saved searches and 1 attachment files"),
             "{}",
             app.status
         );
@@ -8805,7 +8840,7 @@ mod gui_wiring_tests {
         app.panel_action("import-dir");
         assert!(
             app.status
-                .starts_with("Imported 1 notes and 0 attachment files"),
+                .starts_with("Imported 1 notes, 0 saved searches and 0 attachment files"),
             "{}",
             app.status
         );
@@ -8834,6 +8869,10 @@ mod gui_wiring_tests {
         let text = std::fs::read_to_string(&exported).unwrap();
         assert!(text.contains("<en-export"), "{text}");
         assert!(text.contains("From Evernote"), "{text}");
+        // The demo library's saved searches travel in the
+        // marker note.
+        assert!(text.contains("crabby-saved-searches"), "{text}");
+        assert!(app.status.contains("saved searches"), "{}", app.status);
         app.panel_action("export-enex");
         assert!(dir.join("crabby-notes-export (2).enex").is_file());
         assert_eq!(std::fs::read_to_string(&exported).unwrap(), text);

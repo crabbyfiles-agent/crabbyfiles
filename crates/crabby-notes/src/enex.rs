@@ -43,6 +43,35 @@
 //! those references to resources on import/export; it is never
 //! used for integrity or security (attachment integrity is
 //! SHA-256, see [`crate::attachments`]).
+//!
+//! Saved searches travel in one extra note at the end of the
+//! export, titled "Crabby Saved Searches", marked by
+//! `<source>crabby-notes.saved-searches-v1</source>` in its
+//! `<note-attributes>` and carrying the round-trippable record
+//! in a Crabby extension element:
+//!
+//! ```xml
+//! <crabby-saved-searches version="1">
+//! <crabby-saved-search><name>Release work</name>
+//! <query>#release is:pinned</query>
+//! <created>20261201T090000Z</created>
+//! <updated>20261201T090000Z</updated></crabby-saved-search>
+//! </crabby-saved-searches>
+//! ```
+//!
+//! The note body lists the searches in plain ENML, so an
+//! importer that knows nothing of the extension (Evernote
+//! included, as far as the schema goes) still receives a
+//! readable note instead of a broken file. Crabby import
+//! recognises the marker, restores the searches (fresh ids;
+//! names the destination already has are skipped and
+//! reported, never overwritten) and does not import the
+//! marker note. A marked note whose extension is missing,
+//! malformed, duplicated, clauseless or over the 200 cap
+//! refuses the whole import before anything is touched,
+//! matching the store loader. ENEX files without the marker
+//! (every Evernote export, older Crabby exports) import
+//! exactly as before.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -57,6 +86,10 @@ use crate::model::{
 use crate::persist::{
     check_store_fits, has_multiple_links, import_into_indexed, open_regular, safe_attachment_rel,
     ImportIndexes, ImportedAttachment, ImportedNote,
+};
+use crate::saved::{
+    saved_search_name_key, validate_saved_search_name, validate_saved_search_query,
+    ImportedSavedSearch, SavedSearch, MAX_SAVED_SEARCHES,
 };
 
 /// Largest ENEX document accepted in one parse.
@@ -144,10 +177,19 @@ pub struct EnexNote {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EnexImport {
     pub notes: Vec<EnexNote>,
+    /// Saved searches from the Crabby marker note (see the
+    /// module docs), canonicalised and validated; empty for
+    /// Evernote and older Crabby exports.
+    pub saved_searches: Vec<ImportedSavedSearch>,
     /// Non-fatal losses, named (e.g. a resource with an
     /// unsupported encoding was skipped, never silently).
     pub warnings: Vec<String>,
 }
+
+/// `<source>` marker of the saved-searches note. Reserved:
+/// a note claiming it must carry a valid extension record
+/// set or the import refuses it by name.
+const SAVED_SEARCHES_SOURCE_MARKER: &str = "crabby-notes.saved-searches-v1";
 
 /// Most ENEX warnings kept verbatim, and most total
 /// bytes of kept warnings. The count cap alone did not
@@ -1469,6 +1511,104 @@ fn valid_mime(s: &str) -> bool {
         })
 }
 
+/// True when a note is the saved-searches marker note (see
+/// the module docs).
+fn is_saved_searches_note(note: &Node) -> bool {
+    note.first("note-attributes")
+        .and_then(|attrs| attrs.first("source"))
+        .is_some_and(|source| source.text().trim() == SAVED_SEARCHES_SOURCE_MARKER)
+}
+
+/// The records of a marker note, strictly: exactly one
+/// `<crabby-saved-searches version="1">` element, one
+/// `<crabby-saved-search>` per record with exactly one
+/// `<name>`, `<query>`, `<created>` and `<updated>` each, no
+/// resources, at least one record. Anything else is a
+/// corrupt export, refused by name — never a half-restored
+/// set or a marker note silently imported as a note.
+fn parse_saved_searches_note(note: &Node) -> Result<Vec<ImportedSavedSearch>, EnexError> {
+    let bad = |what: &str| fmt_err(format!("saved-searches note: {what}"));
+    if note.first("resource").is_some() {
+        return Err(bad("carries resources"));
+    }
+    let mut extensions = note.child_elems("crabby-saved-searches");
+    let extension = extensions
+        .next()
+        .ok_or_else(|| bad("missing crabby-saved-searches element"))?;
+    if extensions.next().is_some() {
+        return Err(bad("duplicate crabby-saved-searches element"));
+    }
+    match extension.attr("version") {
+        Some("1") => {}
+        Some(other) => {
+            return Err(bad(&format!(
+                "unsupported crabby-saved-searches version {:?}",
+                warn_snippet(other)
+            )));
+        }
+        None => return Err(bad("missing crabby-saved-searches version")),
+    }
+    let mut records = Vec::new();
+    for child in &extension.children {
+        let Child::Elem(record) = child else {
+            continue; // whitespace between records
+        };
+        if record.name != "crabby-saved-search" {
+            return Err(bad(&format!(
+                "unexpected element <{}>",
+                warn_snippet(&record.name)
+            )));
+        }
+        if records.len() >= MAX_SAVED_SEARCHES {
+            return Err(EnexError::TooLarge(format!(
+                "saved-searches note has more than {MAX_SAVED_SEARCHES} records"
+            )));
+        }
+        let field = |name: &str| -> Result<String, EnexError> {
+            let mut found = record.child_elems(name);
+            let node = found
+                .next()
+                .ok_or_else(|| bad(&format!("record missing <{name}>")))?;
+            if found.next().is_some() {
+                return Err(bad(&format!("record has duplicate <{name}>")));
+            }
+            if node.children.iter().any(|c| matches!(c, Child::Elem(_))) {
+                return Err(bad(&format!("<{name}> carries nested elements")));
+            }
+            Ok(node.text())
+        };
+        // Reject element children outside the four fields, so
+        // a future field cannot be silently dropped by this
+        // version (it must bump the extension version).
+        for child in &record.children {
+            if let Child::Elem(elem) = child {
+                if !matches!(elem.name.as_str(), "name" | "query" | "created" | "updated") {
+                    return Err(bad(&format!(
+                        "record carries unexpected element <{}>",
+                        warn_snippet(&elem.name)
+                    )));
+                }
+            }
+        }
+        let name = field("name")?;
+        let query = field("query")?;
+        let created_at = parse_enex_date(&field("created")?)
+            .ok_or_else(|| bad("record created date unparseable"))?;
+        let updated_at = parse_enex_date(&field("updated")?)
+            .ok_or_else(|| bad("record updated date unparseable"))?;
+        records.push(ImportedSavedSearch {
+            name,
+            query,
+            created_at: Some(created_at),
+            updated_at: Some(updated_at),
+        });
+    }
+    if records.is_empty() {
+        return Err(bad("carries no saved-search records"));
+    }
+    Ok(records)
+}
+
 /// Parse an ENEX document. Structural problems (not ENEX,
 /// malformed XML, entity declarations, cap breaches) are named
 /// errors and nothing is returned; per-note losses that real
@@ -1501,7 +1641,20 @@ pub fn parse_enex(text: &str) -> Result<EnexImport, EnexError> {
     let mut import = EnexImport::default();
     let mut warnings = WarningBudget::default();
     let mut total_resource_bytes: usize = 0;
+    let mut saved_records: Vec<ImportedSavedSearch> = Vec::new();
     for note in note_nodes {
+        // The saved-searches marker note is not a note: its
+        // records are collected (strictly; a corrupt marker
+        // refuses the whole document) and validated below.
+        if is_saved_searches_note(note) {
+            saved_records.extend(parse_saved_searches_note(note)?);
+            if saved_records.len() > MAX_SAVED_SEARCHES {
+                return Err(EnexError::TooLarge(format!(
+                    "more than {MAX_SAVED_SEARCHES} saved searches"
+                )));
+            }
+            continue;
+        }
         let raw_title = note
             .first("title")
             .map(|n| n.text().trim().to_string())
@@ -1670,6 +1823,16 @@ pub fn parse_enex(text: &str) -> Result<EnexImport, EnexError> {
             resources,
         });
     }
+    // Saved searches judged by the store-loader rules
+    // (canonical names/queries, clause-bearing bounded
+    // queries, no duplicate names, sane timestamps, 200
+    // cap) against an empty library; the destination cap
+    // and already-existing names are import's concern. A
+    // corrupt set refuses the whole document here, before
+    // any note is imported.
+    import.saved_searches = Store::new()
+        .validate_imported_saved_searches(&saved_records)
+        .map_err(|e| fmt_err(format!("saved searches: {e}")))?;
     import.warnings = warnings.finish();
     Ok(import)
 }
@@ -1680,6 +1843,12 @@ pub struct EnexImportReport {
     pub note_ids: Vec<Id>,
     pub resources_written: usize,
     pub resource_bytes: u64,
+    /// Saved searches restored from the marker note.
+    pub saved_searches_imported: usize,
+    /// Marker-note names skipped because the library already
+    /// has a saved search with that name (existing query
+    /// kept; also named in `warnings`).
+    pub saved_searches_skipped: Vec<String>,
     pub warnings: Vec<String>,
 }
 
@@ -1869,6 +2038,7 @@ pub fn import_enex_to_dir(
 ) -> Result<EnexImportReport, EnexError> {
     let parsed = parse_enex(text)?;
     let incoming_resources: usize = parsed.notes.iter().map(|n| n.resources.len()).sum();
+    let saved_searches = parsed.saved_searches.clone();
     // Prepare every note before touching the store or
     // disk. A missing attachment folder reads as empty
     // here and is created below, after the preflight.
@@ -1946,6 +2116,17 @@ pub fn import_enex_to_dir(
                 &mut indexes,
             );
         }
+        // Saved searches restore onto the projected store
+        // too: the 200 cap (counting only additions) and the
+        // serialized size of the restored records are part
+        // of the same preflight, so an over-cap import
+        // refuses before any file is written.
+        if let Err(e) = projected.import_saved_searches(&saved_searches, now) {
+            return Err(EnexError::TooLarge(format!(
+                "import of {} saved searches would exceed store caps ({e}); nothing imported",
+                saved_searches.len()
+            )));
+        }
         if let Err(over) = check_store_fits(&projected) {
             return Err(EnexError::TooLarge(format!(
                 "import of {} notes / {incoming_resources} resources would exceed store caps ({over}); nothing imported",
@@ -1987,6 +2168,24 @@ pub fn import_enex_to_dir(
         );
         report.note_ids.push(id);
     }
+    // Preflighted on the projected store above, so this
+    // cannot refuse; propagate with context if it ever did.
+    let outcome = store
+        .import_saved_searches(&saved_searches, now)
+        .map_err(|e| {
+            fmt_err(format!(
+                "saved searches after {} note(s) imported: {e}",
+                report.note_ids.len()
+            ))
+        })?;
+    report.saved_searches_imported = outcome.imported_ids.len();
+    for name in &outcome.skipped_existing {
+        report.warnings.push(format!(
+            "saved search {:?} already exists, kept the existing query",
+            warn_snippet(name)
+        ));
+    }
+    report.saved_searches_skipped = outcome.skipped_existing;
     Ok(report)
 }
 
@@ -2240,8 +2439,27 @@ pub fn export_enex(
     export_date_unix: i64,
     read_attachment: &dyn Fn(&Attachment) -> Option<Vec<u8>>,
 ) -> (String, Vec<String>) {
+    export_enex_with_saved_searches(notes, &[], export_date_unix, read_attachment)
+}
+
+/// Like [`export_enex`], and carry the library's saved
+/// searches in the marker note described in the module docs
+/// (display order preserved; ids do not travel). Records
+/// that could not be re-imported — a non-canonical name or
+/// clauseless query from a hostile in-memory store, a
+/// duplicate name, timestamps out of range, or past the
+/// [`MAX_SAVED_SEARCHES`] cap — are skipped and named in
+/// the warnings, so an export is always re-importable, the
+/// same rule the resource caps follow.
+pub fn export_enex_with_saved_searches(
+    notes: &[&Note],
+    saved_searches: &[SavedSearch],
+    export_date_unix: i64,
+    read_attachment: &dyn Fn(&Attachment) -> Option<Vec<u8>>,
+) -> (String, Vec<String>) {
     export_enex_capped(
         notes,
+        saved_searches,
         export_date_unix,
         MAX_ENEX_TOTAL_RESOURCE_BYTES,
         read_attachment,
@@ -2250,6 +2468,7 @@ pub fn export_enex(
 
 fn export_enex_capped(
     notes: &[&Note],
+    saved_searches: &[SavedSearch],
     export_date_unix: i64,
     total_resource_cap: usize,
     read_attachment: &dyn Fn(&Attachment) -> Option<Vec<u8>>,
@@ -2355,8 +2574,99 @@ fn export_enex_capped(
         }
         out.push_str("</note>\n");
     }
+    write_saved_searches_note(&mut out, saved_searches, export_date_unix, &mut warnings);
     out.push_str("</en-export>\n");
     (out, warnings.finish())
+}
+
+/// Append the saved-searches marker note (module docs), or
+/// nothing when there are no exportable searches. Invalid,
+/// duplicate or over-cap records are skipped with a warning
+/// naming the search, never written in a form import would
+/// refuse.
+fn write_saved_searches_note(
+    out: &mut String,
+    saved_searches: &[SavedSearch],
+    export_date_unix: i64,
+    warnings: &mut WarningBudget,
+) {
+    let mut exportable: Vec<&SavedSearch> = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    for saved in saved_searches {
+        let valid = validate_saved_search_name(&saved.name).map(|v| v == saved.name) == Ok(true)
+            && validate_saved_search_query(&saved.query).map(|v| v == saved.query) == Ok(true)
+            && crate::model::valid_reminder_at(saved.created_at)
+            && crate::model::valid_reminder_at(saved.updated_at)
+            && saved.updated_at >= saved.created_at;
+        if !valid {
+            warnings.push(|| {
+                format!(
+                    "saved search {:?}: invalid record, exported without it",
+                    warn_snippet(&saved.name)
+                )
+            });
+            continue;
+        }
+        if !seen_keys.insert(saved_search_name_key(&saved.name)) {
+            warnings.push(|| {
+                format!(
+                    "saved search {:?}: duplicate name, exported without the copy",
+                    warn_snippet(&saved.name)
+                )
+            });
+            continue;
+        }
+        if exportable.len() >= MAX_SAVED_SEARCHES {
+            warnings.push(|| {
+                format!(
+                    "saved search {:?}: over the {MAX_SAVED_SEARCHES} cap, exported without it",
+                    warn_snippet(&saved.name)
+                )
+            });
+            continue;
+        }
+        exportable.push(saved);
+    }
+    if exportable.is_empty() {
+        return;
+    }
+    // Human-readable ENML list first: an importer without
+    // the extension still receives the searches as text.
+    let mut enml = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE en-note SYSTEM \"http://xml.evernote.com/pub/enml2.dtd\">\n<en-note><h1>Crabby Saved Searches</h1><div>Saved searches (smart folders) from a Crabby Notes export. Importing this file into Crabby Notes restores them.</div><ul>",
+    );
+    for saved in &exportable {
+        enml.push_str("<li>");
+        xml_escape(&saved.name, &mut enml);
+        enml.push_str(" — ");
+        xml_escape(&saved.query, &mut enml);
+        enml.push_str("</li>");
+    }
+    enml.push_str("</ul></en-note>");
+    out.push_str("<note><title>Crabby Saved Searches</title><content><![CDATA[");
+    out.push_str(&enml.replace("]]>", "]]]]><![CDATA[>"));
+    out.push_str("]]></content>");
+    out.push_str(&format!(
+        "<created>{}</created><updated>{}</updated>",
+        format_enex_date(export_date_unix),
+        format_enex_date(export_date_unix)
+    ));
+    out.push_str(&format!(
+        "<note-attributes><source>{SAVED_SEARCHES_SOURCE_MARKER}</source><source-application>Crabby Notes</source-application></note-attributes>"
+    ));
+    out.push_str("<crabby-saved-searches version=\"1\">");
+    for saved in &exportable {
+        out.push_str("<crabby-saved-search><name>");
+        xml_escape(&saved.name, out);
+        out.push_str("</name><query>");
+        xml_escape(&saved.query, out);
+        out.push_str(&format!(
+            "</query><created>{}</created><updated>{}</updated></crabby-saved-search>",
+            format_enex_date(saved.created_at),
+            format_enex_date(saved.updated_at)
+        ));
+    }
+    out.push_str("</crabby-saved-searches></note>\n");
 }
 
 #[cfg(test)]
@@ -2609,6 +2919,191 @@ mod tests {
             back.body_markdown
         );
         assert_eq!(back.created_at, Some(note.created_at));
+    }
+
+    #[test]
+    fn saved_searches_travel_with_enex_export_and_import() {
+        let dir = std::env::temp_dir().join(format!("crabby-enex-saved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = Store::new();
+        let id = store.create_note("Release plan", "ship it\n", None, 1_767_000_000);
+        store
+            .create_saved_search(
+                "Release <work> & queue",
+                "#release \"exact phrase\"",
+                1_767_000_100,
+            )
+            .unwrap();
+        store
+            .create_saved_search("Open checklists", "has:incomplete-checklist", 1_767_000_200)
+            .unwrap();
+        let note = store.note(id).unwrap().clone();
+        let (enex, warnings) = export_enex_with_saved_searches(
+            &[&note],
+            &store.saved_searches,
+            1_800_000_000,
+            &|_| None,
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(enex.contains(SAVED_SEARCHES_SOURCE_MARKER), "{enex}");
+
+        // Parse: marker note is not a note, records restored
+        // in display order with timestamps.
+        let parsed = parse_enex(&enex).unwrap();
+        assert_eq!(parsed.notes.len(), 1);
+        assert_eq!(parsed.saved_searches.len(), 2);
+        assert_eq!(parsed.saved_searches[0].name, "Release <work> & queue");
+        assert_eq!(parsed.saved_searches[0].query, "#release \"exact phrase\"");
+        assert_eq!(parsed.saved_searches[0].created_at, Some(1_767_000_100));
+        assert_eq!(parsed.saved_searches[1].name, "Open checklists");
+
+        // Import into a fresh library, then re-import:
+        // searches restore once, then skip by name with a
+        // warning and keep the existing query.
+        let mut fresh = Store::new();
+        let report =
+            import_enex_to_dir(&mut fresh, &enex, Some("Evernote"), &dir, 1_800_000_000).unwrap();
+        assert_eq!(report.note_ids.len(), 1);
+        assert_eq!(report.saved_searches_imported, 2);
+        assert!(report.saved_searches_skipped.is_empty());
+        assert_eq!(fresh.saved_searches.len(), 2);
+        assert_eq!(fresh.notes.len(), 1, "marker note not imported");
+        let again =
+            import_enex_to_dir(&mut fresh, &enex, Some("Evernote"), &dir, 1_800_000_000).unwrap();
+        assert_eq!(again.saved_searches_imported, 0);
+        assert_eq!(again.saved_searches_skipped.len(), 2);
+        assert!(
+            again.warnings.iter().any(|w| w.contains("already exists")),
+            "{:?}",
+            again.warnings
+        );
+        assert_eq!(fresh.saved_searches.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enex_saved_search_marker_corrupt_variants_refuse() {
+        let marker_note = |inner: &str| {
+            format!(
+                "<en-export><note><title>Crabby Saved Searches</title>\
+                 <content><![CDATA[<en-note><div>x</div></en-note>]]></content>\
+                 <note-attributes><source>{SAVED_SEARCHES_SOURCE_MARKER}</source></note-attributes>\
+                 {inner}</note></en-export>"
+            )
+        };
+        let record = |name: &str, query: &str| {
+            format!(
+                "<crabby-saved-search><name>{name}</name><query>{query}</query>\
+                 <created>20261201T090000Z</created><updated>20261201T090000Z</updated></crabby-saved-search>"
+            )
+        };
+        // Legacy Evernote export: no marker, no searches.
+        let legacy = parse_enex(&sample_enex()).unwrap();
+        assert!(legacy.saved_searches.is_empty());
+        assert_eq!(legacy.notes.len(), 2);
+        // A note that merely carries the extension element
+        // without the marker is an ordinary note.
+        let unmarked = format!(
+            "<en-export><note><title>Ordinary</title><content><![CDATA[<en-note><div>x</div></en-note>]]></content>\
+             <crabby-saved-searches version=\"1\">{}</crabby-saved-searches></note></en-export>",
+            record("Work", "#work")
+        );
+        let parsed = parse_enex(&unmarked).unwrap();
+        assert_eq!(parsed.notes.len(), 1);
+        assert!(parsed.saved_searches.is_empty());
+
+        for (name, doc) in [
+            // Marker without the extension element.
+            ("missing", marker_note("")),
+            // Unknown extension version.
+            (
+                "version",
+                marker_note(&format!(
+                    "<crabby-saved-searches version=\"2\">{}</crabby-saved-searches>",
+                    record("Work", "#work")
+                )),
+            ),
+            // Duplicate names (case-insensitive).
+            (
+                "duplicate",
+                marker_note(&format!(
+                    "<crabby-saved-searches version=\"1\">{}{}</crabby-saved-searches>",
+                    record("Work", "#work"),
+                    record("work", "#home")
+                )),
+            ),
+            // Clauseless query.
+            (
+                "clauseless",
+                marker_note(&format!(
+                    "<crabby-saved-searches version=\"1\">{}</crabby-saved-searches>",
+                    record("Empty", "-")
+                )),
+            ),
+            // Missing query field.
+            (
+                "no-query",
+                marker_note(
+                    "<crabby-saved-searches version=\"1\"><crabby-saved-search><name>Work</name>\
+                     <created>20261201T090000Z</created><updated>20261201T090000Z</updated>\
+                     </crabby-saved-search></crabby-saved-searches>",
+                ),
+            ),
+        ] {
+            assert!(parse_enex(&doc).is_err(), "{name} must refuse: {doc}");
+        }
+        // Over the 200 cap.
+        let mut records = String::new();
+        for i in 0..=MAX_SAVED_SEARCHES {
+            records.push_str(&record(&format!("s{i}"), "x"));
+        }
+        let doc = marker_note(&format!(
+            "<crabby-saved-searches version=\"1\">{records}</crabby-saved-searches>"
+        ));
+        assert!(parse_enex(&doc).is_err(), "cap must refuse");
+    }
+
+    #[test]
+    fn enex_export_skips_invalid_saved_searches_with_warnings() {
+        // A hostile in-memory store (records pushed past the
+        // model verbs) must not produce an un-importable
+        // export: invalid/duplicate records skip with named
+        // warnings, the valid one still travels.
+        let saved = vec![
+            SavedSearch {
+                id: 1,
+                name: "Good".into(),
+                query: "#work".into(),
+                created_at: 1_767_000_000,
+                updated_at: 1_767_000_000,
+            },
+            SavedSearch {
+                id: 2,
+                name: "good".into(),
+                query: "#home".into(),
+                created_at: 1_767_000_000,
+                updated_at: 1_767_000_000,
+            },
+            SavedSearch {
+                id: 3,
+                name: "Empty".into(),
+                query: "-".into(),
+                created_at: 1_767_000_000,
+                updated_at: 1_767_000_000,
+            },
+        ];
+        let (enex, warnings) =
+            export_enex_with_saved_searches(&[], &saved, 1_800_000_000, &|_| None);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        let parsed = parse_enex(&enex).unwrap();
+        assert_eq!(parsed.saved_searches.len(), 1);
+        assert_eq!(parsed.saved_searches[0].name, "Good");
+        // No saved searches: no marker note at all (legacy
+        // shape preserved byte-for-byte in structure).
+        let (enex, _) = export_enex(&[], 1_800_000_000, &|_| None);
+        assert!(!enex.contains(SAVED_SEARCHES_SOURCE_MARKER));
+        assert!(parse_enex(&enex).unwrap().saved_searches.is_empty());
     }
 
     #[test]
@@ -3029,7 +3524,7 @@ mod tests {
         store.add_attachment(id, "b.png", 4, None, "attachments/b.png", 1_767_000_000);
         let note = store.note(id).unwrap().clone();
         // Cap fits one 4-byte resource, not both distinct ones.
-        let (enex, warnings) = export_enex_capped(&[&note], 1_800_000_000, 4, &|att| {
+        let (enex, warnings) = export_enex_capped(&[&note], &[], 1_800_000_000, 4, &|att| {
             Some(if att.file_name == "a.png" {
                 b"AAAA".to_vec()
             } else {
