@@ -163,6 +163,18 @@ the workflows are currently disabled (last runs 2026-12-26).
       numeric displays, Paint colour conversion) in Light, Dark,
       and Glass, since unit equivalence does not prove the
       rendered result is unchanged.
+  - [x] Headless leg: Clock, Calculator and Paint re-rendered
+        from current main `b29015486` in Light, Dark and Glass
+        (9 PNGs, 1280x820, palette-quantized; the 9 gallery
+        assets refreshed in this bundle) and visually read —
+        Clock 5:05:30 PM world-clock rows, Calculator 7,924
+        with history 36 / 1 / 1,414.21356237 / 840, Paint
+        colour #f06423 swatches and layers intact in all
+        three themes (2027-01-02 visual-QA/gate refresh).
+        Remainder above stays unchecked (suite-ui chrome
+        end_card delegates #2545, #2547, #2548, #2550, #2552
+        and #2553, and the remaining dedup surfaces, still
+        owed a visual spot-check).
 - [ ] Agent catalog count reconciliation: `CATALOG_PIN` in
       `crates/crabby-agent/src/apps.rs` is 1318 (1305 measured
       2026-12-26, then +1 `files.send_to`, +8 notes
