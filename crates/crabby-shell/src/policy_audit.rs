@@ -1173,15 +1173,13 @@ pub fn policy_coverage_digest(
             AuditVerdict::Denied => DENIED,
             AuditVerdict::Unconfigured => UNCONFIGURED,
         };
-        match policies.get_mut(entry.policy_id.as_str()) {
-            Some(mask) => *mask |= bit,
-            None if policies.len() < MAX_COVERAGE_DISTINCT => {
-                policies.insert(entry.policy_id.as_str(), bit);
-            }
-            None => {
-                digest.distinct_capped = true;
-                digest.untracked_policy_entries += 1;
-            }
+        if let Some(mask) = policies.get_mut(entry.policy_id.as_str()) {
+            *mask |= bit;
+        } else if policies.len() < MAX_COVERAGE_DISTINCT {
+            policies.insert(entry.policy_id.as_str(), bit);
+        } else {
+            digest.distinct_capped = true;
+            digest.untracked_policy_entries += 1;
         }
     }
     digest.distinct_policies = policies.len();

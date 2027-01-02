@@ -2180,15 +2180,13 @@ pub fn plan_digest_attention(items: &[Notification], now_unix: i64) -> DigestAtt
             continue;
         }
         well_formed += 1;
-        match per_app.get_mut(item.app.trim()) {
-            Some(count) => *count += 1,
-            None if per_app.len() < MAX_ATTENTION_DISTINCT_APPS => {
-                per_app.insert(item.app.trim(), 1);
-            }
-            None => {
-                out.distinct_apps_capped = true;
-                out.untracked_app_items += 1;
-            }
+        if let Some(count) = per_app.get_mut(item.app.trim()) {
+            *count += 1;
+        } else if per_app.len() < MAX_ATTENTION_DISTINCT_APPS {
+            per_app.insert(item.app.trim(), 1);
+        } else {
+            out.distinct_apps_capped = true;
+            out.untracked_app_items += 1;
         }
         if item.transient {
             out.transient_items += 1;
