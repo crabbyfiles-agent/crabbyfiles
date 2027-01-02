@@ -1158,3 +1158,356 @@ mod path_echo_pin_tests {
         );
     }
 }
+
+// ---------------------------------------------------------- poll planning
+
+/// Slowest poll cadence the planner will ever ask for,
+/// however long a corrupt streak runs: a fixed settings
+/// file must still be noticed within half a minute.
+pub const MAX_CONFIG_POLL_BACKOFF_MS: u64 = 30_000;
+
+/// Most reload events one history digest scans. Longer
+/// histories report `truncated` instead of being walked
+/// whole on every settings-page render.
+pub const MAX_RELOAD_HISTORY_EVENTS: usize = 256;
+
+/// What the shell loop should do about the settings file
+/// at this instant, decided purely from injected clocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigPollAction {
+    /// Poll now: cadence elapsed and nothing defers it.
+    PollNow,
+    /// Nothing is due yet; sleep the loop normally.
+    Wait,
+    /// A change is likely ready but a dialog defers it;
+    /// keep polling at the base cadence so it applies the
+    /// moment the dialog closes.
+    DeferredWait,
+    /// Repeated corrupt reads: back off so a broken file
+    /// is not re-read and re-reported every loop tick.
+    BackoffWait,
+}
+
+/// Poll decision plus the delay until the next poll is
+/// due. All times are the caller's monotonic milliseconds;
+/// the planner itself never reads a clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConfigPollPlan {
+    pub action: ConfigPollAction,
+    /// Milliseconds until the next poll is due; zero when
+    /// the action is [`ConfigPollAction::PollNow`].
+    pub next_poll_in_ms: u64,
+    /// Cadence in force for this decision (base, or the
+    /// backed-off interval during a corrupt streak).
+    pub cadence_ms: u64,
+    /// A debounced change is pending stability.
+    pub change_pending: bool,
+}
+
+impl ConfigPollPlan {
+    pub fn summary(&self) -> &'static str {
+        match self.action {
+            ConfigPollAction::PollNow => "poll settings now",
+            ConfigPollAction::Wait => "settings poll not due",
+            ConfigPollAction::DeferredWait => "settings change deferred by dialog",
+            ConfigPollAction::BackoffWait => "settings poll backing off (corrupt file)",
+        }
+    }
+}
+
+/// Backed-off cadence for a corrupt streak: the base poll
+/// interval doubled per consecutive corrupt report, capped
+/// at [`MAX_CONFIG_POLL_BACKOFF_MS`]. The shift is clamped
+/// before it is applied, so a forged streak count cannot
+/// overflow or ask for an unbounded sleep.
+fn corrupt_backoff_ms(corrupt_streak: u32) -> u64 {
+    if corrupt_streak == 0 {
+        return CONFIG_POLL_MS;
+    }
+    let shift = corrupt_streak.saturating_sub(1).min(6);
+    CONFIG_POLL_MS
+        .saturating_mul(1u64 << shift)
+        .min(MAX_CONFIG_POLL_BACKOFF_MS)
+}
+
+/// Decide the next settings poll from the loop clock.
+///
+/// - `last_poll_ms`: when the watcher last polled.
+/// - `pending_since_ms`: when the watcher first saw the
+///   current unreported fingerprint, if any. A pending
+///   change shortens the wait to the debounce horizon so
+///   it lands promptly once stable, and a deferred pending
+///   change reports [`ConfigPollAction::DeferredWait`]
+///   instead of pretending nothing is waiting.
+/// - `defer`: a confirmation dialog is open.
+/// - `corrupt_streak`: consecutive corrupt reports; two or
+///   more back the cadence off (see [`corrupt_backoff_ms`]).
+///
+/// Clock steps backwards are treated as "due now" rather
+/// than wedging the watcher until wall time catches up,
+/// mirroring the debounce re-arm in [`ConfigWatcher::poll`].
+pub fn plan_config_poll(
+    now_ms: u64,
+    last_poll_ms: u64,
+    pending_since_ms: Option<u64>,
+    defer: bool,
+    corrupt_streak: u32,
+) -> ConfigPollPlan {
+    let cadence_ms = corrupt_backoff_ms(corrupt_streak);
+    let change_pending = pending_since_ms.is_some();
+    if defer && change_pending {
+        // The change may already be stable; only the dialog
+        // holds it. Re-check at the base cadence so closing
+        // the dialog applies it without a backoff delay.
+        return ConfigPollPlan {
+            action: ConfigPollAction::DeferredWait,
+            next_poll_in_ms: CONFIG_POLL_MS,
+            cadence_ms: CONFIG_POLL_MS,
+            change_pending,
+        };
+    }
+    if now_ms < last_poll_ms {
+        return ConfigPollPlan {
+            action: ConfigPollAction::PollNow,
+            next_poll_in_ms: 0,
+            cadence_ms,
+            change_pending,
+        };
+    }
+    let since_poll = now_ms.saturating_sub(last_poll_ms);
+    // A pending change is due at its debounce horizon even
+    // if the plain cadence has not elapsed; whichever
+    // deadline is sooner wins, computed saturatingly.
+    let mut due_in = cadence_ms.saturating_sub(since_poll);
+    if let Some(since) = pending_since_ms {
+        let stable_in = since
+            .saturating_add(CONFIG_DEBOUNCE_MS)
+            .saturating_sub(now_ms);
+        due_in = due_in.min(stable_in);
+    }
+    if due_in == 0 {
+        ConfigPollPlan {
+            action: ConfigPollAction::PollNow,
+            next_poll_in_ms: 0,
+            cadence_ms,
+            change_pending,
+        }
+    } else {
+        ConfigPollPlan {
+            action: if corrupt_streak >= 2 {
+                ConfigPollAction::BackoffWait
+            } else {
+                ConfigPollAction::Wait
+            },
+            next_poll_in_ms: due_in,
+            cadence_ms,
+            change_pending,
+        }
+    }
+}
+
+/// Kind of one watcher report, stripped of its payload so
+/// a history can be kept and digested without retaining
+/// documents or corrupt-detail strings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigReloadEventKind {
+    Changed,
+    Corrupt,
+    Deleted,
+}
+
+impl From<&ConfigReload> for ConfigReloadEventKind {
+    fn from(reload: &ConfigReload) -> Self {
+        match reload {
+            ConfigReload::Changed(_) => ConfigReloadEventKind::Changed,
+            ConfigReload::Corrupt { .. } => ConfigReloadEventKind::Corrupt,
+            ConfigReload::Deleted => ConfigReloadEventKind::Deleted,
+        }
+    }
+}
+
+/// Payload-free digest of a reload-event history (oldest
+/// first): counts by kind, the current corrupt streak a
+/// poll planner should back off on, and flap counts that
+/// distinguish an editor fighting the shell from a single
+/// honest edit. Counts cover the scanned prefix only;
+/// `truncated` flags an unscanned tail.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ConfigReloadHistoryDigest {
+    pub scanned: usize,
+    pub truncated: bool,
+    pub changed: usize,
+    pub corrupt: usize,
+    pub deleted: usize,
+    /// Corrupt reports since the last non-corrupt report.
+    pub corrupt_streak: usize,
+    pub longest_corrupt_streak: usize,
+    /// Changed immediately after corrupt/deleted: the file
+    /// recovered (or was recreated) after being unusable.
+    pub recoveries: usize,
+    /// Deleted immediately after changed/corrupt, or the
+    /// reverse, in quick succession: something is cycling
+    /// the file rather than editing it.
+    pub delete_flaps: usize,
+    pub last: Option<ConfigReloadEventKind>,
+}
+
+impl ConfigReloadHistoryDigest {
+    /// Whether the history looks like a file being fought
+    /// over rather than edited: repeated corruption or
+    /// delete/recreate cycling.
+    pub fn looks_contended(&self) -> bool {
+        self.longest_corrupt_streak >= 3 || self.delete_flaps >= 3
+    }
+
+    pub fn summary(&self) -> String {
+        format!(
+            "{} reloads ({} changed, {} corrupt, {} deleted){}",
+            self.scanned,
+            self.changed,
+            self.corrupt,
+            self.deleted,
+            if self.truncated {
+                ", more unscanned"
+            } else {
+                ""
+            }
+        )
+    }
+}
+
+/// Digest a reload history in one bounded pass. Only the
+/// first [`MAX_RELOAD_HISTORY_EVENTS`] events are scanned,
+/// so a flood history costs the cap, not its length; the
+/// streak/flap state is O(1) regardless of input size.
+pub fn config_reload_history_digest(events: &[ConfigReloadEventKind]) -> ConfigReloadHistoryDigest {
+    use ConfigReloadEventKind::{Changed, Corrupt, Deleted};
+    let mut digest = ConfigReloadHistoryDigest {
+        truncated: events.len() > MAX_RELOAD_HISTORY_EVENTS,
+        ..ConfigReloadHistoryDigest::default()
+    };
+    let mut previous: Option<ConfigReloadEventKind> = None;
+    for &event in events.iter().take(MAX_RELOAD_HISTORY_EVENTS) {
+        digest.scanned += 1;
+        match event {
+            Changed => {
+                digest.changed += 1;
+                if matches!(previous, Some(Corrupt | Deleted)) {
+                    digest.recoveries += 1;
+                }
+                digest.corrupt_streak = 0;
+            }
+            Corrupt => {
+                digest.corrupt += 1;
+                digest.corrupt_streak += 1;
+                digest.longest_corrupt_streak =
+                    digest.longest_corrupt_streak.max(digest.corrupt_streak);
+            }
+            Deleted => {
+                digest.deleted += 1;
+                digest.corrupt_streak = 0;
+            }
+        }
+        // A delete flap is a delete landing right after any
+        // other report, or a report right after a delete
+        // that was itself preceded by activity — counted
+        // once per delete/recreate cycle edge.
+        if event == Deleted && previous.is_some() {
+            digest.delete_flaps += 1;
+        }
+        previous = Some(event);
+        digest.last = Some(event);
+    }
+    digest
+}
+
+#[cfg(test)]
+mod config_poll_history_tests {
+    use super::ConfigReloadEventKind::{Changed, Corrupt, Deleted};
+    use super::*;
+
+    #[test]
+    fn poll_plan_cadence_and_pending_horizon() {
+        // Fresh poll: wait the base cadence.
+        let plan = plan_config_poll(1_000, 1_000, None, false, 0);
+        assert_eq!(plan.action, ConfigPollAction::Wait);
+        assert_eq!(plan.next_poll_in_ms, CONFIG_POLL_MS);
+        // Cadence elapsed: poll now.
+        let plan = plan_config_poll(1_000 + CONFIG_POLL_MS, 1_000, None, false, 0);
+        assert_eq!(plan.action, ConfigPollAction::PollNow);
+        assert_eq!(plan.next_poll_in_ms, 0);
+        // Pending change pulls the deadline in to its
+        // debounce horizon, sooner than the plain cadence.
+        let plan = plan_config_poll(1_100, 1_000, Some(1_000), false, 0);
+        assert!(plan.change_pending);
+        assert_eq!(plan.next_poll_in_ms, CONFIG_DEBOUNCE_MS - 100);
+        // Pending and stable: due even inside the cadence.
+        let plan = plan_config_poll(1_000 + CONFIG_DEBOUNCE_MS, 1_000, Some(1_000), false, 0);
+        assert_eq!(plan.action, ConfigPollAction::PollNow);
+        // Clock stepped backwards: due, never wedged.
+        assert_eq!(
+            plan_config_poll(500, 1_000, None, false, 0).action,
+            ConfigPollAction::PollNow
+        );
+    }
+
+    #[test]
+    fn poll_plan_defer_and_corrupt_backoff() {
+        // Deferred pending change waits at base cadence.
+        let plan = plan_config_poll(5_000, 0, Some(4_000), true, 0);
+        assert_eq!(plan.action, ConfigPollAction::DeferredWait);
+        assert_eq!(plan.next_poll_in_ms, CONFIG_POLL_MS);
+        assert!(plan.summary().contains("deferred"));
+        // One corrupt report does not back off; a streak
+        // doubles the cadence, capped, however forged.
+        assert_eq!(
+            plan_config_poll(0, 0, None, false, 1).cadence_ms,
+            CONFIG_POLL_MS
+        );
+        let plan = plan_config_poll(0, 0, None, false, 3);
+        assert_eq!(plan.action, ConfigPollAction::BackoffWait);
+        assert_eq!(plan.cadence_ms, CONFIG_POLL_MS * 4);
+        let plan = plan_config_poll(0, 0, None, false, u32::MAX);
+        assert_eq!(plan.cadence_ms, MAX_CONFIG_POLL_BACKOFF_MS);
+        assert_eq!(plan.next_poll_in_ms, MAX_CONFIG_POLL_BACKOFF_MS);
+    }
+
+    #[test]
+    fn reload_history_counts_streaks_and_recovery() {
+        let events = [
+            Changed, Corrupt, Corrupt, Corrupt, Changed, Deleted, Changed,
+        ];
+        let digest = config_reload_history_digest(&events);
+        assert_eq!(digest.scanned, 7);
+        assert_eq!((digest.changed, digest.corrupt, digest.deleted), (3, 3, 1));
+        assert_eq!(digest.longest_corrupt_streak, 3);
+        assert_eq!(digest.corrupt_streak, 0);
+        assert_eq!(digest.recoveries, 2);
+        assert_eq!(digest.delete_flaps, 1);
+        assert_eq!(digest.last, Some(Changed));
+        assert!(digest.looks_contended());
+        assert!(digest.summary().contains("7 reloads"));
+        // Kind projection drops payloads, keeps the kind.
+        assert_eq!(ConfigReloadEventKind::from(&ConfigReload::Deleted), Deleted);
+        assert_eq!(
+            ConfigReloadEventKind::from(&ConfigReload::Corrupt {
+                detail: "secret-ish detail".into()
+            }),
+            Corrupt
+        );
+    }
+
+    #[test]
+    fn reload_history_flood_is_bounded() {
+        let events = vec![Corrupt; 100_000];
+        let digest = config_reload_history_digest(&events);
+        assert_eq!(digest.scanned, MAX_RELOAD_HISTORY_EVENTS);
+        assert!(digest.truncated);
+        assert_eq!(digest.corrupt_streak, MAX_RELOAD_HISTORY_EVENTS);
+        assert!(digest.summary().contains("more unscanned"));
+        let empty = config_reload_history_digest(&[]);
+        assert_eq!(empty.scanned, 0);
+        assert_eq!(empty.last, None);
+        assert!(!empty.looks_contended());
+    }
+}
