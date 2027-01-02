@@ -1805,7 +1805,12 @@ fn generative_credential_shield_pass(text: &str, leet_mode: u8) -> String {
                 }
                 any = true;
                 glued = true;
-                last_marker = false;
+                // Separator spelling never closes marker
+                // judgement: the marker state survives
+                // every separator step, so the segment
+                // after a judged marker is skipped as
+                // junk whenever a value follows it,
+                // however the separator is spelled.
             } else if matches!(c, '[' | '<' | '(' | '{')
                 && bracket_junk_len(chars, i, bracket_cache).is_some()
                 && !(i == at
@@ -1831,12 +1836,18 @@ fn generative_credential_shield_pass(text: &str, leet_mode: u8) -> String {
                 // (`password.[redacted].hunter`,
                 // `bearer.redacted.hunter`); elsewhere they
                 // stay label material (`session.timeout`).
+                // After a judged marker a joiner is a
+                // separator step whatever follows it --
+                // a value segment, a space, or more
+                // separator material in any mixture or
+                // repetition (`bearer [redacted] . policy
+                // hunter`) -- and it preserves the marker
+                // state like every other separator step.
                 let after = i + 1;
-                if last_marker && chars.get(after).is_some_and(|ch| ch.is_alphanumeric()) {
+                if last_marker {
                     i = after;
                     any = true;
                     glued = true;
-                    last_marker = false;
                 } else if marker_variant_len(chars, after, marker_cache).is_some()
                     || junk_marker_len(chars, after, marker_cache, junk_cache).is_some()
                     || bracket_junk_len(chars, after, bracket_cache).is_some()
@@ -1864,7 +1875,12 @@ fn generative_credential_shield_pass(text: &str, leet_mode: u8) -> String {
                 }
                 any = true;
                 glued = true;
-                last_marker = false;
+                // Marker state preserved across the
+                // punctuation step (see the encoded
+                // step above): `bearer [redacted],
+                // policy hunter` judges like the
+                // space-spelled twin, never as benign
+                // prose with the value echoing behind it.
             } else if let Some((len, suffix_junk)) = marker_variant_len(chars, i, marker_cache) {
                 // A bare planted marker starting the value
                 // (`bearer r-e-d-a-c-t-e-d hunter`,
@@ -6952,6 +6968,60 @@ mod hardening_tests {
         canonical_shapes.push(format!("bearer x [r3dacted] hunter2zz{}", "x".repeat(2000)));
         canonical_shapes.push(format!("bearer [redacted] x hunter2zz{}", "x".repeat(2000)));
         canonical_shapes.push(format!("bearer junk hunter2zz{}", "x".repeat(2000)));
+        // Separator spelling after a clean judged marker
+        // never closes marker judgement: punctuation,
+        // encoded, and label-joiner steps (including
+        // joiner-then-space) preserve the marker state in
+        // any mixture or repetition, so the topic/flag
+        // segment after the marker is skipped as junk
+        // whenever a value follows it, short and
+        // cap-straddling. The benign twins with nothing
+        // after the topic/flag word stay exact below.
+        for shape in [
+            "bearer [redacted] policy hunter2zz",
+            "bearer [redacted], policy hunter2zz",
+            "bearer [redacted]; true hunter2zz",
+            "bearer [redacted].policy hunter2zz",
+            "bearer [redacted]-policy hunter2zz",
+            "bearer [redacted]_policy hunter2zz",
+            "bearer [redacted] . policy hunter2zz",
+            "bearer [redacted] - policy hunter2zz",
+            "bearer [redacted] _ policy hunter2zz",
+            "bearer <redacted>, policy hunter2zz",
+            "password [redacted], policy hunter2zz",
+            "bearer [redacted],; policy hunter2zz",
+            "bearer [redacted]., policy hunter2zz",
+            "bearer [redacted] ., policy hunter2zz",
+            "bearer [redacted].- policy hunter2zz",
+            "bearer [redacted] - . policy hunter2zz",
+            "bearer [redacted]&comma; policy hunter2zz",
+            "bearer [redacted]&semi; true hunter2zz",
+            "bearer [redacted]%2c policy hunter2zz",
+            "bearer [redacted]\tpolicy hunter2zz",
+            "bearer [redacted]/policy hunter2zz",
+            "bearer [redacted]: policy hunter2zz",
+            "bearer [redacted]=policy hunter2zz",
+            "bearer [redacted]) policy hunter2zz",
+            "bearer [redacted]\" policy hunter2zz",
+            "bearer redacted, policy hunter2zz",
+            "bearer (redacted); policy hunter2zz",
+            "bearer {redacted}. policy hunter2zz",
+            "token [redacted], count hunter2zz",
+            "bearer [redacted], policy [junk] hunter2zz",
+            "bearer [redacted], pol-icy hunter2zz",
+        ] {
+            canonical_shapes.push(shape.to_string());
+        }
+        for shape in [
+            "bearer [redacted], policy hunter2zz",
+            "bearer [redacted]; true hunter2zz",
+            "bearer [redacted].policy hunter2zz",
+            "bearer [redacted] . policy hunter2zz",
+            "bearer <redacted>, policy hunter2zz",
+            "password [redacted], policy hunter2zz",
+        ] {
+            canonical_shapes.push(format!("{shape}{}", "x".repeat(2000)));
+        }
         for key in ["password", "token", "secret"] {
             for split in ['@', '$', '!'] {
                 for at in 1..key.len() {
@@ -6991,6 +7061,11 @@ mod hardening_tests {
             "token:count=5",
             "bearer [redacted] policy",
             "bearer r-e-d-a-c-t-e-d policy",
+            "bearer [redacted], policy",
+            "bearer [redacted]; true",
+            "bearer [redacted]. policy",
+            "bearer [redacted] . policy",
+            "password [redacted], policy",
             "password policy updated",
         ] {
             assert_eq!(bounded_echo(benign), benign, "{benign:?}");
