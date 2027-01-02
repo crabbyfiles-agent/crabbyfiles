@@ -1875,3 +1875,403 @@ mod quick_suite_scope_tests {
         assert!(ann.summary().contains("summary truncated"));
     }
 }
+
+// ---------- panel recovery plan + tile focus order ----------
+
+/// Most entries of each panel list one recovery plan scans.
+/// `Panel` fields are public, so a forged or flooded panel
+/// must not make a readiness check walk without limit; the
+/// overflow itself is reported as an issue.
+pub const MAX_PANEL_SCAN: usize = 64;
+/// Longest plausible panel header, in chars. Longer headers
+/// are flagged, never echoed into the plan.
+pub const MAX_PANEL_HEADER_CHARS: usize = 128;
+
+/// One structural problem in a [`Panel`], as a category.
+/// Detail strings, header text, and mode names are never
+/// carried into the plan, so it is safe to log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelIssue {
+    EmptyTiles,
+    DuplicateTile,
+    TilesOverCap,
+    DuplicateSlider,
+    MissingSlider,
+    SliderPctOutOfRange,
+    DuplicateFooterAction,
+    MissingFooterAction,
+    ActiveModesOverCap,
+    HeaderEmpty,
+    HeaderOverlong,
+}
+
+impl PanelIssue {
+    pub const ALL: [PanelIssue; 11] = [
+        PanelIssue::EmptyTiles,
+        PanelIssue::DuplicateTile,
+        PanelIssue::TilesOverCap,
+        PanelIssue::DuplicateSlider,
+        PanelIssue::MissingSlider,
+        PanelIssue::SliderPctOutOfRange,
+        PanelIssue::DuplicateFooterAction,
+        PanelIssue::MissingFooterAction,
+        PanelIssue::ActiveModesOverCap,
+        PanelIssue::HeaderEmpty,
+        PanelIssue::HeaderOverlong,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            PanelIssue::EmptyTiles => "empty tiles",
+            PanelIssue::DuplicateTile => "duplicate tile",
+            PanelIssue::TilesOverCap => "tiles over cap",
+            PanelIssue::DuplicateSlider => "duplicate slider",
+            PanelIssue::MissingSlider => "missing slider",
+            PanelIssue::SliderPctOutOfRange => "slider pct out of range",
+            PanelIssue::DuplicateFooterAction => "duplicate footer action",
+            PanelIssue::MissingFooterAction => "missing footer action",
+            PanelIssue::ActiveModesOverCap => "active modes over cap",
+            PanelIssue::HeaderEmpty => "header empty",
+            PanelIssue::HeaderOverlong => "header overlong",
+        }
+    }
+}
+
+/// Readiness/recovery verdict for a panel about to render:
+/// whether it is structurally sound, and if not, exactly
+/// which categories to repair (dedupe tiles, restore a
+/// missing slider/footer action, clamp a slider, rebuild
+/// the header) before showing it. Counts are exact within
+/// the [`MAX_PANEL_SCAN`] window per list.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PanelRecoveryPlan {
+    /// `(issue, count)` in [`PanelIssue::ALL`] order, nonzero
+    /// counts only.
+    pub issues: Vec<(PanelIssue, usize)>,
+    pub tiles_scanned: usize,
+    pub sliders_scanned: usize,
+    pub footer_scanned: usize,
+}
+
+impl PanelRecoveryPlan {
+    pub fn is_ready(&self) -> bool {
+        self.issues.is_empty()
+    }
+    pub fn count(&self, issue: PanelIssue) -> usize {
+        self.issues
+            .iter()
+            .find(|(i, _)| *i == issue)
+            .map(|(_, n)| *n)
+            .unwrap_or(0)
+    }
+    pub fn total_issues(&self) -> usize {
+        self.issues
+            .iter()
+            .fold(0usize, |acc, (_, n)| acc.saturating_add(*n))
+    }
+    /// One bounded counts-only line; no panel text.
+    pub fn summary(&self) -> String {
+        if self.is_ready() {
+            return format!(
+                "panel ready: {} tiles, {} sliders, {} footer actions",
+                self.tiles_scanned, self.sliders_scanned, self.footer_scanned
+            );
+        }
+        format!(
+            "panel needs repair: {} issue(s) across {} categories",
+            self.total_issues(),
+            self.issues.len()
+        )
+    }
+}
+
+/// Check a panel's structure without rendering or mutating
+/// it. A panel from [`build_panel`] is always ready; this
+/// guards hand-assembled, restored, or forged panels. Each
+/// list scans at most [`MAX_PANEL_SCAN`] entries (linear in
+/// the capped input; duplicate checks run over the bounded
+/// window only), and the header is measured with a bounded
+/// char count, never copied.
+pub fn plan_panel_recovery(panel: &Panel) -> PanelRecoveryPlan {
+    let mut counts = [0usize; PanelIssue::ALL.len()];
+    let mut bump = |issue: PanelIssue, by: usize| {
+        if let Some(pos) = PanelIssue::ALL.iter().position(|i| *i == issue) {
+            counts[pos] = counts[pos].saturating_add(by);
+        }
+    };
+    if panel.tiles.is_empty() {
+        bump(PanelIssue::EmptyTiles, 1);
+    }
+    if panel.tiles.len() > MAX_PANEL_SCAN {
+        bump(
+            PanelIssue::TilesOverCap,
+            panel.tiles.len().saturating_sub(MAX_PANEL_SCAN),
+        );
+    }
+    let mut seen_tiles: Vec<TileKind> = Vec::new();
+    for tile in panel.tiles.iter().take(MAX_PANEL_SCAN) {
+        if seen_tiles.contains(&tile.kind) {
+            bump(PanelIssue::DuplicateTile, 1);
+        } else {
+            seen_tiles.push(tile.kind);
+        }
+    }
+    if panel.active_modes.len() > MAX_PANEL_SCAN {
+        bump(
+            PanelIssue::ActiveModesOverCap,
+            panel.active_modes.len().saturating_sub(MAX_PANEL_SCAN),
+        );
+    }
+    let mut seen_sliders: Vec<SliderKind> = Vec::new();
+    for slider in panel.sliders.iter().take(MAX_PANEL_SCAN) {
+        if seen_sliders.contains(&slider.kind) {
+            bump(PanelIssue::DuplicateSlider, 1);
+        } else {
+            seen_sliders.push(slider.kind);
+        }
+        if slider.pct > 100 || slider.pct < slider.kind.floor_pct() {
+            bump(PanelIssue::SliderPctOutOfRange, 1);
+        }
+    }
+    for kind in SliderKind::ALL {
+        if !seen_sliders.contains(&kind) {
+            bump(PanelIssue::MissingSlider, 1);
+        }
+    }
+    let mut seen_footer: Vec<FooterAction> = Vec::new();
+    for action in panel.footer.iter().take(MAX_PANEL_SCAN) {
+        if seen_footer.contains(action) {
+            bump(PanelIssue::DuplicateFooterAction, 1);
+        } else {
+            seen_footer.push(*action);
+        }
+    }
+    for action in FooterAction::ALL {
+        if !seen_footer.contains(&action) {
+            bump(PanelIssue::MissingFooterAction, 1);
+        }
+    }
+    let header_chars = panel
+        .header
+        .chars()
+        .take(MAX_PANEL_HEADER_CHARS + 1)
+        .count();
+    if panel.header.trim().is_empty() {
+        bump(PanelIssue::HeaderEmpty, 1);
+    } else if header_chars > MAX_PANEL_HEADER_CHARS {
+        bump(PanelIssue::HeaderOverlong, 1);
+    }
+    PanelRecoveryPlan {
+        issues: PanelIssue::ALL
+            .iter()
+            .copied()
+            .zip(counts)
+            .filter(|(_, n)| *n > 0)
+            .collect(),
+        tiles_scanned: panel.tiles.len().min(MAX_PANEL_SCAN),
+        sliders_scanned: panel.sliders.len().min(MAX_PANEL_SCAN),
+        footer_scanned: panel.footer.len().min(MAX_PANEL_SCAN),
+    }
+}
+
+/// One tile's place in keyboard focus order: grid position
+/// plus the focus index each arrow key lands on (`None` at
+/// a grid edge, where focus stays rather than wrapping into
+/// a different row by surprise).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TileFocusEntry {
+    pub kind: TileKind,
+    pub index: usize,
+    pub row: usize,
+    pub col: usize,
+    pub left: Option<usize>,
+    pub right: Option<usize>,
+    pub up: Option<usize>,
+    pub down: Option<usize>,
+}
+
+/// Deterministic arrow-key traversal for the tile grid at a
+/// given panel width, derived from [`grid_shape`] so focus
+/// order can never disagree with the rendered shape.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TileFocusPlan {
+    pub entries: Vec<TileFocusEntry>,
+    pub cols: usize,
+    pub rows: usize,
+}
+
+impl TileFocusPlan {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+    /// Focus index after moving `from` by `(dcol, drow)`, or
+    /// `None` if the move leaves the grid or `from` is not a
+    /// valid index. Saturating, so hostile deltas are safe.
+    pub fn step(&self, from: usize, dcol: i32, drow: i32) -> Option<usize> {
+        let entry = self.entries.get(from)?;
+        let col = (entry.col as i64).saturating_add(dcol as i64);
+        let row = (entry.row as i64).saturating_add(drow as i64);
+        if col < 0 || row < 0 || col >= self.cols as i64 || row >= self.rows as i64 {
+            return None;
+        }
+        let index = (row as usize)
+            .checked_mul(self.cols)?
+            .checked_add(col as usize)?;
+        // The last row may be short: a position past the final
+        // tile is not a focus target.
+        (index < self.entries.len()).then_some(index)
+    }
+    /// One bounded line; tile ids only, no settings values.
+    pub fn summary(&self) -> String {
+        format!(
+            "tile focus: {} tiles in {}x{} grid",
+            self.entries.len(),
+            self.cols,
+            self.rows
+        )
+    }
+}
+
+/// Plan arrow-key focus over `layout`'s visible tiles for a
+/// panel `width_px` wide. Layouts hold at most
+/// [`MAX_VISIBLE_TILES`] tiles by construction, so the plan
+/// is inherently bounded; duplicate kinds in a forged layout
+/// are kept in place (recovery planning flags them) rather
+/// than silently reordering focus.
+pub fn plan_tile_focus(layout: &TileLayout, width_px: u32) -> TileFocusPlan {
+    let visible = layout.visible();
+    let (cols, rows) = grid_shape(visible.len(), width_px);
+    if cols == 0 {
+        return TileFocusPlan::default();
+    }
+    let entries = visible
+        .iter()
+        .enumerate()
+        .map(|(index, kind)| {
+            let (row, col) = (index / cols, index % cols);
+            TileFocusEntry {
+                kind: *kind,
+                index,
+                row,
+                col,
+                left: (col > 0).then(|| index - 1),
+                right: (col + 1 < cols && index + 1 < visible.len()).then(|| index + 1),
+                up: (row > 0).then(|| index - cols),
+                down: (index + cols < visible.len()).then(|| index + cols),
+            }
+        })
+        .collect();
+    TileFocusPlan {
+        entries,
+        cols,
+        rows,
+    }
+}
+
+#[cfg(test)]
+mod notify_quick_search_scope_tests {
+    use super::*;
+    #[test]
+    fn recovery_built_panel_is_ready() {
+        let panel = build_panel(
+            &Settings::default(),
+            &PanelContext::default(),
+            &TileLayout::default(),
+        );
+        let plan = plan_panel_recovery(&panel);
+        assert!(plan.is_ready(), "{plan:?}");
+        assert_eq!(plan.tiles_scanned, TileKind::DEFAULT_VISIBLE.len());
+        assert!(plan.summary().contains("panel ready"));
+    }
+    #[test]
+    fn recovery_forged_panel_issues_counted() {
+        let mut panel = build_panel(
+            &Settings::default(),
+            &PanelContext::default(),
+            &TileLayout::default(),
+        );
+        panel.header = "secret-header".repeat(50);
+        let dup = panel.tiles[0].clone();
+        panel.tiles.push(dup);
+        panel.sliders.retain(|s| s.kind != SliderKind::Brightness);
+        panel.sliders[0].pct = 250;
+        panel.footer.retain(|a| *a != FooterAction::Lock);
+        let lock = FooterAction::Power;
+        panel.footer.push(lock);
+        let plan = plan_panel_recovery(&panel);
+        assert!(!plan.is_ready());
+        assert_eq!(plan.count(PanelIssue::DuplicateTile), 1);
+        assert_eq!(plan.count(PanelIssue::MissingSlider), 1);
+        assert_eq!(plan.count(PanelIssue::SliderPctOutOfRange), 1);
+        assert_eq!(plan.count(PanelIssue::MissingFooterAction), 1);
+        assert_eq!(plan.count(PanelIssue::DuplicateFooterAction), 1);
+        assert_eq!(plan.count(PanelIssue::HeaderOverlong), 1);
+        assert!(!plan.summary().contains("secret"));
+    }
+    #[test]
+    fn recovery_empty_and_flooded_panel_bounded() {
+        let empty = Panel {
+            header: String::new(),
+            active_modes: Vec::new(),
+            tiles: Vec::new(),
+            sliders: Vec::new(),
+            footer: Vec::new(),
+        };
+        let plan = plan_panel_recovery(&empty);
+        assert_eq!(plan.count(PanelIssue::EmptyTiles), 1);
+        assert_eq!(plan.count(PanelIssue::MissingSlider), SliderKind::ALL.len());
+        assert_eq!(
+            plan.count(PanelIssue::MissingFooterAction),
+            FooterAction::ALL.len()
+        );
+        assert_eq!(plan.count(PanelIssue::HeaderEmpty), 1);
+        let mut flooded = build_panel(
+            &Settings::default(),
+            &PanelContext::default(),
+            &TileLayout::default(),
+        );
+        let tile = flooded.tiles[0].clone();
+        flooded.tiles = vec![tile; MAX_PANEL_SCAN + 500];
+        flooded.active_modes = vec!["Mode"; MAX_PANEL_SCAN + 5];
+        let plan = plan_panel_recovery(&flooded);
+        assert_eq!(plan.tiles_scanned, MAX_PANEL_SCAN);
+        assert_eq!(plan.count(PanelIssue::TilesOverCap), 500);
+        assert_eq!(plan.count(PanelIssue::ActiveModesOverCap), 5);
+        assert_eq!(plan.count(PanelIssue::DuplicateTile), MAX_PANEL_SCAN - 1);
+    }
+    #[test]
+    fn focus_plan_grid_edges_and_steps() {
+        let layout = TileLayout::default(); // 6 tiles
+        let plan = plan_tile_focus(&layout, 400);
+        assert_eq!(plan.entries.len(), 6);
+        assert!(plan.cols >= 2 && plan.rows >= 1);
+        assert_eq!(plan.entries[0].left, None);
+        assert_eq!(plan.entries[0].up, None);
+        assert_eq!(plan.entries[0].right, Some(1));
+        assert_eq!(plan.step(0, 1, 0), Some(1));
+        assert_eq!(plan.step(0, -1, 0), None);
+        assert_eq!(plan.step(0, i32::MAX, i32::MIN), None);
+        assert_eq!(plan.step(usize::MAX, 1, 0), None);
+        // Down from the first row lands one row below, if any.
+        if plan.rows > 1 {
+            assert_eq!(plan.entries[0].down, Some(plan.cols));
+            assert_eq!(plan.step(0, 0, 1), Some(plan.cols));
+        }
+        let last = plan.entries.len() - 1;
+        assert_eq!(plan.entries[last].down, None);
+        assert!(plan.summary().contains("tile focus"));
+    }
+    #[test]
+    fn focus_plan_single_tile_and_extreme_widths() {
+        let mut layout = TileLayout::default();
+        for kind in TileKind::DEFAULT_VISIBLE.iter().skip(1) {
+            layout.hide(*kind).unwrap();
+        }
+        for width in [0, 1, u32::MAX] {
+            let plan = plan_tile_focus(&layout, width);
+            assert_eq!(plan.entries.len(), 1);
+            assert_eq!((plan.cols, plan.rows), (1, 1));
+            assert_eq!(plan.step(0, 1, 0), None);
+            assert_eq!(plan.step(0, 0, 0), Some(0));
+        }
+    }
+}
