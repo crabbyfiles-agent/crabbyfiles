@@ -368,20 +368,29 @@ _CONFUSABLES = str.maketrans({
 #   under the declared or inherited direction, CSS
 #   identifier/value escapes decoded, !important parsed
 #   as CSS does, and a declaration whose value cannot
-#   be a value of its property dropped as a browser
-#   drops it), inherited judged properties tracked down
-#   the element stack (visibility, color/text-fill,
-#   font-size, direction, text-indent, and the backdrop
-#   background showing through, so a child override
-#   renders while display/opacity ancestors stay
-#   absolute), and text color equal to that backdrop --
-#   by computed color across spellings and spaces
+#   be a value of its property -- grammar shape
+#   included: function arity, required percentage/angle
+#   component types, known units, keyword arity --
+#   dropped as a browser drops it), inherited judged
+#   properties tracked down the element stack
+#   (visibility, color/text-fill, font-size with
+#   relative sizes resolved against the inherited size
+#   so 2em of zero is zero, direction, text-indent,
+#   color-scheme, and the backdrop surface composited
+#   from background layers over ancestors, so a child
+#   override renders while display/opacity ancestors
+#   stay absolute), and text color equal to that
+#   backdrop in some scheme a reader could be in -- by
+#   computed color across spellings and spaces
 #   (named/hex/rgb/hsl/lab/oklch/color()/relative/
-#   color-mix/light-dark), by identical normalized
-#   spelling or currentColor where no computation is
-#   needed, by a gradient whose stops all match, or
-#   failing closed when a present text/background pair
-#   cannot be computed or ruled out.
+#   color-mix/light-dark, a declared color-scheme
+#   selecting its branch and an undeclared either
+#   branch matching), by identical normalized spelling
+#   or currentColor where no computation is needed, by
+#   a gradient whose stops all match after alpha
+#   composition through the layers beneath, or failing
+#   closed when a present text/background pair cannot
+#   be computed or ruled out.
 #   Judged values computed by CSS
 #   math functions (min/max/clamp and kin, color-mix
 #   alpha) are evaluated by magnitude and type-checked
@@ -702,7 +711,15 @@ _CSS_UNIT_PX = {
     "q": 0.945, "ch": 8.0, "ex": 8.0, "vh": 10.0,
     "vw": 10.0, "vmin": 10.0, "vmax": 10.0, "svh": 10.0,
     "svw": 10.0, "lvh": 10.0, "lvw": 10.0, "dvh": 10.0,
-    "dvw": 10.0,
+    "dvw": 10.0, "cap": 11.0, "ic": 16.0, "lh": 19.0,
+    "rex": 8.0, "rch": 8.0, "rcap": 11.0, "ric": 16.0,
+    "rlh": 19.0, "vi": 10.0, "vb": 10.0, "svi": 10.0,
+    "svb": 10.0, "svmin": 10.0, "svmax": 10.0,
+    "lvi": 10.0, "lvb": 10.0, "lvmin": 10.0,
+    "lvmax": 10.0, "dvi": 10.0, "dvb": 10.0,
+    "dvmin": 10.0, "dvmax": 10.0, "cqw": 10.0,
+    "cqh": 10.0, "cqi": 10.0, "cqb": 10.0,
+    "cqmin": 10.0, "cqmax": 10.0,
 }
 
 
@@ -799,24 +816,69 @@ _CSS_INVALID = object()
 _CSS_NON_LENGTH_UNITS = frozenset((
     "s", "ms", "hz", "khz", "dpi", "dpcm", "dppx", "x",
     "fr"))
+# Every length unit CSS defines: absolute, font-relative
+# (including the root-relative r* forms), viewport
+# (small/large/dynamic variants of each axis), and
+# container-query units. A dimension in any other unit
+# (12quux) is not a length at all: the declaration is
+# invalid and a browser drops it, so it must never
+# displace an earlier hiding declaration.
+_CSS_LENGTH_UNITS = frozenset((
+    "px", "cm", "mm", "q", "in", "pt", "pc", "mozmm",
+    "em", "rem", "ex", "rex", "ch", "rch", "cap", "rcap",
+    "ic", "ric", "lh", "rlh",
+    "vw", "vh", "vi", "vb", "vmin", "vmax",
+    "svw", "svh", "svi", "svb", "svmin", "svmax",
+    "lvw", "lvh", "lvi", "lvb", "lvmin", "lvmax",
+    "dvw", "dvh", "dvi", "dvb", "dvmin", "dvmax",
+    "cqw", "cqh", "cqi", "cqb", "cqmin", "cqmax"))
+_CSS_KNOWN_UNITS = _CSS_LENGTH_UNITS | frozenset((
+    "%", "deg", "grad", "rad", "turn")) \
+    | _CSS_NON_LENGTH_UNITS
 
 
 def _css_category(unit):
     """The CSS value type of a parsed unit: number,
     percentage, length, angle, or the unit itself for
-    time/frequency/resolution/flex types. Unknown
-    alphabetic units are length units this table does
-    not scale (container/viewport variants); zero is
-    zero in any of them."""
+    time/frequency/resolution/flex types. An unknown
+    unit keeps its own name as its category, so it
+    matches no judged type and the declaration carrying
+    it is dropped as a browser drops it."""
     if unit in ("", "number"):
         return "number"
     if unit == "%":
         return "percentage"
     if unit == "deg":
         return "angle"
-    if unit in _CSS_NON_LENGTH_UNITS:
-        return unit
-    return "length"
+    if unit in _CSS_LENGTH_UNITS:
+        return "length"
+    return unit
+
+
+# Possessive quantifiers: a flood of bare digits (the
+# decoded escape flood) must not backtrack digit by
+# digit looking for a unit that is not there.
+_DIMENSION_TOKEN = re.compile(
+    r"(?<![\w-])[+-]?(?:\d++\.?\d*+|\.\d++)"
+    r"(?:[eE][+-]?\d++)?([a-z%]+)")
+
+
+def _has_unknown_unit(value):
+    """A dimension token in a unit CSS does not define,
+    outside quoted strings, url(...) targets, and hex
+    colors (whose digits are not dimensions). Such a
+    token anywhere in a judged value -- including inside
+    calc() arithmetic the magnitude evaluator cannot
+    judge -- makes the declaration invalid."""
+    if not any(ch.isdigit() for ch in value):
+        return False  # no dimension token at all
+    value = re.sub(r"\"[^\"]*\"|'[^']*'", "", value)
+    value = re.sub(r"url\([^)]*\)", "", value)
+    value = re.sub(r"#[0-9a-f]+", "", value)
+    for match in _DIMENSION_TOKEN.finditer(value):
+        if match.group(1) not in _CSS_KNOWN_UNITS:
+            return True
+    return False
 
 
 def _css_unwrap_calc(value):
@@ -1711,28 +1773,72 @@ def _color_values(value, depth=0):
     return None
 
 
-def _colors_close(first_values, second_values):
-    """Computed RGBA possibilities equal for every
-    scheme: light-dark(red, blue) matches
-    light-dark(#f00, #00f) branch by branch and matches
-    a plain color only when both branches do. Channels
-    compare within a small tolerance covering rounding
-    and cross-space conversion (a color-mix midpoint
-    127.5 against rgb(128,0,128); a lab() spelling of
-    red converted through its D50 white point)."""
-    def close(one, other):
-        return all(abs(one[i] - other[i]) <= 8.0
-                   for i in range(3)) \
-            and abs(one[3] - other[3]) <= 0.01
+def _rgba_close(one, other):
+    """Two computed RGBA colors equal within a small
+    tolerance covering rounding and cross-space
+    conversion (a color-mix midpoint 127.5 against
+    rgb(128,0,128); a lab() spelling of red converted
+    through its D50 white point)."""
+    return all(abs(one[i] - other[i]) <= 8.0
+               for i in range(3)) \
+        and abs(one[3] - other[3]) <= 0.01
 
-    if len(first_values) == len(second_values) > 1:
-        return all(close(one, other) for one, other in
-                   zip(first_values, second_values)) or all(
-            close(one, other) for one in first_values
-            for other in second_values)
-    return all(close(one, other)
-               for one in first_values
-               for other in second_values)
+
+def _composite_over(foreground, background):
+    """A foreground RGBA composited over a background
+    RGBA (source-over): a transparent layer leaves the
+    background, a half-alpha red over red is red, and
+    semi-transparent text over a matching background
+    paints that background color."""
+    fore_alpha, back_alpha = foreground[3], background[3]
+    alpha = fore_alpha + back_alpha * (1 - fore_alpha)
+    if alpha <= 0:
+        return (0.0, 0.0, 0.0, 0.0)
+    return tuple(
+        (foreground[i] * fore_alpha
+         + background[i] * back_alpha * (1 - fore_alpha))
+        / alpha for i in range(3)) + (alpha,)
+
+
+def _scheme_pair(values, scheme=None):
+    """A computed color's possibilities as a
+    (light-scheme, dark-scheme) pair: a plain color is
+    itself in both schemes, light-dark() branches in
+    order, and a declared single color-scheme collapses
+    the pair to the branch it selects (the painted
+    color no longer depends on the reader's scheme).
+    None when the color cannot be computed here."""
+    if not values:
+        return None
+    if len(values) == 1:
+        return (values[0], values[0])
+    if len(values) != 2:
+        return None
+    if scheme == "light":
+        return (values[0], values[0])
+    if scheme == "dark":
+        return (values[1], values[1])
+    return (values[0], values[1])
+
+
+def _colors_close(first_values, second_values):
+    """Computed RGBA possibilities equal in some scheme
+    a reader could be in: light-dark(red, blue) against
+    a red background matches in the light scheme, so
+    equality cannot be ruled out and the pair fails
+    closed, while light-dark(red, blue) against
+    light-dark(blue, red) differs branch by branch in
+    both schemes and is known to differ. The text side
+    is composited over the background side first, so
+    semi-transparent text matching the background hue
+    paints the background color."""
+    first = _scheme_pair(first_values)
+    second = _scheme_pair(second_values)
+    if first is None or second is None:
+        return False
+    return any(
+        _rgba_close(_composite_over(one, other), other)
+        for one, other in zip(first, second))
 
 
 # System colors: their computed values are the UA's,
@@ -1809,19 +1915,27 @@ def _is_currentcolor_identity(value):
         and alpha in (None, "alpha")
 
 
-def _color_pair_judgement(text, background):
+def _color_pair_judgement(text, background,
+                          text_scheme=None,
+                          background_scheme=None):
     """Whether a text color and a background color are
-    the same computed color: True (identical), False
-    (known to differ, or resting on the var()/env()
-    named limit), or None (both present but equality
-    cannot be computed or ruled out here -- the caller
-    fails closed). Equality that needs no computation
-    is judged generically: identical normalized
-    spellings match in any space (lab/oklch/color()/
-    system colors), and a currentcolor background is
-    the text color by definition. Computed colors
-    compare across spaces; system text/background
-    pairs contrast by design."""
+    the same computed color in some scheme a reader
+    could be in: True (identical in a possible scheme),
+    False (known to differ in every scheme, or resting
+    on the var()/env() named limit), or None (both
+    present but equality cannot be computed or ruled
+    out here -- the caller fails closed). A declared
+    single color-scheme on either side selects that
+    side's light-dark() branch; undeclared, either
+    branch matching is a match, since an ancestor or
+    the page may put the reader in that scheme.
+    Equality that needs no computation is judged
+    generically: identical normalized spellings match
+    in any space (lab/oklch/color()/system colors),
+    and a currentcolor background is the text color by
+    definition. Computed colors compare across spaces
+    with the text composited over the background;
+    system text/background pairs contrast by design."""
     text = text.strip().lower()
     background = background.strip().lower()
     if _is_currentcolor_identity(background):
@@ -1839,124 +1953,190 @@ def _color_pair_judgement(text, background):
             else False
     text_values = _color_values(text)
     background_values = _color_values(background)
+    # canvas/canvastext have known scheme values (white
+    # on black swapping by scheme), so they judge as
+    # scheme pairs like light-dark() branches: black
+    # text on a canvas background matches in the dark
+    # scheme unless a declared scheme rules it out.
+    _canvas_values = {
+        "canvas": [(255.0, 255.0, 255.0, 1.0),
+                   (0.0, 0.0, 0.0, 1.0)],
+        "canvastext": [(0.0, 0.0, 0.0, 1.0),
+                       (255.0, 255.0, 255.0, 1.0)],
+    }
+    if text_values is None:
+        text_values = _canvas_values.get(text)
+    if background_values is None:
+        background_values = _canvas_values.get(background)
     if text_values is not None \
             and background_values is not None:
-        return _colors_close(
-            text_values, background_values)
+        text_pair = _scheme_pair(text_values, text_scheme)
+        background_pair = _scheme_pair(
+            background_values, background_scheme)
+        if text_pair is not None \
+                and background_pair is not None:
+            return any(
+                _rgba_close(
+                    _composite_over(one, other), other)
+                for one, other in zip(
+                    text_pair, background_pair))
     if frozenset((text, background)) \
             in _SYSTEM_CONTRAST_PAIRS:
         return False
     if background == "canvas" and text in (
-            "canvastext", "linktext", "visitedtext",
+            "linktext", "visitedtext",
             "activetext", "graytext"):
         return False
-    # A system color against a computed color cannot
-    # match in both color schemes (canvas/canvastext
-    # swap black and white; the others are paired
-    # against their backgrounds), so the pair is known
-    # to differ -- except a light-dark() whose branches
-    # are exactly the system color's two scheme values
-    # in scheme order.
+    # Any other system color against a computed color
+    # is paired against its background by design, so
+    # the pair is known to differ.
     for system, values in (
             (text, background_values),
             (background, text_values)):
-        if system not in _SYSTEM_COLORS \
-                or values is None:
-            continue
-        if system in ("canvas", "canvastext") \
-                and len(values) == 2:
-            black = [(0.0, 0.0, 0.0, 1.0)]
-            white = [(255.0, 255.0, 255.0, 1.0)]
-            branches = (
-                _colors_close(values[:1], black),
-                _colors_close(values[:1], white),
-                _colors_close(values[1:], black),
-                _colors_close(values[1:], white))
-            if branches in ((True, False, False, True),
-                            (False, True, True, False)):
-                light_is_black = branches[0]
-                # canvastext is black in light scheme
-                # and white in dark, canvas the reverse;
-                # either side matches black/white
-                # branches in that scheme order.
-                return light_is_black == (
-                    system == "canvastext")
-        return False
+        if system in _SYSTEM_COLORS \
+                and values is not None:
+            return False
     return None
+
+
+def _component_is(token, categories, allow_none=True):
+    """A single component token of an allowed CSS type
+    (number/percentage/angle/length), judged by its
+    computed type: a plain value, math computing that
+    type, the missing-component keyword none where the
+    grammar allows it, or a var()/env()/calc() resting
+    on the named limit. A component of the wrong type
+    -- hsl saturation without its percent sign, an rgb
+    channel in px, a hue in quux -- cannot be that
+    component, so the declaration carrying it is
+    invalid however plausible its spelling."""
+    token = token.strip()
+    if token == "none":
+        return allow_none
+    if _has_unknown_unit(token):
+        return False
+    part = _css_eval(token)
+    if part is _CSS_INVALID:
+        return False
+    if part is None:
+        return bool(re.search(
+            r"\b(?:var|env|calc)\s*\(", token))
+    magnitude, unit = part
+    if _css_category(unit) in categories:
+        return True
+    # A plain unitless zero is a length; a math number
+    # (unit "number") is not, and no unitless value is
+    # an angle.
+    return unit == "" and magnitude == 0 \
+        and "length" in categories
+
+
+# Predefined color spaces for color() and the
+# interpolation spaces color-mix()/gradients accept.
+_COLOR_SPACES = frozenset((
+    "srgb", "srgb-linear", "display-p3", "a98-rgb",
+    "prophoto-rgb", "rec2020", "xyz", "xyz-d50",
+    "xyz-d65"))
+_INTERPOLATION_SPACES = _COLOR_SPACES | frozenset((
+    "lab", "oklab", "lch", "oklch", "hsl", "hwb"))
 
 
 def _gradient_stops(value):
     """The stop colors of a gradient function, or None
-    when the value is not a well-formed gradient.
-    Direction/shape clauses (to right, 45deg, circle at
-    center) and bare position hints carry no color and
-    are skipped; each stop's color is its first token,
-    positions after it ignored."""
+    when the value is not a well-formed gradient: at
+    least two color stops (a one-stop gradient is
+    invalid and a browser drops it), each stop a color
+    with at most two position components, position
+    hints only between stops, and at most one
+    direction/shape preamble before the first stop
+    (to right, 45deg, circle at center, from 0deg,
+    in oklch longer hue)."""
     function = re.fullmatch(
         r"([a-z][a-z0-9-]*)\((.*)\)",
         value.strip().lower(), re.S)
     if not function \
             or function.group(1) not in _GRADIENT_FUNCTIONS:
         return None
-    stops = []
+    stops, preamble_seen, hint_pending = [], False, False
+    clause_keywords = (
+        "to", "left", "right", "top", "bottom", "center",
+        "circle", "ellipse", "at", "from", "closest-side",
+        "farthest-side", "closest-corner",
+        "farthest-corner", "in", "srgb", "srgb-linear",
+        "display-p3", "a98-rgb", "prophoto-rgb",
+        "rec2020", "lab", "lch", "oklab", "oklch", "hsl",
+        "hwb", "xyz", "xyz-d50", "xyz-d65", "shorter",
+        "longer", "increasing", "decreasing", "hue")
     for part in _split_top_level(function.group(2)):
         tokens = _css_tokens(part)
         if not tokens:
             return None
         first = tokens[0]
         if _is_color_value(first):
+            if len(tokens) > 3 or not all(
+                    _component_is(
+                        token, {"length", "percentage"},
+                        allow_none=False)
+                    for token in tokens[1:]):
+                return None
             stops.append(first)
-        elif all(
-                token in (
-                    "to", "left", "right", "top",
-                    "bottom", "center", "circle",
-                    "ellipse", "at",
-                    "from", "closest-side",
-                    "farthest-side", "closest-corner",
-                    "farthest-corner", "in", "srgb",
-                    "srgb-linear", "display-p3", "lab",
-                    "lch", "oklab", "oklch", "hsl", "hwb",
-                    "xyz", "xyz-d50", "xyz-d65", "shorter",
-                    "longer", "increasing", "decreasing",
-                    "hue")
-                or _css_length(token) is not None
-                or (_css_eval(token) is not None
-                    and _css_eval(token)
-                    is not _CSS_INVALID)
+            hint_pending = False
+        elif len(tokens) == 1 and _component_is(
+                first, {"length", "percentage"},
+                allow_none=False):
+            # A position hint sits between two stops.
+            if not stops or hint_pending:
+                return None
+            hint_pending = True
+        elif not stops and not preamble_seen and all(
+                token in clause_keywords
+                or _component_is(
+                    token, {"length", "percentage",
+                            "angle"}, allow_none=False)
                 for token in tokens):
-            continue  # direction/shape clause or hint
+            # One preamble, with each clause keyword at
+            # most once and no opposing sides together:
+            # "to right 45deg" and "to left right" are
+            # not directions a browser accepts. An angle
+            # needs its unit (a bare number is no angle).
+            if any(tokens.count(word) > 1 for word in (
+                    "to", "in", "at", "from", "circle",
+                    "ellipse")) \
+                    or ("left" in tokens
+                        and "right" in tokens) \
+                    or ("top" in tokens
+                        and "bottom" in tokens) \
+                    or sum(1 for token in tokens
+                           if _component_is(
+                               token, {"angle"},
+                               allow_none=False)) > 1:
+                return None
+            if "to" in tokens and (
+                    tokens[0] != "to" or len(tokens) < 2
+                    or tokens[1] not in (
+                        "left", "right", "top", "bottom")):
+                return None
+            preamble_seen = True
         else:
             return None
-    return stops or None
-
-
-def _gradient_matches_text(text, gradient):
-    """True when every gradient stop matches the text
-    color (the text is that color everywhere on the
-    gradient), False when some stop is known to differ
-    (the text shows over that part), None when a stop
-    cannot be judged and none is known to differ."""
-    stops = _gradient_stops(gradient)
-    if stops is None:
+    if len(stops) < 2 or hint_pending:
         return None
-    judgements = [
-        _color_pair_judgement(text, stop)
-        for stop in stops]
-    if all(judgement is True for judgement in judgements):
-        return True
-    if any(judgement is False for judgement in judgements):
-        return False
-    return None
+    return stops
 
 
 def _is_color_value(value, depth=0):
-    """Whether a value can be a CSS color at all: a
-    named/system/transparent/currentcolor keyword, a
-    hex color, or a color function whose components
-    are numbers, percentages, angles, channel keywords,
-    nested colors, or math. A garbage token (banana)
-    cannot be a color, so a declaration carrying it is
-    invalid and a browser drops it."""
+    """Whether a value can be a CSS color at all, judged
+    by the color grammar's shape -- function arity,
+    legacy comma versus modern space syntax, required
+    percentage/angle component types, known color
+    spaces -- generically, not by spelling. rgb(1,2),
+    rgb(255,0,0,0,0), hsl(0,100,50) without percent
+    signs, and hwb() in comma form cannot be colors, so
+    a declaration carrying one is invalid and a browser
+    drops it; it must never displace an earlier hiding
+    declaration. Nested colors (light-dark branches,
+    color-mix components, a relative color's origin)
+    are judged by the same grammar."""
     value = value.strip().lower()
     if value in _NAMED_COLORS or value in _SYSTEM_COLORS \
             or value in ("transparent", "currentcolor"):
@@ -1969,6 +2149,8 @@ def _is_color_value(value, depth=0):
         r"([a-z][a-z0-9-]*)\((.*)\)", value, re.S)
     if not function \
             or function.group(1) not in _COLOR_FUNCTIONS:
+        return False
+    if _has_unknown_unit(value):
         return False
     if depth >= _MAX_CSS_MATH_DEPTH:
         return True  # downstream judgement fails closed
@@ -1983,51 +2165,141 @@ def _is_color_value(value, depth=0):
     if name == "color-mix":
         parts = _split_top_level(args)
         if parts and parts[0].startswith("in "):
+            words = parts[0].split()
+            if len(words) not in (2, 4) \
+                    or words[1] not in \
+                    _INTERPOLATION_SPACES \
+                    or len(words) == 4 and (
+                        words[2] not in (
+                            "shorter", "longer",
+                            "increasing", "decreasing")
+                        or words[3] != "hue"):
+                return False
             parts = parts[1:]
-        if len(parts) < 2:
+        if len(parts) != 2:
             return False
         for part in parts:
-            colors = [
-                token for token in _css_tokens(part)
-                if not (
-                    _css_eval(token) is not None
-                    and _css_eval(token)
-                    is not _CSS_INVALID
-                    and _css_eval(token)[1] == "%")]
-            if len(colors) != 1 or not _is_color_value(
-                    colors[0], depth + 1):
+            colors = percents = 0
+            for token in _css_tokens(part):
+                if _is_color_value(token, depth + 1):
+                    colors += 1
+                elif _component_is(
+                        token, {"percentage"},
+                        allow_none=False):
+                    percents += 1
+                else:
+                    return False
+            if colors != 1 or percents > 1:
                 return False
         return True
+    # Channel grammar per function: (allowed types,
+    # relative-color channel keyword) per channel.
+    number_percent = {"number", "percentage"}
+    hue = {"number", "angle"}
+    percent_only = {"percentage"}
+    specs = {
+        "rgb": [(number_percent, "r"),
+                (number_percent, "g"),
+                (number_percent, "b")],
+        "rgba": [(number_percent, "r"),
+                 (number_percent, "g"),
+                 (number_percent, "b")],
+        "hsl": [(hue, "h"), (percent_only, "s"),
+                (percent_only, "l")],
+        "hsla": [(hue, "h"), (percent_only, "s"),
+                 (percent_only, "l")],
+        "hwb": [(hue, "h"), (percent_only, "w"),
+                (percent_only, "b")],
+        "lab": [(number_percent, "l"),
+                (number_percent, "a"),
+                (number_percent, "b")],
+        "oklab": [(number_percent, "l"),
+                  (number_percent, "a"),
+                  (number_percent, "b")],
+        "lch": [(number_percent, "l"),
+                (number_percent, "c"), (hue, "h")],
+        "oklch": [(number_percent, "l"),
+                  (number_percent, "c"), (hue, "h")],
+        "color": [(number_percent, keyword)
+                  for keyword in "rgb"],
+        "device-cmyk": [(number_percent, "")
+                        for _ in range(4)],
+    }
+    spec = specs[name]
     main, alpha = _split_color_alpha(args)
-    if alpha is not None and alpha != "alpha" \
-            and _css_number(alpha) is None \
-            and not re.search(
-                r"\b(?:var|env|calc)\s*\(", alpha):
-        return False
+    if alpha == "":
+        return False  # more than one slash
+
+    def alpha_is_valid(allow_none):
+        if alpha is None:
+            return True
+        tokens = _css_tokens(alpha)
+        return len(tokens) == 1 and _component_is(
+            tokens[0], number_percent,
+            allow_none=allow_none)
+
+    comma_parts = _split_top_level(args)
+    if len(comma_parts) > 1:
+        # Legacy comma syntax exists only for rgb/hsl
+        # (and their a-aliases): exactly three channels
+        # and an optional alpha, each a single component,
+        # no slash, no none keyword.
+        if name not in ("rgb", "rgba", "hsl", "hsla") \
+                or alpha is not None \
+                or len(comma_parts) not in (3, 4):
+            return False
+        components = []
+        for part in comma_parts:
+            tokens = _css_tokens(part)
+            if len(tokens) != 1:
+                return False
+            components.append(tokens[0])
+        if not all(
+                _component_is(token, types,
+                              allow_none=False)
+                for token, (types, _) in zip(
+                    components, spec)):
+            return False
+        return len(components) == 3 or _component_is(
+            components[3], number_percent,
+            allow_none=False)
     tokens = _css_tokens(main)
     if tokens and tokens[0] == "from":
-        if len(tokens) < 2 or not _is_color_value(
-                tokens[1], depth + 1):
+        # Relative color: from <origin> [space] channels,
+        # each channel its keyword or a component of the
+        # channel's type; alpha may be the alpha keyword.
+        if name == "device-cmyk" or len(tokens) < 2 \
+                or not _is_color_value(
+                    tokens[1], depth + 1):
             return False
-        tokens = tokens[2:]
+        channels = tokens[2:]
+        if name == "color":
+            if not channels \
+                    or channels[0] not in _COLOR_SPACES:
+                return False
+            channels = channels[1:]
+        if len(channels) != len(spec):
+            return False
+        if not all(
+                token == keyword
+                or name == "color"
+                and token in ("x", "y", "z")
+                or _component_is(token, types)
+                for token, (types, keyword) in zip(
+                    channels, spec)):
+            return False
+        return alpha == "alpha" or alpha_is_valid(True)
     if name == "color":
-        if not tokens or not re.fullmatch(
-                r"[a-z][a-z0-9-]*", tokens[0]):
+        if not tokens or tokens[0] not in _COLOR_SPACES:
             return False
         tokens = tokens[1:]
-    if not tokens:
+    if len(tokens) != len(spec):
         return False
-    for token in tokens:
-        if token in ("none", "r", "g", "b", "h", "s", "l",
-                     "w", "a", "c", "alpha"):
-            continue
-        if re.search(r"\b(?:var|env|calc)\s*\(", token):
-            continue
-        part = _css_eval(token)
-        if part is not None and part is not _CSS_INVALID:
-            continue
+    if not all(
+            _component_is(token, types)
+            for token, (types, _) in zip(tokens, spec)):
         return False
-    return True
+    return alpha_is_valid(True)
 
 
 def _color_alpha_value(value, depth=0):
@@ -2149,7 +2421,22 @@ def _color_alpha_value(value, depth=0):
     return _css_number(alpha)
 
 
-def _color_alpha_is_zero(value):
+def _color_alpha_is_zero(value, scheme=None):
+    """A color fully transparent in the scheme that
+    paints it: a declared single color-scheme selects
+    the light-dark() branch, so
+    light-dark(red, transparent) under color-scheme:
+    dark is transparent, while undeclared it is
+    transparent only when both branches are."""
+    value = value.strip().lower()
+    function = re.fullmatch(
+        r"light-dark\((.*)\)", value, re.S)
+    if function and scheme in ("light", "dark"):
+        parts = _split_top_level(function.group(1))
+        if len(parts) == 2:
+            return _color_alpha_is_zero(
+                parts[0] if scheme == "light" else parts[1],
+                scheme)
     alpha = _color_alpha_value(value)
     return alpha is not None and alpha <= 0
 
@@ -2371,13 +2658,26 @@ def _numeric_value_is_valid(value, categories,
     """A numeric judged value of an allowed type:
     a number/percentage/length/angle or math computing
     one. A garbage token, a value of the wrong type
-    (opacity:0px, font-size:min(0,0)), or mixed-type
-    math cannot be a value of the property."""
-    if re.search(r"\bcalc\s*\(", value):
-        return True  # calc() arithmetic: named limit
-    part = _css_eval(value)
-    if part is None or part is _CSS_INVALID:
+    (opacity:0px, font-size:min(0,0)), an unknown unit
+    (font-size:12quux, even inside calc() arithmetic),
+    or mixed-type math cannot be a value of the
+    property. calc() arithmetic beyond a single term
+    rests on the named limit and is accepted when its
+    units are at least real."""
+    function = re.match(r"([a-z][a-z0-9-]*)\(", value)
+    if function and function.group(1) not in \
+            _CSS_MATH_FUNCTIONS \
+            and function.group(1) not in (
+                "calc", "var", "env"):
+        return False  # a gradient/url/color is no number
+    if _has_unknown_unit(value):
         return False
+    part = _css_eval(value)
+    if part is _CSS_INVALID:
+        return False
+    if part is None:
+        return bool(re.search(
+            r"\b(?:var|env|calc)\s*\(", value))
     magnitude, unit = part
     if _css_category(unit) not in categories:
         # A plain unitless zero is a length/percentage;
@@ -2388,17 +2688,188 @@ def _numeric_value_is_valid(value, categories,
     return not nonnegative or magnitude >= 0
 
 
+def _function_arg_tokens(args, comma):
+    """A function's argument tokens under its separator
+    grammar, or None when the shape is wrong: comma
+    functions (transform) take comma-separated single
+    components -- scale(1 1) is invalid -- and space
+    functions (clip-path, filter) take space-separated
+    components with no top-level comma."""
+    if comma:
+        tokens = []
+        for part in _split_top_level(args):
+            part_tokens = _css_tokens(part)
+            if len(part_tokens) != 1:
+                return None
+            tokens.append(part_tokens[0])
+        return tokens
+    if len(_split_top_level(args)) > 1:
+        return None
+    return _css_tokens(args)
+
+
+def _position_is_valid(tokens):
+    """A <position> of one to four tokens: side/center
+    keywords and length/percentage offsets, opposing
+    sides never together, offsets only after a side in
+    the three/four-token forms (circle(1px at left
+    10px top)), at most two bare lengths."""
+    sides = ("left", "right", "top", "bottom", "center")
+    if not 1 <= len(tokens) <= 4:
+        return False
+    if not all(
+            token in sides
+            or _numeric_value_is_valid(
+                token, {"length", "percentage"})
+            for token in tokens):
+        return False
+    if "left" in tokens and "right" in tokens \
+            or "top" in tokens and "bottom" in tokens:
+        return False
+    if len(tokens) <= 2:
+        return sum(
+            1 for token in tokens
+            if token not in sides) <= 2
+    # Three/four tokens: side [offset] side [offset].
+    index = 0
+    for _ in range(2):
+        if index >= len(tokens) \
+                or tokens[index] not in sides[:-1]:
+            return False
+        index += 1
+        if index < len(tokens) \
+                and tokens[index] not in sides:
+            index += 1
+    return index == len(tokens)
+
+
+def _radius_is_valid(tokens):
+    """A border-radius clause after round: one to four
+    length/percentage radii, optionally a slash and
+    one to four more."""
+    groups = [[]]
+    for token in tokens:
+        for piece in token.split("/"):
+            if piece:
+                groups[-1].append(piece)
+            if token.endswith("/") or "/" in token:
+                groups.append([])
+        if "/" in token and not token.endswith("/"):
+            groups.pop()
+    groups = [group for group in groups if group]
+    if not 1 <= len(groups) <= 2:
+        return False
+    return all(
+        1 <= len(group) <= 4 and all(
+            _numeric_value_is_valid(
+                token, {"length", "percentage"},
+                nonnegative=True)
+            for token in group)
+        for group in groups)
+
+
+def _clip_shape_is_valid(name, args):
+    """One basic-shape function's grammar shape:
+    argument count and component types per shape, so
+    circle(1px 2px 3px), ellipse(1px), inset with five
+    sides, and a two-point polygon are invalid and a
+    browser drops them. path()/shape() geometry fails
+    closed downstream, so only path()'s quoted-string
+    shape is checked here."""
+    length_percent = {"length", "percentage"}
+    if name == "path":
+        parts = _split_top_level(args)
+        if len(parts) == 2 \
+                and parts[0] in ("evenodd", "nonzero"):
+            parts = parts[1:]
+        return len(parts) == 1 and len(parts[0]) >= 2 \
+            and parts[0][0] in "\"'" \
+            and parts[0][-1] == parts[0][0]
+    if name == "shape":
+        return bool(args.strip())
+    if name == "polygon":
+        parts = _split_top_level(args)
+        if parts and parts[0] in ("evenodd", "nonzero"):
+            parts = parts[1:]
+        if len(parts) < 3:
+            return False
+        for part in parts:
+            tokens = _css_tokens(part)
+            if len(tokens) != 2 or not all(
+                    _numeric_value_is_valid(
+                        token, length_percent)
+                    for token in tokens):
+                return False
+        return True
+    tokens = _function_arg_tokens(args, comma=False)
+    if tokens is None:
+        return False
+    if name in ("inset", "rect", "xywh"):
+        if "round" in tokens:
+            split = tokens.index("round")
+            sides, radius = tokens[:split], \
+                tokens[split + 1:]
+            if not radius or not _radius_is_valid(radius):
+                return False
+        else:
+            sides = tokens
+        if name == "inset":
+            return 1 <= len(sides) <= 4 and all(
+                _numeric_value_is_valid(
+                    token, length_percent)
+                for token in sides)
+        if len(sides) != 4:
+            return False
+        if name == "rect":
+            return all(
+                token == "auto"
+                or _numeric_value_is_valid(
+                    token, length_percent)
+                for token in sides)
+        return all(
+            _numeric_value_is_valid(
+                token, length_percent,
+                nonnegative=index >= 2)
+            for index, token in enumerate(sides))
+    if name in ("circle", "ellipse"):
+        if "at" in tokens:
+            split = tokens.index("at")
+            radii, position = tokens[:split], \
+                tokens[split + 1:]
+            if not _position_is_valid(position):
+                return False
+        else:
+            radii = tokens
+        if name == "circle":
+            return len(radii) <= 1 and all(
+                token in ("closest-side", "farthest-side")
+                or _numeric_value_is_valid(
+                    token, length_percent,
+                    nonnegative=True)
+                for token in radii)
+        return len(radii) in (0, 2) and all(
+            token in ("closest-side", "farthest-side")
+            or _numeric_value_is_valid(
+                token, length_percent, nonnegative=True)
+            for token in radii)
+    return False
+
+
 def _declaration_is_valid(prop, value):
     """Whether a declaration's value can be a value of
     its property, judged by the property's value
-    grammar (keyword set, numeric type, color, function
-    geometry), generically -- not by spelling. A
-    browser drops an invalid declaration, so it must
-    not displace an earlier valid one in the cascade:
-    opacity:0;opacity:banana stays invisible, as does
-    display:none;display:banana or an empty value.
-    Only judged properties are checked; anything else
-    is accepted untouched, and valid CSS-wide keywords
+    grammar shape -- keyword set and arity, numeric
+    type and known units, color function arity and
+    component types, transform/clip/filter function
+    arity and argument types -- generically, not by
+    spelling. A browser drops an invalid declaration,
+    so it must not displace an earlier valid one in
+    the cascade: opacity:0;opacity:banana stays
+    invisible, as do display:none;display:block block
+    block, font-size:0;font-size:12quux, and
+    transform:scale(0);transform:scale(1,2,3). Only
+    judged properties are checked; anything else is
+    accepted untouched, and valid CSS-wide keywords
     and var()/env() keep their current reading."""
     if not value:
         return False
@@ -2437,20 +2908,57 @@ def _declaration_is_valid(prop, value):
     }
     if prop in keyword_props:
         return value in keyword_props[prop]
+    if prop == "color-scheme":
+        tokens = value.split()
+        if tokens == ["normal"]:
+            return True
+        schemes = [token for token in tokens
+                   if token != "only"]
+        return bool(schemes) \
+            and tokens.count("only") <= 1 \
+            and len(set(schemes)) == len(schemes) \
+            and all(re.fullmatch(
+                r"--[a-z0-9-]+|[a-z][a-z0-9-]*", token)
+                for token in schemes)
     if prop == "display":
-        return all(token in (
-            "none", "block", "inline", "inline-block",
-            "flex", "inline-flex", "grid", "inline-grid",
-            "flow-root", "contents", "list-item",
-            "table", "inline-table", "table-row",
-            "table-cell", "table-column",
-            "table-row-group", "table-header-group",
-            "table-footer-group", "table-column-group",
-            "table-caption", "ruby", "ruby-base",
-            "ruby-text", "ruby-base-container",
-            "ruby-text-container", "run-in", "flow")
-            or token.startswith("-")
-            for token in value.split())
+        # Keyword arity is the grammar: one keyword, an
+        # outside/inside pair, or a list-item triple --
+        # never display:block block block.
+        tokens = value.split()
+        if len(tokens) == 1:
+            return tokens[0] in (
+                "none", "contents", "block", "inline",
+                "run-in", "flow", "flow-root", "flex",
+                "grid", "ruby", "table", "list-item",
+                "inline-block", "inline-flex",
+                "inline-grid", "inline-table",
+                "table-row", "table-cell", "table-column",
+                "table-row-group", "table-header-group",
+                "table-footer-group",
+                "table-column-group", "table-caption",
+                "ruby-base", "ruby-text",
+                "ruby-base-container",
+                "ruby-text-container") \
+                or tokens[0].startswith("-")
+        outside = ("block", "inline", "run-in")
+        inside = ("flow", "flow-root", "table", "flex",
+                  "grid", "ruby")
+        if len(tokens) == 2:
+            return tokens[0] in outside \
+                and tokens[1] in inside \
+                or "list-item" in tokens and all(
+                    token in outside + (
+                        "flow", "flow-root", "list-item")
+                    for token in tokens) \
+                and sum(token in outside
+                        for token in tokens) <= 1
+        if len(tokens) == 3:
+            return tokens.count("list-item") == 1 \
+                and sum(token in outside
+                        for token in tokens) == 1 \
+                and sum(token in ("flow", "flow-root")
+                        for token in tokens) == 1
+        return False
     if prop in ("opacity", "zoom"):
         return value == "normal" and prop == "zoom" \
             or _numeric_value_is_valid(
@@ -2461,7 +2969,8 @@ def _declaration_is_valid(prop, value):
     if prop == "fill":
         return value in ("none", "context-fill",
                          "context-stroke") \
-            or value.startswith("url(") \
+            or len(_css_tokens(value)) == 1 \
+            and value.startswith("url(") \
             or _is_color_value(value)
     if prop == "font-size":
         return value in (
@@ -2473,65 +2982,87 @@ def _declaration_is_valid(prop, value):
                 nonnegative=True)
     if prop in ("width", "height", "min-width",
                 "min-height", "max-width", "max-height"):
-        return value in (
-            "auto", "none", "min-content", "max-content",
-            "fit-content", "stretch") \
-            or value.startswith("fit-content(") \
-            or _numeric_value_is_valid(
-                value, {"length", "percentage"},
+        if value in (
+                "auto", "none", "min-content",
+                "max-content", "fit-content", "stretch"):
+            return True
+        fit = re.fullmatch(r"fit-content\((.*)\)", value)
+        if fit:
+            return _numeric_value_is_valid(
+                fit.group(1).strip(),
+                {"length", "percentage"},
                 nonnegative=True)
+        return _numeric_value_is_valid(
+            value, {"length", "percentage"},
+            nonnegative=True)
     if prop in ("left", "top", "right", "bottom",
                 "margin-left", "margin-right",
                 "margin-top", "margin-bottom",
                 "padding-left", "padding-right",
                 "padding-top", "padding-bottom"):
         return value == "auto" \
+            and not prop.startswith("padding") \
             or _numeric_value_is_valid(
-                value, {"length", "percentage"})
+                value, {"length", "percentage"},
+                nonnegative=prop.startswith("padding"))
+    if prop == "line-height":
+        return value == "normal" \
+            or _numeric_value_is_valid(
+                value, {"number", "length", "percentage"},
+                nonnegative=True)
     if prop == "text-indent":
         tokens = value.split()
-        return bool(tokens) and all(
-            token in ("hanging", "each-line")
-            or _numeric_value_is_valid(
-                token, {"length", "percentage"})
-            for token in tokens)
+        lengths = [token for token in tokens
+                   if token not in ("hanging", "each-line")]
+        return bool(tokens) and len(lengths) == 1 \
+            and tokens.count("hanging") <= 1 \
+            and tokens.count("each-line") <= 1 \
+            and _numeric_value_is_valid(
+                lengths[0], {"length", "percentage"})
     if prop == "clip-path":
-        if value == "none" or value.startswith("url("):
+        if value == "none":
             return True
-        for token in _css_tokens(value):
+        tokens = _css_tokens(value)
+        if len(tokens) == 1 and tokens[0].startswith(
+                "url("):
+            return True
+        shapes = boxes = 0
+        for token in tokens:
             if token in ("content-box", "padding-box",
                          "border-box", "margin-box",
                          "fill-box", "stroke-box",
                          "view-box"):
+                boxes += 1
                 continue
             functions = _css_functions(token)
             if len(functions) != 1 or functions[0][0] \
                     not in ("inset", "circle", "ellipse",
                             "polygon", "path", "rect",
-                            "xywh", "shape"):
+                            "xywh", "shape") \
+                    or not _clip_shape_is_valid(
+                        *functions[0]):
                 return False
-            name, args = functions[0]
-            if name in ("path", "shape"):
-                continue
-            if not all(
-                    arg in ("round", "evenodd", "nonzero",
-                            "at", "center", "left",
-                            "right", "top", "bottom")
-                    or _numeric_value_is_valid(
-                        arg, {"length", "percentage"})
-                    for arg in _css_tokens(args)):
-                return False
-        return True
+            shapes += 1
+        return shapes == 1 and boxes <= 1
     if prop == "clip":
         if value == "auto":
             return True
         functions = _css_functions(value)
-        return len(functions) == 1 \
-            and functions[0][0] == "rect" and all(
+        if len(functions) != 1 \
+                or functions[0][0] != "rect" \
+                or len(_css_tokens(value)) != 1:
+            return False
+        tokens = _function_arg_tokens(
+            functions[0][1], comma=True)
+        if tokens is None:
+            tokens = _function_arg_tokens(
+                functions[0][1], comma=False)
+        return tokens is not None and len(tokens) == 4 \
+            and all(
                 token == "auto"
                 or _numeric_value_is_valid(
                     token, {"length", "percentage"})
-                for token in _css_tokens(functions[0][1]))
+                for token in tokens)
     if prop == "transform":
         if value == "none":
             return True
@@ -2540,42 +3071,106 @@ def _declaration_is_valid(prop, value):
                 token for token in _css_tokens(value)
                 if "(" in token]:
             return False
-        return all(
-            name in ("matrix", "matrix3d", "translate",
-                     "translatex", "translatey",
-                     "translatez", "translate3d",
-                     "scale", "scalex", "scaley",
-                     "scalez", "scale3d", "rotate",
-                     "rotatex", "rotatey", "rotatez",
-                     "rotate3d", "skew", "skewx",
-                     "skewy", "perspective")
-            and all(
-                _numeric_value_is_valid(
-                    token, {"number", "percentage",
-                            "length", "angle"})
-                for token in _css_tokens(args))
-            for name, args in functions)
+        number = {"number"}
+        number_percent = {"number", "percentage"}
+        length = {"length"}
+        length_percent = {"length", "percentage"}
+        angle = {"angle"}
+        # (minimum arguments, argument types by position)
+        specs = {
+            "matrix": (6, [number] * 6),
+            "matrix3d": (16, [number] * 16),
+            "translate": (1, [length_percent] * 2),
+            "translatex": (1, [length_percent]),
+            "translatey": (1, [length_percent]),
+            "translatez": (1, [length]),
+            "translate3d": (3, [length_percent,
+                                length_percent, length]),
+            "scale": (1, [number_percent] * 2),
+            "scalex": (1, [number_percent]),
+            "scaley": (1, [number_percent]),
+            "scalez": (1, [number_percent]),
+            "scale3d": (3, [number_percent] * 3),
+            "rotate": (1, [angle]),
+            "rotatex": (1, [angle]),
+            "rotatey": (1, [angle]),
+            "rotatez": (1, [angle]),
+            "rotate3d": (4, [number, number, number,
+                             angle]),
+            "skew": (1, [angle] * 2),
+            "skewx": (1, [angle]),
+            "skewy": (1, [angle]),
+            "perspective": (1, [length]),
+        }
+        for name, args in functions:
+            if name not in specs:
+                return False
+            minimum, types = specs[name]
+            tokens = _function_arg_tokens(args, comma=True)
+            if tokens is None \
+                    or not minimum <= len(tokens) \
+                    <= len(types):
+                return False
+            if name == "perspective" \
+                    and tokens == ["none"]:
+                continue
+            if not all(
+                    _numeric_value_is_valid(
+                        token, allowed,
+                        nonnegative=name == "perspective")
+                    for token, allowed in zip(
+                        tokens, types)):
+                return False
+        return True
     if prop in ("filter", "backdrop-filter"):
         if value == "none":
             return True
         functions = _css_functions(value)
-        if not functions:
+        if not functions or _css_tokens(value) != [
+                token for token in _css_tokens(value)
+                if "(" in token]:
             return False
         for name, args in functions:
             if name == "url":
                 continue
-            if name not in (
-                    "blur", "brightness", "contrast",
-                    "drop-shadow", "grayscale",
-                    "hue-rotate", "invert", "opacity",
-                    "saturate", "sepia"):
+            tokens = _function_arg_tokens(
+                args, comma=False)
+            if tokens is None:
                 return False
-            if not all(
-                    _is_color_value(token)
-                    or _numeric_value_is_valid(
-                        token, {"number", "percentage",
-                                "length", "angle"})
-                    for token in _css_tokens(args)):
+            if name == "drop-shadow":
+                lengths = [token for token in tokens
+                            if not _is_color_value(token)]
+                colors = len(tokens) - len(lengths)
+                if colors > 1 \
+                        or not 2 <= len(lengths) <= 3 \
+                        or not all(
+                            _numeric_value_is_valid(
+                                token, {"length"})
+                            for token in lengths):
+                    return False
+                continue
+            specs = {
+                "blur": ({"length"}, True),
+                "brightness": ({"number", "percentage"},
+                               True),
+                "contrast": ({"number", "percentage"},
+                             True),
+                "grayscale": ({"number", "percentage"},
+                              True),
+                "invert": ({"number", "percentage"}, True),
+                "opacity": ({"number", "percentage"},
+                            True),
+                "saturate": ({"number", "percentage"},
+                             True),
+                "sepia": ({"number", "percentage"}, True),
+                "hue-rotate": ({"angle"}, False),
+            }
+            if name not in specs or len(tokens) != 1:
+                return False
+            categories, nonnegative = specs[name]
+            if not _numeric_value_is_valid(
+                    tokens[0], categories,
+                    nonnegative=nonnegative):
                 return False
         return True
     if prop == "scale":
@@ -2586,20 +3181,35 @@ def _declaration_is_valid(prop, value):
                 for token in _css_tokens(value))
     if prop == "rotate":
         tokens = _css_tokens(value)
-        return value == "none" or bool(tokens) and all(
-            token in ("x", "y", "z")
-            or _numeric_value_is_valid(token, {"angle"})
-            for token in tokens)
+        if value == "none":
+            return True
+        if len(tokens) == 1:
+            return _numeric_value_is_valid(
+                tokens[0], {"angle"})
+        if len(tokens) == 2:
+            return tokens[0] in ("x", "y", "z") \
+                and _numeric_value_is_valid(
+                    tokens[1], {"angle"})
+        return len(tokens) == 4 and all(
+            _numeric_value_is_valid(token, {"number"})
+            for token in tokens[:3]) \
+            and _numeric_value_is_valid(
+                tokens[3], {"angle"})
     if prop == "translate":
-        return value == "none" or 1 <= len(
-            _css_tokens(value)) <= 3 and all(
+        tokens = _css_tokens(value)
+        return value == "none" \
+            or 1 <= len(tokens) <= 3 and all(
                 _numeric_value_is_valid(
-                    token, {"length", "percentage"})
-                for token in _css_tokens(value))
+                    token,
+                    {"length"} if index == 2
+                    else {"length", "percentage"})
+                for index, token in enumerate(tokens))
     if prop == "background-image":
         for layer in _split_top_level(value):
             if layer == "none":
                 continue
+            if len(_css_tokens(layer)) != 1:
+                return False
             functions = _css_functions(layer)
             if len(functions) != 1:
                 return False
@@ -2615,29 +3225,38 @@ def _declaration_is_valid(prop, value):
     if prop == "background":
         layers = _split_top_level(value)
         for layer_index, layer in enumerate(layers):
+            colors = images = repeats = attachments = 0
+            boxes = slashes = 0
             for token in _css_tokens(layer):
-                if _is_color_value(token) \
-                        and layer_index < len(layers) - 1:
-                    # A color is only allowed in the
-                    # final layer; elsewhere the whole
-                    # shorthand is invalid.
-                    return False
                 if token == "/":
+                    slashes += 1
                     continue
-                if _is_color_value(token) \
-                        or token in (
-                            "repeat-x", "repeat-y",
-                            "repeat", "no-repeat", "space",
-                            "round", "scroll", "fixed",
-                            "local", "border-box",
-                            "padding-box", "content-box",
-                            "text", "center", "top",
-                            "bottom", "left", "right",
-                            "cover", "contain", "auto",
-                            "none") \
-                        or _numeric_value_is_valid(
-                            token, {"length",
-                                    "percentage"}):
+                if _is_color_value(token):
+                    colors += 1
+                    continue
+                if token in ("repeat-x", "repeat-y"):
+                    repeats += 2
+                    continue
+                if token in ("repeat", "no-repeat",
+                             "space", "round"):
+                    repeats += 1
+                    continue
+                if token in ("scroll", "fixed", "local"):
+                    attachments += 1
+                    continue
+                if token in ("border-box", "padding-box",
+                             "content-box", "text"):
+                    boxes += 1
+                    continue
+                if token in ("center", "top", "bottom",
+                             "left", "right", "cover",
+                             "contain", "auto"):
+                    continue
+                if token == "none":
+                    images += 1
+                    continue
+                if _numeric_value_is_valid(
+                        token, {"length", "percentage"}):
                     continue
                 functions = _css_functions(token)
                 if len(functions) == 1 and (
@@ -2649,16 +3268,32 @@ def _declaration_is_valid(prop, value):
                             "url", "image", "image-set",
                             "cross-fade", "element",
                             "paint")):
+                    images += 1
                     continue
-                if "/" in token and all(
-                        part in ("center", "top", "bottom",
-                                 "left", "right", "cover",
-                                 "contain", "auto")
-                        or _numeric_value_is_valid(
-                            part, {"length",
-                                   "percentage"})
-                        for part in token.split("/")):
-                    continue
+                if "/" in token and "(" not in token:
+                    slashes += token.count("/")
+                    if all(
+                            part in ("center", "top",
+                                     "bottom", "left",
+                                     "right", "cover",
+                                     "contain", "auto")
+                            or _numeric_value_is_valid(
+                                part, {"length",
+                                       "percentage"})
+                            for part in token.split("/")):
+                        continue
+                return False
+            # One image and (in the final layer) one
+            # color per layer, one attachment, at most
+            # two repeat/box keywords and one
+            # position/size slash: background:blue green
+            # and background:none none are invalid.
+            if images > 1 or repeats > 2 \
+                    or attachments > 1 or boxes > 2 \
+                    or slashes > 1 \
+                    or colors > (
+                        1 if layer_index
+                        == len(layers) - 1 else 0):
                 return False
         return True
     return True
@@ -2801,13 +3436,16 @@ def _effective_declarations(style, direction=None):
         elif prop == "background":
             if declare("background", value, is_important):
                 # The shorthand resets both longhands:
-                # the topmost layer's image (gradient,
-                # url, or none) and the final layer's
-                # color (or transparent), in whatever
-                # spelling carries them.
+                # every layer's image (gradient, url, or
+                # none, top layer first as the longhand
+                # lists them) and the final layer's color
+                # (or transparent), in whatever spelling
+                # carries them, so lower layers compose
+                # under transparent upper ones.
                 layers = _split_top_level(value)
-                image = "none"
+                images = []
                 for layer in layers:
+                    image = "none"
                     for token in _css_tokens(layer):
                         functions = _css_functions(token)
                         if functions and functions[0][0] \
@@ -2819,15 +3457,14 @@ def _effective_declarations(style, direction=None):
                                     "element(", "paint(")):
                             image = token
                             break
-                    if image != "none":
-                        break
+                    images.append(image)
                 color = "transparent"
                 for token in _css_tokens(layers[-1]):
                     if _is_color_value(token):
                         color = token
                         break
-                declare("background-image", image,
-                        is_important)
+                declare("background-image",
+                        ", ".join(images), is_important)
                 declare("background-color", color,
                         is_important)
         elif prop == "font":
@@ -2837,14 +3474,22 @@ def _effective_declarations(style, direction=None):
             # weight keywords, before the family.
             tokens = _css_tokens(value)
             for index, token in enumerate(tokens):
-                size = token.partition("/")[0]
+                size, slash, line_height = \
+                    token.partition("/")
                 length = _css_length(size)
+                if slash and not _declaration_is_valid(
+                        "line-height", line_height):
+                    # An invalid line-height invalidates
+                    # the whole shorthand; it resets
+                    # nothing.
+                    break
                 if (length is not None and (
                         length[0] == 0 or length[1])
                         or size in (
                             "xx-small", "x-small", "small",
                             "medium", "large", "x-large",
-                            "xx-large", "xxx-large")) \
+                            "xx-large", "xxx-large",
+                            "smaller", "larger")) \
                         and index + 1 < len(tokens) \
                         and all(
                             before in (
@@ -2861,6 +3506,9 @@ def _effective_declarations(style, direction=None):
                             or before.isdigit()
                             for before in tokens[:index]):
                     declare("font-size", size, is_important)
+                    if slash:
+                        declare("line-height", line_height,
+                                is_important)
                     break
         else:
             declare(prop, value, is_important)
@@ -2873,12 +3521,162 @@ def _effective_declarations(style, direction=None):
     return effective
 
 
+def _color_surface_entry(value, scheme=None):
+    """A color as a (light-scheme, dark-scheme) pair of
+    surface entries: computed RGBA where the color can
+    be computed (canvas/canvastext by their scheme
+    values), else the branch spelling for identity
+    judgement. A declared single color-scheme collapses
+    the pair to the branch it selects, so a backdrop
+    painted under one scheme keeps that color for a
+    descendant that declares the other."""
+    value = value.strip().lower()
+    values = _color_values(value)
+    if values is None:
+        values = {
+            "canvas": [(255.0, 255.0, 255.0, 1.0),
+                       (0.0, 0.0, 0.0, 1.0)],
+            "canvastext": [(0.0, 0.0, 0.0, 1.0),
+                           (255.0, 255.0, 255.0, 1.0)],
+        }.get(value)
+    if values is not None:
+        pair = _scheme_pair(values, scheme)
+        if pair is not None:
+            return pair
+    function = re.fullmatch(
+        r"light-dark\((.*)\)", value, re.S)
+    if function:
+        parts = _split_top_level(function.group(1))
+        if len(parts) == 2:
+            entries = tuple(
+                _color_surface_entry(part, scheme)[0]
+                if scheme in ("light", "dark")
+                else ("spelling", part)
+                for part in parts)
+            if scheme == "light":
+                return (entries[0], entries[0])
+            if scheme == "dark":
+                return (entries[1], entries[1])
+            return entries
+    return (("spelling", value), ("spelling", value))
+
+
+def _entry_alpha(entry):
+    """A surface entry's alpha when known: computed
+    entries carry it, spellings judge it generically."""
+    if isinstance(entry[0], str):
+        return _color_alpha_value(entry[1])
+    return entry[3]
+
+
+def _composite_entry(foreground, background):
+    """One surface entry composited over another:
+    computed colors composite by alpha (a transparent
+    layer leaves what is beneath, half-alpha red over
+    red is red); a spelling layer covers only when its
+    alpha is known to be zero or one, else the
+    composite cannot be computed and is an unknown
+    spelling that fails closed downstream."""
+    fore_alpha = _entry_alpha(foreground)
+    if fore_alpha is not None and fore_alpha <= 0:
+        return background
+    if fore_alpha is not None and fore_alpha >= 1:
+        return foreground
+    if isinstance(foreground[0], str) \
+            or isinstance(background[0], str):
+        back_alpha = _entry_alpha(background)
+        if back_alpha is not None and back_alpha <= 0:
+            return foreground
+        return ("spelling", "")
+    return _composite_over(foreground, background)
+
+
+def _composite_surface(foreground, background):
+    """A foreground surface (a color, or a gradient's
+    stops) composited over the surface beneath it, as
+    a list of (light, dark) stop pairs. Either side may
+    be None (nothing declared beneath/above) or the
+    "unknown" image surface, which clears judgement
+    unless an opaque layer covers it. Gradient stops
+    compose pairwise -- the layers' positions are
+    independent, so every pairing can occur where text
+    sits -- with duplicates collapsed and a bound past
+    which the composite fails closed as unknown rather
+    than multiplying out a flood."""
+    if foreground is None:
+        return background
+    if foreground == "unknown":
+        return "unknown"
+    if background is None:
+        return list(dict.fromkeys(foreground))
+    foreground = list(dict.fromkeys(foreground))
+    if background == "unknown":
+        if all(_entry_alpha(entry) is not None
+               and _entry_alpha(entry) >= 1
+               for stop in foreground for entry in stop):
+            return foreground
+        return "unknown"
+    background = list(dict.fromkeys(background))
+    if len(foreground) * len(background) > 8192:
+        return [(("spelling", ""), ("spelling", ""))]
+    stops = []
+    for fore_stop in foreground:
+        for back_stop in background:
+            stops.append(tuple(
+                _composite_entry(fore, back)
+                for fore, back in zip(
+                    fore_stop, back_stop)))
+    return list(dict.fromkeys(stops))
+
+
+def _resolve_font_size(value, inherited, line_height):
+    """A font-size resolved against the inherited size
+    it is relative to: em/ex/ch/cap/ic and percentages
+    take the inherited font as their basis (lh takes
+    the line-height, itself font-relative unless an
+    absolute length is declared), so 2em and 200% of
+    an inherited zero are zero, in math functions too
+    (min(2em, 12px) of zero is zero, max(2em, 12px)
+    is 12px). Absolute sizes (12px, 1rem, medium)
+    restore visibility over an inherited zero and are
+    returned untouched, as is any size over a nonzero
+    or unknown inherited basis."""
+    if inherited is None \
+            or not _is_zero_length(inherited):
+        return value
+    if value in ("smaller", "larger"):
+        return "0px"
+    if re.search(r"\b(?:var|env)\s*\(", value):
+        return value
+    line_basis_absolute = False
+    if line_height is not None:
+        length = _css_length(line_height)
+        line_basis_absolute = length is not None \
+            and length[0] != 0 \
+            and length[1] not in ("%", "")
+    relative = {"em", "ex", "ch", "cap", "ic", "%"}
+    if not line_basis_absolute:
+        relative.add("lh")
+
+    def substitute(match):
+        return "0px" if match.group(2) in relative \
+            else match.group(0)
+
+    return re.sub(
+        r"([+-]?(?:\d+\.?\d*|\.\d+)"
+        r"(?:[eE][+-]?\d+)?)"
+        r"(rem|rex|rch|rcap|ric|rlh|em|ex|ch|cap|ic|lh|%)"
+        r"(?![a-z])",
+        substitute, value)
+
+
 def _inherited_state():
     """The judged properties that inherit down the
-    element stack, plus the backdrop (the background
-    showing behind the text: an element's own
-    background, else the nearest ancestor's, since a
-    transparent background lets it show through).
+    element stack, plus the backdrop surface showing
+    behind the text (an element's own background
+    composited over its ancestors', since transparent
+    and semi-transparent layers let what is beneath
+    show through) and the declared color-scheme.
     _hides caches whether text in this state renders
     invisibly, so the scan does not recompute it per
     text chunk."""
@@ -2887,27 +3685,42 @@ def _inherited_state():
         "text-fill-color": None, "fill": None,
         "font-size": None, "direction": None,
         "text-indent": None, "backdrop": None,
+        "color-scheme": None, "line-height": None,
         "_hides": False,
     }
+
+
+def _entry_spelling(entry):
+    """A surface entry as a color spelling for pair
+    judgement: its own spelling, or an rgb() spelling
+    of its computed color."""
+    if isinstance(entry[0], str):
+        return entry[1]
+    return "rgb({} {} {} / {})".format(*entry)
 
 
 def _compute_state_hides(state):
     """Whether text carrying this inherited state is
     invisible by an inherited judged property:
     visibility, the painted text color (text-fill
-    over color) transparent or identical to the
-    backdrop behind it, zero font-size, or a far
+    over color) transparent in its scheme or identical
+    to the backdrop surface behind it in some scheme
+    a reader could be in, zero font-size, or a far
     text-indent. A child overriding the property
     restores visibility, so this is judged per element
-    state, never as an absolute ancestor effect."""
+    state, never as an absolute ancestor effect. A
+    gradient backdrop shows the text where any stop
+    differs in that scheme; an uncomputable stop pair
+    cannot be ruled out and fails closed."""
     if state["visibility"] in ("hidden", "collapse"):
         return True
     painted = state["text-fill-color"] or state["color"]
-    if painted is not None \
-            and _color_alpha_is_zero(painted):
+    if painted is not None and _color_alpha_is_zero(
+            painted, state["color-scheme"]):
         return True
     if state["fill"] is not None \
-            and _color_alpha_is_zero(state["fill"]):
+            and _color_alpha_is_zero(
+                state["fill"], state["color-scheme"]):
         return True
     if state["font-size"] is not None \
             and _is_zero_length(state["font-size"]):
@@ -2917,21 +3730,36 @@ def _compute_state_hides(state):
             for token in _css_tokens(state["text-indent"])):
         return True
     backdrop = state["backdrop"]
-    if backdrop is not None:
+    if isinstance(backdrop, list) and backdrop:
         # No declared color paints in the initial
-        # canvastext, so a canvastext backdrop hides
-        # default text in either scheme.
-        painted = painted or "canvastext"
-        if _gradient_stops(backdrop) is not None:
-            judgement = _gradient_matches_text(
-                painted, backdrop)
-        else:
-            judgement = _color_pair_judgement(
-                painted, backdrop)
-        # An uncomputable text/background pair fails
-        # closed: equality cannot be ruled out.
-        if judgement is not False:
-            return True
+        # canvastext, judged by its scheme values.
+        painted_stop = _color_surface_entry(
+            painted or "canvastext",
+            state["color-scheme"])
+        for index in (0, 1):
+            differs = False
+            for stop in backdrop:
+                text_entry = painted_stop[index]
+                back_entry = stop[index]
+                if not isinstance(text_entry[0], str) \
+                        and not isinstance(
+                            back_entry[0], str):
+                    judgement = _rgba_close(
+                        _composite_over(
+                            text_entry, back_entry),
+                        back_entry)
+                elif text_entry == ("spelling", "") \
+                        or back_entry == ("spelling", ""):
+                    judgement = None
+                else:
+                    judgement = _color_pair_judgement(
+                        _entry_spelling(text_entry),
+                        _entry_spelling(back_entry))
+                if judgement is False:
+                    differs = True
+                    break
+            if not differs:
+                return True
     return False
 
 
@@ -2961,16 +3789,46 @@ def _style_judgement(style, direction, inherited):
     state = dict(inherited)
     state["direction"] = decl.get(
         "direction", direction or inherited["direction"])
+    # A declared single color-scheme selects the
+    # light-dark() branch this element paints; both
+    # schemes listed, a custom scheme, or normal leaves
+    # either branch possible. color-scheme inherits, so
+    # an ancestor's declaration stands until overridden.
+    if "color-scheme" in decl:
+        scheme = decl["color-scheme"]
+        if scheme in ("inherit", "unset", "revert",
+                      "revert-layer"):
+            pass  # the inherited scheme stands
+        elif scheme in ("initial", "normal"):
+            state["color-scheme"] = None
+        else:
+            schemes = [token for token in scheme.split()
+                       if token != "only"]
+            state["color-scheme"] = schemes[0] \
+                if schemes in (["light"], ["dark"]) \
+                else None
     for prop in ("visibility", "color",
                  "text-fill-color", "fill", "font-size",
-                 "text-indent"):
+                 "text-indent", "line-height"):
         if prop not in decl:
             continue
         value = decl[prop]
         if value in ("inherit", "unset", "revert",
                       "revert-layer"):
             continue  # the inherited value stands
-        state[prop] = None if value == "initial" else value
+        if value == "initial":
+            state[prop] = None
+        elif prop == "font-size":
+            # Relative sizes resolve against the
+            # inherited size (and line-height for lh),
+            # so a relative override of an inherited
+            # zero stays zero.
+            state[prop] = _resolve_font_size(
+                value, inherited["font-size"],
+                decl.get("line-height",
+                         inherited["line-height"]))
+        else:
+            state[prop] = value
     if state["color"] is not None \
             and _is_currentcolor_identity(state["color"]):
         # color:currentcolor computes to the inherited
@@ -2981,43 +3839,56 @@ def _style_judgement(style, direction, inherited):
                 state["text-fill-color"]):
         # A currentcolor fill paints in the color.
         state["text-fill-color"] = None
-    # The backdrop this element paints: its topmost
-    # background image layer when it has one (a
-    # gradient judged by its stops; any other image is
-    # unjudged and clears the backdrop), else its
-    # background color when opaque enough to cover,
-    # else the ancestor backdrop showing through. A
-    # var() background is the named limit and clears
-    # the backdrop rather than guessing its value.
-    backdrop_set, backdrop = False, None
+    # The backdrop surface behind this element's text:
+    # its own background layers composited over the
+    # ancestor surface -- background-color beneath the
+    # image layers (listed top first, painted bottom
+    # first) whatever order they were declared in, so
+    # a transparent or semi-transparent gradient over a
+    # matching background color or lower layer composes
+    # to that color instead of reading as a differing
+    # backdrop. A non-gradient image is unjudged and
+    # clears the surface unless an opaque layer covers
+    # it; a var() background is the named limit and
+    # clears it rather than guessing its value.
     if any(re.search(r"\b(?:var|env)\s*\(",
                      decl.get(prop, ""))
            for prop in ("background", "background-color",
                         "background-image")):
-        backdrop_set, backdrop = True, None
-    elif "background-image" in decl \
-            and decl["background-image"] \
-            not in _CSS_WIDE_KEYWORDS:
-        top = _split_top_level(
-            decl["background-image"])[0]
-        if top != "none":
-            backdrop_set = True
-            backdrop = top if _gradient_stops(top) \
-                is not None else None
-    if not backdrop_set and "background-color" in decl \
-            and decl["background-color"] \
-            not in _CSS_WIDE_KEYWORDS:
-        color = decl["background-color"]
-        if _is_currentcolor_identity(color):
-            # A currentcolor background is this element's
-            # color, resolved here so descendants compare
-            # against the color it actually paints.
-            backdrop_set, backdrop = True, \
-                state["color"] or "canvastext"
-        elif not _color_alpha_is_zero(color):
-            backdrop_set, backdrop = True, color
-    if backdrop_set:
-        state["backdrop"] = backdrop
+        state["backdrop"] = None
+    else:
+        surface = inherited["backdrop"]
+        layers = []
+        if "background-color" in decl \
+                and decl["background-color"] \
+                not in _CSS_WIDE_KEYWORDS:
+            color = decl["background-color"]
+            if _is_currentcolor_identity(color):
+                # A currentcolor background is this
+                # element's color, resolved here so
+                # descendants compare against the color
+                # it actually paints.
+                color = state["color"] or "canvastext"
+            layers.append([_color_surface_entry(
+                color, state["color-scheme"])])
+        if "background-image" in decl \
+                and decl["background-image"] \
+                not in _CSS_WIDE_KEYWORDS:
+            for layer in reversed(_split_top_level(
+                    decl["background-image"])):
+                if layer == "none":
+                    continue
+                stops = _gradient_stops(layer)
+                if stops is None:
+                    layers.append("unknown")
+                else:
+                    layers.append([
+                        _color_surface_entry(
+                            stop, state["color-scheme"])
+                        for stop in stops])
+        for layer in layers:
+            surface = _composite_surface(layer, surface)
+        state["backdrop"] = surface
     state["_hides"] = _compute_state_hides(state)
     if decl.get("display") == "none":
         return True, state
@@ -6943,6 +7814,173 @@ def self_test():
                 + correct_claim + "</span>\n")
             assert latest_release_problems(honesty) == [], \
                 style
+        # Grammar shape, relative font-size, and color
+        # composition (review round 11): a declaration
+        # malformed in shape -- function arity, missing
+        # required percentages, unknown units, keyword
+        # count -- is dropped as a browser drops it and
+        # never restores visibility; a relative font-size
+        # resolves against the inherited size, so 2em of
+        # an inherited zero is zero while an absolute
+        # override restores; and background layers compose
+        # by alpha (a transparent gradient over a matching
+        # background color or lower layer is that color),
+        # with light-dark() judged by scheme -- a declared
+        # color-scheme selects its branch, undeclared
+        # either branch matching fails closed. Each
+        # category carries benign controls.
+        for style in (
+                "color:transparent;color:rgb(1,2)",
+                "color:transparent;color:rgb(255,0,0,0,0)",
+                "color:transparent;color:hsl(0,100,50)",
+                "color:transparent;color:hsl(0 100 50%)",
+                "color:transparent;color:rgb(255,0 0)",
+                "color:transparent;color:hwb(0,0%,0%)",
+                "color:transparent;color:lab(50% 10)",
+                "color:transparent;color:color(banana 1 0 0)",
+                "color:transparent;color:color-mix("
+                "in srgb, red, blue, green)",
+                "color:transparent;color:color-mix("
+                "in srgb, red 50, blue)",
+                "color:transparent;color:rgb(255px,0,0)",
+                "color:transparent;color:light-dark(red)",
+                "transform:scale(0);transform:scale(1,2,3)",
+                "transform:scale(0);"
+                "transform:translate(0,0,0,0)",
+                "transform:scale(0);transform:scale(1 1)",
+                "transform:scale(0);transform:rotate(0)",
+                "clip-path:circle(0);"
+                "clip-path:circle(1px 2px 3px)",
+                "clip-path:circle(0);clip-path:ellipse(10px)",
+                "clip-path:circle(0);"
+                "clip-path:polygon(0 0, 10px 10px)",
+                "font-size:0;font-size:12quux",
+                "font-size:0;font-size:calc(12quux + 1px)",
+                "display:none;display:block block block",
+                "display:none;display:flex flex",
+                "width:0;overflow:hidden;"
+                "width:fit-content(banana)",
+                "filter:opacity(0);filter:blur(1px 2px)",
+                "color:red;background:"
+                "linear-gradient(red,red);"
+                "background:blue green",
+                "color:red;background-image:"
+                "linear-gradient(red,red);"
+                "background-image:linear-gradient(blue)",
+                "color:red;background-color:red;"
+                "background-image:"
+                "linear-gradient(transparent,transparent)",
+                "color:red;background-image:"
+                "linear-gradient(transparent,transparent);"
+                "background-color:red",
+                "color:red;background:"
+                "linear-gradient(transparent,transparent),"
+                "red",
+                "color:red;background-color:red;"
+                "background-image:linear-gradient("
+                "rgba(0,0,255,0),rgba(0,0,255,0))",
+                "color:red;background-color:red;"
+                "background-image:linear-gradient("
+                "rgba(255,0,0,.5),rgba(255,0,0,.5))",
+                "color:red;background:"
+                "linear-gradient(transparent,transparent),"
+                "linear-gradient(red,red)",
+                "color:rgba(255,0,0,.5);background:red",
+                "color:light-dark(red,blue);background:blue",
+                "color:light-dark(red,blue);background:blue;"
+                "color-scheme:dark",
+                "color:light-dark(red,blue);background:blue;"
+                "color-scheme:only dark",
+                "color:light-dark(red,blue);background:red;"
+                "color-scheme:light",
+                "color:red;background:light-dark(red,blue)",
+                "color:light-dark(red,transparent);"
+                "color-scheme:dark"):
+            (honesty / "docs/ARCHITECTURE.md").write_text(
+                f'<span style="{style}">'
+                + correct_claim + "</span>\n")
+            problems = latest_release_problems(honesty)
+            assert problems, style
+        for style in (
+                "color:transparent;color:rgb(255,0,0)",
+                "color:transparent;color:hsl(0,100%,50%)",
+                "color:transparent;color:color-mix("
+                "in srgb, red, blue)",
+                "transform:scale(0);transform:scale(1,1)",
+                "clip-path:circle(0);"
+                "clip-path:circle(10px at center)",
+                "display:none;display:inline flex",
+                "display:none;display:block flow list-item",
+                "font-size:0;font-size:12cqw",
+                "color:red;background-color:blue;"
+                "background-image:"
+                "linear-gradient(transparent,transparent)",
+                "color:red;background-color:red;"
+                "background-image:"
+                "linear-gradient(blue,blue)",
+                "color:light-dark(red,blue);"
+                "background:white",
+                "color:light-dark(red,blue);background:blue;"
+                "color-scheme:light",
+                "color:light-dark(red,blue);background:red;"
+                "color-scheme:dark",
+                "color:light-dark(red,blue);background:"
+                "light-dark(blue,red)"):
+            (honesty / "docs/ARCHITECTURE.md").write_text(
+                f'<span style="{style}">'
+                + correct_claim + "</span>\n")
+            assert latest_release_problems(honesty) == [], \
+                style
+        # Relative font-size of an inherited zero, a
+        # transparent layer over an ancestor backdrop, and
+        # an inherited declared scheme park the claim; an
+        # absolute font-size or a differing backdrop
+        # carries it.
+        for parked in (
+                '<div style="font-size:0">'
+                '<span style="font-size:2em">'
+                + correct_claim + "</span></div>\n",
+                '<div style="font-size:0">'
+                '<span style="font-size:200%">'
+                + correct_claim + "</span></div>\n",
+                '<div style="font-size:0">'
+                '<span style="font-size:min(2em,12px)">'
+                + correct_claim + "</span></div>\n",
+                '<div style="background-color:red">'
+                '<span style="color:red;'
+                'background-image:linear-gradient('
+                'transparent,transparent)">'
+                + correct_claim + "</span></div>\n",
+                '<div style="color-scheme:dark">'
+                '<span style="color:light-dark(red,blue);'
+                'background:blue">'
+                + correct_claim + "</span></div>\n"):
+            (honesty / "docs/ARCHITECTURE.md").write_text(
+                parked)
+            problems = latest_release_problems(honesty)
+            assert problems, parked
+        for visible in (
+                '<div style="font-size:0">'
+                '<span style="font-size:12px">'
+                + correct_claim + "</span></div>\n",
+                '<div style="font-size:0">'
+                '<span style="font-size:1rem">'
+                + correct_claim + "</span></div>\n",
+                '<div style="font-size:0">'
+                '<span style="font-size:medium">'
+                + correct_claim + "</span></div>\n",
+                '<div style="font-size:0">'
+                '<span style="font-size:max(2em,12px)">'
+                + correct_claim + "</span></div>\n",
+                '<div style="background-color:blue">'
+                '<span style="color:red;'
+                'background-image:linear-gradient('
+                'transparent,transparent)">'
+                + correct_claim + "</span></div>\n"):
+            (honesty / "docs/ARCHITECTURE.md").write_text(
+                visible)
+            assert latest_release_problems(honesty) == [], \
+                visible
         # Invalid-declaration and gradient-stop floods
         # stay linear.
         (honesty / "docs/ARCHITECTURE.md").write_text(
