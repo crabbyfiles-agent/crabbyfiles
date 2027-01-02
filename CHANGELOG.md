@@ -6,6 +6,63 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Explorer: OOXML/ODF/EPUB core-properties editing
+
+AI-assisted. No new dependencies.
+
+- ZIP-container documents gain editable Details-tab
+  metadata through the existing core properties dispatch:
+  OOXML `docProps/core.xml` (docx/xlsx/pptx family), ODF
+  `meta.xml` (odt/ods/odp family) and EPUB OPF Dublin Core
+  read, edit, batch-edit and strip (Title/Artist/Album/
+  Year/Genre/Comment, plus EPUB Composer; fields a dialect
+  cannot represent refuse by name). A missing OOXML core
+  part or ODF `meta.xml` is created with its package
+  declaration (`[Content_Types].xml` override +
+  `_rels/.rels` relationship, resp. manifest file entry).
+  Untouched parts — local headers, extra fields, compressed
+  payloads, data descriptors, entry order, archive
+  comment — are preserved byte-exact; repeatable elements
+  (EPUB creators/subjects, ODF keywords) keep extra copies
+  on set and lose all copies on remove. All-tags strip
+  also clears last-modified-by/category, app.xml
+  Company/Manager, custom.xml properties, ODF
+  initial-creator/printed-by/user-defined fields, EPUB
+  publisher/rights and calibre library meta, and the ZIP
+  archive comment. ZIP64, encrypted, gapped,
+  self-extracting, hybrid-dialect and duplicate-metadata
+  packages refuse rewrites by name (reads stay available
+  where they cannot strand a stale copy); metadata XML is
+  bounded (size/elements/depth/attributes, namespace-URI
+  length; namespace scopes are a persistent
+  own-declaration chain so retained scope memory stays
+  linear at the caps, and repeatable-element scrubbing
+  is indexed, not per-hit rescans), DOCTYPE and
+  non-UTF-8/UTF-16 encodings refuse. Review hardening:
+  EPUB un-namespaced Dublin Core duplicates consolidate
+  with namespaced copies on edit/strip, a metadata parent
+  rebinding a prefix no longer swallows inserted fields,
+  OOXML part names match case-insensitively (case-variant
+  duplicates refuse) and a relationship/content-type
+  declaration pointing a core/app/custom metadata part
+  anywhere else refuses by name instead of stranding the
+  declared copy, year edits never splice into or
+  store impossible/non-ISO dates, EPUB value carriers
+  (`opf:file-as`/authority/term attributes, refining
+  meta, HTML-style name/content meta duplicates of
+  fields and strip extras alike) are scrubbed with their
+  element, and every field inserted into a self-closing
+  metadata parent lands. Further review hardening:
+  HTML-style EPUB meta duplicates are scrubbed even when
+  the field element itself is absent (set, remove and
+  comments strip), a duplicate ODF `office:meta` or EPUB
+  `metadata` parent refuses by name instead of stranding
+  the second parent's fields, and EPUB carrier-index
+  construction stays linear on hostile attributes
+  (repeated `dc.` name prefixes, repeated `refines`
+  tokens beside long `property` values). Plain ZIP archives
+  are not claimed. VM tests only; real-producer and
+  Windows/macOS proof owed (docs/TESTING_BACKLOG.md).
 ### Files: WebP and GIF embedded-metadata editing
 
 AI-assisted. No new dependencies.

@@ -421,6 +421,25 @@ is not lost while they wait.
       fields and comments-only/all-tags strip, on Linux VM
       and real Windows/macOS hardware.
 
+## Explorer OOXML/ODF/EPUB core-properties editing owed (2027-01-01, chief lane)
+- [ ] Real producer corpus: Word/Excel/PowerPoint
+      docx/xlsx/pptx (incl. custom.xml properties, app.xml
+      Company/Manager, data-descriptor and ZIP64 packages —
+      ZIP64 must refuse rewrites untouched), LibreOffice
+      odt/ods/odp (incl. user-defined meta fields, stored
+      mimetype first), Calibre/Sigil/Apple Books EPUB
+      (incl. multiple creators/subjects, calibre meta,
+      multi-rendition packages must refuse rewrites
+      untouched); edit/strip Title/Artist/Year/Genre/
+      Comment, verify the documents still open in
+      Word/LibreOffice/Calibre and tag round-trip in
+      Windows Explorer/macOS Finder, untouched parts
+      byte-identical.
+- [ ] Live Properties dialog proof (Light/Dark/Glass)
+      editing a docx file's and an EPUB file's Details
+      fields and comments-only/all-tags strip, on Linux VM
+      and real Windows/macOS hardware.
+
 ## How agents use this file
 
 - Every whole-app run **adds** its owed testing here as it builds

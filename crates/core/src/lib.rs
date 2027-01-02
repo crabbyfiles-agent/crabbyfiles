@@ -105,6 +105,9 @@
 //! - [`mp4_tags`]: MP4/M4A/MOV iTunes-style `meta/ilst` atom
 //!   editing behind the Properties dispatch (chunk-offset-safe
 //!   `moov` rebuilds, QuickTime user-data read fallback)
+//! - [`zip_doc_tags`]: OOXML/ODF/EPUB core-properties editing
+//!   behind the Properties dispatch (byte-exact part
+//!   preservation, hostile-package refusal)
 //! - [`webp_gif_tags`]: WebP `EXIF`/`XMP ` chunk and GIF
 //!   comment/XMP extension editing behind the Properties
 //!   dispatch (simple-to-extended WebP conversion, GIF XMP
@@ -248,6 +251,7 @@ pub mod watch_snapshot;
 pub mod webp_gif_tags;
 pub mod xattr;
 pub mod xz;
+pub mod zip_doc_tags;
 pub mod zipcrypto;
 pub mod zstd;
 

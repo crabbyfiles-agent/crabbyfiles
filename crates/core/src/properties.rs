@@ -65,6 +65,11 @@
 //!   ([`crate::mp4_tags`]: unknown atoms and boxes byte-exact,
 //!   `stco`/`co64` chunk offsets shifted with the rebuilt
 //!   `moov`, fragmented files refused for rewrites), and
+//!   ZIP-container document core properties
+//!   ([`crate::zip_doc_tags`]: OOXML `docProps/core.xml`,
+//!   ODF `meta.xml`, EPUB OPF Dublin Core; untouched parts
+//!   byte-exact, ZIP64/encrypted/gapped packages refused
+//!   for rewrites).
 //!   WebP `EXIF`/`XMP ` chunks plus GIF comment/XMP
 //!   extensions ([`crate::webp_gif_tags`]).
 //!   Rewrites are atomic (temp file in the same folder + rename),
@@ -875,7 +880,8 @@ pub fn undo_attribute_edits(undo: &[AttributeUndo]) -> AttributeReport {
 /// EXIF tag); fields a format cannot represent (JPEG
 /// Album/Track/Genre/Composer, PDF Album/Track/Composer, AIFF
 /// Album/Year/Track/Genre/Composer without an embedded ID3
-/// chunk to carry them) are refused per-file rather than
+/// chunk to carry them, OOXML/ODF Track/Composer, EPUB
+/// Album/Track) are refused per-file rather than
 /// silently dropped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TagField {
@@ -1028,6 +1034,12 @@ pub enum TagFormat {
     Avi,
     /// MP4/M4A/MOV iTunes-style `meta/ilst` atoms.
     Mp4,
+    /// OOXML (docx/xlsx/pptx) `docProps/core.xml`.
+    Ooxml,
+    /// ODF (odt/ods/odp) `meta.xml`.
+    Odf,
+    /// EPUB OPF Dublin Core metadata.
+    Epub,
     /// WebP (RIFF/WEBP) `EXIF`/`XMP ` chunks.
     WebP,
     /// GIF87a/89a comment + XMP application extensions.
@@ -1057,6 +1069,9 @@ impl TagFormat {
             TagFormat::Aiff => "AIFF/AIFC text chunks",
             TagFormat::Avi => "AVI RIFF INFO",
             TagFormat::Mp4 => "MP4/M4A iTunes atoms",
+            TagFormat::Ooxml => "OOXML core properties",
+            TagFormat::Odf => "ODF meta.xml",
+            TagFormat::Epub => "EPUB OPF metadata",
             TagFormat::WebP => "WebP EXIF/XMP",
             TagFormat::Gif => "GIF comment/XMP",
             TagFormat::Tiff => "TIFF tags",
@@ -1259,6 +1274,8 @@ fn detect_tag_format(data: &[u8]) -> Option<TagFormat> {
         Some(TagFormat::Svg)
     } else if crate::mp4_tags::is_mp4(data) {
         Some(TagFormat::Mp4)
+    } else if let Some(format) = crate::zip_doc_tags::detect_zip_doc(data) {
+        Some(format)
     } else if data.len() >= 2 && data[0] == 0xFF && data[1] & 0xE0 == 0xE0 {
         // MPEG audio frame sync.
         Some(TagFormat::Mp3NoTag)
@@ -11065,13 +11082,16 @@ pub fn read_tags_from_bytes(data: &[u8]) -> PropertiesResult<TagSet> {
         Some(TagFormat::Aiff) => read_aiff_tags(data),
         Some(TagFormat::Avi) => read_avi_tags(data),
         Some(TagFormat::Mp4) => crate::mp4_tags::read_mp4_tags(data),
+        Some(TagFormat::Ooxml) | Some(TagFormat::Odf) | Some(TagFormat::Epub) => {
+            crate::zip_doc_tags::read_zip_doc_tags(data)
+        }
         Some(TagFormat::WebP) => crate::webp_gif_tags::read_webp_tags(data),
         Some(TagFormat::Gif) => crate::webp_gif_tags::read_gif_tags(data),
         Some(TagFormat::Tiff) => read_tiff_tags(data),
         Some(TagFormat::Svg) => read_svg_tags(data),
         Some(TagFormat::Asf) => crate::asf_tags::read_asf_tags(data),
         None => Err(PropertiesError::Unsupported(
-            "no editable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF/Ogg Vorbis/Ogg Opus/WAV/AIFF/AVI/MP4/WebP/GIF/TIFF/SVG/ASF only)"
+            "no editable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF/Ogg Vorbis/Ogg Opus/WAV/AIFF/AVI/MP4/WebP/GIF/TIFF/SVG/ASF/OOXML/ODF/EPUB only)"
                 .to_string(),
         )),
     }
@@ -11088,7 +11108,7 @@ pub fn edit_tags(
     let (data, meta) = read_for_tag_edit(path)?;
     let format = detect_tag_format(&data).ok_or_else(|| {
         PropertiesError::Unsupported(
-            "no editable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF/Ogg Vorbis/Ogg Opus/WAV/AIFF/AVI/MP4/WebP/GIF/TIFF/SVG/ASF only)"
+            "no editable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF/Ogg Vorbis/Ogg Opus/WAV/AIFF/AVI/MP4/WebP/GIF/TIFF/SVG/ASF/OOXML/ODF/EPUB only)"
                 .to_string(),
         )
     })?;
@@ -11103,6 +11123,9 @@ pub fn edit_tags(
         TagFormat::Aiff => edit_aiff(&data, &edits)?,
         TagFormat::Avi => edit_avi(&data, &edits)?,
         TagFormat::Mp4 => crate::mp4_tags::edit_mp4(&data, &edits)?,
+        TagFormat::Ooxml | TagFormat::Odf | TagFormat::Epub => {
+            crate::zip_doc_tags::edit_zip_doc(&data, &edits)?
+        }
         TagFormat::WebP => crate::webp_gif_tags::edit_webp(&data, &edits)?,
         TagFormat::Gif => crate::webp_gif_tags::edit_gif(&data, &edits)?,
         TagFormat::Tiff => edit_tiff(&data, &edits)?,
@@ -11176,7 +11199,7 @@ pub fn strip_metadata(
     let (data, meta) = read_for_tag_edit(path)?;
     let format = detect_tag_format(&data).ok_or_else(|| {
         PropertiesError::Unsupported(
-            "no strippable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF/Ogg Vorbis/Ogg Opus/WAV/AIFF/AVI/MP4/WebP/GIF/TIFF/SVG/ASF only)"
+            "no strippable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF/Ogg Vorbis/Ogg Opus/WAV/AIFF/AVI/MP4/WebP/GIF/TIFF/SVG/ASF/OOXML/ODF/EPUB only)"
                 .to_string(),
         )
     })?;
@@ -11324,6 +11347,9 @@ pub fn strip_metadata(
         TagFormat::Aiff => strip_aiff(&data, options, &mut removed)?,
         TagFormat::Avi => strip_avi(&data, options, &mut removed)?,
         TagFormat::Mp4 => crate::mp4_tags::strip_mp4(&data, options, &mut removed)?,
+        TagFormat::Ooxml | TagFormat::Odf | TagFormat::Epub => {
+            crate::zip_doc_tags::strip_zip_doc(&data, options, &mut removed)?
+        }
         TagFormat::WebP => crate::webp_gif_tags::strip_webp(&data, options, &mut removed)?,
         TagFormat::Gif => crate::webp_gif_tags::strip_gif(&data, options, &mut removed)?,
         TagFormat::Tiff => strip_tiff(&data, options, &mut removed)?,
@@ -15510,6 +15536,63 @@ mod tests {
         assert_eq!(batch.succeeded(), 2);
         assert_eq!(batch.failed(), 0);
         assert_eq!(read_tags(&pdf).unwrap().get(TagField::Title), Some("Batch"));
+    }
+
+    #[test]
+    fn zip_doc_tags_via_file_and_batch() {
+        // OOXML through the file dispatch: read, edit, batch
+        // with a PNG, strip. Plain ZIP stays unsupported.
+        let dir = TempDir::new("props-zip-doc");
+        let mut writer = crate::archive::ZipWriter::new();
+        writer.add_file(
+            "docProps/core.xml",
+            br#"<?xml version="1.0"?><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Doc Title</dc:title><dc:creator>Doc Author</dc:creator></cp:coreProperties>"#,
+            true,
+        );
+        writer.add_file("word/document.xml", b"<w:document/>", true);
+        let docx = dir.write("report.docx", &writer.finish());
+        let tags = read_tags(&docx).unwrap();
+        assert_eq!(tags.format, TagFormat::Ooxml);
+        assert_eq!(tags.get(TagField::Title), Some("Doc Title"));
+        let report = edit_tags(
+            &docx,
+            &[TagEdit::set(TagField::Title, "Retitled")],
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(report.format, TagFormat::Ooxml);
+        assert_eq!(
+            read_tags(&docx).unwrap().get(TagField::Title),
+            Some("Retitled")
+        );
+        let png = dir.write("img.png", &png_fixture());
+        let batch = batch_edit_tags(
+            &[docx.clone(), png],
+            &[TagEdit::set(TagField::Artist, "Batch Author")],
+            TagEditOptions::default(),
+        );
+        assert_eq!(batch.succeeded(), 2);
+        assert_eq!(batch.failed(), 0);
+        let strip = strip_metadata(
+            &docx,
+            StripOptions {
+                all_tags: true,
+                ..Default::default()
+            },
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(strip.format, TagFormat::Ooxml);
+        assert!(!strip.removed.is_empty());
+        assert!(read_tags(&docx).unwrap().fields.is_empty());
+        // A plain ZIP is not claimed as a document package.
+        let mut writer = crate::archive::ZipWriter::new();
+        writer.add_file("hello.txt", b"hi", true);
+        let plain = dir.write("plain.zip", &writer.finish());
+        assert!(matches!(
+            read_tags(&plain),
+            Err(PropertiesError::Unsupported(_))
+        ));
     }
     /// PDF with a real XMP packet in object 4 (plain or FlateDecode).
     fn pdf_fixture_xmp(info: Option<&str>, packet: &str, flate: bool) -> Vec<u8> {
