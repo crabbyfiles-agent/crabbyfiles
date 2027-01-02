@@ -5777,3 +5777,298 @@ mod chief1111_tests {
         assert_eq!(out, "a=1\nb=5");
     }
 }
+
+// ---------- registry coverage / drift digest (scope bundle) ----------
+//
+// Pure, non-visual planning surface: one bounded digest over the
+// static page registry plus a caller-supplied list of stored
+// override ids (e.g. flattened `ext.*` config keys). It never
+// writes config, never applies a host leg, and never echoes
+// caller text back: unknown or malformed override ids are
+// counted, not named, and the only names in the output are the
+// registry's own static module slugs and category labels.
+// Forged/oversized input fails closed: the scan is capped
+// before any per-entry work beyond a length check, duplicates
+// collapse into a count, and truncation is reported rather
+// than silently judging a prefix as the whole.
+
+/// Hard cap on override ids judged by
+/// [`plan_registry_coverage_digest`]. A real settings file
+/// holds at most a few hundred extension overrides; anything
+/// past this is a flood and is counted as truncated.
+pub const MAX_REGISTRY_DIGEST_SCAN: usize = 4096;
+
+/// Hard cap on one override id's byte length. Longer entries
+/// are malformed by construction (module slug + native id)
+/// and are counted without being scanned further.
+pub const MAX_REGISTRY_OVERRIDE_ID_BYTES: usize = 256;
+
+/// Bounded per-category page counts, in [`Category::ALL`]
+/// order. Labels are the shell's static category labels.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegistryCategoryCoverage {
+    pub category_label: &'static str,
+    pub pages: usize,
+    pub host_pages: usize,
+}
+
+/// Coverage + drift digest for the settings page registry.
+/// Counts and static names only; see module note above.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegistryCoverageDigest {
+    pub total_pages: usize,
+    pub host_pages: usize,
+    pub stored_only_pages: usize,
+    pub categories_total: usize,
+    pub categories_covered: usize,
+    pub empty_categories: Vec<&'static str>,
+    pub duplicate_modules: usize,
+    pub per_category: Vec<RegistryCategoryCoverage>,
+    /// Static module slugs of host pages, registry order.
+    pub host_modules: Vec<&'static str>,
+    /// Override ids judged (after the scan cap).
+    pub overrides_scanned: usize,
+    /// Distinct override ids naming a registered module.
+    pub overrides_known: usize,
+    /// Distinct override ids naming no registered module.
+    /// Counted only; the ids themselves are never echoed.
+    pub overrides_unknown_module: usize,
+    /// Entries refused as malformed (not `ext.<module>.<id>`,
+    /// oversized, or carrying control/whitespace characters).
+    pub overrides_malformed: usize,
+    /// Repeat occurrences of an already-seen override id.
+    pub overrides_duplicate: usize,
+    /// Registered modules carrying at least one known override.
+    pub modules_with_overrides: usize,
+    /// True when the input exceeded the scan cap, so the
+    /// override counts describe a prefix, not the whole list.
+    pub truncated: bool,
+}
+
+impl RegistryCoverageDigest {
+    /// The registry itself is structurally sound: no duplicate
+    /// module slugs and every host module is a registered page.
+    /// (Empty categories are coverage information, not a fault:
+    /// some core categories legitimately have no extension page.)
+    pub fn registry_sound(&self) -> bool {
+        self.duplicate_modules == 0 && self.host_pages <= self.total_pages
+    }
+
+    /// No drift between stored overrides and the registry:
+    /// nothing unknown, malformed, duplicated, or truncated.
+    pub fn drift_free(&self) -> bool {
+        !self.truncated
+            && self.overrides_unknown_module == 0
+            && self.overrides_malformed == 0
+            && self.overrides_duplicate == 0
+    }
+
+    /// Host share of registered pages, tenths of a percent,
+    /// integer math with saturating inputs.
+    pub fn host_pct_tenths(&self) -> u32 {
+        if self.total_pages == 0 {
+            return 0;
+        }
+        ((self.host_pages as u128 * 1000) / self.total_pages as u128).min(1000) as u32
+    }
+
+    /// One-line counts-only summary for a status surface.
+    pub fn summary(&self) -> String {
+        format!(
+            "{} page(s), {} host, {} stored-only, {}/{} categories covered, \
+             {} known override(s) across {} module(s), {} unknown, \
+             {} malformed, {} duplicate{}",
+            self.total_pages,
+            self.host_pages,
+            self.stored_only_pages,
+            self.categories_covered,
+            self.categories_total,
+            self.overrides_known,
+            self.modules_with_overrides,
+            self.overrides_unknown_module,
+            self.overrides_malformed,
+            self.overrides_duplicate,
+            if self.truncated { ", truncated" } else { "" },
+        )
+    }
+}
+
+/// Extract the module slug from an `ext.<module>.<native-id>`
+/// override id, or `None` when malformed. Judged on the whole
+/// entry before any slicing; no allocation, no echo.
+fn override_module(id: &str) -> Option<&str> {
+    if id.len() > MAX_REGISTRY_OVERRIDE_ID_BYTES {
+        return None;
+    }
+    if id.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let rest = id.strip_prefix("ext.")?;
+    let (module, native) = rest.split_once('.')?;
+    if module.is_empty() || native.is_empty() {
+        return None;
+    }
+    if !module
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    {
+        return None;
+    }
+    Some(module)
+}
+
+/// Build the coverage/drift digest. Planning only: reads the
+/// static registry and the supplied override id list, mutates
+/// nothing, and bounds every scan (see caps above).
+pub fn plan_registry_coverage_digest(override_ids: &[String]) -> RegistryCoverageDigest {
+    use std::collections::BTreeSet;
+
+    let mut seen_modules: BTreeSet<&'static str> = BTreeSet::new();
+    let mut duplicate_modules = 0usize;
+    let mut host_modules: Vec<&'static str> = Vec::new();
+    for page in PAGES {
+        if !seen_modules.insert(page.module) {
+            duplicate_modules = duplicate_modules.saturating_add(1);
+        }
+        if is_host_module(page.module) {
+            host_modules.push(page.module);
+        }
+    }
+
+    let mut per_category: Vec<RegistryCategoryCoverage> = Vec::new();
+    let mut empty_categories: Vec<&'static str> = Vec::new();
+    let mut categories_covered = 0usize;
+    for cat in Category::ALL {
+        let pages: Vec<&Page> = pages_for_category(cat);
+        let host_pages = pages.iter().filter(|p| is_host_module(p.module)).count();
+        if pages.is_empty() {
+            empty_categories.push(cat.label());
+        } else {
+            categories_covered = categories_covered.saturating_add(1);
+        }
+        per_category.push(RegistryCategoryCoverage {
+            category_label: cat.label(),
+            pages: pages.len(),
+            host_pages,
+        });
+    }
+
+    let truncated = override_ids.len() > MAX_REGISTRY_DIGEST_SCAN;
+    let mut seen_ids: BTreeSet<&str> = BTreeSet::new();
+    let mut modules_with: BTreeSet<&str> = BTreeSet::new();
+    let mut known = 0usize;
+    let mut unknown = 0usize;
+    let mut malformed = 0usize;
+    let mut duplicate = 0usize;
+    let mut scanned = 0usize;
+    for id in override_ids.iter().take(MAX_REGISTRY_DIGEST_SCAN) {
+        scanned = scanned.saturating_add(1);
+        let Some(module) = override_module(id) else {
+            malformed = malformed.saturating_add(1);
+            continue;
+        };
+        if !seen_ids.insert(id.as_str()) {
+            duplicate = duplicate.saturating_add(1);
+            continue;
+        }
+        if page_for_module(module).is_some() {
+            known = known.saturating_add(1);
+            modules_with.insert(module);
+        } else {
+            unknown = unknown.saturating_add(1);
+        }
+    }
+
+    RegistryCoverageDigest {
+        total_pages: PAGES.len(),
+        host_pages: host_modules.len(),
+        stored_only_pages: PAGES.len().saturating_sub(host_modules.len()),
+        categories_total: Category::ALL.len(),
+        categories_covered,
+        empty_categories,
+        duplicate_modules,
+        per_category,
+        host_modules,
+        overrides_scanned: scanned,
+        overrides_known: known,
+        overrides_unknown_module: unknown,
+        overrides_malformed: malformed,
+        overrides_duplicate: duplicate,
+        modules_with_overrides: modules_with.len(),
+        truncated,
+    }
+}
+
+#[cfg(test)]
+mod registry_profiles_scope_tests {
+    use super::*;
+
+    #[test]
+    fn scope_registry_digest_counts_static_registry() {
+        let d = plan_registry_coverage_digest(&[]);
+        assert_eq!(d.total_pages, PAGES.len());
+        assert!(d.total_pages > 0);
+        assert_eq!(d.host_pages + d.stored_only_pages, d.total_pages);
+        assert_eq!(d.host_modules.len(), d.host_pages);
+        assert!(d.host_modules.iter().all(|m| is_host_module(m)));
+        assert_eq!(d.categories_total, Category::ALL.len());
+        assert_eq!(
+            d.categories_covered + d.empty_categories.len(),
+            d.categories_total
+        );
+        assert_eq!(d.per_category.len(), d.categories_total);
+        assert_eq!(
+            d.per_category.iter().map(|c| c.pages).sum::<usize>(),
+            d.total_pages
+        );
+        assert!(d.registry_sound());
+        assert!(d.drift_free());
+        assert!(d.summary().contains("page(s)"));
+    }
+
+    #[test]
+    fn scope_registry_digest_classifies_overrides_without_echo() {
+        let first = PAGES[0].module;
+        let ids = vec![
+            format!("ext.{first}.volume"),
+            format!("ext.{first}.volume"),
+            "ext.no_such_module_zzz.thing".to_string(),
+            "not-an-ext-id".to_string(),
+            "ext..missing-module".to_string(),
+            "ext.display.".to_string(),
+            format!("ext.{first}.has space"),
+        ];
+        let d = plan_registry_coverage_digest(&ids);
+        assert_eq!(d.overrides_scanned, ids.len());
+        assert_eq!(d.overrides_known, 1);
+        assert_eq!(d.overrides_duplicate, 1);
+        assert_eq!(d.overrides_unknown_module, 1);
+        assert_eq!(d.overrides_malformed, 4);
+        assert_eq!(d.modules_with_overrides, 1);
+        assert!(!d.drift_free());
+        // Unknown/malformed caller text is never echoed.
+        let rendered = format!("{d:?} {}", d.summary());
+        assert!(!rendered.contains("no_such_module_zzz"));
+        assert!(!rendered.contains("not-an-ext-id"));
+    }
+
+    #[test]
+    fn scope_registry_digest_flood_and_forged_input_fail_closed() {
+        let mut ids: Vec<String> = (0..MAX_REGISTRY_DIGEST_SCAN + 500)
+            .map(|i| format!("ext.display.row{i}"))
+            .collect();
+        ids.push("x".repeat(MAX_REGISTRY_OVERRIDE_ID_BYTES + 1));
+        ids.push(format!("ext.display.{}", "y".repeat(10_000)));
+        let d = plan_registry_coverage_digest(&ids);
+        assert!(d.truncated);
+        assert_eq!(d.overrides_scanned, MAX_REGISTRY_DIGEST_SCAN);
+        assert!(!d.drift_free());
+        // Oversized entries inside the cap are malformed, and
+        // their payload never appears in the digest.
+        let big = vec!["z".repeat(100_000)];
+        let d2 = plan_registry_coverage_digest(&big);
+        assert_eq!(d2.overrides_malformed, 1);
+        assert_eq!(d2.overrides_known, 0);
+        assert!(!format!("{d2:?}").contains("zzzz"));
+    }
+}

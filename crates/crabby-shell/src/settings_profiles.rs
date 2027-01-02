@@ -2714,3 +2714,342 @@ mod pin_tests {
         assert!(TESTING_BACKLOG_OWED.contains("not claimed done"));
     }
 }
+
+// ---------- profile diff / apply-plan preview (scope bundle) ----------
+//
+// Pure, non-visual planning surface: preview exactly what
+// applying a profile would do against the current flattened
+// settings, without writing anything and without echoing any
+// value. The existing `diff`/`apply_plan` answer "which pairs
+// would be written"; this preview additionally classifies each
+// entry (create / update / unchanged / refused), groups the
+// would-change keys by their top-level settings area, and
+// counts current keys the profile does not touch — the shape
+// a confirmation dialog needs before the integrator writes.
+// Sensitive or otherwise invalid forged entries are refused by
+// the same `validate_entry` judgement capture uses, counted,
+// and never named with their value. Every scan is capped and
+// truncation is reported, never silently prefix-judged.
+
+/// Hard cap on current-settings entries scanned for the
+/// untouched-key count. Profile entries keep the existing
+/// [`MAX_KEYS_PER_PROFILE`] cap.
+pub const MAX_PROFILE_PREVIEW_CURRENT_SCAN: usize = 8192;
+
+/// Hard cap on per-key steps materialised in the preview.
+/// Counts stay exact past the cap; only the step list stops.
+pub const MAX_PROFILE_PREVIEW_STEPS: usize = 64;
+
+/// Hard cap on distinct top-level areas itemised in the
+/// preview. Further areas fold into `areas_overflow`.
+pub const MAX_PROFILE_PREVIEW_AREAS: usize = 32;
+
+/// What applying one profile entry would do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProfileApplyAction {
+    /// Key is unset today; applying would create it.
+    Create,
+    /// Key exists with a different value; applying overwrites.
+    Update,
+    /// Key already holds the profile value; no write.
+    Unchanged,
+    /// Entry failed validation (sensitive/invalid/forged);
+    /// applying must skip it. Fail closed.
+    Refused,
+}
+
+/// One previewed entry. Key names only — never values.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProfileApplyStep {
+    pub key: String,
+    pub action: ProfileApplyAction,
+}
+
+/// Would-change count for one top-level settings area
+/// (the first dotted segment of validated keys only).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProfileAreaChange {
+    pub area: String,
+    pub creates: usize,
+    pub updates: usize,
+}
+
+/// Bounded apply-plan preview for one profile. Planning only:
+/// building it mutates neither the profile nor live settings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProfileApplyPreview {
+    /// Profile entries judged (after the per-profile cap).
+    pub entries_scanned: usize,
+    pub creates: usize,
+    pub updates: usize,
+    pub unchanged: usize,
+    pub refused: usize,
+    /// Current keys (within the scan cap) the profile does
+    /// not mention at all; applying leaves them untouched.
+    pub current_untouched: usize,
+    /// Itemised steps, key order, capped; see `steps_overflow`.
+    pub steps: Vec<ProfileApplyStep>,
+    pub steps_overflow: usize,
+    /// Would-change areas, most changes first then name order.
+    pub areas: Vec<ProfileAreaChange>,
+    pub areas_overflow: usize,
+    /// True when any scan hit its cap, so counts describe a
+    /// bounded prefix rather than the whole input.
+    pub truncated: bool,
+}
+
+impl ProfileApplyPreview {
+    /// Entries applying would actually write.
+    pub fn would_write(&self) -> usize {
+        self.creates.saturating_add(self.updates)
+    }
+
+    /// Applying is a no-op: nothing to write and nothing
+    /// refused hiding behind the no-op.
+    pub fn is_noop(&self) -> bool {
+        self.would_write() == 0 && self.refused == 0 && !self.truncated
+    }
+
+    /// Safe to offer as a plain confirmation: no refused
+    /// entries and no truncated judgement.
+    pub fn clean(&self) -> bool {
+        self.refused == 0 && !self.truncated
+    }
+
+    /// One-line counts-only summary; no keys, no values.
+    pub fn summary(&self) -> String {
+        format!(
+            "{} create(s), {} update(s), {} unchanged, {} refused, \
+             {} current key(s) untouched{}",
+            self.creates,
+            self.updates,
+            self.unchanged,
+            self.refused,
+            self.current_untouched,
+            if self.truncated { ", truncated" } else { "" },
+        )
+    }
+}
+
+/// Preview applying `profile` against `current` flattened
+/// settings. Pure and bounded; see the module note above.
+/// A forged profile (pub fields) is judged entry by entry:
+/// sensitive/invalid entries are refused, never previewed as
+/// writable, and their values never appear in the output.
+pub fn plan_profile_apply_preview(
+    profile: &SettingsProfile,
+    current: &BTreeMap<String, String>,
+) -> ProfileApplyPreview {
+    let mut preview = ProfileApplyPreview {
+        entries_scanned: 0,
+        creates: 0,
+        updates: 0,
+        unchanged: 0,
+        refused: 0,
+        current_untouched: 0,
+        steps: Vec::new(),
+        steps_overflow: 0,
+        areas: Vec::new(),
+        areas_overflow: 0,
+        truncated: profile.values.len() > MAX_KEYS_PER_PROFILE
+            || current.len() > MAX_PROFILE_PREVIEW_CURRENT_SCAN,
+    };
+    let mut area_map: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+
+    for (key, value) in profile.values.iter().take(MAX_KEYS_PER_PROFILE) {
+        preview.entries_scanned = preview.entries_scanned.saturating_add(1);
+        let action = if validate_entry(key, value).is_err() {
+            preview.refused = preview.refused.saturating_add(1);
+            ProfileApplyAction::Refused
+        } else {
+            match current.get(key.trim()) {
+                None => {
+                    preview.creates = preview.creates.saturating_add(1);
+                    ProfileApplyAction::Create
+                }
+                Some(cur) if cur == value => {
+                    preview.unchanged = preview.unchanged.saturating_add(1);
+                    ProfileApplyAction::Unchanged
+                }
+                Some(_) => {
+                    preview.updates = preview.updates.saturating_add(1);
+                    ProfileApplyAction::Update
+                }
+            }
+        };
+        if matches!(
+            action,
+            ProfileApplyAction::Create | ProfileApplyAction::Update
+        ) {
+            // Validated keys only reach here, so the area is a
+            // bounded dotted-identifier segment, safe to name.
+            let area = key.trim().split('.').next().unwrap_or_default().to_string();
+            let entry = area_map.entry(area).or_insert((0, 0));
+            if action == ProfileApplyAction::Create {
+                entry.0 = entry.0.saturating_add(1);
+            } else {
+                entry.1 = entry.1.saturating_add(1);
+            }
+        }
+        if preview.steps.len() < MAX_PROFILE_PREVIEW_STEPS {
+            // Refused keys are named only through the same
+            // bounded echo every other surface uses.
+            let shown = if action == ProfileApplyAction::Refused {
+                bounded_echo(key.trim())
+            } else {
+                key.trim().to_string()
+            };
+            preview.steps.push(ProfileApplyStep { key: shown, action });
+        } else {
+            preview.steps_overflow = preview.steps_overflow.saturating_add(1);
+        }
+    }
+
+    for key in current.keys().take(MAX_PROFILE_PREVIEW_CURRENT_SCAN) {
+        if !profile.values.contains_key(key) {
+            preview.current_untouched = preview.current_untouched.saturating_add(1);
+        }
+    }
+
+    let mut areas: Vec<ProfileAreaChange> = area_map
+        .into_iter()
+        .map(|(area, (creates, updates))| ProfileAreaChange {
+            area,
+            creates,
+            updates,
+        })
+        .collect();
+    areas.sort_by(|a, b| {
+        b.creates
+            .saturating_add(b.updates)
+            .cmp(&a.creates.saturating_add(a.updates))
+            .then(a.area.cmp(&b.area))
+    });
+    if areas.len() > MAX_PROFILE_PREVIEW_AREAS {
+        preview.areas_overflow = areas.len() - MAX_PROFILE_PREVIEW_AREAS;
+        areas.truncate(MAX_PROFILE_PREVIEW_AREAS);
+    }
+    preview.areas = areas;
+    preview
+}
+
+#[cfg(test)]
+mod registry_profiles_scope_tests {
+    use super::*;
+
+    fn profile(pairs: &[(&str, &str)]) -> SettingsProfile {
+        SettingsProfile {
+            name: "Preview".into(),
+            values: pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            updated_unix: 0,
+        }
+    }
+
+    #[test]
+    fn scope_profile_preview_classifies_create_update_unchanged() {
+        let p = profile(&[
+            ("display.scale", "1.25"),
+            ("display.theme", "dark"),
+            ("sound.volume", "40"),
+        ]);
+        let current: BTreeMap<String, String> = [
+            ("display.theme".to_string(), "dark".to_string()),
+            ("sound.volume".to_string(), "10".to_string()),
+            ("network.proxy".to_string(), "off".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let preview = plan_profile_apply_preview(&p, &current);
+        assert_eq!(preview.entries_scanned, 3);
+        assert_eq!(preview.creates, 1);
+        assert_eq!(preview.updates, 1);
+        assert_eq!(preview.unchanged, 1);
+        assert_eq!(preview.refused, 0);
+        assert_eq!(preview.would_write(), 2);
+        assert_eq!(preview.current_untouched, 1);
+        assert!(preview.clean());
+        assert!(!preview.is_noop());
+        assert_eq!(preview.steps.len(), 3);
+        // Display area carries the create; sound the update.
+        assert_eq!(preview.areas.len(), 2);
+        assert!(preview
+            .areas
+            .iter()
+            .any(|a| a.area == "display" && a.creates == 1 && a.updates == 0));
+        assert!(preview
+            .areas
+            .iter()
+            .any(|a| a.area == "sound" && a.creates == 0 && a.updates == 1));
+        // No values anywhere in the preview.
+        let rendered = format!("{preview:?} {}", preview.summary());
+        assert!(!rendered.contains("1.25"));
+        assert!(!rendered.contains("dark"));
+    }
+
+    #[test]
+    fn scope_profile_preview_noop_and_refused_forged_entries() {
+        let p = profile(&[("display.theme", "dark")]);
+        let current: BTreeMap<String, String> = [("display.theme".to_string(), "dark".to_string())]
+            .into_iter()
+            .collect();
+        let preview = plan_profile_apply_preview(&p, &current);
+        assert!(preview.is_noop());
+        assert_eq!(preview.would_write(), 0);
+
+        // Forged profile carrying a sensitive key and an
+        // invalid key: both refused, never writable, and the
+        // sensitive value is never echoed.
+        let forged = profile(&[
+            ("accounts.auto_login", "yes-secret-value"),
+            ("bad key!", "x"),
+            ("display.theme", "light"),
+        ]);
+        let preview = plan_profile_apply_preview(&forged, &current);
+        assert_eq!(preview.refused, 2);
+        assert_eq!(preview.updates, 1);
+        assert!(!preview.clean());
+        assert!(!preview.is_noop());
+        assert!(
+            preview
+                .steps
+                .iter()
+                .filter(|s| s.action == ProfileApplyAction::Refused)
+                .count()
+                == 2
+        );
+        let rendered = format!("{preview:?} {}", preview.summary());
+        assert!(!rendered.contains("yes-secret-value"));
+    }
+
+    #[test]
+    fn scope_profile_preview_flood_is_bounded_and_truncated() {
+        let mut values = BTreeMap::new();
+        for i in 0..MAX_KEYS_PER_PROFILE + 200 {
+            values.insert(format!("area{i}.setting"), "v".to_string());
+        }
+        let p = SettingsProfile {
+            name: "Flood".into(),
+            values,
+            updated_unix: 0,
+        };
+        let mut current = BTreeMap::new();
+        for i in 0..MAX_PROFILE_PREVIEW_CURRENT_SCAN + 200 {
+            current.insert(format!("cur{i}.setting"), "x".repeat(64));
+        }
+        let preview = plan_profile_apply_preview(&p, &current);
+        assert!(preview.truncated);
+        assert_eq!(preview.entries_scanned, MAX_KEYS_PER_PROFILE);
+        assert_eq!(preview.steps.len(), MAX_PROFILE_PREVIEW_STEPS);
+        assert_eq!(
+            preview.steps_overflow,
+            MAX_KEYS_PER_PROFILE - MAX_PROFILE_PREVIEW_STEPS
+        );
+        assert!(preview.areas.len() <= MAX_PROFILE_PREVIEW_AREAS);
+        assert!(preview.areas_overflow > 0);
+        assert!(preview.current_untouched <= MAX_PROFILE_PREVIEW_CURRENT_SCAN);
+        assert!(!preview.clean());
+    }
+}
