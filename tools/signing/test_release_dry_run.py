@@ -54,6 +54,43 @@ class DryRunTests(unittest.TestCase):
                 self.run_main(*argv)
             self.assertEqual(ctx.exception.code, 2, argv)
 
+    def test_packaging_steps_derived_from_promised_assets(self):
+        fix, stub = Path("/fix"), Path("/fix/stub-bin/crabbyfiles")
+        env = {"CRABBY_ALLOW_STUB_BINARIES": "1"}
+        want = ["crabbyfiles-0.2.0-windows-x64.zip",
+                "crabbyfiles-linux-aarch64.zip",
+                "crabbyfiles-linux-x86_64.zip",
+                "crabbyfiles-macos-arm64.zip",
+                "crabbyfiles-macos-x86_64.zip",
+                "crabbyfiles-0.2.0-setup.exe"]
+        steps, error = dry.packaging_steps(fix, stub, want,
+                                           "0.2.0", env)
+        self.assertIsNone(error)
+        # One step per promised zip (setup.exe is stubbed by the
+        # caller); macOS x86_64 packages beside arm64 with no
+        # harness edit, each under its own arch label.
+        self.assertEqual(
+            [argv[1].split("/packaging/")[1] + " " +
+             (argv[3] if len(argv) > 3 else "")
+             for argv, _env in steps],
+            ["windows/package-zip.sh ",
+             "linux/package-zip.sh aarch64",
+             "linux/package-zip.sh x86_64",
+             "macos/package-zip.sh arm64",
+             "macos/package-zip.sh x86_64"])
+        self.assertEqual(steps[0][1]["SKIP_BUILD"], "1")
+        # Unknown, duplicate, and non-canonical promised zips
+        # refuse by name instead of surfacing as dist mismatch.
+        for bad in (["crabbyfiles-macos-amd64.zip"],
+                    ["crabbyfiles-linux-arm64.zip"],
+                    ["crabbyfiles-freebsd-x86_64.zip"],
+                    ["crabbyfiles-macos-arm64.zip",
+                     "crabbyfiles-macos-arm64.zip"]):
+            steps, error = dry.packaging_steps(fix, stub, bad,
+                                               "0.2.0", env)
+            self.assertIsNone(steps, bad)
+            self.assertIn(bad[0], error)
+
     def test_timeout_is_fail_not_traceback_and_keep_prints_path(self):
         class FakeProc:
             stdout = io.BytesIO(b"")

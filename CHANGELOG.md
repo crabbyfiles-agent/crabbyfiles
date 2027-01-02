@@ -6,6 +6,20 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Release dry run: packaging steps derived from promised assets
+
+AI-assisted. No new dependencies.
+
+- `tools/signing/release-dry-run.py` now derives its packaging
+  steps from the zip asset list promised in the draft release
+  notes instead of hardcoding one arch per platform, so
+  promising another arch of a known platform (macOS x86_64
+  beside arm64, Linux aarch64 beside x86_64) packages it in
+  the dry run without a harness edit. A promised zip with no
+  known packager, a duplicate row, or a non-canonical arch
+  spelling refuses by name. Stub binaries only; no real
+  macOS/Linux/Windows hardware proof is claimed by this.
+
 ### Explorer: AIFF/AIFC and AVI embedded-metadata editing
 
 AI-assisted. No new dependencies.

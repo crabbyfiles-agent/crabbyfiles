@@ -64,7 +64,7 @@ where:
   user's home (read-only design check -- green ISO/QEMU/
   LUKS/USB runs still owed);
 - tools/signing/test_release_dry_run.py regressions pass
-  (6 offline unittest cases for release-dry-run failure
+  (7 offline unittest cases for release-dry-run failure
   handling and zip checks -- live update smoke still owed,
   nothing signed/submitted);
 - tools/signing/test_generate_winget.py regressions pass
@@ -332,9 +332,9 @@ def test_checker(rows, tmp):
           "persistence check fails on outside-home path")
     proc = run([sys.executable,
                 "tools/signing/test_release_dry_run.py"])
-    check(proc.returncode == 0 and "Ran 6 tests" in proc.stderr
+    check(proc.returncode == 0 and "Ran 7 tests" in proc.stderr
           and proc.stderr.rstrip().endswith("OK"),
-          "release-dry-run regression suite passes (6 tests)")
+          "release-dry-run regression suite passes (7 tests)")
     proc = run([sys.executable,
                 "tools/signing/test_generate_winget.py"])
     check(proc.returncode == 0 and "Ran 19 tests" in proc.stderr

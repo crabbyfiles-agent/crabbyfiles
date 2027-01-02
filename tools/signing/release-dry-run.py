@@ -10,7 +10,12 @@ users. This harness proves the whole chain with stub binaries
 before Chief publishes:
 
   stub binaries
-    -> packaging/{linux,macos,windows}/package-zip.sh
+    -> packaging/{linux,macos,windows}/package-zip.sh, one step
+       per zip asset promised in the draft notes (the steps are
+       derived from that asset list, so promising another arch
+       of a known platform -- e.g. macOS x86_64 beside arm64 --
+       packages it without editing this harness; a promised zip
+       with no known packager refuses by name)
     -> dist/ contains exactly the zip asset names promised in
        docs/releases/v0.2.0-draft-notes.md (setup.exe is
        conditional there; --with-setup adds a stub installer)
@@ -131,6 +136,57 @@ def expected_assets(notes_text, version, with_setup):
             return None, f"draft notes do not promise {setup}"
         zips.append(setup)
     return sorted(zips), None
+
+
+# Canonical asset-name arch spellings per platform: exactly the
+# names the package-zip scripts write. Alias spellings the
+# scripts accept as input (linux amd64/arm64) are not asset
+# names -- a notes row promising one would never match dist/,
+# so it refuses here instead of failing as an asset mismatch.
+_ZIP_STEP_PATTERNS = (
+    ("linux", re.compile(r"^crabbyfiles-linux-(x86_64|aarch64)\.zip$")),
+    ("macos", re.compile(r"^crabbyfiles-macos-(arm64|x86_64)\.zip$")),
+)
+
+
+def packaging_steps(fix, stub, want, version, stub_env):
+    """Packaging steps for exactly the promised zip assets.
+
+    Returns (steps, error); steps are (argv, env) pairs. The
+    setup.exe stub is not a zip and is written by the caller.
+    Deriving the steps from the notes (instead of hardcoding
+    one arch per platform) is what lets a new promised arch --
+    macOS x86_64 beside arm64 -- package without a harness
+    edit, while an unknown promised zip still fails loudly.
+    """
+    steps = []
+    seen = set()
+    for name in want:
+        if not name.endswith(".zip"):
+            continue
+        if name in seen:
+            return None, f"draft notes promise {name} more than once"
+        seen.add(name)
+        if name == f"crabbyfiles-{version}-windows-x64.zip":
+            steps.append(
+                (["bash", str(fix / "packaging/windows/package-zip.sh")],
+                 dict(stub_env, SKIP_BUILD="1")))
+            continue
+        for platform, pattern in _ZIP_STEP_PATTERNS:
+            match = pattern.match(name)
+            if match:
+                steps.append(
+                    (["sh",
+                      str(fix / f"packaging/{platform}/package-zip.sh"),
+                      str(stub), match.group(1)], stub_env))
+                break
+        else:
+            return None, (f"draft notes promise zip asset {name} "
+                          "with no known packaging step; teach "
+                          "release-dry-run.py its packager first")
+    if not steps:
+        return None, "no zip assets to package"
+    return steps, None
 
 
 def run(argv, env=None):
@@ -484,14 +540,10 @@ def main():
         # (ELF/Mach-O/PE) need their explicit dry-run escape;
         # without it the packagers rightly refuse.
         stub_env = dict(os.environ, CRABBY_ALLOW_STUB_BINARIES="1")
-        steps = [
-            (["sh", str(fix / "packaging/linux/package-zip.sh"),
-              str(stub), "x86_64"], stub_env),
-            (["sh", str(fix / "packaging/macos/package-zip.sh"),
-              str(stub), "arm64"], stub_env),
-            (["bash", str(fix / "packaging/windows/package-zip.sh")],
-             dict(stub_env, SKIP_BUILD="1")),
-        ]
+        steps, error = packaging_steps(fix, stub, want, version,
+                                       stub_env)
+        if error:
+            return fail(error)
         printed = {}
         for argv, env in steps:
             proc = run(argv, env=env)
