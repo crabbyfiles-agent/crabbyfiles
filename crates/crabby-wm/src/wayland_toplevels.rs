@@ -3140,6 +3140,156 @@ pub fn list_workspaces() -> Result<WorkspaceSnapshot, String> {
     WaylandWm::connect_env(DEFAULT_TIMEOUT)?.workspaces()
 }
 
+// ---------- toplevel digest / activation-order planner ----------
+
+/// Content-free digest of one toplevel snapshot: counts and
+/// a hash over handles/flags/output references/text
+/// *lengths* only. App ids, titles and output names never
+/// enter the digest, so it can be logged or compared for
+/// change detection without carrying session content.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToplevelDigest {
+    pub hash: u64,
+    pub toplevels: usize,
+    pub outputs: usize,
+    pub activated: usize,
+    pub minimized: usize,
+    pub maximized: usize,
+    pub fullscreen: usize,
+    pub with_app_id: usize,
+    /// Distinct snapshot outputs at least one toplevel is on.
+    pub referenced_outputs: usize,
+    pub seat_bound: bool,
+}
+
+fn toplevel_digest_mix(hash: u64, value: u64) -> u64 {
+    let mut hash = hash;
+    for byte in value.to_le_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Validate a snapshot to the same standard `plan_control`
+/// applies before aiming a request at it, then digest it.
+/// `None` for a forged snapshot: over the toplevel/output
+/// caps (checked by length before any scan), a client-range
+/// or duplicate handle, unclean/over-long app_id, title or
+/// output name, a duplicate/invalid/unknown output
+/// reference, an invalid seat, or a seat/output id clash.
+/// One linear pass with hash sets; never quadratic.
+pub fn toplevel_digest(snap: &ToplevelSnapshot) -> Option<ToplevelDigest> {
+    if snap.toplevels.len() > MAX_TOPLEVELS || snap.outputs.len() > MAX_OUTPUTS {
+        return None;
+    }
+    if snap.seat.is_some_and(|seat| !valid_client_object(seat)) {
+        return None;
+    }
+    let mut output_ids = std::collections::HashSet::new();
+    for output in &snap.outputs {
+        if !valid_client_object(output.id)
+            || snap.seat == Some(output.id)
+            || !output_ids.insert(output.id)
+        {
+            return None;
+        }
+        if output
+            .name
+            .as_ref()
+            .is_some_and(|name| !clean_snapshot_text(name, 128))
+        {
+            return None;
+        }
+    }
+    let mut digest = ToplevelDigest {
+        hash: 0xcbf2_9ce4_8422_2325,
+        toplevels: snap.toplevels.len(),
+        outputs: snap.outputs.len(),
+        activated: 0,
+        minimized: 0,
+        maximized: 0,
+        fullscreen: 0,
+        with_app_id: 0,
+        referenced_outputs: 0,
+        seat_bound: snap.seat.is_some(),
+    };
+    let mut hash = digest.hash;
+    hash = toplevel_digest_mix(hash, u64::from(digest.seat_bound));
+    for output in &snap.outputs {
+        hash = toplevel_digest_mix(hash, u64::from(output.id));
+        hash = toplevel_digest_mix(
+            hash,
+            output.name.as_ref().map_or(0, |name| name.len() as u64),
+        );
+    }
+    let mut handles = std::collections::HashSet::new();
+    let mut referenced = std::collections::HashSet::new();
+    for top in &snap.toplevels {
+        if !valid_server_handle(top.handle) || !handles.insert(top.handle) {
+            return None;
+        }
+        if !clean_snapshot_text(&top.app_id, 128)
+            || !clean_snapshot_text(&top.title, 256)
+            || top.outputs.len() > MAX_OUTPUTS
+        {
+            return None;
+        }
+        let mut own_outputs = std::collections::HashSet::new();
+        for output in &top.outputs {
+            if !output_ids.contains(output) || !own_outputs.insert(*output) {
+                return None;
+            }
+            referenced.insert(*output);
+        }
+        digest.activated += usize::from(top.activated);
+        digest.minimized += usize::from(top.minimized);
+        digest.maximized += usize::from(top.maximized);
+        digest.fullscreen += usize::from(top.fullscreen);
+        digest.with_app_id += usize::from(!top.app_id.is_empty());
+        hash = toplevel_digest_mix(hash, u64::from(top.handle));
+        hash = toplevel_digest_mix(hash, top.app_id.len() as u64);
+        hash = toplevel_digest_mix(hash, top.title.len() as u64);
+        for flag in [top.maximized, top.minimized, top.activated, top.fullscreen] {
+            hash = toplevel_digest_mix(hash, u64::from(flag));
+        }
+        hash = toplevel_digest_mix(hash, top.outputs.len() as u64);
+        for output in &top.outputs {
+            hash = toplevel_digest_mix(hash, u64::from(*output));
+        }
+    }
+    digest.referenced_outputs = referenced.len();
+    digest.hash = hash;
+    Some(digest)
+}
+
+/// Plan a switcher/activation order over one snapshot:
+/// activated non-minimized toplevels first, then the other
+/// non-minimized toplevels, then minimized ones, stable in
+/// snapshot order inside each bucket. Handles only — the
+/// planner invents no focus: several activated toplevels
+/// (a compositor mid-transition, or one per seat) keep
+/// their snapshot order rather than a guessed winner, and
+/// an activated-but-minimized toplevel sorts with the
+/// minimized bucket instead of heading the list. `None`
+/// when the snapshot fails [`toplevel_digest`] validation,
+/// so a forged snapshot yields no order at all.
+pub fn plan_activation_order(snap: &ToplevelSnapshot) -> Option<Vec<u32>> {
+    toplevel_digest(snap)?;
+    let bucket = |top: &WaylandToplevel| -> u8 {
+        if top.minimized {
+            2
+        } else if top.activated {
+            0
+        } else {
+            1
+        }
+    };
+    let mut ordered: Vec<&WaylandToplevel> = snap.toplevels.iter().collect();
+    ordered.sort_by_key(|top| bucket(top));
+    Some(ordered.into_iter().map(|top| top.handle).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5359,5 +5509,135 @@ mod wm8_tests {
         );
         assert!(!shown.contains("Secret"), "{shown}");
         assert!(shown.contains("<redacted>"), "{shown}");
+    }
+
+    const H1: u32 = SERVER_ID_MIN + 10;
+    const H2: u32 = SERVER_ID_MIN + 11;
+
+    fn digest_top(handle: u32, activated: bool, minimized: bool) -> WaylandToplevel {
+        WaylandToplevel {
+            handle,
+            app_id: "org.example.App".into(),
+            title: "Title".into(),
+            maximized: false,
+            minimized,
+            activated,
+            fullscreen: false,
+            outputs: vec![6],
+        }
+    }
+
+    fn digest_snap(toplevels: Vec<WaylandToplevel>) -> ToplevelSnapshot {
+        ToplevelSnapshot {
+            toplevels,
+            outputs: vec![WaylandOutput {
+                id: 6,
+                name: Some("DP-1".into()),
+            }],
+            seat: Some(5),
+        }
+    }
+
+    #[test]
+    fn toplevel_digest_counts_flags_and_referenced_outputs() {
+        let mut fullscreen = digest_top(H2, false, false);
+        fullscreen.fullscreen = true;
+        fullscreen.app_id = String::new();
+        fullscreen.outputs = Vec::new();
+        let snap = digest_snap(vec![
+            digest_top(H1, true, false),
+            fullscreen,
+            digest_top(SERVER_ID_MIN + 12, false, true),
+        ]);
+        let digest = toplevel_digest(&snap).unwrap();
+        assert_eq!(digest.toplevels, 3);
+        assert_eq!(digest.outputs, 1);
+        assert_eq!(digest.activated, 1);
+        assert_eq!(digest.minimized, 1);
+        assert_eq!(digest.fullscreen, 1);
+        assert_eq!(digest.with_app_id, 2);
+        assert_eq!(digest.referenced_outputs, 1);
+        assert!(digest.seat_bound);
+    }
+
+    #[test]
+    fn toplevel_digest_hash_ignores_text_content() {
+        let mut snap = digest_snap(vec![digest_top(H1, true, false)]);
+        let base = toplevel_digest(&snap).unwrap().hash;
+        snap.toplevels[0].title = "Other".into();
+        snap.toplevels[0].app_id = "org.example.Bpp".into();
+        snap.outputs[0].name = Some("HDMI".into());
+        assert_eq!(toplevel_digest(&snap).unwrap().hash, base);
+        snap.toplevels[0].title = "Longer title".into();
+        assert_ne!(toplevel_digest(&snap).unwrap().hash, base);
+        assert!(!format!("{:?}", toplevel_digest(&snap).unwrap()).contains("Longer"));
+    }
+
+    #[test]
+    fn activation_order_buckets_stably_and_minimized_last() {
+        let snap = digest_snap(vec![
+            digest_top(H1, false, true),
+            digest_top(H2, false, false),
+            digest_top(SERVER_ID_MIN + 12, true, false),
+            digest_top(SERVER_ID_MIN + 13, true, true),
+            digest_top(SERVER_ID_MIN + 14, false, false),
+        ]);
+        assert_eq!(
+            plan_activation_order(&snap).unwrap(),
+            vec![
+                SERVER_ID_MIN + 12,
+                H2,
+                SERVER_ID_MIN + 14,
+                H1,
+                SERVER_ID_MIN + 13
+            ]
+        );
+        // Several activated: snapshot order kept, no winner
+        // invented.
+        let snap = digest_snap(vec![
+            digest_top(H2, true, false),
+            digest_top(H1, true, false),
+        ]);
+        assert_eq!(plan_activation_order(&snap).unwrap(), vec![H2, H1]);
+        assert_eq!(
+            plan_activation_order(&digest_snap(Vec::new())).unwrap(),
+            Vec::<u32>::new()
+        );
+    }
+
+    #[test]
+    fn digest_and_order_refuse_forged_snapshots() {
+        // Client-range handle.
+        let snap = digest_snap(vec![digest_top(42, false, false)]);
+        assert!(toplevel_digest(&snap).is_none());
+        assert!(plan_activation_order(&snap).is_none());
+        // Duplicate handle.
+        let snap = digest_snap(vec![
+            digest_top(H1, false, false),
+            digest_top(H1, true, false),
+        ]);
+        assert!(toplevel_digest(&snap).is_none());
+        // Unknown output reference.
+        let mut top = digest_top(H1, false, false);
+        top.outputs = vec![99];
+        assert!(toplevel_digest(&digest_snap(vec![top])).is_none());
+        // Seat/output id clash and invalid seat.
+        let mut snap = digest_snap(vec![digest_top(H1, false, false)]);
+        snap.seat = Some(6);
+        assert!(toplevel_digest(&snap).is_none());
+        snap.seat = Some(SERVER_ID_MIN);
+        assert!(toplevel_digest(&snap).is_none());
+        // Unclean title text.
+        let mut top = digest_top(H1, false, false);
+        top.title = "bad\u{1b}[31m".into();
+        assert!(toplevel_digest(&digest_snap(vec![top])).is_none());
+        // Over the toplevel cap: refused by length.
+        let snap = digest_snap(
+            (0..=MAX_TOPLEVELS as u32)
+                .map(|i| digest_top(SERVER_ID_MIN + i, false, false))
+                .collect(),
+        );
+        assert!(toplevel_digest(&snap).is_none());
+        assert!(plan_activation_order(&snap).is_none());
     }
 }

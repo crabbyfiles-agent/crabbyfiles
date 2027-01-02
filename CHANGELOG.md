@@ -38,6 +38,32 @@ AI-assisted. No new dependencies.
   are not claimed. VM tests only; real-producer and
   Windows/macOS proof owed (docs/TESTING_BACKLOG.md).
 
+### Notes: saved searches travel with markdown/ENEX export
+
+AI-assisted. No new dependencies.
+
+- Whole-library markdown export now writes a
+  `crabby-saved-searches.md` sidecar (front-matter
+  `saved_search:` records in display order) and ENEX export
+  carries saved searches in a "Crabby Saved Searches" marker
+  note (readable ENML list plus a versioned extension
+  element). Importing either restores them with fresh ids
+  under the store-loader rules (unique case-insensitive
+  names, clause-bearing bounded queries, 200 cap, sane
+  timestamps); corrupt, duplicate, clauseless or over-cap
+  record sets refuse the whole import before anything is
+  inserted, names the destination already has are skipped
+  and reported instead of overwritten, and legacy exports
+  without the sidecar/marker import as before. Importing
+  never runs a query, preserving the body-grant split.
+  Folder sync still does not carry saved searches (needs a
+  manifest version with merge rules; documented in the
+  Notes README and `SYNC_DESIGN.md`). The 200 cap is judged
+  in aggregate while accumulating across sidecar files /
+  ENEX marker notes, refusing by name before the running
+  total passes it, and ENEX export status reports the count
+  that actually travelled.
+
 ### Explorer: AIFF/AIFC and AVI embedded-metadata editing
 
 AI-assisted. No new dependencies.
