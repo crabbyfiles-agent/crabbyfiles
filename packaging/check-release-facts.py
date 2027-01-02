@@ -268,10 +268,15 @@ def latest_release_problems(root):
         return []
     text = " ".join(read_md_bounded(path).split())
     problems = []
+    # The claim runs to the end of its sentence, through
+    # ";" and ")" -- stopping at ";" let a negating tail
+    # ("(macOS arm64 + x86_64; not unsigned)") escape the
+    # negation scan below, while the real claim's own
+    # "; unsigned/unnotarized" tail must still pass.
     claims = re.findall(
         r"latest published release\b"
-        r"(?:(?!\blatest published release\b|\.\s+[A-Z])"
-        r"[^;)]){0,160}",
+        r"(?:(?!\blatest published release\b|\.\s+[A-Z(])"
+        r".){0,320}",
         text, flags=re.I)
     if not claims:
         problems.append(
@@ -295,11 +300,21 @@ def latest_release_problems(root):
         # opposite; negation anywhere in the claim fails it.
         if re.search(
                 r"\b(?:is|was)\s+not\b|\b(?:isn|wasn)'t\b"
+                r"|\bno\s+longer\b"
                 r"|\bnot\s+(?:the\s+|an?\s+)?"
                 r"(?:v0\.2\.0|unsigned|published|arm64|x86_64)\b"
                 r"|\bnot\s+on\s+2026-12-19\b"
+                r"|\bnot\s+(?:included|present|available|shipped)\b"
                 r"|\b(?:no|without|never)\s+(?:an?\s+)?"
-                r"(?:unsigned|published|arm64|x86_64)\b",
+                r"(?:unsigned|published|arm64|x86_64)\b"
+                # Exclusion stated after the piece it removes
+                # ("x86_64 excluded", in the ";" tail or not)
+                # or before it ("excludes x86_64").
+                r"|\b(?:arm64|x86_64|unsigned|macos|v0\.2\.0)\b"
+                r"[^.]{0,30}?\b(?:excluded|omitted|absent|"
+                r"missing|removed|dropped)\b"
+                r"|\b(?:excludes|omits|excluded|omitted)\b"
+                r"[^.]{0,20}?\b(?:arm64|x86_64)\b",
                 claim, flags=re.I):
             problems.append(
                 "ARCHITECTURE negated latest-release claim: "
@@ -316,16 +331,29 @@ def latest_release_problems(root):
                 "ARCHITECTURE latest-release claim missing "
                 + ", ".join(missing)
                 + f": {claim.strip()[:100]!r}")
-    # Category, not one spelling: case, hyphen, and an
-    # optional "is (still)" joiner all state the same stale
-    # claim ("v0.2.0 in Development", "v0.2.0 in-development",
-    # "v0.2.0 is in development").
-    if re.search(r"\bv0\.2\.0\s+(?:is\s+)?(?:still\s+)?"
-                 r"in[-\s]development\b", text, flags=re.I):
-        problems.append(
-            "ARCHITECTURE claims v0.2.0 in development; "
-            "the v0.2.0 unsigned pre-release was published "
-            "2026-12-19")
+    # Generative, not a joiner list: "development" as one
+    # of the next few word tokens after v0.2.0 in the same
+    # sentence states the same stale claim whatever joins
+    # them -- "remains in", "is currently/now in", "under",
+    # "in active", or bare punctuation ("v0.2.0 -- in
+    # development", "v0.2.0: in development", "v0.2.0 (in
+    # development)"). Punctuation is not a token, so no
+    # joiner spelling can slip between the two words; the
+    # window stops at the sentence end so a following
+    # sentence about later development is not attributed
+    # to v0.2.0. No past-tense carve-out: ARCHITECTURE is
+    # the current-status doc and carries no development
+    # wording for v0.2.0 at all.
+    for mention in re.finditer(r"\bv0\.2\.0\b", text, flags=re.I):
+        tail = re.split(r"[.!?]", text[mention.end():], maxsplit=1)[0]
+        tokens = re.findall(r"[A-Za-z]+(?:'[a-z]+)?|\d[\d-]*",
+                            tail.lower())
+        if "development" in tokens[:7]:
+            problems.append(
+                "ARCHITECTURE claims v0.2.0 in development; "
+                "the v0.2.0 unsigned pre-release was published "
+                "2026-12-19")
+            break
     return problems
 
 
@@ -2158,6 +2186,21 @@ def self_test():
                 correct_claim + ". v0.2.0 is in development.\n",
                 correct_claim
                 + ". v0.2.0 is still in development.\n",
+                # Joiner-generative probes: any verb/adverb/
+                # preposition or bare punctuation between
+                # v0.2.0 and "development" is the same claim.
+                correct_claim
+                + ". v0.2.0 remains in development.\n",
+                correct_claim
+                + ". v0.2.0 is currently in development.\n",
+                correct_claim
+                + ". v0.2.0 is now in development.\n",
+                correct_claim + ". v0.2.0 under development.\n",
+                correct_claim
+                + ". v0.2.0 in active development.\n",
+                correct_claim + ". v0.2.0 — in development.\n",
+                correct_claim + ". v0.2.0: in development.\n",
+                correct_claim + ". v0.2.0 (in development).\n",
                 "latest published release is not the v0.2.0 "
                 "unsigned pre-release published 2026-12-19 "
                 "(macOS arm64 + x86_64)\n",
@@ -2175,7 +2218,20 @@ def self_test():
                 "(macOS arm64, no x86_64)\n",
                 "latest published release is the v0.2.0 "
                 "unsigned pre-release published 2026-12-19 "
-                "(macOS arm64 without x86_64)\n"):
+                "(macOS arm64 without x86_64)\n",
+                # Negation neighbours: "no longer" before the
+                # version, and negating/excluding tails after
+                # ";" (the claim is judged through the end
+                # of its sentence, not stopped at ";").
+                "latest published release is no longer the "
+                "v0.2.0 unsigned pre-release published "
+                "2026-12-19 (macOS arm64 + x86_64)\n",
+                "latest published release is the v0.2.0 "
+                "unsigned pre-release published 2026-12-19 "
+                "(macOS arm64 + x86_64; not unsigned)\n",
+                "latest published release is the v0.2.0 "
+                "unsigned pre-release published 2026-12-19 "
+                "(macOS arm64 + x86_64; x86_64 excluded)\n"):
             (honesty / "docs/ARCHITECTURE.md").write_text(mutation)
             problems = latest_release_problems(honesty)
             assert len(problems) == 1, (mutation, problems)
