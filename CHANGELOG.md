@@ -52,7 +52,15 @@ AI-assisted. No new dependencies.
   meta, HTML-style name/content meta duplicates of
   fields and strip extras alike) are scrubbed with their
   element, and every field inserted into a self-closing
-  metadata parent lands. Plain ZIP archives
+  metadata parent lands. Further review hardening:
+  HTML-style EPUB meta duplicates are scrubbed even when
+  the field element itself is absent (set, remove and
+  comments strip), a duplicate ODF `office:meta` or EPUB
+  `metadata` parent refuses by name instead of stranding
+  the second parent's fields, and EPUB carrier-index
+  construction stays linear on hostile attributes
+  (repeated `dc.` name prefixes, repeated `refines`
+  tokens beside long `property` values). Plain ZIP archives
   are not claimed. VM tests only; real-producer and
   Windows/macOS proof owed (docs/TESTING_BACKLOG.md).
 

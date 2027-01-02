@@ -856,11 +856,6 @@ impl XmlDoc {
             .map(|(i, _)| i)
             .collect()
     }
-    fn child(&self, parent: usize, ns: &str, local: &str) -> Option<usize> {
-        self.children_of(parent)
-            .into_iter()
-            .find(|&i| self.elems[i].local == local && self.elems[i].ns.as_deref() == Some(ns))
-    }
     /// Decoded text of an element: character data and CDATA
     /// concatenated, child elements' text included (a title
     /// split by a stray inline element still reads whole),
@@ -1848,7 +1843,20 @@ fn meta_parent(doc: &XmlDoc, dialect: Dialect) -> PropertiesResult<MetaParent> {
             if root.local != "document-meta" || root.ns.as_deref() != Some(NS_OFFICE) {
                 return Err(invalid("meta.xml root is not office:document-meta"));
             }
-            match doc.child(doc.root, NS_OFFICE, "meta") {
+            let parents: Vec<usize> = doc
+                .children_of(doc.root)
+                .into_iter()
+                .filter(|&i| {
+                    doc.elems[i].local == "meta" && doc.elems[i].ns.as_deref() == Some(NS_OFFICE)
+                })
+                .collect();
+            if parents.len() > 1 {
+                // A second office:meta would keep its fields
+                // past a reported edit/strip of the first:
+                // refuse by name, like duplicate parts.
+                return Err(invalid("meta.xml has duplicate office:meta elements"));
+            }
+            match parents.first().copied() {
                 Some(idx) => Ok(MetaParent::Present(idx)),
                 None => Ok(MetaParent::Create {
                     qname: "office:meta".to_string(),
@@ -1867,11 +1875,18 @@ fn meta_parent(doc: &XmlDoc, dialect: Dialect) -> PropertiesResult<MetaParent> {
             // un-namespaced under a namespaced root; the
             // metadata element itself is in the OPF namespace
             // or none.
-            let found = doc.children_of(doc.root).into_iter().find(|&i| {
-                doc.elems[i].local == "metadata"
-                    && matches!(doc.elems[i].ns.as_deref(), Some(NS_OPF) | None)
-            });
-            match found {
+            let parents: Vec<usize> = doc
+                .children_of(doc.root)
+                .into_iter()
+                .filter(|&i| {
+                    doc.elems[i].local == "metadata"
+                        && matches!(doc.elems[i].ns.as_deref(), Some(NS_OPF) | None)
+                })
+                .collect();
+            if parents.len() > 1 {
+                return Err(invalid("OPF has duplicate metadata elements"));
+            }
+            match parents.first().copied() {
                 Some(idx) => Ok(MetaParent::Present(idx)),
                 None => {
                     let before = doc
@@ -2176,7 +2191,14 @@ pub(crate) fn read_zip_doc_tags(data: &[u8]) -> PropertiesResult<TagSet> {
 /// carrier, indexed by the id it refines.
 struct RefiningMeta {
     idx: usize,
-    property_local: String,
+    /// Whether `property` is one of the value-carrying
+    /// refinements scrubbed on a set (file-as /
+    /// alternate-script / authority / term). Classified
+    /// once from the attribute slice: retaining the owned
+    /// property string per refines token let one meta
+    /// with many tokens and a long property value retain
+    /// a copy of that value per token.
+    value_carrying: bool,
 }
 
 /// EPUB `<meta>` value-carriers under one metadata parent,
@@ -2195,16 +2217,41 @@ struct EpubCarriers {
 /// prefixes stripped, so `DC.Creator`, `dc:creator` and
 /// `creator` are the same carrier category.
 fn canonical_meta_name(name: &str) -> String {
-    let mut name = name.trim().to_ascii_lowercase().replace(':', ".");
+    // Advance a slice past each prefix and allocate once
+    // at the end: copying the remaining string per prefix
+    // made a name repeating "dc." a million times (inside
+    // the part cap) copy on the order of a terabyte.
+    let mut rest = name.trim();
     loop {
-        if let Some(rest) = name.strip_prefix("dc.") {
-            name = rest.to_string();
-        } else if let Some(rest) = name.strip_prefix("dcterms.") {
-            name = rest.to_string();
+        let bytes = rest.as_bytes();
+        let prefix_len = if bytes.len() > 3
+            && bytes[..2].eq_ignore_ascii_case(b"dc")
+            && matches!(bytes[2], b'.' | b':')
+        {
+            3
+        } else if bytes.len() > 8
+            && bytes[..7].eq_ignore_ascii_case(b"dcterms")
+            && matches!(bytes[7], b'.' | b':')
+        {
+            8
         } else {
-            return name;
-        }
+            break;
+        };
+        rest = &rest[prefix_len..];
     }
+    // One allocation: ASCII-lowercase, colon to dot. Byte
+    // transforms of ASCII bytes keep valid UTF-8 valid.
+    let bytes: Vec<u8> = rest
+        .bytes()
+        .map(|b| {
+            if b == b':' {
+                b'.'
+            } else {
+                b.to_ascii_lowercase()
+            }
+        })
+        .collect();
+    String::from_utf8(bytes).unwrap_or_default()
 }
 
 /// Accumulates replacements against one XML document,
@@ -2288,16 +2335,30 @@ impl<'a> XmlEditor<'a> {
             };
             if let Some(refs) = attr_value("refines") {
                 let property = attr_value("property").unwrap_or("");
-                let property_local = property.rsplit(':').next().unwrap_or(property).to_string();
+                let property_local = property.rsplit(':').next().unwrap_or(property);
+                let value_carrying = matches!(
+                    property_local,
+                    "file-as" | "alternate-script" | "authority" | "term"
+                );
+                // Dedupe tokens for this meta: a short token
+                // repeated hundreds of thousands of times
+                // must not mint an index entry per repeat.
+                // Distinct-token bytes are bounded by the
+                // attribute itself, so retained memory stays
+                // O(input).
+                let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
                 for token in refs.split_whitespace() {
                     if let Some(id) = token.strip_prefix('#') {
+                        if !seen.insert(id) {
+                            continue;
+                        }
                         carriers
                             .refining
                             .entry(id.to_string())
                             .or_default()
                             .push(RefiningMeta {
                                 idx: child,
-                                property_local: property_local.clone(),
+                                value_carrying,
                             });
                     }
                 }
@@ -2854,30 +2915,42 @@ fn scrub_epub_value_carriers(
                     if meta.idx == hit {
                         continue;
                     }
-                    if remove_mode
-                        || matches!(
-                            meta.property_local.as_str(),
-                            "file-as" | "alternate-script" | "authority" | "term"
-                        )
-                    {
+                    if remove_mode || meta.value_carrying {
                         editor.remove_element(meta.idx);
                     }
                 }
             }
         }
     }
+    scrub_epub_html_meta(editor, parent, meta_names);
+}
+
+/// Scrub HTML-style `<meta name="..." content="...">`
+/// duplicates of the judged field, with no field element
+/// required: setting/removing a field whose element is
+/// absent (or a comments strip with no description
+/// element) must not leave the old value in `content`
+/// while reporting success. Returns how many meta
+/// elements were newly scrubbed.
+fn scrub_epub_html_meta(
+    editor: &mut XmlEditor,
+    parent: usize,
+    meta_names: &'static [&'static str],
+) -> usize {
+    let carriers = editor.epub_carriers(parent);
+    let mut scrubbed = 0usize;
     for name in meta_names {
         if !editor.scrubbed_html_names.insert(name) {
             continue;
         }
         if let Some(metas) = carriers.html.get(*name) {
             for &meta in metas {
-                if meta != hit {
-                    editor.remove_element(meta);
-                }
+                editor.remove_element(meta);
+                scrubbed += 1;
             }
         }
     }
+    scrubbed
 }
 
 fn apply_field_edits(
@@ -2889,6 +2962,12 @@ fn apply_field_edits(
 ) -> PropertiesResult<()> {
     for edit in edits {
         let spec = field_element(dialect, edit.field).unwrap();
+        if dialect == Dialect::Epub {
+            // Even with no field element hit: an HTML-style
+            // meta duplicate must not survive the set/remove
+            // that reports the field handled.
+            scrub_epub_html_meta(editor, parent, epub_field_meta_names(edit.field));
+        }
         let hits = field_matches(doc, parent, dialect, spec);
         match &edit.value {
             Some(_) => {
@@ -3003,7 +3082,19 @@ fn strip_meta_xml(
     if options.comments || options.all_tags {
         let spec = field_element(dialect, TagField::Comment).unwrap();
         let hits = field_matches(doc, parent, dialect, spec);
-        if !hits.is_empty() {
+        // The HTML-style description duplicate is judged
+        // even when no description element exists, on the
+        // comments path as well as all-tags.
+        let html_scrubbed = if dialect == Dialect::Epub {
+            scrub_epub_html_meta(
+                &mut editor,
+                parent,
+                epub_field_meta_names(TagField::Comment),
+            )
+        } else {
+            0
+        };
+        if !hits.is_empty() || html_scrubbed > 0 {
             for &hit in &hits {
                 if dialect == Dialect::Epub {
                     scrub_epub_value_carriers(
@@ -5108,5 +5199,135 @@ mod tests {
         let tags = read_zip_doc_tags(&edited).unwrap();
         assert_eq!(tags.get(TagField::Title), Some("Back"));
         assert_eq!(tags.get(TagField::Artist), Some("Two"));
+    }
+
+    #[test]
+    fn carrier_index_construction_stays_linear_on_hostile_attributes() {
+        assert_eq!(canonical_meta_name("DC:dc.DCTERMS:Creator"), "creator");
+        // A meta name repeating the dc. prefix 200,000 times
+        // and a refining meta repeating one refines token
+        // 100,000 times beside a 100 KiB property value, both
+        // inside the part cap: index construction advances
+        // slices, classifies the property once and dedupes
+        // tokens, so this completes instead of copying /
+        // retaining gigabytes.
+        let mut opf = String::from(
+            "<?xml version=\"1.0\"?><package xmlns=\"http://www.idpf.org/2007/opf\" unique-identifier=\"id\" version=\"3.0\"><metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:identifier id=\"id\">urn:x</dc:identifier><dc:title>T</dc:title><dc:creator id=\"a\">Author</dc:creator><meta name=\"",
+        );
+        for _ in 0..200_000 {
+            opf.push_str("dc.");
+        }
+        opf.push_str("creator\" content=\"SecretPrefix\"/><meta refines=\"");
+        for _ in 0..100_000 {
+            opf.push_str("#a ");
+        }
+        opf.push_str("\" property=\"");
+        opf.push_str(&"x".repeat(100_000));
+        opf.push_str(":file-as\">SecretRefining</meta></metadata><manifest/><spine/></package>");
+        let data = epub_with_opf(opf.as_bytes());
+        // Set mode: the long property still classifies as
+        // the value-carrying file-as refinement.
+        let edited = edit_zip_doc(&data, &[TagEdit::set(TagField::Artist, "New")]).unwrap();
+        let opf_text = String::from_utf8(entry_bytes(&edited, "content.opf")).unwrap();
+        assert!(!opf_text.contains("Secret"), "hostile carrier survived set");
+        // All-tags strip builds the index unconditionally.
+        let mut removed = Vec::new();
+        let stripped = strip_zip_doc(
+            &data,
+            StripOptions {
+                exif: false,
+                comments: false,
+                all_tags: true,
+            },
+            &mut removed,
+        )
+        .unwrap();
+        let opf_text = String::from_utf8(entry_bytes(&stripped, "content.opf")).unwrap();
+        assert!(
+            !opf_text.contains("Secret"),
+            "hostile carrier survived strip"
+        );
+    }
+
+    #[test]
+    fn epub_html_meta_scrubbed_without_field_element() {
+        // No dc:creator / dc:description elements: the
+        // HTML-style duplicates are still judged on set,
+        // remove and the comments-only strip.
+        let opf = br##"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" unique-identifier="id" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="id">urn:x</dc:identifier><dc:title>T</dc:title><meta name="author" content="SecretAuthor"/><meta name="dc.creator" content="SecretCreator"/><meta name="description" content="SecretDescription"/></metadata><manifest/><spine/></package>"##;
+        let data = epub_with_opf(opf);
+        let edited = edit_zip_doc(&data, &[TagEdit::set(TagField::Artist, "New")]).unwrap();
+        let opf_text = String::from_utf8(entry_bytes(&edited, "content.opf")).unwrap();
+        assert!(!opf_text.contains("SecretAuthor"), "{opf_text}");
+        assert!(!opf_text.contains("SecretCreator"), "{opf_text}");
+        assert_eq!(
+            read_zip_doc_tags(&edited).unwrap().get(TagField::Artist),
+            Some("New")
+        );
+        let edited = edit_zip_doc(&data, &[TagEdit::remove(TagField::Artist)]).unwrap();
+        let opf_text = String::from_utf8(entry_bytes(&edited, "content.opf")).unwrap();
+        assert!(!opf_text.contains("SecretAuthor"), "{opf_text}");
+        assert!(!opf_text.contains("SecretCreator"), "{opf_text}");
+        let mut removed = Vec::new();
+        let stripped = strip_zip_doc(
+            &data,
+            StripOptions {
+                exif: false,
+                comments: true,
+                all_tags: false,
+            },
+            &mut removed,
+        )
+        .unwrap();
+        let opf_text = String::from_utf8(entry_bytes(&stripped, "content.opf")).unwrap();
+        assert!(!opf_text.contains("SecretDescription"), "{opf_text}");
+        assert!(
+            removed.iter().any(|r| r.contains("description/comment")),
+            "{removed:?}"
+        );
+    }
+
+    #[test]
+    fn duplicate_metadata_parent_refuses() {
+        // A second office:meta / metadata parent would keep
+        // its fields past a reported edit/strip of the
+        // first, so read/edit/strip all refuse by name.
+        let meta = br##"<?xml version="1.0"?><office:document-meta xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><office:meta><dc:title>First</dc:title></office:meta><office:meta><dc:title>SecretSecond</dc:title></office:meta></office:document-meta>"##;
+        let data = zip_of(&[
+            (
+                "mimetype",
+                b"application/vnd.oasis.opendocument.text",
+                false,
+            ),
+            ("meta.xml", meta, true),
+        ]);
+        assert!(read_zip_doc_tags(&data).is_err());
+        assert!(edit_zip_doc(&data, &[TagEdit::set(TagField::Title, "New")]).is_err());
+        let mut removed = Vec::new();
+        assert!(strip_zip_doc(
+            &data,
+            StripOptions {
+                exif: false,
+                comments: false,
+                all_tags: true,
+            },
+            &mut removed,
+        )
+        .is_err());
+        let opf = br##"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" unique-identifier="id" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="id">urn:x</dc:identifier><dc:title>First</dc:title></metadata><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:creator>SecretSecond</dc:creator></metadata><manifest/><spine/></package>"##;
+        let data = epub_with_opf(opf);
+        assert!(read_zip_doc_tags(&data).is_err());
+        assert!(edit_zip_doc(&data, &[TagEdit::remove(TagField::Artist)]).is_err());
+        let mut removed = Vec::new();
+        assert!(strip_zip_doc(
+            &data,
+            StripOptions {
+                exif: false,
+                comments: true,
+                all_tags: false,
+            },
+            &mut removed,
+        )
+        .is_err());
     }
 }
