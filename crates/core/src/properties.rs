@@ -3451,11 +3451,16 @@ fn strip_aiff(
 // all-absolute shifts by the movi delta, all-relative is
 // left alone, and ambiguous, mixed, unvalidatable or
 // over-cap indexes refuse the rewrite by name rather than
-// guessing. OpenDML files (`indx` super-indexes, `ix##`
+// guessing. An `idx1` past the declared RIFF end sits in
+// the verbatim trailing bytes where that validation cannot
+// reach it, so a rewrite that would move `movi` refuses
+// instead. OpenDML files (`indx` super-indexes, `ix##`
 // index chunks, `LIST odml`, appended `RIFF AVIX` segments)
 // carry further absolute offsets this editor does not
-// rewrite, so their rewrites refuse by name; reads stay
-// lenient and surface the INFO tags.
+// rewrite, so their rewrites refuse by name — as do files
+// whose header lists the OpenDML scan cannot walk to the
+// end, since a marker could hide past where it stopped;
+// reads stay lenient and surface the INFO tags.
 
 struct AviFile {
     chunks: Vec<RiffChunk>,
@@ -3554,27 +3559,46 @@ fn avi_chunk_offset(chunks: &[RiffChunk], index: usize) -> usize {
         .sum::<usize>()
 }
 
+/// Outcome of the OpenDML scan when it does not prove the
+/// header lists marker-free: either a marker was found, or
+/// the scan could not complete. Both refuse a rewrite —
+/// an incomplete scan must never read as "no marker",
+/// because a marker hiding past the point where the scan
+/// gave up would be left with stale absolute offsets when
+/// `movi` moves.
+enum AviOpendmlScan {
+    Marker(String),
+    Incomplete(&'static str),
+}
+
 /// The OpenDML marker a rewrite must refuse on, if present:
 /// `indx` (inside `hdrl`/`strl`), `ix##` index chunks, a
 /// `LIST odml`, or an appended `RIFF AVIX` segment (which
 /// sits past the declared RIFF end, in the trailing bytes,
 /// or surfaces as a nested `RIFF` chunk when the declared
-/// size covers it).
-fn avi_opendml_marker(avi: &AviFile) -> Option<String> {
+/// size covers it). `None` only when the scan walked every
+/// header list to its end and found no marker; a scan cut
+/// short by the depth/count caps or a subchunk declaring
+/// bytes past its list body reports `Incomplete` instead.
+fn avi_opendml_marker(avi: &AviFile) -> Option<AviOpendmlScan> {
     fn is_ix(id: &[u8; 4]) -> bool {
         &id[..2] == b"ix" && id[2].is_ascii_digit() && id[3].is_ascii_digit()
     }
-    fn scan_list(body: &[u8], depth: usize) -> Option<String> {
+    fn scan_list(body: &[u8], depth: usize) -> Option<AviOpendmlScan> {
         // body starts with the list type; subchunks follow.
         if depth > 4 {
-            return None;
+            return Some(AviOpendmlScan::Incomplete(
+                "header lists nested past the scan depth",
+            ));
         }
         let mut pos = 4usize;
         let mut count = 0usize;
         while pos + 8 <= body.len() {
             count += 1;
             if count > 100_000 {
-                return None;
+                return Some(AviOpendmlScan::Incomplete(
+                    "more than 100,000 subchunks in a header list",
+                ));
             }
             let id: [u8; 4] = body[pos..pos + 4].try_into().unwrap();
             let len = riff_size(&body[pos + 4..pos + 8], false);
@@ -3583,17 +3607,19 @@ fn avi_opendml_marker(avi: &AviFile) -> Option<String> {
                 .and_then(|start| start.checked_add(len))
                 .filter(|end| *end <= body.len())
             else {
-                return None;
+                return Some(AviOpendmlScan::Incomplete(
+                    "a header subchunk declares bytes past its list body",
+                ));
             };
             if &id == b"indx" || is_ix(&id) {
-                return Some(riff_id_label(&id));
+                return Some(AviOpendmlScan::Marker(riff_id_label(&id)));
             }
             if &id == b"LIST" && body[pos + 8..end].starts_with(b"odml") {
-                return Some("odml".to_string());
+                return Some(AviOpendmlScan::Marker("odml".to_string()));
             }
             if &id == b"LIST" {
-                if let Some(marker) = scan_list(&body[pos + 8..end], depth + 1) {
-                    return Some(marker);
+                if let Some(scan) = scan_list(&body[pos + 8..end], depth + 1) {
+                    return Some(scan);
                 }
             }
             pos = end + (len % 2);
@@ -3605,39 +3631,97 @@ fn avi_opendml_marker(avi: &AviFile) -> Option<String> {
     }
     for chunk in &avi.chunks {
         if &chunk.id == b"indx" || is_ix(&chunk.id) {
-            return Some(riff_id_label(&chunk.id));
+            return Some(AviOpendmlScan::Marker(riff_id_label(&chunk.id)));
         }
         if &chunk.id == b"RIFF" && chunk.body.starts_with(b"AVIX") {
-            return Some("AVIX".to_string());
+            return Some(AviOpendmlScan::Marker("AVIX".to_string()));
         }
         if &chunk.id == b"LIST" {
             if chunk.body.starts_with(b"odml") {
-                return Some("odml".to_string());
+                return Some(AviOpendmlScan::Marker("odml".to_string()));
             }
             // The header lists are where `indx` lives; the
             // `movi` frame list is not scanned (frame ids are
             // not index markers, and it can be huge).
             if chunk.body.starts_with(b"hdrl") {
-                if let Some(marker) = scan_list(&chunk.body, 0) {
-                    return Some(marker);
+                if let Some(scan) = scan_list(&chunk.body, 0) {
+                    return Some(scan);
                 }
             }
         }
     }
     if avi.trailing.starts_with(b"RIFF") && avi.trailing.get(8..12) == Some(&b"AVIX"[..]) {
-        return Some("AVIX".to_string());
+        return Some(AviOpendmlScan::Marker("AVIX".to_string()));
     }
     None
 }
 
 fn avi_refuse_opendml(avi: &AviFile) -> PropertiesResult<()> {
-    if let Some(marker) = avi_opendml_marker(avi) {
-        return Err(PropertiesError::Unsupported(format!(
+    match avi_opendml_marker(avi) {
+        Some(AviOpendmlScan::Marker(marker)) => Err(PropertiesError::Unsupported(format!(
             "OpenDML AVI ({marker} index) tag rewriting is not supported; \
              refusing to rewrite"
-        )));
+        ))),
+        Some(AviOpendmlScan::Incomplete(reason)) => Err(PropertiesError::Unsupported(format!(
+            "OpenDML AVI check incomplete ({reason}); refusing to rewrite \
+             an AVI whose header lists could not be proven free of an \
+             OpenDML index"
+        ))),
+        None => Ok(()),
     }
-    Ok(())
+}
+
+/// Whether a chunk-shaped `idx1` with entries sits past the
+/// declared RIFF end. Such an index lands in `trailing`,
+/// not `chunks`, so the in-container validation never sees
+/// it, yet its entries can carry absolute offsets into the
+/// part of the file a rewrite moves. The walk starts at
+/// the declared RIFF end (the last `outside_riff_len`
+/// trailing bytes) and follows whole chunks from there; an
+/// `idx1` header on that walk counts even when its declared
+/// body is truncated or not a whole number of entries,
+/// while an empty `idx1` carries no offsets and does not.
+/// A strongly chunk-shaped `idx1` displaced behind
+/// non-chunk trailing bytes (whole 16-byte entries that
+/// fit, first entry id alphanumeric) counts too, since a
+/// player scanning the trailer could still find it.
+fn avi_trailing_idx1(avi: &AviFile) -> bool {
+    let Some(start) = avi.trailing.len().checked_sub(avi.outside_riff_len) else {
+        return false;
+    };
+    let mut pos = start;
+    while pos + 8 <= avi.trailing.len() {
+        let id: [u8; 4] = avi.trailing[pos..pos + 4].try_into().unwrap();
+        let len = riff_size(&avi.trailing[pos + 4..pos + 8], false);
+        if &id == b"idx1" && len > 0 {
+            return true;
+        }
+        let Some(end) = pos
+            .checked_add(8)
+            .and_then(|start| start.checked_add(len))
+            .filter(|end| *end <= avi.trailing.len())
+        else {
+            break;
+        };
+        pos = end + (len % 2);
+        if pos > avi.trailing.len() {
+            pos = avi.trailing.len();
+        }
+    }
+    let region = &avi.trailing[start..];
+    region.windows(8).enumerate().any(|(at, header)| {
+        if &header[..4] != b"idx1" {
+            return false;
+        }
+        let len = riff_size(&header[4..8], false);
+        len > 0
+            && len % 16 == 0
+            && len <= region.len()
+            && at + 8 + len <= region.len()
+            && region[at + 8..at + 12]
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric())
+    })
 }
 
 fn avi_fields(avi: &AviFile) -> Vec<(TagField, String)> {
@@ -3802,12 +3886,20 @@ fn avi_shift_idx1(
     Ok(())
 }
 
-/// Shared AVI rewrite: strict parse, OpenDML refusal, INFO
-/// consolidation before `movi`, then `idx1` validation /
-/// shifting when `movi` actually moved. `entries` is the
-/// full new INFO entry list.
-fn avi_rewrite(data: &[u8], entries: &[([u8; 4], Vec<u8>)]) -> PropertiesResult<Vec<u8>> {
-    let mut avi = parse_avi(data, true)?;
+/// Shared AVI rewrite over the caller's single strict
+/// parse: OpenDML refusal, INFO consolidation before
+/// `movi`, then `idx1` validation / shifting when `movi`
+/// actually moved. `entries` is the full new INFO entry
+/// list; `data` is the original bytes, kept only so `idx1`
+/// offsets can be validated against the chunk ids they
+/// pointed at before the move. Taking the parsed file by
+/// value keeps peak memory at input + one parse + output
+/// instead of holding two full parses at once.
+fn avi_rewrite(
+    data: &[u8],
+    mut avi: AviFile,
+    entries: &[([u8; 4], Vec<u8>)],
+) -> PropertiesResult<Vec<u8>> {
     avi_refuse_opendml(&avi)?;
     let movi_count = avi.chunks.iter().filter(|c| avi_is_movi(c)).count();
     if movi_count > 1 {
@@ -3819,12 +3911,25 @@ fn avi_rewrite(data: &[u8], entries: &[([u8; 4], Vec<u8>)]) -> PropertiesResult<
         let header = avi_chunk_offset(&avi.chunks, i);
         (header, header + 8 + avi.chunks[i].body.len())
     });
+    let trailing_idx1 = avi_trailing_idx1(&avi);
     avi_set_info(&mut avi, entries);
     if let Some((old_header, old_end)) = old_movi {
         let new_index = avi.chunks.iter().position(avi_is_movi).unwrap();
         let new_header = avi_chunk_offset(&avi.chunks, new_index);
         let delta = new_header as i64 - old_header as i64;
         if delta != 0 {
+            if trailing_idx1 {
+                // An index past the declared RIFF end is
+                // carried verbatim in the trailing bytes;
+                // moving `movi` would leave its absolute
+                // offsets pointing at the wrong bytes, and
+                // it is outside the container this editor
+                // validates, so refuse rather than guess.
+                return Err(avi_invalid(
+                    "AVI idx1 index past the declared RIFF end; \
+                     refusing to rewrite a file whose movi list would move",
+                ));
+            }
             avi_shift_idx1(
                 data,
                 &mut avi.chunks,
@@ -3834,10 +3939,11 @@ fn avi_rewrite(data: &[u8], entries: &[([u8; 4], Vec<u8>)]) -> PropertiesResult<
                 MAX_AVI_IDX_ENTRIES,
             )?;
         }
-    } else if avi
-        .chunks
-        .iter()
-        .any(|c| &c.id == b"idx1" && c.body.len() >= 16)
+    } else if trailing_idx1
+        || avi
+            .chunks
+            .iter()
+            .any(|c| &c.id == b"idx1" && c.body.len() >= 16)
     {
         // An index with no movi to validate against: moving
         // bytes before it could silently break absolute
@@ -3861,7 +3967,7 @@ fn edit_avi(data: &[u8], edits: &[TagEdit]) -> PropertiesResult<Vec<u8>> {
             entries.push((*edit.field.riff_info_code(), body));
         }
     }
-    avi_rewrite(data, &entries)
+    avi_rewrite(data, avi, &entries)
 }
 
 fn strip_avi(
@@ -3881,7 +3987,7 @@ fn strip_avi(
             return Ok(data.to_vec());
         }
         removed.push(format!("AVI RIFF INFO list ({} entries)", entries.len()));
-        return avi_rewrite(data, &[]);
+        return avi_rewrite(data, avi, &[]);
     }
     // Comments only: the INFO comment entry.
     let kept: Vec<([u8; 4], Vec<u8>)> = entries
@@ -3893,7 +3999,7 @@ fn strip_avi(
         return Ok(data.to_vec());
     }
     removed.push("AVI RIFF INFO comment (ICMT)".to_string());
-    avi_rewrite(data, &kept)
+    avi_rewrite(data, avi, &kept)
 }
 
 // --- PNG -------------------------------------------------------------------
@@ -11039,6 +11145,245 @@ mod tests {
         .to_string();
         assert!(err.contains("LIST"), "{err}");
         assert_eq!(fs::read(&file).unwrap(), truncated);
+    }
+
+    #[test]
+    fn avi_incomplete_opendml_scan_and_trailing_idx1_refuse() {
+        let dir = TempDir::new("props-avi-incomplete");
+        let info = wav_info_chunk(&[(b"INAM", b"Old Title\0")]);
+        let frames: [(&[u8; 4], &[u8]); 1] = [(b"00dc", &[0xAA; 64])];
+        let movi = avi_movi_chunk(&frames);
+        let longer = [TagEdit::set(TagField::Title, "A Much Longer New Title")];
+
+        // A JUNK flood in `hdrl` must not hide a following
+        // `strl`/`indx` from the OpenDML scan: the scan
+        // cannot finish, so the rewrite refuses untouched
+        // instead of moving `movi` past a super-index.
+        let mut strl_body = b"strl".to_vec();
+        strl_body.extend_from_slice(&riff_chunk(b"indx", &[0u8; 24]));
+        let flood_hdrl = |junk_count: usize, strl: &[u8]| {
+            let mut body = b"hdrl".to_vec();
+            body.extend_from_slice(&avi_avih_chunk(40_000, 640, 480));
+            for _ in 0..junk_count {
+                body.extend_from_slice(&riff_chunk(b"JUNK", &[]));
+            }
+            body.extend_from_slice(&riff_chunk(b"LIST", strl));
+            riff_chunk(b"LIST", &body)
+        };
+        let flooded = avi_wrap(
+            &[flood_hdrl(100_001, &strl_body), info.clone(), movi.clone()],
+            &[],
+        );
+        let file = dir.write("flooded.avi", &flooded);
+        assert_eq!(
+            read_tags(&file).unwrap().get(TagField::Title),
+            Some("Old Title")
+        );
+        let err = edit_tags(&file, &longer, TagEditOptions::default())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("OpenDML") && err.contains("incomplete"),
+            "{err}"
+        );
+        assert_eq!(fs::read(&file).unwrap(), flooded);
+
+        // Benign twin at the cap: exactly 100,000 `hdrl`
+        // subchunks (avih + JUNK flood + marker-free strl)
+        // scan to the end, so the edit goes through.
+        let mut clean_strl = b"strl".to_vec();
+        clean_strl.extend_from_slice(&riff_chunk(b"strh", &[0u8; 56]));
+        let at_cap = avi_wrap(
+            &[flood_hdrl(99_998, &clean_strl), info.clone(), movi.clone()],
+            &[],
+        );
+        let file = dir.write("at-cap.avi", &at_cap);
+        edit_tags(&file, &longer, TagEditOptions::default()).unwrap();
+        assert_eq!(
+            read_tags(&file).unwrap().get(TagField::Title),
+            Some("A Much Longer New Title")
+        );
+
+        // Nesting past the scan depth and a subchunk
+        // declaring bytes past its list body are likewise
+        // incomplete scans, not proof of no marker.
+        let nest = |levels: usize, innermost: &[u8]| {
+            let mut body = innermost.to_vec();
+            for _ in 0..levels {
+                let mut wrapped = b"xxxx".to_vec();
+                wrapped.extend_from_slice(&riff_chunk(b"LIST", &body));
+                body = wrapped;
+            }
+            let mut hdrl_body = b"hdrl".to_vec();
+            hdrl_body.extend_from_slice(&riff_chunk(b"LIST", &body));
+            riff_chunk(b"LIST", &hdrl_body)
+        };
+        let deep = avi_wrap(&[nest(5, &strl_body), info.clone(), movi.clone()], &[]);
+        let file = dir.write("deep.avi", &deep);
+        let err = edit_tags(&file, &longer, TagEditOptions::default())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("incomplete"), "{err}");
+        assert_eq!(fs::read(&file).unwrap(), deep);
+
+        // Benign depth twin: shallow nesting, no marker.
+        let shallow = avi_wrap(&[nest(2, &clean_strl), info.clone(), movi.clone()], &[]);
+        let file = dir.write("shallow.avi", &shallow);
+        edit_tags(&file, &longer, TagEditOptions::default()).unwrap();
+        assert_eq!(
+            read_tags(&file).unwrap().get(TagField::Title),
+            Some("A Much Longer New Title")
+        );
+
+        let mut malformed_body = b"hdrl".to_vec();
+        malformed_body.extend_from_slice(&avi_avih_chunk(40_000, 640, 480));
+        malformed_body.extend_from_slice(b"JUNK");
+        malformed_body.extend_from_slice(&1000u32.to_le_bytes());
+        malformed_body.extend_from_slice(&[0u8; 8]);
+        let malformed = avi_wrap(
+            &[
+                riff_chunk(b"LIST", &malformed_body),
+                info.clone(),
+                movi.clone(),
+            ],
+            &[],
+        );
+        let file = dir.write("malformed.avi", &malformed);
+        let err = edit_tags(&file, &longer, TagEditOptions::default())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("incomplete"), "{err}");
+        assert_eq!(fs::read(&file).unwrap(), malformed);
+
+        // Benign twin: the same JUNK subchunk whole.
+        let mut whole_body = b"hdrl".to_vec();
+        whole_body.extend_from_slice(&avi_avih_chunk(40_000, 640, 480));
+        whole_body.extend_from_slice(&riff_chunk(b"JUNK", &[0u8; 8]));
+        let whole = avi_wrap(
+            &[riff_chunk(b"LIST", &whole_body), info.clone(), movi.clone()],
+            &[],
+        );
+        let file = dir.write("whole.avi", &whole);
+        edit_tags(&file, &longer, TagEditOptions::default()).unwrap();
+        assert_eq!(
+            read_tags(&file).unwrap().get(TagField::Title),
+            Some("A Much Longer New Title")
+        );
+
+        // An `idx1` past the declared RIFF end: growing
+        // INFO would move `movi` and strand its absolute
+        // offsets in the verbatim trailing bytes, so both
+        // edit and strip refuse untouched.
+        let hdrl = avi_hdrl_chunk();
+        let first_frame = 12 + hdrl.len() + info.len() + 12;
+        let trailing_idx = avi_idx1_chunk(&[(b"00dc", first_frame as u32, 64)]);
+        let past_end = avi_wrap(&[hdrl.clone(), info.clone(), movi.clone()], &trailing_idx);
+        let file = dir.write("past-end.avi", &past_end);
+        assert_eq!(
+            read_tags(&file).unwrap().get(TagField::Title),
+            Some("Old Title")
+        );
+        let err = edit_tags(&file, &longer, TagEditOptions::default())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("idx1") && err.contains("past the declared RIFF end"),
+            "{err}"
+        );
+        assert_eq!(fs::read(&file).unwrap(), past_end);
+        let err = strip_metadata(
+            &file,
+            StripOptions {
+                all_tags: true,
+                ..Default::default()
+            },
+            TagEditOptions::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("idx1"), "{err}");
+        assert_eq!(fs::read(&file).unwrap(), past_end);
+
+        // The same index behind a whole JUNK chunk past the
+        // RIFF end is still found and refused.
+        let mut junk_then_idx = riff_chunk(b"JUNK", &[0u8; 4]);
+        junk_then_idx.extend_from_slice(&trailing_idx);
+        let behind_junk = avi_wrap(&[hdrl.clone(), info.clone(), movi.clone()], &junk_then_idx);
+        let file = dir.write("behind-junk.avi", &behind_junk);
+        let err = edit_tags(&file, &longer, TagEditOptions::default())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("idx1"), "{err}");
+        assert_eq!(fs::read(&file).unwrap(), behind_junk);
+
+        // Displaced behind non-chunk trailing bytes, a
+        // whole chunk-shaped `idx1` still refuses.
+        let mut garbage_then_idx = b"not a chunk!".to_vec();
+        garbage_then_idx.extend_from_slice(&trailing_idx);
+        let displaced = avi_wrap(
+            &[hdrl.clone(), info.clone(), movi.clone()],
+            &garbage_then_idx,
+        );
+        let file = dir.write("displaced.avi", &displaced);
+        let err = edit_tags(&file, &longer, TagEditOptions::default())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("idx1"), "{err}");
+        assert_eq!(fs::read(&file).unwrap(), displaced);
+
+        // Benign twin: trailing text merely mentioning
+        // `idx1` is not a chunk and does not block the edit.
+        let text_trailer = b"note: idx1 mentioned here, not a chunk".to_vec();
+        let text_past_end = avi_wrap(&[hdrl.clone(), info.clone(), movi.clone()], &text_trailer);
+        let file = dir.write("text-trailer.avi", &text_past_end);
+        edit_tags(&file, &longer, TagEditOptions::default()).unwrap();
+        let data = fs::read(&file).unwrap();
+        assert_eq!(
+            read_tags(&file).unwrap().get(TagField::Title),
+            Some("A Much Longer New Title")
+        );
+        assert!(data.ends_with(&text_trailer));
+
+        // Benign twin: a same-length edit does not move
+        // `movi`, so the trailing index stays valid and is
+        // carried verbatim.
+        let file = dir.write("past-end-same.avi", &past_end);
+        edit_tags(
+            &file,
+            &[TagEdit::set(TagField::Title, "New Title")],
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        let data = fs::read(&file).unwrap();
+        assert_eq!(
+            read_tags(&file).unwrap().get(TagField::Title),
+            Some("New Title")
+        );
+        assert!(data.ends_with(&trailing_idx));
+        assert_eq!(&data[first_frame..first_frame + 4], b"00dc");
+
+        // Benign twin: an empty trailing `idx1` carries no
+        // offsets, so growing INFO is fine.
+        let empty_idx = riff_chunk(b"idx1", &[]);
+        let empty_past_end = avi_wrap(&[hdrl.clone(), info.clone(), movi.clone()], &empty_idx);
+        let file = dir.write("empty-idx.avi", &empty_past_end);
+        edit_tags(&file, &longer, TagEditOptions::default()).unwrap();
+        let data = fs::read(&file).unwrap();
+        assert_eq!(
+            read_tags(&file).unwrap().get(TagField::Title),
+            Some("A Much Longer New Title")
+        );
+        assert!(data.ends_with(&empty_idx));
+
+        // No `movi` to validate a trailing index against:
+        // refuse like an in-container index without `movi`.
+        let no_movi = avi_wrap(&[hdrl, info], &trailing_idx);
+        let file = dir.write("no-movi.avi", &no_movi);
+        let err = edit_tags(&file, &longer, TagEditOptions::default())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("idx1"), "{err}");
+        assert_eq!(fs::read(&file).unwrap(), no_movi);
     }
 
     #[test]

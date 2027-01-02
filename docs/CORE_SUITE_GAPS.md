@@ -38,8 +38,11 @@ nothing here claims real-Windows/Mac proof.
   Roman); AIFF `COMT` timestamped comments and `MARK` names
   are preserved, not edited or stripped; OpenDML AVI
   (`indx`/`ix##`/`LIST odml`/appended `RIFF AVIX`) rewrites
-  refuse by name (reads work), as do ambiguous/mixed/
-  unvalidatable or over-cap `idx1` indexes, multiple `movi`
+  refuse by name (reads work), as do files whose header
+  lists the OpenDML scan cannot walk to the end,
+  ambiguous/mixed/unvalidatable or over-cap `idx1` indexes
+  (including an `idx1` past the declared RIFF end when
+  `movi` would move), multiple `movi`
   lists, and truncated chunks in either container; AVI
   frame rate shows only when the avih interval divides a
   second exactly; no real producer corpus (ffmpeg/Audacity/

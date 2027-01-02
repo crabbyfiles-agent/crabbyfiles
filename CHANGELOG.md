@@ -25,8 +25,12 @@ AI-assisted. No new dependencies.
   outside the container, AVI `idx1` offsets are validated
   against the actual chunk ids and shifted when absolute
   (movi-relative left alone; ambiguous/mixed/unvalidatable
-  or over-cap indexes refuse), and OpenDML AVI rewrites
-  refuse by name. VM tests only; real-producer and
+  or over-cap indexes refuse, as does an `idx1` past the
+  declared RIFF end when `movi` would move), and OpenDML
+  AVI rewrites refuse by name — including when the header
+  scan cannot complete, so a marker cannot hide behind a
+  subchunk flood, deep nesting, or a malformed subchunk.
+  VM tests only; real-producer and
   Windows/macOS proof owed (docs/TESTING_BACKLOG.md).
 
 ### Notes: bounded hostile-input echoes
