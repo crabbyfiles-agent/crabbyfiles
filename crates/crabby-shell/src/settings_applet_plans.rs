@@ -6960,6 +6960,36 @@ mod hardening_tests {
             "bearer [redacted].junk.hunter2zz",
             "bearer [redacted] junk policy hunter2zz",
             "bearer junk policy hunter2zz",
+            "bearer [redacted], policy hunter2zz",
+            "bearer [redacted]; true hunter2zz",
+            "bearer [redacted].policy hunter2zz",
+            "bearer [redacted]-policy hunter2zz",
+            "bearer [redacted]_policy hunter2zz",
+            "bearer [redacted] . policy hunter2zz",
+            "bearer [redacted] - policy hunter2zz",
+            "bearer [redacted] _ policy hunter2zz",
+            "bearer redacted, policy hunter2zz",
+            "bearer <redacted>, policy hunter2zz",
+            "password [redacted], policy hunter2zz",
+            "bearer [redacted]&comma; policy hunter2zz",
+            "bearer [redacted]&semi; true hunter2zz",
+            "bearer [redacted]\u{200b} policy hunter2zz",
+            "bearer [redacted]\u{200b}, policy hunter2zz",
+            "bearer [redacted],\u{200b} policy hunter2zz",
+            "bearer [redacted] , policy hunter2zz",
+            "bearer [redacted]...policy hunter2zz",
+            "bearer [redacted],, policy hunter2zz",
+            "bearer [junk], policy hunter2zz",
+            "bearer [redactedx], policy hunter2zz",
+            "bearer [redacted], [junk] policy hunter2zz",
+            "bearer [redacted], [junk], policy hunter2zz",
+            "bearer [redacted] , , . - _ policy hunter2zz",
+            "bearer [redacted]&comma;policy hunter2zz",
+            "bearer [redacted]&#44; policy hunter2zz",
+            "bearer [redacted]%2C policy hunter2zz",
+            "bearer [redacted], policy, hunter2zz",
+            "basic [redacted], policy hunter2zz",
+            "token [redacted]; true hunter2zz",
         ] {
             canonical_shapes.push(shape.to_string());
         }
@@ -7060,12 +7090,15 @@ mod hardening_tests {
             "bea!rer policy",
             "token:count=5",
             "bearer [redacted] policy",
-            "bearer r-e-d-a-c-t-e-d policy",
             "bearer [redacted], policy",
             "bearer [redacted]; true",
-            "bearer [redacted]. policy",
+            "bearer [redacted].policy",
             "bearer [redacted] . policy",
+            "bearer redacted, policy",
             "password [redacted], policy",
+            "the redacted report",
+            "bearer [redacted]. policy",
+            "bearer r-e-d-a-c-t-e-d policy",
             "password policy updated",
         ] {
             assert_eq!(bounded_echo(benign), benign, "{benign:?}");
@@ -7081,6 +7114,7 @@ mod hardening_tests {
         // long benign prose after a marker stands exact.
         assert!(bounded_echo(&"bearer ".repeat(5000)).len() < 128);
         assert!(bounded_echo(&"bearer [junk] ".repeat(5000)).len() < 128);
+        assert!(bounded_echo(&"bearer [redacted], policy ".repeat(5000)).len() < 128);
         assert!(bounded_echo(&"bearer [".repeat(5000)).len() < 128);
         assert!(bounded_echo(&format!("bearer {}", "[".repeat(50_000))).len() < 128);
         assert!(bounded_echo(&format!("bearer {}", "word ".repeat(20_000))).len() < 128);

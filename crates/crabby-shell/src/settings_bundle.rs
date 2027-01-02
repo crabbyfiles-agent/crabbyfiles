@@ -8971,6 +8971,36 @@ mod bundle_residual_tests {
             "bearer [redacted].junk.hunter2zz",
             "bearer [redacted] junk policy hunter2zz",
             "bearer junk policy hunter2zz",
+            "bearer [redacted], policy hunter2zz",
+            "bearer [redacted]; true hunter2zz",
+            "bearer [redacted].policy hunter2zz",
+            "bearer [redacted]-policy hunter2zz",
+            "bearer [redacted]_policy hunter2zz",
+            "bearer [redacted] . policy hunter2zz",
+            "bearer [redacted] - policy hunter2zz",
+            "bearer [redacted] _ policy hunter2zz",
+            "bearer redacted, policy hunter2zz",
+            "bearer <redacted>, policy hunter2zz",
+            "password [redacted], policy hunter2zz",
+            "bearer [redacted]&comma; policy hunter2zz",
+            "bearer [redacted]&semi; true hunter2zz",
+            "bearer [redacted]\u{200b} policy hunter2zz",
+            "bearer [redacted]\u{200b}, policy hunter2zz",
+            "bearer [redacted],\u{200b} policy hunter2zz",
+            "bearer [redacted] , policy hunter2zz",
+            "bearer [redacted]...policy hunter2zz",
+            "bearer [redacted],, policy hunter2zz",
+            "bearer [junk], policy hunter2zz",
+            "bearer [redactedx], policy hunter2zz",
+            "bearer [redacted], [junk] policy hunter2zz",
+            "bearer [redacted], [junk], policy hunter2zz",
+            "bearer [redacted] , , . - _ policy hunter2zz",
+            "bearer [redacted]&comma;policy hunter2zz",
+            "bearer [redacted]&#44; policy hunter2zz",
+            "bearer [redacted]%2C policy hunter2zz",
+            "bearer [redacted], policy, hunter2zz",
+            "basic [redacted], policy hunter2zz",
+            "token [redacted]; true hunter2zz",
         ] {
             canonical_shapes.push(shape.to_string());
         }
@@ -9078,6 +9108,23 @@ mod bundle_residual_tests {
             assert!(!export_with(shape).contains("hunter"), "{shape:.60}");
             assert!(argv_has_credentials(&[shape.clone()]), "{shape:.60}");
         }
+        // A topic/flag word alone after a judged marker
+        // and punctuation stays byte-exact in display
+        // sinks; only a chained value after it judges.
+        for benign in [
+            "bearer [redacted] policy",
+            "bearer [redacted], policy",
+            "bearer [redacted]; true",
+            "bearer [redacted].policy",
+            "bearer [redacted]. policy",
+            "bearer [redacted] . policy",
+            "bearer redacted, policy",
+            "password [redacted], policy",
+            "the redacted report",
+        ] {
+            assert_eq!(bounded_echo(benign), benign, "{benign:?}");
+            assert_eq!(bounded_detail(benign, 256), benign, "{benign:?}");
+        }
         for benign in [
             "session:timeout",
             "cookie:banner",
@@ -9090,20 +9137,6 @@ mod bundle_residual_tests {
             assert_eq!(bounded_echo(benign), benign, "{benign:?}");
             assert!(!value_has_credential_shape(benign), "{benign:?}");
         }
-        // Clean-marker benign twins stay byte-exact in
-        // echo; the bundle contains judgement is
-        // fail-closed on the marker itself, unlike
-        // plans/probes where contains is false.
-        for benign in [
-            "bearer [redacted] policy",
-            "bearer [redacted], policy",
-            "bearer [redacted]; true",
-            "bearer [redacted]. policy",
-            "bearer [redacted] . policy",
-            "password [redacted], policy",
-        ] {
-            assert_eq!(bounded_echo(benign), benign, "{benign:?}");
-        }
         // Entity flood contains judgement is linear at
         // caller-max size.
         let entity_flood = "&ast;".repeat(819);
@@ -9115,6 +9148,7 @@ mod bundle_residual_tests {
         // long benign prose after a marker stands exact.
         assert!(bounded_echo(&"bearer ".repeat(5000)).len() < 128);
         assert!(bounded_echo(&"bearer [junk] ".repeat(5000)).len() < 128);
+        assert!(bounded_echo(&"bearer [redacted], policy ".repeat(5000)).len() < 128);
         assert!(bounded_echo(&"bearer [".repeat(5000)).len() < 128);
         assert!(bounded_echo(&format!("bearer {}", "[".repeat(50_000))).len() < 128);
         assert!(bounded_echo(&format!("bearer {}", "word ".repeat(20_000))).len() < 128);
