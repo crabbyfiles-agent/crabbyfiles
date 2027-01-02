@@ -62,6 +62,12 @@ Guards the counts that silently stale between releases:
   facade-descriptor/pin claim must equal CATALOG_PIN.
   Neither doc may claim the ISO is boot-tested while
   docs/DISTRO.md records no green QEMU run observed yet.
+- Latest-release honesty: ARCHITECTURE must state the
+  latest published release as the v0.2.0 unsigned
+  pre-release published 2026-12-19 (macOS arm64 +
+  x86_64); a stale version, "v0.2.0 in development"
+  wording, or a missing claim fails closed, and every
+  stacked claim is checked.
 - ARCHITECTURE action counts in every form ("(N actions",
   "Registry N actions", typed actions), standalone-app count
   (apps/*/app.toml minus the core Files app), and direct /
@@ -243,6 +249,59 @@ def registry_honesty_problems(root, size):
                     f"{label} does not state the registry "
                     f"count as unreconciled naming both "
                     f"facade pin {pin} and bus size {size}")
+    return problems
+
+
+def latest_release_problems(root):
+    """ARCHITECTURE latest-published-release claim vs the
+    published record: the v0.2.0 unsigned pre-release
+    published 2026-12-19, macOS arm64 + x86_64. It stated
+    v0.1.3 latest with v0.2.0 in development after that
+    publication. Fail closed, mirroring the CATALOG_PIN
+    guard: an existing ARCHITECTURE with a missing claim,
+    a stale version, in-development wording, or a claim
+    missing the unsigned/date/arch pieces is a problem,
+    and every stacked claim is checked, not just the
+    first."""
+    path = root / "docs/ARCHITECTURE.md"
+    if not path.exists():
+        return []
+    text = " ".join(read_md_bounded(path).split())
+    problems = []
+    claims = re.findall(
+        r"latest published release\b"
+        r"(?:(?!\blatest published release\b|\.\s+[A-Z])"
+        r"[^;)]){0,160}",
+        text, flags=re.I)
+    if not claims:
+        problems.append(
+            "ARCHITECTURE makes no latest published "
+            "release claim (expected the v0.2.0 unsigned "
+            "pre-release published 2026-12-19, macOS "
+            "arm64 + x86_64)")
+    for claim in claims:
+        versions = re.findall(r"\bv(\d+\.\d+\.\d+)\b", claim)
+        if not versions or versions[0] != "0.2.0":
+            problems.append(
+                "ARCHITECTURE stale latest-release claim: "
+                f"{claim.strip()[:100]!r} (latest published "
+                "is the v0.2.0 unsigned pre-release "
+                "published 2026-12-19)")
+            continue
+        missing = [piece for piece in
+                   ("unsigned pre-release", "2026-12-19",
+                    "arm64", "x86_64")
+                   if piece not in claim]
+        if missing:
+            problems.append(
+                "ARCHITECTURE latest-release claim missing "
+                + ", ".join(missing)
+                + f": {claim.strip()[:100]!r}")
+    if re.search(r"\bv0\.2\.0 in development\b", text):
+        problems.append(
+            "ARCHITECTURE claims v0.2.0 in development; "
+            "the v0.2.0 unsigned pre-release was published "
+            "2026-12-19")
     return problems
 
 
@@ -484,6 +543,7 @@ def check(root):
     problems.extend(duplicate_adjacent_problems(root))
     problems.extend(architecture_claim_problems(root, size, crates))
     problems.extend(registry_honesty_problems(root, size))
+    problems.extend(latest_release_problems(root))
     problems.extend(readme_claim_problems(root, shots, crates))
     problems.extend(download_problems(root))
     return problems
@@ -2030,6 +2090,37 @@ def self_test():
         (agent_src / "apps.rs").write_text(
             "const CATALOG_PIN: usize = 0_9;\n")
         assert registry_honesty_problems(honesty, 3) == []
+        # Latest-release claim: the current claim passes
+        # (even line-wrapped); stale version plus
+        # in-development wording, a missing claim, a claim
+        # missing the unsigned/date/arch pieces, and a
+        # stacked contradictory second claim each fail
+        # closed instead of passing silently.
+        (honesty / "docs/ARCHITECTURE.md").write_text(
+            "latest published\nrelease is the v0.2.0 "
+            "unsigned pre-release published\n2026-12-19 "
+            "(macOS arm64 + x86_64; unsigned/unnotarized)\n")
+        assert latest_release_problems(honesty) == []
+        (honesty / "docs/ARCHITECTURE.md").write_text(
+            "latest published\nrelease is still v0.1.3, "
+            "v0.2.0 in development\n")
+        problems = latest_release_problems(honesty)
+        assert len(problems) == 2, problems
+        (honesty / "docs/ARCHITECTURE.md").write_text(
+            "no release claim here\n")
+        problems = latest_release_problems(honesty)
+        assert len(problems) == 1, problems
+        (honesty / "docs/ARCHITECTURE.md").write_text(
+            "latest published release is v0.2.0\n")
+        problems = latest_release_problems(honesty)
+        assert len(problems) == 1, problems
+        (honesty / "docs/ARCHITECTURE.md").write_text(
+            "latest published release is the v0.2.0 "
+            "unsigned pre-release published 2026-12-19 "
+            "(macOS arm64 + x86_64). Latest published "
+            "release is still v0.1.3.\n")
+        problems = latest_release_problems(honesty)
+        assert len(problems) == 1, problems
         download = (
             "\n## Download\n\n`crabbyfiles-0.2.0-windows-x64.zip`"
             " `crabbyfiles-linux-x86_64.zip`"
