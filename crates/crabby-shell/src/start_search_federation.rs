@@ -2730,3 +2730,344 @@ mod result_diff_tests {
         assert_eq!(d.next_shown, 1);
     }
 }
+
+// ---------------------------------------------------------------- scope: result-cap + source digest planners
+
+/// One source's slice of a [`ResultCapPlan`]. Counts and the
+/// fixed source label only; no result title or id appears.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceCapPlan {
+    pub source: Source,
+    /// Matches, capped at [`MAX_CANDIDATES_PER_SOURCE`].
+    pub matched: usize,
+    /// Requested per-source cap after clamping (0 when the
+    /// source is suppressed by policy).
+    pub base_cap: usize,
+    /// Slots this source may actually show after unused
+    /// slots are redistributed; never above `matched`, the
+    /// per-source hard cap, or the total cap.
+    pub planned_slots: usize,
+    pub over_cap: usize,
+    pub suppressed: bool,
+}
+
+/// Read-only result-cap plan: how the total slot budget is
+/// shared across the five sources for one query. Slots a
+/// source cannot use (few matches, or suppressed by policy)
+/// are redistributed round-robin in [`Source::ALL`] order to
+/// sources with matches still hidden, so a strong source is
+/// not starved by an empty one's unused cap while the total
+/// and per-source hard caps still hold. Pure planning: the
+/// caller still runs [`plan_federation`] with caps it picks;
+/// this only advises the split and is not wired into the
+/// live panel path yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResultCapPlan {
+    pub sources: Vec<SourceCapPlan>,
+    pub total_cap: usize,
+    pub total_shown: usize,
+    /// Slots granted beyond a source's base cap.
+    pub redistributed: usize,
+    /// Budget left over because every source is exhausted
+    /// or at its hard cap.
+    pub unused_slots: usize,
+}
+
+impl ResultCapPlan {
+    /// Counts-and-source-labels lines; never a result title.
+    pub fn summary_lines(&self) -> Vec<String> {
+        let mut lines: Vec<String> = self
+            .sources
+            .iter()
+            .map(|s| {
+                format!(
+                    "{}: {} of {} shown{}",
+                    s.source.label(),
+                    s.planned_slots,
+                    s.matched,
+                    if s.suppressed { " (suppressed)" } else { "" }
+                )
+            })
+            .collect();
+        lines.push(format!(
+            "total: {} of {} slots, {} redistributed, {} unused",
+            self.total_shown, self.total_cap, self.redistributed, self.unused_slots
+        ));
+        lines
+    }
+}
+
+/// Plan the cap split for `matched` counts (in
+/// [`Source::ALL`] order) under `requested` caps and the
+/// current privacy `policy`.
+pub fn plan_result_caps(
+    requested: Caps,
+    matched: [usize; 5],
+    policy: &PrivacyPolicy,
+) -> ResultCapPlan {
+    let requested = requested.clamped();
+    let mut sources: Vec<SourceCapPlan> = Source::ALL
+        .into_iter()
+        .enumerate()
+        .map(|(i, source)| {
+            let suppressed = policy.suppression(source).is_some();
+            SourceCapPlan {
+                source,
+                matched: matched[i].min(MAX_CANDIDATES_PER_SOURCE),
+                base_cap: if suppressed {
+                    0
+                } else {
+                    requested.per_source[i]
+                },
+                planned_slots: 0,
+                over_cap: 0,
+                suppressed,
+            }
+        })
+        .collect();
+    // First pass: each source takes up to its base cap.
+    for s in &mut sources {
+        s.planned_slots = s.base_cap.min(s.matched);
+    }
+    // Trim to the total budget from the last source backwards
+    // (Recent yields first), so earlier sources keep theirs.
+    let mut total: usize = sources.iter().map(|s| s.planned_slots).sum();
+    for s in sources.iter_mut().rev() {
+        if total <= requested.total {
+            break;
+        }
+        let cut = (total - requested.total).min(s.planned_slots);
+        s.planned_slots -= cut;
+        total -= cut;
+    }
+    // Redistribute the leftover round-robin: at most
+    // MAX_TOTAL_CAP grants, each source checked once per
+    // round, so the loop is bounded by the budget itself.
+    let mut redistributed = 0usize;
+    while total < requested.total {
+        let mut granted = false;
+        for s in &mut sources {
+            if total >= requested.total {
+                break;
+            }
+            if !s.suppressed && s.planned_slots < s.matched && s.planned_slots < MAX_PER_SOURCE_CAP
+            {
+                s.planned_slots += 1;
+                total += 1;
+                redistributed += 1;
+                granted = true;
+            }
+        }
+        if !granted {
+            break;
+        }
+    }
+    for s in &mut sources {
+        s.over_cap = s.matched.saturating_sub(s.planned_slots);
+    }
+    ResultCapPlan {
+        sources,
+        total_cap: requested.total,
+        total_shown: total,
+        redistributed,
+        unused_slots: requested.total.saturating_sub(total),
+    }
+}
+
+/// Counts-only digest of a whole federation plan, one
+/// [`SourceDigest`] per source in [`Source::ALL`] order.
+/// Missing sources are filled with zeroes (suppressed per
+/// the current policy), duplicate groups resolve first-wins,
+/// and a forged plan's group list is scanned only to the
+/// digest bound. Titles, subtitles, ids, and the query never
+/// appear, so the digest is safe for a status line or log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FederationDigest {
+    pub sources: Vec<SourceDigest>,
+    pub total_shown: usize,
+    pub total_matched: usize,
+    pub suppressed_sources: usize,
+    pub empty_sources: usize,
+    pub truncated: bool,
+}
+
+impl FederationDigest {
+    pub fn summary_lines(&self) -> Vec<String> {
+        let mut lines: Vec<String> = self
+            .sources
+            .iter()
+            .map(|s| {
+                format!(
+                    "{}: {} shown, {} matched{}",
+                    s.source.label(),
+                    s.shown,
+                    s.total_matched,
+                    if s.suppressed { " (suppressed)" } else { "" }
+                )
+            })
+            .collect();
+        lines.push(format!(
+            "total: {} shown, {} matched, {} suppressed, {} empty",
+            self.total_shown, self.total_matched, self.suppressed_sources, self.empty_sources
+        ));
+        lines
+    }
+}
+
+pub fn plan_source_digest(plan: &FederationPlan, policy: &PrivacyPolicy) -> FederationDigest {
+    let truncated = plan.groups.len() > MAX_DIGEST_SCAN;
+    let mut by_source: [Option<SourceDigest>; 5] = [None; 5];
+    for group in plan.groups.iter().take(MAX_DIGEST_SCAN) {
+        let slot = &mut by_source[group.source.index()];
+        if slot.is_some() {
+            continue; // first group per source wins
+        }
+        // Lengths are O(1); caps keep forged counts honest.
+        let shown = group.results.len().min(MAX_PER_SOURCE_CAP);
+        let total_matched = group.total_matched.min(MAX_CANDIDATES_PER_SOURCE);
+        *slot = Some(SourceDigest {
+            source: group.source,
+            shown,
+            total_matched,
+            over_cap: total_matched.saturating_sub(shown),
+            suppressed: group.suppressed.is_some() || policy.suppression(group.source).is_some(),
+        });
+    }
+    let sources: Vec<SourceDigest> = Source::ALL
+        .into_iter()
+        .enumerate()
+        .map(|(i, source)| {
+            by_source[i].unwrap_or(SourceDigest {
+                source,
+                shown: 0,
+                total_matched: 0,
+                over_cap: 0,
+                suppressed: policy.suppression(source).is_some(),
+            })
+        })
+        .collect();
+    FederationDigest {
+        total_shown: sources.iter().map(|s| s.shown).sum(),
+        total_matched: sources.iter().map(|s| s.total_matched).sum(),
+        suppressed_sources: sources.iter().filter(|s| s.suppressed).count(),
+        empty_sources: sources.iter().filter(|s| s.shown == 0).count(),
+        sources,
+        truncated,
+    }
+}
+
+#[cfg(test)]
+mod cap_digest_tests {
+    use super::*;
+
+    #[test]
+    fn caps_redistribute_unused_slots_to_hidden_matches() {
+        // Apps has 20 matches but an 8 cap; every other source
+        // is nearly empty, so its unused budget flows to Apps.
+        let plan = plan_result_caps(Caps::default(), [20, 1, 0, 0, 0], &PrivacyPolicy::default());
+        let apps = plan.sources[0];
+        assert_eq!(apps.base_cap, 8);
+        assert_eq!(apps.planned_slots, 20);
+        assert_eq!(apps.over_cap, 0);
+        assert_eq!(plan.sources[1].planned_slots, 1);
+        assert_eq!(plan.total_shown, 21);
+        assert_eq!(plan.redistributed, 12);
+        assert_eq!(plan.unused_slots, 9);
+        assert!(plan.summary_lines()[0].starts_with("Apps: 20 of 20"));
+    }
+
+    #[test]
+    fn caps_suppressed_source_gets_nothing_and_frees_budget() {
+        let policy = PrivacyPolicy::default().disable(Source::Files);
+        let plan = plan_result_caps(Caps::default(), [30, 30, 0, 0, 0], &policy);
+        let files = plan.sources[1];
+        assert!(files.suppressed);
+        assert_eq!(files.base_cap, 0);
+        assert_eq!(files.planned_slots, 0);
+        assert_eq!(files.over_cap, 30);
+        // The whole 30-slot budget can go to Apps.
+        assert_eq!(plan.sources[0].planned_slots, 30);
+        assert_eq!(plan.total_shown, 30);
+        assert_eq!(plan.unused_slots, 0);
+    }
+
+    #[test]
+    fn caps_hard_bounds_and_total_trim_hold() {
+        let forged = Caps {
+            per_source: [usize::MAX; 5],
+            total: usize::MAX,
+        };
+        let plan = plan_result_caps(forged, [usize::MAX; 5], &PrivacyPolicy::default());
+        assert_eq!(plan.total_cap, MAX_TOTAL_CAP);
+        assert_eq!(plan.total_shown, MAX_TOTAL_CAP);
+        for s in &plan.sources {
+            assert_eq!(s.matched, MAX_CANDIDATES_PER_SOURCE);
+            assert!(s.planned_slots <= MAX_PER_SOURCE_CAP);
+        }
+        // A tight total trims later sources first.
+        let tight = Caps {
+            per_source: [8, 8, 6, 6, 6],
+            total: 10,
+        };
+        let plan = plan_result_caps(tight, [8, 8, 6, 6, 6], &PrivacyPolicy::default());
+        assert_eq!(plan.total_shown, 10);
+        assert_eq!(plan.sources[0].planned_slots, 8);
+        assert_eq!(plan.sources[1].planned_slots, 2);
+        assert_eq!(plan.sources[4].planned_slots, 0);
+        assert_eq!(plan.redistributed, 0);
+    }
+
+    #[test]
+    fn digest_fills_missing_sources_counts_only() {
+        let candidates: Vec<Candidate> = ["alpha", "beta"]
+            .iter()
+            .map(|id| {
+                let mut c = Candidate::new(Source::Apps, *id, format!("Secret Title {id}"));
+                c.pinned = true;
+                c
+            })
+            .collect();
+        let plan = plan_federation(
+            "",
+            &candidates,
+            &PrivacyPolicy::default(),
+            Caps::default(),
+            1_000,
+        );
+        let digest = plan_source_digest(&plan, &PrivacyPolicy::default());
+        assert_eq!(digest.sources.len(), 5);
+        assert_eq!(digest.sources[0].source, Source::Apps);
+        assert_eq!(digest.sources[0].shown, 2);
+        assert_eq!(digest.total_shown, 2);
+        assert_eq!(digest.empty_sources, 4);
+        assert_eq!(digest.suppressed_sources, 0);
+        assert!(!digest.truncated);
+        let text = digest.summary_lines().join("\n");
+        assert!(!text.contains("Secret"));
+        assert!(!text.contains("alpha"));
+        // A source suppressed now reports suppressed even
+        // though the plan predates the policy change.
+        let policy = PrivacyPolicy::default().disable(Source::Recent);
+        let digest = plan_source_digest(&plan, &policy);
+        assert_eq!(digest.suppressed_sources, 1);
+        assert!(digest.sources[4].suppressed);
+    }
+
+    #[test]
+    fn digest_bounds_forged_groups_first_wins() {
+        let mut plan = plan_federation("", &[], &PrivacyPolicy::default(), Caps::default(), 1_000);
+        let forged = SourceGroup {
+            source: Source::Apps,
+            results: Vec::new(),
+            total_matched: usize::MAX,
+            cap: usize::MAX,
+            suppressed: None,
+        };
+        plan.groups = vec![forged.clone(); MAX_DIGEST_SCAN + 10];
+        let digest = plan_source_digest(&plan, &PrivacyPolicy::default());
+        assert!(digest.truncated);
+        assert_eq!(digest.sources.len(), 5);
+        assert_eq!(digest.sources[0].total_matched, MAX_CANDIDATES_PER_SOURCE);
+        assert_eq!(digest.total_matched, MAX_CANDIDATES_PER_SOURCE);
+    }
+}
