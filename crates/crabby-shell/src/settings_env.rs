@@ -1322,3 +1322,457 @@ mod chief1541_lane5b_tests {
         }
     }
 }
+
+/// Additive environment digest, diff, and announcement
+/// planners.
+///
+/// These planners only read an [`EnvSet`]; they never apply
+/// anything and never echo a variable value. Output is
+/// counts, scope tokens, and — in a diff sample — valid
+/// variable names only, so a forged set carrying secret-like
+/// or control-laden values cannot leak or inject into a log
+/// or announcement surface through this module. Each scope
+/// slice is truncated to [`env_digest_planners::MAX_SCANNED_VARS`]
+/// entries before it is scanned, names are length-judged
+/// before they are hashed or compared, reference scanning
+/// spends one shared byte budget across the whole digest,
+/// and membership judgement is hash-based, so hostile input
+/// cannot force quadratic work or an unbounded scan.
+pub mod env_digest_planners {
+    use std::collections::{HashMap, HashSet};
+
+    use super::MAX_VARS_PER_SCOPE;
+    use super::{valid_name, EnvSet, EnvVar, Scope, MAX_NAME_LEN, MAX_VALUE_LEN};
+
+    /// Most entries scanned from either scope.
+    pub const MAX_SCANNED_VARS: usize = MAX_VARS_PER_SCOPE;
+    /// Shared byte budget for `$VAR` reference scanning
+    /// across every effective value in one digest.
+    pub const MAX_REF_SCAN_BYTES: usize = 256 * 1024;
+    /// Most references counted for any one variable.
+    pub const MAX_REFS_PER_VAR: usize = 32;
+    /// Most names kept in any one diff sample list.
+    pub const MAX_DIFF_NAMES: usize = 32;
+    /// Most announcement lines ever planned.
+    pub const MAX_ANNOUNCEMENT_LINES: usize = 8;
+
+    fn capped(vars: &[EnvVar]) -> &[EnvVar] {
+        &vars[..vars.len().min(MAX_SCANNED_VARS)]
+    }
+
+    /// First-valid-copy view of one scope. A later copy of a
+    /// name is a duplicate and never shadows the first,
+    /// matching the text form; an invalid name claims
+    /// nothing and is counted on every occurrence.
+    struct ScopeScan<'a> {
+        first: HashMap<&'a str, &'a str>,
+        duplicates: usize,
+        invalid_names: usize,
+        oversize_values: usize,
+        empty_values: usize,
+    }
+
+    fn scan_scope(vars: &[EnvVar]) -> ScopeScan<'_> {
+        let mut scan = ScopeScan {
+            first: HashMap::new(),
+            duplicates: 0,
+            invalid_names: 0,
+            oversize_values: 0,
+            empty_values: 0,
+        };
+        for var in capped(vars) {
+            // Length before hashing or scanning: a flood
+            // name is judged by its length alone.
+            if var.name.len() > MAX_NAME_LEN || !valid_name(&var.name) {
+                scan.invalid_names += 1;
+                continue;
+            }
+            if scan.first.contains_key(var.name.as_str()) {
+                scan.duplicates += 1;
+                continue;
+            }
+            if var.value.is_empty() {
+                scan.empty_values += 1;
+            }
+            if var.value.len() > MAX_VALUE_LEN {
+                scan.oversize_values += 1;
+            }
+            scan.first.insert(var.name.as_str(), var.value.as_str());
+        }
+        scan
+    }
+
+    /// Effective name -> (supplying scope, value), user
+    /// shadowing system, first valid copy per scope.
+    fn effective_map<'a>(set: &'a EnvSet) -> HashMap<&'a str, (Scope, &'a str)> {
+        let mut map: HashMap<&str, (Scope, &str)> = HashMap::new();
+        for (name, value) in scan_scope(&set.system).first {
+            map.insert(name, (Scope::System, value));
+        }
+        for (name, value) in scan_scope(&set.user).first {
+            map.insert(name, (Scope::User, value));
+        }
+        map
+    }
+
+    /// Count `$VAR` / `${VAR}` references in one value
+    /// against the effective name set. `$$` is a literal.
+    /// Scanning stops at the shared budget or the per-var
+    /// reference cap and says so via the returned flag; a
+    /// reference name longer than a valid name can resolve
+    /// to nothing and counts as unresolved without being
+    /// materialized.
+    fn count_refs(value: &str, known: &HashSet<&str>, budget: &mut usize) -> (usize, usize, bool) {
+        let bytes = value.as_bytes();
+        let limit = bytes.len().min(*budget);
+        *budget -= limit;
+        let bytes = &bytes[..limit];
+        let (mut refs, mut unresolved, mut truncated) = (0usize, 0usize, limit < value.len());
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] != b'$' {
+                i += 1;
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i + 1] == b'$' {
+                i += 2;
+                continue;
+            }
+            let braced = i + 1 < bytes.len() && bytes[i + 1] == b'{';
+            let start = if braced { i + 2 } else { i + 1 };
+            let mut end = start;
+            while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                end += 1;
+            }
+            if end == start || (braced && (end >= bytes.len() || bytes[end] != b'}')) {
+                i += 1;
+                continue;
+            }
+            if refs >= MAX_REFS_PER_VAR {
+                truncated = true;
+                break;
+            }
+            refs += 1;
+            let name = &value[start..end];
+            if name.len() > MAX_NAME_LEN || !valid_name(name) || !known.contains(name) {
+                unresolved += 1;
+            }
+            i = if braced { end + 1 } else { end };
+        }
+        (refs, unresolved, truncated)
+    }
+
+    /// Counts-only digest of both scopes and the effective
+    /// view. `truncated` records that a scope exceeded the
+    /// scan cap or reference scanning hit its budget, so
+    /// the counts are a bounded prefix rather than the
+    /// whole forged input.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct EnvDigest {
+        pub user_scanned: usize,
+        pub system_scanned: usize,
+        pub effective: usize,
+        pub shadowed: usize,
+        pub duplicates: usize,
+        pub invalid_names: usize,
+        pub oversize_values: usize,
+        pub empty_values: usize,
+        pub referencing_vars: usize,
+        pub references: usize,
+        pub unresolved_references: usize,
+        pub truncated: bool,
+    }
+
+    impl EnvDigest {
+        /// One counts-only line; no name or value is echoed.
+        pub fn summary_line(&self) -> String {
+            format!(
+                "env user-scanned={} system-scanned={} effective={} \
+                 shadowed={} duplicates={} invalid-names={} \
+                 oversize-values={} empty-values={} \
+                 referencing-vars={} references={} \
+                 unresolved-references={} truncated={}",
+                self.user_scanned,
+                self.system_scanned,
+                self.effective,
+                self.shadowed,
+                self.duplicates,
+                self.invalid_names,
+                self.oversize_values,
+                self.empty_values,
+                self.referencing_vars,
+                self.references,
+                self.unresolved_references,
+                u8::from(self.truncated),
+            )
+        }
+    }
+
+    /// Digest a set under the caps above.
+    pub fn digest_env(set: &EnvSet) -> EnvDigest {
+        let user = scan_scope(&set.user);
+        let system = scan_scope(&set.system);
+        let shadowed = system
+            .first
+            .keys()
+            .filter(|name| user.first.contains_key(**name))
+            .count();
+        let effective = effective_map(set);
+        let known: HashSet<&str> = effective.keys().copied().collect();
+        let mut digest = EnvDigest {
+            user_scanned: capped(&set.user).len(),
+            system_scanned: capped(&set.system).len(),
+            effective: effective.len(),
+            shadowed,
+            duplicates: user.duplicates + system.duplicates,
+            invalid_names: user.invalid_names + system.invalid_names,
+            oversize_values: user.oversize_values + system.oversize_values,
+            empty_values: user.empty_values + system.empty_values,
+            truncated: set.user.len() > MAX_SCANNED_VARS || set.system.len() > MAX_SCANNED_VARS,
+            ..EnvDigest::default()
+        };
+        let mut budget = MAX_REF_SCAN_BYTES;
+        for (_, value) in effective.values() {
+            let (refs, unresolved, cut) = count_refs(value, &known, &mut budget);
+            if refs > 0 {
+                digest.referencing_vars += 1;
+            }
+            digest.references += refs;
+            digest.unresolved_references += unresolved;
+            digest.truncated |= cut;
+        }
+        digest
+    }
+
+    /// Effective-view diff of two sets. Sample lists hold
+    /// valid names only, sorted and capped; the totals are
+    /// exact within the scan caps. A name whose supplying
+    /// scope changed counts as changed even when the value
+    /// is identical, because provenance is what an editor
+    /// shows. Oversize values are compared by length only,
+    /// never scanned or echoed.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct EnvDiff {
+        pub added: Vec<String>,
+        pub removed: Vec<String>,
+        pub changed: Vec<String>,
+        pub added_total: usize,
+        pub removed_total: usize,
+        pub changed_total: usize,
+        pub unchanged: usize,
+    }
+
+    impl EnvDiff {
+        pub fn is_empty(&self) -> bool {
+            self.added_total == 0 && self.removed_total == 0 && self.changed_total == 0
+        }
+    }
+
+    fn values_equal(before: &str, after: &str) -> bool {
+        if before.len() > MAX_VALUE_LEN || after.len() > MAX_VALUE_LEN {
+            before.len() == after.len()
+        } else {
+            before == after
+        }
+    }
+
+    fn sample(names: &mut Vec<&str>) -> Vec<String> {
+        names.sort_unstable();
+        names
+            .iter()
+            .take(MAX_DIFF_NAMES)
+            .map(|name| (*name).to_string())
+            .collect()
+    }
+
+    /// Diff the effective views of two sets.
+    pub fn diff_env(before: &EnvSet, after: &EnvSet) -> EnvDiff {
+        let before_map = effective_map(before);
+        let after_map = effective_map(after);
+        let (mut added, mut removed, mut changed) = (Vec::new(), Vec::new(), Vec::new());
+        let mut unchanged = 0usize;
+        for (name, (scope, value)) in &after_map {
+            match before_map.get(name) {
+                None => added.push(*name),
+                Some((old_scope, old_value))
+                    if old_scope != scope || !values_equal(old_value, value) =>
+                {
+                    changed.push(*name);
+                }
+                Some(_) => unchanged += 1,
+            }
+        }
+        for name in before_map.keys() {
+            if !after_map.contains_key(name) {
+                removed.push(*name);
+            }
+        }
+        EnvDiff {
+            added_total: added.len(),
+            removed_total: removed.len(),
+            changed_total: changed.len(),
+            added: sample(&mut added),
+            removed: sample(&mut removed),
+            changed: sample(&mut changed),
+            unchanged,
+        }
+    }
+
+    /// Bounded announcement lines for a digest: the summary
+    /// plus one line per condition a reviewer should see.
+    /// Counts and fixed labels only.
+    pub fn announcement_lines(digest: &EnvDigest) -> Vec<String> {
+        let mut lines = vec![digest.summary_line()];
+        if digest.shadowed > 0 {
+            lines.push(format!(
+                "{} system variables are shadowed by user values",
+                digest.shadowed
+            ));
+        }
+        if digest.unresolved_references > 0 {
+            lines.push(format!(
+                "{} variable references resolve to nothing",
+                digest.unresolved_references
+            ));
+        }
+        if digest.oversize_values > 0 {
+            lines.push(format!(
+                "{} values exceed the {MAX_VALUE_LEN}-byte limit",
+                digest.oversize_values
+            ));
+        }
+        if digest.duplicates > 0 || digest.invalid_names > 0 {
+            lines.push(format!(
+                "{} duplicate and {} invalid entries were ignored",
+                digest.duplicates, digest.invalid_names
+            ));
+        }
+        if digest.truncated {
+            lines.push("counts cover a bounded prefix of the input".into());
+        }
+        lines.truncate(MAX_ANNOUNCEMENT_LINES);
+        lines
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::super::{EnvSet, EnvVar};
+        use super::*;
+
+        fn var(name: &str, value: &str) -> EnvVar {
+            EnvVar {
+                name: name.into(),
+                value: value.into(),
+            }
+        }
+
+        #[test]
+        fn digest_counts_shadow_duplicates_and_references() {
+            let set = EnvSet {
+                user: vec![
+                    var("PATH", "/a:$HOME/bin"),
+                    var("HOME", "/home/example"),
+                    var("TOKEN", "secret-value"),
+                    var("EMPTY", ""),
+                    var("BROKEN", "$MISSING/${HOME}/$$"),
+                    var("PATH", "/evil"),
+                    var("1BAD", "x"),
+                ],
+                system: vec![var("PATH", "/usr/bin"), var("EDITOR", "vi")],
+            };
+            let digest = digest_env(&set);
+            assert_eq!(digest.user_scanned, 7);
+            assert_eq!(digest.system_scanned, 2);
+            assert_eq!(digest.effective, 6);
+            assert_eq!(digest.shadowed, 1);
+            assert_eq!(digest.duplicates, 1);
+            assert_eq!(digest.invalid_names, 1);
+            assert_eq!(digest.empty_values, 1);
+            assert_eq!(digest.oversize_values, 0);
+            assert_eq!(digest.referencing_vars, 2);
+            assert_eq!(digest.references, 3);
+            assert_eq!(digest.unresolved_references, 1);
+            assert!(!digest.truncated);
+            let lines = announcement_lines(&digest);
+            assert!(lines.len() <= MAX_ANNOUNCEMENT_LINES);
+            assert!(!format!("{lines:?}").contains("secret-value"));
+            assert!(!format!("{lines:?}").contains("/evil"));
+        }
+
+        #[test]
+        fn diff_reports_added_removed_changed_and_scope_moves() {
+            let before = EnvSet {
+                user: vec![var("KEEP", "1"), var("CHANGE", "old"), var("GONE", "x")],
+                system: vec![var("MOVE", "same")],
+            };
+            let after = EnvSet {
+                user: vec![
+                    var("KEEP", "1"),
+                    var("CHANGE", "new"),
+                    var("NEW", "y"),
+                    var("MOVE", "same"),
+                ],
+                system: vec![],
+            };
+            let diff = diff_env(&before, &after);
+            assert_eq!(diff.added, vec!["NEW".to_string()]);
+            assert_eq!(diff.removed, vec!["GONE".to_string()]);
+            assert_eq!(diff.changed, vec!["CHANGE".to_string(), "MOVE".to_string()]);
+            assert_eq!(diff.unchanged, 1);
+            assert!(!diff.is_empty());
+            assert!(diff_env(&before, &before).is_empty());
+            // Oversize values judge by length only: same
+            // length is unchanged, different length changed,
+            // and neither value is echoed in the sample.
+            let big_a = EnvSet {
+                user: vec![var("BIG", &"a".repeat(MAX_VALUE_LEN + 10))],
+                system: vec![],
+            };
+            let big_b = EnvSet {
+                user: vec![var("BIG", &"b".repeat(MAX_VALUE_LEN + 10))],
+                system: vec![],
+            };
+            let big_c = EnvSet {
+                user: vec![var("BIG", &"b".repeat(MAX_VALUE_LEN + 11))],
+                system: vec![],
+            };
+            assert!(diff_env(&big_a, &big_b).is_empty());
+            assert_eq!(diff_env(&big_a, &big_c).changed_total, 1);
+        }
+
+        #[test]
+        fn flood_forged_set_is_capped_and_never_echoed() {
+            let mut user = vec![
+                var("GOOD", "ok"),
+                var(&"N".repeat(100_000), "x"),
+                var("HUGE", &format!("secret{}", "x".repeat(1_000_000))),
+            ];
+            for i in 0..20_000 {
+                user.push(var("GOOD", &format!("dup{i}")));
+            }
+            let set = EnvSet {
+                user,
+                system: vec![],
+            };
+            let digest = digest_env(&set);
+            assert_eq!(digest.user_scanned, MAX_SCANNED_VARS);
+            assert!(digest.truncated);
+            assert_eq!(digest.invalid_names, 1);
+            assert_eq!(digest.oversize_values, 1);
+            assert_eq!(digest.effective, 2);
+            let summary = digest.summary_line();
+            assert!(summary.len() < 220, "{summary}");
+            assert!(!summary.contains("secret"));
+            assert!(!format!("{:?}", announcement_lines(&digest)).contains("secret"));
+            // A reference flood in one value stops at the
+            // per-var cap instead of counting without bound.
+            let refs = EnvSet {
+                user: vec![var("MANY", &"$A ".repeat(5_000)), var("A", "1")],
+                system: vec![],
+            };
+            let digest = digest_env(&refs);
+            assert_eq!(digest.references, MAX_REFS_PER_VAR);
+            assert!(digest.truncated);
+        }
+    }
+}
