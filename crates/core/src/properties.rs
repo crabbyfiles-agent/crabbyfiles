@@ -7660,7 +7660,11 @@ fn xmp_namespaces(tags: &[XmlTag]) -> HashMap<String, String> {
 /// name uses, stay harmless.
 fn xmp_namespace_conflict(tags: &[XmlTag]) -> bool {
     let mut declared: HashMap<&str, &str> = HashMap::new();
-    let mut conflicting: Vec<&str> = Vec::new();
+    // Indexed: a hostile packet can declare and redeclare
+    // tens of thousands of prefixes within the packet cap,
+    // and a linear scan per redeclaration/qname is
+    // quadratic in that count.
+    let mut conflicting: HashSet<&str> = HashSet::new();
     for tag in tags {
         for (name, value, _, _) in &tag.attrs {
             if let Some(prefix) = name.strip_prefix("xmlns:") {
@@ -7668,8 +7672,8 @@ fn xmp_namespace_conflict(tags: &[XmlTag]) -> bool {
                     None => {
                         declared.insert(prefix, value);
                     }
-                    Some(first) if *first != value && !conflicting.contains(&prefix) => {
-                        conflicting.push(prefix);
+                    Some(first) if *first != value => {
+                        conflicting.insert(prefix);
                     }
                     _ => {}
                 }
@@ -7684,7 +7688,7 @@ fn xmp_namespace_conflict(tags: &[XmlTag]) -> bool {
     };
     tags.iter().any(|tag| {
         let qname_conflicts = |qname: &str| match qname.split_once(':') {
-            Some((prefix, local)) => conflicting.contains(&prefix) && managed_local(local),
+            Some((prefix, local)) => conflicting.contains(prefix) && managed_local(local),
             None => false,
         };
         qname_conflicts(&tag.name)
@@ -14397,6 +14401,36 @@ mod tests {
         .is_none());
         let (_, incomplete) = xmp_parse_fields(packet);
         assert_eq!(incomplete, Some("unclosed managed XMP element"));
+    }
+
+    #[test]
+    fn xmp_many_conflicting_prefixes_still_refuse() {
+        // Tens of thousands of prefixes declared on the root
+        // and redeclared to a different URI on an inner tag,
+        // alongside a conflicting managed prefix actually in
+        // use: the conflict judgement must still refuse, and
+        // (with the conflicting set indexed) without a
+        // quadratic scan per redeclaration/qname.
+        let mut packet = String::from(
+            "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" \
+             xmlns:dc=\"http://purl.org/dc/elements/1.1/\"",
+        );
+        for i in 0..20_000 {
+            packet.push_str(&format!(" xmlns:p{i}=\"urn:a{i}\""));
+        }
+        packet.push_str("><rdf:Description xmlns:dc=\"urn:wrong\"");
+        for i in 0..20_000 {
+            packet.push_str(&format!(" xmlns:p{i}=\"urn:b{i}\""));
+        }
+        packet.push_str(
+            "><dc:description>secret-desc</dc:description>\
+             </rdf:Description></rdf:RDF>",
+        );
+        let (_, incomplete) = xmp_parse_fields(&packet);
+        assert_eq!(
+            incomplete,
+            Some("conflicting namespace declarations for a managed property")
+        );
     }
 
     #[test]

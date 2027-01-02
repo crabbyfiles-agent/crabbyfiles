@@ -67,7 +67,11 @@ AI-assisted. No new dependencies.
   outside their canonical IFD, WebP chunk bodies are
   borrowed on parse so metadata caps are checked before
   any copy, non-ASCII whitespace filler cannot shield a
-  GIF comment from the bounded read, and `VP8X`
+  GIF comment from the bounded read, a filler-plus-real
+  GIF comment collect remembers its filler verdict instead
+  of rescanning per tail sub-block, the XMP namespace-
+  conflict set is indexed so many conflicting prefixes stay
+  linear, and `VP8X`
   alpha/animation flags recompute from chunk presence.
   VM tests only; no real-encoder
   corpus or Explorer/Finder proof yet (TESTING_BACKLOG).

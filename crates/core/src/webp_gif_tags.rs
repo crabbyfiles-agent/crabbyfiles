@@ -1088,6 +1088,15 @@ fn gif_walk_subblocks(
 ) -> Option<(usize, Vec<u8>)> {
     let mut payload = Vec::new();
     let mut collecting = !skip_leading_filler;
+    // Set once a full collect is judged to carry real
+    // content: the payload never changes after that, so
+    // re-running the filler scan for every later sub-block
+    // would only repeat the same verdict at full-scan cost
+    // per sub-block (a filler-plus-real collect followed by
+    // many 1-byte sub-blocks is otherwise quadratic). The
+    // leading-filler skip below must not re-arm collecting
+    // once this is set.
+    let mut collect_done = false;
     loop {
         let len = *data.get(pos)? as usize;
         pos += 1;
@@ -1096,7 +1105,7 @@ fn gif_walk_subblocks(
         }
         let end = pos.checked_add(len).filter(|end| *end <= data.len())?;
         let mut from = pos;
-        if !collecting {
+        if !collecting && !collect_done {
             while from < end
                 && (data[from] == 0 || data[from].is_ascii_whitespace() || data[from] == 0x0B)
             {
@@ -1104,7 +1113,7 @@ fn gif_walk_subblocks(
             }
             collecting = from < end;
         }
-        while collecting && from < end {
+        while collecting && !collect_done && from < end {
             if payload.len() < collect_cap {
                 let take = (collect_cap - payload.len()).min(end - from);
                 payload.extend_from_slice(&data[from..from + take]);
@@ -1121,7 +1130,11 @@ fn gif_walk_subblocks(
                 Some(keep) => {
                     payload.drain(..payload.len() - keep);
                 }
-                None => break,
+                None => {
+                    collect_done = true;
+                    collecting = false;
+                    break;
+                }
             }
         }
         pos = end;
@@ -4011,5 +4024,34 @@ mod tests {
                 Some("hello filler")
             );
         }
+    }
+
+    #[test]
+    fn gif_filler_plus_real_collect_with_long_tail_stays_bounded() {
+        // Filler plus real content filling the 64 KiB collect
+        // exactly (32,767 NBSP + "xy"), then a long tail of
+        // 1-byte sub-blocks. The filler verdict for a full
+        // collect must be remembered once, not rescanned per
+        // tail sub-block; the value still reads as the real
+        // content at the end of the collect.
+        let mut comment = "\u{a0}".repeat(32_767).into_bytes();
+        comment.extend_from_slice(b"xy");
+        assert_eq!(comment.len(), MAX_GIF_COMMENT_READ);
+        let mut original = gif_header(b"GIF89a");
+        original.extend_from_slice(&[0x21, 0xFE]);
+        for part in comment.chunks(255) {
+            original.push(part.len() as u8);
+            original.extend_from_slice(part);
+        }
+        for _ in 0..20_000 {
+            original.extend_from_slice(&[1, b'z']);
+        }
+        original.push(0);
+        original.extend_from_slice(&gif_image(&[0x44, 0x01]));
+        original.push(0x3B);
+        assert_eq!(
+            read_gif_tags(&original).unwrap().get(TagField::Comment),
+            Some("xy")
+        );
     }
 }
