@@ -880,3 +880,351 @@ mod digest_prune_tests {
         assert_eq!(digests[1].sticky_count, 1, "orphan is not sticky");
     }
 }
+
+// ---------------------------------------------------------------- switch plan + occupancy
+//
+// Additive, non-visual planners over the digests above: what
+// switching to a workspace would mean (or why it is refused),
+// and a whole-model occupancy rollup for overview/status
+// surfaces. Pure reads; names pass through the shared display
+// sanitiser and are capped, scans are bounded, and a model
+// too large to judge exactly is flagged `truncated` instead
+// of being summarised as if it were whole.
+
+/// Why a planned switch would not change the shown workspace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspaceSwitchRefusal {
+    /// Forged/emptied model with no workspaces at all.
+    EmptyModel,
+    /// Target index past the last workspace (never clamped).
+    OutOfRange,
+    /// Target is already shown on the primary monitor.
+    AlreadyCurrent,
+    /// More workspaces than a digest can judge exactly;
+    /// planning fails closed rather than guessing counts.
+    TooManyWorkspaces,
+}
+
+impl WorkspaceSwitchRefusal {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WorkspaceSwitchRefusal::EmptyModel => "empty-model",
+            WorkspaceSwitchRefusal::OutOfRange => "out-of-range",
+            WorkspaceSwitchRefusal::AlreadyCurrent => "already-current",
+            WorkspaceSwitchRefusal::TooManyWorkspaces => "too-many-workspaces",
+        }
+    }
+}
+
+/// What switching the primary monitor to `to` would mean.
+/// `allowed` is true only when the switch would actually
+/// change the shown workspace; counts describe the target
+/// (resident windows, urgent visible there, minimized) so a
+/// chip/overview can preview before committing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceSwitchPlan {
+    pub from: Option<usize>,
+    pub to: usize,
+    pub allowed: bool,
+    pub refusal: Option<WorkspaceSwitchRefusal>,
+    /// Target already shown on some (other) monitor.
+    pub shown_elsewhere: bool,
+    /// Sanitised, capped target name (never the raw text).
+    pub target_name: String,
+    pub resident_count: usize,
+    pub urgent_count: usize,
+    pub minimized_count: usize,
+    pub representative: Option<u64>,
+    pub truncated: bool,
+}
+
+impl WorkspaceSwitchPlan {
+    pub fn summary(&self) -> String {
+        match self.refusal {
+            Some(refusal) => format!(
+                "switch to workspace {} refused: {}",
+                self.to.saturating_add(1),
+                refusal.as_str()
+            ),
+            None => format!(
+                "switch to workspace {}: {} resident, {} urgent, {} minimized{}",
+                self.to.saturating_add(1),
+                self.resident_count,
+                self.urgent_count,
+                self.minimized_count,
+                if self.truncated { " (truncated)" } else { "" }
+            ),
+        }
+    }
+}
+
+/// Whole-model occupancy rollup. Resident counts exclude
+/// sticky windows (counted once in `sticky_windows`);
+/// orphans (unknown workspace id) and duplicate window
+/// reports are counted separately, never folded into a
+/// workspace they do not provably belong to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceOccupancy {
+    pub workspace_count: usize,
+    pub occupied_workspaces: usize,
+    pub empty_workspaces: usize,
+    pub current: Option<usize>,
+    pub resident_windows: usize,
+    pub sticky_windows: usize,
+    pub orphan_windows: usize,
+    pub duplicate_reports: usize,
+    pub urgent_windows: usize,
+    pub minimized_windows: usize,
+    /// Workspace with most residents (ties: lowest index);
+    /// `None` when every workspace is empty.
+    pub busiest: Option<usize>,
+    pub truncated: bool,
+}
+
+impl WorkspaceOccupancy {
+    pub fn summary(&self) -> String {
+        format!(
+            "{} workspace(s), {} occupied/{} empty, {} resident + {} sticky window(s), {} urgent, {} minimized{}",
+            self.workspace_count,
+            self.occupied_workspaces,
+            self.empty_workspaces,
+            self.resident_windows,
+            self.sticky_windows,
+            self.urgent_windows,
+            self.minimized_windows,
+            if self.truncated { " (truncated)" } else { "" }
+        )
+    }
+}
+
+impl WorkspaceManager {
+    /// Plan (do not perform) a switch to workspace `target`.
+    pub fn switch_plan(&self, target: usize) -> WorkspaceSwitchPlan {
+        let count = self.count();
+        let mut plan = WorkspaceSwitchPlan {
+            from: (count > 0).then(|| self.current()),
+            to: target,
+            allowed: false,
+            refusal: None,
+            shown_elsewhere: false,
+            target_name: String::new(),
+            resident_count: 0,
+            urgent_count: 0,
+            minimized_count: 0,
+            representative: None,
+            truncated: self.wm.windows.len() > MAX_WORKSPACE_SCAN,
+        };
+        if count == 0 {
+            plan.refusal = Some(WorkspaceSwitchRefusal::EmptyModel);
+            return plan;
+        }
+        if target >= count {
+            plan.refusal = Some(WorkspaceSwitchRefusal::OutOfRange);
+            return plan;
+        }
+        if count > MAX_WORKSPACE_DIGESTS {
+            plan.refusal = Some(WorkspaceSwitchRefusal::TooManyWorkspaces);
+            plan.truncated = true;
+            return plan;
+        }
+        if let Some(ws) = self.wm.workspaces.get(target) {
+            plan.target_name = crabby_wm::sanitize_display_text(&ws.name, MAX_DIGEST_LABEL_CHARS);
+        }
+        if let Some(digest) = self.digests().get(target) {
+            plan.shown_elsewhere = digest.is_shown && !digest.is_current;
+            plan.resident_count = digest.window_count;
+            plan.urgent_count = digest.urgent_count;
+            plan.minimized_count = digest.minimized_count;
+            plan.representative = digest.representative;
+            plan.truncated |= digest.truncated;
+        }
+        if plan.from == Some(target) {
+            plan.refusal = Some(WorkspaceSwitchRefusal::AlreadyCurrent);
+            return plan;
+        }
+        plan.allowed = true;
+        plan
+    }
+
+    /// Occupancy rollup over the whole model, bounded by the
+    /// same scan/digest caps as [`WorkspaceManager::digests`].
+    /// A duplicated workspace id resolves to its first index,
+    /// matching the digest/window views.
+    pub fn occupancy(&self) -> WorkspaceOccupancy {
+        let workspace_count = self.count().min(MAX_WORKSPACE_DIGESTS);
+        let truncated =
+            self.count() > MAX_WORKSPACE_DIGESTS || self.wm.windows.len() > MAX_WORKSPACE_SCAN;
+        let mut index_of: std::collections::HashMap<u64, usize> = Default::default();
+        for (index, ws) in self
+            .wm
+            .workspaces
+            .iter()
+            .take(MAX_WORKSPACE_DIGESTS)
+            .enumerate()
+        {
+            index_of.entry(ws.id).or_insert(index);
+        }
+        let mut per_workspace = vec![0usize; workspace_count];
+        let mut seen_ids: std::collections::BTreeSet<u64> = Default::default();
+        let mut occ = WorkspaceOccupancy {
+            workspace_count,
+            occupied_workspaces: 0,
+            empty_workspaces: 0,
+            current: (self.count() > 0).then(|| self.current()),
+            resident_windows: 0,
+            sticky_windows: 0,
+            orphan_windows: 0,
+            duplicate_reports: 0,
+            urgent_windows: 0,
+            minimized_windows: 0,
+            busiest: None,
+            truncated,
+        };
+        for w in self.wm.windows.iter().take(MAX_WORKSPACE_SCAN) {
+            if !seen_ids.insert(w.id) {
+                occ.duplicate_reports = occ.duplicate_reports.saturating_add(1);
+                continue;
+            }
+            if w.urgent {
+                occ.urgent_windows = occ.urgent_windows.saturating_add(1);
+            }
+            if w.state == WindowState::Minimized {
+                occ.minimized_windows = occ.minimized_windows.saturating_add(1);
+            }
+            if w.sticky {
+                occ.sticky_windows = occ.sticky_windows.saturating_add(1);
+            } else if let Some(&index) = index_of.get(&w.workspace) {
+                occ.resident_windows = occ.resident_windows.saturating_add(1);
+                if let Some(slot) = per_workspace.get_mut(index) {
+                    *slot = slot.saturating_add(1);
+                }
+            } else {
+                occ.orphan_windows = occ.orphan_windows.saturating_add(1);
+            }
+        }
+        occ.occupied_workspaces = per_workspace.iter().filter(|&&n| n > 0).count();
+        occ.empty_workspaces = workspace_count.saturating_sub(occ.occupied_workspaces);
+        occ.busiest = per_workspace
+            .iter()
+            .enumerate()
+            .filter(|(_, &n)| n > 0)
+            .max_by_key(|&(index, &n)| (n, std::cmp::Reverse(index)))
+            .map(|(index, _)| index);
+        occ
+    }
+}
+
+#[cfg(test)]
+mod switch_plan_occupancy_tests {
+    use super::*;
+
+    fn manager() -> WorkspaceManager {
+        let mut m = WorkspaceManager::new(4);
+        m.add_window(101, "Files", "files", Some(0));
+        m.add_window(102, "Terminal", "term", Some(0));
+        m.add_window(103, "Browser", "browser", Some(1));
+        m.add_window(104, "Notes", "notes", None); // sticky
+        m.focus(102);
+        m.set_minimized(101, true);
+        m.set_urgent(103);
+        m
+    }
+
+    #[test]
+    fn switch_plan_allowed_already_current_and_out_of_range() {
+        let m = manager();
+        let plan = m.switch_plan(1);
+        assert!(plan.allowed && plan.refusal.is_none());
+        assert_eq!((plan.from, plan.to), (Some(0), 1));
+        assert_eq!(
+            (plan.resident_count, plan.urgent_count, plan.minimized_count),
+            (1, 1, 0)
+        );
+        assert_eq!(plan.representative, Some(103));
+        assert!(!plan.shown_elsewhere && !plan.truncated);
+        // Planning never moves anything.
+        assert_eq!(m.current(), 0);
+
+        let plan = m.switch_plan(0);
+        assert!(!plan.allowed);
+        assert_eq!(plan.refusal, Some(WorkspaceSwitchRefusal::AlreadyCurrent));
+        assert_eq!(plan.resident_count, 2);
+
+        let plan = m.switch_plan(usize::MAX);
+        assert!(!plan.allowed);
+        assert_eq!(plan.refusal, Some(WorkspaceSwitchRefusal::OutOfRange));
+        assert!(plan.summary().contains("out-of-range"));
+
+        // Emptied forged model refuses instead of underflowing.
+        let mut m = manager();
+        m.wm_mut().workspaces.clear();
+        let plan = m.switch_plan(0);
+        assert_eq!(plan.refusal, Some(WorkspaceSwitchRefusal::EmptyModel));
+        assert_eq!(plan.from, None);
+    }
+
+    #[test]
+    fn occupancy_counts_sticky_orphan_duplicate_and_busiest() {
+        let mut m = manager();
+        let dup = m.wm().window(101).unwrap().clone();
+        m.wm_mut().windows.push(dup);
+        m.wm_mut().window_mut(103).unwrap().workspace = 999_999; // orphan
+        let occ = m.occupancy();
+        assert_eq!(
+            (
+                occ.workspace_count,
+                occ.occupied_workspaces,
+                occ.empty_workspaces
+            ),
+            (4, 1, 3)
+        );
+        assert_eq!(
+            (
+                occ.resident_windows,
+                occ.sticky_windows,
+                occ.orphan_windows,
+                occ.duplicate_reports
+            ),
+            (2, 1, 1, 1)
+        );
+        assert_eq!((occ.urgent_windows, occ.minimized_windows), (1, 1));
+        assert_eq!(occ.current, Some(0));
+        assert_eq!(occ.busiest, Some(0));
+        assert!(!occ.truncated);
+        assert!(occ.summary().contains("2 resident + 1 sticky"));
+        // All-empty model has no busiest workspace.
+        let occ = WorkspaceManager::new(3).occupancy();
+        assert_eq!(occ.busiest, None);
+        assert_eq!(occ.empty_workspaces, 3);
+    }
+
+    #[test]
+    fn switch_plan_and_occupancy_bound_hostile_and_flooded_models() {
+        let mut m = manager();
+        m.wm_mut().workspaces[1].name = format!("evil\n\u{202e}spoof{}", "x".repeat(500));
+        let plan = m.switch_plan(1);
+        assert!(
+            !plan.target_name.contains('\n') && !plan.target_name.contains('\u{202e}'),
+            "raw hostile name echoed: {:?}",
+            plan.target_name
+        );
+        assert!(plan.target_name.chars().count() <= MAX_DIGEST_LABEL_CHARS + 1);
+
+        // Flood: duplicate reports past the scan cap are
+        // flagged truncated, never walked without bound.
+        let template = m.wm().window(101).unwrap().clone();
+        for i in 0..(MAX_WORKSPACE_SCAN + 500) {
+            let mut w = template.clone();
+            w.id = 10_000 + i as u64;
+            m.wm_mut().windows.push(w);
+        }
+        let occ = m.occupancy();
+        assert!(occ.truncated);
+        assert_eq!(
+            occ.resident_windows + occ.sticky_windows + occ.orphan_windows,
+            MAX_WORKSPACE_SCAN,
+            "scan stopped at the cap"
+        );
+        assert!(m.switch_plan(1).truncated);
+    }
+}
