@@ -2056,3 +2056,401 @@ mod chief0311_tests {
         );
     }
 }
+
+// ------------------------------------------------------------------
+// Restore-readiness digest (planning only, counts only).
+//
+// `plan_session_restore` decides waves and carries app ids
+// and titles; `assess_session_health` names crash-loop
+// apps. This companion answers the login-card question
+// that must be safe on any surface: how much of the saved
+// session can come back on this machine, and what classes
+// of problem (missing apps, quarantine, gone monitors,
+// clamped workspaces, broken dependencies) stand in the
+// way? It copies no app id, title, or monitor name into
+// the result — counts, flags, and a readiness tier only —
+// so a forged snapshot cannot smuggle free text into a
+// summary through this path.
+//
+// Fail-closed and bounded: at most `MAX_SAVED_WINDOWS`
+// windows, `MAX_MONITORS` monitors, `MAX_DEPENDS_ON`
+// dependency edges per window, and
+// `MAX_READINESS_ENV_APPS` installed/running ids are
+// examined. Malformed windows (blank/oversize app id)
+// never count as restorable, an install lookup past the
+// environment cap is indeterminate rather than "missing",
+// and everything past a cap is reported as omitted.
+
+/// Installed/running ids examined per set by the digest.
+pub const MAX_READINESS_ENV_APPS: usize = 4_096;
+
+/// Whether the saved session can come back, worst first.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RestoreReadiness {
+    #[default]
+    Empty,
+    /// Nothing restores: stale/future snapshot, no
+    /// monitors, or no restorable window at all.
+    Blocked,
+    /// Some windows restore; others skip or need fallback.
+    Partial,
+    /// Every scanned window restores as saved.
+    Ready,
+}
+
+impl RestoreReadiness {
+    pub fn id(self) -> &'static str {
+        match self {
+            RestoreReadiness::Empty => "empty",
+            RestoreReadiness::Blocked => "blocked",
+            RestoreReadiness::Partial => "partial",
+            RestoreReadiness::Ready => "ready",
+        }
+    }
+}
+
+/// Counts-only readiness report. Contains no strings:
+/// safe to log or render verbatim.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RestoreReadinessDigest {
+    pub readiness: RestoreReadiness,
+    pub session_age_secs: i64,
+    pub stale: bool,
+    pub future_dated: bool,
+    pub clean_shutdown: bool,
+    /// Windows examined (at most `MAX_SAVED_WINDOWS`).
+    pub scanned_windows: usize,
+    pub omitted_windows: usize,
+    /// Blank/oversize app id: never restorable.
+    pub malformed_windows: usize,
+    pub distinct_apps: usize,
+    /// Same folded app + truncated title as an earlier row.
+    pub duplicate_windows: usize,
+    /// Well-formed, not quarantined, installed or running.
+    pub restorable_windows: usize,
+    pub running_windows: usize,
+    /// Provably not installed and not running.
+    pub missing_app_windows: usize,
+    /// Install state unprovable past the environment cap.
+    pub unknown_install_windows: usize,
+    pub quarantined_windows: usize,
+    pub minimized_windows: usize,
+    pub sticky_windows: usize,
+    /// Saved monitor no longer connected (primary fallback).
+    pub monitor_fallback_windows: usize,
+    pub scale_changed_windows: usize,
+    /// Saved scale outside the plausible 500..=4000 range.
+    pub invalid_scale_windows: usize,
+    /// Saved workspace at/past the current workspace count.
+    pub workspace_clamped_windows: usize,
+    pub monitors_seen: usize,
+    pub omitted_monitors: usize,
+    pub dependency_edges: usize,
+    pub omitted_dependency_edges: usize,
+    pub self_dependency_edges: usize,
+    /// Edges naming an app with no scanned window.
+    pub dangling_dependency_edges: usize,
+    pub malformed_dependency_edges: usize,
+    /// A focus-ranked restorable window exists.
+    pub focus_candidate: bool,
+    pub mru_scanned: usize,
+    pub mru_omitted: usize,
+    pub mru_duplicates: usize,
+    /// MRU entries naming a scanned app.
+    pub mru_matching_apps: usize,
+}
+
+impl RestoreReadinessDigest {
+    /// One-line counts-only summary; echoes no input text.
+    pub fn summary(&self) -> String {
+        format!(
+            "session restore readiness ({}): {}/{} window(s) restorable, \
+             {} missing-app, {} quarantined, {} malformed, {} omitted",
+            self.readiness.id(),
+            self.restorable_windows,
+            self.scanned_windows,
+            self.missing_app_windows,
+            self.quarantined_windows,
+            self.malformed_windows,
+            self.omitted_windows,
+        )
+    }
+}
+
+/// Folded, length-guarded id set from an environment app
+/// set, capped. Oversize ids are skipped without cloning:
+/// they cannot equal a well-formed window app id. Returns
+/// the set and whether the source was truncated, in which
+/// case absence from the set proves nothing.
+fn readiness_folded_apps(apps: &BTreeSet<String>) -> (std::collections::HashSet<String>, bool) {
+    let truncated = apps.len() > MAX_READINESS_ENV_APPS;
+    let folded = apps
+        .iter()
+        .take(MAX_READINESS_ENV_APPS)
+        .filter(|a| a.len() <= MAX_APP_ID_CHARS.saturating_mul(4))
+        .map(|a| a.trim().to_ascii_lowercase())
+        .filter(|a| !a.is_empty())
+        .collect();
+    (folded, truncated)
+}
+
+/// A window app id is well-formed when non-blank after
+/// trimming and within the char cap; byte length is
+/// checked first so a forged megabyte id is refused
+/// without a full char scan.
+fn readiness_app_id_ok(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= MAX_APP_ID_CHARS.saturating_mul(4)
+        && trimmed.chars().count() <= MAX_APP_ID_CHARS
+}
+
+/// Build the readiness digest. Pure and planning-only:
+/// launches nothing, places nothing, mutates nothing.
+pub fn restore_readiness_digest(
+    session: &SavedSession,
+    env: &RestoreEnvironment,
+    policy: &SessionRestorePolicy,
+) -> RestoreReadinessDigest {
+    let age = env.now.saturating_sub(session.saved_at);
+    let workspace_count = env.workspace_count.clamp(1, MAX_WORKSPACES);
+    let mut out = RestoreReadinessDigest {
+        session_age_secs: age,
+        stale: age > policy.max_age_secs.max(0),
+        future_dated: age < -MAX_FUTURE_SKEW_SECS,
+        clean_shutdown: session.clean_shutdown,
+        scanned_windows: session.windows.len().min(MAX_SAVED_WINDOWS),
+        omitted_windows: session.windows.len().saturating_sub(MAX_SAVED_WINDOWS),
+        monitors_seen: env.monitors.len().min(MAX_MONITORS),
+        omitted_monitors: env.monitors.len().saturating_sub(MAX_MONITORS),
+        mru_scanned: session.mru_apps.len().min(MAX_SAVED_WINDOWS),
+        mru_omitted: session.mru_apps.len().saturating_sub(MAX_SAVED_WINDOWS),
+        ..RestoreReadinessDigest::default()
+    };
+    let (installed, installed_truncated) = readiness_folded_apps(&env.installed_apps);
+    let (running, running_truncated) = readiness_folded_apps(&env.running_apps);
+    // Monitor name -> scale, first named wins (as planner).
+    let mut monitor_scale: BTreeMap<&str, u32> = BTreeMap::new();
+    for monitor in env.monitors.iter().take(MAX_MONITORS) {
+        if monitor.profile.name.len() <= MAX_APP_ID_CHARS.saturating_mul(4) {
+            monitor_scale
+                .entry(monitor.profile.name.as_str())
+                .or_insert(monitor.scale_milli);
+        }
+    }
+
+    // First pass: which folded apps have a scanned window,
+    // so dependency edges can be judged in the second pass
+    // without rescanning (bounded by the window cap).
+    let mut session_apps: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for window in session.windows.iter().take(MAX_SAVED_WINDOWS) {
+        if readiness_app_id_ok(&window.app_id) {
+            session_apps.insert(window.app_id.trim().to_ascii_lowercase());
+        }
+    }
+    out.distinct_apps = session_apps.len();
+
+    let mut seen_windows: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
+    for window in session.windows.iter().take(MAX_SAVED_WINDOWS) {
+        if !readiness_app_id_ok(&window.app_id) {
+            out.malformed_windows += 1;
+            continue;
+        }
+        let folded = window.app_id.trim().to_ascii_lowercase();
+        // Truncated title key: `take` stops after the cap,
+        // so a forged huge title is never fully scanned.
+        let title_key: String = window.title.chars().take(MAX_TITLE_CHARS).collect();
+        if !seen_windows.insert((folded.clone(), title_key)) {
+            out.duplicate_windows += 1;
+        }
+        if window.state == LayoutWindowState::Minimized {
+            out.minimized_windows += 1;
+        }
+        if window.sticky {
+            out.sticky_windows += 1;
+        }
+        if window.workspace >= workspace_count {
+            out.workspace_clamped_windows += 1;
+        }
+        if !(500..=4_000).contains(&window.scale_milli) {
+            out.invalid_scale_windows += 1;
+        }
+        if !window.monitor_name.is_empty() {
+            match monitor_scale.get(window.monitor_name.as_str()) {
+                Some(scale) => {
+                    if *scale != window.scale_milli {
+                        out.scale_changed_windows += 1;
+                    }
+                }
+                None => out.monitor_fallback_windows += 1,
+            }
+        }
+        out.omitted_dependency_edges = out
+            .omitted_dependency_edges
+            .saturating_add(window.depends_on.len().saturating_sub(MAX_DEPENDS_ON));
+        for dep in window.depends_on.iter().take(MAX_DEPENDS_ON) {
+            out.dependency_edges += 1;
+            if !readiness_app_id_ok(dep) {
+                out.malformed_dependency_edges += 1;
+            } else if dep.trim().eq_ignore_ascii_case(window.app_id.trim()) {
+                out.self_dependency_edges += 1;
+            } else if !session_apps.contains(&dep.trim().to_ascii_lowercase()) {
+                out.dangling_dependency_edges += 1;
+            }
+        }
+        let is_running = running.contains(&folded);
+        if is_running {
+            out.running_windows += 1;
+        }
+        if quarantined(window, session.clean_shutdown, policy, env.now) {
+            out.quarantined_windows += 1;
+            continue;
+        }
+        if is_running || installed.contains(&folded) {
+            out.restorable_windows += 1;
+            if window.focus_rank != u32::MAX {
+                out.focus_candidate = true;
+            }
+        } else if installed_truncated || running_truncated {
+            out.unknown_install_windows += 1;
+        } else {
+            out.missing_app_windows += 1;
+        }
+    }
+
+    let mut seen_mru: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for app in session.mru_apps.iter().take(MAX_SAVED_WINDOWS) {
+        if !readiness_app_id_ok(app) {
+            continue;
+        }
+        let folded = app.trim().to_ascii_lowercase();
+        if !seen_mru.insert(folded.clone()) {
+            out.mru_duplicates += 1;
+        } else if session_apps.contains(&folded) {
+            out.mru_matching_apps += 1;
+        }
+    }
+
+    out.readiness = if out.scanned_windows == 0 {
+        RestoreReadiness::Empty
+    } else if out.stale || out.future_dated || out.monitors_seen == 0 || out.restorable_windows == 0
+    {
+        RestoreReadiness::Blocked
+    } else if out.restorable_windows == out.scanned_windows
+        && out.omitted_windows == 0
+        && out.duplicate_windows == 0
+        && out.monitor_fallback_windows == 0
+        && out.workspace_clamped_windows == 0
+        && out.dangling_dependency_edges == 0
+        && out.malformed_dependency_edges == 0
+        && out.self_dependency_edges == 0
+    {
+        RestoreReadiness::Ready
+    } else {
+        RestoreReadiness::Partial
+    };
+    out
+}
+
+#[cfg(test)]
+mod readiness_digest_tests {
+    use super::*;
+
+    fn env(now: i64) -> RestoreEnvironment {
+        RestoreEnvironment {
+            monitors: vec![MonitorInfo::new(
+                "DP-1",
+                Geo::new(0, 0, 1920, 1080),
+                true,
+                1000,
+            )],
+            workspace_count: 4,
+            installed_apps: ["editor".to_string(), "term".to_string()]
+                .into_iter()
+                .collect(),
+            running_apps: ["term".to_string()].into_iter().collect(),
+            now,
+        }
+    }
+
+    fn window(app: &str, title: &str) -> SavedWindow {
+        let mut w = SavedWindow::new(app, 0, RelativeGeo::new(0, 0, 500, 500));
+        w.title = title.into();
+        w
+    }
+
+    #[test]
+    fn readiness_benign_exact_counts_and_partial() {
+        let now = 1_000_000;
+        let mut session = SavedSession::new(now - 60, true);
+        let mut editor = window("Editor", "notes");
+        editor.focus_rank = 0;
+        editor.monitor_name = "DP-1".into();
+        editor.depends_on = vec!["term".into(), "ghost".into(), "editor".into()];
+        let mut gone = window("missing-app", "old");
+        gone.workspace = 9;
+        gone.monitor_name = "DP-9".into();
+        gone.state = LayoutWindowState::Minimized;
+        session.windows = vec![editor, window("term", "shell"), gone];
+        session.mru_apps = vec!["editor".into(), "EDITOR".into(), "other".into()];
+        let d = restore_readiness_digest(&session, &env(now), &SessionRestorePolicy::default());
+        assert_eq!(d.scanned_windows, 3);
+        assert_eq!(d.distinct_apps, 3);
+        assert_eq!(d.restorable_windows, 2);
+        assert_eq!(d.running_windows, 1);
+        assert_eq!(d.missing_app_windows, 1);
+        assert_eq!(d.minimized_windows, 1);
+        assert_eq!(d.monitor_fallback_windows, 1);
+        assert_eq!(d.workspace_clamped_windows, 1);
+        assert_eq!(d.dependency_edges, 3);
+        assert_eq!(d.dangling_dependency_edges, 1);
+        assert_eq!(d.self_dependency_edges, 1);
+        assert!(d.focus_candidate);
+        assert_eq!(d.mru_scanned, 3);
+        assert_eq!(d.mru_duplicates, 1);
+        assert_eq!(d.mru_matching_apps, 1);
+        assert_eq!(d.readiness, RestoreReadiness::Partial);
+    }
+
+    #[test]
+    fn readiness_forged_oversized_and_stale_blocked() {
+        let now = 2_000_000;
+        let mut session = SavedSession::new(now - DEFAULT_MAX_AGE_SECS - 1, false);
+        session.windows = (0..MAX_SAVED_WINDOWS + 7)
+            .map(|i| {
+                let mut w = window(&format!("app{i}"), "t");
+                w.depends_on = (0..MAX_DEPENDS_ON + 4).map(|j| format!("dep{j}")).collect();
+                w
+            })
+            .collect();
+        session.windows[0] = window(&"x".repeat(MAX_APP_ID_CHARS * 8), "t");
+        session.mru_apps = (0..MAX_SAVED_WINDOWS + 2)
+            .map(|i| format!("m{i}"))
+            .collect();
+        let d = restore_readiness_digest(&session, &env(now), &SessionRestorePolicy::default());
+        assert_eq!(d.scanned_windows, MAX_SAVED_WINDOWS);
+        assert_eq!(d.omitted_windows, 7);
+        assert_eq!(d.malformed_windows, 1);
+        assert_eq!(d.mru_omitted, 2);
+        assert!(d.omitted_dependency_edges > 0);
+        assert!(d.stale);
+        assert_eq!(d.readiness, RestoreReadiness::Blocked);
+    }
+
+    #[test]
+    fn readiness_never_echoes_sensitive_text() {
+        let marker = "sensitive-marker-4d2e";
+        let now = 3_000_000;
+        let mut session = SavedSession::new(now, true);
+        let mut w = window(marker, marker);
+        w.monitor_name = marker.into();
+        w.depends_on = vec![marker.into()];
+        session.windows = vec![w];
+        session.mru_apps = vec![marker.into()];
+        let d = restore_readiness_digest(&session, &env(now), &SessionRestorePolicy::default());
+        assert!(!format!("{d:?}").contains(marker));
+        assert!(!d.summary().contains(marker));
+        assert_eq!(d.missing_app_windows, 1);
+    }
+}

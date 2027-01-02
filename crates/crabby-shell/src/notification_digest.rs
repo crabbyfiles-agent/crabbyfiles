@@ -2018,3 +2018,322 @@ mod chief2141_lane3_tests {
         );
     }
 }
+
+// ------------------------------------------------------------------
+// Attention digest (planning only, counts only).
+//
+// `plan_notification_digest` decides release timing and
+// carries app names and truncated titles. This companion
+// answers the badge/summary question that must be safe on
+// any surface: how much is waiting, how urgent and how old
+// is it, is one app flooding the center, and does anything
+// need attention now versus at the next digest? It copies
+// no app, title, body, category, or sender text into the
+// result — counts, age buckets, and a tier only — so a
+// forged producer cannot smuggle free text into a summary
+// through this path.
+//
+// Fail-closed and bounded: at most `MAX_ITEMS` items are
+// examined, distinct-app tracking is capped, blank or
+// oversize app/title rows are malformed and never counted
+// as deliverable attention (a malformed critical is still
+// counted separately so it cannot hide), and everything
+// past a cap is reported as omitted rather than dropped.
+
+/// Distinct apps tracked exactly by the attention digest.
+pub const MAX_ATTENTION_DISTINCT_APPS: usize = 128;
+/// Unread arrivals inside this window count as a burst
+/// candidate; see `DigestAttention::burst`.
+pub const ATTENTION_BURST_WINDOW_SECS: i64 = 600;
+/// Burst threshold: at least this many unread arrivals in
+/// the burst window.
+pub const ATTENTION_BURST_MIN: usize = 20;
+
+/// How much attention the waiting set needs, worst first.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AttentionTier {
+    #[default]
+    None,
+    /// Unread items exist; the next digest covers them.
+    Routine,
+    /// A burst, a flooding app, stale unread items, or
+    /// malformed rows: worth surfacing before the digest.
+    Elevated,
+    /// Unread critical items (including malformed ones):
+    /// do not wait for a scheduled digest.
+    Urgent,
+}
+
+impl AttentionTier {
+    pub fn id(self) -> &'static str {
+        match self {
+            AttentionTier::None => "none",
+            AttentionTier::Routine => "routine",
+            AttentionTier::Elevated => "elevated",
+            AttentionTier::Urgent => "urgent",
+        }
+    }
+}
+
+/// Counts-only attention report over waiting notifications.
+/// Contains no strings: safe to log or render verbatim.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DigestAttention {
+    pub tier: AttentionTier,
+    /// Items examined (at most `MAX_ITEMS`).
+    pub scanned: usize,
+    /// Items past the scan cap, not examined.
+    pub omitted_items: usize,
+    /// Blank/oversize app or title rows. Excluded from the
+    /// urgency/age counts below.
+    pub malformed_items: usize,
+    /// Malformed rows claiming critical urgency.
+    pub malformed_critical: usize,
+    /// Repeated ids among well-formed rows (first wins for
+    /// the counts below, mirroring the digest planner).
+    pub duplicate_ids: usize,
+    pub unread: usize,
+    pub read: usize,
+    pub unread_low: usize,
+    pub unread_normal: usize,
+    pub unread_critical: usize,
+    /// Unread age buckets, seconds since creation.
+    pub unread_under_hour: usize,
+    pub unread_hours_to_day: usize,
+    /// Unread for over a day: the digest is not keeping up.
+    pub unread_over_day: usize,
+    /// Dated beyond the future-skew allowance.
+    pub future_dated: usize,
+    pub transient_items: usize,
+    /// Expiry already passed at `now_unix`.
+    pub expired_items: usize,
+    /// Unread arrivals inside the burst window.
+    pub burst_window_unread: usize,
+    pub burst: bool,
+    /// Distinct well-formed apps tracked exactly.
+    pub distinct_apps: usize,
+    pub distinct_apps_capped: bool,
+    /// Well-formed items from apps past the distinct cap.
+    pub untracked_app_items: usize,
+    /// Items from the single largest tracked app (a lower
+    /// bound when `distinct_apps_capped`).
+    pub largest_app_items: usize,
+    /// One app holds at least half the well-formed items
+    /// (and at least the burst threshold): a flood, not a
+    /// digest.
+    pub single_app_flood: bool,
+}
+
+impl DigestAttention {
+    /// One-line counts-only summary; echoes no input text.
+    pub fn summary(&self) -> String {
+        format!(
+            "notification attention ({}): {} unread ({} critical), \
+             {} over a day old, {} malformed, {} omitted",
+            self.tier.id(),
+            self.unread,
+            self.unread_critical,
+            self.unread_over_day,
+            self.malformed_items,
+            self.omitted_items,
+        )
+    }
+}
+
+/// A label is well-formed for attention purposes when it is
+/// non-blank after trimming and within its char cap. Byte
+/// length is checked first so a forged megabyte label is
+/// refused without a full char scan: `max_chars` chars can
+/// occupy at most `4 * max_chars` bytes.
+fn attention_label_ok(raw: &str, max_chars: usize) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= max_chars.saturating_mul(4)
+        && trimmed.chars().count() <= max_chars
+        && !clean_label(trimmed, max_chars).is_empty()
+}
+
+/// Build the attention digest at `now_unix`. Pure and
+/// planning-only: mutates nothing, shows nothing, marks
+/// nothing read.
+pub fn plan_digest_attention(items: &[Notification], now_unix: i64) -> DigestAttention {
+    let mut out = DigestAttention {
+        scanned: items.len().min(MAX_ITEMS),
+        omitted_items: items.len().saturating_sub(MAX_ITEMS),
+        ..DigestAttention::default()
+    };
+    let mut seen_ids: HashSet<u64> = HashSet::new();
+    let mut per_app: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut well_formed = 0usize;
+    for item in items.iter().take(MAX_ITEMS) {
+        if !attention_label_ok(&item.app, MAX_APP_CHARS)
+            || !attention_label_ok(&item.title, MAX_TITLE_CHARS)
+        {
+            out.malformed_items += 1;
+            if item.urgency == Urgency::Critical {
+                out.malformed_critical += 1;
+            }
+            continue;
+        }
+        if !seen_ids.insert(item.id) {
+            out.duplicate_ids += 1;
+            continue;
+        }
+        well_formed += 1;
+        match per_app.get_mut(item.app.trim()) {
+            Some(count) => *count += 1,
+            None if per_app.len() < MAX_ATTENTION_DISTINCT_APPS => {
+                per_app.insert(item.app.trim(), 1);
+            }
+            None => {
+                out.distinct_apps_capped = true;
+                out.untracked_app_items += 1;
+            }
+        }
+        if item.transient {
+            out.transient_items += 1;
+        }
+        if let Some(exp_ms) = item.expires_at_ms {
+            if exp_ms <= now_unix.saturating_mul(1_000) {
+                out.expired_items += 1;
+            }
+        }
+        if item.read {
+            out.read += 1;
+            continue;
+        }
+        out.unread += 1;
+        match item.urgency {
+            Urgency::Low => out.unread_low += 1,
+            Urgency::Normal => out.unread_normal += 1,
+            Urgency::Critical => out.unread_critical += 1,
+        }
+        let age = now_unix.saturating_sub(item.created_unix);
+        if age < -MAX_FUTURE_SKEW_SECS {
+            out.future_dated += 1;
+        } else if age < 3_600 {
+            out.unread_under_hour += 1;
+        } else if age < 86_400 {
+            out.unread_hours_to_day += 1;
+        } else {
+            out.unread_over_day += 1;
+        }
+        if (0..=ATTENTION_BURST_WINDOW_SECS).contains(&age) {
+            out.burst_window_unread += 1;
+        }
+    }
+    out.distinct_apps = per_app.len();
+    out.largest_app_items = per_app.values().copied().max().unwrap_or(0);
+    out.burst = out.burst_window_unread >= ATTENTION_BURST_MIN;
+    out.single_app_flood = out.largest_app_items >= ATTENTION_BURST_MIN
+        && out.largest_app_items.saturating_mul(2) >= well_formed;
+    out.tier = if out.unread_critical > 0 || out.malformed_critical > 0 {
+        AttentionTier::Urgent
+    } else if out.burst
+        || out.single_app_flood
+        || out.unread_over_day > 0
+        || out.malformed_items > 0
+        || out.omitted_items > 0
+    {
+        AttentionTier::Elevated
+    } else if out.unread > 0 {
+        AttentionTier::Routine
+    } else {
+        AttentionTier::None
+    };
+    out
+}
+
+#[cfg(test)]
+mod attention_digest_tests {
+    use super::*;
+
+    fn n(id: u64, app: &str, urgency: Urgency, created: i64, read: bool) -> Notification {
+        let mut item = Notification::new(id, app, "title", "body", urgency, created);
+        item.read = read;
+        item
+    }
+
+    #[test]
+    fn attention_benign_exact_counts_and_tier() {
+        let now = 1_000_000;
+        let items = vec![
+            n(1, "mail", Urgency::Normal, now - 60, false),
+            n(2, "mail", Urgency::Low, now - 7_200, false),
+            n(3, "chat", Urgency::Normal, now - 90_000, false),
+            n(4, "chat", Urgency::Critical, now - 60, true),
+            n(2, "mail", Urgency::Normal, now - 60, false),
+        ];
+        let a = plan_digest_attention(&items, now);
+        assert_eq!(a.scanned, 5);
+        assert_eq!(a.omitted_items, 0);
+        assert_eq!(a.duplicate_ids, 1);
+        assert_eq!(a.unread, 3);
+        assert_eq!(a.read, 1);
+        assert_eq!(a.unread_low, 1);
+        assert_eq!(a.unread_normal, 2);
+        assert_eq!(a.unread_critical, 0);
+        assert_eq!(a.unread_under_hour, 1);
+        assert_eq!(a.unread_hours_to_day, 1);
+        assert_eq!(a.unread_over_day, 1);
+        assert_eq!(a.distinct_apps, 2);
+        assert_eq!(a.largest_app_items, 2);
+        assert!(!a.burst);
+        assert!(!a.single_app_flood);
+        // Stale unread elevates even without a critical.
+        assert_eq!(a.tier, AttentionTier::Elevated);
+
+        let urgent = plan_digest_attention(&[n(9, "mail", Urgency::Critical, now, false)], now);
+        assert_eq!(urgent.tier, AttentionTier::Urgent);
+        assert_eq!(plan_digest_attention(&[], now).tier, AttentionTier::None);
+    }
+
+    #[test]
+    fn attention_forged_oversized_burst_and_malformed_critical() {
+        let now = 2_000_000;
+        let mut items: Vec<Notification> = (0..MAX_ITEMS + 10)
+            .map(|i| {
+                n(
+                    i as u64,
+                    &format!("app{}", i % (MAX_ATTENTION_DISTINCT_APPS + 5)),
+                    Urgency::Normal,
+                    now - 30,
+                    false,
+                )
+            })
+            .collect();
+        items[0] = n(9_999_001, "  ", Urgency::Critical, now, false);
+        items[1] = n(
+            9_999_002,
+            &"x".repeat(MAX_APP_CHARS * 8),
+            Urgency::Normal,
+            now,
+            false,
+        );
+        let a = plan_digest_attention(&items, now);
+        assert_eq!(a.scanned, MAX_ITEMS);
+        assert_eq!(a.omitted_items, 10);
+        assert_eq!(a.malformed_items, 2);
+        assert_eq!(a.malformed_critical, 1);
+        assert_eq!(a.distinct_apps, MAX_ATTENTION_DISTINCT_APPS);
+        assert!(a.distinct_apps_capped);
+        assert!(a.untracked_app_items > 0);
+        assert!(a.burst);
+        // A malformed critical cannot hide below urgent.
+        assert_eq!(a.tier, AttentionTier::Urgent);
+    }
+
+    #[test]
+    fn attention_never_echoes_sensitive_text() {
+        let marker = "sensitive-marker-9b1c";
+        let mut item = n(1, marker, Urgency::Normal, 100, false);
+        item.title = marker.into();
+        item.body = marker.into();
+        item.category = marker.into();
+        item.sender = marker.into();
+        let a = plan_digest_attention(&[item], 200);
+        assert!(!format!("{a:?}").contains(marker));
+        assert!(!a.summary().contains(marker));
+        assert_eq!(a.unread, 1);
+    }
+}
