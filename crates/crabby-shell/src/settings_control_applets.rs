@@ -3033,3 +3033,324 @@ mod proof26_tests {
         assert_eq!(st.view, ViewMode::Category, "duplicate rewrote view mode");
     }
 }
+
+// ---------- applet inventory / health digest (scope bundle) ----------
+//
+// Pure, non-visual planning surface: one bounded digest over
+// the static applet catalogue plus the caller's saved
+// [`UserState`] (favourites / recent / launch counts), for a
+// Control Panel status line or an agent inventory answer. It
+// launches nothing, mutates nothing, and never echoes unknown
+// caller ids: stale favourites/recents/counts are counted, not
+// named, and every name in the output is a static catalogue id
+// or category label. Forged/oversized state fails closed:
+// each collection scan is capped, launch totals saturate, and
+// truncation is reported instead of prefix-judged as whole.
+
+/// Hard cap on saved-state entries judged per collection by
+/// [`plan_applet_inventory_health`]. Real state is capped far
+/// below this ([`MAX_FAVOURITES`] / [`MAX_RECENT`]); anything
+/// larger is forged or corrupt and is counted as truncated.
+pub const MAX_APPLET_DIGEST_SCAN: usize = 4096;
+
+/// Hard cap on static applet ids itemised per list in the
+/// digest (gaps, model-only, most-launched). Counts stay
+/// exact past the cap; only the lists stop.
+pub const MAX_APPLET_DIGEST_LIST: usize = 32;
+
+/// Bounded per-category inventory counts, classic order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppletCategoryInventory {
+    pub category_label: &'static str,
+    pub total: usize,
+    pub mapped: usize,
+    pub admin: usize,
+}
+
+/// Inventory + health digest for the applet catalogue and one
+/// saved user state. Counts and static names only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppletInventoryHealth {
+    pub total: usize,
+    pub available: usize,
+    pub partial: usize,
+    pub model_only: usize,
+    pub not_implemented: usize,
+    pub sibling_mapped: usize,
+    pub settings_mapped: usize,
+    pub collection_mapped: usize,
+    pub admin_applets: usize,
+    /// Applets whose launch plan requires confirmation
+    /// (admin applets and Credential Manager).
+    pub confirmation_gated: usize,
+    pub per_category: Vec<AppletCategoryInventory>,
+    /// Static ids of not-implemented applets, capped.
+    pub gap_ids: Vec<&'static str>,
+    /// Static ids of model-only applets, capped.
+    pub model_only_ids: Vec<&'static str>,
+    pub favourites_known: usize,
+    pub favourites_unknown: usize,
+    pub recent_known: usize,
+    pub recent_unknown: usize,
+    pub recent_duplicates: usize,
+    /// Saturating sum of launch counts for known applets.
+    pub launches_total: u64,
+    pub launch_count_unknown: usize,
+    /// Most-launched known applets: (static id, count),
+    /// count-descending then id order, capped.
+    pub most_launched: Vec<(&'static str, u32)>,
+    /// [`validate_catalogue`] found no structural fault.
+    pub catalogue_valid: bool,
+    /// True when any saved-state scan hit its cap.
+    pub truncated: bool,
+}
+
+impl AppletInventoryHealth {
+    /// Applets with any Crabby equivalent.
+    pub fn mapped(&self) -> usize {
+        self.total.saturating_sub(self.not_implemented)
+    }
+
+    /// Mapped share in tenths of a percent, integer math.
+    pub fn mapped_pct_tenths(&self) -> u32 {
+        pct_tenths(self.mapped(), self.total)
+    }
+
+    /// Saved state references only catalogue applets, with no
+    /// duplicates and no truncated judgement.
+    pub fn state_clean(&self) -> bool {
+        !self.truncated
+            && self.favourites_unknown == 0
+            && self.recent_unknown == 0
+            && self.recent_duplicates == 0
+            && self.launch_count_unknown == 0
+    }
+
+    /// Catalogue valid and saved state clean.
+    pub fn healthy(&self) -> bool {
+        self.catalogue_valid && self.state_clean()
+    }
+
+    /// One-line counts-only summary; no caller ids.
+    pub fn summary(&self) -> String {
+        format!(
+            "{}/{} applet(s) mapped ({} available, {} partial, {} model-only, \
+             {} not implemented), {} admin, {} favourite(s), {} recent, \
+             {} launch(es){}",
+            self.mapped(),
+            self.total,
+            self.available,
+            self.partial,
+            self.model_only,
+            self.not_implemented,
+            self.admin_applets,
+            self.favourites_known,
+            self.recent_known,
+            self.launches_total,
+            if self.truncated { ", truncated" } else { "" },
+        )
+    }
+}
+
+/// Build the inventory/health digest. Planning only: reads the
+/// static catalogue and the supplied state, mutates neither,
+/// and bounds every scan (see caps above).
+pub fn plan_applet_inventory_health(state: &UserState) -> AppletInventoryHealth {
+    let cov = coverage();
+    let mut sibling_mapped = 0usize;
+    let mut settings_mapped = 0usize;
+    let mut collection_mapped = 0usize;
+    let mut admin_applets = 0usize;
+    let mut confirmation_gated = 0usize;
+    let mut gap_ids: Vec<&'static str> = Vec::new();
+    let mut model_only_ids: Vec<&'static str> = Vec::new();
+    for a in APPLETS {
+        match a.mapping {
+            Mapping::Sibling { .. } => sibling_mapped += 1,
+            Mapping::Settings { .. } => settings_mapped += 1,
+            Mapping::Collection { .. } => collection_mapped += 1,
+            Mapping::NotImplemented { .. } => {}
+        }
+        if a.admin {
+            admin_applets += 1;
+        }
+        if a.admin || a.id == "credential-manager" {
+            confirmation_gated += 1;
+        }
+        if a.status == Status::NotImplemented && gap_ids.len() < MAX_APPLET_DIGEST_LIST {
+            gap_ids.push(a.id);
+        }
+        if a.status == Status::ModelOnly && model_only_ids.len() < MAX_APPLET_DIGEST_LIST {
+            model_only_ids.push(a.id);
+        }
+    }
+
+    let per_category: Vec<AppletCategoryInventory> = Category::ALL
+        .into_iter()
+        .map(|cat| {
+            let in_cat = applets_in(cat);
+            AppletCategoryInventory {
+                category_label: cat.label(),
+                total: in_cat.len(),
+                mapped: in_cat.iter().filter(|a| a.status.is_mapped()).count(),
+                admin: in_cat.iter().filter(|a| a.admin).count(),
+            }
+        })
+        .collect();
+
+    let truncated = state.favourites.len() > MAX_APPLET_DIGEST_SCAN
+        || state.recent.len() > MAX_APPLET_DIGEST_SCAN
+        || state.launch_counts.len() > MAX_APPLET_DIGEST_SCAN;
+
+    let mut favourites_known = 0usize;
+    let mut favourites_unknown = 0usize;
+    for id in state.favourites.iter().take(MAX_APPLET_DIGEST_SCAN) {
+        if applet(id).is_some() {
+            favourites_known += 1;
+        } else {
+            favourites_unknown += 1;
+        }
+    }
+
+    let mut recent_known = 0usize;
+    let mut recent_unknown = 0usize;
+    let mut recent_duplicates = 0usize;
+    let mut seen_recent: BTreeSet<&str> = BTreeSet::new();
+    for id in state.recent.iter().take(MAX_APPLET_DIGEST_SCAN) {
+        if !seen_recent.insert(id.as_str()) {
+            recent_duplicates += 1;
+            continue;
+        }
+        if applet(id).is_some() {
+            recent_known += 1;
+        } else {
+            recent_unknown += 1;
+        }
+    }
+
+    let mut launches_total: u64 = 0;
+    let mut launch_count_unknown = 0usize;
+    let mut launched: Vec<(&'static str, u32)> = Vec::new();
+    for (id, count) in state.launch_counts.iter().take(MAX_APPLET_DIGEST_SCAN) {
+        match applet(id) {
+            Some(a) => {
+                launches_total = launches_total.saturating_add(u64::from(*count));
+                if *count > 0 {
+                    launched.push((a.id, *count));
+                }
+            }
+            None => launch_count_unknown += 1,
+        }
+    }
+    launched.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    launched.truncate(MAX_APPLET_DIGEST_LIST);
+
+    AppletInventoryHealth {
+        total: cov.total,
+        available: cov.available,
+        partial: cov.partial,
+        model_only: cov.model_only,
+        not_implemented: cov.not_implemented,
+        sibling_mapped,
+        settings_mapped,
+        collection_mapped,
+        admin_applets,
+        confirmation_gated,
+        per_category,
+        gap_ids,
+        model_only_ids,
+        favourites_known,
+        favourites_unknown,
+        recent_known,
+        recent_unknown,
+        recent_duplicates,
+        launches_total,
+        launch_count_unknown,
+        most_launched: launched,
+        catalogue_valid: validate_catalogue().is_empty(),
+        truncated,
+    }
+}
+
+#[cfg(test)]
+mod registry_profiles_scope_tests {
+    use super::*;
+
+    #[test]
+    fn scope_applet_digest_counts_catalogue() {
+        let d = plan_applet_inventory_health(&UserState::default());
+        assert_eq!(d.total, APPLETS.len());
+        assert_eq!(
+            d.available + d.partial + d.model_only + d.not_implemented,
+            d.total
+        );
+        assert_eq!(d.mapped() + d.not_implemented, d.total);
+        assert_eq!(
+            d.sibling_mapped + d.settings_mapped + d.collection_mapped,
+            d.mapped()
+        );
+        assert_eq!(d.per_category.len(), Category::ALL.len());
+        assert_eq!(
+            d.per_category.iter().map(|c| c.total).sum::<usize>(),
+            d.total
+        );
+        assert!(d.gap_ids.len() <= MAX_APPLET_DIGEST_LIST);
+        assert!(d.gap_ids.iter().all(|id| applet(id)
+            .map(|a| a.status == Status::NotImplemented)
+            .unwrap_or(false)));
+        assert!(d.catalogue_valid);
+        assert!(d.healthy());
+        assert!(d.summary().contains("applet(s) mapped"));
+    }
+
+    #[test]
+    fn scope_applet_digest_classifies_saved_state_without_echo() {
+        let known = APPLETS[0].id;
+        let known2 = APPLETS[1].id;
+        let mut st = UserState::default();
+        st.favourites.insert(known.to_string());
+        st.favourites.insert("no-such-applet-zzz".to_string());
+        st.recent.push_back(known.to_string());
+        st.recent.push_back(known.to_string());
+        st.recent.push_back("ghost-applet-zzz".to_string());
+        st.launch_counts.insert(known.to_string(), 5);
+        st.launch_counts.insert(known2.to_string(), 9);
+        st.launch_counts.insert("phantom-zzz".to_string(), 100);
+        let d = plan_applet_inventory_health(&st);
+        assert_eq!(d.favourites_known, 1);
+        assert_eq!(d.favourites_unknown, 1);
+        assert_eq!(d.recent_known, 1);
+        assert_eq!(d.recent_duplicates, 1);
+        assert_eq!(d.recent_unknown, 1);
+        assert_eq!(d.launches_total, 14);
+        assert_eq!(d.launch_count_unknown, 1);
+        assert_eq!(d.most_launched[0], (known2, 9));
+        assert!(!d.state_clean());
+        assert!(!d.healthy());
+        let rendered = format!("{d:?} {}", d.summary());
+        assert!(!rendered.contains("no-such-applet-zzz"));
+        assert!(!rendered.contains("ghost-applet-zzz"));
+        assert!(!rendered.contains("phantom-zzz"));
+    }
+
+    #[test]
+    fn scope_applet_digest_flood_and_forged_state_fail_closed() {
+        let mut st = UserState::default();
+        for i in 0..MAX_APPLET_DIGEST_SCAN + 100 {
+            st.favourites.insert(format!("forged-{i}"));
+            st.recent.push_back(format!("forged-{i}"));
+            st.launch_counts.insert(format!("forged-{i}"), u32::MAX);
+        }
+        let known = APPLETS[0].id;
+        st.launch_counts.insert(known.to_string(), u32::MAX);
+        let d = plan_applet_inventory_health(&st);
+        assert!(d.truncated);
+        assert!(!d.state_clean());
+        assert_eq!(d.favourites_unknown, MAX_APPLET_DIGEST_SCAN);
+        assert!(d.recent_unknown <= MAX_APPLET_DIGEST_SCAN);
+        // Unknown forged counts never inflate the launch total;
+        // the one known maxed count saturates, never wraps.
+        assert_eq!(d.launches_total, u64::from(u32::MAX));
+        assert!(!format!("{d:?}").contains("forged-"));
+    }
+}
