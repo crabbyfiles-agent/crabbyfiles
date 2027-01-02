@@ -2167,3 +2167,348 @@ mod hardened_tests {
         assert!(TESTING_BACKLOG_OWED.contains("chief/hardware"));
     }
 }
+
+/// Additive deep-link batch digest, diff, and navigation
+/// planners.
+///
+/// These planners resolve a batch of raw link spellings
+/// through [`parse_settings_deeplink`] and only ever emit
+/// counts, category slugs, and canonical URIs minted by
+/// [`SettingsDeepLink::to_uri`]. A refused link contributes
+/// a count and nothing else: its raw text — which may be
+/// credential-shaped, invisible-padded, or a flood — is
+/// never echoed, cloned into output, or sanitized into a
+/// different identity. The input slice is truncated to
+/// [`deeplink_digest_planners::MAX_SCANNED_LINKS`] entries
+/// before any entry is parsed, each parse length-judges
+/// before it scans, canonical forms are bounded by the
+/// link cap, and membership judgement is hash-based, so
+/// hostile input cannot force quadratic work.
+pub mod deeplink_digest_planners {
+    use std::collections::HashSet;
+
+    use super::{category_slug, parse_settings_deeplink, Category, SettingsDeepLink};
+
+    /// Most raw links scanned from any one batch.
+    pub const MAX_SCANNED_LINKS: usize = 256;
+    /// Most canonical URIs kept in any one diff sample.
+    pub const MAX_DIFF_URIS: usize = 32;
+    /// Most navigation steps ever planned.
+    pub const MAX_NAVIGATION_STEPS: usize = 32;
+    /// Most announcement lines ever planned.
+    pub const MAX_ANNOUNCEMENT_LINES: usize = 8;
+
+    fn capped<'a>(links: &'a [&'a str]) -> &'a [&'a str] {
+        &links[..links.len().min(MAX_SCANNED_LINKS)]
+    }
+
+    fn category_index(category: Category) -> usize {
+        Category::ALL
+            .iter()
+            .position(|known| *known == category)
+            .unwrap_or(0)
+    }
+
+    /// Accepted links in input order, canonicalized. The
+    /// refused count travels with them so callers never
+    /// need the raw refused text.
+    fn resolve_batch(links: &[&str]) -> (Vec<SettingsDeepLink>, usize) {
+        let mut accepted = Vec::new();
+        let mut refused = 0usize;
+        for raw in capped(links) {
+            match parse_settings_deeplink(raw) {
+                Ok(link) => accepted.push(link),
+                Err(_) => refused += 1,
+            }
+        }
+        (accepted, refused)
+    }
+
+    /// Counts-only digest of one link batch. `distinct`
+    /// counts distinct canonical URIs, so alias spellings
+    /// of one target collapse; `truncated` records that
+    /// the batch exceeded the scan cap, so the counts are
+    /// a bounded prefix rather than the whole input.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct DeepLinkDigest {
+        pub scanned: usize,
+        pub accepted: usize,
+        pub refused: usize,
+        pub with_row: usize,
+        pub distinct: usize,
+        pub duplicate_targets: usize,
+        pub categories_present: usize,
+        pub category_counts: [usize; 16],
+        pub truncated: bool,
+    }
+
+    impl DeepLinkDigest {
+        /// Accepted count for one category.
+        pub fn category_count(&self, category: Category) -> usize {
+            self.category_counts[category_index(category)]
+        }
+
+        /// One counts-only line; no raw link is echoed.
+        pub fn summary_line(&self) -> String {
+            format!(
+                "deeplinks scanned={} accepted={} refused={} \
+                 with-row={} distinct={} duplicate-targets={} \
+                 categories={} truncated={}",
+                self.scanned,
+                self.accepted,
+                self.refused,
+                self.with_row,
+                self.distinct,
+                self.duplicate_targets,
+                self.categories_present,
+                u8::from(self.truncated),
+            )
+        }
+    }
+
+    /// Digest a batch under the caps above.
+    pub fn digest_deeplinks(links: &[&str]) -> DeepLinkDigest {
+        let (accepted, refused) = resolve_batch(links);
+        let mut digest = DeepLinkDigest {
+            scanned: capped(links).len(),
+            accepted: accepted.len(),
+            refused,
+            truncated: links.len() > MAX_SCANNED_LINKS,
+            ..DeepLinkDigest::default()
+        };
+        let mut seen: HashSet<String> = HashSet::new();
+        for link in &accepted {
+            if link.row.is_some() {
+                digest.with_row += 1;
+            }
+            digest.category_counts[category_index(link.category)] += 1;
+            if !seen.insert(link.to_uri()) {
+                digest.duplicate_targets += 1;
+            }
+        }
+        digest.distinct = seen.len();
+        digest.categories_present = digest
+            .category_counts
+            .iter()
+            .filter(|count| **count > 0)
+            .count();
+        digest
+    }
+
+    /// One planned navigation step: canonical URI, category
+    /// slug, and whether a row is focused. Nothing from
+    /// the raw spelling survives into the plan.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct NavigationStep {
+        pub uri: String,
+        pub category: &'static str,
+        pub focuses_row: bool,
+    }
+
+    /// A bounded navigation plan over one batch.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct NavigationPlan {
+        pub steps: Vec<NavigationStep>,
+        pub refused: usize,
+        pub duplicates_skipped: usize,
+        pub truncated: bool,
+    }
+
+    /// Plan navigation through a batch: accepted targets in
+    /// first-seen order with duplicate canonical targets
+    /// skipped and counted, refused links counted only.
+    /// The step limit is capped before the plan is built,
+    /// so a flood batch cannot materialize a flood plan.
+    pub fn plan_navigation(links: &[&str], limit: usize) -> NavigationPlan {
+        let limit = limit.min(MAX_NAVIGATION_STEPS);
+        let (accepted, refused) = resolve_batch(links);
+        let mut plan = NavigationPlan {
+            refused,
+            truncated: links.len() > MAX_SCANNED_LINKS,
+            ..NavigationPlan::default()
+        };
+        let mut seen: HashSet<String> = HashSet::new();
+        for link in &accepted {
+            let uri = link.to_uri();
+            if !seen.insert(uri.clone()) {
+                plan.duplicates_skipped += 1;
+                continue;
+            }
+            if plan.steps.len() >= limit {
+                plan.truncated = true;
+                continue;
+            }
+            plan.steps.push(NavigationStep {
+                uri,
+                category: category_slug(link.category),
+                focuses_row: link.row.is_some(),
+            });
+        }
+        plan
+    }
+
+    /// Canonical-target diff of two batches. Sample lists
+    /// hold canonical URIs only, sorted and capped; the
+    /// totals are exact within the scan caps. Refused
+    /// links take no part beyond their counts, so a
+    /// credential-shaped spelling can never appear in a
+    /// sample.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct DeepLinkDiff {
+        pub added: Vec<String>,
+        pub removed: Vec<String>,
+        pub added_total: usize,
+        pub removed_total: usize,
+        pub unchanged: usize,
+        pub refused_before: usize,
+        pub refused_after: usize,
+    }
+
+    impl DeepLinkDiff {
+        pub fn is_empty(&self) -> bool {
+            self.added_total == 0 && self.removed_total == 0
+        }
+    }
+
+    fn canonical_set(links: &[&str]) -> (HashSet<String>, usize) {
+        let (accepted, refused) = resolve_batch(links);
+        (accepted.iter().map(|link| link.to_uri()).collect(), refused)
+    }
+
+    fn sample(uris: &HashSet<String>, other: &HashSet<String>) -> Vec<String> {
+        let mut only: Vec<&String> = uris.difference(other).collect();
+        only.sort();
+        only.into_iter().take(MAX_DIFF_URIS).cloned().collect()
+    }
+
+    /// Diff the canonical targets of two batches.
+    pub fn diff_deeplinks(before: &[&str], after: &[&str]) -> DeepLinkDiff {
+        let (before_set, refused_before) = canonical_set(before);
+        let (after_set, refused_after) = canonical_set(after);
+        DeepLinkDiff {
+            added_total: after_set.difference(&before_set).count(),
+            removed_total: before_set.difference(&after_set).count(),
+            unchanged: before_set.intersection(&after_set).count(),
+            added: sample(&after_set, &before_set),
+            removed: sample(&before_set, &after_set),
+            refused_before,
+            refused_after,
+        }
+    }
+
+    /// Bounded announcement lines for a digest: the summary
+    /// plus one line per condition a reviewer should see.
+    /// Counts and fixed labels only.
+    pub fn announcement_lines(digest: &DeepLinkDigest) -> Vec<String> {
+        let mut lines = vec![digest.summary_line()];
+        if digest.refused > 0 {
+            lines.push(format!(
+                "{} links were refused and not followed",
+                digest.refused
+            ));
+        }
+        if digest.duplicate_targets > 0 {
+            lines.push(format!(
+                "{} links repeated an earlier target",
+                digest.duplicate_targets
+            ));
+        }
+        if digest.truncated {
+            lines.push("counts cover a bounded prefix of the input".into());
+        }
+        lines.truncate(MAX_ANNOUNCEMENT_LINES);
+        lines
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::super::Category;
+        use super::*;
+
+        #[test]
+        fn digest_collapses_alias_spellings_to_canonical_targets() {
+            let links = [
+                "crabby-settings://display",
+                "settings://display",
+                "display",
+                "settings://sound/notifications.dnd",
+                "settings://display/password:hunter2",
+                "not-a-page",
+            ];
+            let digest = digest_deeplinks(&links);
+            assert_eq!(digest.scanned, 6);
+            assert_eq!(digest.accepted, 4);
+            assert_eq!(digest.refused, 2);
+            assert_eq!(digest.with_row, 1);
+            assert_eq!(digest.distinct, 2);
+            assert_eq!(digest.duplicate_targets, 2);
+            assert_eq!(digest.categories_present, 2);
+            assert_eq!(digest.category_count(Category::Display), 3);
+            assert_eq!(digest.category_count(Category::Sound), 1);
+            assert!(!digest.truncated);
+            let lines = announcement_lines(&digest);
+            assert!(lines.len() <= MAX_ANNOUNCEMENT_LINES);
+            assert!(!format!("{lines:?}").contains("hunter2"));
+        }
+
+        #[test]
+        fn navigation_plan_and_diff_use_canonical_targets_only() {
+            let before = [
+                "crabby-settings://display",
+                "settings://sound/notifications.dnd",
+                "settings://privacy",
+            ];
+            let plan = plan_navigation(&before, usize::MAX);
+            assert_eq!(plan.steps.len(), 3);
+            assert_eq!(plan.steps[0].uri, "crabby-settings://display");
+            assert_eq!(plan.steps[0].category, "display");
+            assert!(!plan.steps[0].focuses_row);
+            assert!(plan.steps[1].focuses_row);
+            assert_eq!(plan.refused, 0);
+            assert_eq!(plan_navigation(&before, 1).steps.len(), 1);
+            assert!(plan_navigation(&before, 1).truncated);
+            let after = [
+                "display",
+                "settings://users",
+                "settings://display/token:abc123",
+            ];
+            let diff = diff_deeplinks(&before, &after);
+            assert_eq!(diff.added, vec!["crabby-settings://users".to_string()]);
+            assert_eq!(diff.removed_total, 2);
+            assert_eq!(diff.unchanged, 1);
+            assert_eq!(diff.refused_before, 0);
+            assert_eq!(diff.refused_after, 1);
+            assert!(!diff.is_empty());
+            assert!(!format!("{diff:?}").contains("abc123"));
+            assert!(diff_deeplinks(&before, &before).is_empty());
+        }
+
+        #[test]
+        fn flood_batch_is_capped_and_refusals_never_echo() {
+            let flood = "a".repeat(100_000);
+            let mut links: Vec<&str> = vec![
+                "crabby-settings://display",
+                "settings://display/password:hunter2",
+                flood.as_str(),
+            ];
+            for _ in 0..20_000 {
+                links.push("crabby-settings://display");
+            }
+            let digest = digest_deeplinks(&links);
+            assert_eq!(digest.scanned, MAX_SCANNED_LINKS);
+            assert!(digest.truncated);
+            assert_eq!(digest.accepted, MAX_SCANNED_LINKS - 2);
+            assert_eq!(digest.refused, 2);
+            assert_eq!(digest.distinct, 1);
+            assert_eq!(digest.duplicate_targets, MAX_SCANNED_LINKS - 3);
+            let summary = digest.summary_line();
+            assert!(summary.len() < 200, "{summary}");
+            assert!(!summary.contains("hunter2"));
+            assert!(!format!("{:?}", announcement_lines(&digest)).contains("hunter2"));
+            let plan = plan_navigation(&links, usize::MAX);
+            assert_eq!(plan.steps.len(), 1);
+            assert_eq!(plan.refused, 2);
+            assert!(plan.truncated);
+        }
+    }
+}
