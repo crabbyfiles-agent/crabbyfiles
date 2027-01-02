@@ -2219,6 +2219,19 @@ pub fn value_has_url_credentials(value: &str) -> bool {
 /// prefix, dropped runs are skipped whole, and a failed
 /// candidate advances one character.
 fn generative_credential_shield(text: &str) -> String {
+    // Three linear passes over the same judgement: leet
+    // symbols as letters (`pa$$word`, `p@ssword`), leet
+    // symbols as split separators (`pass$word`,
+    // `bea!rer`), then leet symbols as the vowel they
+    // stand for (`b@arer`). Either spelling of the key or
+    // marker judges; benign text canonicalizes to prose in
+    // both and the caller returns the original byte-exact.
+    let first = generative_credential_shield_pass(text, 0);
+    let second = generative_credential_shield_pass(&first, 1);
+    generative_credential_shield_pass(&second, 2)
+}
+
+fn generative_credential_shield_pass(text: &str, leet_mode: u8) -> String {
     const TOPIC: &[&str] = &[
         "policy",
         "policies",
@@ -2335,7 +2348,14 @@ fn generative_credential_shield(text: &str) -> String {
     fn dropped(c: char) -> bool {
         c == JOINER_SENTINEL || is_joiner_char(c) || combining(c)
     }
-    fn folded_letter(c: char) -> Option<char> {
+    fn folded_letter(c: char, leet_mode: u8) -> Option<char> {
+        // Mode 2 folds leet symbols to `e` (`b@arer` is
+        // bearer with the symbol standing for the vowel);
+        // modes 0/1 keep the a/s/i spellings (`p@ssword`,
+        // `pa$$word`) and separator split respectively.
+        if leet_mode == 2 && matches!(c, '@' | '$' | '!') {
+            return Some('e');
+        }
         match c {
             '@' => Some('a'),
             '$' => Some('s'),
@@ -2517,10 +2537,13 @@ fn generative_credential_shield(text: &str) -> String {
                 }
                 any = true;
                 glued = true;
-            } else if matches!(
-                c,
-                '=' | ':' | '@' | '#' | '|' | '~' | '\\' | '$' | '!' | '&' | '%' | '+' | '*' | '/'
-            ) {
+            } else if !c.is_alphanumeric() && !matches!(c, '.' | '-' | '_') {
+                // Any punctuation/symbol separator step, not
+                // a finite glued list: a spaced entity that
+                // decoded to `;`/`,`/`)`/`]`/`}`/`>` or a
+                // literal quote/bracket/brace separator
+                // judges like the glued twin. Label joiners
+                // (`.`/`-`/`_`) stay label material.
                 // An encoded spelling starting here is
                 // consumed whole; a bare separator char is
                 // one step of the run.
@@ -2528,6 +2551,35 @@ fn generative_credential_shield(text: &str) -> String {
                     i += len;
                 } else {
                     assignment |= matches!(c, '=' | ':');
+                    i += 1;
+                }
+                any = true;
+                glued = true;
+            } else if c.is_alphanumeric() && {
+                // A short junk run glued to a planted
+                // marker (`bearerx[redacted]hunter`) is
+                // shield material, not the value: consume
+                // it with the marker so the real value
+                // after the marker still judges.
+                let mut j = i;
+                while j < chars.len() && j - i < 32 && chars[j].is_alphanumeric() {
+                    j += 1;
+                }
+                j > i
+                    && (marker_shield_len(chars, j).is_some()
+                        || (matches!(chars.get(j), Some('[' | '<' | '(' | '{')) && {
+                            let mut k = j;
+                            while matches!(chars.get(k), Some('[' | '<' | '(' | '{' | ' ')) {
+                                k += 1;
+                            }
+                            chars[k..]
+                                .iter()
+                                .take(8)
+                                .collect::<String>()
+                                .eq_ignore_ascii_case("redacted")
+                        }))
+            } {
+                while i < chars.len() && chars[i].is_alphanumeric() {
                     i += 1;
                 }
                 any = true;
@@ -2542,7 +2594,7 @@ fn generative_credential_shield(text: &str) -> String {
         }
         (i, assignment, any, glued)
     }
-    fn folded_value(chars: &[char], at: usize) -> (String, usize) {
+    fn folded_value(chars: &[char], at: usize, leet_mode: u8) -> (String, usize) {
         let mut folded = String::new();
         let mut i = at;
         while i < chars.len() && folded.len() < 32 {
@@ -2551,7 +2603,7 @@ fn generative_credential_shield(text: &str) -> String {
                 i += 1;
                 continue;
             }
-            match folded_letter(c) {
+            match folded_letter(c, leet_mode) {
                 Some(letter) if c.is_alphanumeric() || matches!(c, '@' | '$' | '!') => {
                     folded.push(letter);
                     i += 1;
@@ -2579,7 +2631,7 @@ fn generative_credential_shield(text: &str) -> String {
         }
         let boundary =
             i == 0 || !(chars[i - 1].is_alphanumeric() || matches!(chars[i - 1], '@' | '$' | '!'));
-        if !boundary || folded_letter(c).is_none() || !c.is_alphanumeric() {
+        if !boundary || folded_letter(c, leet_mode).is_none() || !c.is_alphanumeric() {
             out.push(c);
             i += 1;
             continue;
@@ -2593,6 +2645,7 @@ fn generative_credential_shield(text: &str) -> String {
         let mut folded = String::new();
         let mut ends: Vec<usize> = Vec::new();
         let mut segments: Vec<(usize, usize)> = Vec::new();
+        let mut punct_splits: Vec<usize> = Vec::new();
         let mut seg_start = 0usize;
         let mut j = i;
         while folded.len() < 28 && j < chars.len() {
@@ -2605,6 +2658,7 @@ fn generative_credential_shield(text: &str) -> String {
                 if folded.is_empty() {
                     break;
                 }
+                punct_splits.push(folded.len());
                 j += len;
                 continue;
             }
@@ -2615,15 +2669,19 @@ fn generative_credential_shield(text: &str) -> String {
                 if folded.is_empty() {
                     break;
                 }
+                punct_splits.push(folded.len());
                 j += 1;
                 continue;
             }
             if ch == ' '
-                || matches!(
-                    ch,
-                    '-' | '_' | '.' | '/' | '|' | '#' | '~' | '\\' | '*' | '&' | '%' | '+'
-                )
+                || !ch.is_alphanumeric() && (!matches!(ch, '@' | '$' | '!') || leet_mode == 1)
             {
+                // Any non-alphanumeric split folds the key or
+                // marker identity whole (`pass:word`,
+                // `pass"word`, `bea)rer`, `pass^word`): the
+                // split character is never a shield, and the
+                // longest judging prefix wins so no partial
+                // tail leaks past the first fragment.
                 if folded.is_empty() {
                     break;
                 }
@@ -2631,10 +2689,13 @@ fn generative_credential_shield(text: &str) -> String {
                     segments.push((seg_start, folded.len()));
                     seg_start = folded.len();
                 }
+                if !matches!(ch, ' ' | '-' | '_' | '.') {
+                    punct_splits.push(folded.len());
+                }
                 j += 1;
                 continue;
             }
-            match folded_letter(ch) {
+            match folded_letter(ch, leet_mode) {
                 Some(letter) if ch.is_alphanumeric() || matches!(ch, '@' | '$' | '!') => {
                     folded.push(letter);
                     j += 1;
@@ -2763,12 +2824,35 @@ fn generative_credential_shield(text: &str) -> String {
                     continue;
                 }
             }
-            let (value_at, assignment, any_sep, glued_sep) =
+            let (mut value_at, mut assignment, any_sep, mut glued_sep) =
                 separator_run(&chars, ends[prefix_len - 1]);
             if !any_sep || value_at >= chars.len() {
                 continue;
             }
-            let (value, value_end) = folded_value(&chars, value_at);
+            let clause_sep = chars[ends[prefix_len - 1]..value_at]
+                .iter()
+                .any(|ch| matches!(ch, ')' | ']' | '}' | ';' | ','));
+            // A planted marker word is shield material,
+            // however bracketed or encoded
+            // (`bearer[[redacted]]hunter`,
+            // `bearer&lsqb;redacted&rsqb;hunter`): consume
+            // it and judge the value after it, never letting
+            // the marker pose as the whole value while the
+            // real secret tails behind it.
+            let (value, value_end) = loop {
+                let (value, value_end) = folded_value(&chars, value_at, leet_mode);
+                if value == "redacted" {
+                    let (next, next_assignment, next_any, next_glued) =
+                        separator_run(&chars, value_end);
+                    if next_any && next < chars.len() {
+                        value_at = next;
+                        assignment |= next_assignment;
+                        glued_sep |= next_glued;
+                        continue;
+                    }
+                }
+                break (value, value_end);
+            };
             if value.is_empty() {
                 continue;
             }
@@ -2780,14 +2864,39 @@ fn generative_credential_shield(text: &str) -> String {
             // a flag after a require-prefixed key stays exact
             // in every spelling.
             let following_at = separator_run(&chars, value_end).0;
-            let (following, _) = folded_value(&chars, following_at);
+            let (following, _) = folded_value(&chars, following_at, leet_mode);
             let weak = matches!(
                 prefix,
                 "pass" | "cookie" | "session" | "otp" | "pin" | "pwd" | "auth" | "key" | "basic"
             );
+            // Benign prose glued by clause punctuation into
+            // a weak-ending compound (`login (systemd user
+            // session); host: ...`) is not a credential
+            // label: exact keys/markers and strong endings
+            // still join however split, but a punct-split
+            // weak compound before a prose value stands.
+            let weak_ending = [
+                "pass", "cookie", "session", "otp", "pin", "pwd", "auth", "key", "basic",
+            ]
+            .iter()
+            .any(|ending| prefix.ends_with(ending));
+            if value.chars().all(|ch| ch.is_ascii_alphabetic())
+                && !following.is_empty()
+                && ((weak_ending
+                    && !EXACT.contains(&prefix)
+                    && punct_splits.iter().any(|at| *at < prefix_len))
+                    || (weak && clause_sep))
+            {
+                // A weak key closed by clause punctuation
+                // before a prose word (`session); host: ...`)
+                // is prose, not an assignment; strong keys
+                // and exact markers still judge however
+                // separated, and a digit-bearing value after
+                // the clause still redacts.
+                continue;
+            }
             let benign = matches!(value.as_str(), "bearer" | "basic")
-                || (FLAG.contains(&value.as_str())
-                    && (!assignment || prefix.starts_with("require")))
+                || FLAG.contains(&value.as_str())
                 || (!assignment
                     && (TOPIC.contains(&value.as_str())
                         || (!glued_sep
@@ -2811,7 +2920,17 @@ fn generative_credential_shield(text: &str) -> String {
                 // no marker anywhere the caller returns the
                 // original byte-exact.
                 out.push_str(prefix);
-                out.push(' ');
+                if FLAG.contains(&value.as_str()) {
+                    // Flag prose canonicalizes through a
+                    // topic word so every downstream sink
+                    // agrees it is prose (`password*none`,
+                    // `password:true` exact everywhere),
+                    // never a glued value in one file and
+                    // prose in another.
+                    out.push_str(" policy ");
+                } else {
+                    out.push(' ');
+                }
                 i = value_at;
                 handled = true;
                 break;
@@ -7815,6 +7934,104 @@ mod bundle_residual_tests {
             );
             assert!(!export_with(&shape).contains("hunter"), "{shape:.60}");
             assert!(argv_has_credentials(&[shape.clone()]), "{shape:.60}");
+        }
+        // Any-split identity / partial tail / planted marker
+        // variants / spaced entity / prose divergence: any
+        // non-alphanumeric split folds key/marker whole, no
+        // partial redaction exposes the tail, planted
+        // markers never shield, flag prose exact everywhere.
+        let mut any_split_shapes: Vec<String> = [
+            "pass:word&ast;hunter2zz",
+            "pass=word&ast;hunter2zz",
+            "pass&colon;word&ast;hunter2zz",
+            "pass&equals;word&ast;hunter2zz",
+            "pass$word&ast;hunter2zz",
+            "pass&dollar;word&ast;hunter2zz",
+            "pass@word&ast;hunter2zz",
+            "bea&semi;rer&ast;hunter2zz",
+            "bea&comma;rer&ast;hunter2zz",
+            "bea&excl;rer&ast;hunter2zz",
+            "bea&rpar;rer&ast;hunter2zz",
+            "bea&rsqb;rer&ast;hunter2zz",
+            "bea&rcub;rer&ast;hunter2zz",
+            "bea&lt;rer&ast;hunter2zz",
+            "bea&gt;rer&ast;hunter2zz",
+            "bea&quot;rer&ast;hunter2zz",
+            "bea&apos;rer&ast;hunter2zz",
+            "password &semi; hunter2zz",
+            "password &comma; hunter2zz",
+            "password &rpar; hunter2zz",
+            "password &rsqb; hunter2zz",
+            "password &rcub; hunter2zz",
+            "password &gt; hunter2zz",
+            "bearer[[redacted]]hunter2zz",
+            "bearerx[redacted]hunter2zz",
+            "bearer&#91;redacted&#93;hunter2zz",
+            "bearer&lsqb;redacted&rsqb;hunter2zz",
+            "b@arer&ast;hunter2zz",
+            "b@arer hunter2zz",
+            "b@arer=hunter2zz",
+            "bea!rer&ast;hunter2zz",
+            "bea$rer&ast;hunter2zz",
+            "bea@rer&ast;hunter2zz",
+            "bea!rer hunter2zz",
+            "bea$rer hunter2zz",
+            "bea@rer hunter2zz",
+        ]
+        .iter()
+        .map(|shape| shape.to_string())
+        .collect();
+        for split in [
+            '"', '\'', '(', ')', '<', '>', '?', '[', '{', '^', '`', ',', ';', ']', '}',
+        ] {
+            any_split_shapes.push(format!("pass{split}word&ast;hunter2zz"));
+            any_split_shapes.push(format!("pass{split}word=hunter2zz"));
+            any_split_shapes.push(format!("bea{split}rer&ast;hunter2zz"));
+            any_split_shapes.push(format!("bea{split}rer hunter2zz"));
+        }
+        any_split_shapes.push(format!("pass:word&ast;hunter2zz{}", "x".repeat(2000)));
+        any_split_shapes.push(format!("bearer[[redacted]]hunter2zz{}", "x".repeat(2000)));
+        any_split_shapes.push(format!("bea)rer&ast;hunter2zz{}", "x".repeat(2000)));
+        for shape in &any_split_shapes {
+            assert!(!bounded_echo(shape).contains("hunter"), "{shape:.60}");
+            assert!(
+                !bounded_detail(shape, 256).contains("hunter"),
+                "{shape:.60}"
+            );
+            assert!(value_has_credential_shape(shape), "{shape:.60}");
+            assert!(
+                !history_line(1, "note.text", shape).contains("hunter"),
+                "{shape:.60}"
+            );
+            assert!(
+                !history_line(1, shape, "west").contains("hunter"),
+                "{shape:.60}"
+            );
+            assert!(!export_with(shape).contains("hunter"), "{shape:.60}");
+            assert!(argv_has_credentials(&[shape.clone()]), "{shape:.60}");
+        }
+        for benign in [
+            "password:true",
+            "password:false",
+            "password:yes",
+            "password:no",
+            "password:on",
+            "password:off",
+            "password:required",
+            "password:enabled",
+            "password:disabled",
+            "password*none",
+            "password*null",
+            "password none",
+            "password null",
+            "password/none",
+            "password/null",
+            "pass, word policy",
+            "password, policy",
+            "session); host: advanced",
+        ] {
+            assert_eq!(bounded_echo(benign), benign, "{benign:?}");
+            assert!(!value_has_credential_shape(benign), "{benign:?}");
         }
         for benign in [
             "password &ast; policy",
