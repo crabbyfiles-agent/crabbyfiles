@@ -1053,3 +1053,370 @@ mod proof24_tests {
         assert_eq!(s.plan(20_000).len(), 0, "duplicate drive still planned");
     }
 }
+
+// ---------------------------------------------------------- digest/planner
+
+/// Upper bound on drives/history any digest/planner scan
+/// below will inspect, however large a forged value is.
+pub const MAX_OPTIMIZE_DIGEST_SCAN: usize = 512;
+/// Widest parallelism a recommendation plan will propose.
+pub const MAX_OPTIMIZE_PARALLEL: usize = 4;
+
+fn sanitise_drive_echo(id: &str) -> String {
+    let cleaned: String = id.chars().filter(|c| !c.is_control()).take(64).collect();
+    if cleaned.trim().is_empty() {
+        "<invalid>".to_string()
+    } else {
+        cleaned.trim().to_string()
+    }
+}
+
+/// Bounded, deterministic summary of drives and history.
+/// Totals come from lengths; per-entry counts scan at most
+/// [`MAX_OPTIMIZE_DIGEST_SCAN`] entries per list and say so
+/// via `scan_truncated`. Size sums saturate, never wrap.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OptimizeDigest {
+    pub drives_total: usize,
+    pub history_total: usize,
+    pub ssd: usize,
+    pub hdd: usize,
+    pub removable: usize,
+    pub network: usize,
+    pub unknown_media: usize,
+    pub excluded: usize,
+    pub invalid_drives: usize,
+    pub duplicate_drive_ids: usize,
+    pub never_optimized: usize,
+    pub future_dated: usize,
+    pub total_size_bytes_scanned: u64,
+    pub history_successes: usize,
+    pub history_failures: usize,
+    pub last_success_day: Option<i64>,
+    pub scan_truncated: bool,
+}
+
+pub fn optimize_digest(settings: &OptimizeSettings, today: i64) -> OptimizeDigest {
+    let mut digest = OptimizeDigest {
+        drives_total: settings.drives.len(),
+        history_total: settings.history.len(),
+        ssd: 0,
+        hdd: 0,
+        removable: 0,
+        network: 0,
+        unknown_media: 0,
+        excluded: 0,
+        invalid_drives: 0,
+        duplicate_drive_ids: 0,
+        never_optimized: 0,
+        future_dated: 0,
+        total_size_bytes_scanned: 0,
+        history_successes: 0,
+        history_failures: 0,
+        last_success_day: None,
+        scan_truncated: settings.drives.len() > MAX_OPTIMIZE_DIGEST_SCAN
+            || settings.history.len() > MAX_OPTIMIZE_DIGEST_SCAN,
+    };
+    let today_ok = (-1_000_000..=1_000_000).contains(&today);
+    let mut seen: Vec<&str> = Vec::new();
+    for drive in settings.drives.iter().take(MAX_OPTIMIZE_DIGEST_SCAN) {
+        match drive.media {
+            MediaKind::Ssd => digest.ssd += 1,
+            MediaKind::Hdd => digest.hdd += 1,
+            MediaKind::Removable => digest.removable += 1,
+            MediaKind::Network => digest.network += 1,
+            MediaKind::Unknown => digest.unknown_media += 1,
+        }
+        if drive.excluded {
+            digest.excluded += 1;
+        }
+        if !drive_valid(drive) {
+            digest.invalid_drives += 1;
+        }
+        if seen.contains(&drive.id.as_str()) {
+            digest.duplicate_drive_ids += 1;
+        } else {
+            seen.push(&drive.id);
+        }
+        match drive.last_optimized_day {
+            None => digest.never_optimized += 1,
+            Some(day) if today_ok && day > today => digest.future_dated += 1,
+            Some(_) => {}
+        }
+        digest.total_size_bytes_scanned = digest
+            .total_size_bytes_scanned
+            .saturating_add(drive.size_bytes);
+    }
+    for entry in settings.history.iter().take(MAX_OPTIMIZE_DIGEST_SCAN) {
+        if entry.success {
+            digest.history_successes += 1;
+            if (-1_000_000..=1_000_000).contains(&entry.day) {
+                digest.last_success_day = Some(
+                    digest
+                        .last_success_day
+                        .map_or(entry.day, |last| last.max(entry.day)),
+                );
+            }
+        } else {
+            digest.history_failures += 1;
+        }
+    }
+    digest
+}
+
+/// Inputs a caller may tune; every field is clamped or
+/// refused by [`plan_optimize_recommendations`], never
+/// trusted as given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OptimizePlanInputs {
+    pub today: i64,
+    pub max_entries: usize,
+    pub max_parallel: usize,
+    /// Manual recommendations ignore the schedule cadence
+    /// but still respect exclusion and media honesty.
+    pub include_not_due: bool,
+}
+
+/// One recommended optimization, highest priority first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OptimizeRecommendation {
+    /// Sanitised, capped echo of the drive id.
+    pub drive_id_echo: String,
+    pub action: OptimizeAction,
+    /// Days since the last optimization; `None` when never
+    /// optimized (treated as most overdue).
+    pub overdue_days: Option<i64>,
+    pub fragmentation_pct: Option<u8>,
+    /// Deterministic ranking score; higher runs sooner.
+    pub priority: u64,
+    pub reason: &'static str,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OptimizeRecommendationPlan {
+    pub recommendations: Vec<OptimizeRecommendation>,
+    /// Drive-id echoes grouped into parallel batches of at
+    /// most the clamped `max_parallel`.
+    pub batches: Vec<Vec<String>>,
+    pub refused_drives: usize,
+    pub max_entries_applied: usize,
+    pub max_parallel_applied: usize,
+    /// Set when `today` was out of range (whole plan
+    /// refused) or a limit had to be clamped.
+    pub input_refused: bool,
+    pub scan_truncated: bool,
+}
+
+/// Ranked recommendation planner. Invalid, duplicate,
+/// excluded, future-dated, and no-action-media drives are
+/// refused and counted, never recommended. Ranking is
+/// overdue time first (never-optimized ahead of all), then
+/// fragmentation, then size, then id for determinism.
+pub fn plan_optimize_recommendations(
+    settings: &OptimizeSettings,
+    inputs: OptimizePlanInputs,
+) -> OptimizeRecommendationPlan {
+    let max_entries_applied = inputs.max_entries.clamp(1, MAX_DRIVES);
+    let max_parallel_applied = inputs.max_parallel.clamp(1, MAX_OPTIMIZE_PARALLEL);
+    let mut plan = OptimizeRecommendationPlan {
+        recommendations: Vec::new(),
+        batches: Vec::new(),
+        refused_drives: 0,
+        max_entries_applied,
+        max_parallel_applied,
+        input_refused: max_entries_applied != inputs.max_entries
+            || max_parallel_applied != inputs.max_parallel,
+        scan_truncated: settings.drives.len() > MAX_OPTIMIZE_DIGEST_SCAN,
+    };
+    if !(-1_000_000..=1_000_000).contains(&inputs.today) {
+        plan.input_refused = true;
+        plan.refused_drives = settings.drives.len().min(MAX_OPTIMIZE_DIGEST_SCAN);
+        return plan;
+    }
+    let mut ranked: Vec<(OptimizeRecommendation, u64)> = Vec::new();
+    let mut seen: Vec<&str> = Vec::new();
+    for drive in settings.drives.iter().take(MAX_OPTIMIZE_DIGEST_SCAN) {
+        let action = drive.action();
+        let due = due_decision(drive, &settings.schedule, inputs.today);
+        let recommendable = drive_valid(drive)
+            && !drive.excluded
+            && !matches!(action, OptimizeAction::None(_))
+            && drive
+                .last_optimized_day
+                .is_none_or(|day| day <= inputs.today)
+            && (inputs.include_not_due || matches!(due, DueDecision::Due(_)));
+        if seen.contains(&drive.id.as_str()) || !recommendable {
+            plan.refused_drives += 1;
+            if !seen.contains(&drive.id.as_str()) {
+                seen.push(&drive.id);
+            }
+            continue;
+        }
+        seen.push(&drive.id);
+        let overdue_days = drive
+            .last_optimized_day
+            .map(|day| inputs.today.saturating_sub(day));
+        let overdue_score = overdue_days.map_or(1_000_000u64, |d| d.max(0) as u64);
+        let priority = overdue_score
+            .saturating_mul(1000)
+            .saturating_add(u64::from(drive.fragmentation_pct.unwrap_or(0)) * 10)
+            .saturating_add((drive.size_bytes >> 40).min(999));
+        let reason = match (overdue_days, action) {
+            (None, _) => "never optimized",
+            (Some(_), OptimizeAction::Trim) => "trim due on schedule",
+            (Some(_), OptimizeAction::Defrag) => "defragmentation due on schedule",
+            (Some(_), OptimizeAction::None(_)) => "no action",
+        };
+        ranked.push((
+            OptimizeRecommendation {
+                drive_id_echo: sanitise_drive_echo(&drive.id),
+                action,
+                overdue_days,
+                fragmentation_pct: drive.fragmentation_pct,
+                priority,
+                reason,
+            },
+            drive.size_bytes,
+        ));
+    }
+    ranked.sort_by(|a, b| {
+        b.0.priority
+            .cmp(&a.0.priority)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.0.drive_id_echo.cmp(&b.0.drive_id_echo))
+    });
+    ranked.truncate(max_entries_applied);
+    plan.recommendations = ranked.into_iter().map(|(rec, _)| rec).collect();
+    plan.batches = plan
+        .recommendations
+        .chunks(max_parallel_applied)
+        .map(|chunk| chunk.iter().map(|r| r.drive_id_echo.clone()).collect())
+        .collect();
+    plan
+}
+
+#[cfg(test)]
+mod digest_planner_tests {
+    use super::*;
+
+    fn drive(id: &str, media: MediaKind, last: Option<i64>) -> Drive {
+        Drive {
+            id: id.into(),
+            label: id.into(),
+            media,
+            size_bytes: 1 << 40,
+            last_optimized_day: last,
+            fragmentation_pct: None,
+            excluded: false,
+        }
+    }
+
+    #[test]
+    fn digest_counts_media_history_and_floods() {
+        let mut s = OptimizeSettings::default();
+        s.drives = vec![
+            drive("a", MediaKind::Ssd, None),
+            drive("a", MediaKind::Hdd, Some(99_999)),
+            drive("b", MediaKind::Network, Some(10)),
+        ];
+        s.history = vec![
+            HistoryEntry {
+                drive_id: "a".into(),
+                day: 100,
+                action: OptimizeAction::Trim,
+                success: true,
+                bytes_affected: None,
+            },
+            HistoryEntry {
+                drive_id: "a".into(),
+                day: i64::MAX,
+                action: OptimizeAction::Trim,
+                success: false,
+                bytes_affected: None,
+            },
+        ];
+        let d = optimize_digest(&s, 20_000);
+        assert_eq!((d.ssd, d.hdd, d.network), (1, 1, 1));
+        assert_eq!(d.duplicate_drive_ids, 1);
+        assert_eq!(d.never_optimized, 1);
+        assert_eq!(d.future_dated, 1);
+        assert_eq!((d.history_successes, d.history_failures), (1, 1));
+        assert_eq!(d.last_success_day, Some(100));
+        assert!(!d.scan_truncated);
+        s.drives = (0..10_000)
+            .map(|i| drive(&format!("d{i}"), MediaKind::Ssd, None))
+            .collect();
+        let d = optimize_digest(&s, 20_000);
+        assert_eq!(d.drives_total, 10_000);
+        assert!(d.scan_truncated);
+    }
+
+    #[test]
+    fn planner_ranks_batches_and_refuses() {
+        let mut s = OptimizeSettings::default();
+        let mut frag = drive("frag", MediaKind::Hdd, Some(19_900));
+        frag.fragmentation_pct = Some(40);
+        let mut excluded = drive("skip", MediaKind::Ssd, None);
+        excluded.excluded = true;
+        s.drives = vec![
+            drive("recent", MediaKind::Ssd, Some(19_999)),
+            frag,
+            drive("never", MediaKind::Ssd, None),
+            drive("net", MediaKind::Network, None),
+            excluded,
+            drive("never", MediaKind::Ssd, None),
+            drive("future", MediaKind::Ssd, Some(99_999)),
+        ];
+        let plan = plan_optimize_recommendations(
+            &s,
+            OptimizePlanInputs {
+                today: 20_000,
+                max_entries: 0,
+                max_parallel: 99,
+                include_not_due: false,
+            },
+        );
+        assert_eq!(plan.max_entries_applied, 1);
+        assert_eq!(plan.max_parallel_applied, MAX_OPTIMIZE_PARALLEL);
+        assert!(plan.input_refused);
+        assert_eq!(plan.recommendations.len(), 1);
+        assert_eq!(plan.recommendations[0].drive_id_echo, "never");
+        assert_eq!(plan.recommendations[0].action, OptimizeAction::Trim);
+        assert!(plan.refused_drives >= 4);
+        let plan = plan_optimize_recommendations(
+            &s,
+            OptimizePlanInputs {
+                today: 20_000,
+                max_entries: 64,
+                max_parallel: 2,
+                include_not_due: true,
+            },
+        );
+        let ids: Vec<&str> = plan
+            .recommendations
+            .iter()
+            .map(|r| r.drive_id_echo.as_str())
+            .collect();
+        assert_eq!(ids, vec!["never", "frag", "recent"]);
+        assert_eq!(plan.batches.len(), 2);
+        assert!(plan.batches.iter().all(|b| b.len() <= 2));
+    }
+
+    #[test]
+    fn planner_refuses_absurd_today_and_sanitises_echo() {
+        let mut s = OptimizeSettings::default();
+        s.drives = vec![drive("ok", MediaKind::Ssd, None)];
+        let plan = plan_optimize_recommendations(
+            &s,
+            OptimizePlanInputs {
+                today: i64::MAX,
+                max_entries: 8,
+                max_parallel: 1,
+                include_not_due: true,
+            },
+        );
+        assert!(plan.input_refused && plan.recommendations.is_empty());
+        assert_eq!(sanitise_drive_echo("\u{1b}\n"), "<invalid>");
+        assert!(sanitise_drive_echo(&"é".repeat(10_000)).chars().count() <= 64);
+    }
+}
