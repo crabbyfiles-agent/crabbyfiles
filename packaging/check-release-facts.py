@@ -102,7 +102,9 @@ packaging/test-checker-mutations.py.
 
 Read-only. Exit 1 with one line per drift.
 """
+import html
 import os
+import unicodedata
 import stat
 import pathlib
 import re
@@ -252,108 +254,175 @@ def registry_honesty_problems(root, size):
     return problems
 
 
+_CONFUSABLES = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0443": "y",
+    "\u0445": "x", "\u0456": "i", "\u0458": "j",
+    "\u0455": "s", "\u04bb": "h", "\u03b1": "a",
+    "\u03b5": "e", "\u03bf": "o", "\u03c1": "p",
+    "\u03c4": "t", "\u03c7": "x", "\u03bd": "v",
+    "\u03ba": "k", "\u03bc": "u",
+})
+
+# Any of these tokens inside a latest-release claim clause
+# contradicts the canonical claim, whatever it is paired
+# with and however much filler intervenes; the canonical
+# claim contains none of them. Judging pairings instead
+# leaked the next pairing every review round.
+_CLAIM_CONTRADICTIONS = frozenset((
+    "not", "no", "never", "without", "none", "neither",
+    "nor", "cannot", "but", "other", "only", "planned",
+    "signed", "notarized", "excluded", "excludes",
+    "excluding", "omitted", "omits", "absent", "missing",
+    "removed", "dropped", "unavailable", "unsupported",
+    "withdrawn", "superseded", "unreleased",
+))
+
+_CANONICAL_CLAIM = (
+    "v0.2.0", "unsigned", "pre", "release", "published",
+    "2026", "12", "19", "macos", "arm64", "x86", "64")
+
+
+def _rendered_segments(text):
+    """Token lists per rendered sentence/clause segment.
+
+    Judges what a reader sees: HTML entities decoded,
+    NFKC-folded, zero-width/format characters and soft
+    hyphens stripped, confusable letters folded, markdown
+    emphasis/hyphen/underscore treated as separators, and
+    fenced/inline code removed (a claim quoted as an
+    example is not the doc's claim). Sentence ends do not
+    split on version or abbreviation dots; table rows and
+    headings are their own segments."""
+    text = re.sub(r"```.*?```", " ", text, flags=re.S)
+    text = re.sub(r"`[^`]*`", " ", text)
+    text = html.unescape(html.unescape(text))
+    text = unicodedata.normalize("NFKC", text).casefold()
+    text = text.translate(_CONFUSABLES)
+    text = "".join(
+        ch for ch in text
+        if unicodedata.category(ch) != "Cf" and ch != "\u00ad")
+    text = text.replace("n't", " not")
+    # Protect dots that do not end a sentence.
+    text = re.sub(r"(?<=\d)\.(?=\d)", "\x00", text)
+    text = re.sub(r"\b(e\.g|i\.e|etc|vs|approx)\.",
+                  lambda m: m.group(1).replace(".", "\x00")
+                  + "\x00", text)
+    segments = []
+    paragraph = []
+    def flush():
+        if paragraph:
+            segments.extend(
+                re.split(r"[.!?]+", " ".join(paragraph)))
+            paragraph.clear()
+    for line in text.splitlines():
+        if line.lstrip().startswith(("|", "#")):
+            flush()
+            segments.append(line)
+        elif line.strip():
+            paragraph.append(line)
+        else:
+            flush()
+    flush()
+    token_segments = []
+    for segment in segments:
+        tokens = [
+            tok.replace("\x00", ".")
+            for tok in re.findall(
+                r"[a-z0-9]+(?:\x00[0-9]+)*", segment)]
+        if tokens:
+            token_segments.append(tokens)
+    return token_segments
+
+
+def _contains_run(tokens, run):
+    run = list(run)
+    return any(tokens[i:i + len(run)] == run
+               for i in range(len(tokens) - len(run) + 1))
+
+
 def latest_release_problems(root):
     """ARCHITECTURE latest-published-release claim vs the
     published record: the v0.2.0 unsigned pre-release
     published 2026-12-19, macOS arm64 + x86_64. It stated
     v0.1.3 latest with v0.2.0 in development after that
-    publication. Fail closed, mirroring the CATALOG_PIN
-    guard: an existing ARCHITECTURE with a missing claim,
-    a stale version, in-development wording, or a claim
-    missing the unsigned/date/arch pieces is a problem,
-    and every stacked claim is checked, not just the
-    first."""
+    publication. Fail closed by inversion, not by pairing
+    lists: every current-release assertion (latest/newest/
+    current/most recent ... release, in rendered text) is
+    judged as a whole clause to its sentence end, must
+    carry the canonical claim as one contiguous assertion,
+    and must contain no negation/exclusion/contradiction
+    token at all. Any sentence naming v0.2.0 with a
+    develop-stem or unreleased wording, and any other
+    sentence negating the unsigned/arch/version subject,
+    also fails. A missing claim fails."""
     path = root / "docs/ARCHITECTURE.md"
     if not path.exists():
         return []
-    text = " ".join(read_md_bounded(path).split())
+    segments = _rendered_segments(read_md_bounded(path))
     problems = []
-    # The claim runs to the end of its sentence, through
-    # ";" and ")" -- stopping at ";" let a negating tail
-    # ("(macOS arm64 + x86_64; not unsigned)") escape the
-    # negation scan below, while the real claim's own
-    # "; unsigned/unnotarized" tail must still pass.
-    claims = re.findall(
-        r"latest published release\b"
-        r"(?:(?!\blatest published release\b|\.\s+[A-Z(])"
-        r".){0,320}",
-        text, flags=re.I)
+    claims = 0
+    for tokens in segments:
+        starts = []
+        for i, tok in enumerate(tokens):
+            if tok in ("latest", "newest", "current") or (
+                    tok == "most" and i + 1 < len(tokens)
+                    and tokens[i + 1] == "recent"):
+                if "release" in tokens[i:i + 5]:
+                    starts.append(i)
+        if starts:
+            claims += len(starts)
+            for start in starts:
+                clause = tokens[start:]
+                reasons = []
+                versions = [
+                    tok for tok in clause
+                    if re.fullmatch(r"v\d+\.\d+\.\d+", tok)]
+                if not versions or versions[0] != "v0.2.0" or \
+                        any(v != "v0.2.0" for v in versions):
+                    reasons.append("stale version")
+                if not _contains_run(clause, _CANONICAL_CLAIM):
+                    reasons.append(
+                        "canonical v0.2.0 unsigned pre-release "
+                        "published 2026-12-19 (macOS arm64 + "
+                        "x86_64) assertion missing")
+                bad = sorted(
+                    set(clause) & _CLAIM_CONTRADICTIONS)
+                if bad:
+                    reasons.append(
+                        "contradiction token(s) "
+                        + ", ".join(bad))
+                if reasons:
+                    problems.append(
+                        "ARCHITECTURE latest-release claim "
+                        + "; ".join(reasons) + ": "
+                        + repr(" ".join(clause)[:100]))
+        joined = [
+            tokens[i] + tokens[i + 1]
+            for i in range(len(tokens) - 1)]
+        if "v0.2.0" in tokens and (
+                any(tok.startswith("develop")
+                    for tok in tokens + joined)
+                or "unreleased" in tokens
+                or _contains_run(
+                    tokens, ("not", "yet", "released"))):
+            problems.append(
+                "ARCHITECTURE claims v0.2.0 in development/"
+                "unreleased; the v0.2.0 unsigned pre-release "
+                "was published 2026-12-19")
+        elif not starts and set(tokens) & {
+                "unsigned", "arm64", "x86",
+                            "v0.2.0"} and \
+                set(tokens) & _CLAIM_CONTRADICTIONS:
+            problems.append(
+                "ARCHITECTURE negates the latest-release "
+                "subject: " + repr(" ".join(tokens)[:100]))
     if not claims:
         problems.append(
             "ARCHITECTURE makes no latest published "
             "release claim (expected the v0.2.0 unsigned "
             "pre-release published 2026-12-19, macOS "
             "arm64 + x86_64)")
-    for claim in claims:
-        versions = re.findall(r"\bv(\d+\.\d+\.\d+)\b", claim)
-        if not versions or versions[0] != "0.2.0":
-            problems.append(
-                "ARCHITECTURE stale latest-release claim: "
-                f"{claim.strip()[:100]!r} (latest published "
-                "is the v0.2.0 unsigned pre-release "
-                "published 2026-12-19)")
-            continue
-        # A negated claim contains every required piece as a
-        # substring ("is not the v0.2.0 unsigned pre-release
-        # published 2026-12-19 (macOS arm64 + x86_64)", "not
-        # unsigned", "no x86_64") while asserting the
-        # opposite; negation anywhere in the claim fails it.
-        if re.search(
-                r"\b(?:is|was)\s+not\b|\b(?:isn|wasn)'t\b"
-                r"|\bno\s+longer\b"
-                r"|\bnot\s+(?:the\s+|an?\s+)?"
-                r"(?:v0\.2\.0|unsigned|published|arm64|x86_64)\b"
-                r"|\bnot\s+on\s+2026-12-19\b"
-                r"|\bnot\s+(?:included|present|available|shipped)\b"
-                r"|\b(?:no|without|never)\s+(?:an?\s+)?"
-                r"(?:unsigned|published|arm64|x86_64)\b"
-                # Exclusion stated after the piece it removes
-                # ("x86_64 excluded", in the ";" tail or not)
-                # or before it ("excludes x86_64").
-                r"|\b(?:arm64|x86_64|unsigned|macos|v0\.2\.0)\b"
-                r"[^.]{0,30}?\b(?:excluded|omitted|absent|"
-                r"missing|removed|dropped)\b"
-                r"|\b(?:excludes|omits|excluded|omitted)\b"
-                r"[^.]{0,20}?\b(?:arm64|x86_64)\b",
-                claim, flags=re.I):
-            problems.append(
-                "ARCHITECTURE negated latest-release claim: "
-                f"{claim.strip()[:100]!r} (latest published "
-                "is the v0.2.0 unsigned pre-release "
-                "published 2026-12-19)")
-            continue
-        missing = [piece for piece in
-                   ("unsigned pre-release", "2026-12-19",
-                    "arm64", "x86_64")
-                   if piece not in claim]
-        if missing:
-            problems.append(
-                "ARCHITECTURE latest-release claim missing "
-                + ", ".join(missing)
-                + f": {claim.strip()[:100]!r}")
-    # Generative, not a joiner list: "development" as one
-    # of the next few word tokens after v0.2.0 in the same
-    # sentence states the same stale claim whatever joins
-    # them -- "remains in", "is currently/now in", "under",
-    # "in active", or bare punctuation ("v0.2.0 -- in
-    # development", "v0.2.0: in development", "v0.2.0 (in
-    # development)"). Punctuation is not a token, so no
-    # joiner spelling can slip between the two words; the
-    # window stops at the sentence end so a following
-    # sentence about later development is not attributed
-    # to v0.2.0. No past-tense carve-out: ARCHITECTURE is
-    # the current-status doc and carries no development
-    # wording for v0.2.0 at all.
-    for mention in re.finditer(r"\bv0\.2\.0\b", text, flags=re.I):
-        tail = re.split(r"[.!?]", text[mention.end():], maxsplit=1)[0]
-        tokens = re.findall(r"[A-Za-z]+(?:'[a-z]+)?|\d[\d-]*",
-                            tail.lower())
-        if "development" in tokens[:7]:
-            problems.append(
-                "ARCHITECTURE claims v0.2.0 in development; "
-                "the v0.2.0 unsigned pre-release was published "
-                "2026-12-19")
-            break
     return problems
 
 
@@ -2231,7 +2300,74 @@ def self_test():
                 "(macOS arm64 + x86_64; not unsigned)\n",
                 "latest published release is the v0.2.0 "
                 "unsigned pre-release published 2026-12-19 "
-                "(macOS arm64 + x86_64; x86_64 excluded)\n"):
+                "(macOS arm64 + x86_64; x86_64 excluded)\n",
+                # Category neighbours: filler-shielded and
+                # reversed develop wording, any negation
+                # token in the clause however paired or
+                # distant, following-sentence negation,
+                # rendered-text forms, synonym stacked
+                # claims, pieces not asserted of v0.2.0.
+                correct_claim + ". v0.2.0 is at this point "
+                "in time still very much in development.\n",
+                correct_claim + ". v0.2.0 remains, e.g., "
+                "in development.\n",
+                correct_claim + ". In development: "
+                "v0.2.0.\n",
+                correct_claim + ". Still developing "
+                "v0.2.0.\n",
+                correct_claim + ". v0.2.0 is being "
+                "developed.\n",
+                correct_claim + ". v0.2.0 is unreleased.\n",
+                correct_claim + ". v0.2.0 not yet "
+                "released.\n",
+                "latest published release is anything but "
+                "the v0.2.0 unsigned pre-release published "
+                "2026-12-19 (macOS arm64 + x86_64)\n",
+                "latest published release cannot be the "
+                "v0.2.0 unsigned pre-release published "
+                "2026-12-19 (macOS arm64 + x86_64)\n",
+                correct_claim[:-1]
+                + "; not in any way unsigned)\n",
+                correct_claim[:-1]
+                + "; without any x86_64)\n",
+                correct_claim[:-1]
+                + "; x86_64 unavailable)\n",
+                correct_claim[:-1]
+                + "; arm64 only shipped)\n",
+                correct_claim[:-1]
+                + "; actually signed and notarized)\n",
+                correct_claim[:-1]
+                + "; superseded by v0.1.3)\n",
+                correct_claim + ". It is not unsigned.\n",
+                correct_claim
+                + ". The x86_64 build was excluded.\n",
+                correct_claim + ". v0.2.0 in "
+                "devel-opment.\n",
+                correct_claim + ". v0.2.0 in "
+                "develop&#109;ent.\n",
+                correct_claim + ". v0.2.0_in_development.\n",
+                correct_claim
+                + ". **Latest** published release is "
+                "v0.1.3.\n",
+                correct_claim
+                + ". Latest-published release is v0.1.3.\n",
+                correct_claim
+                + ". Latest&nbsp;published release is "
+                "v0.1.3.\n",
+                correct_claim
+                + ". Latest release is v0.1.3.\n",
+                correct_claim
+                + ". The newest published release is "
+                "v0.1.3.\n",
+                correct_claim
+                + ". Current published release is "
+                "v0.1.3.\n",
+                "latest published release is the v0.2.0 "
+                "build; the unsigned pre-release published "
+                "2026-12-19 was a different product "
+                "(macOS arm64 + x86_64 planned).\n",
+                "```\n" + correct_claim + "\n```\n"
+                "Latest release is v0.1.3.\n"):
             (honesty / "docs/ARCHITECTURE.md").write_text(mutation)
             problems = latest_release_problems(honesty)
             assert len(problems) == 1, (mutation, problems)
