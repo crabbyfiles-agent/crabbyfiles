@@ -1592,3 +1592,418 @@ mod proof36_tests {
         );
     }
 }
+
+// ------------------------------------------------------------------
+// Tick-sequence digest and warning planner (additive model depth).
+//
+// Both helpers are pure: they fold already-computed ticks / a
+// decision plus warning state into counts and plans for panel or
+// log surfaces. Neither ticks a watcher, records usage, nor echoes
+// any child, category, or app payload string.
+
+/// Most ticks one tick digest folds in.
+pub const MAX_SESSION_TICK_DIGEST_TICKS: usize = 256;
+/// Most events scanned across all ticks in one tick digest, so a
+/// forged tick carrying a huge event vector cannot make the
+/// digest scan without bound. Unscanned events are reported.
+pub const MAX_SESSION_TICK_DIGEST_EVENTS: usize = 1_024;
+
+/// Counts-only digest of a sequence of [`SessionTick`]s, in the
+/// order given. Payload strings inside decisions and events are
+/// never copied out; only static kind labels and counts appear.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FamilySessionTickDigest {
+    pub considered: u32,
+    /// Input ticks past [`MAX_SESSION_TICK_DIGEST_TICKS`].
+    pub truncated: bool,
+    pub total_recorded_mins: u64,
+    pub max_recorded_mins: u32,
+    pub ticks_with_recorded_mins: u32,
+    pub allowed_ticks: u32,
+    pub blocked_ticks: u32,
+    pub no_profile_ticks: u32,
+    /// Ticks whose launch decision was consulted at all.
+    pub launch_decision_ticks: u32,
+    /// Launch ticks refused by the allowed-apps list.
+    pub app_not_allowed_ticks: u32,
+    /// Launch ticks that failed closed on corrupt family state.
+    pub corrupt_state_ticks: u32,
+    /// Lowest known remaining minutes on an `Allowed` tick.
+    pub min_remaining_mins: Option<u32>,
+    pub ticks_with_events: u32,
+    /// Events actually scanned (bounded); see `events_omitted`.
+    pub events_considered: u32,
+    /// Events past the scan bound, counted by length only.
+    pub events_omitted: u64,
+    pub warning_events: u32,
+    pub blocked_events: u32,
+    pub decision_changed_events: u32,
+    /// Longest run of consecutive blocked ticks considered.
+    pub longest_blocked_streak: u32,
+    /// Blocked run ending at the last considered tick (0 when
+    /// the last considered tick was not blocked).
+    pub trailing_blocked_streak: u32,
+    /// Static label of the last considered tick's decision.
+    pub last_decision_label: Option<&'static str>,
+}
+
+impl FamilySessionTickDigest {
+    /// One-line counts-only summary; echoes no input text.
+    pub fn summary(&self) -> String {
+        format!(
+            "family session ticks: {} considered, {} recorded min, \
+             {} blocked, {} warning(s){}",
+            self.considered,
+            self.total_recorded_mins,
+            self.blocked_ticks,
+            self.warning_events,
+            if self.truncated || self.events_omitted > 0 {
+                " (truncated)"
+            } else {
+                ""
+            }
+        )
+    }
+}
+
+/// Fold `ticks` into a [`FamilySessionTickDigest`]. At most
+/// [`MAX_SESSION_TICK_DIGEST_TICKS`] ticks and
+/// [`MAX_SESSION_TICK_DIGEST_EVENTS`] events are scanned; totals
+/// saturate instead of wrapping.
+pub fn family_session_tick_digest(ticks: &[SessionTick]) -> FamilySessionTickDigest {
+    let mut digest = FamilySessionTickDigest {
+        truncated: ticks.len() > MAX_SESSION_TICK_DIGEST_TICKS,
+        ..Default::default()
+    };
+    let mut event_budget = MAX_SESSION_TICK_DIGEST_EVENTS;
+    let mut blocked_streak: u32 = 0;
+    for tick in ticks.iter().take(MAX_SESSION_TICK_DIGEST_TICKS) {
+        digest.considered = digest.considered.saturating_add(1);
+        digest.total_recorded_mins = digest
+            .total_recorded_mins
+            .saturating_add(u64::from(tick.recorded_mins));
+        digest.max_recorded_mins = digest.max_recorded_mins.max(tick.recorded_mins);
+        if tick.recorded_mins > 0 {
+            digest.ticks_with_recorded_mins = digest.ticks_with_recorded_mins.saturating_add(1);
+        }
+        match &tick.decision {
+            FamilyDecision::Allowed { remaining_mins } => {
+                digest.allowed_ticks = digest.allowed_ticks.saturating_add(1);
+                if let Some(remaining) = remaining_mins {
+                    digest.min_remaining_mins = Some(
+                        digest
+                            .min_remaining_mins
+                            .map_or(*remaining, |m| m.min(*remaining)),
+                    );
+                }
+            }
+            FamilyDecision::NoProfile => {
+                digest.no_profile_ticks = digest.no_profile_ticks.saturating_add(1);
+            }
+            _ => {}
+        }
+        if is_blocked(&tick.decision) {
+            digest.blocked_ticks = digest.blocked_ticks.saturating_add(1);
+            blocked_streak = blocked_streak.saturating_add(1);
+            digest.longest_blocked_streak = digest.longest_blocked_streak.max(blocked_streak);
+        } else {
+            blocked_streak = 0;
+        }
+        digest.last_decision_label = Some(decision_label(&tick.decision));
+        match &tick.launch_decision {
+            None => {}
+            Some(FamilyLaunchDecision::AppNotAllowed(_)) => {
+                digest.launch_decision_ticks = digest.launch_decision_ticks.saturating_add(1);
+                digest.app_not_allowed_ticks = digest.app_not_allowed_ticks.saturating_add(1);
+            }
+            Some(FamilyLaunchDecision::CorruptState(_)) => {
+                digest.launch_decision_ticks = digest.launch_decision_ticks.saturating_add(1);
+                digest.corrupt_state_ticks = digest.corrupt_state_ticks.saturating_add(1);
+            }
+            Some(_) => {
+                digest.launch_decision_ticks = digest.launch_decision_ticks.saturating_add(1);
+            }
+        }
+        if !tick.events.is_empty() {
+            digest.ticks_with_events = digest.ticks_with_events.saturating_add(1);
+        }
+        let scan = tick.events.len().min(event_budget);
+        digest.events_omitted = digest
+            .events_omitted
+            .saturating_add((tick.events.len() - scan) as u64);
+        event_budget -= scan;
+        for event in tick.events.iter().take(scan) {
+            digest.events_considered = digest.events_considered.saturating_add(1);
+            match event {
+                SessionEvent::Warning { .. } => {
+                    digest.warning_events = digest.warning_events.saturating_add(1);
+                }
+                SessionEvent::Blocked(_) => {
+                    digest.blocked_events = digest.blocked_events.saturating_add(1);
+                }
+                SessionEvent::DecisionChanged { .. } => {
+                    digest.decision_changed_events =
+                        digest.decision_changed_events.saturating_add(1);
+                }
+            }
+        }
+    }
+    digest.trailing_blocked_streak = blocked_streak;
+    digest
+}
+
+/// Planned warning behaviour for one decision, mirroring the
+/// watcher's once-per-threshold state without mutating it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FamilySessionWarningPlan {
+    /// A `Warning` event would fire for this decision.
+    pub fires_warning: bool,
+    /// Remaining minutes the warning would carry, when firing.
+    pub warning_remaining_mins: Option<u32>,
+    /// Warning state after this decision, per
+    /// [`WARNING_THRESHOLDS_MINS`] entry.
+    pub warned_after: [bool; WARNING_THRESHOLDS_MINS.len()],
+    /// Thresholds this decision re-arms (were warned, now not).
+    pub rearmed_thresholds: u32,
+    /// Highest threshold strictly below the current remainder:
+    /// the next warning boundary as time is used up. `None`
+    /// when unlimited, blocked, or already at/below every
+    /// threshold.
+    pub next_threshold_mins: Option<u32>,
+    /// Minutes of use until the remainder reaches
+    /// `next_threshold_mins`; `None` with no next threshold.
+    pub mins_until_next_threshold: Option<u32>,
+    pub decision_label: &'static str,
+}
+
+/// Plan warnings for `decision` given the current `warned`
+/// state, exactly as the watcher's observe step judges it:
+/// `Allowed` with a known remainder re-arms thresholds the
+/// remainder rose above and fires once for newly crossed
+/// thresholds; unlimited `Allowed` and `NoProfile` re-arm
+/// everything; blocked decisions keep the state as-is.
+pub fn family_session_warning_plan(
+    decision: &FamilyDecision,
+    warned: [bool; WARNING_THRESHOLDS_MINS.len()],
+) -> FamilySessionWarningPlan {
+    let mut plan = FamilySessionWarningPlan {
+        fires_warning: false,
+        warning_remaining_mins: None,
+        warned_after: warned,
+        rearmed_thresholds: 0,
+        next_threshold_mins: None,
+        mins_until_next_threshold: None,
+        decision_label: decision_label(decision),
+    };
+    match decision {
+        FamilyDecision::Allowed {
+            remaining_mins: Some(remaining),
+        } => {
+            for (i, threshold) in WARNING_THRESHOLDS_MINS.iter().enumerate() {
+                if remaining > threshold {
+                    if plan.warned_after[i] {
+                        plan.rearmed_thresholds = plan.rearmed_thresholds.saturating_add(1);
+                    }
+                    plan.warned_after[i] = false;
+                } else if !plan.warned_after[i] {
+                    plan.warned_after[i] = true;
+                    plan.fires_warning = true;
+                }
+            }
+            if plan.fires_warning {
+                plan.warning_remaining_mins = Some(*remaining);
+            }
+            plan.next_threshold_mins = WARNING_THRESHOLDS_MINS
+                .iter()
+                .copied()
+                .filter(|threshold| threshold < remaining)
+                .max();
+            plan.mins_until_next_threshold = plan
+                .next_threshold_mins
+                .map(|threshold| remaining.saturating_sub(threshold));
+        }
+        FamilyDecision::Allowed {
+            remaining_mins: None,
+        }
+        | FamilyDecision::NoProfile => {
+            plan.rearmed_thresholds =
+                warned.iter().filter(|w| **w).count().min(u32::MAX as usize) as u32;
+            plan.warned_after = [false; WARNING_THRESHOLDS_MINS.len()];
+        }
+        _ => {}
+    }
+    plan
+}
+
+#[cfg(test)]
+mod family_tick_warning_tests {
+    use super::*;
+
+    fn tick(
+        decision: FamilyDecision,
+        launch_decision: Option<FamilyLaunchDecision>,
+        recorded_mins: u32,
+        events: Vec<SessionEvent>,
+    ) -> SessionTick {
+        SessionTick {
+            decision,
+            launch_decision,
+            recorded_mins,
+            events,
+        }
+    }
+
+    #[test]
+    fn tick_digest_counts_streaks_and_launch_refusals() {
+        let allowed = |remaining| FamilyDecision::Allowed {
+            remaining_mins: Some(remaining),
+        };
+        let digest = family_session_tick_digest(&[
+            tick(allowed(20), None, 1, vec![]),
+            tick(
+                allowed(4),
+                Some(FamilyLaunchDecision::Allowed {
+                    remaining_mins: Some(4),
+                }),
+                2,
+                vec![SessionEvent::Warning { remaining_mins: 4 }],
+            ),
+            tick(
+                FamilyDecision::CategoryBlocked("games".into()),
+                Some(FamilyLaunchDecision::AppNotAllowed("secret-app".into())),
+                1,
+                vec![SessionEvent::Blocked(FamilyDecision::CategoryBlocked(
+                    "games".into(),
+                ))],
+            ),
+            tick(
+                FamilyDecision::Bedtime,
+                Some(FamilyLaunchDecision::CorruptState("secret".into())),
+                0,
+                vec![],
+            ),
+            tick(FamilyDecision::NoProfile, None, 0, vec![]),
+            tick(allowed(30), None, 1, vec![]),
+            tick(FamilyDecision::Bedtime, None, 1, vec![]),
+        ]);
+        assert_eq!(digest.considered, 7);
+        assert!(!digest.truncated);
+        assert_eq!(digest.total_recorded_mins, 6);
+        assert_eq!(digest.max_recorded_mins, 2);
+        assert_eq!(digest.ticks_with_recorded_mins, 5);
+        assert_eq!(digest.allowed_ticks, 3);
+        // CategoryBlocked, Bedtime x2, and NoProfile are blocked.
+        assert_eq!(digest.blocked_ticks, 4);
+        assert_eq!(digest.no_profile_ticks, 1);
+        assert_eq!(digest.launch_decision_ticks, 3);
+        assert_eq!(digest.app_not_allowed_ticks, 1);
+        assert_eq!(digest.corrupt_state_ticks, 1);
+        assert_eq!(digest.min_remaining_mins, Some(4));
+        assert_eq!(digest.ticks_with_events, 2);
+        assert_eq!(digest.events_considered, 2);
+        assert_eq!(digest.warning_events, 1);
+        assert_eq!(digest.blocked_events, 1);
+        assert_eq!(digest.longest_blocked_streak, 3);
+        assert_eq!(digest.trailing_blocked_streak, 1);
+        assert_eq!(digest.last_decision_label, Some("bedtime"));
+        let text = format!("{digest:?} {}", digest.summary());
+        assert!(!text.contains("games"));
+        assert!(!text.contains("secret"));
+    }
+
+    #[test]
+    fn tick_digest_empty_caps_and_bounds_event_scan() {
+        let empty = family_session_tick_digest(&[]);
+        assert_eq!(empty.considered, 0);
+        assert_eq!(empty.last_decision_label, None);
+        assert_eq!(empty.min_remaining_mins, None);
+
+        let huge_events =
+            vec![SessionEvent::Warning { remaining_mins: 1 }; MAX_SESSION_TICK_DIGEST_EVENTS + 7];
+        let mut ticks = vec![tick(
+            FamilyDecision::Allowed {
+                remaining_mins: None,
+            },
+            None,
+            u32::MAX,
+            huge_events,
+        )];
+        ticks.extend(
+            (0..MAX_SESSION_TICK_DIGEST_TICKS)
+                .map(|_| tick(FamilyDecision::Bedtime, None, u32::MAX, vec![])),
+        );
+        let digest = family_session_tick_digest(&ticks);
+        assert!(digest.truncated);
+        assert_eq!(digest.considered as usize, MAX_SESSION_TICK_DIGEST_TICKS);
+        assert_eq!(
+            digest.events_considered as usize,
+            MAX_SESSION_TICK_DIGEST_EVENTS
+        );
+        assert_eq!(digest.events_omitted, 7);
+        assert_eq!(
+            digest.total_recorded_mins,
+            u64::from(u32::MAX) * MAX_SESSION_TICK_DIGEST_TICKS as u64
+        );
+    }
+
+    #[test]
+    fn warning_plan_fires_once_rearms_and_projects_next() {
+        let at = |remaining| FamilyDecision::Allowed {
+            remaining_mins: Some(remaining),
+        };
+        // Above every threshold: nothing fires, 15 is next.
+        let plan = family_session_warning_plan(&at(20), [true, false]);
+        assert!(!plan.fires_warning);
+        assert_eq!(plan.warned_after, [false, false]);
+        assert_eq!(plan.rearmed_thresholds, 1);
+        assert_eq!(plan.next_threshold_mins, Some(15));
+        assert_eq!(plan.mins_until_next_threshold, Some(5));
+
+        // Crossing both thresholds at once fires a single warning.
+        let plan = family_session_warning_plan(&at(5), [false, false]);
+        assert!(plan.fires_warning);
+        assert_eq!(plan.warning_remaining_mins, Some(5));
+        assert_eq!(plan.warned_after, [true, true]);
+        assert_eq!(plan.next_threshold_mins, None);
+
+        // Already warned at this level: no repeat warning.
+        let plan = family_session_warning_plan(&at(4), [true, true]);
+        assert!(!plan.fires_warning);
+        assert_eq!(plan.warning_remaining_mins, None);
+
+        // Between thresholds, the lower one is next.
+        let plan = family_session_warning_plan(&at(10), [true, false]);
+        assert!(!plan.fires_warning);
+        assert_eq!(plan.next_threshold_mins, Some(5));
+        assert_eq!(plan.mins_until_next_threshold, Some(5));
+    }
+
+    #[test]
+    fn warning_plan_unlimited_and_blocked_states() {
+        let unlimited = family_session_warning_plan(
+            &FamilyDecision::Allowed {
+                remaining_mins: None,
+            },
+            [true, true],
+        );
+        assert!(!unlimited.fires_warning);
+        assert_eq!(unlimited.warned_after, [false, false]);
+        assert_eq!(unlimited.rearmed_thresholds, 2);
+        assert_eq!(unlimited.decision_label, "allowed");
+
+        let no_profile = family_session_warning_plan(&FamilyDecision::NoProfile, [true, false]);
+        assert_eq!(no_profile.warned_after, [false, false]);
+        assert_eq!(no_profile.rearmed_thresholds, 1);
+
+        // Blocked keeps warning state untouched, payload-free.
+        let blocked = family_session_warning_plan(
+            &FamilyDecision::CategoryBlocked("games".into()),
+            [true, false],
+        );
+        assert!(!blocked.fires_warning);
+        assert_eq!(blocked.warned_after, [true, false]);
+        assert_eq!(blocked.rearmed_thresholds, 0);
+        assert_eq!(blocked.decision_label, "category-blocked");
+        assert!(!format!("{blocked:?}").contains("games"));
+    }
+}
