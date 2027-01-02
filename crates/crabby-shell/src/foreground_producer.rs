@@ -1822,3 +1822,197 @@ mod producer_digest_planner_tests {
         assert_eq!(digest.app_present, MAX_HISTORY_ENTRIES);
     }
 }
+
+/// Additive watch-cadence planner and plan digest.
+/// Planning/digesting only: nothing is started, and no
+/// seam path, display name, or app identity is echoed.
+pub mod producer_cadence_plan_digest {
+    use super::{
+        ProducerPlan, DEFAULT_MAX_AGE_SECS, MAX_MAX_AGE_SECS, MAX_WATCH_SECS, MIN_WATCH_SECS,
+    };
+
+    /// Stamp age at which the producer republishes even
+    /// when the identity is unchanged (see module docs).
+    pub const PRODUCER_REFRESH_AGE_SECS: u64 = 60;
+    /// Most argv tokens / path components a plan digest
+    /// counts before reporting truncation.
+    pub const MAX_PLAN_DIGEST_ITEMS: usize = 64;
+
+    /// Whether a watch cadence can keep a seam judged
+    /// live, decided purely from the two intervals.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum WatchCadencePlan {
+        /// Cadence fits: `checks_per_window` whole watch
+        /// intervals fit inside the max-age window, and
+        /// `worst_stamp_age_secs` (one missed interval
+        /// plus the refresh age) stays inside it.
+        Fits {
+            checks_per_window: u64,
+            worst_stamp_age_secs: u64,
+        },
+        WatchTooFast {
+            watch_secs: u64,
+        },
+        WatchTooSlow {
+            watch_secs: u64,
+        },
+        MaxAgeTooLarge {
+            max_age_secs: u64,
+        },
+        /// Legal intervals, but the worst stamp age would
+        /// cross the max-age window, so a healthy producer
+        /// could still read stale between checks.
+        WindowTooTight {
+            worst_stamp_age_secs: u64,
+            max_age_secs: u64,
+        },
+    }
+
+    impl WatchCadencePlan {
+        pub fn fits(&self) -> bool {
+            matches!(self, WatchCadencePlan::Fits { .. })
+        }
+    }
+
+    /// Plan a watch cadence against a liveness window.
+    /// Bounds mirror `producer_plan`/`--status`: watch in
+    /// [`MIN_WATCH_SECS`]..=[`MAX_WATCH_SECS`], max age at
+    /// most [`MAX_MAX_AGE_SECS`]. Saturating throughout.
+    pub fn plan_watch_cadence(watch_secs: u64, max_age_secs: u64) -> WatchCadencePlan {
+        if watch_secs < MIN_WATCH_SECS {
+            return WatchCadencePlan::WatchTooFast { watch_secs };
+        }
+        if watch_secs > MAX_WATCH_SECS {
+            return WatchCadencePlan::WatchTooSlow { watch_secs };
+        }
+        if max_age_secs > MAX_MAX_AGE_SECS {
+            return WatchCadencePlan::MaxAgeTooLarge { max_age_secs };
+        }
+        let worst_stamp_age_secs = watch_secs.saturating_add(PRODUCER_REFRESH_AGE_SECS);
+        if worst_stamp_age_secs > max_age_secs {
+            return WatchCadencePlan::WindowTooTight {
+                worst_stamp_age_secs,
+                max_age_secs,
+            };
+        }
+        WatchCadencePlan::Fits {
+            checks_per_window: max_age_secs / watch_secs,
+            worst_stamp_age_secs,
+        }
+    }
+
+    /// Counts/flags-only digest of a [`ProducerPlan`] for
+    /// status surfaces: no path or display text is copied.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ProducerPlanDigest {
+        pub watch_secs: u64,
+        pub watch_in_range: bool,
+        pub cadence_fits_default_window: bool,
+        pub has_display: bool,
+        pub argv_tokens: usize,
+        pub seam_components: usize,
+        pub truncated: bool,
+    }
+
+    /// Digest `plan` against the default liveness window.
+    /// Token/component counting is capped at
+    /// [`MAX_PLAN_DIGEST_ITEMS`]; a forged plan with a
+    /// flood of tokens reports `truncated` instead of
+    /// walking unbounded input.
+    pub fn digest_producer_plan(plan: &ProducerPlan) -> ProducerPlanDigest {
+        let argv_tokens = plan.argv.len().min(MAX_PLAN_DIGEST_ITEMS);
+        let seam_components = plan
+            .seam_path
+            .components()
+            .take(MAX_PLAN_DIGEST_ITEMS)
+            .count();
+        ProducerPlanDigest {
+            watch_secs: plan.watch_secs,
+            watch_in_range: (MIN_WATCH_SECS..=MAX_WATCH_SECS).contains(&plan.watch_secs),
+            cadence_fits_default_window: plan_watch_cadence(plan.watch_secs, DEFAULT_MAX_AGE_SECS)
+                .fits(),
+            has_display: plan.display.is_some(),
+            argv_tokens,
+            seam_components,
+            truncated: plan.argv.len() > MAX_PLAN_DIGEST_ITEMS
+                || seam_components >= MAX_PLAN_DIGEST_ITEMS,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::path::PathBuf;
+
+        #[test]
+        fn cadence_plan_names_each_refusal_and_fit() {
+            assert_eq!(
+                plan_watch_cadence(15, DEFAULT_MAX_AGE_SECS),
+                WatchCadencePlan::Fits {
+                    checks_per_window: 16,
+                    worst_stamp_age_secs: 75,
+                }
+            );
+            assert!(plan_watch_cadence(MAX_WATCH_SECS, MAX_MAX_AGE_SECS).fits());
+            assert_eq!(
+                plan_watch_cadence(MIN_WATCH_SECS - 1, DEFAULT_MAX_AGE_SECS),
+                WatchCadencePlan::WatchTooFast {
+                    watch_secs: MIN_WATCH_SECS - 1
+                }
+            );
+            assert_eq!(
+                plan_watch_cadence(0, DEFAULT_MAX_AGE_SECS),
+                WatchCadencePlan::WatchTooFast { watch_secs: 0 }
+            );
+            assert_eq!(
+                plan_watch_cadence(u64::MAX, u64::MAX),
+                WatchCadencePlan::WatchTooSlow {
+                    watch_secs: u64::MAX
+                }
+            );
+            assert_eq!(
+                plan_watch_cadence(15, MAX_MAX_AGE_SECS + 1),
+                WatchCadencePlan::MaxAgeTooLarge {
+                    max_age_secs: MAX_MAX_AGE_SECS + 1
+                }
+            );
+            assert_eq!(
+                plan_watch_cadence(MAX_WATCH_SECS, 60),
+                WatchCadencePlan::WindowTooTight {
+                    worst_stamp_age_secs: 180,
+                    max_age_secs: 60,
+                }
+            );
+        }
+
+        #[test]
+        fn plan_digest_counts_without_echo_and_caps_flood() {
+            let plan = ProducerPlan {
+                seam_path: PathBuf::from("/home/u/.config/crabby/applets/foreground-app.txt"),
+                watch_secs: 15,
+                display: Some(":0".into()),
+                argv: vec!["crabby-wm".into(), "--watch-secs".into(), "15".into()],
+            };
+            let digest = digest_producer_plan(&plan);
+            assert!(digest.watch_in_range);
+            assert!(digest.cadence_fits_default_window);
+            assert!(digest.has_display);
+            assert_eq!(digest.argv_tokens, 3);
+            assert_eq!(digest.seam_components, 7);
+            assert!(!digest.truncated);
+
+            let forged = ProducerPlan {
+                seam_path: PathBuf::from("/".to_owned() + &"a/".repeat(10_000)),
+                watch_secs: u64::MAX,
+                display: None,
+                argv: vec!["x".repeat(1_000); 100_000],
+            };
+            let digest = digest_producer_plan(&forged);
+            assert!(!digest.watch_in_range);
+            assert!(!digest.cadence_fits_default_window);
+            assert_eq!(digest.argv_tokens, MAX_PLAN_DIGEST_ITEMS);
+            assert_eq!(digest.seam_components, MAX_PLAN_DIGEST_ITEMS);
+            assert!(digest.truncated);
+        }
+    }
+}
