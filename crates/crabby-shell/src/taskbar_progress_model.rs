@@ -934,3 +934,362 @@ mod scope_tests {
         assert!(m.stalled_windows(10 + STALE_AFTER_SECS + 1, 30).is_empty());
     }
 }
+
+// ---------------------------------------------------------------- scope: batch validation, expiry/reconcile plans, ranking
+
+/// One not-yet-reported progress update, for validating a
+/// batch (e.g. replayed from a session restore) before any
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReportDraft {
+    pub window_id: u64,
+    pub app_id: String,
+    pub state: ProgressState,
+    pub fraction: f32,
+}
+
+/// Per-draft outcome of [`TaskbarProgress::validate_batch`],
+/// in input order. Only `Accept`/`Clear` drafts should be
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReportVerdict {
+    Accept,
+    /// `ProgressState::None`: applying it clears the window.
+    Clear,
+    /// An earlier draft for the same window; the last draft
+    /// for a window wins, like sequential reports would.
+    DuplicateSuperseded,
+    InvalidAppId,
+    InvalidFraction,
+    WindowOwnedByOtherApp,
+    CapacityFull,
+}
+
+/// Most drafts judged in one batch; drafts past this are
+/// refused `CapacityFull` unjudged, so a hostile replay file
+pub const MAX_REPORT_BATCH: usize = MAX_TRACKED_WINDOWS * 2;
+/// Most live window ids scanned by one reconcile plan.
+pub const MAX_RECONCILE_IDS: usize = MAX_TRACKED_WINDOWS * 8;
+
+/// One window in attention order, for a progress flyout
+/// listing windows rather than apps.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RankedWindow {
+    pub window_id: u64,
+    pub app_id: String,
+    pub state: ProgressState,
+    pub percent: u32,
+    pub eta_secs: Option<f64>,
+    /// Seconds until this report expires without a refresh,
+    /// clamped to `0..=limit` (0 = already stale).
+    pub stale_in_secs: i64,
+}
+
+/// Plan for reconciling tracked windows against the set of
+/// windows the compositor says are still alive.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WindowReconcilePlan {
+    /// Tracked windows no longer alive: drop their reports.
+    pub close: Vec<u64>,
+    /// Tracked windows confirmed alive.
+    pub keep: usize,
+    /// Alive windows with no progress report (normal; most
+    /// windows never report). Deduplicated, sorted.
+    pub unknown_live: Vec<u64>,
+    /// The live-id list exceeded `MAX_RECONCILE_IDS` and
+    /// only the first ids were scanned, so `close` may name
+    pub truncated: bool,
+}
+
+impl WindowProgress {
+    fn stale_limit(&self) -> i64 {
+        if self.state == ProgressState::Indeterminate {
+            INDETERMINATE_STALE_SECS
+        } else {
+            STALE_AFTER_SECS
+        }
+    }
+
+    /// Seconds until expiry without a refresh, clamped to
+    /// `0..=limit`: a future-dated stamp does not buy extra
+    pub fn stale_in_secs(&self, now_unix: i64) -> i64 {
+        if self.is_stale(now_unix) {
+            return 0;
+        }
+        let limit = self.stale_limit();
+        let age = now_unix.saturating_sub(self.updated_unix);
+        limit.saturating_sub(age).clamp(0, limit)
+    }
+}
+
+impl TaskbarProgress {
+    /// Judge a batch of drafts against the current model
+    /// without applying any of them. The last draft per
+    pub fn validate_batch(&self, drafts: &[ReportDraft], now_unix: i64) -> Vec<ReportVerdict> {
+        let judged = drafts.len().min(MAX_REPORT_BATCH);
+        let mut last_index: BTreeMap<u64, usize> = BTreeMap::new();
+        for (i, draft) in drafts.iter().take(judged).enumerate() {
+            last_index.insert(draft.window_id, i);
+        }
+        let mut verdicts = Vec::with_capacity(drafts.len());
+        let mut accepted_new: std::collections::BTreeSet<u64> = Default::default();
+        for (i, draft) in drafts.iter().enumerate() {
+            if i >= judged {
+                verdicts.push(ReportVerdict::CapacityFull);
+                continue;
+            }
+            if last_index.get(&draft.window_id) != Some(&i) {
+                verdicts.push(ReportVerdict::DuplicateSuperseded);
+                continue;
+            }
+            if !valid_app_id(&draft.app_id) {
+                verdicts.push(ReportVerdict::InvalidAppId);
+                continue;
+            }
+            if let Some(existing) = self.windows.get(&draft.window_id) {
+                if existing.app_id != draft.app_id
+                    && (draft.state == ProgressState::None || !existing.is_stale(now_unix))
+                {
+                    verdicts.push(ReportVerdict::WindowOwnedByOtherApp);
+                    continue;
+                }
+            }
+            if draft.state == ProgressState::None {
+                verdicts.push(ReportVerdict::Clear);
+                continue;
+            }
+            if draft.state.is_determinate() && !draft.fraction.is_finite() {
+                verdicts.push(ReportVerdict::InvalidFraction);
+                continue;
+            }
+            if !self.windows.contains_key(&draft.window_id)
+                && self.windows.len().saturating_add(accepted_new.len()) >= MAX_TRACKED_WINDOWS
+            {
+                verdicts.push(ReportVerdict::CapacityFull);
+                continue;
+            }
+            if !self.windows.contains_key(&draft.window_id) {
+                accepted_new.insert(draft.window_id);
+            }
+            verdicts.push(ReportVerdict::Accept);
+        }
+        verdicts
+    }
+
+    /// Window ids `expire_stale(now)` would remove, sorted,
+    /// without removing them (preview/logging).
+    pub fn plan_expire(&self, now_unix: i64) -> Vec<u64> {
+        self.windows
+            .values()
+            .filter(|w| w.is_stale(now_unix))
+            .map(|w| w.window_id)
+            .collect()
+    }
+
+    /// Seconds until the next report expires: 0 when one is
+    /// already stale, `None` when nothing is tracked. Lets a
+    pub fn next_expiry_in_secs(&self, now_unix: i64) -> Option<i64> {
+        self.windows
+            .values()
+            .map(|w| w.stale_in_secs(now_unix))
+            .min()
+    }
+
+    /// Reconcile tracked windows against the compositor's
+    /// live-window set. Duplicate live ids count once; the
+    pub fn reconcile_plan(&self, live_ids: &[u64]) -> WindowReconcilePlan {
+        let truncated = live_ids.len() > MAX_RECONCILE_IDS;
+        let live: std::collections::BTreeSet<u64> =
+            live_ids.iter().take(MAX_RECONCILE_IDS).copied().collect();
+        let mut plan = WindowReconcilePlan {
+            truncated,
+            ..WindowReconcilePlan::default()
+        };
+        for id in self.windows.keys() {
+            if live.contains(id) {
+                plan.keep += 1;
+            } else {
+                plan.close.push(*id);
+            }
+        }
+        plan.unknown_live = live
+            .into_iter()
+            .filter(|id| !self.windows.contains_key(id))
+            .collect();
+        plan
+    }
+
+    /// Windows in attention order: state priority first
+    /// (error, then paused, then normal, then
+    pub fn ranked_windows(&self, now_unix: i64, limit: usize) -> Vec<RankedWindow> {
+        let limit = limit.min(MAX_TRACKED_WINDOWS);
+        let mut ranked: Vec<RankedWindow> = self
+            .windows
+            .values()
+            .map(|w| RankedWindow {
+                window_id: w.window_id,
+                app_id: w.app_id.clone(),
+                state: w.state,
+                percent: w.percent(),
+                eta_secs: w.eta_secs(now_unix),
+                stale_in_secs: w.stale_in_secs(now_unix),
+            })
+            .collect();
+        ranked.sort_by(|a, b| {
+            b.state
+                .priority()
+                .cmp(&a.state.priority())
+                .then(a.percent.cmp(&b.percent))
+                .then(a.window_id.cmp(&b.window_id))
+        });
+        ranked.truncate(limit);
+        ranked
+    }
+}
+
+#[cfg(test)]
+mod batch_scope_tests {
+    use super::*;
+
+    fn draft(window_id: u64, app_id: &str, state: ProgressState, fraction: f32) -> ReportDraft {
+        ReportDraft {
+            window_id,
+            app_id: app_id.to_string(),
+            state,
+            fraction,
+        }
+    }
+
+    #[test]
+    fn validate_batch_last_wins_and_mirrors_report_checks() {
+        let mut m = TaskbarProgress::new();
+        m.report(1, "files", ProgressState::Normal, 0.5, None, 100)
+            .unwrap();
+        let drafts = vec![
+            draft(2, "mail", ProgressState::Normal, 0.1),
+            draft(2, "mail", ProgressState::Normal, 0.2),
+            draft(3, "", ProgressState::Normal, 0.5),
+            draft(4, "mail", ProgressState::Normal, f32::NAN),
+            draft(1, "mail", ProgressState::Normal, 0.9),
+            draft(1, "files", ProgressState::None, 0.0),
+            draft(5, "mail", ProgressState::Indeterminate, f32::NAN),
+        ];
+        // Window 1 appears twice: the foreign draft is
+        // superseded by the owner's clear, so no hijack
+        // verdict; indeterminate fractions are ignored.
+        assert_eq!(
+            m.validate_batch(&drafts, 100),
+            vec![
+                ReportVerdict::DuplicateSuperseded,
+                ReportVerdict::Accept,
+                ReportVerdict::InvalidAppId,
+                ReportVerdict::InvalidFraction,
+                ReportVerdict::DuplicateSuperseded,
+                ReportVerdict::Clear,
+                ReportVerdict::Accept,
+            ]
+        );
+        // Foreign clear of a live window is refused, and
+        // validation applied nothing.
+        assert_eq!(
+            m.validate_batch(&[draft(1, "mail", ProgressState::None, 0.0)], 100),
+            vec![ReportVerdict::WindowOwnedByOtherApp]
+        );
+        assert_eq!(m.len(), 1);
+        assert!(m.validate_batch(&[], 100).is_empty());
+    }
+
+    #[test]
+    fn validate_batch_capacity_counts_batch_and_caps_scan() {
+        let mut m = TaskbarProgress::new();
+        for i in 0..(MAX_TRACKED_WINDOWS as u64 - 1) {
+            m.report(i, "files", ProgressState::Normal, 0.5, None, 0)
+                .unwrap();
+        }
+        let drafts = vec![
+            draft(10_000, "mail", ProgressState::Normal, 0.1),
+            draft(10_001, "mail", ProgressState::Normal, 0.1),
+            draft(0, "files", ProgressState::Normal, 0.9),
+        ];
+        assert_eq!(
+            m.validate_batch(&drafts, 0),
+            vec![
+                ReportVerdict::Accept,
+                ReportVerdict::CapacityFull,
+                ReportVerdict::Accept,
+            ]
+        );
+        // Past the batch cap, drafts refuse unjudged.
+        let huge: Vec<ReportDraft> = (0..MAX_REPORT_BATCH as u64 + 3)
+            .map(|i| draft(i, "mail", ProgressState::Normal, 0.1))
+            .collect();
+        let verdicts = TaskbarProgress::new().validate_batch(&huge, 0);
+        assert_eq!(verdicts.len(), MAX_REPORT_BATCH + 3);
+        assert!(verdicts[MAX_REPORT_BATCH..]
+            .iter()
+            .all(|v| *v == ReportVerdict::CapacityFull));
+    }
+
+    #[test]
+    fn expiry_plan_and_next_expiry() {
+        let mut m = TaskbarProgress::new();
+        assert_eq!(m.next_expiry_in_secs(0), None);
+        assert!(m.plan_expire(0).is_empty());
+        m.report(1, "files", ProgressState::Normal, 0.5, None, 0)
+            .unwrap();
+        m.report(2, "mail", ProgressState::Indeterminate, 0.0, None, 0)
+            .unwrap();
+        // Indeterminate expires first, in 30s.
+        assert_eq!(m.next_expiry_in_secs(0), Some(INDETERMINATE_STALE_SECS));
+        assert_eq!(m.window(1).unwrap().stale_in_secs(0), STALE_AFTER_SECS);
+        assert_eq!(m.plan_expire(INDETERMINATE_STALE_SECS), Vec::<u64>::new());
+        assert_eq!(m.plan_expire(INDETERMINATE_STALE_SECS + 1), vec![2]);
+        assert_eq!(m.next_expiry_in_secs(INDETERMINATE_STALE_SECS + 1), Some(0));
+        // A future-dated stamp does not buy life past the cap.
+        let mut m = TaskbarProgress::new();
+        m.report(1, "files", ProgressState::Normal, 0.5, None, 100)
+            .unwrap();
+        assert_eq!(m.window(1).unwrap().stale_in_secs(0), STALE_AFTER_SECS);
+        assert_eq!(m.window(1).unwrap().stale_in_secs(i64::MIN), 0);
+    }
+
+    #[test]
+    fn reconcile_plan_dedups_and_flags_truncation() {
+        let mut m = TaskbarProgress::new();
+        for id in [1u64, 2, 3] {
+            m.report(id, "files", ProgressState::Normal, 0.5, None, 0)
+                .unwrap();
+        }
+        let plan = m.reconcile_plan(&[3, 2, 2, 9, 7]);
+        assert_eq!(plan.close, vec![1]);
+        assert_eq!(plan.keep, 2);
+        assert_eq!(plan.unknown_live, vec![7, 9]);
+        assert!(!plan.truncated);
+        assert_eq!(m.reconcile_plan(&[]).close, vec![1, 2, 3]);
+        let huge = vec![42u64; MAX_RECONCILE_IDS + 1];
+        let plan = m.reconcile_plan(&huge);
+        assert!(plan.truncated);
+        assert_eq!(plan.unknown_live, vec![42]);
+        assert_eq!(plan.close, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn ranked_windows_attention_order() {
+        let mut m = TaskbarProgress::new();
+        m.report(1, "files", ProgressState::Normal, 0.9, None, 0)
+            .unwrap();
+        m.report(2, "mail", ProgressState::Error, 0.25, None, 0)
+            .unwrap();
+        m.report(3, "files", ProgressState::Paused, 0.5, None, 0)
+            .unwrap();
+        m.report(4, "browser", ProgressState::Indeterminate, 0.0, None, 0)
+            .unwrap();
+        m.report(5, "files", ProgressState::Normal, 1.0, None, 0)
+            .unwrap();
+        let ranked = m.ranked_windows(0, usize::MAX);
+        let ids: Vec<u64> = ranked.iter().map(|r| r.window_id).collect();
+        assert_eq!(ids, vec![2, 3, 1, 5, 4]);
+        assert_eq!(ranked[0].percent, 25);
+        assert_eq!(ranked[0].stale_in_secs, STALE_AFTER_SECS);
+        assert_eq!(m.ranked_windows(0, 2).len(), 2);
+        assert!(m.ranked_windows(0, 0).is_empty());
+    }
+}

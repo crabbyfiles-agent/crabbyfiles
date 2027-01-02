@@ -171,6 +171,36 @@ fn check_timestamp(now: i64) -> Result<()> {
     }
 }
 
+/// One saved search carried by an export file (markdown
+/// sidecar or ENEX extension note), before it is restored
+/// into a store. Ids deliberately do not travel: they are
+/// device-local, so a restored search is allocated a fresh
+/// id in the destination library. Timestamps travel when
+/// the export carries them; `None` means the import time is
+/// used, as with imported notes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportedSavedSearch {
+    pub name: String,
+    pub query: String,
+    pub created_at: Option<i64>,
+    pub updated_at: Option<i64>,
+}
+
+/// What restoring exported saved searches did: the fresh ids
+/// allocated, in export (display) order, and the names that
+/// were skipped because the destination library already has
+/// a saved search with that name (case-insensitive). A skip
+/// never overwrites the existing query; callers report the
+/// skipped names so a differing query is a named loss, not a
+/// silent one. Re-importing the same export is therefore
+/// idempotent for saved searches, unlike notes, which
+/// duplicate by design.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SavedSearchImportOutcome {
+    pub imported_ids: Vec<Id>,
+    pub skipped_existing: Vec<String>,
+}
+
 impl Store {
     pub fn saved_search(&self, id: Id) -> Option<&SavedSearch> {
         self.saved_searches.iter().find(|s| s.id == id)
@@ -194,6 +224,105 @@ impl Store {
             return Err(SavedSearchError::DuplicateName(existing.name.clone()));
         }
         Ok(())
+    }
+
+    /// Judge exported saved searches against every rule the
+    /// store loader applies, without changing the store:
+    /// canonical (trimmed) names/queries, clause-bearing
+    /// bounded queries, no duplicate names within the export
+    /// itself (case-insensitive), sane non-reversed
+    /// timestamps, and the [`MAX_SAVED_SEARCHES`] cap
+    /// counting only records that would actually be added
+    /// (names the library already has are skipped on import,
+    /// so they do not consume cap). Returns the canonical
+    /// records in export order. Importers run this as a
+    /// preflight so a corrupt export refuses the whole
+    /// import before any note or file is touched, matching
+    /// the store loader's corrupt-record refusal.
+    pub fn validate_imported_saved_searches(
+        &self,
+        records: &[ImportedSavedSearch],
+    ) -> Result<Vec<ImportedSavedSearch>> {
+        if records.len() > MAX_SAVED_SEARCHES {
+            return Err(SavedSearchError::TooMany);
+        }
+        let mut canonical = Vec::with_capacity(records.len());
+        let mut seen_keys: Vec<String> = Vec::with_capacity(records.len());
+        let mut additions = 0usize;
+        for record in records {
+            let name = validate_saved_search_name(&record.name)?;
+            let query = validate_saved_search_query(&record.query)?;
+            for at in [record.created_at, record.updated_at].into_iter().flatten() {
+                check_timestamp(at)?;
+            }
+            if let (Some(created), Some(updated)) = (record.created_at, record.updated_at) {
+                if updated < created {
+                    return Err(SavedSearchError::BadTimestamp);
+                }
+            }
+            let key = saved_search_name_key(&name);
+            if seen_keys.contains(&key) {
+                return Err(SavedSearchError::DuplicateName(name));
+            }
+            seen_keys.push(key);
+            if self.saved_search_by_name(&name).is_none() {
+                additions += 1;
+            }
+            canonical.push(ImportedSavedSearch {
+                name,
+                query,
+                created_at: record.created_at,
+                updated_at: record.updated_at,
+            });
+        }
+        if self.saved_searches.len() + additions > MAX_SAVED_SEARCHES {
+            return Err(SavedSearchError::TooMany);
+        }
+        Ok(canonical)
+    }
+
+    /// Restore exported saved searches at the end of the
+    /// display order, in export order. Atomic: the whole
+    /// batch is validated first (see
+    /// [`Store::validate_imported_saved_searches`]), so a
+    /// corrupt, duplicate, clauseless or over-cap batch
+    /// inserts nothing. A name the library already has is
+    /// skipped and reported, never overwritten. This only
+    /// carries name/query/timestamps — it never runs a query
+    /// or counts matches, so importing cannot become a body
+    /// oracle; running/counting stays behind the body grant
+    /// exactly as for searches created in the app.
+    pub fn import_saved_searches(
+        &mut self,
+        records: &[ImportedSavedSearch],
+        now: i64,
+    ) -> Result<SavedSearchImportOutcome> {
+        let canonical = self.validate_imported_saved_searches(records)?;
+        if canonical
+            .iter()
+            .any(|r| r.created_at.is_none() && r.updated_at.is_none())
+        {
+            check_timestamp(now)?;
+        }
+        let mut outcome = SavedSearchImportOutcome::default();
+        for record in canonical {
+            if self.saved_search_by_name(&record.name).is_some() {
+                outcome.skipped_existing.push(record.name);
+                continue;
+            }
+            let created_at = record.created_at.or(record.updated_at).unwrap_or(now);
+            let updated_at = record.updated_at.unwrap_or(created_at).max(created_at);
+            let id = self.alloc_id();
+            self.saved_searches.push(SavedSearch {
+                id,
+                name: record.name,
+                query: record.query,
+                created_at,
+                updated_at,
+            });
+            outcome.imported_ids.push(id);
+        }
+        Ok(outcome)
     }
 
     /// Create a saved search at the end of the display order.
@@ -715,6 +844,90 @@ mod tests {
         };
         assert_eq!(
             full.restore_saved_search(extra, 0),
+            Err(SavedSearchError::TooMany)
+        );
+    }
+
+    #[test]
+    fn import_saved_searches_is_atomic_and_skips_existing_names() {
+        fn record(name: &str, query: &str) -> ImportedSavedSearch {
+            ImportedSavedSearch {
+                name: name.into(),
+                query: query.into(),
+                created_at: Some(1_000),
+                updated_at: Some(1_100),
+            }
+        }
+        let mut store = Store::new();
+        store.create_saved_search("Existing", "#old", NOW).unwrap();
+        // Existing name skipped (query kept), new ones land
+        // in export order with their timestamps.
+        let outcome = store
+            .import_saved_searches(
+                &[
+                    record("existing", "#new"),
+                    record("  Padded name  ", "  #work  "),
+                    ImportedSavedSearch {
+                        name: "No timestamps".into(),
+                        query: "x".into(),
+                        created_at: None,
+                        updated_at: None,
+                    },
+                ],
+                NOW,
+            )
+            .unwrap();
+        assert_eq!(outcome.imported_ids.len(), 2);
+        assert_eq!(outcome.skipped_existing, vec!["existing".to_string()]);
+        assert_eq!(
+            store.saved_search_by_name("Existing").unwrap().query,
+            "#old"
+        );
+        assert_eq!(store.saved_searches[1].name, "Padded name");
+        assert_eq!(store.saved_searches[1].query, "#work");
+        assert_eq!(
+            (
+                store.saved_searches[1].created_at,
+                store.saved_searches[1].updated_at
+            ),
+            (1_000, 1_100)
+        );
+        assert_eq!(store.saved_searches[2].created_at, NOW);
+
+        // Corrupt batches insert nothing: duplicate within
+        // the batch, clauseless query, reversed timestamps.
+        for batch in [
+            vec![record("Dup", "#a"), record("dup", "#b")],
+            vec![record("Fine", "#a"), record("Empty", "-")],
+            vec![ImportedSavedSearch {
+                created_at: Some(2_000),
+                updated_at: Some(1_000),
+                ..record("Backwards", "#a")
+            }],
+        ] {
+            let before = store.saved_searches.len();
+            assert!(store.import_saved_searches(&batch, NOW).is_err());
+            assert_eq!(
+                store.saved_searches.len(),
+                before,
+                "atomic: nothing inserted"
+            );
+        }
+        // Cap counts additions only: a full library can still
+        // re-import its own searches (all skipped), but one
+        // genuinely new name refuses the batch.
+        let mut full = Store::new();
+        for i in 0..MAX_SAVED_SEARCHES {
+            full.create_saved_search(&format!("s{i}"), "x", NOW)
+                .unwrap();
+        }
+        let outcome = full
+            .import_saved_searches(&[record("S0", "y")], NOW)
+            .unwrap();
+        assert!(outcome.imported_ids.is_empty());
+        assert_eq!(outcome.skipped_existing.len(), 1);
+        assert_eq!(
+            full.import_saved_searches(&[record("One more", "y")], NOW),
             Err(SavedSearchError::TooMany)
         );
     }

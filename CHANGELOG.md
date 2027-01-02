@@ -6,6 +6,94 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Release dry run: packaging steps derived from promised assets
+
+AI-assisted. No new dependencies.
+
+- `tools/signing/release-dry-run.py` now derives its packaging
+  steps from the zip asset list promised in the draft release
+  notes instead of hardcoding one arch per platform, so
+  promising another arch of a known platform (macOS x86_64
+  beside arm64, Linux aarch64 beside x86_64) packages it in
+  the dry run without a harness edit. A promised zip with no
+  known packager, a duplicate row, or a non-canonical arch
+  spelling refuses by name. Derivation keeps a completeness
+  floor under the notes: at least one canonical zip per known
+  platform (Linux/macOS/Windows) must be promised, every
+  captured asset-table row must match a known asset shape
+  (canonical platform zip, the versioned setup.exe,
+  `SHA256SUMS.txt`) or refuse by name -- near-zip spellings,
+  other archive shapes, and mistyped non-zip rows included --
+  and a table-shaped row naming an asset in an uncaptured
+  shape (no backticks, missing pipe, asset in a later cell)
+  refuses instead of staying invisible, so a dropped or
+  mistyped asset row cannot pass the dry run green. Stub
+  binaries only; no real macOS/Linux/Windows hardware proof
+  (including no real Intel Mac) is claimed by this.
+
+### Wayland: windows appear on real compositors
+
+AI-assisted. No new dependencies.
+
+- The native Wayland client (`CRABBY_BACKEND=wayland`) sent
+  `xdg_surface` request 3 (`set_window_geometry`) where it
+  meant `ack_configure` (4), so no configure was ever
+  acknowledged and the window never mapped. The mock
+  compositor shared the constant, so tests passed.
+
+### Notes: saved searches travel with markdown/ENEX export
+
+AI-assisted. No new dependencies.
+
+- Whole-library markdown export now writes a
+  `crabby-saved-searches.md` sidecar (front-matter
+  `saved_search:` records in display order) and ENEX export
+  carries saved searches in a "Crabby Saved Searches" marker
+  note (readable ENML list plus a versioned extension
+  element). Importing either restores them with fresh ids
+  under the store-loader rules (unique case-insensitive
+  names, clause-bearing bounded queries, 200 cap, sane
+  timestamps); corrupt, duplicate, clauseless or over-cap
+  record sets refuse the whole import before anything is
+  inserted, names the destination already has are skipped
+  and reported instead of overwritten, and legacy exports
+  without the sidecar/marker import as before. Importing
+  never runs a query, preserving the body-grant split.
+  Folder sync still does not carry saved searches (needs a
+  manifest version with merge rules; documented in the
+  Notes README and `SYNC_DESIGN.md`). The 200 cap is judged
+  in aggregate while accumulating across sidecar files /
+  ENEX marker notes, refusing by name before the running
+  total passes it, and ENEX export status reports the count
+  that actually travelled.
+
+### Explorer: AIFF/AIFC and AVI embedded-metadata editing
+
+AI-assisted. No new dependencies.
+
+- AIFF/AIFC and AVI files gain editable Details-tab metadata
+  through the existing core properties dispatch: AIFF
+  `NAME`/`AUTH`/`ANNO` text chunks read, edited, batch-edited
+  and stripped (embedded `ID3 ` chunks read as fallback and
+  kept in sync on edit; Album/Year/Track/Genre/Composer
+  refuse by name when no ID3 chunk can carry them), and AVI
+  `LIST INFO` tags with the same codes and aliases as WAV,
+  consolidated before `movi`. Preview surfaces AIFF COMM
+  channels/sample rate/bit depth and AVI avih
+  dimensions/whole-number frame rate alongside the tags.
+  Unknown chunks and media bytes are preserved byte-exact,
+  bytes past the declared FORM/RIFF end are carried verbatim
+  outside the container, AVI `idx1` offsets are validated
+  against the actual chunk ids and shifted when absolute
+  (movi-relative left alone; ambiguous/mixed/unvalidatable
+  or over-cap indexes refuse, as does an `idx1` past the
+  declared RIFF end when `movi` would move), and OpenDML
+  AVI rewrites refuse by name — including when the header
+  scan cannot complete, so a marker cannot hide behind a
+  subchunk flood, deep nesting, or a malformed subchunk.
+  VM tests only; real-producer and
+  Windows/macOS proof owed (docs/TESTING_BACKLOG.md).
+
 ### Notes: bounded hostile-input echoes
 
 AI-assisted. No new dependencies.
