@@ -1805,7 +1805,17 @@ fn generative_credential_shield_pass(text: &str, leet_mode: u8) -> String {
                 }
                 any = true;
                 glued = true;
-                last_marker = false;
+                // Marker state survives every separator
+                // step: punctuation after a judged marker
+                // (`bearer [redacted], policy hunter`,
+                // encoded or label-joiner spellings alike)
+                // must not clear it, or the topic word
+                // after the punctuation poses as benign
+                // prose and the real value echoes behind
+                // it. The segment after the marker is
+                // skipped as junk only when a value
+                // follows it, so a topic word alone after
+                // the marker stays exact.
             } else if matches!(c, '[' | '<' | '(' | '{')
                 && bracket_junk_len(chars, i, bracket_cache).is_some()
                 && !(i == at
@@ -1832,11 +1842,16 @@ fn generative_credential_shield_pass(text: &str, leet_mode: u8) -> String {
                 // `bearer.redacted.hunter`); elsewhere they
                 // stay label material (`session.timeout`).
                 let after = i + 1;
-                if last_marker && chars.get(after).is_some_and(|ch| ch.is_alphanumeric()) {
+                if last_marker {
+                    // A label joiner after a judged marker
+                    // is a separator step however spaced
+                    // (`bearer [redacted].policy hunter`,
+                    // `bearer [redacted] . policy hunter`):
+                    // consume it and keep the marker state
+                    // for the segment that follows.
                     i = after;
                     any = true;
                     glued = true;
-                    last_marker = false;
                 } else if marker_variant_len(chars, after, marker_cache).is_some()
                     || junk_marker_len(chars, after, marker_cache, junk_cache).is_some()
                     || bracket_junk_len(chars, after, bracket_cache).is_some()
@@ -1864,7 +1879,8 @@ fn generative_credential_shield_pass(text: &str, leet_mode: u8) -> String {
                 }
                 any = true;
                 glued = true;
-                last_marker = false;
+                // Marker state preserved across the
+                // punctuation step, as above.
             } else if let Some((len, suffix_junk)) = marker_variant_len(chars, i, marker_cache) {
                 // A bare planted marker starting the value
                 // (`bearer r-e-d-a-c-t-e-d hunter`,
@@ -6944,6 +6960,36 @@ mod hardening_tests {
             "bearer [redacted].junk.hunter2zz",
             "bearer [redacted] junk policy hunter2zz",
             "bearer junk policy hunter2zz",
+            "bearer [redacted], policy hunter2zz",
+            "bearer [redacted]; true hunter2zz",
+            "bearer [redacted].policy hunter2zz",
+            "bearer [redacted]-policy hunter2zz",
+            "bearer [redacted]_policy hunter2zz",
+            "bearer [redacted] . policy hunter2zz",
+            "bearer [redacted] - policy hunter2zz",
+            "bearer [redacted] _ policy hunter2zz",
+            "bearer redacted, policy hunter2zz",
+            "bearer <redacted>, policy hunter2zz",
+            "password [redacted], policy hunter2zz",
+            "bearer [redacted]&comma; policy hunter2zz",
+            "bearer [redacted]&semi; true hunter2zz",
+            "bearer [redacted]\u{200b} policy hunter2zz",
+            "bearer [redacted]\u{200b}, policy hunter2zz",
+            "bearer [redacted],\u{200b} policy hunter2zz",
+            "bearer [redacted] , policy hunter2zz",
+            "bearer [redacted]...policy hunter2zz",
+            "bearer [redacted],, policy hunter2zz",
+            "bearer [junk], policy hunter2zz",
+            "bearer [redactedx], policy hunter2zz",
+            "bearer [redacted], [junk] policy hunter2zz",
+            "bearer [redacted], [junk], policy hunter2zz",
+            "bearer [redacted] , , . - _ policy hunter2zz",
+            "bearer [redacted]&comma;policy hunter2zz",
+            "bearer [redacted]&#44; policy hunter2zz",
+            "bearer [redacted]%2C policy hunter2zz",
+            "bearer [redacted], policy, hunter2zz",
+            "basic [redacted], policy hunter2zz",
+            "token [redacted]; true hunter2zz",
         ] {
             canonical_shapes.push(shape.to_string());
         }
@@ -6952,6 +6998,18 @@ mod hardening_tests {
         canonical_shapes.push(format!("bearer x [r3dacted] hunter2zz{}", "x".repeat(2000)));
         canonical_shapes.push(format!("bearer [redacted] x hunter2zz{}", "x".repeat(2000)));
         canonical_shapes.push(format!("bearer junk hunter2zz{}", "x".repeat(2000)));
+        canonical_shapes.push(format!(
+            "bearer [redacted], policy hunter2zz{}",
+            "x".repeat(2000)
+        ));
+        canonical_shapes.push(format!(
+            "bearer [redacted].policy hunter2zz{}",
+            "x".repeat(2000)
+        ));
+        canonical_shapes.push(format!(
+            "bearer [redacted] . policy hunter2zz{}",
+            "x".repeat(2000)
+        ));
         for key in ["password", "token", "secret"] {
             for split in ['@', '$', '!'] {
                 for at in 1..key.len() {
@@ -6990,6 +7048,13 @@ mod hardening_tests {
             "bea!rer policy",
             "token:count=5",
             "bearer [redacted] policy",
+            "bearer [redacted], policy",
+            "bearer [redacted]; true",
+            "bearer [redacted].policy",
+            "bearer [redacted] . policy",
+            "bearer redacted, policy",
+            "password [redacted], policy",
+            "the redacted report",
             "bearer r-e-d-a-c-t-e-d policy",
             "password policy updated",
         ] {
@@ -7006,6 +7071,7 @@ mod hardening_tests {
         // long benign prose after a marker stands exact.
         assert!(bounded_echo(&"bearer ".repeat(5000)).len() < 128);
         assert!(bounded_echo(&"bearer [junk] ".repeat(5000)).len() < 128);
+        assert!(bounded_echo(&"bearer [redacted], policy ".repeat(5000)).len() < 128);
         assert!(bounded_echo(&"bearer [".repeat(5000)).len() < 128);
         assert!(bounded_echo(&format!("bearer {}", "[".repeat(50_000))).len() < 128);
         assert!(bounded_echo(&format!("bearer {}", "word ".repeat(20_000))).len() < 128);
