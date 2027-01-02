@@ -5215,6 +5215,24 @@ fn exif_year_value(doc: &TiffDoc) -> Option<String> {
     None
 }
 
+/// Remove every entry carrying one of `tags` from every IFD
+/// except `keep` (or all IFDs when `keep` is `None`).
+/// Managed tags are only read from their canonical IFD
+/// (IFD0, or the Exif sub-IFD for UserComment/stamps), but
+/// a copy sitting in the IFD0 chain (IFD1), a GPS/interop
+/// sub-IFD, or any other IFD is still a copy of the field
+/// other readers may surface: an edit or strip that claims
+/// the field replaced/removed must not leave it behind.
+/// Unmanaged entries everywhere stay byte-exact.
+fn tiff_purge_managed(doc: &mut TiffDoc, tags: &[u16], keep: Option<usize>) {
+    for (idx, ifd) in doc.ifds.iter_mut().enumerate() {
+        if Some(idx) == keep {
+            continue;
+        }
+        ifd.entries.retain(|e| !tags.contains(&e.tag));
+    }
+}
+
 /// Apply Title/Artist/Year/Comment edits to a parsed EXIF doc.
 fn apply_exif_edits(doc: &mut TiffDoc, edits: &[TagEdit], format: &str) -> PropertiesResult<()> {
     for edit in edits {
@@ -5229,11 +5247,14 @@ fn apply_exif_edits(doc: &mut TiffDoc, edits: &[TagEdit], format: &str) -> Prope
                     // rather than leave a conflicting title.
                     tiff_remove_entry(ifd0, EXIF_TAG_IMAGE_DESCRIPTION);
                 }
+                tiff_purge_managed(
+                    doc,
+                    &[EXIF_TAG_XP_TITLE, EXIF_TAG_IMAGE_DESCRIPTION],
+                    Some(0),
+                );
             }
             (TagField::Title, None) => {
-                let ifd0 = &mut doc.ifds[0];
-                tiff_remove_entry(ifd0, EXIF_TAG_XP_TITLE);
-                tiff_remove_entry(ifd0, EXIF_TAG_IMAGE_DESCRIPTION);
+                tiff_purge_managed(doc, &[EXIF_TAG_XP_TITLE, EXIF_TAG_IMAGE_DESCRIPTION], None);
             }
             (TagField::Artist, Some(value)) => {
                 let ifd0 = &mut doc.ifds[0];
@@ -5243,25 +5264,21 @@ fn apply_exif_edits(doc: &mut TiffDoc, edits: &[TagEdit], format: &str) -> Prope
                 } else {
                     tiff_remove_entry(ifd0, EXIF_TAG_ARTIST);
                 }
+                tiff_purge_managed(doc, &[EXIF_TAG_XP_AUTHOR, EXIF_TAG_ARTIST], Some(0));
             }
             (TagField::Artist, None) => {
-                let ifd0 = &mut doc.ifds[0];
-                tiff_remove_entry(ifd0, EXIF_TAG_XP_AUTHOR);
-                tiff_remove_entry(ifd0, EXIF_TAG_ARTIST);
+                tiff_purge_managed(doc, &[EXIF_TAG_XP_AUTHOR, EXIF_TAG_ARTIST], None);
             }
             (TagField::Comment, Some(value)) => {
                 tiff_set_entry(&mut doc.ifds[0], tiff_xp_entry(EXIF_TAG_XP_COMMENT, value));
-                if let Some(exif) = doc.exif_ifd_index() {
-                    // Drop the stale fallback so it cannot shadow
-                    // or resurrect the comment.
-                    tiff_remove_entry(&mut doc.ifds[exif], EXIF_TAG_USER_COMMENT);
-                }
+                // Drop every other comment spelling wherever
+                // it sits (the Exif-IFD UserComment fallback
+                // included) so none can shadow or resurrect
+                // the comment.
+                tiff_purge_managed(doc, &[EXIF_TAG_XP_COMMENT, EXIF_TAG_USER_COMMENT], Some(0));
             }
             (TagField::Comment, None) => {
-                tiff_remove_entry(&mut doc.ifds[0], EXIF_TAG_XP_COMMENT);
-                if let Some(exif) = doc.exif_ifd_index() {
-                    tiff_remove_entry(&mut doc.ifds[exif], EXIF_TAG_USER_COMMENT);
-                }
+                tiff_purge_managed(doc, &[EXIF_TAG_XP_COMMENT, EXIF_TAG_USER_COMMENT], None);
             }
             (TagField::Year, Some(value)) => {
                 // YYYY[-MM[-DD]], strictly calendar-validated.
@@ -5321,16 +5338,36 @@ fn apply_exif_edits(doc: &mut TiffDoc, edits: &[TagEdit], format: &str) -> Prope
                 let stamp =
                     format!("{year:04}:{month:02}:{day:02} {hour:02}:{minute:02}:{second:02}");
                 let exif = doc.ensure_exif_ifd();
+                // CreateDate is the read fallback for the
+                // same Year: keep an existing copy in step
+                // rather than leaving the old stamp behind
+                // for readers that prefer it.
+                let had_create_date = doc.ifds[exif]
+                    .entries
+                    .iter()
+                    .any(|e| e.tag == EXIF_TAG_CREATE_DATE);
                 tiff_set_entry(
                     &mut doc.ifds[exif],
                     tiff_ascii_entry(EXIF_TAG_DATE_TIME_ORIGINAL, &stamp),
                 );
+                if had_create_date {
+                    tiff_set_entry(
+                        &mut doc.ifds[exif],
+                        tiff_ascii_entry(EXIF_TAG_CREATE_DATE, &stamp),
+                    );
+                }
+                tiff_purge_managed(
+                    doc,
+                    &[EXIF_TAG_DATE_TIME_ORIGINAL, EXIF_TAG_CREATE_DATE],
+                    Some(exif),
+                );
             }
             (TagField::Year, None) => {
-                if let Some(exif) = doc.exif_ifd_index() {
-                    tiff_remove_entry(&mut doc.ifds[exif], EXIF_TAG_DATE_TIME_ORIGINAL);
-                    tiff_remove_entry(&mut doc.ifds[exif], EXIF_TAG_CREATE_DATE);
-                }
+                tiff_purge_managed(
+                    doc,
+                    &[EXIF_TAG_DATE_TIME_ORIGINAL, EXIF_TAG_CREATE_DATE],
+                    None,
+                );
             }
             _ => unreachable!("unsupported JPEG fields refused before EXIF edit"),
         }
@@ -5556,6 +5593,45 @@ pub(crate) fn exif_tiff_fields(tiff: &[u8]) -> Option<Vec<(TagField, String)>> {
         }
     }
     Some(fields)
+}
+
+/// Whether a bare TIFF payload carries any comment entry
+/// with a payload, judged by managed-entry presence across
+/// the whole TIFF graph rather than by a decoded value in
+/// the canonical IFD. A UserComment in an undefined/JIS
+/// charset, a wrong-type XPComment, text after a leading
+/// NUL unit, or a comment tag in the chain/another sub-IFD
+/// all decode to nothing on read, but the bytes are still
+/// a comment a strip must not claim removed while they
+/// survive. `None` when the payload is corrupt or past the
+/// size cap (the caller then attempts the removal and
+/// refuses by name); `Some(false)` only when the graph
+/// parses and no comment entry carries anything past its
+/// charset header / NUL padding.
+pub(crate) fn exif_tiff_has_comment_payload(tiff: &[u8]) -> Option<bool> {
+    if tiff.len() > MAX_WEBP_EXIF_BYTES {
+        return None;
+    }
+    let doc = parse_tiff(tiff).ok()?;
+    Some(doc.ifds.iter().any(|ifd| {
+        ifd.entries.iter().any(|entry| {
+            let payload: &[u8] = match (&entry.data, entry.tag) {
+                (TiffData::Value(bytes), EXIF_TAG_XP_COMMENT) => bytes,
+                (TiffData::Value(bytes), EXIF_TAG_USER_COMMENT) => {
+                    // Past the 8-byte charset code when one is
+                    // present; a shorter value is payload
+                    // itself, however malformed.
+                    if bytes.len() > 8 {
+                        &bytes[8..]
+                    } else {
+                        bytes
+                    }
+                }
+                _ => return false,
+            };
+            payload.iter().any(|b| *b != 0)
+        })
+    }))
 }
 
 /// Whether IFD0 (following sub-IFD pointers) holds any real
@@ -7567,6 +7643,58 @@ fn xmp_namespaces(tags: &[XmlTag]) -> HashMap<String, String> {
     map
 }
 
+/// True when some prefix is declared to two different
+/// namespace URIs and a tag or attribute using that prefix
+/// carries a local name that could be a managed property
+/// (or `rdf:RDF`/`rdf:li`). Judgement is by prefix against
+/// the first declaration, so a redeclaration -- wrong URI
+/// at the root, correct one on an inner element, or the
+/// reverse -- would make the managed/unmanaged call depend
+/// on scope this flat scan does not track. Rather than
+/// guess (and risk a strip claiming a description gone
+/// while it survives under the other declaration, or a
+/// rewrite deleting an unmanaged property), callers treat
+/// the packet as incompletely scanned and refuse rewrites
+/// by name. Redeclaring a prefix to the same URI, and
+/// conflicting declarations for prefixes no managed local
+/// name uses, stay harmless.
+fn xmp_namespace_conflict(tags: &[XmlTag]) -> bool {
+    let mut declared: HashMap<&str, &str> = HashMap::new();
+    let mut conflicting: Vec<&str> = Vec::new();
+    for tag in tags {
+        for (name, value, _, _) in &tag.attrs {
+            if let Some(prefix) = name.strip_prefix("xmlns:") {
+                match declared.get(prefix) {
+                    None => {
+                        declared.insert(prefix, value);
+                    }
+                    Some(first) if *first != value && !conflicting.contains(&prefix) => {
+                        conflicting.push(prefix);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if conflicting.is_empty() {
+        return false;
+    }
+    let managed_local = |local: &str| {
+        local == "RDF" || local == "li" || XMP_MANAGED.iter().any(|(_, _, name)| *name == local)
+    };
+    tags.iter().any(|tag| {
+        let qname_conflicts = |qname: &str| match qname.split_once(':') {
+            Some((prefix, local)) => conflicting.contains(&prefix) && managed_local(local),
+            None => false,
+        };
+        qname_conflicts(&tag.name)
+            || tag
+                .attrs
+                .iter()
+                .any(|(name, _, _, _)| qname_conflicts(name))
+    })
+}
+
 /// For each opening tag, the index of its matching closing tag
 /// (same name, nesting counted), or `None` when it never
 /// closes. One stack pass per name instead of rescanning the
@@ -7820,12 +7948,76 @@ fn xmp_clean_track(value: Option<String>) -> Option<String> {
     value.parse::<u32>().ok().map(|n| n.to_string())
 }
 
+/// True when a value-bearing managed element sits inside
+/// another one (photoshop-mirror inside photoshop-mirror
+/// excepted: both are the same Title/Year fallback). A
+/// wrapper's element value is its inner text, so a nested
+/// description's text is also the wrapper field's value:
+/// seeding a rewrite/strip from the parsed fields would
+/// migrate the nested secret into the wrapper's field and
+/// write it back while claiming the nested property
+/// removed. Legitimate XMP never nests managed properties
+/// (rdf:Alt/Seq/Bag and rdf:li are not managed), so
+/// callers treat the packet as incompletely scanned.
+fn xmp_has_nested_managed(
+    tags: &[XmlTag],
+    namespaces: &HashMap<String, String>,
+    closes: &[Option<usize>],
+    text_len: usize,
+) -> bool {
+    // Stack of open managed intervals (close start,
+    // photoshop mirror), in start order, with running
+    // counts so the nesting check stays O(1) per tag even
+    // under tens of thousands of nested elements.
+    let mut open: Vec<(usize, bool)> = Vec::new();
+    let mut open_non_photoshop = 0usize;
+    for (idx, tag) in tags.iter().enumerate() {
+        if tag.closing {
+            continue;
+        }
+        let Some(field_idx) =
+            XMP_MANAGED[..XMP_VALUE_FIELDS]
+                .iter()
+                .position(|(prefix, uri, local)| {
+                    xmp_qname_is(&tag.name, namespaces, prefix, uri, local)
+                })
+        else {
+            continue;
+        };
+        let photoshop = field_idx >= XMP_PHOTOSHOP_FIRST;
+        while open
+            .last()
+            .is_some_and(|(close_start, _)| *close_start <= tag.start)
+        {
+            if !open.pop().unwrap().1 {
+                open_non_photoshop -= 1;
+            }
+        }
+        let nested = if photoshop {
+            open_non_photoshop > 0
+        } else {
+            !open.is_empty()
+        };
+        if nested {
+            return true;
+        }
+        if !tag.self_closing {
+            let close_start = closes[idx].map_or(text_len, |close_idx| tags[close_idx].start);
+            open.push((close_start, photoshop));
+            if !photoshop {
+                open_non_photoshop += 1;
+            }
+        }
+    }
+    false
+}
+
 /// Managed fields plus the scan-completeness signal from
 /// [`xmp_scan_tags`]: `Some(reason)` means fields past the
 /// stopping point may be missing, so rewrite/strip
 /// callers must refuse instead of trusting the partial set.
 fn xmp_parse_fields(text: &str) -> (PdfXmpFields, Option<&'static str>) {
-    let (tags, incomplete) = xmp_scan_tags(text);
+    let (tags, mut incomplete) = xmp_scan_tags(text);
     let namespaces = xmp_namespaces(&tags);
     let closes = xmp_matching_closes(&tags);
     let mut fields = PdfXmpFields::default();
@@ -7853,6 +8045,40 @@ fn xmp_parse_fields(text: &str) -> (PdfXmpFields, Option<&'static str>) {
             value
         }
     }
+    // A managed element with no matching close, or a
+    // conflicting namespace declaration for a managed
+    // prefix, makes the scan incomplete in the same sense
+    // as the tag cap: the element's true end (or namespace)
+    // is unknowable, so a rewrite excising only its opening
+    // tag would leave its text behind as bare text while
+    // claiming the property replaced or removed. Rewrite
+    // and strip callers refuse on the signal below. The
+    // photoshop mirrors are exempt here: they are read
+    // fallbacks only, and a packet of nested unclosed
+    // Headline elements must still read (linearly) rather
+    // than surface nothing; a WebP/GIF rewrite still
+    // refuses an unclosed mirror in `xmp_rewrite_packet`,
+    // where mirrors are managed removals.
+    if incomplete.is_none() && xmp_namespace_conflict(&tags) {
+        incomplete = Some("conflicting namespace declarations for a managed property");
+    }
+    if incomplete.is_none() && xmp_has_nested_managed(&tags, &namespaces, &closes, text.len()) {
+        incomplete = Some("nested managed XMP elements");
+    }
+    if incomplete.is_none()
+        && tags.iter().enumerate().any(|(idx, tag)| {
+            !tag.closing
+                && !tag.self_closing
+                && closes[idx].is_none()
+                && XMP_MANAGED[..XMP_PHOTOSHOP_FIRST]
+                    .iter()
+                    .any(|(prefix, uri, local)| {
+                        xmp_qname_is(&tag.name, &namespaces, prefix, uri, local)
+                    })
+        })
+    {
+        incomplete = Some("unclosed managed XMP element");
+    }
     // Covered span per field: when an element's raw value is
     // empty and its inner XML contains no `&`, every
     // same-field element nested inside it is empty too (its
@@ -7868,7 +8094,12 @@ fn xmp_parse_fields(text: &str) -> (PdfXmpFields, Option<&'static str>) {
     // covered span cannot prove empty (a trackNumber whose
     // raw value is present but not a bare integer, nested
     // repeatedly): past the cap, element forms are skipped
-    // and attribute forms still apply.
+    // and attribute forms still apply, but the skip is
+    // reported as an incomplete scan -- a budget-skipped
+    // element could be the very property a strip claims to
+    // remove (nested managed wrappers around a long
+    // description), so rewrite/strip callers must refuse
+    // instead of trusting the partial field set.
     let mut covered_until = [0usize; XMP_VALUE_FIELDS];
     let mut value_work_remaining = text.len().saturating_mul(8).saturating_add(64 * 1024);
     for (idx, tag) in tags.iter().enumerate() {
@@ -7897,6 +8128,9 @@ fn xmp_parse_fields(text: &str) -> (PdfXmpFields, Option<&'static str>) {
             let close_start = closes[idx].map_or(text.len(), |close_idx| tags[close_idx].start);
             let inner = &text[tag.end..close_start];
             if inner.len() > value_work_remaining {
+                if incomplete.is_none() {
+                    incomplete = Some("managed element values past the scan work budget");
+                }
                 continue;
             }
             value_work_remaining -= inner.len();
@@ -8070,7 +8304,9 @@ fn xmp_fresh_packet(fields: &PdfXmpFields) -> String {
 
 /// Rewrite a packet's managed properties to `fields`, preserving
 /// every other byte. Non-RDF packets become a fresh valid packet.
-/// `None` when the tag scan is incomplete: excising only the
+/// `None` when the tag scan is incomplete (including an
+/// unclosed managed element or conflicting namespace
+/// declarations for a managed prefix): excising only the
 /// managed properties the partial scan saw could leave a stale
 /// copy behind (or insert inside an unterminated comment), so
 /// the caller refuses by name instead.
@@ -8080,11 +8316,32 @@ fn xmp_rewrite_packet(
     strip_photoshop_mirrors: bool,
 ) -> Option<String> {
     let (tags, incomplete) = xmp_scan_tags(text);
-    if incomplete.is_some() {
+    if incomplete.is_some() || xmp_namespace_conflict(&tags) {
         return None;
     }
     let namespaces = xmp_namespaces(&tags);
     let closes = xmp_matching_closes(&tags);
+    // A managed element with no matching close has no
+    // knowable end: excising only its opening tag would
+    // leave its text as bare text in the output while the
+    // rewrite claims the property replaced or removed.
+    // Refuse (the caller names it) instead. Attribute forms
+    // on an unclosed element stay removable: their span is
+    // exact regardless of the element's end.
+    if tags.iter().enumerate().any(|(idx, tag)| {
+        !tag.closing
+            && !tag.self_closing
+            && closes[idx].is_none()
+            && xmp_is_managed(&tag.name, &namespaces, strip_photoshop_mirrors)
+    }) {
+        return None;
+    }
+    // Nested managed elements would migrate the inner
+    // property's text into the wrapper field's seeded
+    // value (see `xmp_has_nested_managed`).
+    if xmp_has_nested_managed(&tags, &namespaces, &closes, text.len()) {
+        return None;
+    }
     let rdf_qname = tags
         .iter()
         .find(|tag| !tag.closing && xmp_qname_is(&tag.name, &namespaces, "rdf", XMP_NS_RDF, "RDF"))
@@ -8126,7 +8383,11 @@ fn xmp_rewrite_packet(
             cleaned.insert_str(at, &xmp_description(fields));
             Some(cleaned)
         }
-        None => Some(xmp_fresh_packet(fields)),
+        // An RDF element that never closes is malformed,
+        // not a non-RDF packet: replacing it with a fresh
+        // packet would silently discard every unknown
+        // property it carries. Refuse instead.
+        None => None,
     }
 }
 
@@ -8215,8 +8476,10 @@ fn xmp_stamp_time_plausible(stamp: &str) -> bool {
 /// (xmpDM:releaseDate / photoshop:DateCreated fallbacks) and
 /// the xmpDM album/trackNumber/genre/composer set. `None`
 /// when the packet is not UTF-8, past the size cap, or
-/// cannot be scanned completely (tag cap / unterminated
-/// comment, CDATA, processing instruction or tag).
+/// cannot be scanned completely (tag cap, unterminated
+/// comment/CDATA/processing instruction/tag, unclosed
+/// managed element, conflicting namespace declarations, or
+/// element values past the scan work budget).
 pub(crate) fn xmp_packet_fields(packet: &[u8]) -> Option<Vec<(TagField, String)>> {
     if packet.len() > MAX_XMP_PACKET_BYTES {
         return None;
@@ -14063,7 +14326,7 @@ mod tests {
     }
 
     #[test]
-    fn chief0541_xmp_namespaces_first_wins_and_matching_closes() {
+    fn chief0541_xmp_namespaces_indexed_and_matching_closes() {
         // Matching-close stack: nested same-name, unmatched
         // close ignored, self-closing never matches.
         let (tags, incomplete) = xmp_scan_tags("<a><a></a></b><a/>");
@@ -14073,9 +14336,9 @@ mod tests {
             vec![None, Some(2), None, None, None]
         );
 
-        // Thousands of distinct prefixes plus a later hostile
-        // redeclaration of dc: the first declaration wins, so
-        // the creator after the redeclaration is still managed.
+        // Thousands of distinct prefixes: namespace lookup
+        // is indexed, so managed fields still resolve
+        // without rescanning the declaration list per tag.
         let mut packet = String::from(
             "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" \
              xmlns:dc=\"http://purl.org/dc/elements/1.1/\"",
@@ -14084,21 +14347,46 @@ mod tests {
             packet.push_str(&format!(" xmlns:p{i}=\"urn:{i}\""));
         }
         packet.push_str(
-            "></dc:title><dc:title>Real</dc:title>             <dc:description>outer<dc:description>inner</dc:description>tail</dc:description>             <rdf:Description xmlns:dc=\"urn:wrong\">             <dc:creator><rdf:Seq><rdf:li>Ann</rdf:li><rdf:li>Bob</rdf:li></rdf:Seq></dc:creator>             </rdf:Description></rdf:RDF>",
+            "><dc:title>Real</dc:title>             <dc:creator><rdf:Seq><rdf:li>Ann</rdf:li><rdf:li>Bob</rdf:li></rdf:Seq></dc:creator>             </rdf:RDF>",
         );
         let (fields, incomplete) = xmp_parse_fields(&packet);
         assert_eq!(incomplete, None);
         assert_eq!(fields.title.as_deref(), Some("Real"));
-        assert_eq!(fields.description.as_deref(), Some("outerinnertail"));
         assert_eq!(fields.creator.as_deref(), Some("Ann, Bob"));
 
-        // Unclosed managed element in a rewrite: only its
-        // opening tag is removed, the text stays (old depth
-        // scan fell back to the opening tag's end).
+        // A hostile redeclaration of dc to a different URI
+        // makes the scan incomplete instead of letting the
+        // first declaration silently win: the flat scan
+        // cannot judge which declaration scopes a managed
+        // element, so rewrite/strip callers refuse by name.
+        let packet = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" \
+                      xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\
+                      <rdf:Description xmlns:dc=\"urn:wrong\">\
+                      <dc:creator>Ann</dc:creator></rdf:Description></rdf:RDF>";
+        let (_, incomplete) = xmp_parse_fields(packet);
+        assert_eq!(
+            incomplete,
+            Some("conflicting namespace declarations for a managed property")
+        );
+
+        // Nested managed elements are likewise incomplete:
+        // the wrapper's value is its inner text, so seeding
+        // a rewrite from the parsed fields would migrate
+        // the inner property's text into the wrapper field.
+        let packet = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" \
+                      xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\
+                      <dc:description>outer<dc:description>inner</dc:description>tail</dc:description></rdf:RDF>";
+        let (_, incomplete) = xmp_parse_fields(packet);
+        assert_eq!(incomplete, Some("nested managed XMP elements"));
+
+        // Unclosed managed element in a rewrite: the
+        // rewrite refuses instead of removing only its
+        // opening tag and leaving its text as bare text
+        // beside the inserted value.
         let packet = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" \
                       xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\
                       <dc:title>KeepMe</rdf:RDF>";
-        let rewritten = xmp_rewrite_packet(
+        assert!(xmp_rewrite_packet(
             packet,
             &PdfXmpFields {
                 title: Some("New".to_string()),
@@ -14106,10 +14394,9 @@ mod tests {
             },
             false,
         )
-        .unwrap();
-        assert!(rewritten.contains("KeepMe"), "{rewritten}");
-        assert!(rewritten.contains("New"), "{rewritten}");
-        assert!(!rewritten.contains("<dc:title>KeepMe"), "{rewritten}");
+        .is_none());
+        let (_, incomplete) = xmp_parse_fields(packet);
+        assert_eq!(incomplete, Some("unclosed managed XMP element"));
     }
 
     #[test]

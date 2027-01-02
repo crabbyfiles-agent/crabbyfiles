@@ -1228,3 +1228,337 @@ mod switch_plan_occupancy_tests {
         assert!(m.switch_plan(1).truncated);
     }
 }
+
+// ---------------------------------------------------------------- window search / urgent planners
+//
+// Additive, non-visual planners over the model: ranked window
+// search and where focus-next-urgent would land. Pure reads; results carry ids/indices and counts only, never
+// window titles or app text, scans are bounded, duplicate
+// reports collapse, and invalid input fails closed.
+
+/// Most hits one window search returns.
+pub const MAX_WINDOW_SEARCH_RESULTS: usize = 64;
+const MAX_WINDOW_QUERY_CHARS: usize = 64;
+const MAX_WINDOW_TEXT_PROBE_CHARS: usize = 256;
+
+fn window_query_key(query: &str) -> Option<String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().take(MAX_WINDOW_QUERY_CHARS + 1).count() > MAX_WINDOW_QUERY_CHARS
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
+fn window_text_key(text: &str) -> (String, bool) {
+    let capped: String = text.chars().take(MAX_WINDOW_TEXT_PROBE_CHARS).collect();
+    let truncated =
+        text.chars().take(MAX_WINDOW_TEXT_PROBE_CHARS + 1).count() > MAX_WINDOW_TEXT_PROBE_CHARS;
+    (capped.to_ascii_lowercase(), truncated)
+}
+
+/// How one window search hit matched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowMatchKind {
+    ExactTitle,
+    ExactApp,
+    TitlePrefix,
+    AppPrefix,
+    TitleContains,
+    AppContains,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowSearchHit {
+    pub id: u64,
+    /// Resident workspace index; `None` for sticky windows
+    /// (`sticky` distinguishes them from orphans).
+    pub workspace: Option<usize>,
+    pub sticky: bool,
+    pub urgent: bool,
+    pub minimized: bool,
+    pub match_kind: WindowMatchKind,
+    pub score: u8,
+}
+
+/// Ranked window search result: ids only, the query and the
+/// matched titles are never echoed back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceWindowSearch {
+    pub hits: Vec<WindowSearchHit>,
+    pub scanned: usize,
+    pub duplicate_reports: usize,
+    pub truncated: bool,
+    /// Empty/overlong/control query, or a zero limit.
+    pub refused: bool,
+}
+
+/// Why a focus-next-urgent plan has no target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UrgentFocusRefusal {
+    NoUrgentWindows,
+    OnlyFocusedWindowUrgent,
+}
+
+impl UrgentFocusRefusal {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UrgentFocusRefusal::NoUrgentWindows => "no-urgent-windows",
+            UrgentFocusRefusal::OnlyFocusedWindowUrgent => "only-focused-window-urgent",
+        }
+    }
+}
+
+/// Where focusing the next urgent window would land: the most
+/// recently focused urgent window other than the focused one
+/// (MRU order first, then model order for windows the MRU
+/// does not know).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UrgentFocusPlan {
+    pub target: Option<u64>,
+    pub workspace: Option<usize>,
+    pub sticky: bool,
+    pub urgent_total: usize,
+    pub refusal: Option<UrgentFocusRefusal>,
+    pub truncated: bool,
+}
+
+impl UrgentFocusPlan {
+    pub fn summary(&self) -> String {
+        match self.refusal {
+            Some(refusal) => format!("focus next urgent refused: {}", refusal.as_str()),
+            None => format!(
+                "focus next urgent: {} urgent window(s){}",
+                self.urgent_total,
+                if self.truncated { " (truncated)" } else { "" }
+            ),
+        }
+    }
+}
+
+impl WorkspaceManager {
+    /// Ranked search over window titles/apps. Duplicate window
+    /// reports count once; orphans are searchable but report
+    /// no workspace, never masquerading as sticky.
+    pub fn search_windows(&self, query: &str, limit: usize) -> WorkspaceWindowSearch {
+        let mut out = WorkspaceWindowSearch {
+            hits: Vec::new(),
+            scanned: 0,
+            duplicate_reports: 0,
+            truncated: self.wm.windows.len() > MAX_WORKSPACE_SCAN,
+            refused: false,
+        };
+        let Some(needle) = window_query_key(query) else {
+            out.refused = true;
+            return out;
+        };
+        if limit == 0 {
+            out.refused = true;
+            return out;
+        }
+        let mut seen_ids: std::collections::BTreeSet<u64> = Default::default();
+        for w in self.wm.windows.iter().take(MAX_WORKSPACE_SCAN) {
+            out.scanned += 1;
+            if !seen_ids.insert(w.id) {
+                out.duplicate_reports = out.duplicate_reports.saturating_add(1);
+                continue;
+            }
+            let (title_key, title_truncated) = window_text_key(&w.title);
+            let (app_key, app_truncated) = window_text_key(&w.app);
+            out.truncated |= title_truncated || app_truncated;
+            let matched = if title_key == needle {
+                Some((WindowMatchKind::ExactTitle, 100))
+            } else if app_key == needle {
+                Some((WindowMatchKind::ExactApp, 90))
+            } else if title_key.starts_with(&needle) {
+                Some((WindowMatchKind::TitlePrefix, 80))
+            } else if app_key.starts_with(&needle) {
+                Some((WindowMatchKind::AppPrefix, 70))
+            } else if title_key.contains(&needle) {
+                Some((WindowMatchKind::TitleContains, 50))
+            } else if app_key.contains(&needle) {
+                Some((WindowMatchKind::AppContains, 40))
+            } else {
+                None
+            };
+            if let Some((match_kind, score)) = matched {
+                out.hits.push(WindowSearchHit {
+                    id: w.id,
+                    workspace: if w.sticky {
+                        None
+                    } else {
+                        self.workspace_index(w.workspace)
+                    },
+                    sticky: w.sticky,
+                    urgent: w.urgent,
+                    minimized: w.state == WindowState::Minimized,
+                    match_kind,
+                    score,
+                });
+            }
+        }
+        // Rank, then urgent first, then id for determinism.
+        out.hits.sort_by_key(|hit| {
+            (
+                std::cmp::Reverse(hit.score),
+                std::cmp::Reverse(hit.urgent),
+                hit.id,
+            )
+        });
+        out.hits.truncate(limit.min(MAX_WINDOW_SEARCH_RESULTS));
+        out
+    }
+
+    /// Plan (do not perform) focusing the next urgent window.
+    pub fn plan_focus_next_urgent(&self) -> UrgentFocusPlan {
+        let truncated =
+            self.wm.windows.len() > MAX_WORKSPACE_SCAN || self.wm.mru.len() > MAX_WORKSPACE_SCAN;
+        let mut by_id: std::collections::HashMap<u64, &crabby_wm::Window> = Default::default();
+        let mut urgent_total = 0usize;
+        for w in self.wm.windows.iter().take(MAX_WORKSPACE_SCAN) {
+            if by_id.insert(w.id, w).is_none() && w.urgent {
+                urgent_total = urgent_total.saturating_add(1);
+            }
+        }
+        let mut plan = UrgentFocusPlan {
+            target: None,
+            workspace: None,
+            sticky: false,
+            urgent_total,
+            refusal: None,
+            truncated,
+        };
+        if urgent_total == 0 {
+            plan.refusal = Some(UrgentFocusRefusal::NoUrgentWindows);
+            return plan;
+        }
+        let focused = self.wm.focused;
+        let mut seen: std::collections::BTreeSet<u64> = Default::default();
+        // MRU order first, then model order for the rest.
+        let ordered = self.wm.mru.iter().take(MAX_WORKSPACE_SCAN).copied().chain(
+            self.wm
+                .windows
+                .iter()
+                .take(MAX_WORKSPACE_SCAN)
+                .map(|w| w.id),
+        );
+        for id in ordered {
+            if !seen.insert(id) || Some(id) == focused {
+                continue;
+            }
+            if let Some(w) = by_id.get(&id) {
+                if w.urgent {
+                    plan.target = Some(id);
+                    plan.sticky = w.sticky;
+                    plan.workspace = if w.sticky {
+                        None
+                    } else {
+                        self.workspace_index(w.workspace)
+                    };
+                    return plan;
+                }
+            }
+        }
+        plan.refusal = Some(UrgentFocusRefusal::OnlyFocusedWindowUrgent);
+        plan
+    }
+}
+
+#[cfg(test)]
+mod search_urgent_tests {
+    use super::*;
+
+    fn manager() -> WorkspaceManager {
+        let mut m = WorkspaceManager::new(4);
+        m.add_window(101, "Quarterly report", "writer", Some(0));
+        m.add_window(102, "Terminal", "term", Some(0));
+        m.add_window(103, "Report viewer", "viewer", Some(2));
+        m.add_window(104, "Notes", "notes", None); // sticky
+        m.focus(102);
+        m
+    }
+
+    #[test]
+    fn window_search_ranks_dedups_and_refuses() {
+        let mut m = manager();
+        let dup = m.wm().window(101).unwrap().clone();
+        m.wm_mut().windows.push(dup);
+        m.wm_mut().window_mut(103).unwrap().workspace = 999_999; // orphan
+        let search = m.search_windows("REPORT", 64);
+        assert!(!search.refused);
+        assert_eq!(search.duplicate_reports, 1);
+        let ids: Vec<u64> = search.hits.iter().map(|h| h.id).collect();
+        assert_eq!(ids, [103, 101]); // title prefix beats title contains
+        assert_eq!(search.hits[0].match_kind, WindowMatchKind::TitlePrefix);
+        // Orphan reports no workspace and is not sticky.
+        assert_eq!(search.hits[0].workspace, None);
+        assert!(!search.hits[0].sticky);
+        assert_eq!(search.hits[1].workspace, Some(0));
+        // Exact app match; titles never echoed in the result.
+        let search = m.search_windows("term", 64);
+        assert_eq!(search.hits[0].id, 102);
+        assert_eq!(search.hits[0].match_kind, WindowMatchKind::ExactApp);
+        assert!(!format!("{search:?}").contains("Terminal"));
+        for bad in ["", "a\tb"] {
+            assert!(m.search_windows(bad, 8).refused);
+        }
+        assert!(m.search_windows(&"x".repeat(65), 8).refused);
+        assert!(m.search_windows("report", 0).refused);
+    }
+
+    #[test]
+    fn urgent_focus_plan_mru_order_and_refusals() {
+        let mut m = manager();
+        assert_eq!(
+            m.plan_focus_next_urgent().refusal,
+            Some(UrgentFocusRefusal::NoUrgentWindows)
+        );
+        // Make 103 the most recently focused urgent window,
+        // then return focus to 102.
+        m.focus(103);
+        m.focus(102);
+        m.set_urgent(101);
+        m.set_urgent(103);
+        let plan = m.plan_focus_next_urgent();
+        assert_eq!(plan.target, Some(103));
+        assert_eq!(plan.workspace, Some(2));
+        assert_eq!(plan.urgent_total, 2);
+        assert_eq!(plan.refusal, None);
+        // Planning never moves focus.
+        assert_eq!(m.focused(), Some(102));
+        // Only the focused window urgent (forged directly:
+        // the model clears urgency on the focused window):
+        // refuse, no target.
+        let mut m = manager();
+        m.wm_mut().window_mut(102).unwrap().urgent = true;
+        let plan = m.plan_focus_next_urgent();
+        assert_eq!(plan.target, None);
+        assert_eq!(
+            plan.refusal,
+            Some(UrgentFocusRefusal::OnlyFocusedWindowUrgent)
+        );
+        assert!(plan.summary().contains("only-focused-window-urgent"));
+    }
+
+    #[test]
+    fn search_and_urgent_bound_flooded_models() {
+        let mut m = manager();
+        let template = m.wm().window(101).unwrap().clone();
+        for i in 0..(MAX_WORKSPACE_SCAN + 500) {
+            let mut w = template.clone();
+            w.id = 10_000 + i as u64;
+            w.urgent = true;
+            m.wm_mut().windows.push(w);
+        }
+        let search = m.search_windows("report", 10_000);
+        assert_eq!(search.scanned, MAX_WORKSPACE_SCAN);
+        assert_eq!(search.hits.len(), MAX_WINDOW_SEARCH_RESULTS);
+        assert!(search.truncated);
+        let plan = m.plan_focus_next_urgent();
+        assert!(plan.truncated);
+        assert!(plan.target.is_some());
+        assert!(plan.urgent_total <= MAX_WORKSPACE_SCAN);
+    }
+}

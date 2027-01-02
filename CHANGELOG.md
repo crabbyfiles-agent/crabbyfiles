@@ -50,16 +50,37 @@ AI-assisted. No new dependencies.
   (the source entry stays byte-exact on unrelated edits),
   impossible XMP dates degrade to year-only, unedited
   CreateDate stamps keep their (plausible) time of day,
-  an XMP packet the bounded tag scan cannot finish (tag
-  cap, unterminated comment/CDATA/processing instruction)
-  refuses rewrites and comments strip by name instead of
-  leaving a managed copy behind, duplicate managed EXIF
-  entries read their first non-empty copy so an empty
-  first XPComment cannot shadow a later secret from the
-  strip check, and `VP8X`
+  an XMP packet the bounded scan cannot finish (tag cap,
+  unterminated comment/CDATA/processing instruction,
+  unclosed or nested managed elements, conflicting
+  namespace declarations for a managed prefix, element
+  values past the scan work budget) refuses rewrites and
+  comments strip by name instead of leaving a managed
+  copy behind or migrating its text into a wrapper field,
+  duplicate managed EXIF entries read their first
+  non-empty copy so an empty first XPComment cannot
+  shadow a later secret from the strip check, the WebP
+  comments strip is judged by comment-entry presence
+  across the whole TIFF graph (undefined-charset
+  UserComment, wrong-type XPComment, and chain/sub-IFD
+  copies included) and EXIF edits purge managed copies
+  outside their canonical IFD, WebP chunk bodies are
+  borrowed on parse so metadata caps are checked before
+  any copy, non-ASCII whitespace filler cannot shield a
+  GIF comment from the bounded read, and `VP8X`
   alpha/animation flags recompute from chunk presence.
   VM tests only; no real-encoder
   corpus or Explorer/Finder proof yet (TESTING_BACKLOG).
+
+### Wayland: windows appear on real compositors
+
+AI-assisted. No new dependencies.
+
+- The native Wayland client (`CRABBY_BACKEND=wayland`) sent
+  `xdg_surface` request 3 (`set_window_geometry`) where it
+  meant `ack_configure` (4), so no configure was ever
+  acknowledged and the window never mapped. The mock
+  compositor shared the constant, so tests passed.
 
 ### Notes: saved searches travel with markdown/ENEX export
 

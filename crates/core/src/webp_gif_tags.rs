@@ -84,9 +84,12 @@
 //! removing metadata from a malformed file must stay
 //! possible even when editing it would refuse.
 
+use std::borrow::Cow;
+
 use crate::properties::{
-    exif_tiff_apply, exif_tiff_fields, xmp_packet_fields, xmp_packet_rewrite, PropertiesError,
-    PropertiesResult, StripOptions, TagEdit, TagField, TagFormat, TagSet, MAX_XMP_PACKET_BYTES,
+    exif_tiff_apply, exif_tiff_fields, exif_tiff_has_comment_payload, xmp_packet_fields,
+    xmp_packet_rewrite, PropertiesError, PropertiesResult, StripOptions, TagEdit, TagField,
+    TagFormat, TagSet, MAX_XMP_PACKET_BYTES,
 };
 
 const FIELD_ORDER: [TagField; 8] = [
@@ -248,17 +251,22 @@ fn validate_edits(edits: &[TagEdit], format: &str) -> PropertiesResult<()> {
 
 // --- WebP ------------------------------------------------------------------
 
-struct WebpChunk {
+struct WebpChunk<'a> {
     id: [u8; 4],
-    body: Vec<u8>,
+    /// Borrowed from the input file on parse, owned only
+    /// for chunks a rewrite creates/replaces: parsing never
+    /// copies a chunk body, so an oversized EXIF/XMP chunk
+    /// is refused by its size cap before any copy of it
+    /// exists (and image chunks are never duplicated).
+    body: Cow<'a, [u8]>,
 }
 
-struct WebpFile {
-    chunks: Vec<WebpChunk>,
+struct WebpFile<'a> {
+    chunks: Vec<WebpChunk<'a>>,
     /// Bytes after the last whole chunk: any partial chunk
     /// header inside the RIFF container (lenient reads only),
     /// then everything past the declared RIFF end, verbatim.
-    trailing: Vec<u8>,
+    trailing: Cow<'a, [u8]>,
     /// How many of `trailing`'s bytes sat past the declared
     /// RIFF end; the recomputed RIFF size excludes exactly
     /// those, so a trailer stays outside the container.
@@ -272,7 +280,7 @@ struct WebpFile {
 /// first incomplete chunk and keeps what was whole. Bytes
 /// past a sane declared RIFF end are trailing verbatim in
 /// both modes, never walked.
-fn parse_webp(data: &[u8], strict: bool) -> PropertiesResult<WebpFile> {
+fn parse_webp<'a>(data: &'a [u8], strict: bool) -> PropertiesResult<WebpFile<'a>> {
     if data.len() < 12 || !data.starts_with(b"RIFF") || &data[8..12] != b"WEBP" {
         return Err(invalid("not a WebP (RIFF/WEBP) file"));
     }
@@ -303,12 +311,12 @@ fn parse_webp(data: &[u8], strict: bool) -> PropertiesResult<WebpFile> {
     }
 }
 
-fn parse_webp_chunks(
-    data: &[u8],
+fn parse_webp_chunks<'a>(
+    data: &'a [u8],
     limit: usize,
     outside_riff_len: usize,
     strict: bool,
-) -> PropertiesResult<WebpFile> {
+) -> PropertiesResult<WebpFile<'a>> {
     let mut chunks = Vec::new();
     let mut pos = 12usize;
     // Set when a final odd chunk's zero pad byte sits just
@@ -336,7 +344,7 @@ fn parse_webp_chunks(
         };
         chunks.push(WebpChunk {
             id,
-            body: data[body_start..body_end].to_vec(),
+            body: Cow::Borrowed(&data[body_start..body_end]),
         });
         if chunks.len() > MAX_WEBP_CHUNKS {
             return Err(invalid("implausible WebP chunk count"));
@@ -358,11 +366,11 @@ fn parse_webp_chunks(
     }
     let (trailing, outside_riff_len) = if pad_past_riff && pos == limit {
         (
-            data[limit + 1..].to_vec(),
+            Cow::Borrowed(&data[limit + 1..]),
             outside_riff_len.saturating_sub(1),
         )
     } else {
-        (data[pos..].to_vec(), outside_riff_len)
+        (Cow::Borrowed(&data[pos..]), outside_riff_len)
     };
     Ok(WebpFile {
         chunks,
@@ -396,12 +404,15 @@ fn write_webp(webp: &WebpFile) -> PropertiesResult<Vec<u8>> {
 /// The single body for a metadata chunk id, refusing
 /// duplicate copies that disagree (identical duplicates
 /// consolidate on rewrite).
-fn webp_unique_body<'a>(webp: &'a WebpFile, id: &[u8; 4]) -> PropertiesResult<Option<&'a [u8]>> {
+fn webp_unique_body<'w, 'a: 'w>(
+    webp: &'w WebpFile<'a>,
+    id: &[u8; 4],
+) -> PropertiesResult<Option<&'w [u8]>> {
     let mut bodies = webp
         .chunks
         .iter()
         .filter(|c| &c.id == id)
-        .map(|c| c.body.as_slice());
+        .map(|c| c.body.as_ref());
     let first = bodies.next();
     if let Some(first) = first {
         if bodies.any(|b| b != first) {
@@ -578,7 +589,13 @@ fn webp_ensure_vp8x(webp: &mut WebpFile) -> PropertiesResult<()> {
     let mut body = vec![flags, 0, 0, 0];
     body.extend_from_slice(&(width - 1).to_le_bytes()[..3]);
     body.extend_from_slice(&(height - 1).to_le_bytes()[..3]);
-    webp.chunks.insert(0, WebpChunk { id: *b"VP8X", body });
+    webp.chunks.insert(
+        0,
+        WebpChunk {
+            id: *b"VP8X",
+            body: Cow::Owned(body),
+        },
+    );
     Ok(())
 }
 
@@ -668,7 +685,7 @@ fn webp_finalize_flags(webp: &mut WebpFile) {
     let animation = has(b"ANIM") || has(b"ANMF");
     let alpha = webp_alpha_evidence(webp);
     for vp8x in webp.chunks.iter_mut().filter(|c| &c.id == b"VP8X") {
-        if let Some(flags) = vp8x.body.first_mut() {
+        if let Some(flags) = vp8x.body.to_mut().first_mut() {
             *flags &= !(VP8X_FLAG_ICC | VP8X_FLAG_EXIF | VP8X_FLAG_XMP | VP8X_FLAG_ANIMATION);
             if icc {
                 *flags |= VP8X_FLAG_ICC;
@@ -755,10 +772,16 @@ fn webp_replace_metadata(
         webp_ensure_vp8x(webp)?;
     }
     if let Some(Some(body)) = new_exif {
-        webp.chunks.push(WebpChunk { id: *b"EXIF", body });
+        webp.chunks.push(WebpChunk {
+            id: *b"EXIF",
+            body: Cow::Owned(body),
+        });
     }
     if let Some(Some(body)) = new_xmp {
-        webp.chunks.push(WebpChunk { id: *b"XMP ", body });
+        webp.chunks.push(WebpChunk {
+            id: *b"XMP ",
+            body: Cow::Owned(body),
+        });
     }
     webp_finalize_flags(webp);
     Ok(())
@@ -908,8 +931,16 @@ pub(crate) fn strip_webp(
         .collect();
     let mut new_exif: Option<Option<Vec<u8>>> = None;
     if let Some(body) = exif_existing {
-        match exif_tiff_fields(body) {
-            Some(fields) if !fields.iter().any(|(f, _)| *f == TagField::Comment) => {}
+        // Judged by comment-entry presence across the whole
+        // TIFF graph, not by a decoded value in the
+        // canonical IFD: an undefined-charset UserComment,
+        // a wrong-type XPComment, or a comment tag in the
+        // chain/another sub-IFD decodes to nothing yet must
+        // not survive a claimed strip. A corrupt/oversized
+        // chunk (None) attempts the removal and refuses by
+        // name below.
+        match exif_tiff_has_comment_payload(body) {
+            Some(false) => {}
             _ => {
                 // exif_tiff_apply returns None when the last
                 // entry went; that drops the chunk.
@@ -1012,15 +1043,43 @@ fn gif_xmp_trailer() -> Vec<u8> {
     trailer
 }
 
+/// When `payload` is nothing but filler a comment value
+/// trim would drop (NULs and Unicode whitespace, including
+/// the multi-byte forms), the byte count to keep: a
+/// trailing incomplete UTF-8 sequence is kept so a filler
+/// character split across the collect cap or a sub-block
+/// boundary still completes on the next piece. `None` when
+/// the payload carries real content.
+fn gif_filler_keep(payload: &[u8]) -> Option<usize> {
+    let (text, keep) = match std::str::from_utf8(payload) {
+        Ok(text) => (text, 0),
+        Err(e) if e.error_len().is_none() => {
+            // Incomplete sequence at the end.
+            let valid = e.valid_up_to();
+            (
+                std::str::from_utf8(&payload[..valid]).ok()?,
+                payload.len() - valid,
+            )
+        }
+        Err(_) => return None,
+    };
+    text.chars()
+        .all(|c| c == '\0' || c.is_whitespace())
+        .then_some(keep)
+}
+
 /// Walk a sub-block chain starting at `pos` (first length
 /// byte). Returns the end offset (past the zero terminator)
 /// and up to `collect_cap` payload bytes. `None` when the
 /// chain is truncated. With `skip_leading_filler`, leading
-/// NUL/whitespace payload bytes are walked past before
-/// collecting starts, so a comment padded with a hundred
-/// kilobytes of NULs cannot shield its real text from the
-/// bounded collect (the value trim drops that filler
-/// anyway).
+/// NUL/whitespace payload is walked past before collecting
+/// starts, so a comment padded with a hundred kilobytes of
+/// NULs -- or of non-ASCII whitespace, whose multi-byte
+/// forms the byte-wise skip cannot see -- cannot shield
+/// its real text from the bounded collect (the value trim
+/// drops that filler anyway): a collect that fills with
+/// nothing but filler is discarded and refilled from where
+/// it stopped, however many times that takes.
 fn gif_walk_subblocks(
     data: &[u8],
     mut pos: usize,
@@ -1045,9 +1104,25 @@ fn gif_walk_subblocks(
             }
             collecting = from < end;
         }
-        if collecting && payload.len() < collect_cap {
-            let take = (collect_cap - payload.len()).min(end - from);
-            payload.extend_from_slice(&data[from..from + take]);
+        while collecting && from < end {
+            if payload.len() < collect_cap {
+                let take = (collect_cap - payload.len()).min(end - from);
+                payload.extend_from_slice(&data[from..from + take]);
+                from += take;
+                continue;
+            }
+            // Collect full with more payload behind it: only
+            // an all-filler collect may be discarded and
+            // refilled; real content keeps the cap as before.
+            match skip_leading_filler
+                .then(|| gif_filler_keep(&payload))
+                .flatten()
+            {
+                Some(keep) => {
+                    payload.drain(..payload.len() - keep);
+                }
+                None => break,
+            }
         }
         pos = end;
     }
@@ -1884,7 +1959,10 @@ mod tests {
         assert_eq!(parsed.chunks[0].body[0] & VP8X_FLAG_XMP, 0);
         assert_eq!(&parsed.chunks[0].body[4..7], &[0x3F, 0x01, 0x00]); // 320-1
         assert_eq!(&parsed.chunks[1].id, b"VP8 ");
-        assert_eq!(parsed.chunks[1].body, vp8_body(320, 240));
+        assert_eq!(
+            parsed.chunks[1].body.as_ref(),
+            vp8_body(320, 240).as_slice()
+        );
         assert_eq!(&parsed.chunks[2].id, b"EXIF");
 
         let tags = read_webp_tags(&edited).unwrap();
@@ -1941,8 +2019,8 @@ mod tests {
             ids,
             vec![b"VP8X", b"ICCP", b"ALPH", b"VP8 ", b"zzzz", b"EXIF"]
         );
-        assert_eq!(parsed.chunks[1].body, b"fake-icc-profile");
-        assert_eq!(parsed.chunks[4].body, b"unknown-keep-me");
+        assert_eq!(parsed.chunks[1].body.as_ref(), b"fake-icc-profile");
+        assert_eq!(parsed.chunks[4].body.as_ref(), b"unknown-keep-me");
         let flags = parsed.chunks[0].body[0];
         assert_eq!(
             flags & (VP8X_FLAG_ALPHA | VP8X_FLAG_ICC | VP8X_FLAG_EXIF),
@@ -2686,7 +2764,7 @@ mod tests {
         assert!(xmp.body.len() <= MAX_XMP_PACKET_BYTES);
         // EXIF chunk byte-exact: the full title survives.
         let exif_after = parsed.chunks.iter().find(|c| &c.id == b"EXIF").unwrap();
-        assert_eq!(exif_after.body, exif);
+        assert_eq!(exif_after.body.as_ref(), exif.as_slice());
         // A second edit is not refused by our own packet.
         let again = edit_webp(&edited, &[set(TagField::Genre, "Jazz")]).unwrap();
         assert_eq!(
@@ -3378,5 +3456,560 @@ mod tests {
         );
         assert!(body.contains("2024-02-29"), "{body}");
         assert!(!body.contains("25:99:99"), "{body}");
+    }
+
+    fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    #[test]
+    fn unclosed_managed_xmp_refuses_edit_and_strip_both_formats() {
+        // A managed element with no matching close: its text
+        // must not survive a rewrite/strip that claims the
+        // property replaced or removed, in either format.
+        let packet = packet_with("<dc:description>secret-desc");
+        assert!(xmp_packet_fields(&packet).is_none());
+        let webp_file = webp(&[
+            chunk(b"VP8X", &vp8x_body(VP8X_FLAG_XMP, 320, 240)),
+            chunk(b"VP8 ", &vp8_body(320, 240)),
+            chunk(b"XMP ", &packet),
+        ]);
+        let mut removed = Vec::new();
+        let err = strip_webp(
+            &webp_file,
+            StripOptions {
+                comments: true,
+                ..Default::default()
+            },
+            &mut removed,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("cannot be scanned completely"),
+            "{err}"
+        );
+        assert!(removed.is_empty());
+        let err = edit_webp(&webp_file, &[set(TagField::Title, "New")]).unwrap_err();
+        assert!(
+            err.to_string().contains("cannot be scanned completely"),
+            "{err}"
+        );
+        // Container strip still removes the packet whole.
+        let mut removed = Vec::new();
+        let stripped = strip_webp(
+            &webp_file,
+            StripOptions {
+                exif: true,
+                ..Default::default()
+            },
+            &mut removed,
+        )
+        .unwrap();
+        assert!(!contains_bytes(&stripped, b"secret-desc"));
+
+        let mut gif = gif_header(b"GIF89a");
+        gif.extend_from_slice(&gif_xmp_ext(&packet));
+        gif.extend_from_slice(&gif_image(&[0x44, 0x01]));
+        gif.push(0x3B);
+        let mut removed = Vec::new();
+        let err = strip_gif(
+            &gif,
+            StripOptions {
+                comments: true,
+                ..Default::default()
+            },
+            &mut removed,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("cannot check the XMP extension"),
+            "{err}"
+        );
+        assert!(removed.is_empty());
+        let err = edit_gif(&gif, &[set(TagField::Title, "New")]).unwrap_err();
+        assert!(
+            err.to_string().contains("cannot be scanned completely"),
+            "{err}"
+        );
+
+        // Unclosed title edited to a new value refuses too,
+        // rather than leaving the old text as bare text.
+        let packet = packet_with("<dc:title>OldSecret");
+        let webp_file = webp(&[
+            chunk(b"VP8X", &vp8x_body(VP8X_FLAG_XMP, 320, 240)),
+            chunk(b"VP8 ", &vp8_body(320, 240)),
+            chunk(b"XMP ", &packet),
+        ]);
+        let err = edit_webp(&webp_file, &[set(TagField::Title, "New")]).unwrap_err();
+        assert!(
+            err.to_string().contains("cannot be scanned completely"),
+            "{err}"
+        );
+
+        // Neighbours: an unclosed photoshop mirror still
+        // reads as the Title fallback, but a rewrite (where
+        // mirrors are managed removals) refuses; an
+        // attribute-form description on an unclosed
+        // Description has an exact span and strips cleanly;
+        // an RDF element that never closes refuses instead
+        // of being replaced by a fresh packet that would
+        // discard unknown properties.
+        let packet = packet_with("<photoshop:Headline>Headline Secret");
+        let fields = xmp_packet_fields(&packet).unwrap();
+        assert!(fields.contains(&(TagField::Title, "Headline Secret".to_string())));
+        let webp_file = webp(&[
+            chunk(b"VP8X", &vp8x_body(VP8X_FLAG_XMP, 320, 240)),
+            chunk(b"VP8 ", &vp8_body(320, 240)),
+            chunk(b"XMP ", &packet),
+        ]);
+        assert!(edit_webp(&webp_file, &[set(TagField::Title, "New")]).is_err());
+
+        let packet = b"<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+            <rdf:Description rdf:about=\"\" \
+            xmlns:dc=\"http://purl.org/dc/elements/1.1/\" \
+            dc:description=\"attr-secret\"></rdf:RDF>"
+            .to_vec();
+        let webp_file = webp(&[
+            chunk(b"VP8X", &vp8x_body(VP8X_FLAG_XMP, 320, 240)),
+            chunk(b"VP8 ", &vp8_body(320, 240)),
+            chunk(b"XMP ", &packet),
+        ]);
+        let mut removed = Vec::new();
+        let stripped = strip_webp(
+            &webp_file,
+            StripOptions {
+                comments: true,
+                ..Default::default()
+            },
+            &mut removed,
+        )
+        .unwrap();
+        assert_eq!(removed.len(), 1);
+        assert!(!contains_bytes(&stripped, b"attr-secret"));
+
+        let packet = b"<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+            <rdf:Description rdf:about=\"\" \
+            xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\
+            <dc:description>secret-desc</dc:description>\
+            <dc:subject>unknown-keep</dc:subject>"
+            .to_vec();
+        let webp_file = webp(&[
+            chunk(b"VP8X", &vp8x_body(VP8X_FLAG_XMP, 320, 240)),
+            chunk(b"VP8 ", &vp8_body(320, 240)),
+            chunk(b"XMP ", &packet),
+        ]);
+        let mut removed = Vec::new();
+        assert!(strip_webp(
+            &webp_file,
+            StripOptions {
+                comments: true,
+                ..Default::default()
+            },
+            &mut removed,
+        )
+        .is_err());
+        assert!(removed.is_empty());
+    }
+
+    #[test]
+    fn budget_shielded_xmp_description_refuses_strip_and_edit() {
+        // Eight nested managed wrappers around a long
+        // description exhaust the element-value work budget
+        // before the description is evaluated. The skip
+        // must report incompleteness: a comments strip must
+        // not claim the shielded description gone, and an
+        // unrelated edit must not silently drop it.
+        let wrappers = [
+            "dc:title",
+            "dc:creator",
+            "pdf:Keywords",
+            "xmp:CreateDate",
+            "xmpDM:album",
+            "xmpDM:trackNumber",
+            "xmpDM:composer",
+            "xmpDM:artist",
+        ];
+        let mut body = String::new();
+        for wrapper in wrappers {
+            body.push_str(&format!("<{wrapper}>"));
+        }
+        body.push_str("<dc:description>");
+        body.push_str(&"f".repeat(70_000));
+        body.push_str("secret-desc</dc:description>");
+        for wrapper in wrappers.iter().rev() {
+            body.push_str(&format!("</{wrapper}>"));
+        }
+        let packet = packet_with(&body);
+        assert!(packet.len() < MAX_XMP_PACKET_BYTES);
+        assert!(xmp_packet_fields(&packet).is_none());
+
+        let exif = exif_tiff_apply(None, &[set(TagField::Comment, "exif comment")], "WebP")
+            .unwrap()
+            .unwrap();
+        let webp_file = webp(&[
+            chunk(
+                b"VP8X",
+                &vp8x_body(VP8X_FLAG_EXIF | VP8X_FLAG_XMP, 320, 240),
+            ),
+            chunk(b"VP8 ", &vp8_body(320, 240)),
+            chunk(b"EXIF", &exif),
+            chunk(b"XMP ", &packet),
+        ]);
+        let mut removed = Vec::new();
+        let err = strip_webp(
+            &webp_file,
+            StripOptions {
+                comments: true,
+                ..Default::default()
+            },
+            &mut removed,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("cannot be scanned completely"),
+            "{err}"
+        );
+        assert!(removed.is_empty());
+        assert!(edit_webp(&webp_file, &[set(TagField::Artist, "Ada")]).is_err());
+
+        let mut gif = gif_header(b"GIF89a");
+        gif.extend_from_slice(&gif_comment_ext(b"gif comment"));
+        gif.extend_from_slice(&gif_xmp_ext(&packet));
+        gif.extend_from_slice(&gif_image(&[0x44, 0x01]));
+        gif.push(0x3B);
+        let mut removed = Vec::new();
+        let err = strip_gif(
+            &gif,
+            StripOptions {
+                comments: true,
+                ..Default::default()
+            },
+            &mut removed,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("cannot check the XMP extension"),
+            "{err}"
+        );
+        assert!(removed.is_empty());
+        assert!(edit_gif(&gif, &[set(TagField::Artist, "Ada")]).is_err());
+
+        // The same nesting at a size the budget covers
+        // still refuses: each wrapper's value is its inner
+        // text, so seeding a strip from the parsed fields
+        // would migrate the description text into the
+        // wrapper fields and write it back as e.g. Title
+        // while claiming the comment removed.
+        let mut body = String::new();
+        for wrapper in wrappers {
+            body.push_str(&format!("<{wrapper}>"));
+        }
+        body.push_str("<dc:description>secret-desc</dc:description>");
+        for wrapper in wrappers.iter().rev() {
+            body.push_str(&format!("</{wrapper}>"));
+        }
+        let packet = packet_with(&body);
+        assert!(xmp_packet_fields(&packet).is_none());
+        let webp_file = webp(&[
+            chunk(b"VP8X", &vp8x_body(VP8X_FLAG_XMP, 320, 240)),
+            chunk(b"VP8 ", &vp8_body(320, 240)),
+            chunk(b"XMP ", &packet),
+        ]);
+        let mut removed = Vec::new();
+        assert!(strip_webp(
+            &webp_file,
+            StripOptions {
+                comments: true,
+                ..Default::default()
+            },
+            &mut removed,
+        )
+        .is_err());
+        assert!(removed.is_empty());
+    }
+
+    /// Little-endian TIFF whose IFD0 is empty and chains to
+    /// an IFD1 carrying `entries`.
+    fn tiff_with_chain(entries: &[(u16, u16, Vec<u8>)]) -> Vec<u8> {
+        let ifd1_at = 8 + 2 + 4;
+        let data_at = ifd1_at + 2 + 12 * entries.len() + 4;
+        let mut out = Vec::new();
+        out.extend_from_slice(b"II*\0");
+        out.extend_from_slice(&8u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // IFD0: no entries
+        out.extend_from_slice(&(ifd1_at as u32).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        let mut cursor = data_at;
+        let mut blobs: Vec<u8> = Vec::new();
+        for (tag, ty, value) in entries {
+            out.extend_from_slice(&tag.to_le_bytes());
+            out.extend_from_slice(&ty.to_le_bytes());
+            out.extend_from_slice(&(value.len() as u32).to_le_bytes());
+            if value.len() <= 4 {
+                let mut inline = value.clone();
+                inline.resize(4, 0);
+                out.extend_from_slice(&inline);
+            } else {
+                out.extend_from_slice(&(cursor as u32).to_le_bytes());
+                cursor += value.len() + (value.len() % 2);
+                blobs.extend_from_slice(value);
+                if value.len() % 2 == 1 {
+                    blobs.push(0);
+                }
+            }
+        }
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&blobs);
+        out
+    }
+
+    #[test]
+    fn exif_comment_presence_across_tiff_graph_strip() {
+        // Managed comment entries that do not decode, or sit
+        // outside their canonical IFD, must not survive a
+        // claimed comments strip.
+        let packet = packet_with(
+            "<dc:description><rdf:Alt><rdf:li>xmp-secret</rdf:li></rdf:Alt></dc:description>",
+        );
+        let mut undefined_charset = vec![0u8; 8];
+        undefined_charset.extend_from_slice(b"exif-secret");
+        let mut nul_unit_first = vec![0u8, 0];
+        nul_unit_first.extend_from_slice(&xp_bytes("exif-secret"));
+        // GPS sub-IFD carrying a UserComment.
+        let gps_tiff = {
+            let gps_at = 8 + 2 + 12 + 4;
+            let comment = b"ASCII\0\0\0exif-secret\0".to_vec();
+            let data_at = gps_at + 2 + 12 + 4;
+            let mut out = Vec::new();
+            out.extend_from_slice(b"II*\0");
+            out.extend_from_slice(&8u32.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&0x8825u16.to_le_bytes()); // GPS pointer
+            out.extend_from_slice(&4u16.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&(gps_at as u32).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&0x9286u16.to_le_bytes()); // UserComment
+            out.extend_from_slice(&7u16.to_le_bytes());
+            out.extend_from_slice(&(comment.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(data_at as u32).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&comment);
+            out
+        };
+        let shapes: Vec<Vec<u8>> = vec![
+            // Undefined-charset UserComment (spec-allowed).
+            tiff_with_duplicates(&[], &[(0x9286, 7, undefined_charset)]),
+            // Wrong-type XPComment (ASCII instead of BYTE).
+            tiff_with_duplicates(&[(0x9C9C, 2, b"exif-secret\0".to_vec())], &[]),
+            // XPComment text after a leading NUL unit.
+            tiff_with_duplicates(&[(0x9C9C, 1, nul_unit_first)], &[]),
+            // XPComment in the IFD0 chain IFD (IFD1).
+            tiff_with_chain(&[(0x9C9C, 1, xp_bytes("exif-secret"))]),
+            // UserComment in the GPS sub-IFD.
+            gps_tiff,
+        ];
+        for exif in shapes {
+            let original = webp(&[
+                chunk(
+                    b"VP8X",
+                    &vp8x_body(VP8X_FLAG_EXIF | VP8X_FLAG_XMP, 320, 240),
+                ),
+                chunk(b"VP8 ", &vp8_body(320, 240)),
+                chunk(b"EXIF", &exif),
+                chunk(b"XMP ", &packet),
+            ]);
+            let mut removed = Vec::new();
+            let stripped = strip_webp(
+                &original,
+                StripOptions {
+                    comments: true,
+                    ..Default::default()
+                },
+                &mut removed,
+            )
+            .unwrap();
+            assert_eq!(removed.len(), 1);
+            assert!(
+                !contains_bytes(&stripped, b"exif-secret")
+                    && !contains_bytes(&stripped, &xp_bytes("exif-secret")),
+                "undecodable/non-canonical EXIF comment survived strip"
+            );
+            assert!(!contains_bytes(&stripped, b"xmp-secret"));
+            assert_eq!(
+                read_webp_tags(&stripped).unwrap().get(TagField::Comment),
+                None
+            );
+        }
+
+        // Empty comment entries carry no payload: strip is
+        // a byte-identical no-op claiming nothing.
+        let exif = tiff_with_duplicates(&[(0x9C9C, 1, vec![0, 0])], &[]);
+        let original = webp(&[
+            chunk(b"VP8X", &vp8x_body(VP8X_FLAG_EXIF, 320, 240)),
+            chunk(b"VP8 ", &vp8_body(320, 240)),
+            chunk(b"EXIF", &exif),
+        ]);
+        let mut removed = Vec::new();
+        let same = strip_webp(
+            &original,
+            StripOptions {
+                comments: true,
+                ..Default::default()
+            },
+            &mut removed,
+        )
+        .unwrap();
+        assert_eq!(same, original);
+        assert!(removed.is_empty());
+
+        // Edits purge managed copies outside the canonical
+        // IFD too: a chain-IFD title/comment cannot outlive
+        // the field being replaced, and a canonical
+        // CreateDate is kept in step with a Year edit.
+        let exif = tiff_with_chain(&[
+            (0x9C9B, 1, xp_bytes("Old Chain Title")),
+            (0x9C9C, 1, xp_bytes("old chain comment")),
+        ]);
+        let original = webp(&[
+            chunk(b"VP8X", &vp8x_body(VP8X_FLAG_EXIF, 320, 240)),
+            chunk(b"VP8 ", &vp8_body(320, 240)),
+            chunk(b"EXIF", &exif),
+        ]);
+        let edited = edit_webp(
+            &original,
+            &[
+                set(TagField::Title, "New Title"),
+                set(TagField::Comment, "new comment"),
+            ],
+        )
+        .unwrap();
+        assert!(!contains_bytes(&edited, &xp_bytes("Old Chain Title")));
+        assert!(!contains_bytes(&edited, &xp_bytes("old chain comment")));
+        let tags = read_webp_tags(&edited).unwrap();
+        assert_eq!(tags.get(TagField::Title), Some("New Title"));
+        assert_eq!(tags.get(TagField::Comment), Some("new comment"));
+
+        let exif = tiff_with_duplicates(&[], &[(0x9004, 2, b"2018:06:07 08:09:10\0".to_vec())]);
+        let original = webp(&[
+            chunk(b"VP8X", &vp8x_body(VP8X_FLAG_EXIF, 320, 240)),
+            chunk(b"VP8 ", &vp8_body(320, 240)),
+            chunk(b"EXIF", &exif),
+        ]);
+        let edited = edit_webp(&original, &[set(TagField::Year, "2025")]).unwrap();
+        assert!(!contains_bytes(&edited, b"2018:06:07"));
+        assert!(contains_bytes(&edited, b"2025:06:07 08:09:10"));
+        assert_eq!(
+            read_webp_tags(&edited).unwrap().get(TagField::Year),
+            Some("2025-06-07")
+        );
+    }
+
+    #[test]
+    fn conflicting_namespace_declarations_refuse_rewrite_and_strip() {
+        // dc declared to a wrong URI at the root and
+        // correctly on the inner Description (or the
+        // reverse): the flat scan cannot judge the
+        // description's namespace, so it fails closed
+        // instead of letting a strip claim it gone.
+        for packet in [
+            "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\
+             <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" \
+             xmlns:dc=\"http://example.invalid/wrong\">\
+             <rdf:Description rdf:about=\"\" \
+             xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\
+             <dc:description>secret-desc</dc:description>\
+             </rdf:Description></rdf:RDF></x:xmpmeta>",
+            "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\
+             <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" \
+             xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\
+             <rdf:Description rdf:about=\"\" \
+             xmlns:dc=\"http://example.invalid/wrong\">\
+             <dc:description>secret-desc</dc:description>\
+             </rdf:Description></rdf:RDF></x:xmpmeta>",
+        ] {
+            let packet = packet.as_bytes();
+            assert!(xmp_packet_fields(packet).is_none());
+            let exif = exif_tiff_apply(None, &[set(TagField::Comment, "exif comment")], "WebP")
+                .unwrap()
+                .unwrap();
+            let webp_file = webp(&[
+                chunk(
+                    b"VP8X",
+                    &vp8x_body(VP8X_FLAG_EXIF | VP8X_FLAG_XMP, 320, 240),
+                ),
+                chunk(b"VP8 ", &vp8_body(320, 240)),
+                chunk(b"EXIF", &exif),
+                chunk(b"XMP ", packet),
+            ]);
+            let mut removed = Vec::new();
+            assert!(strip_webp(
+                &webp_file,
+                StripOptions {
+                    comments: true,
+                    ..Default::default()
+                },
+                &mut removed,
+            )
+            .is_err());
+            assert!(removed.is_empty());
+            let mut gif = gif_header(b"GIF89a");
+            gif.extend_from_slice(&gif_comment_ext(b"gif comment"));
+            gif.extend_from_slice(&gif_xmp_ext(packet));
+            gif.extend_from_slice(&gif_image(&[0x44, 0x01]));
+            gif.push(0x3B);
+            let mut removed = Vec::new();
+            assert!(strip_gif(
+                &gif,
+                StripOptions {
+                    comments: true,
+                    ..Default::default()
+                },
+                &mut removed,
+            )
+            .is_err());
+            assert!(removed.is_empty());
+        }
+
+        // Redeclaring a prefix to the same URI is harmless.
+        let packet = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" \
+             xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\
+             <rdf:Description rdf:about=\"\" \
+             xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\
+             <dc:description>secret-desc</dc:description>\
+             </rdf:Description></rdf:RDF>";
+        assert!(xmp_packet_fields(packet.as_bytes())
+            .unwrap()
+            .contains(&(TagField::Comment, "secret-desc".to_string())));
+    }
+
+    #[test]
+    fn gif_unicode_whitespace_filler_cannot_shield_comment() {
+        // Non-ASCII whitespace filler past the bounded
+        // collect: NBSP (2-byte), ideographic space
+        // (3-byte), and em space (3-byte, split across the
+        // 64 KiB collect cap) all trim away, so the real
+        // text behind them must still read and sync.
+        for filler in [
+            "\u{a0}".repeat(50_000),
+            "\u{3000}".repeat(30_000),
+            "\u{2003}".repeat(30_000),
+        ] {
+            let comment = format!("{filler}hello filler");
+            let mut original = gif_header(b"GIF89a");
+            original.extend_from_slice(&gif_comment_ext(comment.as_bytes()));
+            original.extend_from_slice(&gif_image(&[0x44, 0x01]));
+            original.push(0x3B);
+            assert_eq!(
+                read_gif_tags(&original).unwrap().get(TagField::Comment),
+                Some("hello filler")
+            );
+            let edited = edit_gif(&original, &[set(TagField::Title, "T")]).unwrap();
+            assert_eq!(
+                read_gif_tags(&edited).unwrap().get(TagField::Comment),
+                Some("hello filler")
+            );
+        }
     }
 }
