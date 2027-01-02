@@ -1473,3 +1473,216 @@ mod chief1541_lane5b_tests {
         assert!(a.abs_diff(b) <= 1, "{a} vs {b}");
     }
 }
+
+/// Additive warning-schedule and stamp-batch planners.
+/// Planning/digesting only: nothing is published, and no
+/// child, category, or app name is ever echoed.
+pub mod gate_warning_stamp_planners {
+    use super::{launch_decision_token, GATE_REFRESH_SECS, GATE_STALE_AFTER_SECS};
+    use crate::settings_applet_consumers::FamilyLaunchDecision;
+
+    /// Remaining-minute marks at which a surface warns
+    /// before screen time runs out, descending.
+    pub const GATE_WARNING_MARKS_MINS: [u32; 5] = [60, 30, 15, 5, 1];
+    /// Most stamps one batch digest folds in.
+    pub const MAX_GATE_STAMP_BATCH: usize = 256;
+
+    /// Warning schedule planned from one launch decision.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum FamilyGateWarningPlan {
+        /// Blocked (or no profile): warn with this seam
+        /// token now; there is no countdown to schedule.
+        BlockedNow { token: &'static str },
+        /// Allowed with no known remainder: no marks.
+        AllowedUnbounded,
+        /// Allowed with a plausible remainder. `warn_at`
+        /// holds the marks still ahead (descending, each
+        /// strictly below `remaining_mins`); `due_now` is
+        /// true when the remainder is at or under the
+        /// smallest mark, so a warning is already owed.
+        AllowedCountdown {
+            remaining_mins: u32,
+            warn_at: Vec<u32>,
+            due_now: bool,
+        },
+        /// Allowed with an implausible remainder (0 or over
+        /// a day) the render path refuses: surface the
+        /// anomaly instead of scheduling around it.
+        AnomalousRemaining { remaining_mins: u32 },
+    }
+
+    /// Plan warnings for `decision`. Pure and bounded: the
+    /// mark list is a fixed five entries, payload strings
+    /// are never copied out.
+    pub fn plan_family_gate_warnings(decision: &FamilyLaunchDecision) -> FamilyGateWarningPlan {
+        match decision {
+            FamilyLaunchDecision::Allowed { remaining_mins } => match remaining_mins {
+                None => FamilyGateWarningPlan::AllowedUnbounded,
+                Some(remaining) if (1..=1440).contains(remaining) => {
+                    FamilyGateWarningPlan::AllowedCountdown {
+                        remaining_mins: *remaining,
+                        warn_at: GATE_WARNING_MARKS_MINS
+                            .iter()
+                            .copied()
+                            .filter(|mark| mark < remaining)
+                            .collect(),
+                        due_now: *remaining <= GATE_WARNING_MARKS_MINS[4],
+                    }
+                }
+                Some(remaining) => FamilyGateWarningPlan::AnomalousRemaining {
+                    remaining_mins: *remaining,
+                },
+            },
+            other => FamilyGateWarningPlan::BlockedNow {
+                token: launch_decision_token(other).0,
+            },
+        }
+    }
+
+    /// Counts-only digest of a batch of gate stamps, each
+    /// `(last_published_epoch_secs, now_epoch_secs)` with
+    /// 0 meaning never published. Ages use saturating
+    /// arithmetic; skewed stamps count separately and
+    /// contribute no age.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct FamilyGateStampDigest {
+        pub considered: u32,
+        pub truncated: bool,
+        pub never_published: u32,
+        pub fresh: u32,
+        pub refresh_due: u32,
+        pub stale: u32,
+        pub clock_skewed: u32,
+        pub min_age_secs: Option<u64>,
+        pub max_age_secs: Option<u64>,
+    }
+
+    impl FamilyGateStampDigest {
+        /// Stamps a reader would fail closed on: stale,
+        /// skewed, or never published.
+        pub fn fail_closed(&self) -> u32 {
+            self.stale
+                .saturating_add(self.clock_skewed)
+                .saturating_add(self.never_published)
+        }
+    }
+
+    /// Fold `stamps` into a [`FamilyGateStampDigest`], at
+    /// most [`MAX_GATE_STAMP_BATCH`] entries, in one pass.
+    pub fn family_gate_stamp_digest(stamps: &[(u64, u64)]) -> FamilyGateStampDigest {
+        let mut digest = FamilyGateStampDigest {
+            truncated: stamps.len() > MAX_GATE_STAMP_BATCH,
+            ..Default::default()
+        };
+        for &(published, now) in stamps.iter().take(MAX_GATE_STAMP_BATCH) {
+            digest.considered = digest.considered.saturating_add(1);
+            if published == 0 {
+                digest.never_published = digest.never_published.saturating_add(1);
+                continue;
+            }
+            if now < published {
+                digest.clock_skewed = digest.clock_skewed.saturating_add(1);
+                continue;
+            }
+            let age = now.saturating_sub(published);
+            digest.min_age_secs = Some(digest.min_age_secs.map_or(age, |m| m.min(age)));
+            digest.max_age_secs = Some(digest.max_age_secs.map_or(age, |m| m.max(age)));
+            if age > GATE_STALE_AFTER_SECS {
+                digest.stale = digest.stale.saturating_add(1);
+            } else if age >= GATE_REFRESH_SECS {
+                digest.refresh_due = digest.refresh_due.saturating_add(1);
+            } else {
+                digest.fresh = digest.fresh.saturating_add(1);
+            }
+        }
+        digest
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn warning_plan_countdown_blocked_and_anomalous() {
+            assert_eq!(
+                plan_family_gate_warnings(&FamilyLaunchDecision::Allowed {
+                    remaining_mins: Some(45)
+                }),
+                FamilyGateWarningPlan::AllowedCountdown {
+                    remaining_mins: 45,
+                    warn_at: vec![30, 15, 5, 1],
+                    due_now: false,
+                }
+            );
+            assert_eq!(
+                plan_family_gate_warnings(&FamilyLaunchDecision::Allowed {
+                    remaining_mins: Some(1)
+                }),
+                FamilyGateWarningPlan::AllowedCountdown {
+                    remaining_mins: 1,
+                    warn_at: vec![],
+                    due_now: true,
+                }
+            );
+            assert_eq!(
+                plan_family_gate_warnings(&FamilyLaunchDecision::Allowed {
+                    remaining_mins: None
+                }),
+                FamilyGateWarningPlan::AllowedUnbounded
+            );
+            for bad in [0, 1441, u32::MAX] {
+                assert_eq!(
+                    plan_family_gate_warnings(&FamilyLaunchDecision::Allowed {
+                        remaining_mins: Some(bad)
+                    }),
+                    FamilyGateWarningPlan::AnomalousRemaining {
+                        remaining_mins: bad
+                    }
+                );
+            }
+            // Blocked payloads surface as tokens only.
+            let plan =
+                plan_family_gate_warnings(&FamilyLaunchDecision::CategoryBlocked("games".into()));
+            assert_eq!(
+                plan,
+                FamilyGateWarningPlan::BlockedNow {
+                    token: "category-blocked"
+                }
+            );
+            assert_eq!(
+                plan_family_gate_warnings(&FamilyLaunchDecision::NoProfile),
+                FamilyGateWarningPlan::BlockedNow {
+                    token: "no-profile"
+                }
+            );
+        }
+
+        #[test]
+        fn stamp_digest_boundaries_and_flood_cap() {
+            let digest = family_gate_stamp_digest(&[
+                (0, 1_000),
+                (1_000, 1_000),
+                (1_000, 1_000 + GATE_REFRESH_SECS),
+                (1_000, 1_000 + GATE_STALE_AFTER_SECS),
+                (1_000, 1_000 + GATE_STALE_AFTER_SECS + 1),
+                (2_000, 1_000),
+                (1, u64::MAX),
+            ]);
+            assert_eq!(digest.considered, 7);
+            assert_eq!(digest.never_published, 1);
+            assert_eq!(digest.fresh, 1);
+            assert_eq!(digest.refresh_due, 2);
+            assert_eq!(digest.stale, 2);
+            assert_eq!(digest.clock_skewed, 1);
+            assert_eq!(digest.fail_closed(), 4);
+            assert_eq!(digest.min_age_secs, Some(0));
+            assert_eq!(digest.max_age_secs, Some(u64::MAX - 1));
+            assert_eq!(family_gate_stamp_digest(&[]).considered, 0);
+            let flood = vec![(1_000u64, 1_010u64); 100_000];
+            let digest = family_gate_stamp_digest(&flood);
+            assert_eq!(digest.considered, MAX_GATE_STAMP_BATCH as u32);
+            assert!(digest.truncated);
+            assert_eq!(digest.fresh, MAX_GATE_STAMP_BATCH as u32);
+        }
+    }
+}

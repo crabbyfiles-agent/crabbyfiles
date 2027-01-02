@@ -931,3 +931,202 @@ mod scope_tests {
         assert!(coalesce_actions(Vec::new()).is_empty());
     }
 }
+
+/// Additive pointer-clamp planner and action-burst
+/// digest. Pure: no surface is touched and no frame is
+/// allocated.
+pub mod layer_pointer_burst_planners {
+    use super::{TaskbarAction, MAX_LOGICAL_HEIGHT, MAX_LOGICAL_WIDTH};
+
+    /// Most actions one burst digest folds in.
+    pub const MAX_ACTION_BURST: usize = 512;
+
+    /// Clamp a routed pointer action into the bar's
+    /// logical bounds before shell geometry consumes it.
+    /// `width`/`height` are the bar's logical size, capped
+    /// at the same plausibility bounds a configure must
+    /// meet. Non-finite coordinates, zero bounds, and
+    /// non-pointer actions yield `None` (drop the event)
+    /// rather than a clamped-looking forgery; the click
+    /// side is preserved.
+    pub fn plan_pointer_clamp(
+        action: &TaskbarAction,
+        width: u32,
+        height: u32,
+    ) -> Option<TaskbarAction> {
+        if width == 0 || height == 0 || width > MAX_LOGICAL_WIDTH || height > MAX_LOGICAL_HEIGHT {
+            return None;
+        }
+        let clamp = |x: f32, y: f32| -> Option<(f32, f32)> {
+            if !x.is_finite() || !y.is_finite() {
+                return None;
+            }
+            Some((
+                x.clamp(0.0, width.saturating_sub(1) as f32),
+                y.clamp(0.0, height.saturating_sub(1) as f32),
+            ))
+        };
+        match action {
+            TaskbarAction::Hover { x, y } => {
+                let (x, y) = clamp(*x, *y)?;
+                Some(TaskbarAction::Hover { x, y })
+            }
+            TaskbarAction::Click { x, y, right } => {
+                let (x, y) = clamp(*x, *y)?;
+                Some(TaskbarAction::Click {
+                    x,
+                    y,
+                    right: *right,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Counts-only digest of one routed-action burst, for
+    /// status/log surfaces. Coordinates are never copied;
+    /// `closed_at` is the index of the first `Closed`
+    /// within the considered window, if any.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct ActionBurstDigest {
+        pub considered: u32,
+        pub truncated: bool,
+        pub redraws: u32,
+        pub hovers: u32,
+        pub clicks: u32,
+        pub right_clicks: u32,
+        pub ignored: u32,
+        pub closed_at: Option<u32>,
+        /// Pointer actions carrying non-finite coordinates
+        /// (forged input `on_event` never routes).
+        pub non_finite_pointers: u32,
+    }
+
+    impl ActionBurstDigest {
+        /// Whether the burst asks the shell to do anything
+        /// beyond ignoring input.
+        pub fn has_work(&self) -> bool {
+            self.redraws > 0 || self.hovers > 0 || self.clicks > 0 || self.closed_at.is_some()
+        }
+    }
+
+    /// Fold `actions` into an [`ActionBurstDigest`] in one
+    /// bounded pass: at most [`MAX_ACTION_BURST`] actions
+    /// are considered, the rest reported via `truncated`.
+    pub fn digest_action_burst(actions: &[TaskbarAction]) -> ActionBurstDigest {
+        let mut digest = ActionBurstDigest {
+            truncated: actions.len() > MAX_ACTION_BURST,
+            ..Default::default()
+        };
+        for (index, action) in actions.iter().take(MAX_ACTION_BURST).enumerate() {
+            digest.considered = digest.considered.saturating_add(1);
+            match action {
+                TaskbarAction::Redraw => {
+                    digest.redraws = digest.redraws.saturating_add(1);
+                }
+                TaskbarAction::Hover { x, y } => {
+                    digest.hovers = digest.hovers.saturating_add(1);
+                    if !x.is_finite() || !y.is_finite() {
+                        digest.non_finite_pointers = digest.non_finite_pointers.saturating_add(1);
+                    }
+                }
+                TaskbarAction::Click { x, y, right } => {
+                    digest.clicks = digest.clicks.saturating_add(1);
+                    if *right {
+                        digest.right_clicks = digest.right_clicks.saturating_add(1);
+                    }
+                    if !x.is_finite() || !y.is_finite() {
+                        digest.non_finite_pointers = digest.non_finite_pointers.saturating_add(1);
+                    }
+                }
+                TaskbarAction::Closed => {
+                    if digest.closed_at.is_none() {
+                        digest.closed_at = Some(index as u32);
+                    }
+                }
+                TaskbarAction::Ignored => {
+                    digest.ignored = digest.ignored.saturating_add(1);
+                }
+            }
+        }
+        digest
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn pointer_clamp_bounds_and_refusals() {
+            assert_eq!(
+                plan_pointer_clamp(&TaskbarAction::Hover { x: -5.0, y: 999.0 }, 1920, 56),
+                Some(TaskbarAction::Hover { x: 0.0, y: 55.0 })
+            );
+            assert_eq!(
+                plan_pointer_clamp(
+                    &TaskbarAction::Click {
+                        x: 5000.0,
+                        y: 10.0,
+                        right: true
+                    },
+                    1920,
+                    56
+                ),
+                Some(TaskbarAction::Click {
+                    x: 1919.0,
+                    y: 10.0,
+                    right: true
+                })
+            );
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                assert_eq!(
+                    plan_pointer_clamp(&TaskbarAction::Hover { x: bad, y: 1.0 }, 1920, 56),
+                    None
+                );
+            }
+            // Non-pointer actions and implausible bounds drop.
+            assert_eq!(plan_pointer_clamp(&TaskbarAction::Redraw, 1920, 56), None);
+            assert_eq!(plan_pointer_clamp(&TaskbarAction::Closed, 1920, 56), None);
+            assert_eq!(
+                plan_pointer_clamp(&TaskbarAction::Hover { x: 1.0, y: 1.0 }, 0, 56),
+                None
+            );
+            assert_eq!(
+                plan_pointer_clamp(&TaskbarAction::Hover { x: 1.0, y: 1.0 }, u32::MAX, u32::MAX),
+                None
+            );
+        }
+
+        #[test]
+        fn burst_digest_counts_closed_index_and_flood_cap() {
+            let digest = digest_action_burst(&[
+                TaskbarAction::Ignored,
+                TaskbarAction::Hover { x: 1.0, y: 2.0 },
+                TaskbarAction::Click {
+                    x: f32::NAN,
+                    y: 2.0,
+                    right: true,
+                },
+                TaskbarAction::Redraw,
+                TaskbarAction::Closed,
+                TaskbarAction::Closed,
+            ]);
+            assert_eq!(digest.considered, 6);
+            assert_eq!(digest.ignored, 1);
+            assert_eq!(digest.hovers, 1);
+            assert_eq!(digest.clicks, 1);
+            assert_eq!(digest.right_clicks, 1);
+            assert_eq!(digest.non_finite_pointers, 1);
+            assert_eq!(digest.closed_at, Some(4));
+            assert!(digest.has_work());
+            assert!(!digest_action_burst(&[TaskbarAction::Ignored]).has_work());
+            assert_eq!(digest_action_burst(&[]).considered, 0);
+
+            let flood = vec![TaskbarAction::Hover { x: 1.0, y: 1.0 }; 100_000];
+            let digest = digest_action_burst(&flood);
+            assert_eq!(digest.considered, MAX_ACTION_BURST as u32);
+            assert!(digest.truncated);
+            assert_eq!(digest.hovers, MAX_ACTION_BURST as u32);
+        }
+    }
+}
