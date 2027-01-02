@@ -980,3 +980,335 @@ mod path_echo_pin_tests {
         );
     }
 }
+
+// ------------------------------------------------------------------
+// Coverage / drift digest (planning only, counts only).
+//
+// `summarize` answers "how many of each verdict, per policy
+// id" and necessarily carries the policy ids themselves.
+// This digest answers the Settings/audit-card question that
+// must be safe to render anywhere: are the policies we
+// expect to see actually being audited, is anything
+// unexpected or malformed in the trace, and is the trace
+// drifting (denials, unconfigured gates, out-of-order
+// timestamps)? It carries counts and categories only — no
+// actor, policy id, or value text is copied into the
+// result, so a forged entry cannot smuggle free text into
+// a summary surface through this path.
+//
+// Fail-closed and bounded: at most `MAX_COVERAGE_SCAN`
+// entries and `MAX_COVERAGE_EXPECTED` expected ids are
+// examined, distinct-policy tracking is capped, malformed
+// entries (fields the log itself would refuse, or a value
+// on a non-allowed verdict) never count as coverage, and
+// anything past a cap is reported as omitted/indeterminate
+// rather than silently treated as absent or present.
+
+/// Entries examined by one coverage digest.
+pub const MAX_COVERAGE_SCAN: usize = MAX_LINES;
+/// Expected policy ids examined by one coverage digest.
+pub const MAX_COVERAGE_EXPECTED: usize = 128;
+/// Distinct policy ids tracked exactly; beyond this the
+/// digest reports capped distinctness instead of growing.
+pub const MAX_COVERAGE_DISTINCT: usize = 256;
+
+/// Counts-only coverage/drift report over audit entries.
+/// Contains no strings: safe to log or render verbatim.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PolicyCoverageDigest {
+    /// Entries examined (at most `MAX_COVERAGE_SCAN`).
+    pub scanned: usize,
+    /// Entries past the scan cap, not examined.
+    pub omitted_entries: usize,
+    /// Scanned entries whose fields the log would refuse,
+    /// or carrying a value on a non-allowed verdict.
+    /// Excluded from every count below.
+    pub malformed_entries: usize,
+    pub by_verdict: VerdictCounts,
+    /// Well-formed allowed entries carrying a value payload.
+    pub entries_with_value: usize,
+    /// Distinct well-formed policy ids tracked exactly
+    /// (at most `MAX_COVERAGE_DISTINCT`).
+    pub distinct_policies: usize,
+    /// True when more distinct ids appeared than tracked;
+    /// `distinct_policies` is then a lower bound and an
+    /// expected id not found is indeterminate, not missing.
+    pub distinct_capped: bool,
+    /// Well-formed entries for ids past the distinct cap.
+    pub untracked_policy_entries: usize,
+    /// Distinct tracked policies with at least one denial.
+    pub denied_policies: usize,
+    /// Distinct tracked policies seen only as unconfigured.
+    pub unconfigured_only_policies: usize,
+    /// Unique expected ids examined (duplicates folded).
+    pub expected_total: usize,
+    /// Expected ids past the cap, not examined.
+    pub expected_omitted: usize,
+    /// Duplicate expected ids folded away.
+    pub expected_duplicates: usize,
+    /// Malformed expected ids (never counted as coverage).
+    pub expected_malformed: usize,
+    pub expected_present: usize,
+    pub expected_missing: usize,
+    /// Expected ids neither found nor provably missing
+    /// because distinct tracking capped out.
+    pub expected_indeterminate: usize,
+    /// Well-formed entries whose policy is not expected.
+    /// `None` when the expected list was truncated or
+    /// malformed, so "unexpected" cannot be judged exactly.
+    pub unexpected_entries: Option<usize>,
+    /// Entries timestamped before their predecessor.
+    pub out_of_order_entries: usize,
+    pub oldest_secs: Option<i64>,
+    pub newest_secs: Option<i64>,
+}
+
+impl PolicyCoverageDigest {
+    /// Anything a human should look at: a missing expected
+    /// policy, any denial, malformed/omitted input, or
+    /// indeterminate coverage.
+    pub fn needs_attention(&self) -> bool {
+        self.expected_missing > 0
+            || self.expected_indeterminate > 0
+            || self.by_verdict.denied > 0
+            || self.malformed_entries > 0
+            || self.omitted_entries > 0
+            || self.expected_omitted > 0
+            || self.expected_malformed > 0
+    }
+
+    /// One-line counts-only summary; echoes no input text.
+    pub fn summary(&self) -> String {
+        format!(
+            "policy audit coverage: {}/{} expected present, {} missing, \
+             {} indeterminate; {} allowed, {} denied, {} unconfigured; \
+             {} malformed, {} omitted",
+            self.expected_present,
+            self.expected_total,
+            self.expected_missing,
+            self.expected_indeterminate,
+            self.by_verdict.allowed,
+            self.by_verdict.denied,
+            self.by_verdict.unconfigured,
+            self.malformed_entries,
+            self.omitted_entries,
+        )
+    }
+}
+
+/// Build the coverage/drift digest. Pure and planning-only:
+/// reads `entries` and `expected_policy_ids`, mutates
+/// nothing, performs no I/O.
+pub fn policy_coverage_digest(
+    entries: &[AuditEntry],
+    expected_policy_ids: &[&str],
+) -> PolicyCoverageDigest {
+    let mut digest = PolicyCoverageDigest {
+        scanned: entries.len().min(MAX_COVERAGE_SCAN),
+        omitted_entries: entries.len().saturating_sub(MAX_COVERAGE_SCAN),
+        expected_omitted: expected_policy_ids
+            .len()
+            .saturating_sub(MAX_COVERAGE_EXPECTED),
+        ..PolicyCoverageDigest::default()
+    };
+
+    // Expected set first (bounded): malformed ids are counted
+    // and dropped, duplicates folded, nothing echoed.
+    let mut expected: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for id in expected_policy_ids.iter().take(MAX_COVERAGE_EXPECTED) {
+        if validate_field("policy_id", id, MAX_POLICY_ID_LEN).is_err() {
+            digest.expected_malformed += 1;
+        } else if !expected.insert(id) {
+            digest.expected_duplicates += 1;
+        }
+    }
+    digest.expected_total = expected.len();
+    let expected_exact = digest.expected_omitted == 0 && digest.expected_malformed == 0;
+    let mut unexpected = 0usize;
+
+    // Per-policy verdict bitmask, capped distinct tracking.
+    const ALLOWED: u8 = 1;
+    const DENIED: u8 = 2;
+    const UNCONFIGURED: u8 = 4;
+    let mut policies: BTreeMap<&str, u8> = BTreeMap::new();
+    let mut previous_secs: Option<i64> = None;
+    for entry in entries.iter().take(MAX_COVERAGE_SCAN) {
+        let well_formed = validate_field("actor", &entry.actor, MAX_ACTOR_LEN).is_ok()
+            && validate_field("policy_id", &entry.policy_id, MAX_POLICY_ID_LEN).is_ok()
+            && match &entry.value {
+                Some(value) => {
+                    entry.verdict == AuditVerdict::Allowed
+                        && value != "-"
+                        && validate_field("value", value, MAX_VALUE_LEN).is_ok()
+                }
+                None => true,
+            };
+        if !well_formed {
+            digest.malformed_entries += 1;
+            continue;
+        }
+        digest.by_verdict.add(entry.verdict);
+        if entry.value.is_some() {
+            digest.entries_with_value += 1;
+        }
+        if let Some(prev) = previous_secs {
+            if entry.secs < prev {
+                digest.out_of_order_entries += 1;
+            }
+        }
+        previous_secs = Some(entry.secs);
+        digest.oldest_secs = Some(match digest.oldest_secs {
+            Some(old) => old.min(entry.secs),
+            None => entry.secs,
+        });
+        digest.newest_secs = Some(match digest.newest_secs {
+            Some(new) => new.max(entry.secs),
+            None => entry.secs,
+        });
+        if expected_exact && !expected.contains(entry.policy_id.as_str()) {
+            unexpected += 1;
+        }
+        let bit = match entry.verdict {
+            AuditVerdict::Allowed => ALLOWED,
+            AuditVerdict::Denied => DENIED,
+            AuditVerdict::Unconfigured => UNCONFIGURED,
+        };
+        if let Some(mask) = policies.get_mut(entry.policy_id.as_str()) {
+            *mask |= bit;
+        } else if policies.len() < MAX_COVERAGE_DISTINCT {
+            policies.insert(entry.policy_id.as_str(), bit);
+        } else {
+            digest.distinct_capped = true;
+            digest.untracked_policy_entries += 1;
+        }
+    }
+    digest.distinct_policies = policies.len();
+    digest.denied_policies = policies.values().filter(|m| **m & DENIED != 0).count();
+    digest.unconfigured_only_policies = policies.values().filter(|m| **m == UNCONFIGURED).count();
+    for id in &expected {
+        if policies.contains_key(id) {
+            digest.expected_present += 1;
+        } else if digest.distinct_capped {
+            // The id may sit in the untracked tail; claiming
+            // it missing would be a fail-open guess.
+            digest.expected_indeterminate += 1;
+        } else {
+            digest.expected_missing += 1;
+        }
+    }
+    if expected_exact {
+        digest.unexpected_entries = Some(unexpected);
+    }
+    digest
+}
+
+#[cfg(test)]
+mod coverage_digest_tests {
+    use super::*;
+
+    fn e(secs: i64, policy: &str, verdict: AuditVerdict, value: Option<&str>) -> AuditEntry {
+        AuditEntry {
+            secs,
+            actor: "shell".into(),
+            policy_id: policy.into(),
+            verdict,
+            value: value.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn coverage_benign_exact_counts() {
+        let entries = vec![
+            e(100, "agent.access", AuditVerdict::Allowed, Some("confirm")),
+            e(90, "agent.access", AuditVerdict::Denied, None),
+            e(110, "network.outbound", AuditVerdict::Unconfigured, None),
+            e(120, "telemetry.upload", AuditVerdict::Allowed, None),
+        ];
+        let d = policy_coverage_digest(
+            &entries,
+            &[
+                "agent.access",
+                "network.outbound",
+                "camera.capture",
+                "agent.access",
+            ],
+        );
+        assert_eq!(d.scanned, 4);
+        assert_eq!(d.omitted_entries, 0);
+        assert_eq!(d.malformed_entries, 0);
+        assert_eq!(d.by_verdict.allowed, 2);
+        assert_eq!(d.by_verdict.denied, 1);
+        assert_eq!(d.by_verdict.unconfigured, 1);
+        assert_eq!(d.entries_with_value, 1);
+        assert_eq!(d.distinct_policies, 3);
+        assert!(!d.distinct_capped);
+        assert_eq!(d.denied_policies, 1);
+        assert_eq!(d.unconfigured_only_policies, 1);
+        assert_eq!(d.expected_total, 3);
+        assert_eq!(d.expected_duplicates, 1);
+        assert_eq!(d.expected_present, 2);
+        assert_eq!(d.expected_missing, 1);
+        assert_eq!(d.expected_indeterminate, 0);
+        assert_eq!(d.unexpected_entries, Some(1));
+        assert_eq!(d.out_of_order_entries, 1);
+        assert_eq!(d.oldest_secs, Some(90));
+        assert_eq!(d.newest_secs, Some(120));
+        assert!(d.needs_attention());
+    }
+
+    #[test]
+    fn coverage_forged_oversized_and_malformed_fail_closed() {
+        let mut entries: Vec<AuditEntry> = (0..MAX_COVERAGE_SCAN + 25)
+            .map(|i| {
+                e(
+                    i as i64,
+                    &format!("policy.{i}"),
+                    AuditVerdict::Allowed,
+                    None,
+                )
+            })
+            .collect();
+        // Malformed rows inside the scan window never count
+        // as coverage for the policy they name.
+        entries[0] = e(0, "wanted.policy", AuditVerdict::Denied, Some("smuggled"));
+        entries[1] = AuditEntry {
+            actor: "bad\tactor".into(),
+            ..e(1, "wanted.policy", AuditVerdict::Allowed, None)
+        };
+        let expected: Vec<String> = (0..MAX_COVERAGE_EXPECTED + 3)
+            .map(|i| format!("expected.{i}"))
+            .collect();
+        let refs: Vec<&str> = expected.iter().map(String::as_str).collect();
+        let d = policy_coverage_digest(&entries, &refs);
+        assert_eq!(d.scanned, MAX_COVERAGE_SCAN);
+        assert_eq!(d.omitted_entries, 25);
+        assert_eq!(d.malformed_entries, 2);
+        assert_eq!(d.distinct_policies, MAX_COVERAGE_DISTINCT);
+        assert!(d.distinct_capped);
+        assert!(d.untracked_policy_entries > 0);
+        assert_eq!(d.expected_omitted, 3);
+        assert_eq!(d.expected_present, 0);
+        // Distinct tracking capped: absence is indeterminate,
+        // never reported as proven missing.
+        assert_eq!(d.expected_missing, 0);
+        assert_eq!(d.expected_indeterminate, MAX_COVERAGE_EXPECTED);
+        assert_eq!(d.unexpected_entries, None);
+    }
+
+    #[test]
+    fn coverage_never_echoes_sensitive_text() {
+        let marker = "sensitive-marker-7f3a";
+        let entries = vec![AuditEntry {
+            secs: 5,
+            actor: marker.into(),
+            policy_id: format!("policy.{marker}"),
+            verdict: AuditVerdict::Allowed,
+            value: Some(marker.into()),
+        }];
+        let expected = format!("policy.{marker}");
+        let d = policy_coverage_digest(&entries, &[expected.as_str()]);
+        assert!(!format!("{d:?}").contains(marker));
+        assert!(!d.summary().contains(marker));
+        assert_eq!(d.expected_present, 1);
+    }
+}
