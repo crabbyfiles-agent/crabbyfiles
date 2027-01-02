@@ -717,7 +717,7 @@ _CSS_UNIT_PX = {
     "svb": 10.0, "svmin": 10.0, "svmax": 10.0,
     "lvi": 10.0, "lvb": 10.0, "lvmin": 10.0,
     "lvmax": 10.0, "dvi": 10.0, "dvb": 10.0,
-    "dvmin": 10.0, "dvmax": 10.0, "cqw": 10.0,
+    "dvmin": 10.0, "dvmax": 10.0, "mozmm": 3.78, "cqw": 10.0,
     "cqh": 10.0, "cqi": 10.0, "cqb": 10.0,
     "cqmin": 10.0, "cqmax": 10.0,
 }
@@ -731,9 +731,9 @@ _CSS_UNIT_PX = {
 # a small bound) fails closed as _UnjudgedCssMath, a
 # ValueError the guard reports as a clean problem --
 # hostile nesting must never traceback or stall. The
-# named honest limits stay: var()/env() and calc()
-# arithmetic beyond a single term evaluate to None
-# (unjudged), wherever they appear inside math.
+# named honest limit stays: var()/env() evaluate to
+# None (unjudged), wherever they appear inside math;
+# calc() arithmetic is judged as an expression.
 _MAX_CSS_MATH_DEPTH = 32
 _CSS_MATH_FUNCTIONS = frozenset((
     "min", "max", "clamp", "abs", "sign", "round",
@@ -808,8 +808,8 @@ def _css_unescape(value):
 # (number with length/percentage/angle, length with
 # angle, ...): the declaration is invalid and browsers
 # drop it, so it must never judge an element invisible.
-# Distinct from None (unjudged: var()/env()/calc()
-# arithmetic, the named honest limits) and from
+# Distinct from None (unjudged: var()/env(), the
+# named honest limit) and from
 # _UnjudgedCssMath (valid but unjudgeable magnitude,
 # which fails closed).
 _CSS_INVALID = object()
@@ -848,8 +848,16 @@ def _css_category(unit):
         return "number"
     if unit == "%":
         return "percentage"
-    if unit == "deg":
+    if unit == "length-percentage":
+        return "length-percentage"
+    if unit in ("deg", "grad", "rad", "turn"):
         return "angle"
+    if unit in ("s", "ms"):
+        return "time"
+    if unit in ("hz", "khz"):
+        return "frequency"
+    if unit in ("dpi", "dpcm", "dppx", "x"):
+        return "resolution"
     if unit in _CSS_LENGTH_UNITS:
         return "length"
     return unit
@@ -899,143 +907,300 @@ def _css_unwrap_calc(value):
     return value[lo:hi]
 
 
-def _css_eval(value, depth=0):
-    """Evaluate a CSS numeric value -- a number, length,
-    percentage, or angle, possibly wrapped in calc() or
-    computed by a math function -- to (magnitude, unit)
-    with lengths normalized to px and angles to deg, or
-    None when the value is not numeric or rests on a
-    named honest limit (var()/env(), calc() arithmetic).
-    Argument types are checked as CSS math requires:
-    min/max/clamp/hypot/mod/rem/round/atan2 arguments
-    must share a type, with length-percentage the one
-    compatible mix (min(0%, 12px) is 0; a nonzero
-    length against a nonzero percentage is valid but
-    basis-dependent and fails closed). Mixed
-    number/length, number/percentage, or length/angle
-    math -- opacity:min(0px,1), font-size:min(0,12px),
-    width:min(0,10px) -- is an invalid declaration
-    browsers drop, so it returns _CSS_INVALID and never
-    hides; a math result that is a number carries unit
-    "number" so font-size:min(0,0) or calc(0) is not
-    mistaken for a unitless-zero length. Math that is
-    present but unjudgeable raises _UnjudgedCssMath
-    instead of passing silently."""
-    value = value.strip()
-    calc_wrapped = value.startswith("calc(")
-    value = _css_unwrap_calc(value)
-    function = re.fullmatch(r"([a-z][a-z0-9-]*)\((.*)\)",
-                            value, re.S)
-    if not function:
-        match = _CSS_LENGTH.fullmatch(value)
-        if not match:
-            return None
-        magnitude, unit = float(match.group(1)), \
-            match.group(2)
-        if unit in _CSS_UNIT_PX:
-            return magnitude * _CSS_UNIT_PX[unit], "px"
-        if unit in _CSS_ANGLE_DEG:
-            return magnitude * _CSS_ANGLE_DEG[unit], "deg"
-        if calc_wrapped and unit == "":
-            unit = "number"
+# Math values are carried internally as (magnitude,
+# unit, percent): percent is None except for a
+# length-percentage, whose magnitude is its length
+# component in px and percent its percentage
+# component, so calc(100% - 10px) keeps both parts
+# and its sign is known only when they agree.
+_CSS_TIME_S = {"s": 1.0, "ms": 0.001}
+_CSS_FREQ_HZ = {"hz": 1.0, "khz": 1000.0}
+_CSS_RES_DPI = {"dpi": 1.0, "dpcm": 2.54,
+                "dppx": 96.0, "x": 96.0}
+
+
+def _math_category(unit):
+    if unit == "length-percentage":
+        return "length-percentage"
+    return _css_category(unit)
+
+
+def _math_external(part):
+    """An internal math value as the (magnitude, unit)
+    pair callers judge: a length-percentage collapses
+    to its one nonzero component, keeps a sign-known
+    magnitude when both components agree in sign, and
+    carries NaN when they disagree (its sign, and so
+    zero/nonnegative judgement, depends on the basis;
+    type judgement still reads length-percentage)."""
+    if part is None or part is _CSS_INVALID:
+        return part
+    magnitude, unit, percent = part
+    if unit != "length-percentage":
         return magnitude, unit
-    name, args = function.group(1), function.group(2)
-    if name not in _CSS_MATH_FUNCTIONS:
-        # var()/env() (honest limit) and non-numeric
-        # functions (rgb(), url(), ...) are unjudged here;
-        # color alpha is judged in _color_alpha_value.
+    if percent == 0:
+        return magnitude, "px"
+    if magnitude == 0:
+        return percent, "%"
+    if (magnitude > 0) == (percent > 0):
+        return magnitude + percent, "length-percentage"
+    return float("nan"), "length-percentage"
+
+
+def _math_components(part):
+    """(length px, percent) components of a length,
+    percentage, or length-percentage value."""
+    magnitude, unit, percent = part
+    if unit == "length-percentage":
+        return magnitude, percent
+    if unit == "%":
+        return 0.0, magnitude
+    return magnitude, 0.0
+
+
+def _math_sign(part):
+    """-1/0/1 sign of a math value, or None when a
+    length-percentage's components disagree."""
+    magnitude, unit, percent = part
+    if unit == "length-percentage":
+        if magnitude == 0 and percent == 0:
+            return 0
+        if magnitude >= 0 and percent >= 0:
+            return 1
+        if magnitude <= 0 and percent <= 0:
+            return -1
         return None
-    if depth >= _MAX_CSS_MATH_DEPTH:
+    return (magnitude > 0) - (magnitude < 0)
+
+
+def _math_add(left, right, sign):
+    if left is _CSS_INVALID or right is _CSS_INVALID:
+        return _CSS_INVALID
+    if left is None or right is None:
+        return None
+    categories = {_math_category(left[1]),
+                  _math_category(right[1])}
+    if categories <= {"length", "percentage",
+                      "length-percentage"}:
+        l_len, l_pct = _math_components(left)
+        r_len, r_pct = _math_components(right)
+        return (l_len + sign * r_len,
+                "length-percentage",
+                l_pct + sign * r_pct)
+    if len(categories) == 1:
+        return (left[0] + sign * right[0], left[1], None)
+    return _CSS_INVALID
+
+
+def _math_scale(part, factor):
+    magnitude, unit, percent = part
+    if unit == "length-percentage":
+        return (magnitude * factor, unit,
+                percent * factor)
+    return magnitude * factor, unit, None
+
+
+def _math_mul(left, right):
+    if left is _CSS_INVALID or right is _CSS_INVALID:
+        return _CSS_INVALID
+    if left is None or right is None:
+        return None
+    if _math_category(left[1]) == "number":
+        return _math_scale(right, left[0])
+    if _math_category(right[1]) == "number":
+        return _math_scale(left, right[0])
+    return _CSS_INVALID
+
+
+def _math_div(left, right):
+    if left is _CSS_INVALID or right is _CSS_INVALID:
+        return _CSS_INVALID
+    if left is None or right is None:
+        return None
+    if _math_category(right[1]) != "number":
+        return _CSS_INVALID
+    if right[0] == 0:
         raise _UnjudgedCssMath(
-            f"CSS math nested past {_MAX_CSS_MATH_DEPTH} "
-            "levels in a judged value; failing closed")
-    raw_args = _split_top_level(args)
-    strategy = "nearest"
-    if name == "round" and raw_args and raw_args[0] in (
-            "nearest", "up", "down", "to-zero"):
-        strategy, raw_args = raw_args[0], raw_args[1:]
-    parsed = []
-    for arg in raw_args:
-        part = _css_eval(arg, depth + 1)
-        if part is _CSS_INVALID:
-            return _CSS_INVALID
-        if part is None:
-            if re.search(r"\b(?:var|env|calc)\s*\(", arg):
-                return None  # named honest limit
-            raise _UnjudgedCssMath(
-                f"unjudged argument {arg[:40]!r} to CSS "
-                f"{name}() in a judged value; "
-                "failing closed")
-        parsed.append(part)
-    categories = [_css_category(unit)
-                  for _, unit in parsed]
+            "CSS math divides by zero in a judged "
+            "value; failing closed")
+    return _math_scale(left, 1.0 / right[0])
+
+
+def _eval_math_function(name, args, strategy="nearest"):
+    """A CSS math function over internal values, judged
+    by arity and argument types as CSS math requires:
+    same-type arguments (length-percentage the one
+    compatible mix), number-only sqrt/pow/log/exp and
+    inverse trig, number-or-angle trig. A malformed
+    call (wrong arity, mixed types) is _CSS_INVALID, a
+    declaration a browser drops; a valid call whose
+    magnitude cannot be computed (domain error, zero
+    interval/divisor, non-finite result) raises
+    _UnjudgedCssMath and fails closed. An argument
+    resting on var()/env() makes the result unjudged
+    (None), but known arguments are still type-checked
+    against each other."""
+    if any(arg is _CSS_INVALID for arg in args):
+        return _CSS_INVALID
+    arity = {
+        "min": (1, None), "max": (1, None),
+        "hypot": (1, None), "clamp": (3, 3),
+        "abs": (1, 1), "sign": (1, 1), "sqrt": (1, 1),
+        "exp": (1, 1), "sin": (1, 1), "cos": (1, 1),
+        "tan": (1, 1), "asin": (1, 1), "acos": (1, 1),
+        "atan": (1, 1), "pow": (2, 2), "atan2": (2, 2),
+        "mod": (2, 2), "rem": (2, 2), "log": (1, 2),
+        "round": (1, 2),
+    }
+    low, high = arity[name]
+    if len(args) < low or high is not None \
+            and len(args) > high:
+        return _CSS_INVALID
+    known = [arg for arg in args if arg is not None]
+    categories = [_math_category(arg[1]) for arg in known]
     if name in ("sqrt", "pow", "log", "exp",
                 "asin", "acos", "atan"):
-        if any(category != "number"
-               for category in categories):
+        if any(cat != "number" for cat in categories):
             return _CSS_INVALID
     elif name in ("sin", "cos", "tan"):
-        if any(category not in ("number", "angle")
-               for category in categories):
+        if any(cat not in ("number", "angle")
+               for cat in categories):
             return _CSS_INVALID
-    else:
-        # Same-type functions. Length-percentage is the
-        # one compatible mix; every other mix (number
-        # with anything, angle with length, time with
-        # length, ...) is invalid however small the
-        # numbers are -- zero does not adopt a type
-        # inside math.
+    elif name not in ("abs", "sign"):
         distinct = set(categories)
-        if len(distinct) > 1:
-            if distinct != {"length", "percentage"}:
-                return _CSS_INVALID
-            if any(magnitude != 0 and category == "length"
-                   for (magnitude, _), category
-                   in zip(parsed, categories)) and any(
-                   magnitude != 0
-                   and category == "percentage"
-                   for (magnitude, _), category
-                   in zip(parsed, categories)):
-                raise _UnjudgedCssMath(
-                    f"CSS {name}() mixes a nonzero length "
-                    "with a nonzero percentage in a judged "
-                    "value; failing closed")
-    if name in ("sign", "sin", "cos", "tan", "log",
-                "exp", "sqrt", "pow"):
-        unit = "number"
-    elif name in ("asin", "acos", "atan", "atan2"):
-        unit = "deg"
-    elif "length" in categories:
-        unit = next(unit for (_, unit), category
-                    in zip(parsed, categories)
-                    if category == "length")
-    elif "percentage" in categories:
-        unit = "%"
-    elif "number" in categories:
-        unit = "number"
-    elif "angle" in categories:
-        unit = "deg"
-    else:
-        unit = parsed[0][1] if parsed else ""
-    values = [magnitude for magnitude, _ in parsed]
+        if len(distinct) > 1 and not distinct <= {
+                "length", "percentage",
+                "length-percentage"}:
+            return _CSS_INVALID
+    if len(known) != len(args):
+        return None
+    values = [arg[0] for arg in args]
     try:
-        if name == "min" and values:
+        if name == "abs":
+            magnitude, unit, percent = args[0]
+            if unit == "length-percentage":
+                return (abs(magnitude), unit,
+                        abs(percent))
+            return abs(magnitude), unit, None
+        if name == "sign":
+            sign = _math_sign(args[0])
+            return (float("nan") if sign is None
+                    else float(sign), "number", None)
+        if name in ("sin", "cos", "tan"):
+            radians = math.radians(values[0]) \
+                if categories[0] == "angle" else values[0]
+            return (getattr(math, name)(radians),
+                    "number", None)
+        if name in ("asin", "acos", "atan"):
+            return (math.degrees(
+                getattr(math, name)(values[0])),
+                "deg", None)
+        if name == "sqrt":
+            return math.sqrt(values[0]), "number", None
+        if name == "pow":
+            return (math.pow(values[0], values[1]),
+                    "number", None)
+        if name == "log":
+            return (math.log(values[0], *values[1:]),
+                    "number", None)
+        if name == "exp":
+            return math.exp(values[0]), "number", None
+        # Same-type functions from here.
+        mixed = len(set(categories)) > 1 or \
+            "length-percentage" in categories and any(
+                arg[1] == "length-percentage"
+                and arg[0] != 0 and arg[2] != 0
+                for arg in args)
+        if name == "atan2":
+            if not mixed:
+                return (math.degrees(math.atan2(
+                    values[0], values[1])), "deg", None)
+            signs = [_math_sign(arg) for arg in args]
+            if signs[0] == 0 and signs[1] is not None:
+                return (0.0 if signs[1] >= 0 else 180.0,
+                        "deg", None)
+            if signs[1] == 0 and signs[0]:
+                return 90.0 * signs[0], "deg", None
+            return float("nan"), "deg", None
+        if mixed:
+            # A length-percentage result whose exact
+            # magnitude is basis-dependent: keep its
+            # sign (or its disagreement) and no more.
+            if name == "hypot":
+                length = math.hypot(*[
+                    _math_components(arg)[0]
+                    for arg in args])
+                percent = math.hypot(*[
+                    _math_components(arg)[1]
+                    for arg in args])
+                return length, "length-percentage", percent
+            if name in ("min", "max", "clamp"):
+                signs = [_math_sign(arg) for arg in args]
+                if name == "min":
+                    sign = 0 if 0 in signs else \
+                        -1 if -1 in signs else \
+                        1 if all(s == 1 for s in signs) \
+                        else None
+                elif name == "max":
+                    sign = 1 if 1 in signs else \
+                        0 if all(s == 0 for s in signs) \
+                        else -1 if all(
+                            s == -1 for s in signs) \
+                        else None
+                else:
+                    sign = 1 if signs[0] == 1 else \
+                        -1 if signs[2] == -1 else \
+                        0 if all(s == 0 for s in signs) \
+                        else None
+                if sign == 0:
+                    return 0.0, "length-percentage", 0.0
+                if sign is None:
+                    return 1.0, "length-percentage", -1.0
+                return (float(sign),
+                        "length-percentage", float(sign))
+            if name in ("round", "mod", "rem"):
+                divisor = args[1] if len(args) == 2 \
+                    else None
+                if divisor is not None \
+                        and _math_sign(divisor) == 0:
+                    raise _UnjudgedCssMath(
+                        f"CSS {name}() with a zero "
+                        "interval/divisor in a judged "
+                        "value; failing closed")
+                return 1.0, "length-percentage", -1.0
+        unit = args[0][1]
+        if unit == "length-percentage":
+            # Every argument collapses to one component.
+            if all(arg[2] == 0
+                   or arg[1] != "length-percentage"
+                   for arg in args) and all(
+                    _math_components(arg)[1] == 0
+                    for arg in args):
+                values = [_math_components(arg)[0]
+                          for arg in args]
+                unit = "px"
+            elif all(_math_components(arg)[0] == 0
+                     for arg in args):
+                values = [_math_components(arg)[1]
+                          for arg in args]
+                unit = "%"
+            else:
+                return 1.0, "length-percentage", -1.0
+        if name == "min":
             result = min(values)
-        elif name == "max" and values:
+        elif name == "max":
             result = max(values)
-        elif name == "clamp" and len(values) == 3:
+        elif name == "clamp":
             result = max(values[0],
                          min(values[1], values[2]))
-        elif name == "abs" and len(values) == 1:
-            result = abs(values[0])
-        elif name == "sign" and len(values) == 1:
-            result = (values[0] > 0) - (values[0] < 0)
-        elif name == "round" and 1 <= len(values) <= 2:
+        elif name == "hypot":
+            result = math.hypot(*values)
+        elif name == "round":
             interval = values[1] if len(values) == 2 else 1
             if interval == 0:
                 raise _UnjudgedCssMath(
-                    "CSS round() with a zero interval in "
-                    "a judged value; failing closed")
+                    "CSS round() with a zero interval "
+                    "in a judged value; failing closed")
             steps = values[0] / interval
             if strategy == "up":
                 steps = math.ceil(steps)
@@ -1046,49 +1211,375 @@ def _css_eval(value, depth=0):
             else:
                 steps = math.floor(steps + 0.5)
             result = steps * interval
-        elif name == "sqrt" and len(values) == 1:
-            result = math.sqrt(values[0])
-        elif name == "pow" and len(values) == 2:
-            result = math.pow(values[0], values[1])
-        elif name == "hypot" and values:
-            result = math.hypot(*values)
-        elif name == "mod" and len(values) == 2:
+        elif name == "mod":
             result = values[0] % values[1]
-        elif name == "rem" and len(values) == 2:
+        elif name == "rem":
             result = math.fmod(values[0], values[1])
-        elif name in ("sin", "cos", "tan") \
-                and len(values) == 1:
-            radians = math.radians(values[0]) \
-                if categories[0] == "angle" else values[0]
-            result = getattr(math, name)(radians)
-        elif name in ("asin", "acos", "atan") \
-                and len(values) == 1:
-            result = math.degrees(
-                getattr(math, name)(values[0]))
-        elif name == "atan2" and len(values) == 2:
-            result = math.degrees(
-                math.atan2(values[0], values[1]))
-        elif name == "log" and 1 <= len(values) <= 2:
-            result = math.log(values[0], *values[1:])
-        elif name == "exp" and len(values) == 1:
-            result = math.exp(values[0])
-        else:
-            raise _UnjudgedCssMath(
-                f"CSS {name}() with {len(values)} "
-                "argument(s) in a judged value; "
-                "failing closed")
+        else:  # pragma: no cover - arity table is total
+            return _CSS_INVALID
     except (ValueError, OverflowError,
             ZeroDivisionError) as error:
         if isinstance(error, _UnjudgedCssMath):
             raise
         raise _UnjudgedCssMath(
-            f"CSS {name}() is not computable in a judged "
-            "value; failing closed") from error
+            f"CSS {name}() is not computable in a "
+            "judged value; failing closed") from error
     if not math.isfinite(result):
         raise _UnjudgedCssMath(
             f"CSS {name}() is not finite in a judged "
             "value; failing closed")
-    return float(result), unit
+    return float(result), unit, None
+
+
+def _css_float(text):
+    """A CSS number token's magnitude, bounded so a
+    digit flood converts in linear time: digits past
+    the first few hundred cannot change the float,
+    and a huge exponent is infinity or zero."""
+    mantissa, _, exponent = text.lower().partition("e")
+    if exponent:
+        exp_digits = exponent.lstrip("+-").lstrip("0")
+        if len(exp_digits) > 6:
+            if float(mantissa[:400] or "0") == 0:
+                return 0.0
+            return float("-inf") if (
+                mantissa.startswith("-")
+                != exponent.startswith("-")) \
+                else float("inf") \
+                if not exponent.startswith("-") else 0.0
+    if len(mantissa) > 400:
+        # Keep the sign, integer digits, and enough
+        # fraction; an integer part past 320 digits is
+        # infinity however the fraction reads.
+        sign = "-" if mantissa.startswith("-") else ""
+        body = mantissa.lstrip("+-")
+        integer, _, fraction = body.partition(".")
+        integer = integer.lstrip("0")
+        if len(integer) > 320:
+            return float(sign + "inf")
+        mantissa = sign + (integer or "0") + "." \
+            + fraction[:400]
+    return float(mantissa + ("e" + exponent
+                              if exponent else ""))
+
+
+_CSS_NUMBER_TOKEN = re.compile(
+    r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?")
+_CSS_IDENT_TOKEN = re.compile(
+    r"--[a-z0-9_-]+|-?[a-z_][a-z0-9_-]*", re.I)
+
+
+def _css_math_tokens(text):
+    """Tokens of a math expression as (kind, value,
+    whitespace-before): numbers/dimensions/percentages
+    already normalized to internal values (an unknown
+    unit is _CSS_INVALID), idents, functions (ident
+    immediately followed by its paren), and the
+    punctuation ( ) , * / + -. A sign attached to a
+    number is part of it, as CSS tokenizes, so
+    calc(12px -4px) is two dimensions in a row and
+    calc(+ 12px) an operator with no left operand;
+    whitespace around a binary + or - is recorded
+    because CSS requires it there. One linear pass."""
+    tokens, index, end = [], 0, len(text)
+    whitespace = False
+    while index < end:
+        ch = text[index]
+        if ch.isspace():
+            whitespace = True
+            index += 1
+            continue
+        before, whitespace = whitespace, False
+        if ch in "(),*/":
+            tokens.append((ch, ch, before))
+            index += 1
+            continue
+        if ch in "\"'":
+            close = text.find(ch, index + 1)
+            index = end if close == -1 else close + 1
+            tokens.append(("other", ch, before))
+            continue
+        if ch in "+-" and not (
+                index + 1 < end and (
+                    text[index + 1].isdigit()
+                    or text[index + 1] in "._-"
+                    or text[index + 1].isalpha())):
+            tokens.append((ch, ch, before))
+            index += 1
+            continue
+        number = _CSS_NUMBER_TOKEN.match(text, index)
+        if number and (ch.isdigit() or ch == "."
+                       or ch in "+-"):
+            cursor = number.end()
+            unit = ""
+            if cursor < end and text[cursor] == "%":
+                unit, cursor = "%", cursor + 1
+            else:
+                unit_match = re.match(
+                    r"[a-z]+", text[cursor:], re.I)
+                if unit_match:
+                    unit = unit_match.group(0).lower()
+                    cursor += len(unit)
+            magnitude = _css_float(number.group(0))
+            if unit == "":
+                value = magnitude, "number", None
+            elif unit == "%":
+                value = magnitude, "%", None
+            elif unit in _CSS_UNIT_PX:
+                value = (magnitude * _CSS_UNIT_PX[unit],
+                         "px", None)
+            elif unit in _CSS_ANGLE_DEG:
+                value = (magnitude * _CSS_ANGLE_DEG[unit],
+                         "deg", None)
+            elif unit in _CSS_TIME_S:
+                value = (magnitude * _CSS_TIME_S[unit],
+                         "s", None)
+            elif unit in _CSS_FREQ_HZ:
+                value = (magnitude * _CSS_FREQ_HZ[unit],
+                         "hz", None)
+            elif unit in _CSS_RES_DPI:
+                value = (magnitude * _CSS_RES_DPI[unit],
+                         "dpi", None)
+            elif unit in _CSS_LENGTH_UNITS:
+                value = magnitude, unit, None
+            elif unit == "fr":
+                value = magnitude, "fr", None
+            else:
+                value = _CSS_INVALID
+            tokens.append(("value", value, before))
+            index = cursor
+            continue
+        ident = _CSS_IDENT_TOKEN.match(text, index)
+        if ident:
+            name = ident.group(0).lower()
+            cursor = ident.end()
+            if cursor < end and text[cursor] == "(":
+                tokens.append(("function", name, before))
+                index = cursor + 1
+            else:
+                tokens.append(("ident", name, before))
+                index = cursor
+            continue
+        tokens.append(("other", ch, before))
+        index += 1
+    return tokens
+
+
+def _parse_css_math(text, depth=0):
+    """A calc-sum expression judged as an expression:
+    + and - (whitespace required on both sides, as CSS
+    tokenizes) over * and / over values -- numbers,
+    dimensions, percentages, parenthesized sums, calc()
+    and the math functions, the pi/e/infinity/nan
+    constants, and var()/env() as the unjudged limit.
+    A dangling or missing operator, a unary sign
+    separated from its operand, an unknown function or
+    unit, or operands whose types cannot combine
+    (length times length, length plus time) is
+    _CSS_INVALID: a browser drops the declaration, so
+    it must never displace an earlier hiding one.
+    Nesting past the math depth bound fails closed."""
+    tokens = _css_math_tokens(text)
+    position = [0]
+
+    def peek():
+        if position[0] < len(tokens):
+            return tokens[position[0]]
+        return None
+
+    def take():
+        token = peek()
+        position[0] += 1
+        return token
+
+    def parse_sum(level):
+        left = parse_product(level)
+        while True:
+            token = peek()
+            if token is None or token[0] not in ("+", "-"):
+                return left
+            take()
+            following = peek()
+            if not token[2] or following is None \
+                    or not following[2]:
+                return _CSS_INVALID
+            right = parse_product(level)
+            left = _math_add(
+                left, right,
+                1 if token[0] == "+" else -1)
+            if left is _CSS_INVALID:
+                return left
+
+    def parse_product(level):
+        left = parse_value(level)
+        while True:
+            token = peek()
+            if token is None or token[0] not in ("*", "/"):
+                return left
+            take()
+            right = parse_value(level)
+            left = _math_mul(left, right) \
+                if token[0] == "*" \
+                else _math_div(left, right)
+            if left is _CSS_INVALID:
+                return left
+
+    def parse_value(level):
+        token = take()
+        if token is None:
+            return _CSS_INVALID
+        kind, value = token[0], token[1]
+        if kind == "value":
+            return value
+        if kind == "ident":
+            constants = {
+                "pi": math.pi, "e": math.e,
+                "infinity": float("inf"),
+                "-infinity": float("-inf"),
+                "nan": float("nan"),
+            }
+            if value in constants:
+                return constants[value], "number", None
+            return _CSS_INVALID
+        if kind == "(":
+            if level >= _MAX_CSS_MATH_DEPTH:
+                raise _UnjudgedCssMath(
+                    "CSS math nested past "
+                    f"{_MAX_CSS_MATH_DEPTH} levels in a "
+                    "judged value; failing closed")
+            result = parse_sum(level + 1)
+            closing = take()
+            if closing is None or closing[0] != ")":
+                return _CSS_INVALID
+            return result
+        if kind != "function":
+            return _CSS_INVALID
+        if level >= _MAX_CSS_MATH_DEPTH:
+            raise _UnjudgedCssMath(
+                "CSS math nested past "
+                f"{_MAX_CSS_MATH_DEPTH} levels in a "
+                "judged value; failing closed")
+        if value in ("var", "env"):
+            # The named limit: consume the balanced
+            # argument stream (its fallback is a token
+            # stream, not a math expression) and read
+            # the value as unjudged, but a var() whose
+            # first argument is no custom property name
+            # is invalid however it is spelled.
+            first = peek()
+            if value == "var" and (
+                    first is None or first[0] != "ident"
+                    or not first[1].startswith("--")):
+                return _CSS_INVALID
+            if value == "env" and (
+                    first is None or first[0] != "ident"):
+                return _CSS_INVALID
+            nesting = 1
+            while nesting:
+                inner = take()
+                if inner is None:
+                    return _CSS_INVALID
+                if inner[0] in ("function", "("):
+                    nesting += 1
+                elif inner[0] == ")":
+                    nesting -= 1
+            return None
+        if value == "calc":
+            result = parse_sum(level + 1)
+            closing = take()
+            if closing is None or closing[0] != ")":
+                return _CSS_INVALID
+            return result
+        if value not in _CSS_MATH_FUNCTIONS:
+            return _CSS_INVALID
+        strategy = "nearest"
+        if value == "round":
+            first, second = peek(), None
+            if position[0] + 1 < len(tokens):
+                second = tokens[position[0] + 1]
+            if first is not None \
+                    and first[0] == "ident" \
+                    and first[1] in ("nearest", "up",
+                                     "down", "to-zero") \
+                    and second is not None \
+                    and second[0] == ",":
+                strategy = first[1]
+                take()
+                take()
+        args = [parse_sum(level + 1)]
+        while peek() is not None and peek()[0] == ",":
+            take()
+            args.append(parse_sum(level + 1))
+        closing = take()
+        if closing is None or closing[0] != ")":
+            return _CSS_INVALID
+        return _eval_math_function(value, args, strategy)
+
+    result = parse_sum(depth)
+    if position[0] != len(tokens):
+        return _CSS_INVALID
+    return result
+
+
+def _css_eval(value, depth=0):
+    """Evaluate a CSS numeric value -- a number, length,
+    percentage, or angle, possibly computed by calc()
+    arithmetic or a math function -- to (magnitude,
+    unit) with lengths normalized to px and angles to
+    deg, or None when the value is not numeric or
+    rests on the var()/env() named limit. The inside
+    of a math function is judged as an expression
+    (operator presence and required whitespace, operand
+    types, known functions), so a calc() a browser
+    drops at parse time -- calc(12px + ), calc(12px *
+    2px), calc(12px+4px), calc(banana(12px)) -- is
+    _CSS_INVALID and never displaces an earlier hiding
+    declaration, wherever a judged value contains it.
+    A math result that is a number carries unit
+    "number" so font-size:calc(0) is not mistaken for
+    a unitless-zero length; a length-percentage result
+    carries unit "length-percentage". Math that is
+    valid but uncomputable raises _UnjudgedCssMath."""
+    value = value.strip()
+    if not value:
+        return None
+    unwrapped = _css_unwrap_calc(value)
+    if unwrapped != value:
+        # A calc() nest thousands deep unwraps
+        # iteratively above; a paren nest around a
+        # single term strips the same way, so neither
+        # flood recurses.
+        lead = len(unwrapped) - len(
+            unwrapped.lstrip("("))
+        trail = len(unwrapped) - len(
+            unwrapped.rstrip(")"))
+        if lead and lead == trail:
+            inner = unwrapped[lead:len(unwrapped) - trail]
+            if "(" not in inner and ")" not in inner:
+                unwrapped = inner.strip()
+        return _math_external(
+            _parse_css_math(unwrapped, depth))
+    function = re.match(r"([a-z][a-z0-9-]*)\(", value)
+    if function and function.group(1) in \
+            _CSS_MATH_FUNCTIONS:
+        return _math_external(
+            _parse_css_math(value, depth))
+    match = _CSS_LENGTH.fullmatch(value)
+    if not match:
+        return None
+    magnitude, unit = _css_float(match.group(1)), \
+        match.group(2)
+    if unit in _CSS_UNIT_PX:
+        return magnitude * _CSS_UNIT_PX[unit], "px"
+    if unit in _CSS_ANGLE_DEG:
+        return magnitude * _CSS_ANGLE_DEG[unit], "deg"
+    if unit in _CSS_TIME_S:
+        return magnitude * _CSS_TIME_S[unit], "s"
+    if unit in _CSS_FREQ_HZ:
+        return magnitude * _CSS_FREQ_HZ[unit], "hz"
+    if unit in _CSS_RES_DPI:
+        return magnitude * _CSS_RES_DPI[unit], "dpi"
+    return magnitude, unit
 
 
 def _css_number(value):
@@ -1114,7 +1605,8 @@ def _css_length(value):
     if part is None or part is _CSS_INVALID:
         return None
     if part[1] == "" or _css_category(part[1]) in (
-            "length", "percentage"):
+            "length", "percentage",
+            "length-percentage"):
         return part
     return None
 
@@ -2004,8 +2496,9 @@ def _component_is(token, categories, allow_none=True):
     (number/percentage/angle/length), judged by its
     computed type: a plain value, math computing that
     type, the missing-component keyword none where the
-    grammar allows it, or a var()/env()/calc() resting
-    on the named limit. A component of the wrong type
+    grammar allows it, or a var()/env() resting on
+    the named limit. Math contents are judged as
+    expressions, so calc(255 + ) is no component. A component of the wrong type
     -- hsl saturation without its percent sign, an rgb
     channel in px, a hue in quux -- cannot be that
     component, so the declaration carrying it is
@@ -2020,9 +2513,12 @@ def _component_is(token, categories, allow_none=True):
         return False
     if part is None:
         return bool(re.search(
-            r"\b(?:var|env|calc)\s*\(", token))
+            r"\b(?:var|env)\s*\(", token))
     magnitude, unit = part
     if _css_category(unit) in categories:
+        return True
+    if _css_category(unit) == "length-percentage" \
+            and {"length", "percentage"} <= categories:
         return True
     # A plain unitless zero is a length; a math number
     # (unit "number") is not, and no unitless value is
@@ -2041,8 +2537,9 @@ _INTERPOLATION_SPACES = _COLOR_SPACES | frozenset((
     "lab", "oklab", "lch", "oklch", "hsl", "hwb"))
 
 
-def _gradient_stops(value):
-    """The stop colors of a gradient function, or None
+def _gradient_parse(value):
+    """(name, preamble tokens, [(stop color, position
+    tokens)]) of a gradient function, or None
     when the value is not a well-formed gradient: at
     least two color stops (a one-stop gradient is
     invalid and a browser drops it), each stop a color
@@ -2057,7 +2554,8 @@ def _gradient_stops(value):
     if not function \
             or function.group(1) not in _GRADIENT_FUNCTIONS:
         return None
-    stops, preamble_seen, hint_pending = [], False, False
+    stops, preamble = [], []
+    preamble_seen, hint_pending = False, False
     clause_keywords = (
         "to", "left", "right", "top", "bottom", "center",
         "circle", "ellipse", "at", "from", "closest-side",
@@ -2079,7 +2577,7 @@ def _gradient_stops(value):
                         allow_none=False)
                     for token in tokens[1:]):
                 return None
-            stops.append(first)
+            stops.append((first, tokens[1:]))
             hint_pending = False
         elif len(tokens) == 1 and _component_is(
                 first, {"length", "percentage"},
@@ -2117,11 +2615,278 @@ def _gradient_stops(value):
                         "left", "right", "top", "bottom")):
                 return None
             preamble_seen = True
+            preamble = tokens
         else:
             return None
     if len(stops) < 2 or hint_pending:
         return None
-    return stops
+    return function.group(1), preamble, stops
+
+
+def _gradient_stops(value):
+    """The stop colors of a gradient function, or None
+    when the value is not a well-formed gradient."""
+    parsed = _gradient_parse(value)
+    if parsed is None:
+        return None
+    return [color for color, _ in parsed[2]]
+
+
+def _gradient_surface_colors(value):
+    """The stop colors of a gradient that paint some
+    extent of it, or None when the value is no
+    well-formed gradient. A stop whose color appears
+    only at a point -- blue 0 0% before transparent
+    0%, a differing final stop at 100% after a matching
+    range to 100% -- paints nothing a reader sees, so
+    it is dropped from the backdrop surface; a stop
+    bounding a solid range or a nonzero interpolation
+    interval (a half-blue gradient) stays. Stop
+    positions are judged in percent (an unpositioned
+    stop takes its distributed position, positions
+    clamp non-decreasing as CSS fixup requires); a
+    position whose extent cannot be shown in percent
+    (a nonzero length, a length-percentage mix) fails
+    closed and the layer contributes no differing
+    surface. A radial shape sized to zero paints
+    nothing either."""
+    parsed = _gradient_parse(value)
+    if parsed is None:
+        return None
+    name, preamble, entries = parsed
+    if "radial" in name:
+        shape = preamble[:preamble.index("at")] \
+            if "at" in preamble else preamble
+        for token in shape:
+            part = _css_eval(token)
+            if part is not None \
+                    and part is not _CSS_INVALID \
+                    and _css_category(part[1]) in (
+                        "length", "percentage",
+                        "length-percentage") \
+                    and part[0] == 0:
+                return []
+    ranges = []
+    for color, positions in entries:
+        values = []
+        for token in positions:
+            part = _css_eval(token)
+            if part is None or part is _CSS_INVALID:
+                return []
+            magnitude, unit = part
+            if unit == "%":
+                values.append(magnitude)
+            elif magnitude == 0:
+                values.append(0.0)
+            else:
+                return []
+        if not values:
+            ranges.append([color, None, None])
+        elif len(values) == 1:
+            ranges.append([color, values[0], values[0]])
+        else:
+            ranges.append([color, values[0], values[1]])
+    if ranges[0][1] is None:
+        ranges[0][1] = ranges[0][2] = 0.0
+    if ranges[-1][1] is None:
+        ranges[-1][1] = ranges[-1][2] = 100.0
+    index = 0
+    while index < len(ranges):
+        if ranges[index][1] is not None:
+            index += 1
+            continue
+        end = index
+        while ranges[end][1] is None:
+            end += 1
+        before = ranges[index - 1][2]
+        after = ranges[end][1]
+        span = end - index + 1
+        for offset in range(index, end):
+            position = before + (after - before) \
+                * (offset - index + 1) / span
+            ranges[offset][1] = ranges[offset][2] = position
+        index = end
+    previous_end = None
+    for entry in ranges:
+        if previous_end is not None:
+            entry[1] = max(entry[1], previous_end)
+        entry[2] = max(entry[2], entry[1])
+        previous_end = entry[2]
+    kept = []
+    for index, (color, start, end) in enumerate(ranges):
+        paints = end > start \
+            or index == 0 and start > 0 \
+            or index == len(ranges) - 1 and end < 100 \
+            or index > 0 and start > ranges[index - 1][2] \
+            or index + 1 < len(ranges) \
+            and ranges[index + 1][1] > end
+        if paints:
+            kept.append(color)
+    return kept
+
+
+def _background_position_axes(tokens):
+    """The (x, y) components of a background-position
+    token list: a keyword, a percentage/length, or the
+    offset token of a side-offset pair (right 10px),
+    per axis."""
+    sides = ("left", "right", "top", "bottom", "center")
+    if len(tokens) >= 3:
+        axes = [None, None]
+        index = 0
+        while index < len(tokens):
+            side = tokens[index]
+            offset = None
+            if index + 1 < len(tokens) \
+                    and tokens[index + 1] not in sides:
+                offset = tokens[index + 1]
+                index += 1
+            component = offset if offset is not None \
+                else side
+            if side in ("left", "right"):
+                axes[0] = component
+            elif side in ("top", "bottom"):
+                axes[1] = component
+            index += 1
+        return axes
+    if len(tokens) == 1:
+        token = tokens[0]
+        if token in ("left", "right"):
+            return [token, "center"]
+        if token in ("top", "bottom"):
+            return ["center", token]
+        return [token, "center"]
+    if len(tokens) == 2:
+        first, second = tokens
+        if first in ("top", "bottom") and second in (
+                "left", "right", "center"):
+            return [second, first]
+        if first in ("top", "bottom"):
+            return [second, first]
+        return [first, second]
+    return [None, None]
+
+
+def _position_component_shifts(component):
+    """Whether a position component shifts a full-size
+    tile off the area it would cover: a nonzero length
+    (or a length-percentage whose length part cannot
+    be shown zero) does; a keyword, a percentage
+    (which aligns a full-size tile exactly), and a
+    zero length do not."""
+    if component is None or component in (
+            "left", "right", "top", "bottom", "center"):
+        return False
+    part = _css_eval(component)
+    if part is None or part is _CSS_INVALID:
+        return True
+    magnitude, unit = part
+    if unit == "%":
+        return False
+    return magnitude != 0 or magnitude != magnitude
+
+
+def _background_layer_covers(size, position, repeat,
+                             position_x=None,
+                             position_y=None):
+    """Whether a background layer's extent is shown to
+    cover the text area, judged by size, repeat, and
+    position together: the default layer (auto size,
+    repeating) covers; a zero dimension paints
+    nothing; a partial or fixed-length dimension
+    covers only by tiling in that axis (repeat/round,
+    not space, whose tiles leave gaps); cover covers,
+    contain does not; and a non-repeating axis whose
+    tile is shifted by a nonzero length position
+    leaves part of the area to what is beneath. A
+    differing layer whose extent cannot be shown to
+    cover contributes nothing to the backdrop surface
+    -- fail closed -- while a genuinely covering layer
+    (full size, cover, a repeating tile) reads as the
+    backdrop it paints. var()/env() extent is the
+    named limit and keeps its covering reading."""
+    for value in (size, position, repeat,
+                  position_x, position_y):
+        if value and re.search(
+                r"\b(?:var|env)\s*\(", value):
+            return True
+    repeat_tokens = _css_tokens(repeat) if repeat \
+        else ["repeat"]
+    if repeat_tokens == ["repeat-x"]:
+        tiling = [True, False]
+    elif repeat_tokens == ["repeat-y"]:
+        tiling = [False, True]
+    elif len(repeat_tokens) == 1:
+        tiling = [repeat_tokens[0] in ("repeat", "round")] * 2
+    else:
+        tiling = [token in ("repeat", "round")
+                  for token in repeat_tokens[:2]]
+    size_tokens = _css_tokens(size) if size else ["auto"]
+    if size_tokens == ["cover"]:
+        dimensions = ["full", "full"]
+    elif size_tokens == ["contain"]:
+        dimensions = ["partial", "partial"]
+    else:
+        if len(size_tokens) == 1:
+            size_tokens = size_tokens + ["auto"]
+        dimensions = []
+        for token in size_tokens[:2]:
+            if token == "auto":
+                dimensions.append("full")
+                continue
+            part = _css_eval(token)
+            if part is None or part is _CSS_INVALID:
+                dimensions.append("partial")
+                continue
+            magnitude, unit = part
+            if magnitude == 0:
+                dimensions.append("zero")
+            elif unit == "%" and magnitude >= 100:
+                dimensions.append("full")
+            else:
+                dimensions.append("partial")
+    if "zero" in dimensions:
+        return False
+    for axis in (0, 1):
+        if dimensions[axis] != "full" \
+                and not tiling[axis]:
+            return False
+    position_tokens = _css_tokens(position) \
+        if position else ["0%", "0%"]
+    axes = _background_position_axes(position_tokens)
+    for axis, override in enumerate(
+            (position_x, position_y)):
+        if override:
+            tokens = _css_tokens(override)
+            if tokens:
+                axes[axis] = tokens[-1] \
+                    if len(tokens) == 2 else tokens[0]
+    for axis in (0, 1):
+        if not tiling[axis] \
+                and _position_component_shifts(axes[axis]):
+            return False
+    return True
+
+
+def _flatten_background_tokens(layer):
+    """A background shorthand layer's tokens with the
+    position/size slash separated out, so 0/0, 0 / 0,
+    and center/cover read as the same token stream.
+    A slash inside a function token (a gradient stop,
+    calc() division) is not the separator."""
+    flattened = []
+    for token in _css_tokens(layer):
+        if "/" in token and "(" not in token:
+            pieces = token.split("/")
+            for index, piece in enumerate(pieces):
+                if index:
+                    flattened.append("/")
+                if piece:
+                    flattened.append(piece)
+        else:
+            flattened.append(token)
+    return flattened
+
 
 
 def _is_color_value(value, depth=0):
@@ -2660,10 +3425,10 @@ def _numeric_value_is_valid(value, categories,
     one. A garbage token, a value of the wrong type
     (opacity:0px, font-size:min(0,0)), an unknown unit
     (font-size:12quux, even inside calc() arithmetic),
-    or mixed-type math cannot be a value of the
-    property. calc() arithmetic beyond a single term
-    rests on the named limit and is accepted when its
-    units are at least real."""
+    mixed-type math, or a malformed math expression
+    (calc(12px + ), calc(12px+4px)) cannot be a value
+    of the property; calc() arithmetic is judged as
+    an expression, var()/env() the named limit."""
     function = re.match(r"([a-z][a-z0-9-]*)\(", value)
     if function and function.group(1) not in \
             _CSS_MATH_FUNCTIONS \
@@ -2677,8 +3442,11 @@ def _numeric_value_is_valid(value, categories,
         return False
     if part is None:
         return bool(re.search(
-            r"\b(?:var|env|calc)\s*\(", value))
+            r"\b(?:var|env)\s*\(", value))
     magnitude, unit = part
+    if _css_category(unit) == "length-percentage" \
+            and {"length", "percentage"} <= categories:
+        return not nonnegative or magnitude >= 0
     if _css_category(unit) not in categories:
         # A plain unitless zero is a length/percentage;
         # a math number (unit "number") is not.
@@ -2855,6 +3623,87 @@ def _clip_shape_is_valid(name, args):
     return False
 
 
+
+# Properties whose values are judged by rendering
+# category; a malformed math expression anywhere in
+# one of their values invalidates the declaration.
+_JUDGED_PROPS = frozenset((
+    "visibility", "content-visibility", "overflow-x",
+    "overflow-y", "position", "direction",
+    "color-scheme", "display", "opacity", "zoom",
+    "color", "background-color", "text-fill-color",
+    "fill", "font-size", "width", "height", "min-width",
+    "min-height", "max-width", "max-height", "left",
+    "top", "right", "bottom", "margin-left",
+    "margin-right", "margin-top", "margin-bottom",
+    "padding-left", "padding-right", "padding-top",
+    "padding-bottom", "line-height", "text-indent",
+    "clip-path", "clip", "transform", "filter",
+    "backdrop-filter", "scale", "rotate", "translate",
+    "background", "background-image", "background-size",
+    "background-position", "background-repeat",
+    "background-position-x", "background-position-y"))
+
+
+def _has_invalid_math(value):
+    """A malformed calc()/math expression anywhere in a
+    judged value -- inside a color channel, a transform
+    argument, a clip radius, a gradient stop, a
+    background size -- judged as an expression, not by
+    the property grammar that carries it: rgb(calc(255
+    + ) 0 0) and scale(calc(1 + )) are declarations a
+    browser drops, var() elsewhere in the value
+    notwithstanding. Quoted stretches and url(...)
+    targets are not math. One linear scan; each math
+    function is evaluated once, outermost first."""
+    index, end, quote = 0, len(value), None
+    while index < end:
+        ch = value[index]
+        if quote:
+            if ch == quote:
+                quote = None
+            index += 1
+            continue
+        if ch in "\"'":
+            quote = ch
+            index += 1
+            continue
+        if ch.isalpha() or ch == "-":
+            start = index
+            while index < end and (
+                    value[index].isalnum()
+                    or value[index] in "-_"):
+                index += 1
+            name = value[start:index]
+            if index < end and value[index] == "(" and (
+                    name == "calc"
+                    or name in _CSS_MATH_FUNCTIONS
+                    or name == "url"):
+                depth, cursor, inner_quote = 0, index, None
+                while cursor < end:
+                    inner = value[cursor]
+                    if inner_quote:
+                        if inner == inner_quote:
+                            inner_quote = None
+                    elif inner in "\"'":
+                        inner_quote = inner
+                    elif inner == "(":
+                        depth += 1
+                    elif inner == ")":
+                        depth -= 1
+                        if depth == 0:
+                            break
+                    cursor += 1
+                if name != "url" and _css_eval(
+                        value[start:cursor + 1]) \
+                        is _CSS_INVALID:
+                    return True
+                index = cursor + 1
+            continue
+        index += 1
+    return False
+
+
 def _declaration_is_valid(prop, value):
     """Whether a declaration's value can be a value of
     its property, judged by the property's value
@@ -2875,8 +3724,6 @@ def _declaration_is_valid(prop, value):
         return False
     if value in _CSS_WIDE_KEYWORDS:
         return True
-    if re.search(r"\b(?:var|env)\s*\(", value):
-        return True
     # Unbalanced parentheses cannot be a value (quoted
     # stretches, as in url("..."), do not count).
     depth, quote = 0, None
@@ -2894,6 +3741,10 @@ def _declaration_is_valid(prop, value):
                 return False
     if depth or quote:
         return False
+    if prop in _JUDGED_PROPS and _has_invalid_math(value):
+        return False
+    if re.search(r"\b(?:var|env)\s*\(", value):
+        return True
     keyword_props = {
         "visibility": ("visible", "hidden", "collapse"),
         "content-visibility": ("visible", "hidden",
@@ -3204,6 +4055,55 @@ def _declaration_is_valid(prop, value):
                     {"length"} if index == 2
                     else {"length", "percentage"})
                 for index, token in enumerate(tokens))
+    if prop == "background-repeat":
+        for layer in _split_top_level(value):
+            tokens = _css_tokens(layer)
+            if tokens in (["repeat-x"], ["repeat-y"]):
+                continue
+            if not 1 <= len(tokens) <= 2 or not all(
+                    token in ("repeat", "no-repeat",
+                               "space", "round")
+                    for token in tokens):
+                return False
+        return True
+    if prop == "background-size":
+        for layer in _split_top_level(value):
+            tokens = _css_tokens(layer)
+            if tokens in (["cover"], ["contain"]):
+                continue
+            if not 1 <= len(tokens) <= 2 or not all(
+                    token == "auto"
+                    or _numeric_value_is_valid(
+                        token, {"length", "percentage"},
+                        nonnegative=True)
+                    for token in tokens):
+                return False
+        return True
+    if prop == "background-position":
+        return all(
+            _position_is_valid(_css_tokens(layer))
+            for layer in _split_top_level(value))
+    if prop in ("background-position-x",
+                "background-position-y"):
+        sides = ("left", "right") \
+            if prop.endswith("-x") else ("top", "bottom")
+        for layer in _split_top_level(value):
+            tokens = _css_tokens(layer)
+            if len(tokens) == 1:
+                if tokens[0] not in sides + ("center",) \
+                        and not _numeric_value_is_valid(
+                            tokens[0],
+                            {"length", "percentage"}):
+                    return False
+            elif len(tokens) == 2:
+                if tokens[0] not in sides \
+                        or not _numeric_value_is_valid(
+                            tokens[1],
+                            {"length", "percentage"}):
+                    return False
+            else:
+                return False
+        return True
     if prop == "background-image":
         for layer in _split_top_level(value):
             if layer == "none":
@@ -3227,10 +4127,13 @@ def _declaration_is_valid(prop, value):
         for layer_index, layer in enumerate(layers):
             colors = images = repeats = attachments = 0
             boxes = slashes = 0
-            for token in _css_tokens(layer):
+            position_tokens, size_tokens = [], []
+            for token in _flatten_background_tokens(layer):
                 if token == "/":
                     slashes += 1
                     continue
+                target = size_tokens if slashes \
+                    else position_tokens
                 if _is_color_value(token):
                     colors += 1
                     continue
@@ -3249,14 +4152,23 @@ def _declaration_is_valid(prop, value):
                     boxes += 1
                     continue
                 if token in ("center", "top", "bottom",
-                             "left", "right", "cover",
-                             "contain", "auto"):
+                             "left", "right"):
+                    if slashes:
+                        return False
+                    position_tokens.append(token)
+                    continue
+                if token in ("cover", "contain", "auto"):
+                    if not slashes:
+                        return False
+                    size_tokens.append(token)
                     continue
                 if token == "none":
                     images += 1
                     continue
                 if _numeric_value_is_valid(
-                        token, {"length", "percentage"}):
+                        token, {"length", "percentage"},
+                        nonnegative=bool(slashes)):
+                    target.append(token)
                     continue
                 functions = _css_functions(token)
                 if len(functions) == 1 and (
@@ -3270,30 +4182,31 @@ def _declaration_is_valid(prop, value):
                             "paint")):
                     images += 1
                     continue
-                if "/" in token and "(" not in token:
-                    slashes += token.count("/")
-                    if all(
-                            part in ("center", "top",
-                                     "bottom", "left",
-                                     "right", "cover",
-                                     "contain", "auto")
-                            or _numeric_value_is_valid(
-                                part, {"length",
-                                       "percentage"})
-                            for part in token.split("/")):
-                        continue
                 return False
             # One image and (in the final layer) one
             # color per layer, one attachment, at most
             # two repeat/box keywords and one
-            # position/size slash: background:blue green
-            # and background:none none are invalid.
+            # position/size slash, a position before the
+            # slash, and a size of cover/contain or one
+            # or two nonnegative dimensions:
+            # background:blue green, background:none
+            # none, and background:blue/cover are invalid.
             if images > 1 or repeats > 2 \
                     or attachments > 1 or boxes > 2 \
                     or slashes > 1 \
                     or colors > (
                         1 if layer_index
-                        == len(layers) - 1 else 0):
+                        == len(layers) - 1 else 0) \
+                    or len(position_tokens) > 4 \
+                    or slashes and not position_tokens \
+                    or size_tokens and (
+                        size_tokens in (["cover"],
+                                        ["contain"])
+                        and len(size_tokens) != 1
+                        or len(size_tokens) > 2
+                        or any(token in ("cover", "contain")
+                               for token in size_tokens)
+                        and len(size_tokens) != 1):
                 return False
         return True
     return True
@@ -3435,18 +4348,28 @@ def _effective_declarations(style, direction=None):
                     declare(name, token, is_important)
         elif prop == "background":
             if declare("background", value, is_important):
-                # The shorthand resets both longhands:
+                # The shorthand resets the longhands:
                 # every layer's image (gradient, url, or
                 # none, top layer first as the longhand
-                # lists them) and the final layer's color
-                # (or transparent), in whatever spelling
-                # carries them, so lower layers compose
-                # under transparent upper ones.
+                # lists them), its position, size, and
+                # repeat (initial where the layer does
+                # not spell them, so a layer sized or
+                # positioned to zero extent is judged by
+                # that extent), and the final layer's
+                # color (or transparent), so lower layers
+                # compose under transparent upper ones.
                 layers = _split_top_level(value)
-                images = []
+                images, sizes, positions, repeats = \
+                    [], [], [], []
                 for layer in layers:
-                    image = "none"
-                    for token in _css_tokens(layer):
+                    image, repeat = "none", []
+                    position, size = [], []
+                    slashes = 0
+                    for token in _flatten_background_tokens(
+                            layer):
+                        if token == "/":
+                            slashes += 1
+                            continue
                         functions = _css_functions(token)
                         if functions and functions[0][0] \
                                 in _GRADIENT_FUNCTIONS \
@@ -3454,10 +4377,35 @@ def _effective_declarations(style, direction=None):
                                     "url(", "image(",
                                     "image-set(",
                                     "cross-fade(",
-                                    "element(", "paint(")):
+                                    "element(",
+                                    "paint(")):
                             image = token
-                            break
+                        elif token in ("repeat-x",
+                                       "repeat-y",
+                                       "repeat",
+                                       "no-repeat",
+                                       "space", "round"):
+                            repeat.append(token)
+                        elif token in (
+                                "center", "top", "bottom",
+                                "left", "right") \
+                                and not slashes:
+                            position.append(token)
+                        elif token in ("cover", "contain",
+                                       "auto") \
+                                and slashes:
+                            size.append(token)
+                        elif _numeric_value_is_valid(
+                                token,
+                                {"length", "percentage"}):
+                            (size if slashes
+                             else position).append(token)
                     images.append(image)
+                    sizes.append(" ".join(size) or "auto")
+                    positions.append(
+                        " ".join(position) or "0% 0%")
+                    repeats.append(
+                        " ".join(repeat) or "repeat")
                 color = "transparent"
                 for token in _css_tokens(layers[-1]):
                     if _is_color_value(token):
@@ -3466,6 +4414,24 @@ def _effective_declarations(style, direction=None):
                 declare("background-image",
                         ", ".join(images), is_important)
                 declare("background-color", color,
+                        is_important)
+                declare("background-size",
+                        ", ".join(sizes), is_important)
+                declare("background-position",
+                        ", ".join(positions), is_important)
+                declare("background-repeat",
+                        ", ".join(repeats), is_important)
+                declare("background-position-x", "initial",
+                        is_important)
+                declare("background-position-y", "initial",
+                        is_important)
+        elif prop == "background-position":
+            # The position longhand resets its axis
+            # longhands, as the shorthand does.
+            if declare(prop, value, is_important):
+                declare("background-position-x", "initial",
+                        is_important)
+                declare("background-position-y", "initial",
                         is_important)
         elif prop == "font":
             # The size token of the shorthand (size or
@@ -3858,7 +4824,6 @@ def _style_judgement(style, direction, inherited):
         state["backdrop"] = None
     else:
         surface = inherited["backdrop"]
-        layers = []
         if "background-color" in decl \
                 and decl["background-color"] \
                 not in _CSS_WIDE_KEYWORDS:
@@ -3869,25 +4834,59 @@ def _style_judgement(style, direction, inherited):
                 # descendants compare against the color
                 # it actually paints.
                 color = state["color"] or "canvastext"
-            layers.append([_color_surface_entry(
-                color, state["color-scheme"])])
+            surface = _composite_surface(
+                [_color_surface_entry(
+                    color, state["color-scheme"])],
+                surface)
         if "background-image" in decl \
                 and decl["background-image"] \
                 not in _CSS_WIDE_KEYWORDS:
-            for layer in reversed(_split_top_level(
-                    decl["background-image"])):
+            # Image layers listed top first, painted
+            # bottom first, each judged by its extent:
+            # a differing layer sized, positioned, or
+            # stopped to zero extent paints nothing over
+            # what is beneath, so it contributes no
+            # backdrop however differing its color.
+            # Size/position/repeat lists cycle over the
+            # image layers as CSS list matching does.
+            def layer_values(prop):
+                if prop not in decl or decl[prop] in \
+                        _CSS_WIDE_KEYWORDS:
+                    return [None]
+                return _split_top_level(decl[prop])
+
+            sizes = layer_values("background-size")
+            positions = layer_values("background-position")
+            repeats = layer_values("background-repeat")
+            positions_x = layer_values(
+                "background-position-x")
+            positions_y = layer_values(
+                "background-position-y")
+            images = _split_top_level(
+                decl["background-image"])
+            for index in range(len(images) - 1, -1, -1):
+                layer = images[index]
                 if layer == "none":
                     continue
-                stops = _gradient_stops(layer)
+                if not _background_layer_covers(
+                        sizes[index % len(sizes)],
+                        positions[index % len(positions)],
+                        repeats[index % len(repeats)],
+                        positions_x[
+                            index % len(positions_x)],
+                        positions_y[
+                            index % len(positions_y)]):
+                    continue
+                stops = _gradient_surface_colors(layer)
                 if stops is None:
-                    layers.append("unknown")
-                else:
-                    layers.append([
-                        _color_surface_entry(
+                    surface = _composite_surface(
+                        "unknown", surface)
+                elif stops:
+                    surface = _composite_surface(
+                        [_color_surface_entry(
                             stop, state["color-scheme"])
-                        for stop in stops])
-        for layer in layers:
-            surface = _composite_surface(layer, surface)
+                         for stop in stops],
+                        surface)
         state["backdrop"] = surface
     state["_hides"] = _compute_state_hides(state)
     if decl.get("display") == "none":
@@ -7976,6 +8975,200 @@ def self_test():
                 '<span style="color:red;'
                 'background-image:linear-gradient('
                 'transparent,transparent)">'
+                + correct_claim + "</span></div>\n"):
+            (honesty / "docs/ARCHITECTURE.md").write_text(
+                visible)
+            assert latest_release_problems(honesty) == [], \
+                visible
+        # Math-expression validity, relative sizes inside
+        # calc(), and background-layer extent (review
+        # round 12): a malformed calc() -- dangling or
+        # missing operator, missing whitespace around
+        # +/-, operands whose types cannot combine, an
+        # unknown function -- is dropped wherever a
+        # judged value contains it and never displaces
+        # hiding; a relative font-size inside calc()
+        # resolves against the inherited zero; and a
+        # differing background layer sized, positioned,
+        # or stopped to zero extent paints no backdrop.
+        # Valid math, an absolute term, and a genuinely
+        # covering layer keep reading visible.
+        for style in (
+                "font-size:0;font-size:calc(12px + )",
+                "font-size:0;font-size:calc(12px * 2px)",
+                "font-size:0;font-size:calc(12px + 1s)",
+                "font-size:0;font-size:calc(12px+4px)",
+                "font-size:0;font-size:calc(12px -4px)",
+                "font-size:0;font-size:calc(12px 12px)",
+                "font-size:0;font-size:calc(+ 12px)",
+                "font-size:0;font-size:calc(banana(12px))",
+                "font-size:0;font-size:calc(12px / 2px)",
+                "font-size:0;font-size:calc(12px * 2%)",
+                "font-size:0;font-size:"
+                "calc(min(12px + , 20px))",
+                "font-size:0;font-size:"
+                "min(calc(12px + ), 20px)",
+                "font-size:0;font-size:"
+                "calc(var(--x) + )",
+                "opacity:0;opacity:calc(1 + )",
+                "color:transparent;color:"
+                "rgb(calc(255 + ) 0 0)",
+                "transform:scale(0);transform:"
+                "scale(calc(1 + ))",
+                "clip-path:circle(0);clip-path:"
+                "circle(calc(10px + ))",
+                "color:red;background:"
+                "linear-gradient(red,red);background:"
+                "linear-gradient(blue calc(10px + ),blue)",
+                "font-size:calc(12px - 12px)",
+                "opacity:calc(1 - 1)",
+                "color:red;background-color:red;"
+                "background-image:"
+                "linear-gradient(blue,blue);"
+                "background-size:0 0",
+                "color:red;background:"
+                "linear-gradient(blue,blue) 0 0/0 0 "
+                "no-repeat, red",
+                "color:red;background-color:red;"
+                "background-image:"
+                "linear-gradient(blue,blue);"
+                "background-size:1px 1px;"
+                "background-repeat:no-repeat",
+                "color:red;background-color:red;"
+                "background-image:"
+                "linear-gradient(blue,blue);"
+                "background-position:-9999px -9999px;"
+                "background-repeat:no-repeat",
+                "color:red;background-color:red;"
+                "background-image:linear-gradient("
+                "blue 0 0%, transparent 0%)",
+                "color:red;background-color:red;"
+                "background-image:"
+                "linear-gradient(blue,blue);"
+                "background-size:0% 100%",
+                "color:red;background-color:red;"
+                "background-image:"
+                "linear-gradient(blue,blue);"
+                "background-size:50% 100%;"
+                "background-repeat:no-repeat",
+                "color:red;background-color:red;"
+                "background-image:"
+                "linear-gradient(blue,blue);"
+                "background-size:100% 100%;"
+                "background-position:10px 0;"
+                "background-repeat:no-repeat",
+                "color:red;background-color:red;"
+                "background-image:"
+                "linear-gradient(blue,blue);"
+                "background-position-x:-9999px;"
+                "background-repeat:no-repeat",
+                "color:red;background-color:red;"
+                "background-image:linear-gradient("
+                "blue 0%, transparent 0%)",
+                "color:red;background-color:red;"
+                "background-image:linear-gradient("
+                "red 0 100%, blue 100%)"):
+            (honesty / "docs/ARCHITECTURE.md").write_text(
+                f'<span style="{style}">'
+                + correct_claim + "</span>\n")
+            problems = latest_release_problems(honesty)
+            assert problems, style
+        for style in (
+                "font-size:0;font-size:calc(24px / 2)",
+                "font-size:0;font-size:"
+                "calc(sin(90deg) * 12px)",
+                "font-size:0;font-size:round(12px,1px)",
+                "font-size:0;font-size:"
+                "calc(var(--x,12px))",
+                "font-size:0;font-size:calc(12px + 4px)",
+                "font-size:0;font-size:"
+                "calc((12px + 4px) * 2)",
+                "font-size:0;font-size:calc(+12px)",
+                "font-size:0;font-size:"
+                "calc(-12px + 24px)",
+                "opacity:0;opacity:calc(1 / 2)",
+                "color:transparent;color:"
+                "rgb(calc(200 + 55) 0 0)",
+                "transform:scale(0);transform:"
+                "scale(calc(1 + 1))",
+                "clip-path:circle(0);clip-path:"
+                "circle(calc(5px + 5px))",
+                "color:red;background-color:red;"
+                "background-image:"
+                "linear-gradient(blue,blue)",
+                "color:red;background-color:red;"
+                "background-image:linear-gradient("
+                "blue 0 50%, transparent 50%)",
+                "color:red;background-color:red;"
+                "background-image:"
+                "linear-gradient(blue,blue);"
+                "background-size:100% 100%",
+                "color:red;background-color:red;"
+                "background-image:"
+                "linear-gradient(blue,blue);"
+                "background-size:cover;"
+                "background-position:center;"
+                "background-repeat:no-repeat",
+                "color:red;background-color:red;"
+                "background-image:"
+                "linear-gradient(blue,blue);"
+                "background-size:1px 1px",
+                "color:red;background-color:red;"
+                "background-image:"
+                "linear-gradient(blue,blue);"
+                "background-size:1px 100%;"
+                "background-repeat:repeat-x",
+                "color:red;background-color:red;"
+                "background-image:"
+                "linear-gradient(blue,blue);"
+                "background-size:100% 100%;"
+                "background-position:50% 50%;"
+                "background-repeat:no-repeat"):
+            (honesty / "docs/ARCHITECTURE.md").write_text(
+                f'<span style="{style}">'
+                + correct_claim + "</span>\n")
+            assert latest_release_problems(honesty) == [], \
+                style
+        for parked in (
+                '<div style="font-size:0">'
+                '<span style="font-size:calc(2em + 0px)">'
+                + correct_claim + "</span></div>\n",
+                '<div style="font-size:0">'
+                '<span style="font-size:calc(2em * 2)">'
+                + correct_claim + "</span></div>\n",
+                '<div style="font-size:0">'
+                '<span style="font-size:calc(2ex + 0px)">'
+                + correct_claim + "</span></div>\n",
+                '<div style="font-size:0">'
+                '<span style="font-size:calc(1lh + 0px)">'
+                + correct_claim + "</span></div>\n",
+                '<div style="font-size:0">'
+                '<span style="font-size:'
+                'calc(200% + 0em)">'
+                + correct_claim + "</span></div>\n",
+                '<div style="font-size:0">'
+                '<span style="font-size:calc(2ch + 0px)">'
+                + correct_claim + "</span></div>\n",
+                '<div style="font-size:0">'
+                '<span style="font-size:'
+                'min(calc(2em + 0px),12px)">'
+                + correct_claim + "</span></div>\n"):
+            (honesty / "docs/ARCHITECTURE.md").write_text(
+                parked)
+            problems = latest_release_problems(honesty)
+            assert problems, parked
+        for visible in (
+                '<div style="font-size:0">'
+                '<span style="font-size:'
+                'calc(2em + 12px)">'
+                + correct_claim + "</span></div>\n",
+                '<div style="font-size:0">'
+                '<span style="font-size:'
+                'clamp(12px,2em,20px)">'
+                + correct_claim + "</span></div>\n",
+                '<div style="font-size:0">'
+                '<span style="font-size:'
+                'calc(2rem + 0px)">'
                 + correct_claim + "</span></div>\n"):
             (honesty / "docs/ARCHITECTURE.md").write_text(
                 visible)
