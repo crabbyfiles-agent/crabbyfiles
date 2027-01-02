@@ -3028,7 +3028,7 @@ mod registry_profiles_scope_tests {
     fn scope_profile_preview_flood_is_bounded_and_truncated() {
         let mut values = BTreeMap::new();
         for i in 0..MAX_KEYS_PER_PROFILE + 200 {
-            values.insert(format!("area{i}.key"), "v".to_string());
+            values.insert(format!("area{i}.setting"), "v".to_string());
         }
         let p = SettingsProfile {
             name: "Flood".into(),
@@ -3037,7 +3037,7 @@ mod registry_profiles_scope_tests {
         };
         let mut current = BTreeMap::new();
         for i in 0..MAX_PROFILE_PREVIEW_CURRENT_SCAN + 200 {
-            current.insert(format!("cur{i}.key"), "x".repeat(64));
+            current.insert(format!("cur{i}.setting"), "x".repeat(64));
         }
         let preview = plan_profile_apply_preview(&p, &current);
         assert!(preview.truncated);
