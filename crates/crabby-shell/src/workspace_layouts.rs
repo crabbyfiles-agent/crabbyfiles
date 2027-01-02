@@ -3117,3 +3117,523 @@ mod path_echo_pin_tests {
         assert!(row.contains("\"/tmp\""), "{row}");
     }
 }
+
+// ---------------------------------------------------------------- layout digest + restore readiness
+//
+// Additive, non-visual planners beside the diff/restore
+// planner above: a counts-first digest of one layout, and a
+// pre-flight readiness verdict (would a restore have anything
+// to do, and what would fall back or be skipped) that a host
+// can show before committing to `plan_restore`. Pure reads;
+// names/app ids pass through the shared display sanitiser and
+// are capped, reasons are fixed strings (untrusted text is
+// never echoed), and every input scan is bounded so a forged
+// layout/catalogue cannot make planning quadratic.
+
+/// Most placements one digest/readiness scan reads. Past this
+/// the result says `truncated` instead of pretending to be
+/// whole (a valid layout holds at most
+/// [`MAX_PLACEMENTS_PER_LAYOUT`]).
+pub const MAX_LAYOUT_PLAN_SCAN: usize = 512;
+/// Most live windows / installed apps one readiness scan reads.
+pub const MAX_LAYOUT_LIVE_SCAN: usize = 4_096;
+/// Most monitors one readiness scan reads.
+pub const MAX_LAYOUT_MONITOR_SCAN: usize = 64;
+/// Most app labels a layout digest carries.
+pub const MAX_LAYOUT_DIGEST_APPS: usize = 24;
+const MAX_LAYOUT_LABEL_CHARS: usize = 64;
+
+fn layout_label(raw: &str) -> Option<String> {
+    let label = crabby_wm::sanitize_display_text(raw, MAX_LAYOUT_LABEL_CHARS);
+    (!label.is_empty()).then_some(label)
+}
+
+/// Canonical app key for readiness matching: trimmed,
+/// lowercased, 1..=128 chars, no control characters. The
+/// length probe is bounded, so a huge forged id is refused
+/// without walking it.
+fn layout_app_key(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().take(129).count() > 128
+        || trimmed.chars().take(128).any(char::is_control)
+    {
+        return None;
+    }
+    Some(trimmed.to_lowercase())
+}
+
+/// A placement is only handed to `validate` when its strings
+/// are short enough that validation itself stays bounded.
+fn placement_strings_bounded(p: &Placement) -> bool {
+    p.app_id.len() <= 512
+        && p.title_contains.as_ref().is_none_or(|t| t.len() <= 1_024)
+        && match &p.monitor {
+            MonitorRef::Named(name) => name.len() <= 512,
+            _ => true,
+        }
+}
+
+fn placement_is_valid(p: &Placement) -> bool {
+    placement_strings_bounded(p) && p.validate().is_ok()
+}
+
+/// Counts-first digest of one layout for list/overview
+/// surfaces. `placement_count` is the stored total;
+/// `scanned` is how many were actually judged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayoutDigest {
+    /// Sanitised, capped layout name, or a fixed placeholder.
+    pub name: String,
+    pub placement_count: usize,
+    pub scanned: usize,
+    pub invalid_placements: usize,
+    pub distinct_apps: usize,
+    /// Distinct valid app labels, sorted and capped.
+    pub apps: Vec<String>,
+    /// (lowest, highest) workspace among valid placements.
+    pub workspace_span: Option<(usize, usize)>,
+    pub snap_placements: usize,
+    pub relative_placements: usize,
+    pub sticky_placements: usize,
+    pub always_on_top_placements: usize,
+    pub launch_if_missing_placements: usize,
+    pub focus_flagged: usize,
+    pub truncated: bool,
+}
+
+impl LayoutDigest {
+    pub fn summary(&self) -> String {
+        format!(
+            "layout: {} placement(s), {} distinct app(s), {} snap/{} relative, {} invalid{}",
+            self.placement_count,
+            self.distinct_apps,
+            self.snap_placements,
+            self.relative_placements,
+            self.invalid_placements,
+            if self.truncated { " (truncated)" } else { "" }
+        )
+    }
+}
+
+pub fn layout_digest(layout: &WorkspaceLayout) -> LayoutDigest {
+    let mut digest = LayoutDigest {
+        name: layout_label(&layout.name).unwrap_or_else(|| "unnamed layout".into()),
+        placement_count: layout.placements.len(),
+        scanned: 0,
+        invalid_placements: 0,
+        distinct_apps: 0,
+        apps: Vec::new(),
+        workspace_span: None,
+        snap_placements: 0,
+        relative_placements: 0,
+        sticky_placements: 0,
+        always_on_top_placements: 0,
+        launch_if_missing_placements: 0,
+        focus_flagged: 0,
+        truncated: layout.placements.len() > MAX_LAYOUT_PLAN_SCAN,
+    };
+    let mut app_keys: BTreeSet<String> = BTreeSet::new();
+    for p in layout.placements.iter().take(MAX_LAYOUT_PLAN_SCAN) {
+        digest.scanned += 1;
+        if !placement_is_valid(p) {
+            digest.invalid_placements = digest.invalid_placements.saturating_add(1);
+            continue;
+        }
+        if let Some(key) = layout_app_key(&p.app_id) {
+            if app_keys.insert(key) {
+                if let Some(label) = layout_label(&p.app_id) {
+                    if digest.apps.len() < MAX_LAYOUT_DIGEST_APPS {
+                        digest.apps.push(label);
+                    } else {
+                        digest.truncated = true;
+                    }
+                }
+            }
+        }
+        digest.workspace_span = Some(match digest.workspace_span {
+            None => (p.workspace, p.workspace),
+            Some((lo, hi)) => (lo.min(p.workspace), hi.max(p.workspace)),
+        });
+        match p.geometry {
+            PlacementGeometry::Snap(_) => {
+                digest.snap_placements = digest.snap_placements.saturating_add(1)
+            }
+            PlacementGeometry::Relative(_) => {
+                digest.relative_placements = digest.relative_placements.saturating_add(1)
+            }
+        }
+        if p.sticky {
+            digest.sticky_placements = digest.sticky_placements.saturating_add(1);
+        }
+        if p.always_on_top {
+            digest.always_on_top_placements = digest.always_on_top_placements.saturating_add(1);
+        }
+        if p.launch_if_missing {
+            digest.launch_if_missing_placements =
+                digest.launch_if_missing_placements.saturating_add(1);
+        }
+        if p.focus_after_restore {
+            digest.focus_flagged = digest.focus_flagged.saturating_add(1);
+        }
+    }
+    digest.distinct_apps = app_keys.len();
+    digest.apps.sort();
+    digest
+}
+
+/// Pre-flight verdict for restoring a layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayoutReadiness {
+    /// Every valid placement matches a live window or an
+    /// installed app, with no fallbacks.
+    Ready,
+    /// Restorable, but something falls back, clamps, or skips.
+    ReadyWithWarnings,
+    /// Nothing restorable, or nowhere to restore onto.
+    /// Fails closed: the host should not start a restore.
+    Blocked,
+}
+
+impl LayoutReadiness {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LayoutReadiness::Ready => "ready",
+            LayoutReadiness::ReadyWithWarnings => "ready-with-warnings",
+            LayoutReadiness::Blocked => "blocked",
+        }
+    }
+}
+
+/// App-level restore readiness. Matching is deliberately
+/// coarser than [`plan_restore`] (which also honours
+/// `title_contains` and occurrence order): this answers
+/// "is a restore worth starting, and what will not land
+/// cleanly", with fixed-string reasons only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayoutRestoreReadiness {
+    pub status: LayoutReadiness,
+    pub placements: usize,
+    pub matched_live: usize,
+    /// No live window, but the app is installed (launchable).
+    pub missing_installed: usize,
+    /// No live window and not installed (would skip).
+    pub missing_uninstalled: usize,
+    pub invalid_placements: usize,
+    /// Placements whose monitor would fall back to primary.
+    pub monitor_fallbacks: usize,
+    /// Placements past the last workspace (would clamp).
+    pub workspace_clamps: usize,
+    /// Placements `plan_restore` must title-match exactly.
+    pub title_filtered_placements: usize,
+    pub duplicate_live_reports: usize,
+    pub truncated: bool,
+    /// Fixed reason strings, never untrusted text.
+    pub reasons: Vec<&'static str>,
+}
+
+impl LayoutRestoreReadiness {
+    pub fn summary(&self) -> String {
+        format!(
+            "restore {}: {} matched, {} launchable, {} missing, {} invalid{}",
+            self.status.as_str(),
+            self.matched_live,
+            self.missing_installed,
+            self.missing_uninstalled,
+            self.invalid_placements,
+            if self.truncated { " (truncated)" } else { "" }
+        )
+    }
+}
+
+pub fn plan_layout_readiness(
+    layout: &WorkspaceLayout,
+    current: &[CurrentWindow],
+    monitors: &[MonitorProfile],
+    installed_apps: &BTreeSet<String>,
+    workspace_count: usize,
+) -> LayoutRestoreReadiness {
+    let truncated = layout.placements.len() > MAX_LAYOUT_PLAN_SCAN
+        || current.len() > MAX_LAYOUT_LIVE_SCAN
+        || monitors.len() > MAX_LAYOUT_MONITOR_SCAN
+        || installed_apps.len() > MAX_LAYOUT_LIVE_SCAN;
+    // Live app multiset; duplicate window ids count once.
+    let mut live: std::collections::HashMap<String, usize> = Default::default();
+    let mut seen_windows: BTreeSet<u64> = BTreeSet::new();
+    let mut duplicate_live_reports = 0usize;
+    for w in current.iter().take(MAX_LAYOUT_LIVE_SCAN) {
+        if !seen_windows.insert(w.id) {
+            duplicate_live_reports = duplicate_live_reports.saturating_add(1);
+            continue;
+        }
+        if let Some(key) = layout_app_key(&w.app_id) {
+            *live.entry(key).or_insert(0) += 1;
+        }
+    }
+    let installed: BTreeSet<String> = installed_apps
+        .iter()
+        .take(MAX_LAYOUT_LIVE_SCAN)
+        .filter_map(|app| layout_app_key(app))
+        .collect();
+    let monitor_names: BTreeSet<&str> = monitors
+        .iter()
+        .take(MAX_LAYOUT_MONITOR_SCAN)
+        .map(|m| m.name.trim())
+        .collect();
+    let monitor_count = monitors.len().min(MAX_LAYOUT_MONITOR_SCAN);
+
+    let mut out = LayoutRestoreReadiness {
+        status: LayoutReadiness::Blocked,
+        placements: 0,
+        matched_live: 0,
+        missing_installed: 0,
+        missing_uninstalled: 0,
+        invalid_placements: 0,
+        monitor_fallbacks: 0,
+        workspace_clamps: 0,
+        title_filtered_placements: 0,
+        duplicate_live_reports,
+        truncated: false,
+        reasons: Vec::new(),
+    };
+    for p in layout.placements.iter().take(MAX_LAYOUT_PLAN_SCAN) {
+        out.placements += 1;
+        if !placement_is_valid(p) {
+            out.invalid_placements = out.invalid_placements.saturating_add(1);
+            continue;
+        }
+        if p.title_contains.is_some() {
+            out.title_filtered_placements = out.title_filtered_placements.saturating_add(1);
+        }
+        let monitor_falls_back = match &p.monitor {
+            MonitorRef::Primary => monitor_count == 0,
+            MonitorRef::Index(i) => *i >= monitor_count,
+            MonitorRef::Named(name) => !monitor_names.contains(name.trim()),
+        };
+        if monitor_falls_back {
+            out.monitor_fallbacks = out.monitor_fallbacks.saturating_add(1);
+        }
+        if p.workspace >= workspace_count {
+            out.workspace_clamps = out.workspace_clamps.saturating_add(1);
+        }
+        match layout_app_key(&p.app_id) {
+            Some(key) => {
+                if let Some(count) = live.get_mut(&key) {
+                    if *count > 0 {
+                        *count -= 1;
+                        out.matched_live = out.matched_live.saturating_add(1);
+                        continue;
+                    }
+                }
+                if installed.contains(&key) {
+                    out.missing_installed = out.missing_installed.saturating_add(1);
+                } else {
+                    out.missing_uninstalled = out.missing_uninstalled.saturating_add(1);
+                }
+            }
+            None => {
+                out.invalid_placements = out.invalid_placements.saturating_add(1);
+            }
+        }
+    }
+    out.truncated = truncated;
+    let restorable = out.matched_live.saturating_add(out.missing_installed);
+    if workspace_count == 0 {
+        out.reasons.push("no workspaces to restore onto");
+    }
+    if monitor_count == 0 {
+        out.reasons.push("no monitors connected");
+    }
+    if restorable == 0 {
+        out.reasons
+            .push("no placement matches a live or installed app");
+    }
+    if out.invalid_placements > 0 {
+        out.reasons.push("invalid placements would be skipped");
+    }
+    if out.missing_uninstalled > 0 {
+        out.reasons.push("missing apps are not installed");
+    }
+    if out.monitor_fallbacks > 0 {
+        out.reasons.push("some monitors would fall back to primary");
+    }
+    if out.workspace_clamps > 0 {
+        out.reasons.push("some workspaces would clamp to the last");
+    }
+    if out.title_filtered_placements > 0 {
+        out.reasons
+            .push("title-filtered placements need exact matching");
+    }
+    if out.duplicate_live_reports > 0 {
+        out.reasons.push("duplicate live window reports ignored");
+    }
+    if truncated {
+        out.reasons.push("inputs exceeded scan caps");
+    }
+    out.status = if workspace_count == 0 || monitor_count == 0 || restorable == 0 {
+        LayoutReadiness::Blocked
+    } else if out.reasons.is_empty() {
+        LayoutReadiness::Ready
+    } else {
+        LayoutReadiness::ReadyWithWarnings
+    };
+    out
+}
+
+#[cfg(test)]
+mod layout_digest_readiness_tests {
+    use super::*;
+
+    fn rel() -> PlacementGeometry {
+        PlacementGeometry::Relative(RelativeGeo::new(0, 0, 500, 1000))
+    }
+    fn layout(placements: Vec<Placement>) -> WorkspaceLayout {
+        WorkspaceLayout {
+            id: 7,
+            name: "Work".into(),
+            description: String::new(),
+            placements,
+            hotkey: None,
+            created_unix: 0,
+            modified_unix: 0,
+            last_restored_unix: None,
+            restore_count: 0,
+        }
+    }
+    fn live(id: u64, app: &str) -> CurrentWindow {
+        CurrentWindow {
+            id,
+            app_id: app.into(),
+            title: format!("{app} window"),
+            workspace: 0,
+            monitor_index: 0,
+            rect: Geo::new(0, 0, 800, 600),
+            state: LayoutWindowState::Normal,
+            sticky: false,
+            always_on_top: false,
+        }
+    }
+    fn monitors() -> Vec<MonitorProfile> {
+        vec![MonitorProfile::new(
+            "DP-1",
+            Geo::new(0, 0, 1920, 1040),
+            true,
+        )]
+    }
+
+    #[test]
+    fn layout_digest_counts_span_and_hostile_name() {
+        let mut code = Placement::new("code", 0, PlacementGeometry::Snap(SnapZone::LeftHalf));
+        code.focus_after_restore = true;
+        let mut term = Placement::new("terminal", 2, rel());
+        term.sticky = true;
+        term.always_on_top = true;
+        let mut forged = Placement::new("code", 99, rel()); // workspace out of range
+        forged.launch_if_missing = false;
+        let mut l = layout(vec![code, term, forged]);
+        l.name = format!("evil\n\u{202e}spoof{}", "x".repeat(500));
+        let digest = layout_digest(&l);
+        assert!(
+            !digest.name.contains('\n') && !digest.name.contains('\u{202e}'),
+            "raw hostile name echoed: {:?}",
+            digest.name
+        );
+        assert!(digest.name.chars().count() <= MAX_LAYOUT_LABEL_CHARS + 1);
+        assert_eq!(
+            (
+                digest.placement_count,
+                digest.scanned,
+                digest.invalid_placements
+            ),
+            (3, 3, 1)
+        );
+        assert_eq!(digest.distinct_apps, 2);
+        assert_eq!(digest.apps, ["code", "terminal"]);
+        assert_eq!(digest.workspace_span, Some((0, 2)));
+        assert_eq!(
+            (
+                digest.snap_placements,
+                digest.relative_placements,
+                digest.sticky_placements,
+                digest.always_on_top_placements,
+                digest.focus_flagged
+            ),
+            (1, 1, 1, 1, 1)
+        );
+        assert!(!digest.truncated);
+        assert!(digest.summary().contains("3 placement(s)"));
+    }
+
+    #[test]
+    fn layout_readiness_ready_warnings_and_blocked() {
+        let installed: BTreeSet<String> = ["terminal".to_string()].into_iter().collect();
+        // Ready: one live match, one launchable, no fallbacks.
+        let l = layout(vec![
+            Placement::new("code", 0, rel()),
+            Placement::new("terminal", 1, rel()),
+        ]);
+        let ready = plan_layout_readiness(&l, &[live(1, "code")], &monitors(), &installed, 4);
+        assert_eq!(ready.status, LayoutReadiness::Ready);
+        assert_eq!((ready.matched_live, ready.missing_installed), (1, 1));
+        assert!(ready.reasons.is_empty());
+
+        // Warnings: uninstalled app, missing monitor, clamped
+        // workspace, title filter, duplicate live report.
+        let mut browser = Placement::new("browser", 9, rel());
+        browser.monitor = MonitorRef::Named("HDMI-9".into());
+        browser.title_contains = Some("Docs".into());
+        let l = layout(vec![Placement::new("code", 0, rel()), browser]);
+        let warn = plan_layout_readiness(
+            &l,
+            &[live(1, "code"), live(1, "code")],
+            &monitors(),
+            &installed,
+            4,
+        );
+        assert_eq!(warn.status, LayoutReadiness::ReadyWithWarnings);
+        assert_eq!(
+            (
+                warn.missing_uninstalled,
+                warn.monitor_fallbacks,
+                warn.workspace_clamps,
+                warn.title_filtered_placements,
+                warn.duplicate_live_reports
+            ),
+            (1, 1, 1, 1, 1)
+        );
+        assert!(
+            !format!("{warn:?}").contains("HDMI-9"),
+            "monitor name echoed"
+        );
+
+        // Blocked: nothing restorable, and nowhere to restore.
+        let l = layout(vec![Placement::new("browser", 0, rel())]);
+        let blocked = plan_layout_readiness(&l, &[], &monitors(), &installed, 4);
+        assert_eq!(blocked.status, LayoutReadiness::Blocked);
+        let blocked = plan_layout_readiness(&l, &[live(1, "browser")], &[], &installed, 0);
+        assert_eq!(blocked.status, LayoutReadiness::Blocked);
+        assert!(blocked.reasons.contains(&"no workspaces to restore onto"));
+    }
+
+    #[test]
+    fn layout_digest_and_readiness_bound_flooded_inputs() {
+        let placements: Vec<Placement> = (0..600)
+            .map(|i| Placement::new(&format!("app{i}"), 0, rel()))
+            .collect();
+        let l = layout(placements);
+        let digest = layout_digest(&l);
+        assert_eq!(digest.scanned, MAX_LAYOUT_PLAN_SCAN);
+        assert_eq!(digest.apps.len(), MAX_LAYOUT_DIGEST_APPS);
+        assert!(digest.truncated);
+
+        let current: Vec<CurrentWindow> = (0..5_000).map(|i| live(i, "code")).collect();
+        let installed: BTreeSet<String> = (0..5_000).map(|i| format!("app{i}")).collect();
+        let readiness = plan_layout_readiness(&l, &current, &monitors(), &installed, 4);
+        assert_eq!(readiness.placements, MAX_LAYOUT_PLAN_SCAN);
+        assert!(readiness.truncated);
+        assert_eq!(
+            readiness.matched_live + readiness.missing_installed + readiness.missing_uninstalled,
+            MAX_LAYOUT_PLAN_SCAN
+        );
+    }
+}
