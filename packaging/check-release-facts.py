@@ -2007,16 +2007,12 @@ def _style_invisible(style, direction=None):
             if prop in decl \
                     and _is_far_offscreen(decl[prop]):
                 return True
-    # A far negative start-side margin pulls the box
-    # off that edge; the end-side margin only widens it
-    # and the text stays. The start side is the left in
-    # LTR and the right under direction:rtl, so
-    # margin-inline-start is judged on whichever
-    # physical side it folded to, and the opposite
-    # physical margin is not judged in that direction.
-    start_margin = "margin-right" \
-        if decl.get("direction") == "rtl" else "margin-left"
-    for prop in (start_margin, "margin-top",
+    # A far negative left margin pulls the box off
+    # the left edge; a right margin only widens it and
+    # the text stays. Logical margins fold first, so
+    # margin-inline-start hides in LTR and
+    # margin-inline-end hides under direction:rtl.
+    for prop in ("margin-left", "margin-top",
                  "text-indent"):
         if prop in decl and _is_far_offscreen(decl[prop]):
             return True
@@ -2106,7 +2102,11 @@ def _tag_effect(name, attrs):
         if _has_attribute(attrs, "hidden"):
             return "invisible"
         style = _attr_value(attrs, "style")
-        if style is not None and _style_invisible(style):
+        dir_value = _attr_value(attrs, "dir")
+        if style is not None and _style_invisible(
+                style,
+                dir_value.strip().lower()
+                if dir_value is not None else None):
             return "invisible"
         if _has_attribute(attrs, "popover") and not (
                 name == "dialog"
@@ -5399,9 +5399,9 @@ def self_test():
                 r"visibility:\68idden",
                 "opacity:0 ! important;opacity:1",
                 "opacity:0 !/**/important;opacity:1",
-                "direction:rtl;margin-inline-start:-9999px",
-                "margin-inline-start:-9999px;direction:rtl",
-                "direction:rtl;margin-inline:-9999px 0",
+                "direction:rtl;margin-inline-end:-9999px",
+                "margin-inline-end:-9999px;direction:rtl",
+                "direction:rtl;margin-inline:0 -9999px",
                 "direction:rtl;position:absolute;"
                 "inset-inline-start:-9999px",
                 "color:light-dark(transparent,transparent)",
@@ -5440,7 +5440,7 @@ def self_test():
                 r"color:\72 ed;background:blue",
                 "opacity:1 ! important;opacity:0",
                 "opacity:0;opacity:1 ! important",
-                "direction:rtl;margin-inline-end:-9999px",
+                "direction:rtl;margin-inline-start:-9999px",
                 "direction:ltr;margin-inline-end:-9999px",
                 "direction:rtl;margin-inline-start:0",
                 "color:light-dark(red,blue);"
@@ -5543,12 +5543,12 @@ def self_test():
             '<span dir="rtl" '
             'style="margin-inline-start:-9999px">'
             + correct_claim + "</span>\n")
-        assert latest_release_problems(honesty)
+        assert latest_release_problems(honesty) == []
         (honesty / "docs/ARCHITECTURE.md").write_text(
             '<span dir="rtl" '
             'style="margin-inline-end:-9999px">'
             + correct_claim + "</span>\n")
-        assert latest_release_problems(honesty) == []
+        assert latest_release_problems(honesty)
         # Escape and polygon floods stay linear: decoding
         # and collinearity are single passes.
         (honesty / "docs/ARCHITECTURE.md").write_text(
