@@ -95,11 +95,15 @@
 //!   metadata, text + hex preview
 //! - [`properties`]: Explorer Properties service (general-tab
 //!   snapshots + selection aggregates, attributes editor with undo,
-//!   embedded-metadata editors ID3v2/FLAC/Ogg/PNG/JPEG/PDF/WAV/MP4
+//!   embedded-metadata editors ID3v2/FLAC/Ogg/PNG/JPEG/PDF/WAV/MP4/WebP/GIF
 //!   + privacy strip)
 //! - [`mp4_tags`]: MP4/M4A/MOV iTunes-style `meta/ilst` atom
 //!   editing behind the Properties dispatch (chunk-offset-safe
 //!   `moov` rebuilds, QuickTime user-data read fallback)
+//! - [`webp_gif_tags`]: WebP `EXIF`/`XMP ` chunk and GIF
+//!   comment/XMP extension editing behind the Properties
+//!   dispatch (simple-to-extended WebP conversion, GIF XMP
+//!   magic trailer)
 //! - [`watch`]: native filesystem watcher per platform (inotify
 //!   on Linux, ReadDirectoryChangesW on Windows, FSEvents on
 //!   macOS; direct OS FFI, recursive index-root watching), with
@@ -235,6 +239,7 @@ pub mod watch;
 pub mod watch_coalesce;
 pub mod watch_session;
 pub mod watch_snapshot;
+pub mod webp_gif_tags;
 pub mod xattr;
 pub mod xz;
 pub mod zipcrypto;

@@ -6,6 +6,42 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Files: WebP and GIF embedded-metadata editing
+
+AI-assisted. No new dependencies.
+
+- WebP and GIF files had no editable metadata:
+  `read_tags`/`edit_tags`/`strip_metadata` refused
+  RIFF/WEBP and GIF87a/89a outright and preview showed
+  dimensions only. New core `webp_gif_tags` reads, edits,
+  batch-edits and strips both through the existing
+  dispatch (Properties dialog + agent `files.properties`,
+  no catalog change), and preview `webp_metadata`/
+  `gif_metadata` surface the tag fields.
+- WebP: Title/Artist/Year/Comment in the `EXIF` chunk
+  (same TIFF mapping as JPEG, unmanaged entries/GPS
+  preserved), all eight Details fields in the `XMP `
+  chunk (dc/xmp/xmpDM, photoshop Headline/DateCreated
+  read fallbacks dropped on rewrite), containers kept in
+  sync, simple `VP8 `/`VP8L` files converted to extended
+  `VP8X` form when metadata is created (canvas from the
+  bitstream header, feature flags recomputed), unknown
+  chunks/animation/trailing bytes byte-exact.
+- GIF: Comment in the comment extension (255-byte
+  sub-blocks), all eight fields in the XMP application
+  extension (raw packet + 258-byte magic trailer;
+  sub-blocked packets also read), both kept in sync,
+  GIF87a upgraded to GIF89a when an extension is created,
+  frames/`NETSCAPE2.0`/unknown extensions byte-exact.
+- Strip follows the JPEG semantics (EXIF = metadata
+  containers, comments = comment spellings only, all-tags
+  also drops the ICC profile; GIF all-tags also drops
+  plain-text extensions). Track totals (`N/M`) refuse by
+  name in both formats, as do truncated/hostile shapes,
+  disagreeing duplicate metadata copies and
+  oversized/non-UTF-8 XMP. VM tests only; no real-encoder
+  corpus or Explorer/Finder proof yet (TESTING_BACKLOG).
+
 ### Notes: bounded hostile-input echoes
 
 AI-assisted. No new dependencies.

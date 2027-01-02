@@ -45,7 +45,9 @@
 //!   MP4/M4A/MOV iTunes-style `meta/ilst` atoms
 //!   ([`crate::mp4_tags`]: unknown atoms and boxes byte-exact,
 //!   `stco`/`co64` chunk offsets shifted with the rebuilt
-//!   `moov`, fragmented files refused for rewrites).
+//!   `moov`, fragmented files refused for rewrites), and
+//!   WebP `EXIF`/`XMP ` chunks plus GIF comment/XMP
+//!   extensions ([`crate::webp_gif_tags`]).
 //!   Rewrites are atomic (temp file in the same folder + rename),
 //!   preserve permissions, and can preserve the modification time.
 //!   Unsupported shapes (ID3v2.2 whole-tag compression or frames
@@ -1000,6 +1002,10 @@ pub enum TagFormat {
     Wav,
     /// MP4/M4A/MOV iTunes-style `meta/ilst` atoms.
     Mp4,
+    /// WebP (RIFF/WEBP) `EXIF`/`XMP ` chunks.
+    WebP,
+    /// GIF87a/89a comment + XMP application extensions.
+    Gif,
 }
 
 impl TagFormat {
@@ -1015,6 +1021,8 @@ impl TagFormat {
             TagFormat::OggOpus => "Ogg Opus tags",
             TagFormat::Wav => "WAV RIFF INFO",
             TagFormat::Mp4 => "MP4/M4A iTunes atoms",
+            TagFormat::WebP => "WebP EXIF/XMP",
+            TagFormat::Gif => "GIF comment/XMP",
         }
     }
 }
@@ -1183,6 +1191,10 @@ fn detect_tag_format(data: &[u8]) -> Option<TagFormat> {
         // the first page's segment table.
         let payload = 27 + data[26] as usize;
         data.get(payload..).and_then(ogg_codec)
+    } else if data.len() >= 12 && data.starts_with(b"RIFF") && &data[8..12] == b"WEBP" {
+        Some(TagFormat::WebP)
+    } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        Some(TagFormat::Gif)
     } else if crate::mp4_tags::is_mp4(data) {
         Some(TagFormat::Mp4)
     } else if data.len() >= 2 && data[0] == 0xFF && data[1] & 0xE0 == 0xE0 {
@@ -3908,6 +3920,20 @@ fn parse_tiff(data: &[u8]) -> PropertiesResult<TiffDoc> {
 }
 
 fn serialize_tiff(doc: &TiffDoc) -> PropertiesResult<Vec<u8>> {
+    serialize_tiff_with_limit(
+        doc,
+        MAX_EXIF_TIFF_BYTES,
+        "JPEG EXIF",
+        "the APP1 segment limit",
+    )
+}
+
+fn serialize_tiff_with_limit(
+    doc: &TiffDoc,
+    max_bytes: usize,
+    what: &str,
+    limit_name: &str,
+) -> PropertiesResult<Vec<u8>> {
     let little = doc.little;
     // Entries sorted by tag (TIFF order), stable for duplicates.
     let mut ifds: Vec<TiffIfd> = doc.ifds.clone();
@@ -3955,9 +3981,9 @@ fn serialize_tiff(doc: &TiffDoc) -> PropertiesResult<Vec<u8>> {
         data_offsets.push(entry_data);
         blob_offsets.push(entry_blobs);
     }
-    if offset > MAX_EXIF_TIFF_BYTES {
+    if offset > max_bytes {
         return Err(PropertiesError::Unsupported(format!(
-            "JPEG EXIF would grow to {offset} bytes, past the APP1 segment limit"
+            "{what} would grow to {offset} bytes, past {limit_name}"
         )));
     }
     let mut out = vec![0u8; offset];
@@ -4199,7 +4225,7 @@ fn exif_year_value(doc: &TiffDoc) -> Option<String> {
 }
 
 /// Apply Title/Artist/Year/Comment edits to a parsed EXIF doc.
-fn apply_exif_edits(doc: &mut TiffDoc, edits: &[TagEdit]) -> PropertiesResult<()> {
+fn apply_exif_edits(doc: &mut TiffDoc, edits: &[TagEdit], format: &str) -> PropertiesResult<()> {
     for edit in edits {
         match (edit.field, &edit.value) {
             (TagField::Title, Some(value)) => {
@@ -4262,7 +4288,7 @@ fn apply_exif_edits(doc: &mut TiffDoc, edits: &[TagEdit]) -> PropertiesResult<()
                 };
                 let invalid = || {
                     PropertiesError::Invalid(format!(
-                        "Year for JPEG EXIF must be YYYY[-MM[-DD]] with a real date, got {value:?}"
+                        "Year for {format} EXIF must be YYYY[-MM[-DD]] with a real date, got {value:?}"
                     ))
                 };
                 if parts.len() > 3 {
@@ -4382,7 +4408,7 @@ fn edit_jpeg(data: &[u8], edits: &[TagEdit]) -> PropertiesResult<Vec<u8>> {
         }
     }
     if let Some(doc) = &mut doc {
-        apply_exif_edits(doc, edits)?;
+        apply_exif_edits(doc, edits, "JPEG")?;
         let tiff = serialize_tiff(doc)?;
         let mut body = b"Exif\0\0".to_vec();
         body.extend_from_slice(&tiff);
@@ -4484,6 +4510,116 @@ fn read_jpeg_tags(data: &[u8]) -> PropertiesResult<TagSet> {
         format: TagFormat::Jpeg,
         fields,
     })
+}
+
+/// Largest EXIF TIFF payload the WebP editor will parse or
+/// rebuild (a WebP `EXIF` chunk has no 64 KiB segment limit,
+/// but an unbounded TIFF graph is still refused by name).
+pub(crate) const MAX_WEBP_EXIF_BYTES: usize = 16 * 1024 * 1024;
+
+/// Details fields from a bare TIFF payload (WebP `EXIF` chunk
+/// body, no `Exif\0\0` prefix), same mapping as JPEG. `None`
+/// when the payload is corrupt or past the size cap: reads
+/// stay lenient and fall back to the other container.
+pub(crate) fn exif_tiff_fields(tiff: &[u8]) -> Option<Vec<(TagField, String)>> {
+    if tiff.len() > MAX_WEBP_EXIF_BYTES {
+        return None;
+    }
+    let doc = parse_tiff(tiff).ok()?;
+    let ifd0 = &doc.ifds[0];
+    let title = tiff_entry(ifd0, EXIF_TAG_XP_TITLE)
+        .and_then(tiff_xp_value)
+        .or_else(|| tiff_entry(ifd0, EXIF_TAG_IMAGE_DESCRIPTION).and_then(tiff_ascii_value));
+    let artist = tiff_entry(ifd0, EXIF_TAG_XP_AUTHOR)
+        .and_then(tiff_xp_value)
+        .or_else(|| tiff_entry(ifd0, EXIF_TAG_ARTIST).and_then(tiff_ascii_value));
+    let mut comment = tiff_entry(ifd0, EXIF_TAG_XP_COMMENT).and_then(tiff_xp_value);
+    if comment.is_none() {
+        if let Some(exif) = doc.exif_ifd_index() {
+            comment = tiff_entry(&doc.ifds[exif], EXIF_TAG_USER_COMMENT)
+                .and_then(tiff_user_comment_value);
+        }
+    }
+    let mut fields = Vec::new();
+    for (field, value) in [
+        (TagField::Title, title),
+        (TagField::Artist, artist),
+        (TagField::Year, exif_year_value(&doc)),
+        (TagField::Comment, comment),
+    ] {
+        if let Some(value) = value {
+            fields.push((field, value));
+        }
+    }
+    Some(fields)
+}
+
+/// Apply Title/Artist/Year/Comment edits to a bare TIFF
+/// payload, creating one when `existing` is `None` and an
+/// edit sets a value. Returns `None` when no payload should
+/// remain (removal-only with nothing there, or the last entry
+/// removed). Unmanaged entries (GPS, thumbnails, ...) are
+/// preserved by the same TIFF graph rebuild JPEG uses;
+/// corrupt/hostile shapes refuse by name.
+pub(crate) fn exif_tiff_apply(
+    existing: Option<&[u8]>,
+    edits: &[TagEdit],
+    format: &str,
+) -> PropertiesResult<Option<Vec<u8>>> {
+    let rename = |e: PropertiesError| match e {
+        PropertiesError::Invalid(m) => {
+            PropertiesError::Invalid(m.replace("JPEG EXIF", &format!("{format} EXIF")))
+        }
+        PropertiesError::Unsupported(m) => {
+            PropertiesError::Unsupported(m.replace("JPEG EXIF", &format!("{format} EXIF")))
+        }
+        other => other,
+    };
+    let mut doc = match existing {
+        Some(tiff) => {
+            if tiff.len() > MAX_WEBP_EXIF_BYTES {
+                return Err(PropertiesError::Unsupported(format!(
+                    "{format} EXIF chunk is {} bytes, past the {MAX_WEBP_EXIF_BYTES}-byte \
+                     rewrite limit; refusing to rewrite it",
+                    tiff.len()
+                )));
+            }
+            parse_tiff(tiff).map_err(rename)?
+        }
+        None => {
+            if edits.iter().all(|e| e.value.is_none()) {
+                return Ok(None);
+            }
+            TiffDoc {
+                little: true,
+                ifds: vec![TiffIfd::default()],
+            }
+        }
+    };
+    apply_exif_edits(&mut doc, edits, format).map_err(rename)?;
+    // No payload remains when every entry is gone, counting
+    // a sub-IFD pointer to an empty IFD (the Exif IFD a Year
+    // edit created, say) as gone too. GPS/thumbnail entries
+    // are real entries and keep the payload alive.
+    fn meaningful(doc: &TiffDoc, idx: usize, depth: usize) -> bool {
+        if depth > 8 {
+            return true;
+        }
+        doc.ifds[idx].entries.iter().any(|entry| match &entry.data {
+            TiffData::Pointers(targets) => targets.iter().any(|t| meaningful(doc, *t, depth + 1)),
+            _ => true,
+        })
+    }
+    if !meaningful(&doc, 0, 0) && doc.ifds.first().is_some_and(|ifd| ifd.next.is_none()) {
+        return Ok(None);
+    }
+    let tiff = serialize_tiff_with_limit(
+        &doc,
+        MAX_WEBP_EXIF_BYTES,
+        &format!("{format} EXIF"),
+        "the EXIF rewrite limit",
+    )?;
+    Ok(Some(tiff))
 }
 
 // --- PDF info dictionary ---------------------------------------------------
@@ -5922,6 +6058,7 @@ const XMP_NS_PDF: &str = "http://ns.adobe.com/pdf/1.3/";
 const XMP_NS_XMP: &str = "http://ns.adobe.com/xap/1.0/";
 const XMP_NS_RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 const XMP_NS_DM: &str = "http://ns.adobe.com/xmp/1.0/DynamicMedia/";
+const XMP_NS_PHOTOSHOP: &str = "http://ns.adobe.com/photoshop/1.0/";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct PdfXmpFields {
@@ -6415,7 +6552,7 @@ fn xmp_qname_is(
 
 /// Managed properties: (conventional prefix, namespace, local name).
 /// ModifyDate/MetadataDate are removal-only (restamped on write).
-const XMP_MANAGED: [(&str, &str, &str); 13] = [
+const XMP_MANAGED: [(&str, &str, &str); 15] = [
     ("dc", XMP_NS_DC, "title"),
     ("dc", XMP_NS_DC, "creator"),
     ("dc", XMP_NS_DC, "description"),
@@ -6429,6 +6566,11 @@ const XMP_MANAGED: [(&str, &str, &str); 13] = [
     ("xmpDM", XMP_NS_DM, "releaseDate"),
     ("xmp", XMP_NS_XMP, "ModifyDate"),
     ("xmp", XMP_NS_XMP, "MetadataDate"),
+    // Photoshop mirrors of dc:title / xmp:CreateDate: removal-
+    // only here so a rewrite never leaves a stale copy behind;
+    // the WebP/GIF reader uses them as fallbacks.
+    ("photoshop", XMP_NS_PHOTOSHOP, "Headline"),
+    ("photoshop", XMP_NS_PHOTOSHOP, "DateCreated"),
 ];
 /// Value-bearing managed properties (all but the removal-only
 /// ModifyDate/MetadataDate stamps).
@@ -6893,6 +7035,169 @@ fn xmp_rewrite_packet(text: &str, fields: &PdfXmpFields) -> String {
     }
 }
 
+/// Largest XMP packet the WebP/GIF editors will parse or
+/// rewrite (the PDF packet cap).
+pub(crate) const MAX_XMP_PACKET_BYTES: usize = PDF_XMP_MAX_BYTES;
+
+/// One photoshop-namespace element/attribute value from a
+/// packet (Headline/DateCreated read fallbacks).
+fn xmp_photoshop_value(text: &str, local: &str) -> Option<String> {
+    let tags = xmp_scan_tags(text);
+    let namespaces = xmp_namespaces(&tags);
+    let closes = xmp_matching_closes(&tags);
+    for (idx, tag) in tags.iter().enumerate() {
+        for (name, value, _, _) in &tag.attrs {
+            if xmp_qname_is(name, &namespaces, "photoshop", XMP_NS_PHOTOSHOP, local) {
+                if let Some(v) = xmp_clean_value(xmp_decode_entities(value)) {
+                    return Some(v);
+                }
+            }
+        }
+        if !tag.closing
+            && !tag.self_closing
+            && xmp_qname_is(&tag.name, &namespaces, "photoshop", XMP_NS_PHOTOSHOP, local)
+        {
+            let close_start = closes[idx].map_or(text.len(), |c| tags[c].start);
+            if let Some(v) = xmp_element_value(&text[tag.end..close_start], false) {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+/// ISO 8601 XMP date -> Details Year (`YYYY[-MM[-DD]]`),
+/// keeping only the precision actually present and rejecting
+/// impossible month/day components instead of guessing.
+fn xmp_year_value(raw: &str) -> Option<String> {
+    let b = raw.as_bytes();
+    if b.len() < 4 || !b[..4].iter().all(|c| c.is_ascii_digit()) || &raw[..4] == "0000" {
+        return None;
+    }
+    let mut out = raw[..4].to_string();
+    let part = |from: usize| -> Option<u32> {
+        let s = raw.get(from..from + 2)?;
+        if s.bytes().all(|c| c.is_ascii_digit()) {
+            s.parse().ok()
+        } else {
+            None
+        }
+    };
+    if b.get(4) == Some(&b'-') {
+        let month = part(5).filter(|m| (1..=12).contains(m))?;
+        out.push_str(&format!("-{month:02}"));
+        if b.get(7) == Some(&b'-') {
+            let day = part(8).filter(|d| (1..=31).contains(d))?;
+            out.push_str(&format!("-{day:02}"));
+        }
+    }
+    Some(out)
+}
+
+/// Details fields from an XMP packet (WebP `XMP ` chunk / GIF
+/// application extension): dc:title (photoshop:Headline
+/// fallback), dc:creator, dc:description, xmp:CreateDate
+/// (xmpDM:releaseDate / photoshop:DateCreated fallbacks) and
+/// the xmpDM album/trackNumber/genre/composer set. `None`
+/// when the packet is not UTF-8 or past the size cap.
+pub(crate) fn xmp_packet_fields(packet: &[u8]) -> Option<Vec<(TagField, String)>> {
+    if packet.len() > MAX_XMP_PACKET_BYTES {
+        return None;
+    }
+    let text = std::str::from_utf8(packet).ok()?;
+    let parsed = xmp_parse_fields(text);
+    let title = parsed
+        .title
+        .or_else(|| xmp_photoshop_value(text, "Headline"));
+    let year = parsed
+        .create_date
+        .as_deref()
+        .and_then(xmp_year_value)
+        .or_else(|| parsed.dm_release_date.as_deref().and_then(xmp_year_value))
+        .or_else(|| {
+            xmp_photoshop_value(text, "DateCreated")
+                .as_deref()
+                .and_then(xmp_year_value)
+        });
+    let mut fields = Vec::new();
+    for (field, value) in [
+        (TagField::Title, title),
+        (TagField::Artist, parsed.creator.or(parsed.dm_artist)),
+        (TagField::Album, parsed.album),
+        (TagField::Year, year),
+        (TagField::Track, parsed.track_number),
+        (TagField::Genre, parsed.dm_genre),
+        (TagField::Composer, parsed.composer),
+        (TagField::Comment, parsed.description),
+    ] {
+        if let Some(value) = value {
+            fields.push((field, value));
+        }
+    }
+    Some(fields)
+}
+
+/// Rewrite an XMP packet so its managed properties equal
+/// `fields` (the complete desired Details state), preserving
+/// unknown RDF properties and pdf:Keywords; a non-RDF packet
+/// becomes a fresh valid packet, as in the PDF editor.
+/// Creates a fresh packet when `existing` is `None`.
+pub(crate) fn xmp_packet_rewrite(
+    existing: Option<&[u8]>,
+    fields: &[(TagField, String)],
+    format: &str,
+) -> PropertiesResult<Vec<u8>> {
+    let get = |field: TagField| {
+        fields
+            .iter()
+            .find(|(f, _)| *f == field)
+            .map(|(_, v)| v.clone())
+    };
+    let mut desired = PdfXmpFields {
+        title: get(TagField::Title),
+        creator: get(TagField::Artist),
+        description: get(TagField::Comment),
+        keywords: None,
+        create_date: get(TagField::Year),
+        album: get(TagField::Album),
+        track_number: get(TagField::Track),
+        composer: get(TagField::Composer),
+        dm_artist: None,
+        dm_genre: get(TagField::Genre),
+        dm_release_date: None,
+    };
+    let packet = match existing {
+        None => xmp_fresh_packet(&desired),
+        Some(packet) => {
+            if packet.len() > MAX_XMP_PACKET_BYTES {
+                return Err(PropertiesError::Unsupported(format!(
+                    "{format} XMP packet is {} bytes, past the {MAX_XMP_PACKET_BYTES}-byte \
+                     rewrite limit; refusing to rewrite it",
+                    packet.len()
+                )));
+            }
+            let text = std::str::from_utf8(packet).map_err(|_| {
+                PropertiesError::Unsupported(format!(
+                    "{format} XMP packet is not UTF-8; refusing to rewrite it"
+                ))
+            })?;
+            let current = xmp_parse_fields(text);
+            desired.keywords = current.keywords;
+            // Mirror the Dynamic Media copies only when the
+            // packet already carries them, so no stale copy
+            // resurrects and none is invented.
+            if current.dm_artist.is_some() {
+                desired.dm_artist = desired.creator.clone();
+            }
+            if current.dm_release_date.is_some() {
+                desired.dm_release_date = desired.create_date.clone();
+            }
+            xmp_rewrite_packet(text, &desired)
+        }
+    };
+    Ok(packet.into_bytes())
+}
+
 /// Desired XMP state after an edit: edited fields follow the
 /// revised info dictionary exactly (removals included); unedited
 /// fields keep the info value, falling back to the existing XMP
@@ -7327,8 +7632,10 @@ pub fn read_tags_from_bytes(data: &[u8]) -> PropertiesResult<TagSet> {
         Some(TagFormat::OggVorbis) | Some(TagFormat::OggOpus) => read_ogg_tags(data),
         Some(TagFormat::Wav) => read_wav_tags(data),
         Some(TagFormat::Mp4) => crate::mp4_tags::read_mp4_tags(data),
+        Some(TagFormat::WebP) => crate::webp_gif_tags::read_webp_tags(data),
+        Some(TagFormat::Gif) => crate::webp_gif_tags::read_gif_tags(data),
         None => Err(PropertiesError::Unsupported(
-            "no editable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF/Ogg Vorbis/Ogg Opus/WAV/MP4 only)"
+            "no editable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF/Ogg Vorbis/Ogg Opus/WAV/MP4/WebP/GIF only)"
                 .to_string(),
         )),
     }
@@ -7345,7 +7652,7 @@ pub fn edit_tags(
     let (data, meta) = read_for_tag_edit(path)?;
     let format = detect_tag_format(&data).ok_or_else(|| {
         PropertiesError::Unsupported(
-            "no editable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF/Ogg Vorbis/Ogg Opus/WAV/MP4 only)"
+            "no editable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF/Ogg Vorbis/Ogg Opus/WAV/MP4/WebP/GIF only)"
                 .to_string(),
         )
     })?;
@@ -7358,6 +7665,8 @@ pub fn edit_tags(
         TagFormat::OggVorbis | TagFormat::OggOpus => edit_ogg(&data, &edits)?,
         TagFormat::Wav => edit_wav(&data, &edits)?,
         TagFormat::Mp4 => crate::mp4_tags::edit_mp4(&data, &edits)?,
+        TagFormat::WebP => crate::webp_gif_tags::edit_webp(&data, &edits)?,
+        TagFormat::Gif => crate::webp_gif_tags::edit_gif(&data, &edits)?,
     };
     let bytes_before = data.len() as u64;
     let bytes_after = new_data.len() as u64;
@@ -7426,7 +7735,7 @@ pub fn strip_metadata(
     let (data, meta) = read_for_tag_edit(path)?;
     let format = detect_tag_format(&data).ok_or_else(|| {
         PropertiesError::Unsupported(
-            "no strippable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF/Ogg Vorbis/Ogg Opus/WAV/MP4 only)"
+            "no strippable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF/Ogg Vorbis/Ogg Opus/WAV/MP4/WebP/GIF only)"
                 .to_string(),
         )
     })?;
@@ -7572,6 +7881,8 @@ pub fn strip_metadata(
         TagFormat::OggVorbis | TagFormat::OggOpus => strip_ogg(&data, options, &mut removed)?,
         TagFormat::Wav => strip_wav(&data, options, &mut removed)?,
         TagFormat::Mp4 => crate::mp4_tags::strip_mp4(&data, options, &mut removed)?,
+        TagFormat::WebP => crate::webp_gif_tags::strip_webp(&data, options, &mut removed)?,
+        TagFormat::Gif => crate::webp_gif_tags::strip_gif(&data, options, &mut removed)?,
     };
     let bytes_before = data.len() as u64;
     let bytes_after = new_data.len() as u64;

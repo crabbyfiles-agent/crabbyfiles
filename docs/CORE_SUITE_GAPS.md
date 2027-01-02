@@ -8,6 +8,35 @@ Calculator, Clock, Clipboard), depth-first per project direction
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Files/WebP + GIF tag editing (2027-01-01, chief lane)
+
+- Closed: WebP (RIFF/WEBP) and GIF87a/89a files had no
+  editable metadata — `read_tags`/`edit_tags`/
+  `strip_metadata` refused both and preview showed
+  dimensions only, while JPEG/PNG/MP4/WAV were editable.
+  Core `webp_gif_tags` now reads/edits/batch-edits/strips
+  WebP `EXIF` (JPEG TIFF mapping) + `XMP ` chunks and GIF
+  comment + XMP application extensions through the
+  existing dispatch (Properties dialog + agent
+  `files.properties`, no catalog change), and preview
+  `webp_metadata`/`gif_metadata` surface the fields.
+  Simple WebP converts to `VP8X` extended form when
+  metadata is created; containers stay in sync; unknown
+  chunks/blocks, animation and trailing bytes are
+  byte-exact. VM tests only.
+- Still open: metadata inside a WebP `ANMF` frame payload
+  is not claimed; a WebP `VP8X` shell is kept (flags
+  cleared) after the last metadata chunk is removed
+  rather than downgrading to simple format; EXIF chunks
+  past 16 MiB and XMP packets past 4 MiB refuse rewrites
+  by name (EXIF/all-tags strip still removes them);
+  Track totals (`N/M`) refuse in both formats; corrupt
+  EXIF blocks EXIF-field edits and comments strip by name
+  (container strip still works); no real-encoder corpus
+  (libwebp/ImageMagick/ExifTool files), Windows
+  Explorer/Finder, or live-UI proof yet
+  (TESTING_BACKLOG).
+
 ## Files/MP4-M4A-MOV iTunes tag editing (2026-12-31, chief lane)
 
 - Closed: MP4/M4A/MOV files had no editable metadata —

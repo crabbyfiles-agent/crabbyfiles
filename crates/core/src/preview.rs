@@ -92,9 +92,15 @@ pub fn metadata_from_bytes(data: &[u8]) -> Option<Metadata> {
     if data.starts_with(b"%PDF-") {
         return Some(parse_pdf(data));
     }
+    if let Some(m) = webp_metadata(data) {
+        return Some(m);
+    }
+    if let Some(m) = gif_metadata(data) {
+        return Some(m);
+    }
     if let Some(m) = image_metadata(data) {
-        // JPEG already returned above with EXIF; this covers PNG/GIF/
-        // BMP/WebP/Netpbm dimensions for the details pane.
+        // JPEG already returned above with EXIF; this covers PNG/
+        // BMP/Netpbm dimensions for the details pane.
         return Some(m);
     }
     if let Some(m) = wav_metadata(data) {
@@ -2097,6 +2103,34 @@ pub fn mp4_metadata(data: &[u8]) -> Option<Metadata> {
     Some(meta)
 }
 
+/// WebP dimensions plus EXIF/XMP tag fields from the chunks
+/// the preview holds (metadata sits after the image data,
+/// so a very large image may push it past the preview head;
+/// Properties reads the whole file).
+pub fn webp_metadata(data: &[u8]) -> Option<Metadata> {
+    if data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"WEBP" {
+        return None;
+    }
+    let mut meta = image_metadata(data).unwrap_or_else(|| Metadata::new("WebP image"));
+    for (field, value) in crate::webp_gif_tags::webp_tag_fields(data) {
+        meta.push(field.label(), value);
+    }
+    Some(meta)
+}
+
+/// GIF dimensions plus comment/XMP tag fields from the
+/// blocks the preview holds.
+pub fn gif_metadata(data: &[u8]) -> Option<Metadata> {
+    if !data.starts_with(b"GIF87a") && !data.starts_with(b"GIF89a") {
+        return None;
+    }
+    let mut meta = image_metadata(data).unwrap_or_else(|| Metadata::new("GIF image"));
+    for (field, value) in crate::webp_gif_tags::gif_tag_fields(data) {
+        meta.push(field.label(), value);
+    }
+    Some(meta)
+}
+
 // ---------------------------------------------------------------------------
 // Font / email / calendar / contact / shortcut / executable / database /
 // certificate / torrent / SVG / Ogg / EBML handlers. Same contract as
@@ -4092,6 +4126,55 @@ mod tests {
         let meta = mp4_metadata(&mp4).expect("mp4");
         assert_eq!(meta.get("Brand"), Some("isom"));
         assert_eq!(meta.get("Duration"), Some("6.0 s"));
+    }
+
+    #[test]
+    fn webp_gif_metadata_surfaces_tags() {
+        // WebP edited through the Properties tag editor:
+        // preview shows dimensions plus the tag fields.
+        let mut vp8 = vec![0x10, 0, 0];
+        vp8.extend_from_slice(b"\x9d\x01\x2a");
+        vp8.extend_from_slice(&320u16.to_le_bytes());
+        vp8.extend_from_slice(&240u16.to_le_bytes());
+        vp8.extend_from_slice(&[0xAB; 16]);
+        let mut webp = Vec::new();
+        webp.extend_from_slice(b"RIFF");
+        webp.extend_from_slice(&((4 + 8 + vp8.len()) as u32).to_le_bytes());
+        webp.extend_from_slice(b"WEBPVP8 ");
+        webp.extend_from_slice(&(vp8.len() as u32).to_le_bytes());
+        webp.extend_from_slice(&vp8);
+        let webp = crate::webp_gif_tags::edit_webp(
+            &webp,
+            &[crate::properties::TagEdit::set(
+                crate::properties::TagField::Title,
+                "Harbour",
+            )],
+        )
+        .unwrap();
+        let meta = webp_metadata(&webp).expect("webp");
+        assert_eq!(meta.get("Dimensions"), Some("320 × 240 px"));
+        assert_eq!(meta.get("Title"), Some("Harbour"));
+        assert_eq!(
+            metadata_from_bytes(&webp).unwrap().get("Title"),
+            Some("Harbour")
+        );
+
+        // GIF with a comment extension.
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend_from_slice(&[2, 0, 2, 0, 0x80, 0, 0]);
+        gif.extend_from_slice(&[0, 0, 0, 255, 255, 255]);
+        gif.extend_from_slice(&[0x21, 0xFE, 5]);
+        gif.extend_from_slice(b"hello");
+        gif.push(0);
+        gif.extend_from_slice(&[0x2C, 0, 0, 0, 0, 2, 0, 2, 0, 0, 2, 2, 0x44, 0x01, 0]);
+        gif.push(0x3B);
+        let meta = gif_metadata(&gif).expect("gif");
+        assert_eq!(meta.get("Dimensions"), Some("2 × 2 px"));
+        assert_eq!(meta.get("Comment"), Some("hello"));
+        assert_eq!(
+            metadata_from_bytes(&gif).unwrap().get("Comment"),
+            Some("hello")
+        );
     }
 
     #[test]
