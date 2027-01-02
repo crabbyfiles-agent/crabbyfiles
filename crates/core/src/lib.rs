@@ -100,6 +100,9 @@
 //! - [`mp4_tags`]: MP4/M4A/MOV iTunes-style `meta/ilst` atom
 //!   editing behind the Properties dispatch (chunk-offset-safe
 //!   `moov` rebuilds, QuickTime user-data read fallback)
+//! - [`zip_doc_tags`]: OOXML/ODF/EPUB core-properties editing
+//!   behind the Properties dispatch (byte-exact part
+//!   preservation, hostile-package refusal)
 //! - [`watch`]: native filesystem watcher per platform (inotify
 //!   on Linux, ReadDirectoryChangesW on Windows, FSEvents on
 //!   macOS; direct OS FFI, recursive index-root watching), with
@@ -237,6 +240,7 @@ pub mod watch_session;
 pub mod watch_snapshot;
 pub mod xattr;
 pub mod xz;
+pub mod zip_doc_tags;
 pub mod zipcrypto;
 pub mod zstd;
 

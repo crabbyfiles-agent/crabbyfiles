@@ -8,6 +8,41 @@ Calculator, Clock, Clipboard), depth-first per project direction
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Files/OOXML-ODF-EPUB core-properties editing (2027-01-01, chief lane)
+
+- Closed: ZIP-container documents had no editable metadata
+  — `read_tags`/`edit_tags`/`strip_metadata` returned
+  Unsupported for docx/xlsx/pptx, odt/ods/odp and EPUB
+  packages (preview showed core properties read-only by
+  extension), while every media format in the series was
+  editable. Core `zip_doc_tags` now reads/edits/
+  batch-edits/strips OOXML `docProps/core.xml`, ODF
+  `meta.xml` and EPUB OPF Dublin Core through the existing
+  dispatch (Properties dialog + agent `files.properties`,
+  no catalog change), creating a missing core part/`meta.xml`
+  with its package declaration. Untouched parts are
+  preserved byte-exact (headers, extras, compressed
+  payloads, data descriptors, entry order, archive
+  comment); repeatable elements keep extra copies on set
+  and lose all on remove; all-tags strip also clears
+  last-modified-by, app.xml Company/Manager, custom.xml
+  properties, ODF user-defined fields, EPUB calibre meta
+  and the archive comment. VM tests only.
+- Still open: OOXML/ODF Track/Composer and EPUB Album/Track
+  refuse by name (no native equivalent); ZIP64, encrypted,
+  gapped, self-extracting, hybrid-dialect,
+  duplicate-metadata and multi-rendition-EPUB packages
+  refuse rewrites (reads work where safe); metadata XML
+  with a DOCTYPE or a non-UTF-8/UTF-16 encoding refuses;
+  Word document comments (`word/comments.xml`), tracked
+  changes, embedded-image EXIF and EPUB
+  `dc:identifier`/`dc:language`/`dcterms:modified` are
+  structural/content and stay; preview still reads core
+  properties by extension rather than through the tag
+  dispatch; no real producer corpus (Word/Excel/PowerPoint,
+  LibreOffice, Calibre/Sigil EPUB), Windows
+  Explorer/Finder, or live-UI proof yet
+  (TESTING_BACKLOG).
 ## Files/AIFF-AIFC + AVI embedded-metadata editing (2027-01-01, chief lane)
 
 - Closed: AIFF/AIFC and AVI files had no editable metadata —
