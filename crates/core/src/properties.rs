@@ -3576,7 +3576,12 @@ enum AviOpendmlScan {
 /// `LIST odml`, or an appended `RIFF AVIX` segment (which
 /// sits past the declared RIFF end, in the trailing bytes,
 /// or surfaces as a nested `RIFF` chunk when the declared
-/// size covers it). `None` only when the scan walked every
+/// size covers it). Markers past the declared RIFF end are
+/// judged on a chunk walk starting at that end — the last
+/// `outside_riff_len` trailing bytes — never at the start
+/// of `trailing`, which can hold sub-chunk leftover bytes
+/// from inside the container that must not shield an
+/// appended segment. `None` only when the scan walked every
 /// header list to its end and found no marker; a scan cut
 /// short by the depth/count caps or a subchunk declaring
 /// bytes past its list body reports `Incomplete` instead.
@@ -3650,8 +3655,41 @@ fn avi_opendml_marker(avi: &AviFile) -> Option<AviOpendmlScan> {
             }
         }
     }
-    if avi.trailing.starts_with(b"RIFF") && avi.trailing.get(8..12) == Some(&b"AVIX"[..]) {
-        return Some(AviOpendmlScan::Marker("AVIX".to_string()));
+    // Past the declared RIFF end, walk whole chunks from
+    // that end (the last `outside_riff_len` trailing
+    // bytes): `trailing` may start with sub-chunk leftover
+    // bytes from inside the container, and no leftover
+    // length may shield an appended `RIFF AVIX` segment —
+    // or a chunk-shaped `indx`/`ix##`/`LIST odml` index —
+    // sitting in the canonical second-segment position.
+    let Some(mut pos) = avi.trailing.len().checked_sub(avi.outside_riff_len) else {
+        return Some(AviOpendmlScan::Incomplete(
+            "trailing bytes shorter than the span past the declared RIFF end",
+        ));
+    };
+    while pos + 8 <= avi.trailing.len() {
+        let id: [u8; 4] = avi.trailing[pos..pos + 4].try_into().unwrap();
+        let len = riff_size(&avi.trailing[pos + 4..pos + 8], false);
+        if &id == b"indx" || is_ix(&id) {
+            return Some(AviOpendmlScan::Marker(riff_id_label(&id)));
+        }
+        if &id == b"RIFF" && avi.trailing.get(pos + 8..pos + 12) == Some(&b"AVIX"[..]) {
+            return Some(AviOpendmlScan::Marker("AVIX".to_string()));
+        }
+        if &id == b"LIST" && avi.trailing.get(pos + 8..pos + 12) == Some(&b"odml"[..]) {
+            return Some(AviOpendmlScan::Marker("odml".to_string()));
+        }
+        let Some(end) = pos
+            .checked_add(8)
+            .and_then(|start| start.checked_add(len))
+            .filter(|end| *end <= avi.trailing.len())
+        else {
+            break;
+        };
+        pos = end + (len % 2);
+        if pos > avi.trailing.len() {
+            pos = avi.trailing.len();
+        }
     }
     None
 }
@@ -11384,6 +11422,160 @@ mod tests {
             .to_string();
         assert!(err.contains("idx1"), "{err}");
         assert_eq!(fs::read(&file).unwrap(), no_movi);
+    }
+
+    #[test]
+    fn avi_appended_avix_behind_in_container_leftover_refuses() {
+        let dir = TempDir::new("props-avi-avix-leftover");
+        let hdrl = avi_hdrl_chunk();
+        let info = wav_info_chunk(&[(b"INAM", b"Old Title\0")]);
+        let frames: [(&[u8; 4], &[u8]); 1] = [(b"00dc", &[0xAA; 64])];
+        let movi = avi_movi_chunk(&frames);
+        let longer = [TagEdit::set(TagField::Title, "A Much Longer New Title")];
+
+        // A canonical OpenDML second segment: `RIFF AVIX`
+        // carrying its own `movi` and `ix00` index.
+        let mut avix_body = b"AVIX".to_vec();
+        avix_body.extend_from_slice(&movi);
+        avix_body.extend_from_slice(&riff_chunk(b"ix00", &[0u8; 16]));
+        let avix = riff_chunk(b"RIFF", &avix_body);
+
+        // Any sub-chunk leftover length inside the declared
+        // RIFF end (alignment padding is a real writer
+        // behaviour) must not shield the appended segment
+        // past that end: edit and strip refuse untouched.
+        for leftover in 1..=7usize {
+            let bytes = avi_wrap(
+                &[
+                    hdrl.clone(),
+                    info.clone(),
+                    movi.clone(),
+                    vec![0u8; leftover],
+                ],
+                &avix,
+            );
+            let file = dir.write(&format!("avix-leftover-{leftover}.avi"), &bytes);
+            assert_eq!(
+                read_tags(&file).unwrap().get(TagField::Title),
+                Some("Old Title"),
+                "leftover {leftover} reads"
+            );
+            let err = edit_tags(&file, &longer, TagEditOptions::default())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("OpenDML") && err.contains("AVIX"),
+                "leftover {leftover}: {err}"
+            );
+            assert_eq!(fs::read(&file).unwrap(), bytes, "leftover {leftover}");
+            let err = strip_metadata(
+                &file,
+                StripOptions {
+                    all_tags: true,
+                    ..Default::default()
+                },
+                TagEditOptions::default(),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("OpenDML"), "leftover {leftover}: {err}");
+            assert_eq!(fs::read(&file).unwrap(), bytes, "leftover {leftover}");
+        }
+
+        // No-leftover twin: AVIX at the exact declared end
+        // still refuses, as before.
+        let bytes = avi_wrap(&[hdrl.clone(), info.clone(), movi.clone()], &avix);
+        let file = dir.write("avix-exact.avi", &bytes);
+        let err = edit_tags(&file, &longer, TagEditOptions::default())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("AVIX"), "{err}");
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+
+        // The same trailing walk judges the other index
+        // markers: a chunk-shaped `indx`/`ix##` past the
+        // declared end, behind in-container leftover and
+        // behind a whole JUNK chunk past the end, refuses
+        // like the AVIX segment does.
+        for (name, marker) in [
+            ("indx", riff_chunk(b"indx", &[0u8; 24])),
+            ("ix00", riff_chunk(b"ix00", &[0u8; 16])),
+            ("ix99", riff_chunk(b"ix99", &[0u8; 16])),
+        ] {
+            let bytes = avi_wrap(
+                &[hdrl.clone(), info.clone(), movi.clone(), vec![0u8; 4]],
+                &marker,
+            );
+            let file = dir.write(&format!("trailing-{name}.avi"), &bytes);
+            let err = edit_tags(&file, &longer, TagEditOptions::default())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("OpenDML") && err.contains(name),
+                "{name}: {err}"
+            );
+            assert_eq!(fs::read(&file).unwrap(), bytes, "{name} untouched");
+
+            let mut junk_then_marker = riff_chunk(b"JUNK", &[0u8; 4]);
+            junk_then_marker.extend_from_slice(&marker);
+            let bytes = avi_wrap(
+                &[hdrl.clone(), info.clone(), movi.clone(), vec![0u8; 4]],
+                &junk_then_marker,
+            );
+            let file = dir.write(&format!("trailing-junk-{name}.avi"), &bytes);
+            let err = edit_tags(&file, &longer, TagEditOptions::default())
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("OpenDML"), "{name} behind JUNK: {err}");
+            assert_eq!(fs::read(&file).unwrap(), bytes, "{name} behind JUNK");
+        }
+
+        // An AVIX segment behind a whole JUNK chunk past
+        // the declared end is on the same walk.
+        let mut junk_then_avix = riff_chunk(b"JUNK", &[0u8; 4]);
+        junk_then_avix.extend_from_slice(&avix);
+        let bytes = avi_wrap(
+            &[hdrl.clone(), info.clone(), movi.clone(), vec![0u8; 4]],
+            &junk_then_avix,
+        );
+        let file = dir.write("avix-behind-junk.avi", &bytes);
+        let err = edit_tags(&file, &longer, TagEditOptions::default())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("AVIX"), "{err}");
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+
+        // Benign twin: the same leftover with no appended
+        // segment edits, leftover carried verbatim.
+        let bytes = avi_wrap(
+            &[hdrl.clone(), info.clone(), movi.clone(), vec![0u8; 4]],
+            &[],
+        );
+        let file = dir.write("leftover-only.avi", &bytes);
+        edit_tags(&file, &longer, TagEditOptions::default()).unwrap();
+        assert_eq!(
+            read_tags(&file).unwrap().get(TagField::Title),
+            Some("A Much Longer New Title")
+        );
+        assert!(fs::read(&file).unwrap().ends_with(&[0u8; 4]));
+
+        // Benign twin: trailing text merely mentioning
+        // AVIX (and `ix00`/`indx`) past the declared end,
+        // behind the same leftover, is not a segment or an
+        // index chunk and does not block the edit.
+        let text_trailer = b"note: AVIX ix00 indx mentioned, not chunks".to_vec();
+        let bytes = avi_wrap(
+            &[hdrl.clone(), info.clone(), movi.clone(), vec![0u8; 4]],
+            &text_trailer,
+        );
+        let file = dir.write("avix-text.avi", &bytes);
+        edit_tags(&file, &longer, TagEditOptions::default()).unwrap();
+        let data = fs::read(&file).unwrap();
+        assert_eq!(
+            read_tags(&file).unwrap().get(TagField::Title),
+            Some("A Much Longer New Title")
+        );
+        assert!(data.ends_with(&text_trailer));
     }
 
     #[test]
