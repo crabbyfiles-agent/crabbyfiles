@@ -548,6 +548,275 @@ impl FamilySessionWatcher {
     }
 }
 
+/// Most events one digest folds in; extra input is
+/// reported through `truncated`, never silently dropped.
+pub const MAX_SESSION_DIGEST_EVENTS: usize = 256;
+
+/// Static kind label for a decision, payload-free: a
+/// blocked category name is never echoed through a digest.
+fn decision_label(decision: &FamilyDecision) -> &'static str {
+    match decision {
+        FamilyDecision::NoProfile => "no-profile",
+        FamilyDecision::Allowed { .. } => "allowed",
+        FamilyDecision::Bedtime => "bedtime",
+        FamilyDecision::ScreenTimeExhausted => "screen-time-exhausted",
+        FamilyDecision::CategoryBlocked(_) => "category-blocked",
+    }
+}
+
+/// Counts-only digest of session events, for panel/log
+/// surfaces that must not echo child/category/app names.
+/// Pure and additive: it surfaces nothing itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FamilySessionEventDigest {
+    pub considered: u32,
+    pub truncated: bool,
+    pub decision_changed: u32,
+    pub warnings: u32,
+    pub blocked_events: u32,
+    /// Transitions into a blocked kind, from the
+    /// `DecisionChanged` events alone.
+    pub entered_blocked: u32,
+    /// Transitions out of a blocked kind into `Allowed`.
+    pub left_blocked: u32,
+    /// Lowest remaining minutes any warning carried.
+    pub min_warning_remaining_mins: Option<u32>,
+    /// Kind label of the last event's decision, if any
+    /// event carried one (warnings carry none).
+    pub last_decision_label: Option<&'static str>,
+}
+
+/// Fold `events` into a [`FamilySessionEventDigest`]. At
+/// most [`MAX_SESSION_DIGEST_EVENTS`] are considered, in
+/// the order given; payload strings are never copied out.
+pub fn family_session_event_digest(events: &[SessionEvent]) -> FamilySessionEventDigest {
+    let mut digest = FamilySessionEventDigest {
+        truncated: events.len() > MAX_SESSION_DIGEST_EVENTS,
+        ..Default::default()
+    };
+    for event in events.iter().take(MAX_SESSION_DIGEST_EVENTS) {
+        digest.considered = digest.considered.saturating_add(1);
+        match event {
+            SessionEvent::DecisionChanged { from, to } => {
+                digest.decision_changed = digest.decision_changed.saturating_add(1);
+                if is_blocked(to) && !is_blocked(from) {
+                    digest.entered_blocked = digest.entered_blocked.saturating_add(1);
+                }
+                if is_blocked(from) && !is_blocked(to) {
+                    digest.left_blocked = digest.left_blocked.saturating_add(1);
+                }
+                digest.last_decision_label = Some(decision_label(to));
+            }
+            SessionEvent::Warning { remaining_mins } => {
+                digest.warnings = digest.warnings.saturating_add(1);
+                digest.min_warning_remaining_mins = Some(
+                    digest
+                        .min_warning_remaining_mins
+                        .map_or(*remaining_mins, |m| m.min(*remaining_mins)),
+                );
+            }
+            SessionEvent::Blocked(decision) => {
+                digest.blocked_events = digest.blocked_events.saturating_add(1);
+                digest.last_decision_label = Some(decision_label(decision));
+            }
+        }
+    }
+    digest
+}
+
+/// What a decision change would surface, planned purely
+/// from the previous and next decisions; planning raises
+/// no event and mutates no watcher.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FamilySessionTransitionPlan {
+    pub kind_changed: bool,
+    pub enters_blocked: bool,
+    pub leaves_blocked: bool,
+    /// Lowest warning threshold the next remainder sits
+    /// at or below, when the next decision is `Allowed`
+    /// with a known remainder; `None` otherwise.
+    pub warning_threshold_mins: Option<u32>,
+    pub from_label: Option<&'static str>,
+    pub to_label: &'static str,
+}
+
+/// Plan the transition from `previous` (`None` = first
+/// tick, which still enters blocked when blocked) to
+/// `next`, mirroring the watcher's kind/blocked/warning
+/// judgement without its once-per-threshold state.
+pub fn family_session_transition_plan(
+    previous: Option<&FamilyDecision>,
+    next: &FamilyDecision,
+) -> FamilySessionTransitionPlan {
+    let kind_changed = previous.is_some_and(|prev| kind(prev) != kind(next));
+    let was_blocked = previous.is_some_and(is_blocked);
+    let warning_threshold_mins = match next {
+        FamilyDecision::Allowed {
+            remaining_mins: Some(remaining),
+        } => WARNING_THRESHOLDS_MINS
+            .iter()
+            .copied()
+            .filter(|threshold| remaining <= threshold)
+            .min(),
+        _ => None,
+    };
+    FamilySessionTransitionPlan {
+        kind_changed,
+        enters_blocked: is_blocked(next) && !was_blocked,
+        leaves_blocked: was_blocked && !is_blocked(next),
+        warning_threshold_mins,
+        from_label: previous.map(decision_label),
+        to_label: decision_label(next),
+    }
+}
+
+/// Planned accrual for one tick, mirroring the watcher's
+/// cap/backwards-clock rules without recording anything.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FamilySessionAccrualPlan {
+    /// Seconds this tick would accrue (capped per tick).
+    pub accrue_secs: u64,
+    /// True when there is no baseline yet: the tick only
+    /// seeds it and accrues nothing.
+    pub seeds_baseline: bool,
+    /// True when the clock stepped backwards: accrue
+    /// nothing and rebase.
+    pub backwards_step: bool,
+    /// True when the raw gap exceeded the per-tick cap
+    /// (sleep/clock jump rather than screen time).
+    pub capped: bool,
+    /// Whole minutes recordable after this accrual, given
+    /// the caller's unrecorded balance.
+    pub whole_mins_recordable: u32,
+    /// Sub-minute remainder kept after recording those.
+    pub remainder_secs: u64,
+}
+
+/// Plan accrual from `last_tick_secs` to `now_secs` on top
+/// of `accrued_unrecorded_secs`. Saturating throughout:
+/// hostile timestamps and balances cannot panic or wrap.
+pub fn family_session_accrual_plan(
+    last_tick_secs: Option<i64>,
+    now_secs: i64,
+    accrued_unrecorded_secs: u64,
+) -> FamilySessionAccrualPlan {
+    let mut plan = FamilySessionAccrualPlan::default();
+    match last_tick_secs {
+        None => plan.seeds_baseline = true,
+        Some(prev) if now_secs < prev => plan.backwards_step = true,
+        Some(prev) => {
+            let elapsed = now_secs.saturating_sub(prev);
+            plan.capped = elapsed > MAX_ACCRUE_PER_TICK_SECS as i64;
+            plan.accrue_secs = elapsed.clamp(0, MAX_ACCRUE_PER_TICK_SECS as i64) as u64;
+        }
+    }
+    let balance = accrued_unrecorded_secs.saturating_add(plan.accrue_secs);
+    plan.whole_mins_recordable = (balance / 60).min(u64::from(u32::MAX)) as u32;
+    plan.remainder_secs = balance.saturating_sub(u64::from(plan.whole_mins_recordable) * 60);
+    plan
+}
+
+#[cfg(test)]
+mod family_scope_tests {
+    use super::*;
+
+    #[test]
+    fn digest_empty_and_counts_without_payload_echo() {
+        let empty = family_session_event_digest(&[]);
+        assert_eq!(empty.considered, 0);
+        assert_eq!(empty.last_decision_label, None);
+        let allowed = FamilyDecision::Allowed {
+            remaining_mins: Some(20),
+        };
+        let digest = family_session_event_digest(&[
+            SessionEvent::Warning { remaining_mins: 15 },
+            SessionEvent::DecisionChanged {
+                from: allowed.clone(),
+                to: FamilyDecision::CategoryBlocked("games".into()),
+            },
+            SessionEvent::Blocked(FamilyDecision::CategoryBlocked("games".into())),
+            SessionEvent::DecisionChanged {
+                from: FamilyDecision::Bedtime,
+                to: allowed,
+            },
+            SessionEvent::Warning { remaining_mins: 5 },
+        ]);
+        assert_eq!(digest.considered, 5);
+        assert_eq!(digest.decision_changed, 2);
+        assert_eq!(digest.warnings, 2);
+        assert_eq!(digest.blocked_events, 1);
+        assert_eq!(digest.entered_blocked, 1);
+        assert_eq!(digest.left_blocked, 1);
+        assert_eq!(digest.min_warning_remaining_mins, Some(5));
+        assert_eq!(digest.last_decision_label, Some("allowed"));
+    }
+
+    #[test]
+    fn digest_caps_input() {
+        let many = vec![SessionEvent::Warning { remaining_mins: 5 }; 300];
+        let digest = family_session_event_digest(&many);
+        assert!(digest.truncated);
+        assert_eq!(digest.considered as usize, MAX_SESSION_DIGEST_EVENTS);
+        assert_eq!(digest.warnings as usize, MAX_SESSION_DIGEST_EVENTS);
+    }
+
+    #[test]
+    fn transition_plan_covers_first_tick_and_kind_changes() {
+        let first_blocked = family_session_transition_plan(None, &FamilyDecision::Bedtime);
+        assert!(!first_blocked.kind_changed);
+        assert!(first_blocked.enters_blocked);
+        assert_eq!(first_blocked.from_label, None);
+        assert_eq!(first_blocked.to_label, "bedtime");
+        let same_kind = family_session_transition_plan(
+            Some(&FamilyDecision::Allowed {
+                remaining_mins: Some(30),
+            }),
+            &FamilyDecision::Allowed {
+                remaining_mins: Some(4),
+            },
+        );
+        assert!(!same_kind.kind_changed);
+        assert!(!same_kind.enters_blocked);
+        assert_eq!(same_kind.warning_threshold_mins, Some(5));
+        let recovered = family_session_transition_plan(
+            Some(&FamilyDecision::NoProfile),
+            &FamilyDecision::Allowed {
+                remaining_mins: None,
+            },
+        );
+        assert!(recovered.kind_changed);
+        assert!(recovered.leaves_blocked);
+        assert_eq!(recovered.warning_threshold_mins, None);
+    }
+
+    #[test]
+    fn accrual_plan_seeds_caps_and_rebases() {
+        let seed = family_session_accrual_plan(None, 1_000, 90);
+        assert!(seed.seeds_baseline);
+        assert_eq!(seed.accrue_secs, 0);
+        assert_eq!(seed.whole_mins_recordable, 1);
+        assert_eq!(seed.remainder_secs, 30);
+        let capped = family_session_accrual_plan(Some(0), 86_400, 0);
+        assert!(capped.capped);
+        assert_eq!(capped.accrue_secs, MAX_ACCRUE_PER_TICK_SECS);
+        assert_eq!(capped.whole_mins_recordable, 15);
+        let backwards = family_session_accrual_plan(Some(1_000), 10, 61);
+        assert!(backwards.backwards_step);
+        assert_eq!(backwards.accrue_secs, 0);
+        assert_eq!(backwards.whole_mins_recordable, 1);
+    }
+
+    #[test]
+    fn accrual_plan_saturates_on_hostile_inputs() {
+        let plan = family_session_accrual_plan(Some(i64::MIN), i64::MAX, u64::MAX);
+        assert!(plan.capped);
+        assert_eq!(plan.whole_mins_recordable, u32::MAX);
+        let plan = family_session_accrual_plan(Some(i64::MAX), i64::MIN, 0);
+        assert!(plan.backwards_step);
+        assert_eq!(plan.remainder_secs, 0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

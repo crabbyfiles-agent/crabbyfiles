@@ -580,6 +580,342 @@ pub fn publish_family_gate_launch(
     Ok(decision)
 }
 
+/// Most decisions one digest folds in; extra input is
+/// reported through `truncated`, never silently dropped.
+pub const MAX_GATE_DIGEST_DECISIONS: usize = 256;
+
+/// Most hour samples one coverage summary folds in.
+pub const MAX_GATE_COVERAGE_HOURS: usize = 512;
+
+/// Age past which readers fail closed on an unrefreshed
+/// gate stamp (see module docs).
+pub const GATE_STALE_AFTER_SECS: u64 = 600;
+
+/// Counts-only digest of a batch of launch decisions, for
+/// panel/log surfaces that must not echo child, category,
+/// or app names. Pure and additive: it judges nothing and
+/// publishes nothing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FamilyGateDecisionDigest {
+    pub considered: u32,
+    pub truncated: bool,
+    pub allowed: u32,
+    pub bedtime: u32,
+    pub screen_time_exhausted: u32,
+    pub category_blocked: u32,
+    pub app_not_allowed: u32,
+    pub corrupt_state: u32,
+    pub no_profile: u32,
+    /// Allowed decisions carrying a plausible remainder
+    /// (1..=1440 minutes, the renderable range).
+    pub allowed_with_remaining: u32,
+    /// Allowed decisions whose remainder is absent.
+    pub allowed_unbounded: u32,
+    /// Allowed decisions with an implausible remainder
+    /// (0 or over a day); the render path refuses these.
+    pub allowed_anomalous_remaining: u32,
+    pub min_remaining_mins: Option<u32>,
+    pub max_remaining_mins: Option<u32>,
+}
+
+impl FamilyGateDecisionDigest {
+    /// Decisions that block a session or launch. `no_profile`
+    /// counts as blocked, matching the session watcher.
+    pub fn blocked(&self) -> u32 {
+        self.bedtime
+            .saturating_add(self.screen_time_exhausted)
+            .saturating_add(self.category_blocked)
+            .saturating_add(self.app_not_allowed)
+            .saturating_add(self.corrupt_state)
+            .saturating_add(self.no_profile)
+    }
+
+    /// `(token, count)` pairs in the seam's fixed token
+    /// order, including zero counts, so a surface can render
+    /// a stable table without sorting or name echo.
+    pub fn token_counts(&self) -> [(&'static str, u32); 7] {
+        [
+            ("allowed", self.allowed),
+            ("bedtime", self.bedtime),
+            ("screen-time-exhausted", self.screen_time_exhausted),
+            ("category-blocked", self.category_blocked),
+            ("app-not-allowed", self.app_not_allowed),
+            ("corrupt-state", self.corrupt_state),
+            ("no-profile", self.no_profile),
+        ]
+    }
+}
+
+/// Fold `decisions` into a [`FamilyGateDecisionDigest`].
+/// At most [`MAX_GATE_DIGEST_DECISIONS`] are considered;
+/// payload strings (blocked category, refused app, corrupt
+/// detail) are counted by kind only and never copied out.
+pub fn family_gate_decision_digest(decisions: &[FamilyLaunchDecision]) -> FamilyGateDecisionDigest {
+    let mut digest = FamilyGateDecisionDigest {
+        truncated: decisions.len() > MAX_GATE_DIGEST_DECISIONS,
+        ..Default::default()
+    };
+    for decision in decisions.iter().take(MAX_GATE_DIGEST_DECISIONS) {
+        digest.considered = digest.considered.saturating_add(1);
+        match decision {
+            FamilyLaunchDecision::Allowed { remaining_mins } => {
+                digest.allowed = digest.allowed.saturating_add(1);
+                match remaining_mins {
+                    None => {
+                        digest.allowed_unbounded = digest.allowed_unbounded.saturating_add(1);
+                    }
+                    Some(remaining) if (1..=1440).contains(remaining) => {
+                        digest.allowed_with_remaining =
+                            digest.allowed_with_remaining.saturating_add(1);
+                        digest.min_remaining_mins = Some(
+                            digest
+                                .min_remaining_mins
+                                .map_or(*remaining, |m| m.min(*remaining)),
+                        );
+                        digest.max_remaining_mins = Some(
+                            digest
+                                .max_remaining_mins
+                                .map_or(*remaining, |m| m.max(*remaining)),
+                        );
+                    }
+                    Some(_) => {
+                        digest.allowed_anomalous_remaining =
+                            digest.allowed_anomalous_remaining.saturating_add(1);
+                    }
+                }
+            }
+            FamilyLaunchDecision::Bedtime => {
+                digest.bedtime = digest.bedtime.saturating_add(1);
+            }
+            FamilyLaunchDecision::ScreenTimeExhausted => {
+                digest.screen_time_exhausted = digest.screen_time_exhausted.saturating_add(1);
+            }
+            FamilyLaunchDecision::CategoryBlocked(_) => {
+                digest.category_blocked = digest.category_blocked.saturating_add(1);
+            }
+            FamilyLaunchDecision::AppNotAllowed(_) => {
+                digest.app_not_allowed = digest.app_not_allowed.saturating_add(1);
+            }
+            FamilyLaunchDecision::CorruptState(_) => {
+                digest.corrupt_state = digest.corrupt_state.saturating_add(1);
+            }
+            FamilyLaunchDecision::NoProfile => {
+                digest.no_profile = digest.no_profile.saturating_add(1);
+            }
+        }
+    }
+    digest
+}
+
+/// Which hours of a day a set of gate samples covers, for
+/// spotting schedule gaps without echoing any identity.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FamilyGateHourCoverage {
+    pub considered: u32,
+    pub truncated: bool,
+    /// Samples outside 0..=23; counted, never wrapped.
+    pub invalid_hours: u32,
+    /// Distinct valid hours present, 0..=24.
+    pub covered_hours: u32,
+    /// Valid hours with no sample, ascending.
+    pub missing_hours: Vec<u8>,
+    /// Longest run of consecutive covered hours; runs do
+    /// not wrap past midnight.
+    pub longest_covered_run: u32,
+}
+
+/// Summarize hour coverage of `hours`. At most
+/// [`MAX_GATE_COVERAGE_HOURS`] samples are considered.
+pub fn family_gate_hour_coverage(hours: &[u8]) -> FamilyGateHourCoverage {
+    let mut seen = [false; 24];
+    let mut coverage = FamilyGateHourCoverage {
+        truncated: hours.len() > MAX_GATE_COVERAGE_HOURS,
+        ..Default::default()
+    };
+    for &hour in hours.iter().take(MAX_GATE_COVERAGE_HOURS) {
+        coverage.considered = coverage.considered.saturating_add(1);
+        match seen.get_mut(usize::from(hour)) {
+            Some(slot) => *slot = true,
+            None => {
+                coverage.invalid_hours = coverage.invalid_hours.saturating_add(1);
+            }
+        }
+    }
+    let mut run = 0u32;
+    for (hour, &present) in seen.iter().enumerate() {
+        if present {
+            coverage.covered_hours = coverage.covered_hours.saturating_add(1);
+            run = run.saturating_add(1);
+            coverage.longest_covered_run = coverage.longest_covered_run.max(run);
+        } else {
+            run = 0;
+            coverage.missing_hours.push(hour as u8);
+        }
+    }
+    coverage
+}
+
+/// What a gate publisher should do next, planned purely
+/// from the last stamp; planning publishes nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FamilyGateRefreshPlan {
+    /// The verdict changed: publish immediately.
+    PublishChanged,
+    /// Unchanged but the stamp is at/past the refresh
+    /// cadence (or already stale): republish the stamp.
+    PublishRefresh { age_secs: u64, stale: bool },
+    /// Unchanged and fresh: wait this many seconds.
+    Wait { due_in_secs: u64 },
+    /// The clock moved backwards past the stamp; readers
+    /// fail closed on skew, so republish rather than wait.
+    PublishClockSkew { skew_secs: u64 },
+}
+
+/// Plan the next gate publish from `last_published_epoch_secs`
+/// (0 = never published), `now_epoch_secs`, and whether the
+/// verdict body changed since the last publish.
+pub fn family_gate_refresh_plan(
+    last_published_epoch_secs: u64,
+    now_epoch_secs: u64,
+    verdict_changed: bool,
+) -> FamilyGateRefreshPlan {
+    if verdict_changed || last_published_epoch_secs == 0 {
+        return FamilyGateRefreshPlan::PublishChanged;
+    }
+    if now_epoch_secs < last_published_epoch_secs {
+        return FamilyGateRefreshPlan::PublishClockSkew {
+            skew_secs: last_published_epoch_secs.saturating_sub(now_epoch_secs),
+        };
+    }
+    let age_secs = now_epoch_secs.saturating_sub(last_published_epoch_secs);
+    if age_secs >= GATE_REFRESH_SECS {
+        FamilyGateRefreshPlan::PublishRefresh {
+            age_secs,
+            stale: age_secs > GATE_STALE_AFTER_SECS,
+        }
+    } else {
+        FamilyGateRefreshPlan::Wait {
+            due_in_secs: GATE_REFRESH_SECS.saturating_sub(age_secs),
+        }
+    }
+}
+
+#[cfg(test)]
+mod family_scope_tests {
+    use super::*;
+
+    #[test]
+    fn digest_empty_and_counts_without_payload_echo() {
+        let empty = family_gate_decision_digest(&[]);
+        assert_eq!(empty.considered, 0);
+        assert_eq!(empty.blocked(), 0);
+        assert_eq!(empty.min_remaining_mins, None);
+        let digest = family_gate_decision_digest(&[
+            FamilyLaunchDecision::Allowed {
+                remaining_mins: Some(30),
+            },
+            FamilyLaunchDecision::Allowed {
+                remaining_mins: None,
+            },
+            FamilyLaunchDecision::Allowed {
+                remaining_mins: Some(0),
+            },
+            FamilyLaunchDecision::CategoryBlocked("games".into()),
+            FamilyLaunchDecision::AppNotAllowed("example.app".into()),
+            FamilyLaunchDecision::CorruptState("detail".into()),
+            FamilyLaunchDecision::NoProfile,
+        ]);
+        assert_eq!(digest.considered, 7);
+        assert_eq!(digest.allowed, 3);
+        assert_eq!(digest.allowed_with_remaining, 1);
+        assert_eq!(digest.allowed_unbounded, 1);
+        assert_eq!(digest.allowed_anomalous_remaining, 1);
+        assert_eq!(digest.blocked(), 4);
+        assert_eq!(digest.token_counts()[0], ("allowed", 3));
+        assert_eq!(digest.token_counts()[6], ("no-profile", 1));
+    }
+
+    #[test]
+    fn digest_caps_input_and_tracks_remaining_range() {
+        let many: Vec<FamilyLaunchDecision> = (0..300)
+            .map(|i| FamilyLaunchDecision::Allowed {
+                remaining_mins: Some((i % 60) + 1),
+            })
+            .collect();
+        let digest = family_gate_decision_digest(&many);
+        assert!(digest.truncated);
+        assert_eq!(digest.considered as usize, MAX_GATE_DIGEST_DECISIONS);
+        assert_eq!(digest.min_remaining_mins, Some(1));
+        assert_eq!(digest.max_remaining_mins, Some(60));
+    }
+
+    #[test]
+    fn hour_coverage_orders_missing_and_counts_invalid() {
+        let coverage = family_gate_hour_coverage(&[9, 8, 8, 24, 255, 10, 20]);
+        assert_eq!(coverage.considered, 7);
+        assert_eq!(coverage.invalid_hours, 2);
+        assert_eq!(coverage.covered_hours, 4);
+        assert_eq!(coverage.longest_covered_run, 3);
+        assert_eq!(coverage.missing_hours.first(), Some(&0));
+        assert!(coverage
+            .missing_hours
+            .windows(2)
+            .all(|pair| pair[0] < pair[1]));
+        let empty = family_gate_hour_coverage(&[]);
+        assert_eq!(empty.covered_hours, 0);
+        assert_eq!(empty.missing_hours.len(), 24);
+    }
+
+    #[test]
+    fn hour_coverage_caps_input() {
+        let many = vec![3u8; MAX_GATE_COVERAGE_HOURS + 10];
+        let coverage = family_gate_hour_coverage(&many);
+        assert!(coverage.truncated);
+        assert_eq!(coverage.considered as usize, MAX_GATE_COVERAGE_HOURS);
+        assert_eq!(coverage.covered_hours, 1);
+    }
+
+    #[test]
+    fn refresh_plan_covers_change_wait_refresh_stale_and_skew() {
+        assert_eq!(
+            family_gate_refresh_plan(1_000, 1_010, true),
+            FamilyGateRefreshPlan::PublishChanged
+        );
+        assert_eq!(
+            family_gate_refresh_plan(0, 1_010, false),
+            FamilyGateRefreshPlan::PublishChanged
+        );
+        assert_eq!(
+            family_gate_refresh_plan(1_000, 1_060, false),
+            FamilyGateRefreshPlan::Wait { due_in_secs: 60 }
+        );
+        assert_eq!(
+            family_gate_refresh_plan(1_000, 1_120, false),
+            FamilyGateRefreshPlan::PublishRefresh {
+                age_secs: 120,
+                stale: false
+            }
+        );
+        assert_eq!(
+            family_gate_refresh_plan(1_000, 2_000, false),
+            FamilyGateRefreshPlan::PublishRefresh {
+                age_secs: 1_000,
+                stale: true
+            }
+        );
+        assert_eq!(
+            family_gate_refresh_plan(1_000, 900, false),
+            FamilyGateRefreshPlan::PublishClockSkew { skew_secs: 100 }
+        );
+        assert_eq!(
+            family_gate_refresh_plan(u64::MAX, u64::MAX, false),
+            FamilyGateRefreshPlan::Wait {
+                due_in_secs: GATE_REFRESH_SECS
+            }
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
