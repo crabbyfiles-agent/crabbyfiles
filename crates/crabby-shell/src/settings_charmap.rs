@@ -798,3 +798,330 @@ mod proof25_tests {
         assert!(block_page(&beyond, 0).is_empty());
     }
 }
+
+// ---------------------------------------------------------- digest/planner
+
+/// Upper bound on entries any digest/planner scan below will
+/// inspect, however large a forged settings value claims to be.
+pub const MAX_DIGEST_SCAN: usize = 1024;
+/// Upper bound on search hits a single plan will return.
+pub const MAX_SEARCH_HITS: usize = 64;
+
+fn sanitise_echo(text: &str, max_chars: usize) -> String {
+    text.chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Coarse glyph category for digest counts. Deliberately
+/// derived from the character itself, not a pretend Unicode
+/// general-category database.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GlyphCategory {
+    Letter,
+    Digit,
+    Punctuation,
+    Symbol,
+    Other,
+}
+
+pub fn glyph_category(c: char) -> GlyphCategory {
+    if c.is_alphabetic() {
+        GlyphCategory::Letter
+    } else if c.is_numeric() {
+        GlyphCategory::Digit
+    } else if c.is_ascii_punctuation() {
+        GlyphCategory::Punctuation
+    } else if !c.is_whitespace() && clean_char(c) {
+        GlyphCategory::Symbol
+    } else {
+        GlyphCategory::Other
+    }
+}
+
+/// Bounded, deterministic summary of a [`CharmapSettings`]
+/// value, including forged ones: totals come from lengths,
+/// per-entry counts scan at most [`MAX_DIGEST_SCAN`] entries
+/// and say so via `scan_truncated`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CharmapDigest {
+    /// Sanitised, capped echo of the selected block name.
+    pub block_echo: String,
+    pub block_known: bool,
+    pub block_glyphs: usize,
+    pub block_pages: usize,
+    pub favorites_total: usize,
+    pub recents_total: usize,
+    pub copy_chars_scanned: usize,
+    pub distinct_scanned: usize,
+    pub named_scanned: usize,
+    pub letters: usize,
+    pub digits: usize,
+    pub punctuation: usize,
+    pub symbols: usize,
+    pub other: usize,
+    /// Scanned entries that are unclean or duplicate an
+    /// earlier scanned entry in the same list.
+    pub invalid_scanned: usize,
+    pub scan_truncated: bool,
+}
+
+pub fn charmap_digest(settings: &CharmapSettings) -> CharmapDigest {
+    let block = block_named(&settings.block);
+    let mut digest = CharmapDigest {
+        block_echo: sanitise_echo(&settings.block, 48),
+        block_known: block.is_some(),
+        block_glyphs: block.map_or(0, |b| block_page_count(b) * PAGE_SIZE),
+        block_pages: block.map_or(0, block_page_count),
+        favorites_total: settings.favorites.len(),
+        recents_total: settings.recents.len(),
+        copy_chars_scanned: 0,
+        distinct_scanned: 0,
+        named_scanned: 0,
+        letters: 0,
+        digits: 0,
+        punctuation: 0,
+        symbols: 0,
+        other: 0,
+        invalid_scanned: 0,
+        scan_truncated: settings.favorites.len() > MAX_DIGEST_SCAN
+            || settings.recents.len() > MAX_DIGEST_SCAN,
+    };
+    // block_glyphs above is page-rounded; recompute exactly
+    // from the (small, static) block table range.
+    if let Some(b) = block {
+        let end = b.end.min(0x10_FFFF);
+        digest.block_glyphs = if b.start > end {
+            0
+        } else {
+            (end - b.start + 1) as usize
+        };
+    }
+    let mut seen: Vec<char> = Vec::new();
+    for list in [&settings.favorites, &settings.recents] {
+        let mut list_seen: Vec<char> = Vec::new();
+        for c in list.iter().take(MAX_DIGEST_SCAN) {
+            if !clean_char(*c) || list_seen.contains(c) {
+                digest.invalid_scanned += 1;
+            }
+            if !list_seen.contains(c) {
+                list_seen.push(*c);
+            }
+            if !seen.contains(c) {
+                seen.push(*c);
+            }
+        }
+    }
+    for c in settings.copy_buffer.chars().take(MAX_DIGEST_SCAN) {
+        digest.copy_chars_scanned += 1;
+        if !seen.contains(&c) {
+            seen.push(c);
+        }
+        match glyph_category(c) {
+            GlyphCategory::Letter => digest.letters += 1,
+            GlyphCategory::Digit => digest.digits += 1,
+            GlyphCategory::Punctuation => digest.punctuation += 1,
+            GlyphCategory::Symbol => digest.symbols += 1,
+            GlyphCategory::Other => digest.other += 1,
+        }
+    }
+    if settings.copy_buffer.chars().nth(MAX_DIGEST_SCAN).is_some() {
+        digest.scan_truncated = true;
+    }
+    digest.distinct_scanned = seen.len();
+    digest.named_scanned = seen.iter().filter(|c| symbol_name(**c).is_some()).count();
+    digest
+}
+
+/// One ranked search hit: higher `score` is a better match.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CharmapSearchHit {
+    pub glyph: char,
+    pub name: &'static str,
+    pub score: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CharmapSearchPlan {
+    /// Sanitised, capped echo of the query.
+    pub query_echo: String,
+    pub hits: Vec<CharmapSearchHit>,
+    pub total_matches: usize,
+    pub limit_applied: usize,
+    /// Set when the query was empty/control-only or the limit
+    /// had to be clamped into `1..=MAX_SEARCH_HITS`.
+    pub refused: bool,
+}
+
+/// Ranked, token-aware search over [`NAMED_SYMBOLS`]: every
+/// query token must appear in the name; exact/prefix/word
+/// matches outrank plain substrings. Ties break by codepoint
+/// so the plan is deterministic. The query scan is bounded
+/// and the limit is clamped, never trusted.
+pub fn plan_symbol_search(query: &str, limit: usize) -> CharmapSearchPlan {
+    let limit_applied = limit.clamp(1, MAX_SEARCH_HITS);
+    let bounded: String = query.chars().take(256).collect();
+    let lowered = bounded.to_lowercase();
+    let tokens: Vec<&str> = lowered
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .take(8)
+        .collect();
+    let mut plan = CharmapSearchPlan {
+        query_echo: sanitise_echo(query, 48),
+        hits: Vec::new(),
+        total_matches: 0,
+        limit_applied,
+        refused: tokens.is_empty() || limit_applied != limit,
+    };
+    if tokens.is_empty() {
+        return plan;
+    }
+    let joined = tokens.join(" ");
+    let mut hits: Vec<CharmapSearchHit> = Vec::new();
+    for (glyph, name) in NAMED_SYMBOLS {
+        if !tokens.iter().all(|t| name.contains(t)) {
+            continue;
+        }
+        let mut score = 10u32;
+        if *name == joined {
+            score += 100;
+        } else if name.starts_with(&joined) {
+            score += 50;
+        }
+        for token in &tokens {
+            if name.split(' ').any(|word| word == *token) {
+                score += 20;
+            } else if name.split(' ').any(|word| word.starts_with(token)) {
+                score += 8;
+            }
+        }
+        hits.push(CharmapSearchHit {
+            glyph: *glyph,
+            name,
+            score,
+        });
+    }
+    hits.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| (a.glyph as u32).cmp(&(b.glyph as u32)))
+    });
+    plan.total_matches = hits.len();
+    hits.truncate(limit_applied);
+    plan.hits = hits;
+    plan
+}
+
+/// Plan for applying a run of picked glyphs to the copy
+/// buffer: which glyphs would be accepted, in order, and
+/// how many were refused as unclean or over capacity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CharmapSelectionPlan {
+    pub accepted: Vec<char>,
+    pub refused_unclean: usize,
+    pub refused_over_capacity: usize,
+    pub resulting_copy_chars: usize,
+    pub scan_truncated: bool,
+}
+
+pub fn plan_copy_selection(settings: &CharmapSettings, picks: &str) -> CharmapSelectionPlan {
+    let current = settings.copy_buffer.chars().take(MAX_COPY_LEN).count();
+    let mut plan = CharmapSelectionPlan {
+        accepted: Vec::new(),
+        refused_unclean: 0,
+        refused_over_capacity: 0,
+        resulting_copy_chars: current,
+        scan_truncated: false,
+    };
+    for c in picks.chars().take(MAX_DIGEST_SCAN) {
+        if !clean_char(c) {
+            plan.refused_unclean += 1;
+        } else if plan.resulting_copy_chars >= MAX_COPY_LEN {
+            plan.refused_over_capacity += 1;
+        } else {
+            plan.accepted.push(c);
+            plan.resulting_copy_chars += 1;
+        }
+    }
+    plan.scan_truncated = picks.chars().nth(MAX_DIGEST_SCAN).is_some();
+    plan
+}
+
+#[cfg(test)]
+mod digest_planner_tests {
+    use super::*;
+
+    #[test]
+    fn digest_counts_categories_and_invalid() {
+        let s = CharmapSettings {
+            block: "Arrows".into(),
+            favorites: vec!['A', 'A', '\u{200b}'],
+            recents: vec!['→'],
+            copy_buffer: "Ab1!→".into(),
+        };
+        let d = charmap_digest(&s);
+        assert!(d.block_known);
+        assert_eq!(d.block_echo, "Arrows");
+        assert_eq!(d.favorites_total, 3);
+        assert_eq!(d.invalid_scanned, 2);
+        assert_eq!(
+            (d.letters, d.digits, d.punctuation, d.symbols),
+            (2, 1, 1, 1)
+        );
+        assert_eq!(d.copy_chars_scanned, 5);
+        assert!(d.named_scanned >= 1);
+        assert!(!d.scan_truncated);
+    }
+
+    #[test]
+    fn digest_bounds_forged_floods_and_echo() {
+        let s = CharmapSettings {
+            block: format!("\u{1b}[31m{}", "x".repeat(100_000)),
+            favorites: vec!['é'; 50_000],
+            recents: Vec::new(),
+            copy_buffer: "é".repeat(50_000),
+        };
+        let d = charmap_digest(&s);
+        assert!(!d.block_known);
+        assert!(d.block_echo.chars().count() <= 48);
+        assert!(!d.block_echo.contains('\u{1b}'));
+        assert_eq!(d.favorites_total, 50_000);
+        assert_eq!(d.copy_chars_scanned, MAX_DIGEST_SCAN);
+        assert!(d.scan_truncated);
+    }
+
+    #[test]
+    fn search_ranks_and_clamps() {
+        let plan = plan_symbol_search("arrow", 0);
+        assert_eq!(plan.limit_applied, 1);
+        assert!(plan.refused);
+        assert_eq!(plan.hits.len(), 1);
+        assert!(plan.total_matches > 1);
+        let plan = plan_symbol_search("leftwards arrow", 10_000);
+        assert_eq!(plan.limit_applied, MAX_SEARCH_HITS);
+        assert_eq!(plan.hits.first().map(|h| h.glyph), Some('←'));
+        let empty = plan_symbol_search("\u{1b}\u{200b}   ", 8);
+        assert!(empty.refused && empty.hits.is_empty());
+        let flood = plan_symbol_search(&"arrow ".repeat(10_000), 8);
+        assert!(flood.query_echo.chars().count() <= 48);
+        assert!(!flood.hits.is_empty());
+    }
+
+    #[test]
+    fn selection_plan_refuses_unclean_and_overflow() {
+        let mut s = CharmapSettings::default();
+        s.copy_buffer = "x".repeat(MAX_COPY_LEN - 2);
+        let plan = plan_copy_selection(&s, "ab\u{200b}cdef");
+        assert_eq!(plan.accepted, vec!['a', 'b']);
+        assert_eq!(plan.refused_unclean, 1);
+        assert_eq!(plan.refused_over_capacity, 4);
+        assert_eq!(plan.resulting_copy_chars, MAX_COPY_LEN);
+        let flood = plan_copy_selection(&CharmapSettings::default(), &"é".repeat(5_000));
+        assert!(flood.scan_truncated);
+        assert_eq!(flood.accepted.len(), MAX_COPY_LEN);
+    }
+}
