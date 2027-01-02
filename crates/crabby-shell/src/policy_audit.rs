@@ -1305,7 +1305,8 @@ mod coverage_digest_tests {
             verdict: AuditVerdict::Allowed,
             value: Some(marker.into()),
         }];
-        let d = policy_coverage_digest(&entries, &[marker]);
+        let expected = format!("policy.{marker}");
+        let d = policy_coverage_digest(&entries, &[expected.as_str()]);
         assert!(!format!("{d:?}").contains(marker));
         assert!(!d.summary().contains(marker));
         assert_eq!(d.expected_present, 1);
