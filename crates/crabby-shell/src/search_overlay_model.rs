@@ -2770,3 +2770,549 @@ mod notify_search_session_scope_tests {
         assert!(diff_result_groups(&[], &[]).is_unchanged());
     }
 }
+
+// ---------------------------------------------------------------- result paging
+
+/// Most rows one page plan examines across all groups.
+/// Groups are host-supplied, so a flooded corpus must not
+/// make paging scan without limit; rows past the cap are
+/// reported as unscanned.
+pub const MAX_PAGE_SCAN_ROWS: usize = 1_024;
+/// Largest page one plan returns, however large the
+/// requested page size.
+pub const MAX_PAGE_SIZE: usize = 64;
+
+/// One row's place in a page: kind and ranks only. Ids,
+/// titles, and subtitles never enter the plan, so it is
+/// safe to log; the renderer resolves `flat_rank` against
+/// the groups it already holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageEntry {
+    pub kind: ResultKind,
+    /// Rank within the flattened, scanned result list.
+    pub flat_rank: usize,
+    /// Index of the group the row came from.
+    pub group_index: usize,
+    /// Rank within that group.
+    pub group_rank: usize,
+}
+
+/// A bounded page over flattened result groups, for
+/// keyboard paging (PageDown/PageUp) and "show more"
+/// without re-running the search. Counts are exact for the
+/// scanned window; `total_scanned` excludes unscanned rows,
+/// which are reported separately rather than guessed at.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResultPagePlan {
+    pub entries: Vec<PageEntry>,
+    /// Requested offset, clamped to the scanned total.
+    pub offset: usize,
+    /// Effective page size (requested, clamped to
+    /// `1..=MAX_PAGE_SIZE`).
+    pub page_size: usize,
+    pub total_scanned: usize,
+    pub unscanned: usize,
+    pub has_prev: bool,
+    pub has_next: bool,
+    /// `(kind, rows on this page)` in [`ResultKind::ALL`] order.
+    pub by_kind: Vec<(ResultKind, usize)>,
+}
+
+impl ResultPagePlan {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+    /// Offset of the next page, if any.
+    pub fn next_offset(&self) -> Option<usize> {
+        self.has_next
+            .then(|| self.offset.saturating_add(self.entries.len()))
+    }
+    /// Offset of the previous page, if any.
+    pub fn prev_offset(&self) -> Option<usize> {
+        self.has_prev
+            .then(|| self.offset.saturating_sub(self.page_size))
+    }
+    /// One bounded counts-only line; no result text or ids.
+    /// Rows past the scan cap are named when present, so the
+    /// line never reads as the whole corpus.
+    pub fn summary(&self) -> String {
+        if self.unscanned > 0 {
+            return format!(
+                "results page: {} shown at {} of {} scanned, {} unscanned past cap",
+                self.entries.len(),
+                self.offset,
+                self.total_scanned,
+                self.unscanned
+            );
+        }
+        format!(
+            "results page: {} shown at {} of {} scanned",
+            self.entries.len(),
+            self.offset,
+            self.total_scanned
+        )
+    }
+}
+
+/// Plan the page starting at flat `offset` with the given
+/// `page_size` (clamped to `1..=MAX_PAGE_SIZE`; zero means
+/// one). An offset past the end clamps to the total and
+/// yields an empty page with `has_prev` set, so PageDown
+/// past the end is a no-op the caller can detect rather
+/// than a wrap to the top. At most [`MAX_PAGE_SCAN_ROWS`]
+/// rows are examined, in group order: row iteration stops
+/// at the cap, and `unscanned` is summed from the remaining
+/// groups' lengths (saturating), never by visiting each
+/// remaining row. `has_next` also reports rows past the
+/// scan cap, so a last scanned page over a flooded corpus
+/// does not read as the end of the results; the following
+/// page is then empty with `unscanned` still set.
+pub fn plan_result_page(groups: &[ResultGroup], offset: usize, page_size: usize) -> ResultPagePlan {
+    let page_size = page_size.clamp(1, MAX_PAGE_SIZE);
+    let mut plan = ResultPagePlan {
+        page_size,
+        by_kind: ResultKind::ALL.iter().map(|k| (*k, 0)).collect(),
+        ..ResultPagePlan::default()
+    };
+    let mut flat_rank = 0usize;
+    for (group_index, group) in groups.iter().enumerate() {
+        // Rows still examinable under the cap. Once it is
+        // exhausted, count this group from its length only
+        // and move on without touching its rows.
+        let budget = MAX_PAGE_SCAN_ROWS.saturating_sub(flat_rank);
+        if budget == 0 {
+            plan.unscanned = plan.unscanned.saturating_add(group.results.len());
+            continue;
+        }
+        if group.results.len() > budget {
+            plan.unscanned = plan.unscanned.saturating_add(group.results.len() - budget);
+        }
+        for (group_rank, result) in group.results.iter().enumerate().take(budget) {
+            if flat_rank >= offset && plan.entries.len() < page_size {
+                plan.entries.push(PageEntry {
+                    kind: result.kind,
+                    flat_rank,
+                    group_index,
+                    group_rank,
+                });
+                if let Some(slot) = plan.by_kind.iter_mut().find(|(k, _)| *k == result.kind) {
+                    slot.1 = slot.1.saturating_add(1);
+                }
+            }
+            flat_rank += 1;
+        }
+    }
+    plan.total_scanned = flat_rank;
+    plan.offset = offset.min(flat_rank);
+    plan.has_prev = plan.offset > 0;
+    // More scanned rows past this page, or unscanned rows
+    // past the cap that this page has not reached the end
+    // of. An empty page at the scanned end reports no next
+    // page (its `unscanned` count still names the overflow),
+    // so paging always terminates.
+    plan.has_next = plan.offset.saturating_add(plan.entries.len()) < flat_rank
+        || (plan.unscanned > 0 && !plan.entries.is_empty());
+    plan
+}
+
+// ---------------------------------------------------------------- corpus readiness
+
+/// Why a corpus is degraded, as categories. App names,
+/// recent titles, and ids never enter the digest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CorpusIssue {
+    DuplicateAppId,
+    InvalidAppId,
+    DuplicateRecentId,
+    InvalidRecentId,
+    FutureRecent,
+    StaleRecent,
+    AppsOverCap,
+    RecentsOverCap,
+    SettingsRowsOverCap,
+}
+
+impl CorpusIssue {
+    pub const ALL: [CorpusIssue; 9] = [
+        CorpusIssue::DuplicateAppId,
+        CorpusIssue::InvalidAppId,
+        CorpusIssue::DuplicateRecentId,
+        CorpusIssue::InvalidRecentId,
+        CorpusIssue::FutureRecent,
+        CorpusIssue::StaleRecent,
+        CorpusIssue::AppsOverCap,
+        CorpusIssue::RecentsOverCap,
+        CorpusIssue::SettingsRowsOverCap,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            CorpusIssue::DuplicateAppId => "duplicate app id",
+            CorpusIssue::InvalidAppId => "invalid app id",
+            CorpusIssue::DuplicateRecentId => "duplicate recent id",
+            CorpusIssue::InvalidRecentId => "invalid recent id",
+            CorpusIssue::FutureRecent => "future recent",
+            CorpusIssue::StaleRecent => "stale recent",
+            CorpusIssue::AppsOverCap => "apps over cap",
+            CorpusIssue::RecentsOverCap => "recents over cap",
+            CorpusIssue::SettingsRowsOverCap => "settings rows over cap",
+        }
+    }
+}
+
+/// Overall corpus verdict: `Empty` (nothing searchable),
+/// `Degraded` (searchable, with counted issues), or `Ready`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CorpusReadiness {
+    Empty,
+    Degraded,
+    Ready,
+}
+
+/// Counts-only health digest of a [`SearchCorpus`] before
+/// the overlay opens, so a host can tell "no results
+/// because the corpus is broken" from "no results because
+/// nothing matched". In private mode recents are reported
+/// as suppressed and are not inspected at all.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CorpusDigest {
+    pub readiness: Option<CorpusReadiness>,
+    pub installed_apps: usize,
+    pub settings_rows: usize,
+    pub recents: usize,
+    pub recents_suppressed: bool,
+    pub suite_apps: bool,
+    pub actions: bool,
+    pub journal_undo: bool,
+    pub journal_redo: bool,
+    pub pinned_ids: usize,
+    /// `(issue, count)` in [`CorpusIssue::ALL`] order,
+    /// nonzero counts only.
+    pub issues: Vec<(CorpusIssue, usize)>,
+}
+
+impl CorpusDigest {
+    pub fn count(&self, issue: CorpusIssue) -> usize {
+        self.issues
+            .iter()
+            .find(|(i, _)| *i == issue)
+            .map(|(_, n)| *n)
+            .unwrap_or(0)
+    }
+    pub fn is_ready(&self) -> bool {
+        self.readiness == Some(CorpusReadiness::Ready)
+    }
+    /// One bounded counts-only line; no corpus text or ids.
+    pub fn summary(&self) -> String {
+        let verdict = match self.readiness {
+            Some(CorpusReadiness::Ready) => "ready",
+            Some(CorpusReadiness::Degraded) => "degraded",
+            _ => "empty",
+        };
+        format!(
+            "search corpus {verdict}: {} apps, {} settings rows, {} recents",
+            self.installed_apps, self.settings_rows, self.recents
+        )
+    }
+}
+
+/// Most settings rows a corpus digest counts before flagging
+/// overflow. Deliberately larger than [`MAX_SETTING_HITS`]:
+/// that caps ranked hits materialized per query, while the
+/// builtin registry corpus legitimately carries more rows.
+pub const MAX_CORPUS_SETTINGS_ROWS: usize = 4_096;
+
+/// A recent untouched for this long counts as stale in the
+/// digest (it still searches; frecency already discounts it).
+pub const STALE_RECENT_SECS: i64 = 90 * 86_400;
+
+/// Digest `corpus` at `now_unix`. Scans are capped at the
+/// module's own corpus caps ([`MAX_INSTALLED_APPS`],
+/// [``MAX_RECENTS``], [`MAX_CORPUS_SETTINGS_ROWS`] rows counted for
+/// settings), id length is checked before any id is hashed
+/// or validated, and duplicate detection keys on borrowed
+/// ids, so a flooded or hostile corpus stays linear in the
+/// capped input with no id clones.
+pub fn corpus_readiness_digest(corpus: &SearchCorpus, now_unix: i64) -> CorpusDigest {
+    let mut counts = [0usize; CorpusIssue::ALL.len()];
+    let mut bump = |issue: CorpusIssue, by: usize| {
+        if let Some(pos) = CorpusIssue::ALL.iter().position(|i| *i == issue) {
+            counts[pos] = counts[pos].saturating_add(by);
+        }
+    };
+    if corpus.installed_apps.len() > MAX_INSTALLED_APPS {
+        bump(
+            CorpusIssue::AppsOverCap,
+            corpus
+                .installed_apps
+                .len()
+                .saturating_sub(MAX_INSTALLED_APPS),
+        );
+    }
+    let mut seen_apps: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for app in corpus.installed_apps.iter().take(MAX_INSTALLED_APPS) {
+        // Length first: validation lowercases the id, so an
+        // over-long id must refuse before that allocation.
+        if app.id.is_empty()
+            || app.id.chars().take(MAX_DIFF_ID_CHARS + 1).count() > MAX_DIFF_ID_CHARS
+            || !valid_app_id(&app.id)
+        {
+            bump(CorpusIssue::InvalidAppId, 1);
+            continue;
+        }
+        if !seen_apps.insert(app.id.as_str()) {
+            bump(CorpusIssue::DuplicateAppId, 1);
+        }
+    }
+    if corpus.settings_rows.len() > MAX_CORPUS_SETTINGS_ROWS {
+        bump(
+            CorpusIssue::SettingsRowsOverCap,
+            corpus
+                .settings_rows
+                .len()
+                .saturating_sub(MAX_CORPUS_SETTINGS_ROWS),
+        );
+    }
+    let recents_suppressed = corpus.private_mode;
+    if !recents_suppressed {
+        if corpus.recents.len() > MAX_RECENTS {
+            bump(
+                CorpusIssue::RecentsOverCap,
+                corpus.recents.len().saturating_sub(MAX_RECENTS),
+            );
+        }
+        let mut seen_recents: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for recent in corpus.recents.iter().take(MAX_RECENTS) {
+            if recent.id.is_empty()
+                || recent.id.chars().take(MAX_DIFF_ID_CHARS + 1).count() > MAX_DIFF_ID_CHARS
+            {
+                bump(CorpusIssue::InvalidRecentId, 1);
+                continue;
+            }
+            if !seen_recents.insert(recent.id.as_str()) {
+                bump(CorpusIssue::DuplicateRecentId, 1);
+            }
+            let age = now_unix.saturating_sub(recent.last_opened_unix);
+            if age < 0 {
+                bump(CorpusIssue::FutureRecent, 1);
+            } else if age > STALE_RECENT_SECS {
+                bump(CorpusIssue::StaleRecent, 1);
+            }
+        }
+    }
+    let issues: Vec<(CorpusIssue, usize)> = CorpusIssue::ALL
+        .iter()
+        .copied()
+        .zip(counts)
+        .filter(|(_, n)| *n > 0)
+        .collect();
+    let searchable = corpus.include_suite_apps
+        || corpus.include_actions
+        || !corpus.installed_apps.is_empty()
+        || !corpus.settings_rows.is_empty()
+        || (!recents_suppressed && !corpus.recents.is_empty());
+    CorpusDigest {
+        readiness: Some(if !searchable {
+            CorpusReadiness::Empty
+        } else if issues.is_empty() {
+            CorpusReadiness::Ready
+        } else {
+            CorpusReadiness::Degraded
+        }),
+        installed_apps: corpus.installed_apps.len().min(MAX_INSTALLED_APPS),
+        settings_rows: corpus.settings_rows.len().min(MAX_CORPUS_SETTINGS_ROWS),
+        recents: if recents_suppressed {
+            0
+        } else {
+            corpus.recents.len().min(MAX_RECENTS)
+        },
+        recents_suppressed,
+        suite_apps: corpus.include_suite_apps,
+        actions: corpus.include_actions,
+        journal_undo: corpus.settings_journal.is_some_and(|(undo, _)| undo),
+        journal_redo: corpus.settings_journal.is_some_and(|(_, redo)| redo),
+        pinned_ids: corpus.pinned_ids.len().min(MAX_PINNED_RESULTS),
+        issues,
+    }
+}
+
+#[cfg(test)]
+mod notify_quick_search_scope_tests {
+    use super::*;
+    fn row(kind: ResultKind, id: &str) -> SearchResult {
+        SearchResult {
+            kind,
+            id: id.into(),
+            title: "secret-title".into(),
+            subtitle: "secret-sub".into(),
+            score: 1,
+            highlights: Vec::new(),
+            intent: Intent::LaunchApp { id: id.into() },
+        }
+    }
+    fn groups() -> Vec<ResultGroup> {
+        vec![
+            ResultGroup {
+                kind: ResultKind::App,
+                results: (0..5)
+                    .map(|i| row(ResultKind::App, &format!("a{i}")))
+                    .collect(),
+                total: 5,
+            },
+            ResultGroup {
+                kind: ResultKind::Recent,
+                results: (0..3)
+                    .map(|i| row(ResultKind::Recent, &format!("r{i}")))
+                    .collect(),
+                total: 3,
+            },
+        ]
+    }
+    #[test]
+    fn page_plan_windows_and_navigation() {
+        let g = groups();
+        let first = plan_result_page(&g, 0, 3);
+        assert_eq!(first.entries.len(), 3);
+        assert_eq!((first.has_prev, first.has_next), (false, true));
+        assert_eq!(first.next_offset(), Some(3));
+        assert_eq!(first.by_kind[0], (ResultKind::App, 3));
+        let mid = plan_result_page(&g, 4, 3);
+        let ranks: Vec<usize> = mid.entries.iter().map(|e| e.flat_rank).collect();
+        assert_eq!(ranks, [4, 5, 6]);
+        assert_eq!(mid.entries[1].group_index, 1);
+        assert_eq!(mid.entries[1].group_rank, 0);
+        assert_eq!(mid.prev_offset(), Some(1));
+        let last = plan_result_page(&g, 6, 3);
+        assert_eq!(last.entries.len(), 2);
+        assert!(!last.has_next);
+        assert_eq!(last.next_offset(), None);
+        assert!(!first.summary().contains("secret"));
+    }
+    #[test]
+    fn page_plan_clamps_and_flood_bounded() {
+        let g = groups();
+        let past = plan_result_page(&g, usize::MAX, 0);
+        assert_eq!(past.page_size, 1);
+        assert_eq!(past.offset, 8);
+        assert!(past.is_empty() && past.has_prev && !past.has_next);
+        let huge = plan_result_page(&g, 0, usize::MAX);
+        assert_eq!(huge.page_size, MAX_PAGE_SIZE);
+        assert_eq!(huge.entries.len(), 8);
+        let flooded = vec![ResultGroup {
+            kind: ResultKind::App,
+            results: (0..(MAX_PAGE_SCAN_ROWS + 40))
+                .map(|i| row(ResultKind::App, &format!("a{i}")))
+                .collect(),
+            total: MAX_PAGE_SCAN_ROWS + 40,
+        }];
+        let plan = plan_result_page(&flooded, 0, 10);
+        assert_eq!(plan.total_scanned, MAX_PAGE_SCAN_ROWS);
+        assert_eq!(plan.unscanned, 40);
+        assert!(plan.summary().contains("40 unscanned"));
+        // Last scanned page still reports a next page while
+        // unscanned rows remain; the page past the scanned
+        // end is empty, terminates paging, and keeps the
+        // unscanned count visible.
+        let last_scanned = plan_result_page(&flooded, MAX_PAGE_SCAN_ROWS - 10, 10);
+        assert_eq!(last_scanned.entries.len(), 10);
+        assert!(last_scanned.has_next);
+        let past_cap = plan_result_page(&flooded, MAX_PAGE_SCAN_ROWS, 10);
+        assert!(past_cap.is_empty() && !past_cap.has_next);
+        assert_eq!(past_cap.unscanned, 40);
+        // Unscanned sums across groups past the cap, not
+        // just within the group that crosses it.
+        let mut multi = flooded;
+        multi.push(ResultGroup {
+            kind: ResultKind::Recent,
+            results: (0..7)
+                .map(|i| row(ResultKind::Recent, &format!("r{i}")))
+                .collect(),
+            total: 7,
+        });
+        let plan = plan_result_page(&multi, 0, 10);
+        assert_eq!(plan.total_scanned, MAX_PAGE_SCAN_ROWS);
+        assert_eq!(plan.unscanned, 47);
+        assert!(plan_result_page(&[], 0, 10).is_empty());
+    }
+    #[test]
+    fn corpus_digest_ready_empty_and_degraded() {
+        let now = 100 * 86_400;
+        assert_eq!(
+            corpus_readiness_digest(&SearchCorpus::default(), now).readiness,
+            Some(CorpusReadiness::Empty)
+        );
+        let builtin = corpus_readiness_digest(&SearchCorpus::builtin(), now);
+        assert!(builtin.is_ready(), "{builtin:?}");
+        assert!(builtin.suite_apps && builtin.actions);
+        let mut corpus = SearchCorpus::builtin();
+        corpus.installed_apps = vec![
+            InstalledApp {
+                id: "secret-app".into(),
+                name: "Secret".into(),
+                keywords: String::new(),
+            },
+            InstalledApp {
+                id: "secret-app".into(),
+                name: "Secret".into(),
+                keywords: String::new(),
+            },
+            InstalledApp {
+                id: "https://evil.example".into(),
+                name: "Evil".into(),
+                keywords: String::new(),
+            },
+        ];
+        corpus.recents = vec![
+            RecentItem {
+                id: "r1".into(),
+                title: "secret-title".into(),
+                subtitle: String::new(),
+                opens: 1,
+                last_opened_unix: now + 3_600,
+            },
+            RecentItem {
+                id: "r2".into(),
+                title: "secret-title".into(),
+                subtitle: String::new(),
+                opens: 1,
+                last_opened_unix: 0,
+            },
+        ];
+        let d = corpus_readiness_digest(&corpus, now);
+        assert_eq!(d.readiness, Some(CorpusReadiness::Degraded));
+        assert_eq!(d.count(CorpusIssue::DuplicateAppId), 1);
+        assert_eq!(d.count(CorpusIssue::InvalidAppId), 1);
+        assert_eq!(d.count(CorpusIssue::FutureRecent), 1);
+        assert_eq!(d.count(CorpusIssue::StaleRecent), 1);
+        assert!(!d.summary().contains("secret"));
+    }
+    #[test]
+    fn corpus_digest_private_suppresses_and_flood_bounded() {
+        let now = 100 * 86_400;
+        let mut corpus = SearchCorpus::builtin();
+        corpus.private_mode = true;
+        corpus.recents = (0..(MAX_RECENTS + 5))
+            .map(|i| RecentItem {
+                id: format!("r{i}"),
+                title: "secret-title".into(),
+                subtitle: String::new(),
+                opens: 1,
+                last_opened_unix: now,
+            })
+            .collect();
+        corpus.installed_apps = (0..(MAX_INSTALLED_APPS + 3))
+            .map(|i| InstalledApp {
+                id: format!("app{i}"),
+                name: "App".into(),
+                keywords: String::new(),
+            })
+            .collect();
+        let d = corpus_readiness_digest(&corpus, now);
+        assert!(d.recents_suppressed);
+        assert_eq!(d.recents, 0);
+        assert_eq!(d.count(CorpusIssue::RecentsOverCap), 0);
+        assert_eq!(d.count(CorpusIssue::AppsOverCap), 3);
+        assert_eq!(d.installed_apps, MAX_INSTALLED_APPS);
+        let extreme = corpus_readiness_digest(&SearchCorpus::builtin(), i64::MIN);
+        assert!(extreme.is_ready());
+    }
+}

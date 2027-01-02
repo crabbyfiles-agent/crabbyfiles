@@ -180,9 +180,10 @@ recount 2026-12-19 integrator landing,
 +1 `files.folder_customization` 2026-12-22;
 catalog pin test in `crates/crabby-agent/src/apps.rs`;
 `packaging/check-release-facts.py` green; latest published
-release is still v0.1.3, v0.2.0 in development). Historical
-2026-12-16 snapshot (superseded, not a current count): ~528k lines
-of Rust, 2,878 tests green. The 296 components / 53,280 planning
+release is the v0.2.0 unsigned pre-release published
+2026-12-19 (macOS arm64 + x86_64; unsigned/unnotarized)).
+Historical 2026-12-16 snapshot (superseded, not a
+current count): ~528k lines of Rust, 2,878 tests green. The 296 components / 53,280 planning
 sub-tasks figure is likewise a superseded historical scope
 denominator, not a current plan count or a completion claim.
 Windows runs on real hardware; macOS runs in CI on Apple

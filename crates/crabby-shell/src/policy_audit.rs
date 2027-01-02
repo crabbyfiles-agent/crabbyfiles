@@ -1312,3 +1312,332 @@ mod coverage_digest_tests {
         assert_eq!(d.expected_present, 1);
     }
 }
+
+// ---------------------------------------------------------------------
+// Shell scope bundle: bounded actor-activity + verdict-trend planners.
+// Pure and planning-only: no file I/O, no input text retained or
+// echoed. Every scan cap bounds iteration itself (`take`), field
+// lengths are judged before any character scan or comparison, and
+// malformed entries fail closed (counted, never credited).
+// ---------------------------------------------------------------------
+
+/// Entries examined by one actor-activity digest.
+pub const MAX_ACTOR_SCAN: usize = 512;
+/// Distinct actors tracked exactly by one actor digest.
+pub const MAX_ACTOR_DISTINCT: usize = 64;
+/// Entries examined from each side of one verdict trend.
+pub const MAX_TREND_SCAN: usize = 512;
+
+/// Whether an in-memory entry is shaped like one the log
+/// itself would have written. Length checks run first
+/// (inside `validate_field`'s short-circuit chain), so a
+/// hostile oversize field is refused without scanning it.
+fn entry_well_formed(entry: &AuditEntry) -> bool {
+    entry.secs >= 0
+        && validate_field("actor", &entry.actor, MAX_ACTOR_LEN).is_ok()
+        && validate_field("policy_id", &entry.policy_id, MAX_POLICY_ID_LEN).is_ok()
+        && match &entry.value {
+            Some(value) => {
+                entry.verdict == AuditVerdict::Allowed
+                    && value != "-"
+                    && validate_field("value", value, MAX_VALUE_LEN).is_ok()
+            }
+            None => true,
+        }
+}
+
+/// Counts-only activity report for one actor plus the
+/// distinct-actor shape of the scanned window. Contains no
+/// strings: safe to log or render verbatim.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ActorActivityDigest {
+    /// Entries examined (at most [`MAX_ACTOR_SCAN`]).
+    pub scanned: usize,
+    /// Entries past the scan cap, never examined.
+    pub omitted_entries: usize,
+    /// Scanned entries the log would refuse; excluded from
+    /// every count below.
+    pub malformed_entries: usize,
+    /// The queried actor name was itself invalid (empty,
+    /// oversize, or carrying refused characters): nothing
+    /// was matched against it, fail closed.
+    pub actor_query_malformed: bool,
+    /// Well-formed entries by the queried actor, by verdict.
+    pub actor_by_verdict: VerdictCounts,
+    /// Well-formed entries by everyone else.
+    pub other_entries: usize,
+    /// Distinct well-formed actors tracked exactly (at most
+    /// [`MAX_ACTOR_DISTINCT`]).
+    pub distinct_actors: usize,
+    /// True when more distinct actors appeared than tracked;
+    /// `distinct_actors` is then a lower bound.
+    pub distinct_capped: bool,
+    /// Well-formed entries from actors past the distinct cap.
+    pub untracked_actor_entries: usize,
+    /// Newest well-formed timestamp for the queried actor.
+    pub actor_newest_secs: Option<i64>,
+}
+
+impl ActorActivityDigest {
+    /// Anything a human should look at: a denial for the
+    /// actor, malformed/omitted input, or a bad query.
+    pub fn needs_attention(&self) -> bool {
+        self.actor_by_verdict.denied > 0
+            || self.malformed_entries > 0
+            || self.omitted_entries > 0
+            || self.actor_query_malformed
+    }
+
+    /// One-line counts-only summary; echoes no input text.
+    pub fn summary(&self) -> String {
+        format!(
+            "policy audit actor: {} allowed, {} denied, {} unconfigured; \
+             {} other, {} distinct actors; {} malformed, {} omitted",
+            self.actor_by_verdict.allowed,
+            self.actor_by_verdict.denied,
+            self.actor_by_verdict.unconfigured,
+            self.other_entries,
+            self.distinct_actors,
+            self.malformed_entries,
+            self.omitted_entries,
+        )
+    }
+}
+
+/// Digest one actor's activity over a bounded window. The
+/// scan stops at [`MAX_ACTOR_SCAN`] entries (`take`); the
+/// omitted tail is counted from the slice length in O(1).
+/// Actor equality is only ever judged between length-valid
+/// names, and distinct tracking is capped, so hostile input
+/// cannot force unbounded comparison work.
+pub fn actor_activity_digest(entries: &[AuditEntry], actor: &str) -> ActorActivityDigest {
+    let mut digest = ActorActivityDigest {
+        scanned: entries.len().min(MAX_ACTOR_SCAN),
+        omitted_entries: entries.len().saturating_sub(MAX_ACTOR_SCAN),
+        actor_query_malformed: validate_field("actor", actor, MAX_ACTOR_LEN).is_err(),
+        ..ActorActivityDigest::default()
+    };
+    let mut actors: Vec<&str> = Vec::new();
+    for entry in entries.iter().take(MAX_ACTOR_SCAN) {
+        if !entry_well_formed(entry) {
+            digest.malformed_entries = digest.malformed_entries.saturating_add(1);
+            continue;
+        }
+        if actors.contains(&entry.actor.as_str()) {
+            // Already tracked exactly.
+        } else if actors.len() < MAX_ACTOR_DISTINCT {
+            actors.push(entry.actor.as_str());
+        } else {
+            digest.distinct_capped = true;
+            digest.untracked_actor_entries = digest.untracked_actor_entries.saturating_add(1);
+        }
+        if !digest.actor_query_malformed && entry.actor == actor {
+            digest.actor_by_verdict.add(entry.verdict);
+            digest.actor_newest_secs = Some(match digest.actor_newest_secs {
+                Some(newest) => newest.max(entry.secs),
+                None => entry.secs,
+            });
+        } else {
+            digest.other_entries = digest.other_entries.saturating_add(1);
+        }
+    }
+    digest.distinct_actors = actors.len();
+    digest
+}
+
+/// Verdict-mix movement between two bounded windows
+/// (earlier vs later). Counts only; shares are per-mille
+/// of well-formed entries, capped at 1000 by construction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VerdictTrend {
+    pub earlier_scanned: usize,
+    pub later_scanned: usize,
+    pub earlier_omitted: usize,
+    pub later_omitted: usize,
+    pub earlier_malformed: usize,
+    pub later_malformed: usize,
+    pub earlier_by_verdict: VerdictCounts,
+    pub later_by_verdict: VerdictCounts,
+    /// Denied share movement, later minus earlier, in
+    /// per-mille points (saturating, within -1000..=1000).
+    pub denied_share_delta_per_mille: i64,
+    /// Later denied share strictly exceeds the earlier one
+    /// and both windows held at least one well-formed entry:
+    /// an empty window never reads as an improvement or a
+    /// regression (fail closed).
+    pub denied_share_rose: bool,
+    /// Either window was cut by the scan cap, so the trend
+    /// describes bounded prefixes, not whole inputs.
+    pub truncated: bool,
+}
+
+impl VerdictTrend {
+    /// One-line counts-only summary; echoes no input text.
+    pub fn summary(&self) -> String {
+        format!(
+            "policy audit trend: denied {}/{} -> {}/{} \
+             (share delta {} per-mille, rose={}); {} malformed, truncated={}",
+            self.earlier_by_verdict.denied,
+            self.earlier_by_verdict.total(),
+            self.later_by_verdict.denied,
+            self.later_by_verdict.total(),
+            self.denied_share_delta_per_mille,
+            u8::from(self.denied_share_rose),
+            self.earlier_malformed.saturating_add(self.later_malformed),
+            u8::from(self.truncated),
+        )
+    }
+}
+
+fn trend_window(entries: &[AuditEntry]) -> (VerdictCounts, usize, usize) {
+    let mut counts = VerdictCounts::default();
+    let mut malformed = 0usize;
+    let mut scanned = 0usize;
+    for entry in entries.iter().take(MAX_TREND_SCAN) {
+        scanned = scanned.saturating_add(1);
+        if entry_well_formed(entry) {
+            counts.add(entry.verdict);
+        } else {
+            malformed = malformed.saturating_add(1);
+        }
+    }
+    (counts, malformed, scanned)
+}
+
+fn denied_share_per_mille(counts: &VerdictCounts) -> Option<u64> {
+    let total = counts.total();
+    if total == 0 {
+        None
+    } else {
+        // Both operands are cap-bounded counts; u128 keeps
+        // the scaling exact regardless.
+        Some(((u128::from(counts.denied as u64) * 1_000) / u128::from(total as u64)) as u64)
+    }
+}
+
+/// Compare verdict mix between an earlier and a later
+/// window. Each side scans at most [`MAX_TREND_SCAN`]
+/// entries (`take` bounds iteration); omitted tails are
+/// counted from slice lengths in O(1).
+pub fn verdict_trend(earlier: &[AuditEntry], later: &[AuditEntry]) -> VerdictTrend {
+    let (earlier_by_verdict, earlier_malformed, earlier_scanned) = trend_window(earlier);
+    let (later_by_verdict, later_malformed, later_scanned) = trend_window(later);
+    let earlier_omitted = earlier.len().saturating_sub(earlier_scanned);
+    let later_omitted = later.len().saturating_sub(later_scanned);
+    let (delta, rose) = match (
+        denied_share_per_mille(&earlier_by_verdict),
+        denied_share_per_mille(&later_by_verdict),
+    ) {
+        (Some(before), Some(after)) => {
+            ((after as i64).saturating_sub(before as i64), after > before)
+        }
+        _ => (0, false),
+    };
+    VerdictTrend {
+        earlier_scanned,
+        later_scanned,
+        earlier_omitted,
+        later_omitted,
+        earlier_malformed,
+        later_malformed,
+        earlier_by_verdict,
+        later_by_verdict,
+        denied_share_delta_per_mille: delta,
+        denied_share_rose: rose,
+        truncated: earlier_omitted > 0 || later_omitted > 0,
+    }
+}
+
+#[cfg(test)]
+mod actor_trend_planner_tests {
+    use super::*;
+
+    fn entry(secs: i64, actor: &str, verdict: AuditVerdict) -> AuditEntry {
+        AuditEntry {
+            secs,
+            actor: actor.into(),
+            policy_id: "agent.access".into(),
+            verdict,
+            value: None,
+        }
+    }
+
+    #[test]
+    fn actor_digest_counts_only_the_queried_actor() {
+        let entries = vec![
+            entry(10, "shell", AuditVerdict::Allowed),
+            entry(20, "shell", AuditVerdict::Denied),
+            entry(30, "settings", AuditVerdict::Allowed),
+            entry(-1, "shell", AuditVerdict::Allowed),
+        ];
+        let digest = actor_activity_digest(&entries, "shell");
+        assert_eq!(digest.scanned, 4);
+        assert_eq!(digest.malformed_entries, 1);
+        assert_eq!(digest.actor_by_verdict.allowed, 1);
+        assert_eq!(digest.actor_by_verdict.denied, 1);
+        assert_eq!(digest.other_entries, 1);
+        assert_eq!(digest.distinct_actors, 2);
+        assert_eq!(digest.actor_newest_secs, Some(20));
+        assert!(digest.needs_attention());
+        assert!(!digest.summary().contains("shell"));
+    }
+
+    #[test]
+    fn actor_digest_flood_and_hostile_query_fail_closed() {
+        let marker = "sensitive-marker-4d2b";
+        let mut entries: Vec<AuditEntry> = (0..100_000)
+            .map(|i| entry(i, &format!("actor-{i}"), AuditVerdict::Allowed))
+            .collect();
+        entries.push(AuditEntry {
+            secs: 5,
+            actor: format!("{marker}\u{202e}{}", "x".repeat(10_000)),
+            policy_id: "agent.access".into(),
+            verdict: AuditVerdict::Denied,
+            value: Some(marker.into()),
+        });
+        let digest = actor_activity_digest(&entries, &format!("{marker}\u{200b}"));
+        assert_eq!(digest.scanned, MAX_ACTOR_SCAN);
+        assert_eq!(digest.omitted_entries, 100_001 - MAX_ACTOR_SCAN);
+        assert!(digest.actor_query_malformed);
+        assert_eq!(digest.actor_by_verdict.total(), 0);
+        assert_eq!(digest.distinct_actors, MAX_ACTOR_DISTINCT);
+        assert!(digest.distinct_capped);
+        assert!(digest.untracked_actor_entries > 0);
+        assert!(!format!("{digest:?}").contains(marker));
+        assert!(!digest.summary().contains(marker));
+    }
+
+    #[test]
+    fn verdict_trend_reports_denied_share_movement() {
+        let earlier = vec![
+            entry(1, "shell", AuditVerdict::Allowed),
+            entry(2, "shell", AuditVerdict::Allowed),
+            entry(3, "shell", AuditVerdict::Allowed),
+            entry(4, "shell", AuditVerdict::Denied),
+        ];
+        let later = vec![
+            entry(5, "shell", AuditVerdict::Allowed),
+            entry(6, "shell", AuditVerdict::Denied),
+            entry(7, "shell", AuditVerdict::Denied),
+            entry(8, "shell", AuditVerdict::Denied),
+        ];
+        let trend = verdict_trend(&earlier, &later);
+        assert_eq!(trend.denied_share_delta_per_mille, 500);
+        assert!(trend.denied_share_rose);
+        assert!(!trend.truncated);
+
+        // Empty side: no verdict, never a guessed movement.
+        let empty = verdict_trend(&[], &later);
+        assert_eq!(empty.denied_share_delta_per_mille, 0);
+        assert!(!empty.denied_share_rose);
+
+        // Flooded sides scan only the cap on each side.
+        let flood = vec![entry(1, "shell", AuditVerdict::Denied); 100_000];
+        let trend = verdict_trend(&flood, &flood);
+        assert_eq!(trend.earlier_scanned, MAX_TREND_SCAN);
+        assert_eq!(trend.later_scanned, MAX_TREND_SCAN);
+        assert_eq!(trend.earlier_omitted, 100_000 - MAX_TREND_SCAN);
+        assert!(trend.truncated);
+        assert_eq!(trend.denied_share_delta_per_mille, 0);
+    }
+}

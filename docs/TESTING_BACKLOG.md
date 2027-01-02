@@ -2292,11 +2292,32 @@ is not lost while they wait.
 - [ ] Store/website consumption of generated metadata
       verified end to end once a consumer exists; until
       then manifests are schema proof, not a live listing
+  - [x] Partial-consumer leg: updates page consumes
+        the generated app metadata (19 app links ==
+        generated paths) and `site/check-updates.py` is
+        gate-guarded in `packaging/test-packaging.py`
+        with fixture mutations failing — evidence:
+        docs/RELEASE_CHECKLIST.md partial (2026-12-31,
+        main `c235f8c61`). Remainder above stays
+        unchecked (true end-to-end store/website
+        consumption of generated metadata once a
+        consumer exists still owed; manifests remain
+        schema proof, not a live listing).
 
 ## Shared platform (chief lane, shared duty)
 
 - [ ] Full workspace test suite + gallery recount at each
       integration batch (once per batch, not per PR)
+  - [x] Measured leg: workspace count measured and
+        recorded (32,631 passed, 20 failed, 12 ignored;
+        not green) and gallery index recounted exact
+        against disk (3,241 PNGs) — evidence:
+        docs/RELEASE_CHECKLIST.md partials (2026-12-31
+        measured main `0b04cc45b`; 2027-01-01 gallery
+        recount). Remainder above stays unchecked (a
+        green full workspace suite + gallery recount at
+        each integration batch still owed; the measured
+        count is not green).
 - [ ] CI all jobs green on origin main (Linux, Windows GUI
       smoke, macOS GUI smoke, Nix, Build, Packaging) — record
       run IDs; no green claim while queued/backlogged
@@ -2543,9 +2564,34 @@ is not lost while they wait.
 - [ ] QEMU install harness (gate 3): install plan -> virtual
       disk -> boot installed system -> first-boot wizard runs
       once; needs qemu + built ISO (local VM has no qemu)
+  - [x] Dry-run leg: `qemu-install-test.sh --dry-run`
+        DRY-RUN OK (install plan + 16 GiB sparse
+        virtual-disk plumbing only, no ISO boot) and
+        stage-suite staged 40/40 catalog binaries
+        byte-identical, staged binary launched under
+        Xvfb — evidence: docs/RELEASE_CHECKLIST.md
+        snapshot partials (2026-12-31, mains
+        `ecb5252a6`, `fc6ae39cf`). Remainder above stays
+        unchecked (install plan -> virtual disk -> boot
+        installed system -> first-boot wizard runs once,
+        with qemu + built ISO, still owed).
 - [ ] Persistence: green three-boot QEMU run against a built
       ISO, then LUKS variant (wrong-passphrase refusal;
       `--luks` currently refuses), then real USB proof
+  - [x] Dry-run leg: `qemu-persistence-test.sh
+        --dry-run` DRY-RUN OK (image construction only)
+        and `--luks-dry-run` LUKS DRY-RUN OK (plan +
+        fixture only, nothing encrypted), plus
+        `packaging/distro/check-persistence.py` passes
+        both shipped templates and refuses an
+        outside-home fixture, gate-guarded in
+        test-packaging — evidence:
+        docs/RELEASE_CHECKLIST.md partials (2026-12-31,
+        mains `ecb5252a6`, `c7bed86a0`). Remainder above
+        stays unchecked (green three-boot QEMU run
+        against a built ISO, LUKS variant with
+        wrong-passphrase refusal, and real USB proof
+        still owed).
 - [x] Privileged helper validation/IPC/audit/polkit (gate 1):
       strict sealed-manifest parser, job allowlist, helper-side
       re-probing/identity/refusals, one-request socket IPC,
