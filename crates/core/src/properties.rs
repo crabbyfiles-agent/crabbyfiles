@@ -41,7 +41,15 @@
 //!   refused), WAV RIFF `LIST INFO` tags (unknown INFO
 //!   entries and every other chunk preserved byte-exact, an
 //!   embedded `id3 ` chunk read as fallback and kept in sync on
-//!   edit, RF64/BW64 and truncated chunks refused), and
+//!   edit, RF64/BW64 and truncated chunks refused),
+//!   AIFF/AIFC text chunks (`NAME`/`AUTH`/`ANNO`, every other
+//!   chunk preserved byte-exact, an embedded `ID3 ` chunk read
+//!   as fallback and kept in sync on edit, fields with no
+//!   native chunk refused by name when no ID3 chunk can carry
+//!   them), AVI RIFF `LIST INFO` tags (consolidated before
+//!   `movi`, `idx1` offsets validated against the actual
+//!   chunk ids and shifted when absolute, OpenDML
+//!   `indx`/`ix##`/`odml` rewrites refused), and
 //!   MP4/M4A/MOV iTunes-style `meta/ilst` atoms
 //!   ([`crate::mp4_tags`]: unknown atoms and boxes byte-exact,
 //!   `stco`/`co64` chunk offsets shifted with the rebuilt
@@ -852,8 +860,10 @@ pub fn undo_attribute_edits(undo: &[AttributeUndo]) -> AttributeReport {
 /// A Details-tab field editable across formats. Each format maps
 /// it to its native key (ID3 frame / Vorbis key / PNG keyword /
 /// EXIF tag); fields a format cannot represent (JPEG
-/// Album/Track/Genre/Composer, PDF Album/Track/Composer) are
-/// refused per-file rather than silently dropped.
+/// Album/Track/Genre/Composer, PDF Album/Track/Composer, AIFF
+/// Album/Year/Track/Genre/Composer without an embedded ID3
+/// chunk to carry them) are refused per-file rather than
+/// silently dropped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TagField {
     Title,
@@ -998,6 +1008,11 @@ pub enum TagFormat {
     /// WAV (RIFF/RIFX WAVE) `LIST INFO` tags, plus an embedded
     /// `id3 ` chunk when present.
     Wav,
+    /// AIFF/AIFC (FORM) `NAME`/`AUTH`/`ANNO` text chunks, plus
+    /// an embedded `ID3 ` chunk when present.
+    Aiff,
+    /// AVI (RIFF `AVI `) `LIST INFO` tags.
+    Avi,
     /// MP4/M4A/MOV iTunes-style `meta/ilst` atoms.
     Mp4,
 }
@@ -1014,6 +1029,8 @@ impl TagFormat {
             TagFormat::OggVorbis => "Ogg Vorbis comment",
             TagFormat::OggOpus => "Ogg Opus tags",
             TagFormat::Wav => "WAV RIFF INFO",
+            TagFormat::Aiff => "AIFF/AIFC text chunks",
+            TagFormat::Avi => "AVI RIFF INFO",
             TagFormat::Mp4 => "MP4/M4A iTunes atoms",
         }
     }
@@ -1178,6 +1195,13 @@ fn detect_tag_format(data: &[u8]) -> Option<TagFormat> {
         && &data[8..12] == b"WAVE"
     {
         Some(TagFormat::Wav)
+    } else if data.len() >= 12
+        && data.starts_with(b"FORM")
+        && (&data[8..12] == b"AIFF" || &data[8..12] == b"AIFC")
+    {
+        Some(TagFormat::Aiff)
+    } else if data.len() >= 12 && data.starts_with(b"RIFF") && &data[8..12] == b"AVI " {
+        Some(TagFormat::Avi)
     } else if data.starts_with(b"OggS") && data.len() >= 27 {
         // Codec from the first packet, which starts right after
         // the first page's segment table.
@@ -2768,22 +2792,33 @@ fn wav_is_id3(chunk: &RiffChunk) -> bool {
 /// subchunks and entry floods by name; lenient mode stops at
 /// them (reads/preview keep the entries already whole).
 fn wav_all_info_entries(wav: &WavFile, strict: bool) -> PropertiesResult<Vec<([u8; 4], Vec<u8>)>> {
+    riff_info_entries(&wav.chunks, wav.big_endian, strict, "WAV")
+}
+
+/// Shared `LIST INFO` entry walk for WAV and AVI (same entry
+/// shape, different container endianness and error label).
+fn riff_info_entries(
+    chunks: &[RiffChunk],
+    big_endian: bool,
+    strict: bool,
+    label: &str,
+) -> PropertiesResult<Vec<([u8; 4], Vec<u8>)>> {
     let mut entries = Vec::new();
-    for chunk in wav.chunks.iter().filter(|c| wav_is_info(c)) {
+    for chunk in chunks.iter().filter(|c| wav_is_info(c)) {
         let body = &chunk.body[4..];
         let mut pos = 0usize;
         while pos + 8 <= body.len() {
             if entries.len() >= MAX_WAV_INFO_ENTRIES {
                 if strict {
                     return Err(wav_invalid(format!(
-                        "WAV LIST INFO holds more than {MAX_WAV_INFO_ENTRIES} entries; \
+                        "{label} LIST INFO holds more than {MAX_WAV_INFO_ENTRIES} entries; \
                          refusing to rewrite"
                     )));
                 }
                 return Ok(entries);
             }
             let code: [u8; 4] = body[pos..pos + 4].try_into().unwrap();
-            let len = riff_size(&body[pos + 4..pos + 8], wav.big_endian);
+            let len = riff_size(&body[pos + 4..pos + 8], big_endian);
             let value_range = pos
                 .checked_add(8)
                 .and_then(|start| start.checked_add(len).map(|end| (start, end)))
@@ -2791,7 +2826,7 @@ fn wav_all_info_entries(wav: &WavFile, strict: bool) -> PropertiesResult<Vec<([u
             let Some((value_start, value_end)) = value_range else {
                 if strict {
                     return Err(wav_invalid(format!(
-                        "WAV INFO entry {} declares {len} bytes past its LIST chunk; \
+                        "{label} INFO entry {} declares {len} bytes past its LIST chunk; \
                          refusing to rewrite",
                         riff_id_label(&code)
                     )));
@@ -2805,10 +2840,10 @@ fn wav_all_info_entries(wav: &WavFile, strict: bool) -> PropertiesResult<Vec<([u
             }
         }
         if strict && pos < body.len() {
-            return Err(wav_invalid(
-                "WAV LIST INFO chunk has trailing bytes that are not a whole entry; \
-                 refusing to rewrite",
-            ));
+            return Err(wav_invalid(format!(
+                "{label} LIST INFO chunk has trailing bytes that are not a whole entry; \
+                 refusing to rewrite"
+            )));
         }
     }
     Ok(entries)
@@ -2894,19 +2929,11 @@ pub(crate) fn wav_info_fields(data: &[u8]) -> Vec<(TagField, String)> {
     }
 }
 
-/// Replace every `LIST INFO` chunk with one consolidated list
-/// holding `entries` (or none when empty), at the position of
-/// the first existing list, else before the audio data.
-fn wav_set_info(wav: &mut WavFile, entries: &[([u8; 4], Vec<u8>)]) {
-    let first_info = wav.chunks.iter().position(wav_is_info);
-    wav.chunks.retain(|c| !wav_is_info(c));
-    if entries.is_empty() {
-        return;
-    }
+fn build_info_chunk(entries: &[([u8; 4], Vec<u8>)], big_endian: bool) -> RiffChunk {
     let mut body = b"INFO".to_vec();
     for (code, value) in entries {
         body.extend_from_slice(code);
-        if wav.big_endian {
+        if big_endian {
             body.extend_from_slice(&(value.len() as u32).to_be_bytes());
         } else {
             body.extend_from_slice(&(value.len() as u32).to_le_bytes());
@@ -2916,7 +2943,19 @@ fn wav_set_info(wav: &mut WavFile, entries: &[([u8; 4], Vec<u8>)]) {
             body.push(0);
         }
     }
-    let chunk = RiffChunk { id: *b"LIST", body };
+    RiffChunk { id: *b"LIST", body }
+}
+
+/// Replace every `LIST INFO` chunk with one consolidated list
+/// holding `entries` (or none when empty), at the position of
+/// the first existing list, else before the audio data.
+fn wav_set_info(wav: &mut WavFile, entries: &[([u8; 4], Vec<u8>)]) {
+    let first_info = wav.chunks.iter().position(wav_is_info);
+    wav.chunks.retain(|c| !wav_is_info(c));
+    if entries.is_empty() {
+        return;
+    }
+    let chunk = build_info_chunk(entries, wav.big_endian);
     let at = match first_info {
         Some(i) => i.min(wav.chunks.len()),
         None => wav
@@ -2935,19 +2974,28 @@ fn wav_set_info(wav: &mut WavFile, entries: &[([u8; 4], Vec<u8>)]) {
 /// with an ID3v2 header refuses the rewrite before anything
 /// is mutated.
 fn wav_sync_id3(wav: &mut WavFile, edits: &[TagEdit]) -> PropertiesResult<()> {
+    sync_embedded_id3(&mut wav.chunks, edits, wav_is_id3, "WAV")
+}
+
+/// Shared embedded-ID3 sync for WAV (`id3 `) and AIFF (`ID3 `).
+fn sync_embedded_id3(
+    chunks: &mut Vec<RiffChunk>,
+    edits: &[TagEdit],
+    is_id3: fn(&RiffChunk) -> bool,
+    label: &str,
+) -> PropertiesResult<()> {
     // Compute every replacement first: a garbage later copy
     // must refuse without half-syncing the earlier ones.
-    let mut replacements: Vec<Option<Vec<u8>>> = Vec::with_capacity(wav.chunks.len());
-    for chunk in &wav.chunks {
-        if !wav_is_id3(chunk) {
+    let mut replacements: Vec<Option<Vec<u8>>> = Vec::with_capacity(chunks.len());
+    for chunk in chunks.iter() {
+        if !is_id3(chunk) {
             replacements.push(None);
             continue;
         }
         if !chunk.body.starts_with(b"ID3") {
-            return Err(PropertiesError::Unsupported(
-                "WAV id3 chunk does not start with an ID3v2 header; refusing to rewrite it"
-                    .to_string(),
-            ));
+            return Err(PropertiesError::Unsupported(format!(
+                "{label} id3 chunk does not start with an ID3v2 header; refusing to rewrite it"
+            )));
         }
         let new_body = edit_id3(&chunk.body, edits)?;
         let empty = parse_id3(&new_body)
@@ -2956,7 +3004,7 @@ fn wav_sync_id3(wav: &mut WavFile, edits: &[TagEdit]) -> PropertiesResult<()> {
         replacements.push(Some(if empty { Vec::new() } else { new_body }));
     }
     let mut index = 0usize;
-    wav.chunks.retain_mut(|chunk| {
+    chunks.retain_mut(|chunk| {
         let replacement = replacements[index].take();
         index += 1;
         match replacement {
@@ -3074,6 +3122,922 @@ fn strip_wav(
         return Ok(data.to_vec());
     }
     write_wav(&wav)
+}
+
+// --- AIFF/AIFC (FORM text chunks + embedded ID3) ---------------------------
+//
+// AIFF/AIFC files had no editable metadata: `read_tags` /
+// `edit_tags` / `strip_metadata` refused FORM/AIFF outright
+// while WAV (the other uncompressed-audio container) was fully
+// editable. The native text chunks are `NAME` (title), `AUTH`
+// (author/artist) and `ANNO` (annotation/comment); `(c) `
+// (copyright) and every other chunk (`COMM`, `SSND`, `MARK`,
+// `COMT`, `APPL`, unknown chunks) are preserved byte-exact on
+// edit (pad bytes normalize to zero). Many taggers also embed
+// a whole ID3v2 tag in an `ID3 ` chunk, so reads fall back to
+// it for fields the text chunks lack and edits keep every
+// copy in sync, exactly as WAV; no ID3 chunk is created when
+// none exists. Album/Year/Track/Genre/Composer have no native
+// AIFF chunk, so editing them refuses by name unless an
+// embedded ID3 chunk exists to carry them. The chunk walk
+// mirrors WAV: big-endian sizes, a sane declared FORM size
+// bounds the walk and bytes past it are carried verbatim
+// outside the recomputed size, placeholder/overshoot sizes
+// fall back to the whole-file walk, strict rewrites refuse
+// truncated chunks, and the chunk count is capped. Text is
+// written as UTF-8 with no terminator; reads take valid
+// UTF-8 first and otherwise fall back to Windows-1252 (an
+// approximation of the legacy encodings in the wild, not
+// Mac OS Roman — stated honestly rather than guessed).
+
+struct AiffFile {
+    /// `AIFF` or `AIFC`, preserved verbatim on write.
+    form_type: [u8; 4],
+    chunks: Vec<RiffChunk>,
+    /// Bytes after the last whole chunk, verbatim (see
+    /// `WavFile::trailing`).
+    trailing: Vec<u8>,
+    /// How many of `trailing`'s bytes sat past the declared
+    /// FORM end; excluded from the recomputed FORM size.
+    outside_form_len: usize,
+}
+
+fn aiff_invalid(msg: impl Into<String>) -> PropertiesError {
+    PropertiesError::Invalid(msg.into())
+}
+
+fn parse_aiff(data: &[u8], strict: bool) -> PropertiesResult<AiffFile> {
+    if data.len() < 12
+        || !data.starts_with(b"FORM")
+        || (&data[8..12] != b"AIFF" && &data[8..12] != b"AIFC")
+    {
+        return Err(aiff_invalid("not an AIFF/AIFC (FORM AIFF/AIFC) file"));
+    }
+    let declared = riff_size(&data[4..8], true);
+    let form_end = 8usize
+        .checked_add(declared)
+        .filter(|end| declared >= 4 && *end <= data.len());
+    let limit = form_end.unwrap_or(data.len());
+    let mut chunks = Vec::new();
+    let mut pos = 12usize;
+    while pos + 8 <= limit {
+        let id: [u8; 4] = data[pos..pos + 4].try_into().unwrap();
+        let len = riff_size(&data[pos + 4..pos + 8], true);
+        let body_range = pos
+            .checked_add(8)
+            .and_then(|start| start.checked_add(len).map(|end| (start, end)))
+            .filter(|(_, end)| *end <= limit);
+        let Some((body_start, body_end)) = body_range else {
+            if strict {
+                return Err(aiff_invalid(format!(
+                    "AIFF chunk {} declares {len} bytes past the end of the file; \
+                     refusing to rewrite a truncated/streaming AIFF",
+                    riff_id_label(&id)
+                )));
+            }
+            break;
+        };
+        chunks.push(RiffChunk {
+            id,
+            body: data[body_start..body_end].to_vec(),
+        });
+        if chunks.len() > 100_000 {
+            return Err(aiff_invalid("implausible AIFF chunk count"));
+        }
+        pos = body_end + (len % 2);
+        if pos > limit {
+            pos = limit;
+        }
+    }
+    Ok(AiffFile {
+        form_type: data[8..12].try_into().unwrap(),
+        chunks,
+        trailing: data[pos..].to_vec(),
+        outside_form_len: form_end.map(|end| data.len() - end).unwrap_or(0),
+    })
+}
+
+fn write_aiff(aiff: &AiffFile) -> PropertiesResult<Vec<u8>> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"FORM");
+    out.extend_from_slice(&[0; 4]); // FORM size, filled below
+    out.extend_from_slice(&aiff.form_type);
+    for chunk in &aiff.chunks {
+        out.extend_from_slice(&chunk.id);
+        out.extend_from_slice(&(chunk.body.len() as u32).to_be_bytes());
+        out.extend_from_slice(&chunk.body);
+        if chunk.body.len() % 2 == 1 {
+            out.push(0);
+        }
+    }
+    out.extend_from_slice(&aiff.trailing);
+    let form_len = out.len() - 8 - aiff.outside_form_len;
+    if form_len > u32::MAX as usize {
+        return Err(aiff_invalid("AIFF file too large for FORM size field"));
+    }
+    out[4..8].copy_from_slice(&(form_len as u32).to_be_bytes());
+    Ok(out)
+}
+
+/// The native text chunk carrying a field, if any. Album,
+/// Year, Track, Genre and Composer have none.
+fn aiff_native_chunk(field: TagField) -> Option<&'static [u8; 4]> {
+    match field {
+        TagField::Title => Some(b"NAME"),
+        TagField::Artist => Some(b"AUTH"),
+        TagField::Comment => Some(b"ANNO"),
+        _ => None,
+    }
+}
+
+fn aiff_chunk_field(id: &[u8; 4]) -> Option<TagField> {
+    match id {
+        b"NAME" => Some(TagField::Title),
+        b"AUTH" => Some(TagField::Artist),
+        b"ANNO" => Some(TagField::Comment),
+        _ => None,
+    }
+}
+
+fn aiff_is_id3(chunk: &RiffChunk) -> bool {
+    &chunk.id == b"ID3 " || &chunk.id == b"id3 "
+}
+
+fn aiff_chunk_fields(aiff: &AiffFile) -> Vec<(TagField, String)> {
+    let mut fields: Vec<(TagField, String)> = Vec::new();
+    for chunk in &aiff.chunks {
+        if let Some(field) = aiff_chunk_field(&chunk.id) {
+            if fields.iter().any(|(f, _)| *f == field) {
+                continue;
+            }
+            // Same decode as RIFF INFO: UTF-8 wins, legacy
+            // bytes fall back to Windows-1252.
+            let value = decode_riff_info_text(&chunk.body);
+            if !value.is_empty() {
+                fields.push((field, value));
+            }
+        }
+    }
+    // Embedded ID3 fills only the fields the text chunks
+    // lack; every copy is consulted in order.
+    for chunk in aiff.chunks.iter().filter(|c| aiff_is_id3(c)) {
+        if chunk.body.starts_with(b"ID3") {
+            if let Ok(tags) = read_id3_tags(&chunk.body) {
+                for (field, value) in tags.fields {
+                    if !fields.iter().any(|(f, _)| *f == field) {
+                        fields.push((field, value));
+                    }
+                }
+            }
+        }
+    }
+    fields
+}
+
+fn read_aiff_tags(data: &[u8]) -> PropertiesResult<TagSet> {
+    let aiff = parse_aiff(data, false)?;
+    Ok(TagSet {
+        format: TagFormat::Aiff,
+        fields: aiff_chunk_fields(&aiff),
+    })
+}
+
+/// Lenient tag fields for the preview pane: whole chunks from
+/// a bounded head scan only, never an error.
+pub(crate) fn aiff_tag_fields(data: &[u8]) -> Vec<(TagField, String)> {
+    let head = &data[..data.len().min(4 * 1024 * 1024)];
+    match parse_aiff(head, false) {
+        Ok(aiff) => aiff_chunk_fields(&aiff),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn edit_aiff(data: &[u8], edits: &[TagEdit]) -> PropertiesResult<Vec<u8>> {
+    let mut aiff = parse_aiff(data, true)?;
+    let has_id3 = aiff.chunks.iter().any(aiff_is_id3);
+    if !has_id3 {
+        let unrepresentable: Vec<&str> = edits
+            .iter()
+            .filter(|e| aiff_native_chunk(e.field).is_none())
+            .map(|e| e.field.label())
+            .collect();
+        if !unrepresentable.is_empty() {
+            return Err(PropertiesError::Unsupported(format!(
+                "AIFF/AIFC has no native {} chunk and no embedded ID3 chunk \
+                 to carry it; refusing to drop the edit",
+                unrepresentable.join("/")
+            )));
+        }
+    }
+    // Sync every embedded ID3 copy first: a garbage copy
+    // refuses before any native chunk is touched, and fields
+    // with no native chunk live only there.
+    sync_embedded_id3(&mut aiff.chunks, edits, aiff_is_id3, "AIFF")?;
+    for edit in edits {
+        let Some(native) = aiff_native_chunk(edit.field) else {
+            continue;
+        };
+        // Drop every copy of the edited field's chunk so a
+        // stale duplicate cannot resurrect the old value;
+        // unedited duplicates (e.g. several ANNO) stay.
+        let first_pos = aiff.chunks.iter().position(|c| &c.id == native);
+        aiff.chunks.retain(|c| &c.id != native);
+        if let Some(value) = &edit.value {
+            let chunk = RiffChunk {
+                id: *native,
+                body: value.clone().into_bytes(),
+            };
+            let at = match first_pos {
+                Some(i) => i.min(aiff.chunks.len()),
+                None => aiff
+                    .chunks
+                    .iter()
+                    .position(|c| &c.id == b"SSND")
+                    .unwrap_or(aiff.chunks.len()),
+            };
+            aiff.chunks.insert(at, chunk);
+        }
+    }
+    write_aiff(&aiff)
+}
+
+fn strip_aiff(
+    data: &[u8],
+    options: StripOptions,
+    removed: &mut Vec<String>,
+) -> PropertiesResult<Vec<u8>> {
+    if !options.all_tags && !options.comments {
+        // EXIF does not live in AIFF; honest no-op.
+        return Ok(data.to_vec());
+    }
+    let mut aiff = parse_aiff(data, true)?;
+    if options.all_tags {
+        // NAME/AUTH/ANNO/(c) /ID3 go; COMM/SSND and every
+        // other chunk (incl. COMT timestamped comments, a
+        // documented remainder) stay byte-exact.
+        for (id, name) in [
+            (b"NAME", "AIFF NAME (title) chunk"),
+            (b"AUTH", "AIFF AUTH (author) chunk"),
+            (b"ANNO", "AIFF ANNO (annotation) chunk"),
+            (b"(c) ", "AIFF (c) (copyright) chunk"),
+        ] {
+            if aiff.chunks.iter().any(|c| &c.id == id) {
+                removed.push(name.to_string());
+            }
+        }
+        let had_id3 = aiff.chunks.iter().any(aiff_is_id3);
+        if had_id3 {
+            removed.push("AIFF ID3 chunk".to_string());
+        }
+        if removed.is_empty() {
+            return Ok(data.to_vec());
+        }
+        aiff.chunks
+            .retain(|c| !matches!(&c.id, b"NAME" | b"AUTH" | b"ANNO" | b"(c) ") && !aiff_is_id3(c));
+        return write_aiff(&aiff);
+    }
+    // Comments only: every ANNO chunk plus the embedded ID3
+    // comment in every copy (a garbage copy that cannot be
+    // checked refuses by name via the sync).
+    let mut changed = false;
+    if aiff.chunks.iter().any(|c| &c.id == b"ANNO") {
+        aiff.chunks.retain(|c| &c.id != b"ANNO");
+        removed.push("AIFF ANNO (annotation) chunk".to_string());
+        changed = true;
+    }
+    let id3_chunks: Vec<&RiffChunk> = aiff.chunks.iter().filter(|c| aiff_is_id3(c)).collect();
+    let had_comment = id3_chunks.iter().any(|chunk| {
+        chunk.body.starts_with(b"ID3")
+            && read_id3_tags(&chunk.body)
+                .map(|t| t.get(TagField::Comment).is_some())
+                .unwrap_or(false)
+    });
+    let has_garbage_id3 = id3_chunks
+        .iter()
+        .any(|chunk| !chunk.body.starts_with(b"ID3"));
+    if had_comment || has_garbage_id3 {
+        sync_embedded_id3(
+            &mut aiff.chunks,
+            &[TagEdit::remove(TagField::Comment)],
+            aiff_is_id3,
+            "AIFF",
+        )?;
+        if had_comment {
+            removed.push("AIFF ID3 comment frame".to_string());
+            changed = true;
+        }
+    }
+    if !changed {
+        return Ok(data.to_vec());
+    }
+    write_aiff(&aiff)
+}
+
+// --- AVI (RIFF LIST INFO) --------------------------------------------------
+//
+// AVI files had no editable metadata either, while the other
+// video container (MP4/MOV) was editable. The native tag
+// container is the same `LIST INFO` as WAV (same codes and
+// read aliases), consolidated into one list inserted before
+// `movi` on rewrite; every other chunk (`hdrl`/`avih`/`strl`,
+// `movi` frames, `JUNK`, unknown chunks) is preserved
+// byte-exact and bytes past a sane declared RIFF end are
+// carried verbatim. Moving `movi` is the hazard: `idx1`
+// entries carry chunk offsets in one of two dialects —
+// absolute file offsets, or offsets relative to the `movi`
+// list — and the file does not say which. When a rewrite
+// moves `movi`, every entry is validated against the actual
+// chunk ids in the original bytes under both readings:
+// all-absolute shifts by the movi delta, all-relative is
+// left alone, and ambiguous, mixed, unvalidatable or
+// over-cap indexes refuse the rewrite by name rather than
+// guessing. An `idx1` past the declared RIFF end sits in
+// the verbatim trailing bytes where that validation cannot
+// reach it, so a rewrite that would move `movi` refuses
+// instead. OpenDML files (`indx` super-indexes, `ix##`
+// index chunks, `LIST odml`, appended `RIFF AVIX` segments)
+// carry further absolute offsets this editor does not
+// rewrite, so their rewrites refuse by name — as do files
+// whose header lists the OpenDML scan cannot walk to the
+// end, since a marker could hide past where it stopped;
+// reads stay lenient and surface the INFO tags.
+
+struct AviFile {
+    chunks: Vec<RiffChunk>,
+    trailing: Vec<u8>,
+    outside_riff_len: usize,
+}
+
+/// Cap on `idx1` entries validated on a rewrite that moves
+/// `movi`; past it the honest answer is refusal, not an
+/// unbounded validation walk over a hostile index.
+const MAX_AVI_IDX_ENTRIES: usize = 4_000_000;
+
+fn avi_invalid(msg: impl Into<String>) -> PropertiesError {
+    PropertiesError::Invalid(msg.into())
+}
+
+fn parse_avi(data: &[u8], strict: bool) -> PropertiesResult<AviFile> {
+    if data.len() < 12 || !data.starts_with(b"RIFF") || &data[8..12] != b"AVI " {
+        return Err(avi_invalid("not an AVI (RIFF AVI) file"));
+    }
+    let declared = riff_size(&data[4..8], false);
+    let riff_end = 8usize
+        .checked_add(declared)
+        .filter(|end| declared >= 4 && *end <= data.len());
+    let limit = riff_end.unwrap_or(data.len());
+    let mut chunks = Vec::new();
+    let mut pos = 12usize;
+    while pos + 8 <= limit {
+        let id: [u8; 4] = data[pos..pos + 4].try_into().unwrap();
+        let len = riff_size(&data[pos + 4..pos + 8], false);
+        let body_range = pos
+            .checked_add(8)
+            .and_then(|start| start.checked_add(len).map(|end| (start, end)))
+            .filter(|(_, end)| *end <= limit);
+        let Some((body_start, body_end)) = body_range else {
+            if strict {
+                return Err(avi_invalid(format!(
+                    "AVI chunk {} declares {len} bytes past the end of the file; \
+                     refusing to rewrite a truncated/streaming AVI",
+                    riff_id_label(&id)
+                )));
+            }
+            break;
+        };
+        chunks.push(RiffChunk {
+            id,
+            body: data[body_start..body_end].to_vec(),
+        });
+        if chunks.len() > 100_000 {
+            return Err(avi_invalid("implausible AVI chunk count"));
+        }
+        pos = body_end + (len % 2);
+        if pos > limit {
+            pos = limit;
+        }
+    }
+    Ok(AviFile {
+        chunks,
+        trailing: data[pos..].to_vec(),
+        outside_riff_len: riff_end.map(|end| data.len() - end).unwrap_or(0),
+    })
+}
+
+fn write_avi(avi: &AviFile) -> PropertiesResult<Vec<u8>> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&[0; 4]); // RIFF size, filled below
+    out.extend_from_slice(b"AVI ");
+    for chunk in &avi.chunks {
+        out.extend_from_slice(&chunk.id);
+        out.extend_from_slice(&(chunk.body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&chunk.body);
+        if chunk.body.len() % 2 == 1 {
+            out.push(0);
+        }
+    }
+    out.extend_from_slice(&avi.trailing);
+    let riff_len = out.len() - 8 - avi.outside_riff_len;
+    if riff_len > u32::MAX as usize {
+        return Err(avi_invalid("AVI file too large for RIFF size field"));
+    }
+    out[4..8].copy_from_slice(&(riff_len as u32).to_le_bytes());
+    Ok(out)
+}
+
+fn avi_is_movi(chunk: &RiffChunk) -> bool {
+    &chunk.id == b"LIST" && chunk.body.starts_with(b"movi")
+}
+
+/// Byte offset of a top-level chunk's header in the written
+/// file (chunks are contiguous from offset 12).
+fn avi_chunk_offset(chunks: &[RiffChunk], index: usize) -> usize {
+    12 + chunks[..index]
+        .iter()
+        .map(|c| 8 + c.body.len() + (c.body.len() % 2))
+        .sum::<usize>()
+}
+
+/// Outcome of the OpenDML scan when it does not prove the
+/// header lists marker-free: either a marker was found, or
+/// the scan could not complete. Both refuse a rewrite —
+/// an incomplete scan must never read as "no marker",
+/// because a marker hiding past the point where the scan
+/// gave up would be left with stale absolute offsets when
+/// `movi` moves.
+enum AviOpendmlScan {
+    Marker(String),
+    Incomplete(&'static str),
+}
+
+/// The OpenDML marker a rewrite must refuse on, if present:
+/// `indx` (inside `hdrl`/`strl`), `ix##` index chunks, a
+/// `LIST odml`, or an appended `RIFF AVIX` segment (which
+/// sits past the declared RIFF end, in the trailing bytes,
+/// or surfaces as a nested `RIFF` chunk when the declared
+/// size covers it). Markers past the declared RIFF end are
+/// judged on a chunk walk starting at that end — the last
+/// `outside_riff_len` trailing bytes — never at the start
+/// of `trailing`, which can hold sub-chunk leftover bytes
+/// from inside the container that must not shield an
+/// appended segment. `None` only when the scan walked every
+/// header list to its end and found no marker; a scan cut
+/// short by the depth/count caps or a subchunk declaring
+/// bytes past its list body reports `Incomplete` instead.
+fn avi_opendml_marker(avi: &AviFile) -> Option<AviOpendmlScan> {
+    fn is_ix(id: &[u8; 4]) -> bool {
+        &id[..2] == b"ix" && id[2].is_ascii_digit() && id[3].is_ascii_digit()
+    }
+    fn scan_list(body: &[u8], depth: usize) -> Option<AviOpendmlScan> {
+        // body starts with the list type; subchunks follow.
+        if depth > 4 {
+            return Some(AviOpendmlScan::Incomplete(
+                "header lists nested past the scan depth",
+            ));
+        }
+        let mut pos = 4usize;
+        let mut count = 0usize;
+        while pos + 8 <= body.len() {
+            count += 1;
+            if count > 100_000 {
+                return Some(AviOpendmlScan::Incomplete(
+                    "more than 100,000 subchunks in a header list",
+                ));
+            }
+            let id: [u8; 4] = body[pos..pos + 4].try_into().unwrap();
+            let len = riff_size(&body[pos + 4..pos + 8], false);
+            let Some(end) = pos
+                .checked_add(8)
+                .and_then(|start| start.checked_add(len))
+                .filter(|end| *end <= body.len())
+            else {
+                return Some(AviOpendmlScan::Incomplete(
+                    "a header subchunk declares bytes past its list body",
+                ));
+            };
+            if &id == b"indx" || is_ix(&id) {
+                return Some(AviOpendmlScan::Marker(riff_id_label(&id)));
+            }
+            if &id == b"LIST" && body[pos + 8..end].starts_with(b"odml") {
+                return Some(AviOpendmlScan::Marker("odml".to_string()));
+            }
+            if &id == b"LIST" {
+                if let Some(scan) = scan_list(&body[pos + 8..end], depth + 1) {
+                    return Some(scan);
+                }
+            }
+            pos = end + (len % 2);
+            if pos > body.len() {
+                pos = body.len();
+            }
+        }
+        None
+    }
+    for chunk in &avi.chunks {
+        if &chunk.id == b"indx" || is_ix(&chunk.id) {
+            return Some(AviOpendmlScan::Marker(riff_id_label(&chunk.id)));
+        }
+        if &chunk.id == b"RIFF" && chunk.body.starts_with(b"AVIX") {
+            return Some(AviOpendmlScan::Marker("AVIX".to_string()));
+        }
+        if &chunk.id == b"LIST" {
+            if chunk.body.starts_with(b"odml") {
+                return Some(AviOpendmlScan::Marker("odml".to_string()));
+            }
+            // The header lists are where `indx` lives; the
+            // `movi` frame list is not scanned (frame ids are
+            // not index markers, and it can be huge).
+            if chunk.body.starts_with(b"hdrl") {
+                if let Some(scan) = scan_list(&chunk.body, 0) {
+                    return Some(scan);
+                }
+            }
+        }
+    }
+    // Past the declared RIFF end, walk whole chunks from
+    // that end (the last `outside_riff_len` trailing
+    // bytes): `trailing` may start with sub-chunk leftover
+    // bytes from inside the container, and no leftover
+    // length may shield an appended `RIFF AVIX` segment —
+    // or a chunk-shaped `indx`/`ix##`/`LIST odml` index —
+    // sitting in the canonical second-segment position.
+    let Some(mut pos) = avi.trailing.len().checked_sub(avi.outside_riff_len) else {
+        return Some(AviOpendmlScan::Incomplete(
+            "trailing bytes shorter than the span past the declared RIFF end",
+        ));
+    };
+    while pos + 8 <= avi.trailing.len() {
+        let id: [u8; 4] = avi.trailing[pos..pos + 4].try_into().unwrap();
+        let len = riff_size(&avi.trailing[pos + 4..pos + 8], false);
+        if &id == b"indx" || is_ix(&id) {
+            return Some(AviOpendmlScan::Marker(riff_id_label(&id)));
+        }
+        if &id == b"RIFF" && avi.trailing.get(pos + 8..pos + 12) == Some(&b"AVIX"[..]) {
+            return Some(AviOpendmlScan::Marker("AVIX".to_string()));
+        }
+        if &id == b"LIST" && avi.trailing.get(pos + 8..pos + 12) == Some(&b"odml"[..]) {
+            return Some(AviOpendmlScan::Marker("odml".to_string()));
+        }
+        let Some(end) = pos
+            .checked_add(8)
+            .and_then(|start| start.checked_add(len))
+            .filter(|end| *end <= avi.trailing.len())
+        else {
+            break;
+        };
+        pos = end + (len % 2);
+        if pos > avi.trailing.len() {
+            pos = avi.trailing.len();
+        }
+    }
+    None
+}
+
+fn avi_refuse_opendml(avi: &AviFile) -> PropertiesResult<()> {
+    match avi_opendml_marker(avi) {
+        Some(AviOpendmlScan::Marker(marker)) => Err(PropertiesError::Unsupported(format!(
+            "OpenDML AVI ({marker} index) tag rewriting is not supported; \
+             refusing to rewrite"
+        ))),
+        Some(AviOpendmlScan::Incomplete(reason)) => Err(PropertiesError::Unsupported(format!(
+            "OpenDML AVI check incomplete ({reason}); refusing to rewrite \
+             an AVI whose header lists could not be proven free of an \
+             OpenDML index"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Whether a chunk-shaped `idx1` with entries sits past the
+/// declared RIFF end. Such an index lands in `trailing`,
+/// not `chunks`, so the in-container validation never sees
+/// it, yet its entries can carry absolute offsets into the
+/// part of the file a rewrite moves. The walk starts at
+/// the declared RIFF end (the last `outside_riff_len`
+/// trailing bytes) and follows whole chunks from there; an
+/// `idx1` header on that walk counts even when its declared
+/// body is truncated or not a whole number of entries,
+/// while an empty `idx1` carries no offsets and does not.
+/// A strongly chunk-shaped `idx1` displaced behind
+/// non-chunk trailing bytes (whole 16-byte entries that
+/// fit, first entry id alphanumeric) counts too, since a
+/// player scanning the trailer could still find it.
+fn avi_trailing_idx1(avi: &AviFile) -> bool {
+    let Some(start) = avi.trailing.len().checked_sub(avi.outside_riff_len) else {
+        return false;
+    };
+    let mut pos = start;
+    while pos + 8 <= avi.trailing.len() {
+        let id: [u8; 4] = avi.trailing[pos..pos + 4].try_into().unwrap();
+        let len = riff_size(&avi.trailing[pos + 4..pos + 8], false);
+        if &id == b"idx1" && len > 0 {
+            return true;
+        }
+        let Some(end) = pos
+            .checked_add(8)
+            .and_then(|start| start.checked_add(len))
+            .filter(|end| *end <= avi.trailing.len())
+        else {
+            break;
+        };
+        pos = end + (len % 2);
+        if pos > avi.trailing.len() {
+            pos = avi.trailing.len();
+        }
+    }
+    let region = &avi.trailing[start..];
+    region.windows(8).enumerate().any(|(at, header)| {
+        if &header[..4] != b"idx1" {
+            return false;
+        }
+        let len = riff_size(&header[4..8], false);
+        len > 0
+            && len % 16 == 0
+            && len <= region.len()
+            && at + 8 + len <= region.len()
+            && region[at + 8..at + 12]
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric())
+    })
+}
+
+fn avi_fields(avi: &AviFile) -> Vec<(TagField, String)> {
+    let mut fields: Vec<(TagField, String)> = Vec::new();
+    if let Ok(entries) = riff_info_entries(&avi.chunks, false, false, "AVI") {
+        for (code, body) in &entries {
+            if let Some(field) = TagField::from_riff_info_code(code) {
+                if fields.iter().any(|(f, _)| *f == field) {
+                    continue;
+                }
+                let value = decode_riff_info_text(body);
+                if !value.is_empty() {
+                    fields.push((field, value));
+                }
+            }
+        }
+    }
+    fields
+}
+
+fn read_avi_tags(data: &[u8]) -> PropertiesResult<TagSet> {
+    let avi = parse_avi(data, false)?;
+    Ok(TagSet {
+        format: TagFormat::Avi,
+        fields: avi_fields(&avi),
+    })
+}
+
+/// Lenient tag fields for the preview pane.
+pub(crate) fn avi_tag_fields(data: &[u8]) -> Vec<(TagField, String)> {
+    let head = &data[..data.len().min(4 * 1024 * 1024)];
+    match parse_avi(head, false) {
+        Ok(avi) => avi_fields(&avi),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Replace every `LIST INFO` chunk with one consolidated
+/// list holding `entries` (or none when empty), inserted
+/// before `movi` (else before `idx1`, else at the end).
+fn avi_set_info(avi: &mut AviFile, entries: &[([u8; 4], Vec<u8>)]) {
+    avi.chunks.retain(|c| !wav_is_info(c));
+    if entries.is_empty() {
+        return;
+    }
+    let at = avi
+        .chunks
+        .iter()
+        .position(avi_is_movi)
+        .or_else(|| avi.chunks.iter().position(|c| &c.id == b"idx1"))
+        .unwrap_or(avi.chunks.len());
+    avi.chunks.insert(at, build_info_chunk(entries, false));
+}
+
+/// Validate every `idx1` entry offset against the chunk ids
+/// in the original bytes and, for the all-absolute dialect,
+/// shift offsets by the movi delta. `movi_header` is the
+/// original offset of the `movi` LIST header and `movi_end`
+/// the end of its body; an entry validates under a reading
+/// only when the target lands on a chunk header inside
+/// `movi` whose id equals the entry's. Relative readings
+/// (from the `movi` fourcc, or from the first frame chunk)
+/// both leave offsets unchanged when `movi` moves.
+fn avi_shift_idx1(
+    original: &[u8],
+    chunks: &mut [RiffChunk],
+    movi_header: usize,
+    movi_end: usize,
+    delta: i64,
+    cap: usize,
+) -> PropertiesResult<()> {
+    // Classify every idx1 copy before mutating any of them.
+    let mut plans: Vec<Option<Vec<u32>>> = Vec::with_capacity(chunks.len());
+    for chunk in chunks.iter() {
+        if &chunk.id != b"idx1" {
+            plans.push(None);
+            continue;
+        }
+        if chunk.body.len() % 16 != 0 {
+            return Err(avi_invalid(
+                "AVI idx1 chunk is not a whole number of 16-byte entries; \
+                 refusing to rewrite",
+            ));
+        }
+        let count = chunk.body.len() / 16;
+        if count > cap {
+            return Err(avi_invalid(format!(
+                "AVI idx1 holds {count} entries, over the {cap} rewrite cap; \
+                 refusing to rewrite"
+            )));
+        }
+        let first_frame = movi_header + 12;
+        let fourcc = movi_header + 8;
+        let validates = |target: usize, ckid: &[u8]| -> bool {
+            target >= first_frame
+                && target + 4 <= movi_end
+                && original.get(target..target + 4) == Some(ckid)
+        };
+        let mut absolute: Option<bool> = None;
+        let mut offsets = Vec::with_capacity(count);
+        for entry in chunk.body.chunks_exact(16) {
+            let ckid = &entry[..4];
+            let offset = u32::from_le_bytes(entry[8..12].try_into().unwrap()) as usize;
+            let abs_ok = validates(offset, ckid);
+            let rel_ok = validates(fourcc.saturating_add(offset), ckid)
+                || validates(first_frame.saturating_add(offset), ckid);
+            let entry_absolute = match (abs_ok, rel_ok) {
+                (true, false) => true,
+                (false, true) => false,
+                (true, true) => {
+                    return Err(avi_invalid(format!(
+                        "AVI idx1 entry for chunk {} validates as both an absolute \
+                         and a movi-relative offset; refusing to guess",
+                        riff_id_label(ckid.try_into().unwrap())
+                    )));
+                }
+                (false, false) => {
+                    return Err(avi_invalid(format!(
+                        "AVI idx1 entry for chunk {} does not point at a chunk \
+                         with that id under either offset reading; \
+                         refusing to rewrite",
+                        riff_id_label(ckid.try_into().unwrap())
+                    )));
+                }
+            };
+            match absolute {
+                None => absolute = Some(entry_absolute),
+                Some(prev) if prev != entry_absolute => {
+                    return Err(avi_invalid(
+                        "AVI idx1 mixes absolute and movi-relative offsets; \
+                         refusing to rewrite",
+                    ));
+                }
+                _ => {}
+            }
+            offsets.push(offset as u32);
+        }
+        plans.push(Some(if absolute == Some(true) {
+            let mut shifted = Vec::with_capacity(offsets.len());
+            for offset in offsets {
+                let new = offset as i64 + delta;
+                if new < 0 || new > u32::MAX as i64 {
+                    return Err(avi_invalid(
+                        "AVI idx1 offset would overflow when shifted; \
+                         refusing to rewrite",
+                    ));
+                }
+                shifted.push(new as u32);
+            }
+            shifted
+        } else {
+            offsets
+        }));
+    }
+    for (chunk, plan) in chunks.iter_mut().zip(plans) {
+        if let Some(offsets) = plan {
+            for (entry, offset) in chunk.body.chunks_exact_mut(16).zip(offsets) {
+                entry[8..12].copy_from_slice(&offset.to_le_bytes());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Shared AVI rewrite over the caller's single strict
+/// parse: OpenDML refusal, INFO consolidation before
+/// `movi`, then `idx1` validation / shifting when `movi`
+/// actually moved. `entries` is the full new INFO entry
+/// list; `data` is the original bytes, kept only so `idx1`
+/// offsets can be validated against the chunk ids they
+/// pointed at before the move. Taking the parsed file by
+/// value keeps peak memory at input + one parse + output
+/// instead of holding two full parses at once.
+fn avi_rewrite(
+    data: &[u8],
+    mut avi: AviFile,
+    entries: &[([u8; 4], Vec<u8>)],
+) -> PropertiesResult<Vec<u8>> {
+    avi_refuse_opendml(&avi)?;
+    let movi_count = avi.chunks.iter().filter(|c| avi_is_movi(c)).count();
+    if movi_count > 1 {
+        return Err(PropertiesError::Unsupported(
+            "AVI with more than one movi list; refusing to rewrite".to_string(),
+        ));
+    }
+    let old_movi = avi.chunks.iter().position(avi_is_movi).map(|i| {
+        let header = avi_chunk_offset(&avi.chunks, i);
+        (header, header + 8 + avi.chunks[i].body.len())
+    });
+    let trailing_idx1 = avi_trailing_idx1(&avi);
+    avi_set_info(&mut avi, entries);
+    if let Some((old_header, old_end)) = old_movi {
+        let new_index = avi.chunks.iter().position(avi_is_movi).unwrap();
+        let new_header = avi_chunk_offset(&avi.chunks, new_index);
+        let delta = new_header as i64 - old_header as i64;
+        if delta != 0 {
+            if trailing_idx1 {
+                // An index past the declared RIFF end is
+                // carried verbatim in the trailing bytes;
+                // moving `movi` would leave its absolute
+                // offsets pointing at the wrong bytes, and
+                // it is outside the container this editor
+                // validates, so refuse rather than guess.
+                return Err(avi_invalid(
+                    "AVI idx1 index past the declared RIFF end; \
+                     refusing to rewrite a file whose movi list would move",
+                ));
+            }
+            avi_shift_idx1(
+                data,
+                &mut avi.chunks,
+                old_header,
+                old_end,
+                delta,
+                MAX_AVI_IDX_ENTRIES,
+            )?;
+        }
+    } else if trailing_idx1
+        || avi
+            .chunks
+            .iter()
+            .any(|c| &c.id == b"idx1" && c.body.len() >= 16)
+    {
+        // An index with no movi to validate against: moving
+        // bytes before it could silently break absolute
+        // offsets, so refuse rather than guess.
+        return Err(avi_invalid(
+            "AVI idx1 index without a movi list; refusing to rewrite",
+        ));
+    }
+    write_avi(&avi)
+}
+
+fn edit_avi(data: &[u8], edits: &[TagEdit]) -> PropertiesResult<Vec<u8>> {
+    let avi = parse_avi(data, true)?;
+    avi_refuse_opendml(&avi)?;
+    let mut entries = riff_info_entries(&avi.chunks, false, true, "AVI")?;
+    for edit in edits {
+        entries.retain(|(code, _)| TagField::from_riff_info_code(code) != Some(edit.field));
+        if let Some(value) = &edit.value {
+            let mut body = value.clone().into_bytes();
+            body.push(0); // INFO strings are NUL-terminated
+            entries.push((*edit.field.riff_info_code(), body));
+        }
+    }
+    avi_rewrite(data, avi, &entries)
+}
+
+fn strip_avi(
+    data: &[u8],
+    options: StripOptions,
+    removed: &mut Vec<String>,
+) -> PropertiesResult<Vec<u8>> {
+    if !options.all_tags && !options.comments {
+        // EXIF does not live in AVI; honest no-op.
+        return Ok(data.to_vec());
+    }
+    let avi = parse_avi(data, true)?;
+    avi_refuse_opendml(&avi)?;
+    let entries = riff_info_entries(&avi.chunks, false, true, "AVI")?;
+    if options.all_tags {
+        if !avi.chunks.iter().any(wav_is_info) {
+            return Ok(data.to_vec());
+        }
+        removed.push(format!("AVI RIFF INFO list ({} entries)", entries.len()));
+        return avi_rewrite(data, avi, &[]);
+    }
+    // Comments only: the INFO comment entry.
+    let kept: Vec<([u8; 4], Vec<u8>)> = entries
+        .iter()
+        .filter(|(code, _)| TagField::from_riff_info_code(code) != Some(TagField::Comment))
+        .cloned()
+        .collect();
+    if kept.len() == entries.len() {
+        return Ok(data.to_vec());
+    }
+    removed.push("AVI RIFF INFO comment (ICMT)".to_string());
+    avi_rewrite(data, avi, &kept)
 }
 
 // --- PNG -------------------------------------------------------------------
@@ -7326,9 +8290,11 @@ pub fn read_tags_from_bytes(data: &[u8]) -> PropertiesResult<TagSet> {
         Some(TagFormat::Pdf) => read_pdf_tags(data),
         Some(TagFormat::OggVorbis) | Some(TagFormat::OggOpus) => read_ogg_tags(data),
         Some(TagFormat::Wav) => read_wav_tags(data),
+        Some(TagFormat::Aiff) => read_aiff_tags(data),
+        Some(TagFormat::Avi) => read_avi_tags(data),
         Some(TagFormat::Mp4) => crate::mp4_tags::read_mp4_tags(data),
         None => Err(PropertiesError::Unsupported(
-            "no editable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF/Ogg Vorbis/Ogg Opus/WAV/MP4 only)"
+            "no editable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF/Ogg Vorbis/Ogg Opus/WAV/AIFF/AVI/MP4 only)"
                 .to_string(),
         )),
     }
@@ -7345,7 +8311,7 @@ pub fn edit_tags(
     let (data, meta) = read_for_tag_edit(path)?;
     let format = detect_tag_format(&data).ok_or_else(|| {
         PropertiesError::Unsupported(
-            "no editable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF/Ogg Vorbis/Ogg Opus/WAV/MP4 only)"
+            "no editable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF/Ogg Vorbis/Ogg Opus/WAV/AIFF/AVI/MP4 only)"
                 .to_string(),
         )
     })?;
@@ -7357,6 +8323,8 @@ pub fn edit_tags(
         TagFormat::Pdf => edit_pdf(&data, &edits)?,
         TagFormat::OggVorbis | TagFormat::OggOpus => edit_ogg(&data, &edits)?,
         TagFormat::Wav => edit_wav(&data, &edits)?,
+        TagFormat::Aiff => edit_aiff(&data, &edits)?,
+        TagFormat::Avi => edit_avi(&data, &edits)?,
         TagFormat::Mp4 => crate::mp4_tags::edit_mp4(&data, &edits)?,
     };
     let bytes_before = data.len() as u64;
@@ -7426,7 +8394,7 @@ pub fn strip_metadata(
     let (data, meta) = read_for_tag_edit(path)?;
     let format = detect_tag_format(&data).ok_or_else(|| {
         PropertiesError::Unsupported(
-            "no strippable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF/Ogg Vorbis/Ogg Opus/WAV/MP4 only)"
+            "no strippable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF/Ogg Vorbis/Ogg Opus/WAV/AIFF/AVI/MP4 only)"
                 .to_string(),
         )
     })?;
@@ -7571,6 +8539,8 @@ pub fn strip_metadata(
         TagFormat::Pdf => strip_pdf(&data, options, &mut removed)?,
         TagFormat::OggVorbis | TagFormat::OggOpus => strip_ogg(&data, options, &mut removed)?,
         TagFormat::Wav => strip_wav(&data, options, &mut removed)?,
+        TagFormat::Aiff => strip_aiff(&data, options, &mut removed)?,
+        TagFormat::Avi => strip_avi(&data, options, &mut removed)?,
         TagFormat::Mp4 => crate::mp4_tags::strip_mp4(&data, options, &mut removed)?,
     };
     let bytes_before = data.len() as u64;
@@ -9201,6 +10171,1476 @@ mod tests {
         assert_eq!(riff_id_label(b"data"), "data");
         let hostile = riff_id_label(&[0x1B, b'[', b'3', b'1']);
         assert!(!hostile.contains('\u{1B}'), "ESC must not echo: {hostile}");
+    }
+
+    fn aiff_chunk(id: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(id);
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        out.extend_from_slice(body);
+        if body.len() % 2 == 1 {
+            out.push(0);
+        }
+        out
+    }
+
+    fn aiff_comm_chunk() -> Vec<u8> {
+        let mut comm = Vec::new();
+        comm.extend_from_slice(&2i16.to_be_bytes()); // stereo
+        comm.extend_from_slice(&44100u32.to_be_bytes()); // sample frames
+        comm.extend_from_slice(&16i16.to_be_bytes()); // bit depth
+                                                      // 44100 Hz as an 80-bit extended float.
+        comm.extend_from_slice(&[0x40, 0x0E, 0xAC, 0x44, 0, 0, 0, 0, 0, 0]);
+        aiff_chunk(b"COMM", &comm)
+    }
+
+    fn aiff_wrap(form_type: &[u8; 4], chunks: &[Vec<u8>], trailing: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"FORM");
+        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(form_type);
+        for chunk in chunks {
+            out.extend_from_slice(chunk);
+        }
+        // Declared FORM size excludes the trailing bytes.
+        let size = (out.len() - 8) as u32;
+        out[4..8].copy_from_slice(&size.to_be_bytes());
+        out.extend_from_slice(trailing);
+        out
+    }
+
+    fn aiff_ssnd_chunk() -> Vec<u8> {
+        let mut body = vec![0u8; 8]; // offset + block size
+        body.extend_from_slice(&[0xAA; 101]);
+        aiff_chunk(b"SSND", &body)
+    }
+
+    fn aiff_fixture() -> Vec<u8> {
+        let id3 = edit_id3(
+            &[],
+            &[
+                TagEdit::set(TagField::Title, "ID3 Title"),
+                TagEdit::set(TagField::Album, "ID3 Album"),
+                TagEdit::set(TagField::Genre, "ID3 Genre"),
+                TagEdit::set(TagField::Comment, "id3 secret"),
+            ],
+        )
+        .unwrap();
+        aiff_wrap(
+            b"AIFF",
+            &[
+                aiff_comm_chunk(),
+                aiff_chunk(b"NAME", b"Old Title"),
+                aiff_chunk(b"AUTH", b"Caf\xe9 Singer"),
+                aiff_chunk(b"ANNO", b"old note"),
+                aiff_chunk(b"(c) ", b"2026 Someone"),
+                aiff_chunk(b"APPL", b"keepme!"),
+                aiff_chunk(b"ID3 ", &id3),
+                aiff_ssnd_chunk(),
+            ],
+            b"junk!",
+        )
+    }
+
+    #[test]
+    fn aiff_edit_strip_preserves_chunks() {
+        let dir = TempDir::new("props-aiff");
+        let original = aiff_fixture();
+        let file = dir.write("song.aiff", &original);
+        let tags = read_tags(&file).unwrap();
+        assert_eq!(tags.format, TagFormat::Aiff);
+        // Native text chunks win; embedded ID3 fills the gaps.
+        assert_eq!(tags.get(TagField::Title), Some("Old Title"));
+        assert_eq!(tags.get(TagField::Artist), Some("Café Singer")); // CP1252
+        assert_eq!(tags.get(TagField::Comment), Some("old note"));
+        assert_eq!(tags.get(TagField::Album), Some("ID3 Album"));
+        assert_eq!(tags.get(TagField::Genre), Some("ID3 Genre"));
+        let meta = crate::preview::aiff_metadata(&original).unwrap();
+        assert_eq!(meta.kind, "AIFF audio");
+        assert_eq!(meta.get("Channels"), Some("2"));
+        assert_eq!(meta.get("Sample rate"), Some("44100 Hz"));
+        assert_eq!(meta.get("Bit depth"), Some("16 bit"));
+        assert_eq!(meta.get("Title"), Some("Old Title"));
+        assert_eq!(meta.get("Genre"), Some("ID3 Genre"));
+        assert_eq!(
+            crate::preview::metadata_from_bytes(&original).unwrap().kind,
+            "AIFF audio"
+        );
+        let doc = crate::preview::preview_document("song.aiff", &original, 5);
+        assert_eq!(doc.handler, crate::preview::PreviewHandlerKind::Audio);
+        assert!(doc
+            .fields
+            .iter()
+            .any(|(l, v)| l == "Title" && v == "Old Title"));
+
+        edit_tags(
+            &file,
+            &[
+                TagEdit::set(TagField::Title, "New Title"),
+                TagEdit::set(TagField::Artist, "New Artist"),
+                // No native chunk: carried by the embedded ID3.
+                TagEdit::set(TagField::Album, "New Album"),
+            ],
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        let tags = read_tags(&file).unwrap();
+        assert_eq!(tags.get(TagField::Title), Some("New Title"));
+        assert_eq!(tags.get(TagField::Artist), Some("New Artist"));
+        assert_eq!(tags.get(TagField::Album), Some("New Album"));
+        assert_eq!(tags.get(TagField::Genre), Some("ID3 Genre"));
+        let data = fs::read(&file).unwrap();
+        // Copyright, unknown and audio chunks and the trailer
+        // past the FORM end survive byte-exact.
+        assert!(data.windows(12).any(|w| w == b"2026 Someone"));
+        assert!(data.windows(7).any(|w| w == b"keepme!"));
+        assert!(data.windows(101).any(|w| w == [0xAA; 101]));
+        assert!(data.ends_with(b"junk!"));
+        assert_eq!(
+            u32::from_be_bytes(data[4..8].try_into().unwrap()) as usize,
+            data.len() - 8 - 5
+        );
+        // The embedded ID3 chunk was kept in sync.
+        let aiff = parse_aiff(&data, true).unwrap();
+        let id3 = aiff.chunks.iter().find(|c| aiff_is_id3(c)).unwrap();
+        let id3_tags = read_id3_tags(&id3.body).unwrap();
+        assert_eq!(id3_tags.get(TagField::Title), Some("New Title"));
+        assert_eq!(id3_tags.get(TagField::Album), Some("New Album"));
+
+        // EXIF strip is an honest no-op for AIFF.
+        let before = fs::read(&file).unwrap();
+        let strip = strip_metadata(
+            &file,
+            StripOptions {
+                exif: true,
+                ..Default::default()
+            },
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        assert!(strip.removed.is_empty());
+        assert_eq!(fs::read(&file).unwrap(), before);
+
+        // Comments strip removes ANNO and the ID3 comment only.
+        edit_tags(
+            &file,
+            &[TagEdit::set(TagField::Comment, "secret note")],
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        let strip = strip_metadata(
+            &file,
+            StripOptions {
+                comments: true,
+                ..Default::default()
+            },
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(strip.removed.len(), 2, "{:?}", strip.removed);
+        assert_eq!(read_tags(&file).unwrap().get(TagField::Comment), None);
+        assert_eq!(
+            read_tags(&file).unwrap().get(TagField::Title),
+            Some("New Title")
+        );
+
+        // All-tags strip removes NAME/AUTH/(c) /ID3; COMM,
+        // SSND and the unknown chunk stay.
+        let strip = strip_metadata(
+            &file,
+            StripOptions {
+                all_tags: true,
+                ..Default::default()
+            },
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(strip.removed.len(), 4, "{:?}", strip.removed);
+        assert!(read_tags(&file).unwrap().fields.is_empty());
+        let data = fs::read(&file).unwrap();
+        assert!(!data.windows(12).any(|w| w == b"2026 Someone"));
+        assert!(data.windows(7).any(|w| w == b"keepme!"));
+        assert!(data.windows(101).any(|w| w == [0xAA; 101]));
+        assert!(data.windows(4).any(|w| w == b"COMM"));
+    }
+
+    #[test]
+    fn aiff_create_non_native_refusal_and_duplicates() {
+        let dir = TempDir::new("props-aiff-create");
+        // Bare AIFC: text chunks are created before SSND and
+        // the form type is preserved.
+        let bare = aiff_wrap(b"AIFC", &[aiff_comm_chunk(), aiff_ssnd_chunk()], &[]);
+        let file = dir.write("bare.aifc", &bare);
+        assert!(read_tags(&file).unwrap().fields.is_empty());
+        assert_eq!(
+            crate::preview::aiff_metadata(&bare).unwrap().kind,
+            "AIFF-C audio"
+        );
+        edit_tags(
+            &file,
+            &[
+                TagEdit::set(TagField::Title, "Café Created"),
+                TagEdit::set(TagField::Artist, "Created Artist"),
+                TagEdit::set(TagField::Comment, "created note"),
+            ],
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        let tags = read_tags(&file).unwrap();
+        assert_eq!(tags.get(TagField::Title), Some("Café Created")); // UTF-8
+        assert_eq!(tags.get(TagField::Artist), Some("Created Artist"));
+        assert_eq!(tags.get(TagField::Comment), Some("created note"));
+        let data = fs::read(&file).unwrap();
+        assert_eq!(&data[8..12], b"AIFC");
+        let name_at = data.windows(4).position(|w| w == b"NAME").unwrap();
+        let ssnd_at = data.windows(4).position(|w| w == b"SSND").unwrap();
+        assert!(name_at < ssnd_at, "text chunks inserted before audio");
+
+        // Fields with no native chunk refuse by name when no
+        // embedded ID3 chunk can carry them.
+        let file = dir.write("bare2.aiff", &bare);
+        for (field, value) in [
+            (TagField::Album, "Album"),
+            (TagField::Year, "2026"),
+            (TagField::Track, "3"),
+            (TagField::Genre, "Genre"),
+            (TagField::Composer, "Composer"),
+        ] {
+            let err = edit_tags(
+                &file,
+                &[TagEdit::set(field, value)],
+                TagEditOptions::default(),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains(field.label()), "{err}");
+            assert_eq!(fs::read(&file).unwrap(), bare);
+        }
+
+        // Duplicate NAME consolidates on edit; duplicate ANNO
+        // chunks are untouched until the comment is edited or
+        // stripped.
+        let dup = aiff_wrap(
+            b"AIFF",
+            &[
+                aiff_comm_chunk(),
+                aiff_chunk(b"NAME", b"First Title"),
+                aiff_chunk(b"NAME", b"Second Title"),
+                aiff_chunk(b"ANNO", b"note one"),
+                aiff_chunk(b"ANNO", b"note two"),
+                aiff_ssnd_chunk(),
+            ],
+            &[],
+        );
+        let file = dir.write("dup.aiff", &dup);
+        assert_eq!(
+            read_tags(&file).unwrap().get(TagField::Title),
+            Some("First Title")
+        );
+        edit_tags(
+            &file,
+            &[TagEdit::set(TagField::Title, "Consolidated")],
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        let aiff = parse_aiff(&fs::read(&file).unwrap(), true).unwrap();
+        assert_eq!(aiff.chunks.iter().filter(|c| &c.id == b"NAME").count(), 1);
+        assert_eq!(aiff.chunks.iter().filter(|c| &c.id == b"ANNO").count(), 2);
+        let strip = strip_metadata(
+            &file,
+            StripOptions {
+                comments: true,
+                ..Default::default()
+            },
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(strip.removed.len(), 1, "{:?}", strip.removed);
+        let aiff = parse_aiff(&fs::read(&file).unwrap(), true).unwrap();
+        assert_eq!(aiff.chunks.iter().filter(|c| &c.id == b"ANNO").count(), 0);
+    }
+
+    #[test]
+    fn aiff_multiple_id3_sync_garbage_and_empty_drop() {
+        let dir = TempDir::new("props-aiff-multi-id3");
+        let id3_first = edit_id3(
+            &[],
+            &[
+                TagEdit::set(TagField::Title, "Old ID3 Title"),
+                TagEdit::set(TagField::Genre, "First Genre"),
+            ],
+        )
+        .unwrap();
+        let id3_second = edit_id3(
+            &[],
+            &[
+                TagEdit::set(TagField::Album, "Second Album"),
+                TagEdit::set(TagField::Comment, "second secret"),
+            ],
+        )
+        .unwrap();
+        let bytes = aiff_wrap(
+            b"AIFF",
+            &[
+                aiff_comm_chunk(),
+                aiff_chunk(b"NAME", b"Native Title"),
+                aiff_chunk(b"ID3 ", &id3_first),
+                aiff_ssnd_chunk(),
+                aiff_chunk(b"id3 ", &id3_second),
+            ],
+            &[],
+        );
+        let file = dir.write("multi.aiff", &bytes);
+        let tags = read_tags(&file).unwrap();
+        assert_eq!(tags.get(TagField::Title), Some("Native Title"));
+        assert_eq!(tags.get(TagField::Genre), Some("First Genre"));
+        assert_eq!(tags.get(TagField::Album), Some("Second Album"));
+        assert_eq!(tags.get(TagField::Comment), Some("second secret"));
+
+        edit_tags(
+            &file,
+            &[TagEdit::set(TagField::Title, "New Title")],
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        let aiff = parse_aiff(&fs::read(&file).unwrap(), true).unwrap();
+        let copies: Vec<_> = aiff.chunks.iter().filter(|c| aiff_is_id3(c)).collect();
+        assert_eq!(copies.len(), 2, "both ID3 chunks kept");
+        for copy in &copies {
+            assert_eq!(
+                read_id3_tags(&copy.body).unwrap().get(TagField::Title),
+                Some("New Title")
+            );
+        }
+        assert_eq!(
+            read_tags(&file).unwrap().get(TagField::Album),
+            Some("Second Album")
+        );
+
+        // The comment living only in the second copy cannot
+        // survive a comments strip.
+        let strip = strip_metadata(
+            &file,
+            StripOptions {
+                comments: true,
+                ..Default::default()
+            },
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            strip.removed.iter().any(|r| r.contains("ID3")),
+            "{:?}",
+            strip.removed
+        );
+        assert!(!fs::read(&file)
+            .unwrap()
+            .windows(13)
+            .any(|w| w == b"second secret"));
+        assert_eq!(read_tags(&file).unwrap().get(TagField::Comment), None);
+
+        // A garbage ID3 copy refuses the rewrite untouched.
+        let garbage = aiff_wrap(
+            b"AIFF",
+            &[
+                aiff_comm_chunk(),
+                aiff_chunk(b"NAME", b"Kept"),
+                aiff_chunk(b"ID3 ", &id3_first),
+                aiff_chunk(b"ID3 ", b"not-a-tag"),
+                aiff_ssnd_chunk(),
+            ],
+            &[],
+        );
+        let file = dir.write("garbage.aiff", &garbage);
+        assert_eq!(read_tags(&file).unwrap().get(TagField::Title), Some("Kept"));
+        let err = edit_tags(
+            &file,
+            &[TagEdit::set(TagField::Title, "X")],
+            TagEditOptions::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("id3"), "{err}");
+        assert_eq!(fs::read(&file).unwrap(), garbage);
+
+        // An ID3 chunk synced to no frames is dropped.
+        let only = edit_id3(&[], &[TagEdit::set(TagField::Title, "Only Title")]).unwrap();
+        let bytes = aiff_wrap(
+            b"AIFF",
+            &[
+                aiff_comm_chunk(),
+                aiff_chunk(b"NAME", b"Only Title"),
+                aiff_chunk(b"ID3 ", &only),
+                aiff_ssnd_chunk(),
+            ],
+            &[],
+        );
+        let file = dir.write("only.aiff", &bytes);
+        edit_tags(
+            &file,
+            &[TagEdit::remove(TagField::Title)],
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        let aiff = parse_aiff(&fs::read(&file).unwrap(), true).unwrap();
+        assert!(!aiff.chunks.iter().any(|c| &c.id == b"NAME"));
+        assert!(!aiff.chunks.iter().any(aiff_is_id3));
+        assert!(read_tags(&file).unwrap().fields.is_empty());
+    }
+
+    #[test]
+    fn aiff_refusals_trailer_and_mutation_safety() {
+        let dir = TempDir::new("props-aiff-refuse");
+        // Truncated SSND inside the declared FORM size: read
+        // is lenient, rewrite refuses by chunk name.
+        let mut truncated = aiff_wrap(
+            b"AIFF",
+            &[aiff_comm_chunk(), aiff_chunk(b"NAME", b"Streamed")],
+            &[],
+        );
+        truncated.extend_from_slice(b"SSND");
+        truncated.extend_from_slice(&1000u32.to_be_bytes());
+        truncated.extend_from_slice(&[0x33; 10]);
+        let size = (truncated.len() - 8) as u32;
+        truncated[4..8].copy_from_slice(&size.to_be_bytes());
+        let file = dir.write("streamed.aiff", &truncated);
+        assert_eq!(
+            read_tags(&file).unwrap().get(TagField::Title),
+            Some("Streamed")
+        );
+        let err = edit_tags(
+            &file,
+            &[TagEdit::set(TagField::Title, "X")],
+            TagEditOptions::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("SSND"), "{err}");
+        assert_eq!(fs::read(&file).unwrap(), truncated);
+
+        // A hostile chunk id is labelled as hex, never echoed
+        // with its control bytes.
+        let mut hostile = aiff_wrap(b"AIFF", &[aiff_comm_chunk()], &[]);
+        hostile.extend_from_slice(&[0x1B, b'[', b'3', b'1']);
+        hostile.extend_from_slice(&1000u32.to_be_bytes());
+        hostile.extend_from_slice(&[0x33; 4]);
+        let size = (hostile.len() - 8) as u32;
+        hostile[4..8].copy_from_slice(&size.to_be_bytes());
+        let err = edit_aiff(&hostile, &[TagEdit::set(TagField::Title, "X")])
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains('\u{1B}'), "ESC must not echo: {err}");
+        assert!(err.contains("0x1B"), "{err}");
+
+        // A chunk-shaped trailer past the FORM end is neither
+        // surfaced as tags nor swallowed on rewrite.
+        let base = aiff_wrap(
+            b"AIFF",
+            &[
+                aiff_comm_chunk(),
+                aiff_chunk(b"NAME", b"Inside Title"),
+                aiff_chunk(b"ANNO", b"inside note"),
+                aiff_ssnd_chunk(),
+            ],
+            &[],
+        );
+        let trailer = aiff_chunk(b"NAME", b"Trailer Title");
+        let mut with_trailer = base.clone();
+        with_trailer.extend_from_slice(&trailer);
+        let file = dir.write("trailer.aiff", &with_trailer);
+        assert_eq!(
+            read_tags(&file).unwrap().get(TagField::Title),
+            Some("Inside Title")
+        );
+        edit_tags(
+            &file,
+            &[TagEdit::set(TagField::Title, "Edited Inside")],
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        let data = fs::read(&file).unwrap();
+        assert!(data.ends_with(&trailer), "trailer preserved verbatim");
+        assert_eq!(
+            u32::from_be_bytes(data[4..8].try_into().unwrap()) as usize,
+            data.len() - 8 - trailer.len()
+        );
+
+        // Chunk-count flood refuses strict rewrites.
+        let flood: Vec<Vec<u8>> = (0..100_001).map(|_| aiff_chunk(b"XTRA", &[])).collect();
+        let bytes = aiff_wrap(b"AIFF", &flood, &[]);
+        let err = edit_aiff(&bytes, &[TagEdit::set(TagField::Title, "X")])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("chunk count"), "{err}");
+
+        // Seeded truncations/mutations never panic.
+        let original = aiff_fixture();
+        let mut state = 0x85EB_CA6Bu32;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        for _ in 0..300 {
+            let mut mutated = original.clone();
+            let cut = (next() as usize) % (mutated.len() + 1);
+            mutated.truncate(cut);
+            for _ in 0..4 {
+                if !mutated.is_empty() {
+                    let i = (next() as usize) % mutated.len();
+                    mutated[i] ^= (next() & 0xFF) as u8;
+                }
+            }
+            let _ = read_tags_from_bytes(&mutated);
+            let _ = edit_aiff(&mutated, &[TagEdit::set(TagField::Title, "X")]);
+            let mut removed = Vec::new();
+            let _ = strip_aiff(
+                &mutated,
+                StripOptions {
+                    all_tags: true,
+                    ..Default::default()
+                },
+                &mut removed,
+            );
+            let _ = crate::preview::aiff_metadata(&mutated);
+        }
+    }
+
+    fn avi_avih_chunk(micro_per_frame: u32, width: u32, height: u32) -> Vec<u8> {
+        let mut body = vec![0u8; 56];
+        body[0..4].copy_from_slice(&micro_per_frame.to_le_bytes());
+        body[16..20].copy_from_slice(&2u32.to_le_bytes()); // total frames
+        body[24..28].copy_from_slice(&2u32.to_le_bytes()); // streams
+        body[32..36].copy_from_slice(&width.to_le_bytes());
+        body[36..40].copy_from_slice(&height.to_le_bytes());
+        riff_chunk(b"avih", &body)
+    }
+
+    fn avi_hdrl_chunk() -> Vec<u8> {
+        let mut strl_body = b"strl".to_vec();
+        strl_body.extend_from_slice(&riff_chunk(b"strh", &[0u8; 56]));
+        let mut hdrl_body = b"hdrl".to_vec();
+        hdrl_body.extend_from_slice(&avi_avih_chunk(40_000, 640, 480));
+        hdrl_body.extend_from_slice(&riff_chunk(b"LIST", &strl_body));
+        riff_chunk(b"LIST", &hdrl_body)
+    }
+
+    fn avi_movi_chunk(frames: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+        let mut body = b"movi".to_vec();
+        for (id, data) in frames {
+            body.extend_from_slice(&riff_chunk(id, data));
+        }
+        riff_chunk(b"LIST", &body)
+    }
+
+    fn avi_idx1_chunk(entries: &[(&[u8; 4], u32, u32)]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for (id, offset, size) in entries {
+            body.extend_from_slice(*id);
+            body.extend_from_slice(&0x10u32.to_le_bytes()); // keyframe flag
+            body.extend_from_slice(&offset.to_le_bytes());
+            body.extend_from_slice(&size.to_le_bytes());
+        }
+        riff_chunk(b"idx1", &body)
+    }
+
+    fn avi_wrap(chunks: &[Vec<u8>], trailing: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(b"AVI ");
+        for chunk in chunks {
+            out.extend_from_slice(chunk);
+        }
+        let size = (out.len() - 8) as u32;
+        out[4..8].copy_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(trailing);
+        out
+    }
+
+    /// AVI fixture with INFO before movi; returns the bytes
+    /// and the absolute header offsets of the three frame
+    /// chunks inside movi.
+    fn avi_fixture(absolute_idx: bool) -> (Vec<u8>, Vec<usize>) {
+        let hdrl = avi_hdrl_chunk();
+        let info = wav_info_chunk(&[
+            (b"INAM", b"Old Title\0"),
+            (b"IART", b"Old Artist\0"),
+            (b"ISFT", b"keepme-soft\0"),
+            (b"ICMP", b"Alias Composer\0"),
+            (b"ICMT", b"old comment\0"),
+        ]);
+        let frames: [(&[u8; 4], &[u8]); 3] = [
+            (b"00dc", &[0xAA; 100]),
+            (b"01wb", &[0xBB; 50]),
+            (b"00dc", &[0xCC; 80]),
+        ];
+        let movi = avi_movi_chunk(&frames);
+        let movi_header = 12 + hdrl.len() + info.len();
+        let mut offsets = Vec::new();
+        let mut at = movi_header + 12;
+        for (_, data) in &frames {
+            offsets.push(at);
+            at += 8 + data.len() + (data.len() % 2);
+        }
+        let idx_entries: Vec<(&[u8; 4], u32, u32)> = frames
+            .iter()
+            .zip(&offsets)
+            .map(|((id, data), &abs)| {
+                let offset = if absolute_idx {
+                    abs as u32
+                } else {
+                    // Relative to the `movi` fourcc.
+                    (abs - (movi_header + 8)) as u32
+                };
+                (*id, offset, data.len() as u32)
+            })
+            .collect();
+        let bytes = avi_wrap(&[hdrl, info, movi, avi_idx1_chunk(&idx_entries)], &[]);
+        (bytes, offsets)
+    }
+
+    fn avi_idx_offsets(data: &[u8]) -> Vec<u32> {
+        let avi = parse_avi(data, true).unwrap();
+        let idx = avi.chunks.iter().find(|c| &c.id == b"idx1").unwrap();
+        idx.body
+            .chunks_exact(16)
+            .map(|e| u32::from_le_bytes(e[8..12].try_into().unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn avi_info_edit_strip_relative_idx() {
+        let dir = TempDir::new("props-avi");
+        let (original, _) = avi_fixture(false);
+        let file = dir.write("clip.avi", &original);
+        let tags = read_tags(&file).unwrap();
+        assert_eq!(tags.format, TagFormat::Avi);
+        assert_eq!(tags.get(TagField::Title), Some("Old Title"));
+        assert_eq!(tags.get(TagField::Artist), Some("Old Artist"));
+        assert_eq!(tags.get(TagField::Composer), Some("Alias Composer")); // ICMP
+        assert_eq!(tags.get(TagField::Comment), Some("old comment"));
+        let meta = crate::preview::avi_metadata(&original).unwrap();
+        assert_eq!(meta.kind, "AVI video");
+        assert_eq!(meta.get("Dimensions"), Some("640 × 480 px"));
+        assert_eq!(meta.get("Frame rate"), Some("25 fps"));
+        assert_eq!(meta.get("Title"), Some("Old Title"));
+        assert_eq!(
+            crate::preview::metadata_from_bytes(&original).unwrap().kind,
+            "AVI video"
+        );
+        let doc = crate::preview::preview_document("clip.avi", &original, 5);
+        assert_eq!(doc.handler, crate::preview::PreviewHandlerKind::Video);
+        assert!(doc
+            .fields
+            .iter()
+            .any(|(l, v)| l == "Dimensions" && v == "640 × 480 px"));
+
+        let idx_before = avi_idx_offsets(&original);
+        edit_tags(
+            &file,
+            &[
+                TagEdit::set(TagField::Title, "A Much Longer New Title"),
+                TagEdit::set(TagField::Composer, "Real Composer"),
+                TagEdit::remove(TagField::Artist),
+            ],
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        let tags = read_tags(&file).unwrap();
+        assert_eq!(tags.get(TagField::Title), Some("A Much Longer New Title"));
+        assert_eq!(tags.get(TagField::Composer), Some("Real Composer"));
+        assert_eq!(tags.get(TagField::Artist), None);
+        let data = fs::read(&file).unwrap();
+        assert!(data.windows(11).any(|w| w == b"keepme-soft"));
+        assert!(!data.windows(4).any(|w| w == b"ICMP"));
+        assert!(data.windows(4).any(|w| w == b"IMUS"));
+        assert!(data.windows(100).any(|w| w == [0xAA; 100]));
+        let info_at = data.windows(4).position(|w| w == b"INFO").unwrap();
+        let movi_at = data.windows(4).position(|w| w == b"movi").unwrap();
+        assert!(info_at < movi_at, "INFO consolidated before movi");
+        // Movi-relative idx1 offsets do not move with movi.
+        assert_eq!(avi_idx_offsets(&data), idx_before);
+        assert_eq!(
+            u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize,
+            data.len() - 8
+        );
+
+        // EXIF strip is an honest no-op for AVI.
+        let before = fs::read(&file).unwrap();
+        let strip = strip_metadata(
+            &file,
+            StripOptions {
+                exif: true,
+                ..Default::default()
+            },
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        assert!(strip.removed.is_empty());
+        assert_eq!(fs::read(&file).unwrap(), before);
+
+        // Comments strip removes ICMT only.
+        let strip = strip_metadata(
+            &file,
+            StripOptions {
+                comments: true,
+                ..Default::default()
+            },
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(strip.removed.len(), 1, "{:?}", strip.removed);
+        assert_eq!(read_tags(&file).unwrap().get(TagField::Comment), None);
+        assert_eq!(
+            read_tags(&file).unwrap().get(TagField::Title),
+            Some("A Much Longer New Title")
+        );
+        assert_eq!(avi_idx_offsets(&fs::read(&file).unwrap()), idx_before);
+
+        // All-tags strip removes the INFO list; movi and the
+        // relative index stay.
+        let strip = strip_metadata(
+            &file,
+            StripOptions {
+                all_tags: true,
+                ..Default::default()
+            },
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(strip.removed.len(), 1, "{:?}", strip.removed);
+        assert!(read_tags(&file).unwrap().fields.is_empty());
+        let data = fs::read(&file).unwrap();
+        assert!(!data.windows(11).any(|w| w == b"keepme-soft"));
+        assert!(data.windows(100).any(|w| w == [0xAA; 100]));
+        assert_eq!(avi_idx_offsets(&data), idx_before);
+    }
+
+    #[test]
+    fn avi_absolute_idx_shift_and_create() {
+        let dir = TempDir::new("props-avi-abs");
+        let (original, frame_offsets) = avi_fixture(true);
+        let file = dir.write("abs.avi", &original);
+        let old_movi = original.windows(4).position(|w| w == b"movi").unwrap() - 8;
+        edit_tags(
+            &file,
+            &[TagEdit::set(TagField::Title, "A Much Longer New Title")],
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        let data = fs::read(&file).unwrap();
+        let new_movi = data.windows(4).position(|w| w == b"movi").unwrap() - 8;
+        let delta = new_movi as i64 - old_movi as i64;
+        assert!(delta > 0, "INFO grew, movi moved later");
+        let offsets = avi_idx_offsets(&data);
+        for (offset, &frame) in offsets.iter().zip(&frame_offsets) {
+            assert_eq!(*offset as i64, frame as i64 + delta);
+            // The shifted offset still lands on a frame header.
+            assert!(matches!(
+                &data[*offset as usize..*offset as usize + 4],
+                b"00dc" | b"01wb"
+            ));
+        }
+        assert_eq!(
+            read_tags(&file).unwrap().get(TagField::Title),
+            Some("A Much Longer New Title")
+        );
+
+        // Stripping all tags moves movi back; absolute
+        // offsets shift with it.
+        strip_metadata(
+            &file,
+            StripOptions {
+                all_tags: true,
+                ..Default::default()
+            },
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        let data = fs::read(&file).unwrap();
+        for offset in avi_idx_offsets(&data) {
+            assert!(matches!(
+                &data[offset as usize..offset as usize + 4],
+                b"00dc" | b"01wb"
+            ));
+        }
+        assert!(read_tags(&file).unwrap().fields.is_empty());
+
+        // No INFO yet: created before movi, absolute idx1
+        // shifted by the new list's size.
+        let hdrl = avi_hdrl_chunk();
+        let frames: [(&[u8; 4], &[u8]); 1] = [(b"00dc", &[0xAA; 64])];
+        let movi = avi_movi_chunk(&frames);
+        let first_frame = 12 + hdrl.len() + 12;
+        let bare = avi_wrap(
+            &[
+                hdrl,
+                movi,
+                avi_idx1_chunk(&[(b"00dc", first_frame as u32, 64)]),
+            ],
+            &[],
+        );
+        let file = dir.write("bare.avi", &bare);
+        assert!(read_tags(&file).unwrap().fields.is_empty());
+        edit_tags(
+            &file,
+            &[TagEdit::set(TagField::Title, "Created Title")],
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        let data = fs::read(&file).unwrap();
+        assert_eq!(
+            read_tags(&file).unwrap().get(TagField::Title),
+            Some("Created Title")
+        );
+        let offset = avi_idx_offsets(&data)[0] as usize;
+        assert!(offset > first_frame, "idx shifted past the new INFO");
+        assert_eq!(&data[offset..offset + 4], b"00dc");
+
+        // A frame interval that is not a whole frame rate
+        // shows dimensions but no rounded frame rate.
+        let mut hdrl_body = b"hdrl".to_vec();
+        hdrl_body.extend_from_slice(&avi_avih_chunk(33_367, 320, 240));
+        let bytes = avi_wrap(&[riff_chunk(b"LIST", &hdrl_body)], &[]);
+        let meta = crate::preview::avi_metadata(&bytes).unwrap();
+        assert_eq!(meta.get("Dimensions"), Some("320 × 240 px"));
+        assert_eq!(meta.get("Frame rate"), None);
+    }
+
+    #[test]
+    fn avi_idx_refusals_and_opendml() {
+        let dir = TempDir::new("props-avi-refuse");
+        let hdrl = avi_hdrl_chunk();
+        let info = wav_info_chunk(&[(b"INAM", b"Old Title\0")]);
+        let frames: [(&[u8; 4], &[u8]); 3] = [
+            (b"00dc", &[0xAA; 100]),
+            (b"01wb", &[0xBB; 50]),
+            (b"00dc", &[0xCC; 80]),
+        ];
+        let movi = avi_movi_chunk(&frames);
+        let movi_header = 12 + hdrl.len() + info.len();
+        let first = movi_header + 12;
+        let second = first + 108;
+        let rel = |abs: usize| (abs - (movi_header + 8)) as u32;
+
+        // Mixed dialects refuse.
+        let mixed = avi_wrap(
+            &[
+                hdrl.clone(),
+                info.clone(),
+                movi.clone(),
+                avi_idx1_chunk(&[(b"00dc", first as u32, 100), (b"01wb", rel(second), 50)]),
+            ],
+            &[],
+        );
+        let file = dir.write("mixed.avi", &mixed);
+        let err = edit_tags(
+            &file,
+            &[TagEdit::set(TagField::Title, "A Longer Title Here")],
+            TagEditOptions::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("mixes"), "{err}");
+        assert_eq!(fs::read(&file).unwrap(), mixed);
+
+        // An entry pointing at no chunk with its id refuses.
+        let neither = avi_wrap(
+            &[
+                hdrl.clone(),
+                info.clone(),
+                movi.clone(),
+                avi_idx1_chunk(&[(b"00dc", (first + 20) as u32, 100)]),
+            ],
+            &[],
+        );
+        let file = dir.write("neither.avi", &neither);
+        let err = edit_tags(
+            &file,
+            &[TagEdit::set(TagField::Title, "A Longer Title Here")],
+            TagEditOptions::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("does not point"), "{err}");
+        assert_eq!(fs::read(&file).unwrap(), neither);
+
+        // Ambiguous: constant spacing makes the first entry
+        // validate under both readings.
+        let fourcc = movi_header + 8;
+        let big_frame = vec![0xAAu8; fourcc - 8];
+        let amb_movi = avi_movi_chunk(&[(b"00dc", &big_frame), (b"00dc", &[0xCC; 16])]);
+        let ambiguous = avi_wrap(
+            &[
+                hdrl.clone(),
+                info.clone(),
+                amb_movi,
+                avi_idx1_chunk(&[(b"00dc", first as u32, big_frame.len() as u32)]),
+            ],
+            &[],
+        );
+        let file = dir.write("ambiguous.avi", &ambiguous);
+        let err = edit_tags(
+            &file,
+            &[TagEdit::set(TagField::Title, "A Longer Title Here")],
+            TagEditOptions::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("both"), "{err}");
+        assert_eq!(fs::read(&file).unwrap(), ambiguous);
+
+        // Over-cap idx1 refuses (cap injected small here).
+        let (fixture, _) = avi_fixture(true);
+        let mut chunks = vec![RiffChunk {
+            id: *b"idx1",
+            body: vec![0u8; 32],
+        }];
+        let err = avi_shift_idx1(&fixture, &mut chunks, movi_header, fixture.len(), 10, 1)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cap"), "{err}");
+
+        // OpenDML shapes: reads work, rewrites refuse by name.
+        let mut strl_body = b"strl".to_vec();
+        strl_body.extend_from_slice(&riff_chunk(b"strh", &[0u8; 56]));
+        strl_body.extend_from_slice(&riff_chunk(b"indx", &[0u8; 24]));
+        let mut hdrl_body = b"hdrl".to_vec();
+        hdrl_body.extend_from_slice(&avi_avih_chunk(40_000, 640, 480));
+        hdrl_body.extend_from_slice(&riff_chunk(b"LIST", &strl_body));
+        let mut odml_body = b"odml".to_vec();
+        odml_body.extend_from_slice(&riff_chunk(b"dmlh", &[0u8; 4]));
+        let (base, _) = avi_fixture(false);
+        let mut avix = base.clone();
+        avix.extend_from_slice(b"RIFF");
+        avix.extend_from_slice(&12u32.to_le_bytes());
+        avix.extend_from_slice(b"AVIX");
+        avix.extend_from_slice(&[0u8; 8]);
+        let variants: Vec<Vec<u8>> = vec![
+            avi_wrap(
+                &[riff_chunk(b"LIST", &hdrl_body), info.clone(), movi.clone()],
+                &[],
+            ),
+            avi_wrap(
+                &[
+                    hdrl.clone(),
+                    info.clone(),
+                    movi.clone(),
+                    riff_chunk(b"LIST", &odml_body),
+                ],
+                &[],
+            ),
+            avi_wrap(
+                &[
+                    hdrl.clone(),
+                    info.clone(),
+                    movi.clone(),
+                    riff_chunk(b"ix00", &[0u8; 16]),
+                ],
+                &[],
+            ),
+            avix,
+        ];
+        for (i, bytes) in variants.iter().enumerate() {
+            let file = dir.write(&format!("opendml{i}.avi"), bytes);
+            assert_eq!(
+                read_tags(&file).unwrap().get(TagField::Title),
+                Some("Old Title"),
+                "variant {i} reads"
+            );
+            let err = edit_tags(
+                &file,
+                &[TagEdit::set(TagField::Title, "X")],
+                TagEditOptions::default(),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("OpenDML"), "variant {i}: {err}");
+            assert_eq!(&fs::read(&file).unwrap(), bytes, "variant {i} untouched");
+        }
+
+        // Truncated movi inside the declared RIFF size.
+        let mut truncated = avi_wrap(&[hdrl, info], &[]);
+        truncated.extend_from_slice(b"LIST");
+        truncated.extend_from_slice(&1000u32.to_le_bytes());
+        truncated.extend_from_slice(b"movi");
+        truncated.extend_from_slice(&[0x33; 8]);
+        let size = (truncated.len() - 8) as u32;
+        truncated[4..8].copy_from_slice(&size.to_le_bytes());
+        let file = dir.write("truncated.avi", &truncated);
+        assert_eq!(
+            read_tags(&file).unwrap().get(TagField::Title),
+            Some("Old Title")
+        );
+        let err = edit_tags(
+            &file,
+            &[TagEdit::set(TagField::Title, "X")],
+            TagEditOptions::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("LIST"), "{err}");
+        assert_eq!(fs::read(&file).unwrap(), truncated);
+    }
+
+    #[test]
+    fn avi_incomplete_opendml_scan_and_trailing_idx1_refuse() {
+        let dir = TempDir::new("props-avi-incomplete");
+        let info = wav_info_chunk(&[(b"INAM", b"Old Title\0")]);
+        let frames: [(&[u8; 4], &[u8]); 1] = [(b"00dc", &[0xAA; 64])];
+        let movi = avi_movi_chunk(&frames);
+        let longer = [TagEdit::set(TagField::Title, "A Much Longer New Title")];
+
+        // A JUNK flood in `hdrl` must not hide a following
+        // `strl`/`indx` from the OpenDML scan: the scan
+        // cannot finish, so the rewrite refuses untouched
+        // instead of moving `movi` past a super-index.
+        let mut strl_body = b"strl".to_vec();
+        strl_body.extend_from_slice(&riff_chunk(b"indx", &[0u8; 24]));
+        let flood_hdrl = |junk_count: usize, strl: &[u8]| {
+            let mut body = b"hdrl".to_vec();
+            body.extend_from_slice(&avi_avih_chunk(40_000, 640, 480));
+            for _ in 0..junk_count {
+                body.extend_from_slice(&riff_chunk(b"JUNK", &[]));
+            }
+            body.extend_from_slice(&riff_chunk(b"LIST", strl));
+            riff_chunk(b"LIST", &body)
+        };
+        let flooded = avi_wrap(
+            &[flood_hdrl(100_001, &strl_body), info.clone(), movi.clone()],
+            &[],
+        );
+        let file = dir.write("flooded.avi", &flooded);
+        assert_eq!(
+            read_tags(&file).unwrap().get(TagField::Title),
+            Some("Old Title")
+        );
+        let err = edit_tags(&file, &longer, TagEditOptions::default())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("OpenDML") && err.contains("incomplete"),
+            "{err}"
+        );
+        assert_eq!(fs::read(&file).unwrap(), flooded);
+
+        // Benign twin at the cap: exactly 100,000 `hdrl`
+        // subchunks (avih + JUNK flood + marker-free strl)
+        // scan to the end, so the edit goes through.
+        let mut clean_strl = b"strl".to_vec();
+        clean_strl.extend_from_slice(&riff_chunk(b"strh", &[0u8; 56]));
+        let at_cap = avi_wrap(
+            &[flood_hdrl(99_998, &clean_strl), info.clone(), movi.clone()],
+            &[],
+        );
+        let file = dir.write("at-cap.avi", &at_cap);
+        edit_tags(&file, &longer, TagEditOptions::default()).unwrap();
+        assert_eq!(
+            read_tags(&file).unwrap().get(TagField::Title),
+            Some("A Much Longer New Title")
+        );
+
+        // Nesting past the scan depth and a subchunk
+        // declaring bytes past its list body are likewise
+        // incomplete scans, not proof of no marker.
+        let nest = |levels: usize, innermost: &[u8]| {
+            let mut body = innermost.to_vec();
+            for _ in 0..levels {
+                let mut wrapped = b"xxxx".to_vec();
+                wrapped.extend_from_slice(&riff_chunk(b"LIST", &body));
+                body = wrapped;
+            }
+            let mut hdrl_body = b"hdrl".to_vec();
+            hdrl_body.extend_from_slice(&riff_chunk(b"LIST", &body));
+            riff_chunk(b"LIST", &hdrl_body)
+        };
+        let deep = avi_wrap(&[nest(5, &strl_body), info.clone(), movi.clone()], &[]);
+        let file = dir.write("deep.avi", &deep);
+        let err = edit_tags(&file, &longer, TagEditOptions::default())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("incomplete"), "{err}");
+        assert_eq!(fs::read(&file).unwrap(), deep);
+
+        // Benign depth twin: shallow nesting, no marker.
+        let shallow = avi_wrap(&[nest(2, &clean_strl), info.clone(), movi.clone()], &[]);
+        let file = dir.write("shallow.avi", &shallow);
+        edit_tags(&file, &longer, TagEditOptions::default()).unwrap();
+        assert_eq!(
+            read_tags(&file).unwrap().get(TagField::Title),
+            Some("A Much Longer New Title")
+        );
+
+        let mut malformed_body = b"hdrl".to_vec();
+        malformed_body.extend_from_slice(&avi_avih_chunk(40_000, 640, 480));
+        malformed_body.extend_from_slice(b"JUNK");
+        malformed_body.extend_from_slice(&1000u32.to_le_bytes());
+        malformed_body.extend_from_slice(&[0u8; 8]);
+        let malformed = avi_wrap(
+            &[
+                riff_chunk(b"LIST", &malformed_body),
+                info.clone(),
+                movi.clone(),
+            ],
+            &[],
+        );
+        let file = dir.write("malformed.avi", &malformed);
+        let err = edit_tags(&file, &longer, TagEditOptions::default())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("incomplete"), "{err}");
+        assert_eq!(fs::read(&file).unwrap(), malformed);
+
+        // Benign twin: the same JUNK subchunk whole.
+        let mut whole_body = b"hdrl".to_vec();
+        whole_body.extend_from_slice(&avi_avih_chunk(40_000, 640, 480));
+        whole_body.extend_from_slice(&riff_chunk(b"JUNK", &[0u8; 8]));
+        let whole = avi_wrap(
+            &[riff_chunk(b"LIST", &whole_body), info.clone(), movi.clone()],
+            &[],
+        );
+        let file = dir.write("whole.avi", &whole);
+        edit_tags(&file, &longer, TagEditOptions::default()).unwrap();
+        assert_eq!(
+            read_tags(&file).unwrap().get(TagField::Title),
+            Some("A Much Longer New Title")
+        );
+
+        // An `idx1` past the declared RIFF end: growing
+        // INFO would move `movi` and strand its absolute
+        // offsets in the verbatim trailing bytes, so both
+        // edit and strip refuse untouched.
+        let hdrl = avi_hdrl_chunk();
+        let first_frame = 12 + hdrl.len() + info.len() + 12;
+        let trailing_idx = avi_idx1_chunk(&[(b"00dc", first_frame as u32, 64)]);
+        let past_end = avi_wrap(&[hdrl.clone(), info.clone(), movi.clone()], &trailing_idx);
+        let file = dir.write("past-end.avi", &past_end);
+        assert_eq!(
+            read_tags(&file).unwrap().get(TagField::Title),
+            Some("Old Title")
+        );
+        let err = edit_tags(&file, &longer, TagEditOptions::default())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("idx1") && err.contains("past the declared RIFF end"),
+            "{err}"
+        );
+        assert_eq!(fs::read(&file).unwrap(), past_end);
+        let err = strip_metadata(
+            &file,
+            StripOptions {
+                all_tags: true,
+                ..Default::default()
+            },
+            TagEditOptions::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("idx1"), "{err}");
+        assert_eq!(fs::read(&file).unwrap(), past_end);
+
+        // The same index behind a whole JUNK chunk past the
+        // RIFF end is still found and refused.
+        let mut junk_then_idx = riff_chunk(b"JUNK", &[0u8; 4]);
+        junk_then_idx.extend_from_slice(&trailing_idx);
+        let behind_junk = avi_wrap(&[hdrl.clone(), info.clone(), movi.clone()], &junk_then_idx);
+        let file = dir.write("behind-junk.avi", &behind_junk);
+        let err = edit_tags(&file, &longer, TagEditOptions::default())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("idx1"), "{err}");
+        assert_eq!(fs::read(&file).unwrap(), behind_junk);
+
+        // Displaced behind non-chunk trailing bytes, a
+        // whole chunk-shaped `idx1` still refuses.
+        let mut garbage_then_idx = b"not a chunk!".to_vec();
+        garbage_then_idx.extend_from_slice(&trailing_idx);
+        let displaced = avi_wrap(
+            &[hdrl.clone(), info.clone(), movi.clone()],
+            &garbage_then_idx,
+        );
+        let file = dir.write("displaced.avi", &displaced);
+        let err = edit_tags(&file, &longer, TagEditOptions::default())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("idx1"), "{err}");
+        assert_eq!(fs::read(&file).unwrap(), displaced);
+
+        // Benign twin: trailing text merely mentioning
+        // `idx1` is not a chunk and does not block the edit.
+        let text_trailer = b"note: idx1 mentioned here, not a chunk".to_vec();
+        let text_past_end = avi_wrap(&[hdrl.clone(), info.clone(), movi.clone()], &text_trailer);
+        let file = dir.write("text-trailer.avi", &text_past_end);
+        edit_tags(&file, &longer, TagEditOptions::default()).unwrap();
+        let data = fs::read(&file).unwrap();
+        assert_eq!(
+            read_tags(&file).unwrap().get(TagField::Title),
+            Some("A Much Longer New Title")
+        );
+        assert!(data.ends_with(&text_trailer));
+
+        // Benign twin: a same-length edit does not move
+        // `movi`, so the trailing index stays valid and is
+        // carried verbatim.
+        let file = dir.write("past-end-same.avi", &past_end);
+        edit_tags(
+            &file,
+            &[TagEdit::set(TagField::Title, "New Title")],
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        let data = fs::read(&file).unwrap();
+        assert_eq!(
+            read_tags(&file).unwrap().get(TagField::Title),
+            Some("New Title")
+        );
+        assert!(data.ends_with(&trailing_idx));
+        assert_eq!(&data[first_frame..first_frame + 4], b"00dc");
+
+        // Benign twin: an empty trailing `idx1` carries no
+        // offsets, so growing INFO is fine.
+        let empty_idx = riff_chunk(b"idx1", &[]);
+        let empty_past_end = avi_wrap(&[hdrl.clone(), info.clone(), movi.clone()], &empty_idx);
+        let file = dir.write("empty-idx.avi", &empty_past_end);
+        edit_tags(&file, &longer, TagEditOptions::default()).unwrap();
+        let data = fs::read(&file).unwrap();
+        assert_eq!(
+            read_tags(&file).unwrap().get(TagField::Title),
+            Some("A Much Longer New Title")
+        );
+        assert!(data.ends_with(&empty_idx));
+
+        // No `movi` to validate a trailing index against:
+        // refuse like an in-container index without `movi`.
+        let no_movi = avi_wrap(&[hdrl, info], &trailing_idx);
+        let file = dir.write("no-movi.avi", &no_movi);
+        let err = edit_tags(&file, &longer, TagEditOptions::default())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("idx1"), "{err}");
+        assert_eq!(fs::read(&file).unwrap(), no_movi);
+    }
+
+    #[test]
+    fn avi_appended_avix_behind_in_container_leftover_refuses() {
+        let dir = TempDir::new("props-avi-avix-leftover");
+        let hdrl = avi_hdrl_chunk();
+        let info = wav_info_chunk(&[(b"INAM", b"Old Title\0")]);
+        let frames: [(&[u8; 4], &[u8]); 1] = [(b"00dc", &[0xAA; 64])];
+        let movi = avi_movi_chunk(&frames);
+        let longer = [TagEdit::set(TagField::Title, "A Much Longer New Title")];
+
+        // A canonical OpenDML second segment: `RIFF AVIX`
+        // carrying its own `movi` and `ix00` index.
+        let mut avix_body = b"AVIX".to_vec();
+        avix_body.extend_from_slice(&movi);
+        avix_body.extend_from_slice(&riff_chunk(b"ix00", &[0u8; 16]));
+        let avix = riff_chunk(b"RIFF", &avix_body);
+
+        // Any sub-chunk leftover length inside the declared
+        // RIFF end (alignment padding is a real writer
+        // behaviour) must not shield the appended segment
+        // past that end: edit and strip refuse untouched.
+        for leftover in 1..=7usize {
+            let bytes = avi_wrap(
+                &[
+                    hdrl.clone(),
+                    info.clone(),
+                    movi.clone(),
+                    vec![0u8; leftover],
+                ],
+                &avix,
+            );
+            let file = dir.write(&format!("avix-leftover-{leftover}.avi"), &bytes);
+            assert_eq!(
+                read_tags(&file).unwrap().get(TagField::Title),
+                Some("Old Title"),
+                "leftover {leftover} reads"
+            );
+            let err = edit_tags(&file, &longer, TagEditOptions::default())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("OpenDML") && err.contains("AVIX"),
+                "leftover {leftover}: {err}"
+            );
+            assert_eq!(fs::read(&file).unwrap(), bytes, "leftover {leftover}");
+            let err = strip_metadata(
+                &file,
+                StripOptions {
+                    all_tags: true,
+                    ..Default::default()
+                },
+                TagEditOptions::default(),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("OpenDML"), "leftover {leftover}: {err}");
+            assert_eq!(fs::read(&file).unwrap(), bytes, "leftover {leftover}");
+        }
+
+        // No-leftover twin: AVIX at the exact declared end
+        // still refuses, as before.
+        let bytes = avi_wrap(&[hdrl.clone(), info.clone(), movi.clone()], &avix);
+        let file = dir.write("avix-exact.avi", &bytes);
+        let err = edit_tags(&file, &longer, TagEditOptions::default())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("AVIX"), "{err}");
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+
+        // The same trailing walk judges the other index
+        // markers: a chunk-shaped `indx`/`ix##` past the
+        // declared end, behind in-container leftover and
+        // behind a whole JUNK chunk past the end, refuses
+        // like the AVIX segment does.
+        for (name, marker) in [
+            ("indx", riff_chunk(b"indx", &[0u8; 24])),
+            ("ix00", riff_chunk(b"ix00", &[0u8; 16])),
+            ("ix99", riff_chunk(b"ix99", &[0u8; 16])),
+        ] {
+            let bytes = avi_wrap(
+                &[hdrl.clone(), info.clone(), movi.clone(), vec![0u8; 4]],
+                &marker,
+            );
+            let file = dir.write(&format!("trailing-{name}.avi"), &bytes);
+            let err = edit_tags(&file, &longer, TagEditOptions::default())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("OpenDML") && err.contains(name),
+                "{name}: {err}"
+            );
+            assert_eq!(fs::read(&file).unwrap(), bytes, "{name} untouched");
+
+            let mut junk_then_marker = riff_chunk(b"JUNK", &[0u8; 4]);
+            junk_then_marker.extend_from_slice(&marker);
+            let bytes = avi_wrap(
+                &[hdrl.clone(), info.clone(), movi.clone(), vec![0u8; 4]],
+                &junk_then_marker,
+            );
+            let file = dir.write(&format!("trailing-junk-{name}.avi"), &bytes);
+            let err = edit_tags(&file, &longer, TagEditOptions::default())
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("OpenDML"), "{name} behind JUNK: {err}");
+            assert_eq!(fs::read(&file).unwrap(), bytes, "{name} behind JUNK");
+        }
+
+        // An AVIX segment behind a whole JUNK chunk past
+        // the declared end is on the same walk.
+        let mut junk_then_avix = riff_chunk(b"JUNK", &[0u8; 4]);
+        junk_then_avix.extend_from_slice(&avix);
+        let bytes = avi_wrap(
+            &[hdrl.clone(), info.clone(), movi.clone(), vec![0u8; 4]],
+            &junk_then_avix,
+        );
+        let file = dir.write("avix-behind-junk.avi", &bytes);
+        let err = edit_tags(&file, &longer, TagEditOptions::default())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("AVIX"), "{err}");
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+
+        // Benign twin: the same leftover with no appended
+        // segment edits, leftover carried verbatim.
+        let bytes = avi_wrap(
+            &[hdrl.clone(), info.clone(), movi.clone(), vec![0u8; 4]],
+            &[],
+        );
+        let file = dir.write("leftover-only.avi", &bytes);
+        edit_tags(&file, &longer, TagEditOptions::default()).unwrap();
+        assert_eq!(
+            read_tags(&file).unwrap().get(TagField::Title),
+            Some("A Much Longer New Title")
+        );
+        assert!(fs::read(&file).unwrap().ends_with(&[0u8; 4]));
+
+        // Benign twin: trailing text merely mentioning
+        // AVIX (and `ix00`/`indx`) past the declared end,
+        // behind the same leftover, is not a segment or an
+        // index chunk and does not block the edit.
+        let text_trailer = b"note: AVIX ix00 indx mentioned, not chunks".to_vec();
+        let bytes = avi_wrap(
+            &[hdrl.clone(), info.clone(), movi.clone(), vec![0u8; 4]],
+            &text_trailer,
+        );
+        let file = dir.write("avix-text.avi", &bytes);
+        edit_tags(&file, &longer, TagEditOptions::default()).unwrap();
+        let data = fs::read(&file).unwrap();
+        assert_eq!(
+            read_tags(&file).unwrap().get(TagField::Title),
+            Some("A Much Longer New Title")
+        );
+        assert!(data.ends_with(&text_trailer));
+    }
+
+    #[test]
+    fn avi_duplicate_info_consolidation_and_mutations() {
+        let dir = TempDir::new("props-avi-dup");
+        let hdrl = avi_hdrl_chunk();
+        let info_one = wav_info_chunk(&[(b"INAM", b"First Title\0"), (b"ISFT", b"soft-one\0")]);
+        let frames: [(&[u8; 4], &[u8]); 1] = [(b"00dc", &[0xAA; 64])];
+        let movi = avi_movi_chunk(&frames);
+        let info_two =
+            wav_info_chunk(&[(b"IART", b"Second Artist\0"), (b"INAM", b"Second Title\0")]);
+        let idx = avi_idx1_chunk(&[(b"00dc", 4, 64)]);
+        let bytes = avi_wrap(&[hdrl, info_one, movi, info_two, idx], &[]);
+        let file = dir.write("dup.avi", &bytes);
+        let tags = read_tags(&file).unwrap();
+        assert_eq!(tags.get(TagField::Title), Some("First Title"));
+        assert_eq!(tags.get(TagField::Artist), Some("Second Artist"));
+
+        edit_tags(
+            &file,
+            &[TagEdit::set(TagField::Title, "Consolidated Title")],
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        let data = fs::read(&file).unwrap();
+        let avi = parse_avi(&data, true).unwrap();
+        assert_eq!(avi.chunks.iter().filter(|c| wav_is_info(c)).count(), 1);
+        let tags = read_tags(&file).unwrap();
+        assert_eq!(tags.get(TagField::Title), Some("Consolidated Title"));
+        assert_eq!(tags.get(TagField::Artist), Some("Second Artist"));
+        assert!(data.windows(8).any(|w| w == b"soft-one"));
+        assert_eq!(avi_idx_offsets(&data), vec![4]);
+
+        // Seeded truncations/mutations never panic.
+        let (original, _) = avi_fixture(true);
+        let mut state = 0x27D4_EB2Fu32;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        for _ in 0..300 {
+            let mut mutated = original.clone();
+            let cut = (next() as usize) % (mutated.len() + 1);
+            mutated.truncate(cut);
+            for _ in 0..4 {
+                if !mutated.is_empty() {
+                    let i = (next() as usize) % mutated.len();
+                    mutated[i] ^= (next() & 0xFF) as u8;
+                }
+            }
+            let _ = read_tags_from_bytes(&mutated);
+            let _ = edit_avi(&mutated, &[TagEdit::set(TagField::Title, "X")]);
+            let mut removed = Vec::new();
+            let _ = strip_avi(
+                &mutated,
+                StripOptions {
+                    all_tags: true,
+                    ..Default::default()
+                },
+                &mut removed,
+            );
+            let _ = crate::preview::avi_metadata(&mutated);
+        }
     }
 
     #[test]

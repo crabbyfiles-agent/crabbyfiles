@@ -6,6 +6,33 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Explorer: AIFF/AIFC and AVI embedded-metadata editing
+
+AI-assisted. No new dependencies.
+
+- AIFF/AIFC and AVI files gain editable Details-tab metadata
+  through the existing core properties dispatch: AIFF
+  `NAME`/`AUTH`/`ANNO` text chunks read, edited, batch-edited
+  and stripped (embedded `ID3 ` chunks read as fallback and
+  kept in sync on edit; Album/Year/Track/Genre/Composer
+  refuse by name when no ID3 chunk can carry them), and AVI
+  `LIST INFO` tags with the same codes and aliases as WAV,
+  consolidated before `movi`. Preview surfaces AIFF COMM
+  channels/sample rate/bit depth and AVI avih
+  dimensions/whole-number frame rate alongside the tags.
+  Unknown chunks and media bytes are preserved byte-exact,
+  bytes past the declared FORM/RIFF end are carried verbatim
+  outside the container, AVI `idx1` offsets are validated
+  against the actual chunk ids and shifted when absolute
+  (movi-relative left alone; ambiguous/mixed/unvalidatable
+  or over-cap indexes refuse, as does an `idx1` past the
+  declared RIFF end when `movi` would move), and OpenDML
+  AVI rewrites refuse by name — including when the header
+  scan cannot complete, so a marker cannot hide behind a
+  subchunk flood, deep nesting, or a malformed subchunk.
+  VM tests only; real-producer and
+  Windows/macOS proof owed (docs/TESTING_BACKLOG.md).
+
 ### Notes: bounded hostile-input echoes
 
 AI-assisted. No new dependencies.
