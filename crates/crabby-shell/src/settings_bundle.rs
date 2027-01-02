@@ -2518,7 +2518,22 @@ fn generative_credential_shield_pass(text: &str, leet_mode: u8) -> String {
         cache: &mut Vec<Option<Option<(usize, bool)>>>,
     ) -> Option<(usize, bool)> {
         fn folded_ascii(c: char) -> Option<char> {
-            c.is_ascii_alphanumeric().then(|| c.to_ascii_lowercase())
+            // Leet/accented marker spellings fold like the
+            // plain marker (`[r3dacted]`, `[rédacted]`
+            // behind a junk word judge through the closing
+            // bracket, never shield the value after it).
+            match c {
+                '@' => Some('a'),
+                '$' => Some('s'),
+                '!' => Some('i'),
+                '3' => Some('e'),
+                '4' => Some('a'),
+                '0' => Some('o'),
+                '5' => Some('s'),
+                '7' => Some('t'),
+                '8' => Some('b'),
+                _ => fold_key_char(c).filter(|letter| letter.is_ascii_alphabetic()),
+            }
         }
         if at > chars.len() {
             return None;
@@ -2606,12 +2621,11 @@ fn generative_credential_shield_pass(text: &str, leet_mode: u8) -> String {
                     pos += 1;
                     continue;
                 }
-                match folded_ascii(c) {
-                    Some(letter) => {
-                        segment.push(letter);
-                        pos += 1;
-                    }
-                    None => break,
+                if c.is_alphanumeric() {
+                    segment.push(folded_ascii(c).unwrap_or('x'));
+                    pos += 1;
+                } else {
+                    break;
                 }
             }
             if pos == seg_start {
@@ -2667,9 +2681,7 @@ fn generative_credential_shield_pass(text: &str, leet_mode: u8) -> String {
                         }
                         let mut next_segment = String::new();
                         while peek < chars.len() && chars[peek].is_alphanumeric() {
-                            if let Some(letter) = folded_ascii(chars[peek]) {
-                                next_segment.push(letter);
-                            }
+                            next_segment.push(folded_ascii(chars[peek]).unwrap_or('x'));
                             peek += 1;
                         }
                         if next_segment.starts_with("ed") {
@@ -2692,9 +2704,7 @@ fn generative_credential_shield_pass(text: &str, leet_mode: u8) -> String {
                             let mut second_end = second_start;
                             let mut second_segment = String::new();
                             while second_end < chars.len() && chars[second_end].is_alphanumeric() {
-                                if let Some(letter) = folded_ascii(chars[second_end]) {
-                                    second_segment.push(letter);
-                                }
+                                second_segment.push(folded_ascii(chars[second_end]).unwrap_or('x'));
                                 second_end += 1;
                             }
                             if second_segment == "d" {
@@ -2743,7 +2753,7 @@ fn generative_credential_shield_pass(text: &str, leet_mode: u8) -> String {
                     let mut seen = 0usize;
                     let mut end = pos;
                     for (offset, c) in chars[seg_start..pos].iter().enumerate() {
-                        if folded_ascii(*c).is_some() {
+                        if c.is_alphanumeric() {
                             if seen == end_letter {
                                 end = seg_start + offset + 1;
                                 break;
@@ -2824,6 +2834,7 @@ fn generative_credential_shield_pass(text: &str, leet_mode: u8) -> String {
         at: usize,
         marker_cache: &mut Vec<Option<Option<(usize, bool)>>>,
         junk_cache: &mut Vec<Option<Option<usize>>>,
+        bracket_cache: &mut Vec<Option<Option<usize>>>,
     ) -> (usize, bool, bool, bool, bool) {
         // Junk segments before a marker (`bearerx.y[redacted]`,
         // `bearerx [redacted]`, a long junk run glued to the
@@ -2898,6 +2909,55 @@ fn generative_credential_shield_pass(text: &str, leet_mode: u8) -> String {
             junk_cache[at] = Some(result);
             result
         }
+        // A bracketed junk segment (`bearer [junk] hunter`,
+        // `(junk)`, `{junk}`, long filler) is shield
+        // material only when a real value follows its
+        // closing bracket; otherwise the junk is the value
+        // and judges as itself. Junk never shields: the
+        // segment is skipped whole and the next value
+        // judges. A scan that finds no closing bracket at
+        // all caches every opening it visited, so a
+        // repeated `bearer [` flood is scanned once.
+        fn bracket_junk_len(
+            chars: &[char],
+            at: usize,
+            bracket_cache: &mut Vec<Option<Option<usize>>>,
+        ) -> Option<usize> {
+            if let Some(cached) = bracket_cache[at] {
+                return cached;
+            }
+            let mut depth = 0usize;
+            let mut openings: Vec<usize> = Vec::new();
+            let mut saw_closing = false;
+            let mut j = at;
+            while j < chars.len() {
+                let c = chars[j];
+                if matches!(c, '[' | '<' | '(' | '{') {
+                    depth += 1;
+                    openings.push(j);
+                } else if matches!(c, ']' | '>' | ')' | '}') {
+                    saw_closing = true;
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        let mut after = j + 1;
+                        while after < chars.len() && !chars[after].is_alphanumeric() {
+                            after += 1;
+                        }
+                        let result = (after < chars.len()).then_some(j + 1 - at);
+                        bracket_cache[at] = Some(result);
+                        return result;
+                    }
+                }
+                j += 1;
+            }
+            if !saw_closing {
+                for pos in openings {
+                    bracket_cache[pos] = Some(None);
+                }
+            }
+            bracket_cache[at] = Some(None);
+            None
+        }
         let mut i = at;
         let mut assignment = false;
         let mut any = false;
@@ -2927,6 +2987,25 @@ fn generative_credential_shield_pass(text: &str, leet_mode: u8) -> String {
                 any = true;
                 glued = true;
                 last_marker = false;
+            } else if matches!(c, '[' | '<' | '(' | '{')
+                && bracket_junk_len(chars, i, bracket_cache).is_some()
+                && !(i == at
+                    && matches!(chars.get(i + 1..i + 3), Some(['s', ']' | '>' | ')' | '}']))
+                    || i == at
+                        && matches!(
+                            chars.get(i + 1..i + 4),
+                            Some(['e', 's', ']' | '>' | ')' | '}'])
+                        ))
+            {
+                // A glued plural bracket (`key(s) stored-only`)
+                // is benign prose, not a junk segment; a
+                // spaced or longer bracketed segment after a
+                // judged key/marker is junk and never shields.
+                i += bracket_junk_len(chars, i, bracket_cache).unwrap_or(0);
+                any = true;
+                glued = true;
+                junk = true;
+                last_marker = true;
             } else if matches!(c, '.' | '-' | '_') {
                 // Label joiners are separator steps only
                 // around a planted marker
@@ -2941,6 +3020,7 @@ fn generative_credential_shield_pass(text: &str, leet_mode: u8) -> String {
                     last_marker = false;
                 } else if marker_variant_len(chars, after, marker_cache).is_some()
                     || junk_marker_len(chars, after, marker_cache, junk_cache).is_some()
+                    || bracket_junk_len(chars, after, bracket_cache).is_some()
                 {
                     i = after;
                     any = true;
@@ -2978,6 +3058,33 @@ fn generative_credential_shield_pass(text: &str, leet_mode: u8) -> String {
                 glued = true;
                 junk |= suffix_junk;
                 last_marker = true;
+            } else if last_marker && {
+                // Bare junk after a judged marker
+                // (`bearer [redacted] x hunter`,
+                // `bearer [redacted]x hunter`) is skipped
+                // when a real value follows it; with no
+                // following value the segment is the value
+                // and judges as itself.
+                let mut seg_end = i;
+                while seg_end < chars.len()
+                    && (chars[seg_end].is_alphanumeric() || dropped(chars[seg_end]))
+                {
+                    seg_end += 1;
+                }
+                let mut after = seg_end;
+                while after < chars.len() && !chars[after].is_alphanumeric() {
+                    after += 1;
+                }
+                if seg_end > i && after < chars.len() {
+                    i = seg_end;
+                    true
+                } else {
+                    false
+                }
+            } {
+                any = true;
+                glued = true;
+                junk = true;
             } else if let Some(len) = junk_marker_len(chars, i, marker_cache, junk_cache) {
                 i += len;
                 any = true;
@@ -3031,6 +3138,7 @@ fn generative_credential_shield_pass(text: &str, leet_mode: u8) -> String {
     // end instead of rescanning the flood tail.
     let mut split_cache: Vec<Option<(usize, bool, bool, bool)>> = vec![None; chars.len() + 1];
     let mut junk_cache: Vec<Option<Option<usize>>> = vec![None; chars.len() + 1];
+    let mut bracket_cache: Vec<Option<Option<usize>>> = vec![None; chars.len() + 1];
     let mut out = String::with_capacity(text.len());
     let mut i = 0usize;
     while i < chars.len() {
@@ -3337,6 +3445,7 @@ fn generative_credential_shield_pass(text: &str, leet_mode: u8) -> String {
                     ends[prefix_len - 1],
                     &mut marker_cache,
                     &mut junk_cache,
+                    &mut bracket_cache,
                 );
             if !any_sep || value_at >= chars.len() {
                 continue;
@@ -3351,11 +3460,16 @@ fn generative_credential_shield_pass(text: &str, leet_mode: u8) -> String {
             // it and judge the value after it, never letting
             // the marker pose as the whole value while the
             // real secret tails behind it.
-            let (value, value_end) = loop {
+            let (mut value, mut value_end) = loop {
                 let (value, value_end) = folded_value(&chars, value_at, leet_mode);
                 if value == "redacted" || value == "redact" {
-                    let (next, next_assignment, next_any, next_glued, next_junk) =
-                        separator_run(&chars, value_end, &mut marker_cache, &mut junk_cache);
+                    let (next, next_assignment, next_any, next_glued, next_junk) = separator_run(
+                        &chars,
+                        value_end,
+                        &mut marker_cache,
+                        &mut junk_cache,
+                        &mut bracket_cache,
+                    );
                     if next_any && next < chars.len() {
                         value_at = next;
                         assignment |= next_assignment;
@@ -3376,9 +3490,101 @@ fn generative_credential_shield_pass(text: &str, leet_mode: u8) -> String {
             // is the redactor's call, left untouched here);
             // a flag after a require-prefixed key stays exact
             // in every spelling.
-            let following_at =
-                separator_run(&chars, value_end, &mut marker_cache, &mut junk_cache).0;
-            let (following, _) = folded_value(&chars, following_at, leet_mode);
+            let mut following_at = separator_run(
+                &chars,
+                value_end,
+                &mut marker_cache,
+                &mut junk_cache,
+                &mut bracket_cache,
+            )
+            .0;
+            let (mut following, mut following_end) = folded_value(&chars, following_at, leet_mode);
+            // Bare junk after a bearer/basic marker word
+            // (`bearer junk hunter`, `bearer x y hunter`)
+            // never shields: skip each junk segment and
+            // judge the next value, identically in every
+            // sink, instead of redacting only the first
+            // segment in one file and the whole passphrase
+            // in another. Topic/flag/copula prose stops the
+            // skip (`basic credentials are stored`,
+            // `bearer junk policy` redacts the junk alone),
+            // unless a credential-shaped word chains after
+            // the prose word (`bearer junk policy hunter`).
+            while matches!(prefix, "bearer" | "basic")
+                && !value.is_empty()
+                && !FLAG.contains(&value.as_str())
+                && !TOPIC.contains(&value.as_str())
+                && !matches!(
+                    value.as_str(),
+                    "are" | "is" | "was" | "were" | "bearer" | "basic"
+                )
+                && !following.is_empty()
+                && !matches!(
+                    following.as_str(),
+                    "are"
+                        | "is"
+                        | "was"
+                        | "were"
+                        | "host"
+                        | "login"
+                        | "session"
+                        | "cookie"
+                        | "password"
+                        | "token"
+                        | "secret"
+                        | "bearer"
+                        | "basic"
+                )
+                && (!FLAG.contains(&following.as_str()) && !TOPIC.contains(&following.as_str())
+                    || {
+                        let next_at = separator_run(
+                            &chars,
+                            following_end,
+                            &mut marker_cache,
+                            &mut junk_cache,
+                            &mut bracket_cache,
+                        )
+                        .0;
+                        let (next, _) = folded_value(&chars, next_at, leet_mode);
+                        !next.is_empty()
+                            && !FLAG.contains(&next.as_str())
+                            && !TOPIC.contains(&next.as_str())
+                            && !matches!(
+                                next.as_str(),
+                                "are"
+                                    | "is"
+                                    | "was"
+                                    | "were"
+                                    | "host"
+                                    | "login"
+                                    | "session"
+                                    | "cookie"
+                                    | "password"
+                                    | "token"
+                                    | "secret"
+                                    | "bearer"
+                                    | "basic"
+                            )
+                    })
+            {
+                shielded_junk = true;
+                value_at = following_at;
+                let (next_value, next_end) = folded_value(&chars, value_at, leet_mode);
+                value = next_value;
+                value_end = next_end;
+                following_at = separator_run(
+                    &chars,
+                    value_end,
+                    &mut marker_cache,
+                    &mut junk_cache,
+                    &mut bracket_cache,
+                )
+                .0;
+                let (next_following, next_following_end) =
+                    folded_value(&chars, following_at, leet_mode);
+                following = next_following;
+                following_end = next_following_end;
+            }
             // Flag/topic chain: a flag or topic word closes
             // judgement only when nothing credential-shaped
             // is chained after it (`password:true=hunter`,
@@ -3393,8 +3599,13 @@ fn generative_credential_shield_pass(text: &str, leet_mode: u8) -> String {
                     if !FLAG.contains(&cur_value.as_str()) && !TOPIC.contains(&cur_value.as_str()) {
                         break;
                     }
-                    let (next_at, _, next_any, _, _) =
-                        separator_run(&chars, cur_end, &mut marker_cache, &mut junk_cache);
+                    let (next_at, _, next_any, _, _) = separator_run(
+                        &chars,
+                        cur_end,
+                        &mut marker_cache,
+                        &mut junk_cache,
+                        &mut bracket_cache,
+                    );
                     if !next_any || next_at >= chars.len() {
                         break;
                     }
@@ -3442,6 +3653,29 @@ fn generative_credential_shield_pass(text: &str, leet_mode: u8) -> String {
                     break;
                 }
             }
+            // Junk consumed around a marker is never benign
+            // prose, and a topic/flag/copula value after it
+            // must not launder the junk (whose content may
+            // itself be the secret, `bearer [hunter] policy`)
+            // or shield a chained value (`bearer [junk]
+            // policy hunter`): judge the chained word, or
+            // force the redaction when nothing follows.
+            let mut force_redact = false;
+            if chain_secret_at.is_none()
+                && shielded_junk
+                && (FLAG.contains(&value.as_str())
+                    || TOPIC.contains(&value.as_str())
+                    || matches!(
+                        value.as_str(),
+                        "are" | "is" | "was" | "were" | "bearer" | "basic"
+                    ))
+            {
+                if following.is_empty() {
+                    force_redact = true;
+                } else {
+                    chain_secret_at = Some(following_at);
+                }
+            }
             let weak = matches!(
                 prefix,
                 "pass" | "cookie" | "session" | "otp" | "pin" | "pwd" | "auth" | "key" | "basic"
@@ -3458,6 +3692,7 @@ fn generative_credential_shield_pass(text: &str, leet_mode: u8) -> String {
             .iter()
             .any(|ending| prefix.ends_with(ending));
             if chain_secret_at.is_none()
+                && !shielded_junk
                 && value.chars().all(|ch| ch.is_ascii_alphabetic())
                 && !following.is_empty()
                 && ((weak_ending
@@ -3519,8 +3754,17 @@ fn generative_credential_shield_pass(text: &str, leet_mode: u8) -> String {
             // redactor always sees the folded key/marker it
             // already judges, in every file alike.
             out.push_str(prefix);
-            out.push('=');
-            i = chain_secret_at.unwrap_or(value_at);
+            if force_redact {
+                // Placeholder value every downstream sink
+                // redacts; a planted-marker spelling is
+                // prose in some sinks and would return the
+                // original junk byte-exact.
+                out.push_str("=x ");
+                i = value_end;
+            } else {
+                out.push('=');
+                i = chain_secret_at.unwrap_or(value_at);
+            }
             handled = true;
             break;
         }
@@ -8665,6 +8909,60 @@ mod bundle_residual_tests {
             "bearer r-e-d-a-c-t-e-d hunter2zz{}",
             "x".repeat(2000)
         ));
+
+        // Junk both directions never shields: a bracketed
+        // junk segment, a leet/accented bracketed marker
+        // behind a junk word, and bare junk after a marker
+        // (or after a bearer/basic marker word) are skipped
+        // and the next value judges, short and
+        // cap-straddling.
+        for shape in [
+            "bearer [junk] hunter2zz",
+            "bearer (junk) hunter2zz",
+            "bearer {junk} hunter2zz",
+            "bearer <junk> hunter2zz",
+            "bearer [x] hunter2zz",
+            "bearer [junk]hunter2zz",
+            "bearer [[junk]] hunter2zz",
+            "password=[junk] hunter2zz",
+            "password: [junk] hunter2zz",
+            "token [junk] hunter2zz",
+            "bearer x [r3dacted] hunter2zz",
+            "bearer x [r\u{e9}dacted] hunter2zz",
+            "password=x [r3dacted] hunter2zz",
+            "bearer [redacted]x hunter2zz",
+            "bearer [redacted] x hunter2zz",
+            "bearer [redacted].x hunter2zz",
+            "bearer [redacted]-x hunter2zz",
+            "bearer [redacted]_x hunter2zz",
+            "bearer [redactedx]junk hunter2zz",
+            "bearer junk hunter2zz",
+            "bearer x y hunter2zz",
+            "basic junk hunter2zz",
+            "bearer [junk] policy hunter2zz",
+            "bearer [hunter2zz] policy",
+            "bearer [junk] policy hunter2zz",
+            "bearer [hunter2zz] policy",
+            "bearer &lsqb;junk&rsqb; hunter2zz",
+            "bearer [junk][junk] hunter2zz",
+            "bearer [junk] x [junk] hunter2zz",
+            "bearer x [junk] hunter2zz",
+            "password [junk] hunter2zz",
+            "bearer [junk] [redacted] hunter2zz",
+            "bearer [redacted] [junk] hunter2zz",
+            "bearer x r3dacted hunter2zz",
+            "bearer x [r3d-act3d] hunter2zz",
+            "bearer [redacted].junk.hunter2zz",
+            "bearer [redacted] junk policy hunter2zz",
+            "bearer junk policy hunter2zz",
+        ] {
+            canonical_shapes.push(shape.to_string());
+        }
+        canonical_shapes.push(format!("bearer [{}] hunter2zz", "x".repeat(1000)));
+        canonical_shapes.push(format!("bearer [junk] hunter2zz{}", "x".repeat(2000)));
+        canonical_shapes.push(format!("bearer x [r3dacted] hunter2zz{}", "x".repeat(2000)));
+        canonical_shapes.push(format!("bearer [redacted] x hunter2zz{}", "x".repeat(2000)));
+        canonical_shapes.push(format!("bearer junk hunter2zz{}", "x".repeat(2000)));
         for key in ["password", "token", "secret"] {
             for split in ['@', '$', '!'] {
                 for at in 1..key.len() {
@@ -8730,6 +9028,8 @@ mod bundle_residual_tests {
         // junk-prose floods are scanned once in total, and
         // long benign prose after a marker stands exact.
         assert!(bounded_echo(&"bearer ".repeat(5000)).len() < 128);
+        assert!(bounded_echo(&"bearer [junk] ".repeat(5000)).len() < 128);
+        assert!(bounded_echo(&"bearer [".repeat(5000)).len() < 128);
         assert!(bounded_echo(&format!("bearer {}", "[".repeat(50_000))).len() < 128);
         assert!(bounded_echo(&format!("bearer {}", "word ".repeat(20_000))).len() < 128);
         for benign in ["keyboard [layout] west"] {
